@@ -14,7 +14,7 @@ project changes only its profile.
 
 Context cost: every session, in every project, loads only each agent's one-line description
 (about 700 tokens for all fifteen). An agent's body loads only when it runs. A project that does not
-use the loop has no `docs/agents.md`; `/ship` then stops at once.
+use the loop has no `docs/agents.md`; `/build` then stops at once.
 
 A project's own `.claude/agents/<name>.md` overrides the shared agent of the same name. Use that
 only for a real exception, and say why in the profile.
@@ -22,7 +22,7 @@ only for a real exception, and say why in the profile.
 ## Roles and defaults
 
 The loop itself (tiers, Tier 3, questions, the owner's actions file, the setup review) is in
-`commands/ship.md`, the one copy every project follows.
+`commands/build.md`, the one copy every project follows.
 
 The model and effort in each agent's frontmatter are defaults. The profile's "Models and
 efforts" table overrides them per project; the orchestrator passes the table's values as `model`
@@ -37,9 +37,9 @@ and `effort` when it starts an agent, and never goes below them.
 | ux-reviewer | Sonnet, medium | visible changes, from screenshots only |
 | trust-reviewer | Sonnet, medium | visible changes showing numbers, money or risk (projects that need it) |
 | triage | Opus, medium | merging two or more reviewers' findings |
-| challenger | Opus, high | a second opinion on direction, on request, at a stage's start or for a new design in Tier 3 (`commands/ship.md` section 8) |
+| challenger | Opus, high | a second opinion on direction, on request, at a stage's start or for a new design in Tier 3 (`commands/build.md` section 8) |
 | summarizer | Haiku, low | long logs, check or crawl output, pasted server output |
-| doc-reviewer-consistency | Opus, high | doc level 1-3: contradictions with the requirements, other docs, rules and code (`commands/ship.md` section 9) |
+| doc-reviewer-consistency | Opus, high | doc level 1-3: contradictions with the requirements, other docs, rules and code (`commands/build.md` section 9) |
 | doc-reviewer-clarity | Sonnet, high | doc level 2: where two builders would build it differently, from the text alone |
 | doc-reviewer-source | Opus, high | doc level 3: claims against outside authorities, each with a quoted line or `not read`; web tools, as derive has |
 | doc-reviewer-examples | Opus, xhigh | doc level 3: recomputes stated numbers and typical cases from the doc alone |
@@ -54,7 +54,7 @@ the rules, the spec and the code.
 ## Choosing per project: the risk class
 
 Each profile names one risk class, chosen once when the project starts; the class fixes the
-table. Only the setup review (`commands/ship.md` section 7) changes it, with the owner's yes.
+table. Only the setup review (`commands/build.md` section 7) changes it, with the owner's yes.
 
 - **A, silent and lasting**: money or tax, append-only or hash-chained records, signals people
   act on; a bug cannot be recomputed away.

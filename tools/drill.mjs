@@ -739,9 +739,9 @@ function commit(clone, message) {
   return gitOut(clone, ['rev-parse', 'HEAD']);
 }
 
-// What code reviewers get in a normal review. Both `/ship` section 5, step 6's code-reviewer sentence
+// What code reviewers get in a normal review. Both `/build` section 5, step 6's code-reviewer sentence
 // and this prompt are built from it, and a test fails while that sentence differs. So a change to what
-// reviewers get is made here, once, and then reruns the drills (`/ship` section 2, step 7).
+// reviewers get is made here, once, and then reruns the drills (`/build` section 2, step 7).
 export const REVIEWER_INPUTS = [
   { ship: 'the commit range (or the working tree)', label: 'Commit range', key: 'range' },
   { ship: 'the spec path', label: 'Spec', key: 'specPath' },

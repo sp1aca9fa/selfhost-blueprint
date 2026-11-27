@@ -5,8 +5,8 @@ argument-hint: <what to build or change>
 
 Task: $ARGUMENTS
 
-This file is the loop for every project built on the blueprint, used by `/ship` and read by the
-main session before any Tier 1-3 work done without `/ship`, and before any doc change at doc level
+This file is the loop for every project built on the blueprint, used by `/build` and read by the
+main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
 say so and stop.
@@ -280,13 +280,27 @@ Each item, 5-20 lines:
 - Exactly what to do or answer (a command block marks every part to replace as
   `<<IN_CAPITALS>>`, with a line before it saying what to replace and where to find it).
 
+The actions file is an index, one line per open item, and each item is its own file in `actions/`
+beside it (`<id>.md`; header and limits: the blueprint's `docs/claude-setup.md`, "The owner's
+files"). A project not yet migrated keeps its whole-text file under these same rules until its
+session runs the migration. Read the index, then only the items the work touches; a line marked
+"your reply waits" holds an owner answer to act on, and Claude's answer is a line starting
+`Claude (<date>):` in the item (or the item moves to the done file). A new item is a new file, made
+with `node <ops>/actions-index.mjs new <index> <kind> <prefix> "<title>"` (the next free id, never
+an existing file), a changed one is edited in its file, and nothing is written by hand between the
+index markers. After any item edit,
+`node <ops>/actions-index.mjs build <index>`, and `check` before each commit: it fails on a stale
+index, a bad header, an item over 40 lines or an index over 200. Detail an item cannot hold goes in
+`actions/detail/<id>.md`, linked from the item and never needed to decide.
+
 A command step is run first on a throwaway copy, and its expected output comes from that run. The
 copy keeps the real repo's git settings, submodules and remote branches, and a run that should fail
 is shown failing. A step that can only run on the server says `Not rehearsed: <why>`. When items with commands were
 added or changed: once per task, `code-reviewer-light` with `Mode: actions`, the file's path and the
-item ids; one ledger row, reviewer `code-reviewer-light-actions`.
+item ids (for an index, also each such item's file and the files of the open steps); one ledger row, reviewer `code-reviewer-light-actions`.
 
-Done items, settled decisions and read comments move to the done file, newest first, dated.
+Done items, settled decisions and read comments move to the done file, newest first, dated (an
+indexed item: its text goes there and its file is deleted).
 
 ## 7. Setup review (every 10 tasks or every month, whichever comes first)
 

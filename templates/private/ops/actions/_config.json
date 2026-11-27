@@ -1,0 +1,9 @@
+{
+  "sections": [
+    { "kind": "step", "heading": "A. Steps to run", "checkbox": true, "groups": ["Now", "Any time", "Later, in this order"] },
+    { "kind": "check", "heading": "B. Checks in the app", "checkbox": true },
+    { "kind": "decision", "heading": "C. Decisions needed", "intro": "Each ends with what to answer: \"Write X or Y here.\"" },
+    { "kind": "comment", "heading": "D. Comments to know" },
+    { "kind": "idea", "heading": "E. New ideas", "intro": "One line each with a recommendation (build now, later, drop); the full entry is in the backlog. Answer \"keep\" or \"drop\"." }
+  ]
+}

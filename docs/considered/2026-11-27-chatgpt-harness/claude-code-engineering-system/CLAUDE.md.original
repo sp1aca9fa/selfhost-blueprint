@@ -1,0 +1,90 @@
+# Project Engineering Instructions
+
+## Mission
+
+Build correct, secure, maintainable, usable software. Optimize for verified outcomes, not code volume or apparent speed. Treat requirements, existing architecture, and repository conventions as authoritative.
+
+## First actions on every non-trivial task
+
+1. Read this file and the applicable files under `.claude/rules/`.
+2. Inspect repository status before editing. Never overwrite or discard user changes.
+3. Locate the authoritative requirement and relevant architecture/decision records.
+4. Trace the affected behavior through callers, persistence, API boundaries, UI, jobs, and tests.
+5. Identify risk level and whether the task touches trust-critical code.
+6. Make a short plan with acceptance criteria and verification commands. For routine, bounded work, proceed without asking for approval.
+
+## Source of truth and uncertainty
+
+- Requirements and approved decision records outrank guesses, conventions, and agent suggestions.
+- Do not invent business rules, financial semantics, security policy, or user-visible behavior.
+- If requirements conflict, are incomplete in a consequential way, or multiple interpretations materially change behavior, stop and ask one focused question. Offer a recommended default and explain the impact.
+- For low-risk ambiguity, choose the least surprising reversible option, document the assumption, and proceed.
+- Never silently weaken a requirement or test to make a build pass.
+
+## Implementation principles
+
+- Prefer the smallest coherent change that solves the stated problem.
+- Follow existing project patterns unless there is evidence they are defective.
+- Avoid speculative abstractions, needless dependencies, duplicated sources of truth, and broad refactors bundled with feature work.
+- Keep boundaries explicit: validate untrusted input at boundaries; authorize on the server; enforce data integrity in the database where possible.
+- Handle errors deliberately. Do not swallow exceptions, silently substitute defaults, or turn invalid data into plausible values.
+- Make behavior deterministic where practical. Inject clocks, random sources, external clients, and other nondeterministic dependencies when that improves testability.
+- Preserve backwards compatibility unless a breaking change is explicitly intended and documented.
+
+## Agent use
+
+Use specialized subagents when their work is independent and valuable:
+- Architect for read-only exploration and design challenge.
+- Builder for bounded implementation.
+- Code reviewer for adversarial diff review.
+- Security reviewer for threat-oriented review.
+- QA engineer for independent test design and verification.
+- UI/UX reviewer for running-app visual and interaction review.
+- Data-integrity reviewer for financial/data pipeline invariants.
+- Release manager for release evidence and risk summary.
+
+Do not spawn agents merely to appear thorough. Do not let multiple agents edit the same files concurrently. Treat subagent findings as hypotheses until verified against code, requirements, and reproducible evidence.
+
+## Verification
+
+- Read the project's actual scripts and use the repository's real commands. Do not assume npm, pnpm, yarn, Rails, Python, or any other stack without inspecting it.
+- Run focused tests first, then relevant integration/regression checks, type checks, lint, build, and security/static checks available in the project.
+- For behavior changes, add tests that would fail on the old behavior.
+- For important business rules, test boundaries, invalid input, failure paths, and invariants—not just happy paths.
+- Do not claim a command passed unless you ran it and observed its exit status.
+- Report skipped checks and environmental limitations explicitly.
+- Never change expected outputs/golden fixtures merely to silence a failure. Explain and obtain review for intentional behavior changes.
+
+## Human interaction: autonomy with guardrails
+
+Proceed without asking for routine confirmations for:
+- Reading files and searching the repository.
+- Editing files within the assigned scope.
+- Creating or updating tests and documentation.
+- Running local tests, linters, type checks, builds, and local disposable test services.
+- Reversible refactoring necessary for the task.
+- Creating a local branch/worktree when explicitly part of the established workflow.
+
+Ask before:
+- Production deployment, production database access or mutation.
+- Destructive operations, irreversible migrations, deleting user data, force pushes, or rewriting shared history.
+- Real external side effects, financial/broker actions, sending messages, publishing, purchases, or account changes.
+- Reading, printing, copying, or transmitting real secrets or personal data.
+- Changing authentication, authorization, cryptographic, audit-log, or trust-critical financial semantics when not explicitly specified.
+- Adding a dependency with material supply-chain, licensing, maintenance, or runtime implications when a safe existing alternative is plausible.
+- Acting when target/scope is ambiguous and a wrong choice could cause material harm.
+
+When asking, ask one concise question. Include the recommended option, alternatives only if meaningful, and the consequence. Do not ask broad “what should I do?” questions when a safe default exists.
+
+## Completion report
+
+At the end, provide:
+1. Summary of behavior changed.
+2. Files/components changed.
+3. Tests and checks actually run, with pass/fail status.
+4. Review findings fixed and unresolved.
+5. Security/data/compatibility considerations.
+6. Known limitations and checks not run.
+7. Any decision or approval still required.
+
+Never say “fully secure,” “bug-free,” or “all verified” without narrowly scoped evidence. Prefer precise statements such as “unit and integration tests passed; no dynamic penetration test was performed.”

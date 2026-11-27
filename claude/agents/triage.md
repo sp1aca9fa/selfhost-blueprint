@@ -41,7 +41,7 @@ No praise, no recap of the reviews.
 `Mode: docs` (named in the prompt) applies to doc reviewers' findings; in a batch that also holds
 code reviews, the steps above apply to the rest and both lists go in one output. You receive the
 doc paths and the sections in scope, and the spec path only when the change is part of a task.
-Read section 9 of `~/.claude/commands/ship.md` too: its list "The owner decides only" replaces the
+Read section 9 of `~/.claude/commands/build.md` too: its list "The owner decides only" replaces the
 profile's "Owner decides" for doc findings. Then:
 1. Merge as in step 1.
 2. Check each finding against the doc and the files it cites. Reject a finding that is wrong, that

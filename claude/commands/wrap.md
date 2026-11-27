@@ -12,6 +12,8 @@ Work through these in order, quietly; fix gaps instead of listing them.
    owner raised or Claude found must be filed where the global rules put it (steps, decisions,
    open issues, ideas, assumptions, the work log; shared-setup items only in
    `~/code/sp1aca9fa/selfhost-blueprint/private/global-actions.md`). File any that are not, in full.
+   An actions file that is an index (`/build` section 6) gets each item as its own file, then its
+   `build` and `check`.
 2. Lasting instructions. An instruction from the owner in chat that outlives the task goes into the
    project's rules or Claude's memory (check for an existing entry first; update, do not duplicate).
 3. Agents. List every agent still running (id, task, spec path, files it may edit). Do not wait for

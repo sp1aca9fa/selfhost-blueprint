@@ -28,9 +28,9 @@ CHECKS command, the model and effort per role, which reviews are used, its doc l
 review focus, and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
 
-## The loop (`/ship <task>`)
+## The loop (`/build <task>`)
 
-One copy for every project: [claude/commands/ship.md](../claude/commands/ship.md), linked into
+One copy for every project: [claude/commands/build.md](../claude/commands/build.md), linked into
 `~/.claude/commands`. Projects point to it from their `CLAUDE.md` instead of repeating it, so a
 session loads it only when it does agent work. It holds:
 
@@ -68,8 +68,48 @@ reads it at the start of every session and updates it after every piece of work.
 has its own file (below).
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
-  app, C. decisions needed, D. comments to know, F. work log since their last review. Each item
-  5-20 lines, enough to decide on without asking or opening other docs (`/ship` section 6).
+  app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item
+  5-20 lines, enough to decide on without asking or opening other docs (`/build` section 6).
+  It is an index: one line per open item, a link to the item's own file in `actions/` beside it,
+  so Claude reads the index and opens only the items it works on, and a new item never needs the
+  whole file read. `ops/actions-index.mjs` (from `templates/ops/`) writes the lines between two
+  markers from the items' headers; the text before and after the markers (the file's rules, the
+  work log) is written by hand. An item file:
+  ```
+  ---
+  id: C79              (unique; letters, digits, dashes; the file is <id>.md)
+  kind: decision       (a section's kind in actions/_config.json: step, check, decision, comment, idea)
+  title: How the A1 gate is read   (one line, at most 160 characters)
+  date: 2026-11-26     (when raised)
+  group: Now           (optional: a ### heading inside the section; order in _config.json)
+  blocks: step 15      (optional: what waits on it)
+  order: 10            (optional: position in its group; else by id)
+  status: done         (optional: a ticked step not yet moved to the done file)
+  ---
+  <the item, as before>
+  ```
+  The owner answers in the item file (a line starting `> owner:`), or anywhere under its index
+  line: at the next build, whatever changed between the markers since the last build (recorded in
+  `actions/.last-index`, committed with the items) moves into the items, each block quoted as
+  `> owner: ...`; an edited index line goes in whole, a ticked or unticked step box sets its
+  `status`. Text the build cannot place exactly (under a heading, a removed index line) stops it
+  before anything is written. The index marks an item "your reply waits" while an owner line follows
+  Claude's last reply in it (a line starting `Claude (<date>):`), so Claude answers in the item
+  with such a line, or moves the item to the done file. A new item: `new <index> <kind> <prefix>
+  "<title>"` creates the file with the next free id, exclusively, so two sessions never write the
+  same file. `build <index>` rebuilds; `check <index>` fails on a stale index or owner text waiting
+  in it, a bad header, a file not named `<id>.md`, a duplicate id, an item over 40 lines or an index
+  over 200, so neither grows back unnoticed; detail too long for an item goes in `actions/detail/`
+  (not indexed, not capped, never needed to decide). Filters are plain searches over the headers
+  (for example `grep -l 'blocks: .*B4' actions/*.md`). `split <actions.md>` migrates a whole-text
+  file once: it copies each item's text as it was (a `- [ ]` line, a `**C1.` heading or a `- C1.`
+  bullet starts an item; in a section with neither, every top-level bullet), keeps the order and the
+  headings, turns a lone paragraph at the margin just before an item into a group with that text as
+  its intro, and lists what a person must look at: items over 40 lines, ids it made up, the groups
+  it made, and items holding a plain paragraph that may be section text. A build line in the shape
+  the build writes that differs from the last build (an older copy of the index, or an edited title)
+  stops the build; `new` never reuses an id named in the index or its done file. Each project wires `check` into its own tests (the file is
+  private, so not into public CI).
 - `actions-done.md`: what the owner marked done or decided, newest first, dated; the work log.
 - `notes.md`: the owner's setup, sources' quirks, Claude's own to-dos.
 - `agent-ledger.csv`: one row per reviewer run,
@@ -83,16 +123,17 @@ has its own file (below).
   `date,path,sha,level,modes,scope,open` (`sha`: that commit; `scope`: `whole` or heading slugs
   separated by `;`; `open`: what is left unsettled, each item `blocking:` or `tracked:`; both always
   quoted). A section no row covers, or covered only with something blocking open, is unreviewed
-  (`/ship` section 9).
+  (`/build` section 9).
 - `process-reviewed.txt`: one sha per line, commits the process audit lists that a session has looked
   at. A session adds a sha only after looking at that commit.
 
 The shared setup (the loop, the agents, the tools, the class table) has its own pair, never mixed
-into a project's: `global-actions.md` and `global-actions-done.md` in the blueprint's own
+into a project's: `global-actions.md` (an index, its items in `private/actions/`, built with
+`templates/ops/actions-index.mjs`) and `global-actions-done.md` in the blueprint's own
 `private/` folder (not a project's `private/`), found as
 `$(readlink -f ~/.claude/commands)/../../private/`. That folder is a separate private repo (from step A1 of that file) that the
 public blueprint's `.gitignore` excludes, so a fresh clone needs it cloned by hand. Sessions read it
-for setup work: `/ship` section 2, step 7 and each setup review.
+for setup work: `/build` section 2, step 7 and each setup review.
 
 Rows written before the `model`, `builder_model`, `severe` and `fix_caused` columns stay as they
 are, at their old width: never guessed or backfilled. A reader goes by the header row.
@@ -104,7 +145,7 @@ which changes what a reviewer looks for:
 
 - **Process check** ([ci.md](ci.md), "Process check"): commit trailers against the changed files, in
   CI. It catches a forgotten review, not a false claim, and it never holds back a server.
-- **Owner steps** (`/ship` section 6): a command step is run on a throwaway copy before it is
+- **Owner steps** (`/build` section 6): a command step is run on a throwaway copy before it is
   written, and `code-reviewer-light` in `Mode: actions` reads the actions file for contradictions,
   wrong order and stale values. It runs once per task, only when items with commands changed, and
   its ledger rows use the reviewer name `code-reviewer-light-actions`, so they stay apart from code
@@ -122,10 +163,10 @@ which changes what a reviewer looks for:
 Any edit to the loop or to a shared agent's text is Tier 3 trigger b, and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
 Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, with `SHIP_MD=<draft>` while
-the loop is a draft, and again once it lands (`/ship` section 1). A reviewer's text, or a loop edit
+the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
-could let more through gets a back-check on past tasks instead (`/ship` section 2, step 7). The
+could let more through gets a back-check on past tasks instead (`/build` section 2, step 7). The
 loop's sentence on what code reviewers get and the drill prompt are both built from
 `REVIEWER_INPUTS` in `tools/drill.mjs`, and a test fails while the loop's sentence differs.
 
@@ -160,7 +201,7 @@ counts.
 Only `code-reviewer` and `code-reviewer-light` have cases. `ux-reviewer`, `trust-reviewer`, `triage`
 and `challenger` give no `file:line` answer to score, and adversarial mode shares `code-reviewer`'s
 text. The doc reviewers have no cases yet: until `drill.mjs` supports docs, a doc drill runs in a
-session (`/ship` section 9).
+session (`/build` section 9).
 
 The commands, with `T=$(readlink -f ~/.claude/commands)/../../tools`:
 
@@ -296,7 +337,7 @@ record. It prints no slugs, case ids, hashes or file contents.
   run covers one case, so it satisfies this only for a reviewer with one active case.
 - A context difference prints one line, `context changed since the batch of <date>`: information
   only, no actions item, no Open issue, unless the setup review judges that the edit changes what
-  reviewers look for (`/ship` section 7).
+  reviewers look for (`/build` section 7).
 - A version the alias moved to prints `model version moved since the batch of <date>: <old> to <new>`,
   which calls for a batch. The view compares the batch's id with the newest id this project's agents
   ran on, from up to 200 of their newest transcripts; a main session is not read, since its version

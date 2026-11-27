@@ -1484,10 +1484,10 @@ test('neutralProblems: the programme is named nowhere the reviewer can see', () 
   assert.ok(!/drill/i.test(buildPrompt({ range: 'a..b', specPath: 's', checks: 'c: pass' })));
 });
 
-// A draft of /ship is tested before it lands: `SHIP_MD=<draft> node --test`.
-const SHIP_MD = process.env.SHIP_MD ?? fileURLToPath(new URL('../claude/commands/ship.md', import.meta.url));
+// A draft of /build is tested before it lands: `SHIP_MD=<draft> node --test`.
+const SHIP_MD = process.env.SHIP_MD ?? fileURLToPath(new URL('../claude/commands/build.md', import.meta.url));
 
-test('/ship section 5, step 6 names exactly what the drill prompt gives code reviewers', () => {
+test('/build section 5, step 6 names exactly what the drill prompt gives code reviewers', () => {
   const text = readFileSync(SHIP_MD, 'utf8').replace(/\s+/g, ' ');
   const step = / 6\. Review: the tier's reviewers in one message \(parallel\)\. (.*?) 7\. Triage: /.exec(text);
   assert.ok(step, `step 6's opening or step 7's moved in ${SHIP_MD}: find the step again here`);
@@ -1507,7 +1507,7 @@ test('a change to REVIEWER_INPUTS is a deliberate second edit', () => {
       { ship: 'the spec path', label: 'Spec', key: 'specPath' },
       { ship: 'the CHECKS output', label: 'CHECKS output', key: 'checks' },
     ],
-    'a change here changes what the drills give reviewers: rerun them (/ship section 2, step 7)',
+    'a change here changes what the drills give reviewers: rerun them (/build section 2, step 7)',
   );
 });
 

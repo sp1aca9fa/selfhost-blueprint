@@ -1,7 +1,7 @@
 # Agent profile
 
 Read by the shared agents (see the blueprint's `claude/README.md`) and by the orchestrator. The
-loop is the shared `/ship` (`~/.claude/commands/ship.md`); this file holds only what differs here.
+loop is the shared `/build` (`~/.claude/commands/build.md`); this file holds only what differs here.
 Keep it short: the agents read it on every run.
 
 ## The app
@@ -23,7 +23,7 @@ Areas: <where a mistake is silent or lasting: data collection and parsing, calcu
 alerts, auth and access checks, migrations, backups and restore, imports, deletes, server
 scripts>.
 
-Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/ship`):
+Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/build`):
 - <`packages/core/`, `packages/db/`, ...>
 - <single files: `ops/update-server.sh`, ...>
 - `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`
@@ -37,14 +37,14 @@ Item 1 of the Tier 2 review and the builder-heavy's extra rules:
 
 ## Owner decides
 
-A closed list: anything not here (or in `/ship` section 4's fixed items) the orchestrator decides
+A closed list: anything not here (or in `/build` section 4's fixed items) the orchestrator decides
 and reports. <What changes the meaning of a number, signal or alert; how money or risk is shown;
 which data is trusted. Where something settles an entry (a source, the reference tool, the owner's
-cases), name it in the entry: doc review then follows it (`/ship` section 9).>
+cases), name it in the entry: doc review then follows it (`/build` section 9).>
 
 ## Doc levels
 
-Doc review (`/ship` section 9) levels each changed doc hunk by its content; this section only
+Doc review (`/build` section 9) levels each changed doc hunk by its content; this section only
 raises a level.
 - Docs: <the paths that hold docs, for example `CLAUDE.md`, `README.md`, `docs/`, the glossary in
   `packages/content/en.json`>. Excluded: <generated files, reviewed through their sources, for
@@ -102,7 +102,7 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 
 - Tier 0: none. Tier 1: code-reviewer-light (+ ux-reviewer if visible). Tier 2: code-reviewer
   (+ ux-reviewer, trust-reviewer if visible).
-- Doc review (`/ship` section 9), in any tier, Tier 0 included: doc level 1 consistency; level 2
+- Doc review (`/build` section 9), in any tier, Tier 0 included: doc level 1 consistency; level 2
   consistency and clarity; level 3 consistency, source, examples and adversarial; triage
   (`Mode: docs`) when two or more ran.
 - Tier 3: code-reviewer on the plan, then code-reviewer normal and adversarial, triage
@@ -121,5 +121,5 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 
 ## Setup changes
 
-Changes from the setup review (`/ship` section 7), dated, with the reason and the numbers:
+Changes from the setup review (`/build` section 7), dated, with the reason and the numbers:
 - <none yet>

@@ -38,14 +38,20 @@ If a request conflicts with the requirements, point out the conflict and ask bef
 ## The owner's actions file
 `private/ops/actions.md` is the one place the owner looks for anything they need to do or decide:
 A. steps to run, B. checks in the app, C. decisions needed (each restated for a non-technical
-reader, with a recommendation), D. comments to know, F. work log since their last review.
-- Read it at the start of every session: the owner may have written answers or marked items done.
-- Update it after every piece of work (new steps, decisions, the work log).
+reader, with a recommendation), D. comments to know, E. new ideas, F. work log since their last review.
+- It is an index: one line per open item, each item in its own file in `private/ops/actions/`
+  (header format: the blueprint's `docs/claude-setup.md`). Read the index at the start of every
+  session (a line marked "your reply waits" holds the owner's answer), then only the items you
+  work on.
+- Update it after every piece of work: a new item is a new file (`node ops/actions-index.mjs new
+  private/ops/actions.md <kind> <prefix> "<title>"`), a change is made in its file, an answer to the
+  owner is a line starting `Claude (<date>):` in the item; then `build`, and `check` before
+  committing (it fails on a stale index or an item over 40 lines). Never edit between the markers.
 - It holds only open items: what the owner marks `[x]`, settled decisions and read comments move
   to `private/ops/actions-done.md` (newest first, dated); the work log moves there once read.
 - Each item is 5-20 lines and enough to decide on alone, without asking and without other docs:
   the context, every term explained, what happens now and if nothing is done, the options with
-  their risks, the recommendation, exactly what to do or answer (`/ship` section 6).
+  their risks, the recommendation, exactly what to do or answer (`/build` section 6).
 - Claude's own to-dos and later work go in `private/ops/notes.md` ("To-dos"), also read every
   session.
 
@@ -86,10 +92,10 @@ files may be partial. Code, comments, database values, docs and commits in US En
 - CI gates: lint, typecheck, tests, build, `pnpm docs:check`.
 
 ## Agents (the main session orchestrates)
-The loop is the shared `/ship` (`~/.claude/commands/ship.md`, from the `selfhost-blueprint`
+The loop is the shared `/build` (`~/.claude/commands/build.md`, from the `selfhost-blueprint`
 repo): tiers 0-3 decided by the changed files, Tier 3 handling, which questions may stop the work,
 how to write for the owner, the setup review, doc review. Read it before any Tier 1-3 work, with or
-without `/ship`. Any doc edit, Tier 0 work included, follows its section 9 (doc review): each
+without `/build`. Any doc edit, Tier 0 work included, follows its section 9 (doc review): each
 changed hunk gets a doc level 0-3 by its content, and a hunk at level 1-3 is reviewed before
 anything is built from it or it is pushed. This project's profile is `docs/agents.md`: risk class,
 trust-territory paths, the model and effort per role (pass them as `model` and `effort` every time
@@ -100,10 +106,10 @@ Subagents cannot spawn subagents.
 
 | Tier | When | Review |
 |---|---|---|
-| 0 | Docs, comments, tests only, config with no behavior change | None; CHECKS only (a doc hunk at doc level 1-3 still gets its doc review, `/ship` section 9) |
+| 0 | Docs, comments, tests only, config with no behavior change | None; CHECKS only (a doc hunk at doc level 1-3 still gets its doc review, `/build` section 9) |
 | 1 | Behavior changes outside trust territory | `code-reviewer-light`; `ux-reviewer` if visible |
 | 2 | A file on the trust-territory paths; any new page | `code-reviewer`; `ux-reviewer`, `trust-reviewer` if visible |
-| 3 | Tier 2 the normal loop cannot verify (`/ship` section 1 triggers) | plan review, then normal and adversarial review |
+| 3 | Tier 2 the normal loop cannot verify (`/build` section 1 triggers) | plan review, then normal and adversarial review |
 
 ## Communication
 The report after each task, short, no step recap:

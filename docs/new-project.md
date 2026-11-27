@@ -34,7 +34,9 @@ grep -rl 'myapp\|MyApp\|MYAPP' . --exclude-dir=.git | xargs sed -i 's/myapp/<<AP
 for f in ops/systemd/myapp-*; do mv "$f" "${f/myapp/<<APP>>}"; done
 ```
 
-The template's `private/ops/` lands inside the private submodule; commit it there. Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
+The template's `private/ops/` lands inside the private submodule; commit it there. Add a test
+that runs `node ops/actions-index.mjs check private/ops/actions.md` when the submodule is checked
+out (skipped when it is not), so the actions index cannot go stale or grow unnoticed. Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
 private files (`grep -rn '<<' .` lists them). Remove what the project does not use (the trust
 review, the container files, the jobs units).
 
@@ -62,5 +64,5 @@ the private table). On the main PC: `ops/copy-backups.sh install <<SERVER_ALIAS>
 
 ## 6. First loop
 
-Run one small task through `/ship` to check the profile, CHECKS and the ledger path work, then
+Run one small task through `/build` to check the profile, CHECKS and the ledger path work, then
 start stage A.
