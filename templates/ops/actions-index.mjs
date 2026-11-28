@@ -19,8 +19,19 @@
 //
 // Items live in `actions/` beside the index (`<id>.md`; detail too long for an item goes in
 // `actions/detail/`, which is never indexed or capped). Sections come from `actions/_config.json`.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+// A section with `"file": "<name>.md"` (a file beside the index) is built into that file, between
+// the same markers, and the index keeps its heading and one line linking the file with its item
+// count; build moves owner edits from that file too (its last build: actions/.last-<name>). A record
+// whose file no section names any more stops the build while that file is there (owner lines in it).
+//
+// One run at a time (W39): build (when it writes), new, done and split take `actions/.lock`; check
+// takes none. A held lock is waited for, polling, up to ACTIONS_INDEX_LOCK_WAIT_MS milliseconds
+// (default 60000), then the run stops with nothing written. A lock over two minutes old (no run
+// takes so long; whatever the wait) was left by a stopped run: taken over once, one takeover at a
+// time (actions/.lock.takeover). Only our own lock is released. The lock is per folder: run every
+// command on the main checkout's actions file, never on a git worktree's copy.
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
@@ -45,6 +56,7 @@ export const DEFAULT_CONFIG = {
 };
 const ID = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const LINKED = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 const FIELDS = ['id', 'kind', 'title', 'date', 'status', 'group', 'blocks', 'order'];
 const STATUSES = ['open', 'done'];
 
@@ -111,6 +123,10 @@ export function loadConfig(dir) {
     if (!s.kind || !s.heading) throw new Error(`${path}: each section needs "kind" and "heading"`);
     if (kinds.has(s.kind)) throw new Error(`${path}: kind "${s.kind}" twice`);
     kinds.add(s.kind);
+    // A file beside the index (no folder); index.md is refused, its record would be the index's own .last-index.
+    if (s.file !== undefined && (typeof s.file !== 'string' || !LINKED.test(s.file) || s.file === 'index.md')) {
+      throw new Error(`${path}: section "${s.kind}": "file" must be a file name beside the index, ending in .md (not index.md)`);
+    }
   }
   for (const [kind, heading] of Object.entries(config.doneHeadings ?? {})) {
     if (!kinds.has(kind) || typeof heading !== 'string' || !heading.trim()) throw new Error(`${path}: "doneHeadings": bad entry "${kind}" (a section's kind: a heading)`);
@@ -153,8 +169,13 @@ export function buildIndex(items, config, relDir = 'actions') {
   const out = [];
   for (const section of config.sections) {
     out.push('', `## ${section.heading}`);
-    if (section.intro) out.push('', ...section.intro.split('\n'));
     const mine = items.filter((i) => i.header.kind === section.kind);
+    if (section.file) { // a linked section: its intro and items are in its own file
+      const waits = mine.filter((i) => ownerWroteLast(i.body)).length;
+      out.push('', `- ${mine.length} ${mine.length === 1 ? 'item' : 'items'} in [${section.file}](${section.file})${waits ? ` **(your reply waits in ${waits})**` : ''}`);
+      continue;
+    }
+    if (section.intro) out.push('', ...section.intro.split('\n'));
     if (mine.length === 0) {
       out.push('', 'None open.');
       continue;
@@ -380,27 +401,81 @@ export function fallbackBase(region, generated) {
   return region.flatMap((l) => (gen.has(l) ? [l] : byUnboxed.has(unboxed(l)) ? [byUnboxed.get(unboxed(l))] : []));
 }
 
-function lastBase(dir) {
-  const path = join(dir, LAST);
+function lastBase(dir, name = LAST) {
+  const path = join(dir, name);
   return existsSync(path) ? readFileSync(path, 'utf8').replace(/\n$/, '').split('\n') : null;
 }
 
-export function build(indexPath, { write = true } = {}) {
+/**
+ * The files the build writes: the index (its linked sections as one line each), then each file a
+ * section names with "file" (beside the index; sections naming the same file share it, in config order).
+ */
+export function outputFiles(indexPath, config) {
+  const files = [{ name: basename(indexPath), path: indexPath, last: LAST, config, linked: false }];
+  const own = [basename(indexPath), basename(doneFile(indexPath))];
+  for (const s of config.sections.filter((sct) => sct.file)) {
+    if (own.includes(s.file)) throw new Error(`section "${s.kind}": "file" ${s.file} is the index or its done file`);
+    let f = files.find((x) => x.name === s.file);
+    if (!f) {
+      f = { name: s.file, path: join(dirname(indexPath), s.file), last: `.last-${s.file.replace(/\.md$/, '')}`, config: { ...config, sections: [] }, linked: true };
+      files.push(f);
+    }
+    const { file, ...rest } = s;
+    f.config.sections.push(rest);
+  }
+  return files;
+}
+
+// What a missing linked file starts as (the text outside the markers is the owner's to edit).
+const stub = (f, indexName, rel) => [`# ${f.name.replace(/\.md$/, '')}`, '',
+  `Linked from [${indexName}](${indexName}); built by actions-index.mjs from the item files in ${rel}/: answer in an item, or with a \`> owner:\` line under its line here.`,
+  '', START, END, ''].join('\n');
+
+// Plans the build of every output file; with write, writes the items, then each file and its record.
+function run(indexPath, write) {
   const dir = itemsDir(indexPath);
   const config = loadConfig(dir);
+  const files = outputFiles(indexPath, config);
   let items = loadItems(dir);
   const bad = itemProblems(items, config);
   if (bad.length) throw new Error(`fix the items first:\n${bad.join('\n')}`);
-  const text = readFileSync(indexPath, 'utf8');
-  const parts = splitMarkers(text);
   const rel = basename(dir);
-  const last = lastBase(dir);
-  const { edits, problems } = ownerEdits(parts.region, last ?? fallbackBase(parts.region, buildIndex(items, config, rel)), items, config, rel);
+  const edits = new Map();
+  const problems = [];
+  for (const f of files) {
+    // The index must exist; a missing linked file is made by the build.
+    f.text = f.linked && !existsSync(f.path) ? null : readFileSync(f.path, 'utf8');
+    try {
+      f.parts = splitMarkers(f.text ?? stub(f, files[0].name, rel));
+    } catch (err) {
+      throw f.linked ? new Error(`${f.name}: ${err.message}`) : err;
+    }
+    f.lastLines = lastBase(dir, f.last);
+    if (f.text === null && f.lastLines) { // gone since its last build: owner lines may have gone with it
+      problems.push(`${f.name}: missing, though built before (${rel}/${f.last}): restore it (it may hold owner replies), or delete ${rel}/${f.last} to build it anew`);
+      continue;
+    }
+    const got = ownerEdits(f.parts.region, f.lastLines ?? fallbackBase(f.parts.region, buildIndex(items, f.config, rel)), items, f.config, rel);
+    problems.push(...got.problems.map((p) => (f.linked ? `${f.name}: ${p}` : p)));
+    for (const [k, e] of got.edits) { // one quote per file, each checked on its own as already applied
+      if (!edits.has(k)) edits.set(k, { blocks: [], status: undefined });
+      const m = edits.get(k);
+      m.blocks.push(e.lines);
+      if (e.status) m.status = e.status;
+    }
+  }
+  // A record no output file has: a file once linked. While it is there it may hold owner lines no build reads.
+  const records = new Set(files.map((f) => f.last));
+  const orphans = readdirSync(dir).filter((n) => /^\.last-./.test(n) && !records.has(n));
+  for (const n of orphans) {
+    const name = `${n.slice('.last-'.length)}.md`;
+    if (existsSync(join(dirname(indexPath), name))) problems.push(`${name} was a linked file (${rel}/${n}) and no section names it now, so owner lines in it would be lost: build once more with its "file" key, then delete ${name}; or move its owner lines into the items and delete ${name}`);
+  }
   // A built item leaves only through done, whose entry keeps its id taken (W22); split's <kind>-<n> ids may be renamed.
-  const files = new Set(items.map((i) => `${rel}/${i.file}`));
+  const present = new Set(items.map((i) => `${rel}/${i.file}`));
   const doneText = [doneFile(indexPath)].filter(existsSync).map((f) => readFileSync(f, 'utf8')).join('');
   const made = new RegExp(`^(${config.sections.map((sct) => sct.kind).join('|')})-\\d+$`);
-  const lost = (last ?? []).filter((l) => BUILT.test(l)).map((l) => LINK.exec(l)).filter(([, , id, f]) => f === `${rel}/${id}.md` && !files.has(f) && !made.test(id) && !ownEntry(id, rel).test(doneText));
+  const lost = files.flatMap((f) => f.lastLines ?? []).filter((l) => BUILT.test(l)).map((l) => LINK.exec(l)).filter(([, , id, f]) => f === `${rel}/${id}.md` && !present.has(f) && !made.test(id) && !ownEntry(id, rel).test(doneText));
   problems.push(...lost.map((m) => `${m[3]} deleted by hand: put it back, then move it with done`));
   if (problems.length) throw new Error(`nothing written:\n${problems.join('\n')}`);
   // check (write false): owner edits not yet in their items need a build, even when the index looks current.
@@ -409,28 +484,47 @@ export function build(indexPath, { write = true } = {}) {
   for (const [target, edit] of edits) {
     const item = items.find((i) => `${rel}/${i.file}` === target);
     const header = edit.status ? { ...item.header, status: edit.status === 'done' ? 'done' : undefined } : item.header;
-    const quote = asOwnerQuote(edit.lines);
-    const trimmed = item.body.replace(/\n*$/, '');
-    const applied = quote.length && trimmed.endsWith(quote.join('\n'));
-    const body = quote.length && !applied ? `${trimmed}\n\n${quote.join('\n')}\n` : item.body;
+    let body = item.body;
+    for (const lines of edit.blocks) {
+      const quote = asOwnerQuote(lines);
+      const trimmed = body.replace(/\n*$/, '');
+      const applied = quote.length && trimmed.endsWith(quote.join('\n'));
+      if (quote.length && !applied) body = `${trimmed}\n\n${quote.join('\n')}\n`;
+    }
     writes.push({ file: item.file, text: formatItem(header, body) });
   }
   if (write) for (const w of writes) writeFileSync(join(dir, w.file), w.text);
   if (write) items = loadItems(dir);
-  const region = buildIndex(items, config, rel);
-  const out = [...parts.before, START, ...region, END, ...parts.after].join('\n');
-  if (write) {
-    if (out !== text) writeFileSync(indexPath, out);
-    writeFileSync(join(dir, LAST), `${region.join('\n')}\n`);
+  // Each file, then at once its record: a stop between two files leaves the next one's edits to read again (applied once).
+  for (const f of files) {
+    const region = buildIndex(items, f.config, rel);
+    f.out = [...f.parts.before, START, ...region, END, ...f.parts.after].join('\n');
+    if (write) {
+      if (f.out !== f.text) writeFileSync(f.path, f.out);
+      writeFileSync(join(dir, f.last), `${region.join('\n')}\n`);
+      testHooks.afterFile?.(f.name);
+    }
   }
-  return out;
+  // Records of linked files gone and no longer configured: dropped only after this clean build.
+  if (write) for (const n of orphans) unlinkSync(join(dir, n));
+  return files;
+}
+
+/** Test seams only (none set in normal runs): afterFile(name) after each output file; beforeTakeover() under the takeover lock. */
+export const testHooks = {};
+
+/** Moves owner edits into the items and rebuilds the index and its linked files; returns the index's text. */
+export function build(indexPath, { write = true } = {}) {
+  return write ? withLock(indexPath, () => run(indexPath, true)[0].out) : run(indexPath, false)[0].out;
 }
 
 export function check(indexPath) {
   const dir = itemsDir(indexPath);
   let config;
+  let files;
   try {
     config = loadConfig(dir);
+    files = outputFiles(indexPath, config);
   } catch (err) {
     return [err.message];
   }
@@ -440,28 +534,124 @@ export function check(indexPath) {
     const n = item.error ? 0 : lineCount(item.text);
     if (n > ITEM_MAX_LINES) problems.push(`${item.file}: ${n} lines, over ${ITEM_MAX_LINES} (split it, or move detail not needed to decide word for word to detail/; never cut)`);
   }
-  const text = readFileSync(indexPath, 'utf8');
-  // The whole file counts, work log included (counting only the markers' lines would loosen it).
-  const n = lineCount(text);
-  if (n > INDEX_MAX_LINES) problems.push(`${basename(indexPath)}: ${n} lines, over ${INDEX_MAX_LINES} (move done items out with done, or the work log word for word to a linked file; never cut)`);
+  // The whole file counts, work log included (counting only the markers' lines would loosen it); a linked file the same.
+  for (const f of files.filter((x) => !x.linked || existsSync(x.path))) {
+    const n = lineCount(readFileSync(f.path, 'utf8'));
+    if (n > INDEX_MAX_LINES) problems.push(`${f.name}: ${n} lines, over ${INDEX_MAX_LINES} (move done items out with done, or the work log word for word to a linked file; never cut)`);
+  }
   try {
-    if (build(indexPath, { write: false }) !== text) problems.push(`${basename(indexPath)}: stale, or owner text waits in it: run build`);
+    for (const f of run(indexPath, false)) {
+      if (f.text === null) problems.push(`${f.name}: missing: run build`);
+      else if (f.out !== f.text) problems.push(`${f.name}: stale, or owner text waits in it: run build`);
+    }
   } catch (err) {
     if (!/^fix the items first/.test(err.message)) problems.push(err.message);
   }
   return problems;
 }
 
+// ---- the lock (W39): one writing run at a time per items folder ----
+
+export const LOCK = '.lock';
+export const LOCK_WAIT_ENV = 'ACTIONS_INDEX_LOCK_WAIT_MS';
+const LOCK_WAIT_DEFAULT = 60e3;
+// No run takes two minutes (done takes under a second): an older lock was left by a stopped run. Fixed,
+// above the default wait, so a lock present at the start gives the "waited" error with default settings.
+const STALE = 120e3;
+const TAKEOVER_STALE = 60e3; // the takeover lock is held for a few file operations only
+const POLL = 50;
+const held = new Set(); // locks this process holds: done builds inside its own lock
+
+export function lockWait(env = process.env) {
+  const v = env[LOCK_WAIT_ENV];
+  if (v === undefined || v === '') return LOCK_WAIT_DEFAULT;
+  if (!/^\d+$/.test(v)) throw new Error(`${LOCK_WAIT_ENV} must be a whole number of milliseconds, not "${v}"`);
+  return Number(v);
+}
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Deletes the stale lock seen as `st`, one takeover at a time (`.lock.takeover`, created exclusively):
+ * under it the lock is looked at again and deleted only if it is still that file (inode and mtime),
+ * so a lock another run took meanwhile is never deleted. False when another takeover runs.
+ */
+function takeOver(lock, st, mine) {
+  const guard = `${lock}.takeover`;
+  try {
+    writeFileSync(guard, mine, { flag: 'wx' });
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    const g = statSync(guard, { throwIfNoEntry: false }); // left by a run stopped mid-takeover: removed, then retried
+    if (g && Date.now() - g.mtimeMs > TAKEOVER_STALE) try { unlinkSync(guard); } catch { /* gone */ }
+    return false;
+  }
+  try {
+    testHooks.beforeTakeover?.();
+    const now = statSync(lock, { throwIfNoEntry: false });
+    if (now && now.ino === st.ino && now.mtimeMs === st.mtimeMs) unlinkSync(lock);
+    return true;
+  } finally {
+    try { if (readFileSync(guard, 'utf8') === mine) unlinkSync(guard); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Runs fn holding `actions/.lock` (the pid inside). A held lock is waited for up to the wait limit,
+ * then: nothing written. A lock over two minutes old is taken over once (takeOver).
+ */
+export function withLock(indexPath, fn) {
+  const dir = itemsDir(indexPath);
+  const lock = resolve(dir, LOCK);
+  if (held.has(lock)) return fn();
+  const wait = lockWait();
+  const mine = `${process.pid}\n`;
+  const start = Date.now();
+  let tookOver = false;
+  for (;;) {
+    try {
+      writeFileSync(lock, mine, { flag: 'wx' });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const st = statSync(lock, { throwIfNoEntry: false });
+    if (!st) continue; // released just now: try again
+    if (!tookOver && Date.now() - st.mtimeMs > STALE && takeOver(lock, st, mine)) {
+      tookOver = true;
+      continue;
+    }
+    const left = wait - (Date.now() - start);
+    if (left <= 0) {
+      let pid = '';
+      try { pid = readFileSync(lock, 'utf8').trim(); } catch { /* released just now */ }
+      throw new Error(`nothing written: another run holds ${basename(dir)}/${LOCK}${pid ? ` (pid ${pid})` : ''}, waited ${wait / 1000} s: rerun when it ends (a lock over ${STALE / 1000} s old, left by a stopped run, is taken over)`);
+    }
+    sleep(Math.min(POLL, left));
+  }
+  held.add(lock);
+  try {
+    return fn();
+  } finally { // release only our own lock, and never hide the outcome
+    held.delete(lock);
+    try { if (readFileSync(lock, 'utf8') === mine) unlinkSync(lock); } catch { /* already gone */ }
+  }
+}
+
 /** A new item file, created exclusively, so two sessions never write the same id. */
 export function newItem(indexPath, kind, prefix, title, today = localDate()) {
+  return withLock(indexPath, () => newUnlocked(indexPath, kind, prefix, title, today));
+}
+
+function newUnlocked(indexPath, kind, prefix, title, today) {
   const dir = itemsDir(indexPath);
   const config = loadConfig(dir);
   if (!config.sections.some((sct) => sct.kind === kind)) throw new Error(`kind "${kind}" is not a section in _config.json`);
   if (!/^[A-Za-z][A-Za-z-]*$/.test(prefix)) throw new Error(`bad prefix: ${prefix}`);
   // split's <kind>-<n> ids may leave without done (build's guard lets them go), so new never makes one.
   if (config.sections.some((sct) => prefix === `${sct.kind}-`)) throw new Error(`prefix "${prefix}" gives split's <kind>-<n> ids, which build lets go when deleted: pick another`);
-  // Ids leave with their items: count those in the index, its done file and detail/, so none is reused.
-  const texts = [indexPath, doneFile(indexPath)].filter(existsSync).map((f) => readFileSync(f, 'utf8'));
+  // Ids leave with their items: count those in the index (and its linked files), its done file and detail/, so none is reused.
+  const texts = [indexPath, doneFile(indexPath), ...outputFiles(indexPath, config).slice(1).map((f) => f.path)].filter(existsSync).map((f) => readFileSync(f, 'utf8'));
   const kept = existsSync(join(dir, 'detail')) ? readdirSync(join(dir, 'detail')).map((f) => f.replace(/\.md$/, '')) : [];
   const ids = [...loadItems(dir).map((i) => i.header?.id ?? ''), ...kept, ...texts.flatMap((t) => t.match(new RegExp(`\\b${prefix}\\d+\\b`, 'g')) ?? [])];
   const nums = ids.map((id) => new RegExp(`^${prefix}(\\d+)$`).exec(id)).filter(Boolean).map((m) => Number(m[1]));
@@ -495,19 +685,11 @@ export function doneItem(indexPath, id, text, { today = localDate(), after = () 
   const dir = itemsDir(indexPath);
   const rel = basename(dir);
   const path = join(dir, `${id}.md`);
-  const lock = join(dir, '.lock');
   const entryText = text.replace(/\s+/g, ' ').trim();
   if (!ID.test(id)) throw new Error(`bad id: ${id}`);
   if (!entryText) throw new Error('the done entry needs a text: what was done or decided');
-  if (!existsSync(path)) throw new Error(`no item file ${rel}/${id}.md (if a done run stopped after deleting it, run build)`);
-  for (let n = 0; ; n += 1) { // a lock over a minute old was left by a stopped run (done takes under a second): taken over once
-    try { writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' }); break; } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      if (n || Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? 0) < 60e3) throw new Error(`nothing written: another done runs (${rel}/.lock): wait a minute, then rerun`);
-      rmSync(lock, { force: true });
-    }
-  }
-  try {
+  return withLock(indexPath, () => { // its builds run inside this lock (withLock is re-entrant)
+    if (!existsSync(path)) throw new Error(`no item file ${rel}/${id}.md (if a done run stopped after deleting it, run build)`);
     const before = readFileSync(path, 'utf8');
     const { header } = parseItem(before);
     const heading = loadConfig(dir).doneHeadings?.[header.kind];
@@ -553,7 +735,7 @@ export function doneItem(indexPath, id, text, { today = localDate(), after = () 
       writeWhole(done, lines.join('\n'));
     }
     after(2);
-    // Another session's build may have brought an owner reply in since (0): deleting would lose it.
+    // An owner edit in the item file itself (it takes no lock) may have come in since (0): deleting would lose it.
     if (readFileSync(path, 'utf8') !== itemText) { // and its entry, written before the reply was read, is taken back
       if (!kept && readFileSync(done, 'utf8') === lines.join('\n')) writeWhole(done, doneText);
       throw new Error(`nothing deleted: ${rel}/${id}.md changed during done: rerun done`);
@@ -563,9 +745,7 @@ export function doneItem(indexPath, id, text, { today = localDate(), after = () 
     after(3);
     build(indexPath);
     return kept ? `kept the existing entry: ${kept}` : `${entry}${earlier ? `\nkept the earlier entry: ${earlier}` : ''}`;
-  } finally { // release only our own lock, and never hide the outcome
-    try { if (readFileSync(lock, 'utf8') === `${process.pid}\n`) unlinkSync(lock); } catch { /* already gone */ }
-  }
+  });
 }
 
 export function localDate(d = new Date()) {
@@ -763,10 +943,25 @@ export function parseWhole(text, today) {
 }
 
 export function split(indexPath, today = localDate()) {
-  const text = readFileSync(indexPath, 'utf8');
-  if (text.includes('<!-- actions-index:start')) throw new Error('already an index: nothing to split');
   const dir = itemsDir(indexPath);
-  if (existsSync(dir) && readdirSync(dir).length) throw new Error(`${dir} is not empty`);
+  const ready = () => { // checked before the folder is made, and again under the lock
+    const text = readFileSync(indexPath, 'utf8');
+    if (text.includes('<!-- actions-index:start')) throw new Error('already an index: nothing to split');
+    if (existsSync(dir) && readdirSync(dir).some((f) => !f.startsWith(LOCK))) throw new Error(`${dir} is not empty`);
+    return text;
+  };
+  ready();
+  const made = mkdirSync(dir, { recursive: true }) !== undefined; // undefined: it was there already
+  try {
+    return withLock(indexPath, () => splitUnlocked(indexPath, ready(), today));
+  } catch (err) { // a refusal leaves no folder this run made (rmdir removes only an empty one)
+    if (made) try { rmdirSync(dir); } catch { /* not empty: kept */ }
+    throw err;
+  }
+}
+
+function splitUnlocked(indexPath, text, today) {
+  const dir = itemsDir(indexPath);
   const { before, after, items, config, made } = parseWhole(text, today);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, '_config.json'), `${JSON.stringify(config, null, 2)}\n`);

@@ -95,7 +95,12 @@ session loads it only when it does agent work. It holds:
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
 runs `build`, then reads it, at the start of every session (an answer in an item is marked only by a
-build) and updates it after every piece of work. The shared setup has its own file (below).
+build) and updates it after every piece of work. The shared setup has its own file (below). A second
+session in the same repo works in its own git worktree (`git worktree add`), so the two never clash on
+git's own `index.lock`; the index commands that write (`build`, `new`, `done`, `split`) run one at a
+time through `actions/.lock` and wait up to a minute for it (`check` takes none). The lock is per
+folder, and a project keeps `private/` as a submodule, so each worktree has its own copy: `build`, `new`
+and `done` always run on the main checkout's actions file (its absolute path), never a worktree's copy.
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
   app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item
@@ -127,7 +132,11 @@ build) and updates it after every piece of work. The shared setup has its own fi
   Claude's last reply in it (a line starting `Claude (<date>):`), so Claude answers in the item
   with such a line, or moves the item to the done file. A new item: `new <index> <kind> <prefix>
   "<title>"` creates the file with the next free id, exclusively, so two sessions never write the
-  same file. `build <index>` rebuilds; `check <index>` fails on a stale index or owner edits waiting
+  same file. A section with `"file": "<name>.md"` in `_config.json` is built into that file beside the
+  index (same markers and lines; the owner answers there the same way; its last build in
+  `actions/.last-<name>`), and the index keeps only its heading and one line linking it with its item
+  count; `check` holds that file to the same 200 lines. With its key removed, the build stops while
+  the file is still there (build once more with the key, then delete the file). `build <index>` rebuilds; `check <index>` fails on a stale index or owner edits waiting
   in it, a bad header, a file not named `<id>.md`, a duplicate id, an item over 40 lines or an index
   over 200 (the whole file: the work log may live in a linked file), so neither grows back
   unnoticed; detail too long for an item goes word for word in `actions/detail/` (not indexed, not
@@ -151,9 +160,9 @@ build) and updates it after every piece of work. The shared setup has its own fi
   file, then copies the tests (they move one item of each kind through them). `done` stops before moving anything while owner edits wait in the item (written
   there, or brought in from the index by its first build: a reply, or an untick, which leaves a
   `> owner:` line in the item; a tick is no stop), while
-  another `done` runs (a lock under a minute old; an older one, left by a stopped run, is taken
+  another run holds the lock past the wait (a lock over two minutes old, left by a stopped run, is taken
   over) or when the kind has no done heading (add it first); and it deletes nothing if the item
-  changed after it was copied (another session's build; its entry is taken back): rerun. A stop before the file is deleted leaves the item in
+  changed after it was copied (an edit in the item file itself; its entry is taken back): rerun. A stop before the file is deleted leaves the item in
   both places and a rerun finishes, keeping its entry if the text is the same; after a stop past the delete, run build. An earlier entry (a
   rerun with another text, a reopened item, the owner's wording) is kept below the new one. A build stops when a built item line's file is gone and the
   done file holds no entry from `done` for it (deleted by hand, its id would be free again); an id

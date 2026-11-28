@@ -46,7 +46,9 @@ reader, with a recommendation), D. comments to know, E. new ideas, F. work log s
 - Update it after every piece of work: a new item is a new file (`node ops/actions-index.mjs new
   private/ops/actions.md <kind> <prefix> "<title>"`), a change is made in its file, an answer to the
   owner is a line starting `Claude (<date>):` in the item; then `build`, and `check` before
-  committing (it fails on a stale index or an item over 40 lines). Never edit between the markers.
+  committing (it fails on a stale index or an item over 40 lines). Never edit between the markers. A
+  session in its own git worktree runs `build`, `new` and `done` on the main checkout's
+  `private/ops/actions.md` (its absolute path), never the worktree's copy: each copy has its own lock.
 - It holds only open items: what the owner marks `[x]`, settled decisions, read comments and
   answered ideas move to `private/ops/actions-done.md`, newest first, with
   `node ops/actions-index.mjs done private/ops/actions.md <id> "<entry text>"`: an entry
