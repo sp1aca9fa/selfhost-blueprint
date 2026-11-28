@@ -103,10 +103,19 @@ A trailer anywhere else is not read, so it counts as missing and fails loudly. `
 
 ### The rules
 
-- **Floor by path**, from `git diff-tree -r --no-renames --root`, so moving a trust file elsewhere
-  still counts its old path. Gitlinks are left out first. Floor 2: a file matches a `tier2` pattern
-  and no `tier0` pattern, or is added and matches `tier2New`. Floor 0: every file matches `tier0`.
-  Otherwise floor 1.
+- **Floor by path**, from each commit's changed files, counted as `/build` section 1 counts them
+  (commits only, never the working tree): `git diff-tree -r --no-renames --root
+  --ignore-submodules=none`, so a move counts its old path as deleted and its new one as added. A
+  submodule bump counts the submodule's own changed files, each prefixed with its path
+  (`private/core/x.ts`); a new submodule's files are added, a removed one's deleted. Floor 2: a file
+  matches a `tier2` pattern and no `tier0` pattern, or is added and matches `tier2New`. Floor 0:
+  every file matches `tier0`. Otherwise floor 1.
+- **A submodule whose files cannot be read fails**: `submodule not fetched: <path>` when no repo
+  holds it or git refuses to open it (`safe.directory`), `submodule ids not found: <path>` when one
+  does without the commits. By hand, check it out and run again. Only in CI does a path listed in
+  `notFetched` and not fetched pass, with a notice; ids not found still fail. `not fetched N` counts
+  every submodule not read, listed or not. A submodule inside a submodule is not read: it counts as
+  not fetched, at its full path.
 - **Each commit with floor 1 or more** needs `Ship-Task` and a `Ship-Tier` at or above the floor. A
   lower claim needs `Ship-Tier-Why: <reason>` and prints a notice: paths cannot see a comment-only
   change or a rename, which are Tier 0.
@@ -133,7 +142,7 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 | Older than the check | Not checked. The boundary is the oldest commit that added `ops/process-check.json`, itself excluded, so re-adding it cannot move the start forward. |
 | No config at `after` | No workflow there either: pass. Workflow still there: fail. |
 | Merge commit | Not checked and counted; its parents are checked. Limit: conflict edits inside a merge are unseen. |
-| Gitlink-only bump | No trailers needed; any present are checked. A mixed commit is judged on its other files. |
+| Submodule bump | Judged by the files it changed inside. In CI, listed in `notFetched` and not fetched: no trailers needed (`exempt (gitlink)`), any present are checked. A mixed commit is judged on its other files. |
 | Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths. |
 | Owner commit | No automatic exemption. `Ship-Owner: <why>` passes with a notice and joins no task. Otherwise a red run, and the next session reviews the change. An absent attribution line is not the signal: if the harness ever stopped adding it, every commit would pass silently. |
 | Revert | No exemption: it is a change like any other. |
@@ -142,8 +151,9 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 | A shallow clone | Fail, `range unknown`: its boundary would be wrong. The workflow uses `fetch-depth: 0`. |
 
 Every run prints what it counted, for example `pass: checked 2, older 0, exempt 1 (gitlink), exempt
-0 (tier 0), owner 0, merges 0 not checked`, so a check that read an empty range shows it. It prints
-shas, fixed texts, validated slugs and config names, never commit text.
+0 (tier 0), owner 0, merges 0 not checked, not fetched 1`, so a check that read an empty range shows
+it. It prints shas, fixed texts, validated slugs, config names and plain paths (others read `(path
+not shown)`), never commit text or a `notFetched` reason.
 
 ### By hand
 
@@ -151,10 +161,10 @@ shas, fixed texts, validated slugs and config names, never commit text.
 - `node ops/process-check.mjs --audit --reviewed <ledger folder>/process-reviewed.txt` (not in the
   workflow, no CI effect) reads boundary..HEAD and prints tasks never closed, the commits that fail a
   rule with no task to close (`unclaimed 2: <sha> <sha>`), those not in the file (`unreviewed 1:
-  <sha>`), and counts: `audit: tasks 12, open 1, unclaimed 2, unreviewed 1, why 3, owner 1`. A task
-  that closed in a later push is not open. An unclaimed commit stays listed, since it cannot be closed
-  without a history rewrite. The setup review reads it, because a task closed in no push, or a commit
-  with no trailers, is otherwise flagged by nothing after its one red run.
+  <sha>`), and counts: `audit: tasks 12, open 1, unclaimed 2, unreviewed 1, why 3, owner 1, not
+  fetched 0`. A task that closed in a later push is not open. An unclaimed commit stays listed, since
+  it cannot be closed without a history rewrite. The setup review reads it, because a task closed in
+  no push, or a commit with no trailers, is otherwise flagged by nothing after its one red run.
 - `process-reviewed.txt` holds one sha per line, any length from 7. A session adds a sha only after
   looking at that commit. Only `unreviewed` above 0 is open. A missing file lists nothing, so every
   unclaimed commit counts; a line that is not a sha fails the audit. It is a list of shas rather than
@@ -164,14 +174,27 @@ shas, fixed texts, validated slugs and config names, never commit text.
 
 ### The config
 
-`ops/process-check.json` holds `tier2`, `tier2New`, `tier0`, `reviews` and `profileBullets`. Patterns
-are anchored at the repo root: `*` and `?` stay inside one folder, a `**` segment spans folders, and a
-trailing `/` means everything under that folder. Other glob syntax is refused, since it would
-silently match nothing. A config the script cannot use fails the run.
+`ops/process-check.json` holds `tier2`, `tier2New`, `tier0`, `reviews`, `profileBullets` and, when
+needed, `notFetched`. Patterns are anchored at the repo root: `*` and `?` stay inside one folder, a
+`**` segment spans folders, and a trailing `/` means everything under that folder. Other glob syntax
+is refused, since it would silently match nothing. A config the script cannot use fails the run.
+
+`notFetched` maps each submodule path CI cannot fetch to the reason (exact paths, never patterns).
+It is honored only in CI (`GITHUB_ACTIONS=true`): by hand, where the submodule can be checked out, a
+listed path not read fails like any other. A trust path inside a submodule goes in `tier2` with its
+prefix (`private/core/`): it is enforced where the submodule is checked out, by hand or in `/build`
+step 8, and in CI it is the notice. The submodule's notes, written every session, go in `tier0` by
+kind (`private/ops/*.csv`, `private/ops/process-reviewed.txt`, `private/ops/actions/`,
+`private/ops/drills/`), or every pointer commit would need trailers. Never a folder that holds
+scripts (`private/ops/` itself): a `tier0` pattern hides any script under it. A project already
+running the check pushes these entries, with its own submodule path, and the `docs/agents.md`
+trust-territory bullet naming the prefixed `tier2` patterns, in the same push, before the new
+script: the script first would make every push with a bump red. Its first `--audit` then lists the
+past pointer commits: review each into `process-reviewed.txt`.
 
 It must agree with the trust-territory Paths list in `docs/agents.md`, and a test in the process job
 checks both ways. Each bullet, whitespace normalized, needs a `profileBullets` entry with its
-`patterns`, a `reason` (for example, a private folder CI cannot see), or both. So a bullet with no
+`patterns`, a `reason` (such as a bullet that names a rule, not files), or both. So a bullet with no
 backticks is covered and a reworded bullet forces a look. Each `tier2` and `tier2New` pattern must
 belong to a bullet, and each pattern a bullet names must be enforced. The template's config matches
 the template's placeholder bullets, so filling in the profile means updating the config.
@@ -238,8 +261,9 @@ after the revert: the revert itself goes in under the installed filter.
 - A push that edits `process.yml` or the script runs its own edited version, and GitHub reads the
   workflow from the pushed commit. Only the config is also judged by its earlier version. Both files
   are on the Paths list, so such an edit is Tier 2 by path, and a person reads that diff.
-- CI cannot see a private submodule's contents, so private code is unverified. A bump shows only as
-  a gitlink.
+- CI does not fetch the private submodule, so its code is unverified there: a listed path passes
+  only in CI, as the notice and `not fetched 1`. Its files are judged by hand, where it is checked
+  out and one not read fails.
 - Reviewers that depend on whether a change is visible (UX, trust) are not required: "visible" is not
   a path.
 - Deleting the workflow silences the check, and nothing inside it can detect that. The Paths list

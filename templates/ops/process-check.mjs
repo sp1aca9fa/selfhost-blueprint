@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Process check: do the commits of a push carry the trailers their changed files require?
-// It catches a forgotten review, not a false claim. Rules, reasons and limits: docs/ci.md,
-// "Process check". No dependencies: CI runs it from a bare checkout.
+// It catches a forgotten review, not a false claim. Changed files are counted as `/build` section 1
+// counts them, per commit. Rules, reasons and limits: docs/ci.md, "Process check". No dependencies:
+// CI runs it from a bare checkout.
 //
 //   node ops/process-check.mjs <before> [<after>]   check before..after (after: HEAD by default)
 //   node ops/process-check.mjs --audit [<after>] [--reviewed <file>]
@@ -11,10 +12,11 @@
 //
 // Exit 0: pass, or an audit. Exit 1: a rule failed, or the range cannot be trusted. Exit 2: usage.
 //
-// It prints shas, fixed texts, validated slugs and config names, never commit text: a message is
-// free text, and CI logs read some lines as commands.
+// It prints shas, fixed texts, validated slugs, config names and plain paths, never commit text or
+// another path: free text, and CI logs read some lines as commands.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const CONFIG_PATH = 'ops/process-check.json';
@@ -24,8 +26,16 @@ const GITLINK_MODE = '160000';
 const ABSENT_MODE = '000000';
 const SLUG = /^[a-z0-9-]+$/;
 const ALL_ZEROS = /^(0{40}|0{64})$/;
+// A path is printed only in this form: it is free text, and CI logs read some lines as commands.
+const shown = (path) => (/^[A-Za-z0-9._/-]+$/.test(path) ? path : '(path not shown)');
 // Trailers that ask to be checked, on a commit of any floor. Ship-Owner is handled apart.
 const TASK_TRAILERS = ['Ship-Task', 'Ship-Tier', 'Ship-Tier-Why', 'Ship-Reviews'];
+const UNREAD_HINT = [
+  'By hand: check the submodule out (or git refuses to open it: safe.directory) and run again.',
+  'In CI: list it in notFetched in the config (docs/ci.md, "Process check").',
+];
+// A relative path with no empty, `.` or `..` segment.
+const tidyPath = (path) => path.split('/').every((segment) => !['', '.', '..'].includes(segment));
 
 /**
  * Patterns are anchored at the repo root. `*` and `?` stay inside one folder, a `**` segment spans
@@ -84,8 +94,21 @@ export function parseConfig(text) {
     }
   }
   if (!isObject(config.profileBullets)) throw new Error('profileBullets must be an object');
+  // Submodules CI cannot fetch, path to reason. Exact paths, never patterns: a key that matches
+  // nothing leaves the real path unlisted, which fails loudly. Absent: none listed; null throws.
+  const notFetched = config.notFetched === undefined ? {} : config.notFetched;
+  const plainPath = (path) => !/[*?[\]{}!\\]/.test(path) && tidyPath(path);
+  if (
+    !isObject(notFetched) ||
+    !Object.entries(notFetched).every(
+      ([path, reason]) => plainPath(path) && typeof reason === 'string' && reason.trim() !== '',
+    )
+  ) {
+    throw new Error('notFetched must map submodule paths to reasons');
+  }
   return {
     ...config,
+    notFetched,
     matchers: {
       tier2: config.tier2.map(globToRegExp),
       tier2New: config.tier2New.map(globToRegExp),
@@ -120,7 +143,7 @@ export function parseTrailers(message) {
   return trailers;
 }
 
-/** A gitlink on both sides of the change. A file replaced by a gitlink is judged as a file. */
+/** A gitlink on one side, a gitlink or nothing on the other. A file replaced by one is a file. */
 function isGitlink(file) {
   const gitlinkOrAbsent = (mode) => mode === GITLINK_MODE || mode === ABSENT_MODE;
   return (
@@ -133,9 +156,9 @@ function isGitlink(file) {
 const matchesAny = (matchers, path) => matchers.some((re) => re.test(path));
 
 /**
- * The lowest tier the paths allow. Gitlinks are left out, so a mixed commit is judged on its other
- * files. 2: a file matches tier2 and not tier0, or is added and matches tier2New. 0: every file
- * matches tier0 (an empty commit too). Otherwise 1.
+ * The lowest tier the paths allow. Gitlinks are left out: `readCommit` has replaced each by its
+ * submodule's files, or listed it as unseen. 2: a file matches tier2 and not tier0, or is added and
+ * matches tier2New. 0: every file matches tier0 (an empty commit too). Otherwise 1.
  */
 export function floorOf(files, matchers) {
   const judged = files.filter((file) => !isGitlink(file));
@@ -151,10 +174,10 @@ export function floorOf(files, matchers) {
  * or above the floor; a lower claim needs Ship-Tier-Why. A commit of floor 0 needs nothing, but any
  * trailer it carries is checked. Ship-Owner passes with a notice and joins no task.
  */
-export function judgeCommits(commits, config) {
+export function judgeCommits(commits, config, { ci = false } = {}) {
   const failures = [];
   const notices = [];
-  const counts = { checked: 0, gitlink: 0, tier0: 0, owner: 0, why: 0 };
+  const counts = { checked: 0, gitlink: 0, tier0: 0, owner: 0, why: 0, notFetched: 0 };
   const tasks = new Map();
 
   for (const commit of commits) {
@@ -168,9 +191,19 @@ export function judgeCommits(commits, config) {
       continue;
     }
 
+    // A submodule whose files were not read could hold a trust path. Only in CI does a path the
+    // config lists as one CI cannot fetch pass, with a notice that never prints the config's
+    // reason. By hand it fails, listed or not: there it can be checked out.
+    for (const { path, why } of commit.unseen) {
+      counts.notFetched += 1;
+      if (ci && why === 'not fetched' && Object.hasOwn(config.notFetched, path)) {
+        notices.push(`notice ${short} ${shown(path)}: submodule not fetched, files not counted`);
+      } else failures.push(`${short} submodule ${why}: ${shown(path)}`);
+    }
+
     const floor = floorOf(commit.files, config.matchers);
     if (floor === 0 && !TASK_TRAILERS.some((key) => values(key).length > 0)) {
-      const gitlinkOnly = commit.files.length > 0 && commit.files.every(isGitlink);
+      const gitlinkOnly = commit.files.length === 0 && commit.unseen.length > 0;
       counts[gitlinkOnly ? 'gitlink' : 'tier0'] += 1;
       continue;
     }
@@ -285,9 +318,10 @@ export function agreementProblems(config, profile) {
   return problems;
 }
 
-function makeGit(cwd) {
+function makeGit(cwd, { env, pre = [] } = {}) {
+  const options = { cwd, env, encoding: 'utf8', maxBuffer: 2 ** 28 };
   return (args, { allowFail = false } = {}) => {
-    const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 2 ** 28 });
+    const result = spawnSync('git', [...pre, ...args], options);
     if (result.error) throw new Error(`git ${args[0]} could not run`);
     if (result.status !== 0) {
       if (allowFail) return null;
@@ -329,25 +363,132 @@ const revList = (git, args) =>
     .split('\n')
     .filter(Boolean);
 
-function readCommit(git, sha) {
+/** Raw `-z` diff-tree output, one entry per path: with no rename detection, a move is two. */
+function parseRaw(raw) {
+  const parts = raw.split('\0');
+  const files = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const match = /^:(\d{6}) (\d{6}) (\S+) (\S+) ([A-Z])/.exec(parts[i]);
+    if (!match) throw new Error('git diff-tree gave an unreadable answer');
+    const [, oldMode, newMode, oldId, newId, status] = match;
+    files.push({ oldMode, newMode, oldId, newId, status, path: parts[i + 1] });
+  }
+  return files;
+}
+
+/** The names `.gitmodules` gives the submodule at `path` at any of `revs`, and each one's paths. */
+function submoduleNames(git, revs, path) {
+  const entries = [];
+  for (const rev of revs) {
+    const args = ['config', '-z', '--blob', `${rev}:.gitmodules`, '--get-regexp'];
+    const out = git([...args, '^submodule\\..*\\.path$'], { allowFail: true }) ?? '';
+    for (const entry of out.split('\0')) {
+      const [, name, value] = /^submodule\.(.+)\.path\n(.*)$/s.exec(entry) ?? [];
+      // Git refuses a `..` segment too: it would reach outside the modules folder.
+      const safe = name && !name.startsWith('/') && !name.split(/[/\\]/).includes('..');
+      if (safe && tidyPath(value)) entries.push({ name, value });
+    }
+  }
+  const names = new Set(entries.filter(({ value }) => value === path).map(({ name }) => name));
+  // Moved: its folder can be at the other path its name has (git mv of one with its own .git).
+  const paths = new Set([path, ...entries.filter((e) => names.has(e.name)).map((e) => e.value)]);
+  return { names: [...names], paths: [...paths] };
+}
+
+/**
+ * Reads a gitlink change as its submodule's own changed files, prefixed with its path. Commit ids
+ * are content addressed, so any repo holding both ids gives the same diff; the first found wins.
+ * No repo: `not fetched`. A repo, but none with the ids: `ids not found`.
+ */
+function submoduleReader(git) {
+  // As git does entering a submodule: drop what points a command at one repo (a hook's GIT_DIR).
+  const local = new Set(git(['rev-parse', '--local-env-vars']).split('\n'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !local.has(key)));
+  // A partial clone never fetches a missing id (git 2.45.1, 2.43.4 and other May 2024 maintenance
+  // releases, or distro backports).
+  env.GIT_NO_LAZY_FETCH = '1';
+  const top = git(['rev-parse', '--show-toplevel']).trim();
+  const commonDir = resolve(top, git(['rev-parse', '--git-common-dir']).trim());
+  const worktrees = git(['worktree', 'list', '--porcelain', '-z'], { allowFail: true }) ?? '';
+  const main = /^worktree (.+)$/s.exec(worktrees.split('\0')[0])?.[1] ?? null;
+  // A folder that is its own repo's top: in an empty, uninitialized one git finds the parent.
+  const checkout = (dir) => {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return null;
+    const sub = makeGit(dir, { env });
+    const found = sub(['rev-parse', '--show-toplevel'], { allowFail: true });
+    return found !== null && found.trim() === realpathSync(dir) ? sub : null;
+  };
+  // A git dir alone. A removed submodule's config names a work tree that is gone.
+  const store = (dir) => {
+    if (!existsSync(dir)) return null;
+    const sub = makeGit(top, { env, pre: [`--git-dir=${dir}`, `--work-tree=${dir}`] });
+    return sub(['rev-parse', '--git-dir'], { allowFail: true }) === null ? null : sub;
+  };
+  return (sha, file) => {
+    const unread = (why) => ({ files: [], unseen: [{ path: file.path, why }] });
+    const { names, paths } = submoduleNames(git, [sha, `${sha}^`], file.path);
+    const repos = [
+      ...paths.map((path) => checkout(join(top, path))),
+      ...names.flatMap((name) => [
+        store(resolve(top, git(['rev-parse', '--git-path', `modules/${name}`]).trim())),
+        store(join(commonDir, 'modules', name)),
+      ]),
+      // From a linked worktree: the main checkout's folder, for a submodule with its own .git.
+      ...paths.map((path) => (main === null ? null : checkout(join(main, path)))),
+    ].filter((repo) => repo !== null);
+    if (repos.length === 0) return unread('not fetched');
+    // A side that is not a gitlink (a file replaced by a submodule) has no commit: the empty tree.
+    const ids = [
+      file.oldMode === GITLINK_MODE ? file.oldId : null,
+      file.newMode === GITLINK_MODE ? file.newId : null,
+    ];
+    const has = (repo, id) => repo(['cat-file', '-e', `${id}^{commit}`], { allowFail: true });
+    const sub = repos.find((repo) => ids.every((id) => id === null || has(repo, id) !== null));
+    if (sub === undefined) return unread('ids not found');
+    const empty = sub(['hash-object', '-t', 'tree', '/dev/null']).trim();
+    const [from, to] = ids.map((id) => id ?? empty);
+    const files = [];
+    const unseen = [];
+    // Never hidden by a `submodule.<name>.ignore` setting, which diff-tree honors.
+    const args = ['diff-tree', '-r', '--no-renames', '--ignore-submodules=none', '-z', from, to];
+    for (const entry of parseRaw(sub(args))) {
+      const path = `${file.path}/${entry.path}`;
+      // Not read in turn: a submodule inside a submodule counts as not fetched, at its full path.
+      if (entry.oldMode === GITLINK_MODE || entry.newMode === GITLINK_MODE) {
+        unseen.push({ path, why: 'not fetched' });
+      }
+      if (!isGitlink(entry)) files.push({ ...entry, path });
+    }
+    return { files, unseen };
+  };
+}
+
+function readCommit(git, sha, readSubmodule) {
   const raw = git([
     'diff-tree',
     '-r',
     '--no-renames',
     '--root',
+    '--ignore-submodules=none',
     '--no-commit-id',
     '--raw',
     '-z',
     sha,
   ]);
-  const parts = raw.split('\0');
   const files = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const match = /^:(\d{6}) (\d{6}) \S+ \S+ ([A-Z])/.exec(parts[i]);
-    if (!match) throw new Error('git diff-tree gave an unreadable answer');
-    files.push({ oldMode: match[1], newMode: match[2], status: match[3], path: parts[i + 1] });
+  const unseen = [];
+  for (const file of parseRaw(raw)) {
+    if (file.oldMode !== GITLINK_MODE && file.newMode !== GITLINK_MODE) {
+      files.push(file);
+      continue;
+    }
+    // A typechange: the file side is judged as a file, the gitlink side by its submodule's files.
+    if (!isGitlink(file)) files.push(file);
+    const sub = readSubmodule(sha, file);
+    files.push(...sub.files);
+    unseen.push(...sub.unseen);
   }
-  return { sha, files, trailers: parseTrailers(git(['show', '-s', '--format=%B', sha])) };
+  return { sha, files, unseen, trailers: parseTrailers(git(['show', '-s', '--format=%B', sha])) };
 }
 
 // Read from the commit, not the working tree, so a dirty tree cannot change the verdict.
@@ -375,7 +516,7 @@ function isShallow(git) {
 
 const fail = (reason) => ({ status: 1, lines: [`fail: ${reason}`] });
 
-function runCheck(git, beforeArg, afterArg) {
+function runCheck(git, beforeArg, afterArg, { ci }) {
   const after = resolveCommit(git, afterArg);
   if (after === null) return fail('range unknown: after not found');
   if (isShallow(git)) return fail('range unknown: shallow clone (needs fetch-depth: 0)');
@@ -405,13 +546,16 @@ function runCheck(git, beforeArg, afterArg) {
   const all = revList(git, [after, ...exclude]);
   const scope = [after, ...exclude, `^${boundary}`];
   const inScope = revList(git, scope);
-  const commits = revList(git, ['--no-merges', ...scope]).map((sha) => readCommit(git, sha));
+  const readSubmodule = submoduleReader(git);
+  const commits = revList(git, ['--no-merges', ...scope]).map((sha) =>
+    readCommit(git, sha, readSubmodule),
+  );
 
-  const { failures, notices, counts, tasks } = judgeCommits(commits, config);
+  const { failures, notices, counts, tasks } = judgeCommits(commits, config, { ci });
   const problems = [...failures, ...tasks.flatMap((task) => taskProblems(task, config))];
   if (earlier !== null) {
     notices.push('notice this push changes the config: judged by both, a failure of either fails');
-    const old = judgeCommits(commits, earlier);
+    const old = judgeCommits(commits, earlier, { ci });
     const oldProblems = [...old.failures, ...old.tasks.flatMap((t) => taskProblems(t, earlier))];
     for (const line of oldProblems) {
       if (!problems.includes(line)) problems.push(`${line} (by the config before this push)`);
@@ -424,14 +568,18 @@ function runCheck(git, beforeArg, afterArg) {
     `exempt ${counts.tier0} (tier 0)`,
     `owner ${counts.owner}`,
     `merges ${inScope.length - commits.length} not checked`,
+    `not fetched ${counts.notFetched}`,
   ].join(', ');
   if (problems.length === 0) return { status: 0, lines: [...notices, `pass: ${summary}`] };
+  const unread = (why) => problems.some((line) => line.includes(` submodule ${why}: `));
+  const hints = unread('not fetched') ? 2 : unread('ids not found') ? 1 : 0;
   return {
     status: 1,
     lines: [
       ...notices,
       ...problems,
       `fail: ${summary}`,
+      ...UNREAD_HINT.slice(0, hints),
       'This run does not hold back a server. To fix: run the missing review, then commit under the',
       'same Ship-Task with Ship-Reviews. A commit with no Ship-Task has no task to close, and only a',
       'history rewrite could add one: review it and log it; --audit lists it as unclaimed',
@@ -463,7 +611,7 @@ function readReviewed(path) {
   return lines.filter((line) => line !== '');
 }
 
-function runAudit(git, afterArg, reviewedPath) {
+function runAudit(git, afterArg, reviewedPath, { ci }) {
   const reviewed = readReviewed(reviewedPath);
   const after = resolveCommit(git, afterArg);
   if (after === null) return fail('range unknown: after not found');
@@ -474,10 +622,11 @@ function runAudit(git, afterArg, reviewedPath) {
   const config = loadConfig(git, after);
   const boundary = findBoundary(git, after);
   if (boundary === null) return fail('range unknown: no commit added the config');
+  const readSubmodule = submoduleReader(git);
   const commits = revList(git, ['--no-merges', after, `^${boundary}`]).map((sha) =>
-    readCommit(git, sha),
+    readCommit(git, sha, readSubmodule),
   );
-  const { failures, counts, tasks } = judgeCommits(commits, config);
+  const { failures, counts, tasks } = judgeCommits(commits, config, { ci });
   const problems = tasks.map((task) => taskProblems(task, config));
   const open = problems.filter((list) => list.length > 0).length;
   // Every failure line starts with its commit's short sha. These join no task, so without this line
@@ -496,7 +645,8 @@ function runAudit(git, afterArg, reviewedPath) {
       ...listing('unclaimed', unclaimed),
       ...listing('unreviewed', unreviewed),
       `audit: tasks ${tasks.length}, open ${open}, unclaimed ${unclaimed.length}, ` +
-        `unreviewed ${unreviewed.length}, why ${counts.why}, owner ${counts.owner}`,
+        `unreviewed ${unreviewed.length}, why ${counts.why}, owner ${counts.owner}, ` +
+        `not fetched ${counts.notFetched}`,
     ],
   };
 }
@@ -518,13 +668,15 @@ function main(argv) {
     );
     return 2;
   }
+  // Read once: GitHub Actions sets it on every run, and only there is notFetched honored.
+  const ci = process.env.GITHUB_ACTIONS === 'true';
   let result;
   try {
     const top = makeGit(process.cwd())(['rev-parse', '--show-toplevel']).trim();
     const git = makeGit(top);
     result = audit
-      ? runAudit(git, args[0] ?? 'HEAD', reviewedPath)
-      : runCheck(git, args[0], args[1] ?? 'HEAD');
+      ? runAudit(git, args[0] ?? 'HEAD', reviewedPath, { ci })
+      : runCheck(git, args[0], args[1] ?? 'HEAD', { ci });
   } catch (error) {
     // Never a pass: a config it cannot use, or a git that does not answer, is a failure.
     result = fail(error.message);

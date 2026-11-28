@@ -9,7 +9,18 @@
     ".github/workflows/"
   ],
   "tier2New": [],
-  "tier0": ["docs/", "**/*.md", "**/*.test.*"],
+  "tier0": [
+    "docs/",
+    "**/*.md",
+    "**/*.test.*",
+    "private/ops/*.csv",
+    "private/ops/process-reviewed.txt",
+    "private/ops/actions/",
+    "private/ops/drills/"
+  ],
+  "notFetched": {
+    "private": "the private submodule: CI has no access to it, so it is checked by hand"
+  },
   "reviews": {
     "0": [],
     "1": ["code-reviewer-light"],

@@ -3,7 +3,15 @@
 // server (docs/ci.md). Synthetic git repos only, no network, no clock.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -30,7 +38,16 @@ const BARE_ENV = {
 const CONFIG = {
   tier2: ['packages/core/', 'ops/deploy.sh', 'ops/process-check.json', '.github/workflows/'],
   tier2New: ['apps/**/page.*'],
-  tier0: ['docs/', '**/*.md', '**/*.test.*'],
+  tier0: [
+    'docs/',
+    '**/*.md',
+    '**/*.test.*',
+    'private/ops/*.csv',
+    'private/ops/process-reviewed.txt',
+    'private/ops/actions/',
+    'private/ops/drills/',
+  ],
+  notFetched: { private: 'the private submodule: CI cannot fetch it' },
   reviews: {
     0: [],
     1: ['code-reviewer-light'],
@@ -64,11 +81,12 @@ function makeRepo(t, { config = CONFIG, seed = true } = {}) {
     GIT_COMMITTER_EMAIL: 'example@example.invalid',
     GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
   };
-  const git = (args, input) => {
-    const r = spawnSync('git', args, { cwd: dir, env, encoding: 'utf8', input });
+  const gitAt = (cwd, args, input) => {
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', input });
     assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
     return r.stdout.trim();
   };
+  const git = (args, input) => gitAt(dir, args, input);
   const write = (path, text = 'text\n') => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), text);
@@ -84,10 +102,15 @@ function makeRepo(t, { config = CONFIG, seed = true } = {}) {
     return commit(text);
   };
   commit.count = 0;
-  const run = (...args) => {
-    const r = spawnSync('node', [SCRIPT, ...args], { cwd: dir, env, encoding: 'utf8' });
+  /** From another folder, or with more variables (a hook's), when given. */
+  const runWith = ({ cwd = dir, extra = {} }, ...args) => {
+    const options = { cwd, env: { ...env, ...extra }, encoding: 'utf8' };
+    const r = spawnSync('node', [SCRIPT, ...args], options);
     return { status: r.status, out: r.stdout, err: r.stderr };
   };
+  const run = (...args) => runWith({}, ...args);
+  // As in CI: GitHub Actions sets GITHUB_ACTIONS, and only there is notFetched honored.
+  const ci = (...args) => runWith({ extra: { GITHUB_ACTIONS: 'true' } }, ...args);
 
   git(['init', '--quiet', '-b', 'main']);
   let boundary = null;
@@ -103,7 +126,7 @@ function makeRepo(t, { config = CONFIG, seed = true } = {}) {
     write('ops/process-check.json', `${JSON.stringify(config)}\n`);
     boundary = commit('Add the process check config');
   }
-  return { dir, git, write, commit, change, run, boundary };
+  return { dir, git, gitAt, write, commit, change, run, runWith, ci, boundary };
 }
 
 const short = (sha) => sha.slice(0, 12);
@@ -370,6 +393,21 @@ describe('floor by path', () => {
     fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
   });
 
+  test('a file moved into a trust path counts its new path', (t) => {
+    const repo = makeRepo(t);
+    repo.git(['mv', 'src/glue.ts', 'packages/core/glue.ts']);
+    const sha = repo.commit('Move in');
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('a file moved to a new page path counts as added', (t) => {
+    const repo = makeRepo(t);
+    mkdirSync(join(repo.dir, 'apps/web/new'), { recursive: true });
+    repo.git(['mv', 'src/glue.ts', 'apps/web/new/page.tsx']);
+    const sha = repo.commit('Move to a page');
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
   test('a deleted trust file counts', (t) => {
     const repo = makeRepo(t);
     repo.git(['rm', '--quiet', '--', 'ops/deploy.sh']);
@@ -426,17 +464,61 @@ describe('floor by path', () => {
   });
 });
 
-describe('gitlinks and tier 0', () => {
-  const bump = (repo, sha, path = 'private') =>
-    repo.git(['update-index', '--add', '--cacheinfo', `160000,${sha},${path}`]);
+/** A gitlink to `sha` with no repo behind it. */
+const bump = (repo, sha, path = 'private') =>
+  repo.git(['update-index', '--add', '--cacheinfo', `160000,${sha},${path}`]);
 
+/**
+ * A real submodule at `path`: its own repo holding `files`, a gitlink and a `.gitmodules` entry
+ * under `name` (not its path, as git allows), committed with whatever else is staged. Absorbed into
+ * `.git/modules/<name>`, as `git submodule` leaves it, unless `embedded` (its own `.git` folder).
+ */
+function addSubmodule(repo, path, files, { name = 'plugins', embedded = false } = {}) {
+  const at = join(repo.dir, path);
+  mkdirSync(at, { recursive: true });
+  const sub = (args) => repo.gitAt(at, args);
+  sub(['init', '--quiet', '-b', 'main']);
+  const put = (file, text = 'text\n') => {
+    mkdirSync(dirname(join(at, file)), { recursive: true });
+    writeFileSync(join(at, file), text);
+    sub(['add', '--', file]);
+  };
+  const save = () => {
+    sub(['commit', '--quiet', '--allow-empty', '-m', 'Sub change']);
+    repo.git(['add', '--', path]);
+  };
+  for (const file of files) put(file);
+  save();
+  repo.git(['config', '-f', '.gitmodules', `submodule.${name}.path`, path]);
+  repo.git(['config', '-f', '.gitmodules', `submodule.${name}.url`, `./${name}.git`]);
+  repo.git(['add', '.gitmodules']);
+  const added = repo.commit('Add a submodule');
+  if (!embedded) repo.git(['submodule', '--quiet', 'absorbgitdirs', '--', path]);
+  /** A change committed in the submodule, then the gitlink moved to it in one parent commit. */
+  const change = (edit) => {
+    edit({ put, sub });
+    save();
+    return repo.commit('Bump');
+  };
+  return { added, change };
+}
+
+/** A linked worktree of the repo, outside it, at HEAD; its submodules start uninitialized. */
+function linkedWorktree(t, repo) {
+  const wt = join(mkdtempSync(join(tmpdir(), 'process-check-wt-')), 'wt');
+  t.after(() => rmSync(dirname(wt), { recursive: true, force: true }));
+  repo.git(['worktree', 'add', '--quiet', '--detach', wt]);
+  return wt;
+}
+
+describe('gitlinks and tier 0', () => {
   test('a gitlink-only commit needs no trailers', (t) => {
     const repo = makeRepo(t);
     bump(repo, 'a'.repeat(40));
     repo.commit('Bump private');
     bump(repo, 'b'.repeat(40));
     repo.commit('Bump private');
-    passes(repo.run(repo.boundary, 'HEAD'), 'checked 0, older 0, exempt 2 (gitlink)');
+    passes(repo.ci(repo.boundary, 'HEAD'), 'checked 0, older 0, exempt 2 (gitlink)');
   });
 
   test('a gitlink-only commit with trailers has them checked', (t) => {
@@ -448,11 +530,12 @@ describe('gitlinks and tier 0', () => {
     assert.match(r.out, /checked 1/);
   });
 
-  test('a gitlink at a trust path stays exempt: only the other files are judged', (t) => {
-    const repo = makeRepo(t);
+  test('a not-fetched submodule listed in notFetched stays exempt, even at a trust path', (t) => {
+    const listed = { ...CONFIG.notFetched, 'packages/core/vendored': 'not fetched here' };
+    const repo = makeRepo(t, { config: { ...CONFIG, notFetched: listed } });
     bump(repo, 'a'.repeat(40), 'packages/core/vendored');
     repo.commit('Bump');
-    passes(repo.run(repo.boundary, 'HEAD'), 'exempt 1 (gitlink)');
+    passes(repo.ci(repo.boundary, 'HEAD'), 'exempt 1 (gitlink)');
   });
 
   test('a mixed commit is judged on its other files', (t) => {
@@ -466,7 +549,7 @@ describe('gitlinks and tier 0', () => {
     bump(docs, 'a'.repeat(40));
     docs.write('docs/a.md', 'other\n');
     docs.commit('Bump and docs');
-    passes(docs.run(docs.boundary, 'HEAD'), 'exempt 1 (tier 0)');
+    passes(docs.ci(docs.boundary, 'HEAD'), 'exempt 1 (tier 0)');
   });
 
   test('a trust file replaced by a gitlink is judged as a file', (t) => {
@@ -496,6 +579,265 @@ describe('gitlinks and tier 0', () => {
     const repo = makeRepo(t);
     const sha = repo.change('docs/a.md', message('Docs', 'Ship-Reviews: code-reviewer'));
     fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} no Ship-Task`);
+  });
+});
+
+describe('submodules', () => {
+  const TRUST_PRIVATE = { ...CONFIG, tier2: [...CONFIG.tier2, 'private/core/'] };
+  const edit = ({ put }) => put('core/x.ts', 'changed\n');
+  const NOTICE = 'submodule not fetched, files not counted';
+
+  test('a bump counts the files changed inside, at their full path', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts']);
+    const sha = plugin.change(edit);
+    const r = repo.run(plugin.added, 'HEAD');
+    fails(r, `${short(sha)} trust path: no Ship-Tier`);
+    assert.ok(!r.out.includes(NOTICE), r.out);
+  });
+
+  test('a file moved inside the submodule counts its old path', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts']);
+    const sha = plugin.change(({ put, sub }) => {
+      sub(['rm', '--quiet', '--', 'core/x.ts']);
+      put('docs/x.md');
+    });
+    fails(repo.run(plugin.added, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('a new submodule counts its files as added', (t) => {
+    const repo = makeRepo(t);
+    const { added } = addSubmodule(repo, 'apps/plugin', ['page.tsx']);
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(added)} trust path: no Ship-Tier`);
+  });
+
+  test('a removed submodule counts its files as deleted', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const { added } = addSubmodule(repo, 'private', ['core/x.ts']);
+    repo.git(['rm', '--quiet', '--', 'private']);
+    const sha = repo.commit('Remove the submodule');
+    fails(repo.run(added, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('a submodule at a trust path is judged by its files', (t) => {
+    const repo = makeRepo(t);
+    const plugin = addSubmodule(repo, 'packages/core/vendored', ['lib.ts']);
+    const sha = plugin.change(({ put }) => put('lib.ts', 'changed\n'));
+    fails(repo.run(plugin.added, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('an unlisted submodule with no repo fails, with how to fix it', (t) => {
+    const repo = makeRepo(t);
+    bump(repo, 'a'.repeat(40), 'private-tools');
+    const sha = repo.commit('Bump');
+    const r = repo.ci(repo.boundary, 'HEAD');
+    fails(r, `${short(sha)} submodule not fetched: private-tools`);
+    assert.ok(r.out.includes('check the submodule out (or git refuses to open it: safe.'), r.out);
+    assert.ok(r.out.includes('In CI: list it in notFetched in the config'), r.out);
+  });
+
+  test('a listed submodule with no repo passes: a notice and a count, never its reason', (t) => {
+    const repo = makeRepo(t, { config: { ...CONFIG, notFetched: { private: '::warning::x' } } });
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(repo.boundary, 'HEAD');
+    passes(r, '(gitlink), exempt 0 (tier 0), owner 0, merges 0 not checked, not fetched 1');
+    hasLine(r.out, `notice ${short(sha)} private: ${NOTICE}`);
+    const audit = repo.ci('--audit');
+    passes(audit, 'unclaimed 0, unreviewed 0, why 0, owner 0, not fetched 1');
+    assert.ok(!`${r.out}${audit.out}`.includes('::warning::'), r.out);
+  });
+
+  test('by hand, a listed submodule with no repo fails as an unlisted one does', (t) => {
+    const repo = makeRepo(t);
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, `${short(sha)} submodule not fetched: private`);
+    assert.ok(!r.out.includes(NOTICE), r.out);
+    passes(repo.run('--audit'), `unclaimed 1: ${short(sha)}`);
+  });
+
+  test('by hand, a submodule moved with .gitmodules left stale fails', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const { added } = addSubmodule(repo, 'private', ['core/x.ts'], { embedded: true });
+    renameSync(join(repo.dir, 'private'), join(repo.dir, 'secret'));
+    repo.git(['rm', '--quiet', '--cached', '--', 'private']);
+    repo.git(['add', '--', 'secret']);
+    const sha = repo.commit(closed('move-it', 1, 'code-reviewer-light'));
+    fails(repo.run(added, 'HEAD'), `${short(sha)} submodule not fetched: private`);
+  });
+
+  test('a repo without the ids fails, even when listed', (t) => {
+    const repo = makeRepo(t);
+    const { added } = addSubmodule(repo, 'private', ['core/x.ts']);
+    bump(repo, 'c'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(added, 'HEAD');
+    fails(r, `${short(sha)} submodule ids not found: private`);
+    assert.ok(r.out.includes('check the submodule out') && !r.out.includes('notFetched'), r.out);
+  });
+
+  test('an empty folder is no repo: listed, it passes with the notice', (t) => {
+    const repo = makeRepo(t);
+    mkdirSync(join(repo.dir, 'private'));
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(repo.boundary, 'HEAD');
+    passes(r, 'not fetched 1');
+    hasLine(r.out, `notice ${short(sha)} private: ${NOTICE}`);
+  });
+
+  test('a path that is not plain is not printed', (t) => {
+    const repo = makeRepo(t);
+    bump(repo, 'a'.repeat(40), 'odd::name');
+    const sha = repo.commit('Bump');
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, `${short(sha)} submodule not fetched: (path not shown)`);
+    assert.ok(!r.out.includes('odd::'), r.out);
+  });
+
+  test('a submodule inside a submodule is not read: unlisted, it fails at its full path', (t) => {
+    const repo = makeRepo(t);
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts']);
+    const sha = plugin.change(({ sub }) =>
+      sub(['update-index', '--add', '--cacheinfo', `160000,${'a'.repeat(40)},inner`]),
+    );
+    fails(repo.run(plugin.added, 'HEAD'), `${short(sha)} submodule not fetched: private/inner`);
+  });
+
+  test("a hook's git variables do not redirect the submodule's reads", (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts'], { embedded: true });
+    const sha = plugin.change(edit);
+    const gitDir = join(repo.dir, '.git');
+    const extra = { GIT_DIR: gitDir, GIT_WORK_TREE: repo.dir, GIT_INDEX_FILE: `${gitDir}/index` };
+    fails(repo.runWith({ extra }, plugin.added, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  for (const [embedded, title] of [
+    [false, "from a linked worktree, the main checkout's modules folder is read"],
+    [true, 'from a linked worktree, a submodule embedded in the main checkout is read'],
+  ]) {
+    test(title, (t) => {
+      const repo = makeRepo(t, { config: TRUST_PRIVATE });
+      const plugin = addSubmodule(repo, 'private', ['core/x.ts'], { embedded });
+      const sha = plugin.change(edit);
+      // Absorbed: its modules folder alone, so the main checkout's folder is no repo either.
+      if (!embedded) rmSync(join(repo.dir, 'private/.git'));
+      const r = repo.runWith({ cwd: linkedWorktree(t, repo) }, plugin.added, 'HEAD');
+      fails(r, `${short(sha)} trust path: no Ship-Tier`);
+      assert.ok(!r.out.includes(NOTICE), r.out);
+    });
+  }
+
+  test('a bump that changed only docs inside is tier 0', (t) => {
+    const repo = makeRepo(t);
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts', 'guide.md']);
+    plugin.change(({ put }) => put('guide.md', 'changed\n'));
+    passes(repo.run(plugin.added, 'HEAD'), 'exempt 0 (gitlink), exempt 1 (tier 0)');
+  });
+
+  test("a bump of only the submodule's notes is tier 0, of a script beside them is not", (t) => {
+    const repo = makeRepo(t);
+    const plugin = addSubmodule(repo, 'private', ['ops/agent-ledger.csv', 'ops/x.sh']);
+    const notes = plugin.change(({ put }) => put('ops/agent-ledger.csv', 'changed\n'));
+    passes(repo.run(plugin.added, 'HEAD'), 'exempt 0 (gitlink), exempt 1 (tier 0)');
+    const drills = plugin.change(({ put }) => put('ops/drills/s07/case.json', 'changed\n'));
+    passes(repo.run(notes, 'HEAD'), 'exempt 0 (gitlink), exempt 1 (tier 0)');
+    const script = plugin.change(({ put }) => put('ops/x.sh', 'changed\n'));
+    fails(repo.run(drills, 'HEAD'), `${short(script)} floor 1: no Ship-Tier`);
+  });
+
+  test('a push that lists a submodule is judged by the config before it too', (t) => {
+    const repo = makeRepo(t, { config: { ...CONFIG, notFetched: undefined } });
+    const before = repo.git(['rev-parse', 'HEAD']);
+    repo.write('ops/process-check.json', `${JSON.stringify(CONFIG)}\n`);
+    repo.commit(closed('list-private'));
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(before, 'HEAD');
+    fails(r, `${short(sha)} submodule not fetched: private (by the config before this push)`);
+  });
+
+  test('a submodule set to ignore = all in .gitmodules is still read', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts']);
+    const gitmodules = readFileSync(join(repo.dir, '.gitmodules'), 'utf8');
+    const tools = '[submodule "tools"]\n\tpath = private-tools\n\tignore = all\n';
+    repo.write('.gitmodules', `${gitmodules}\tignore = all\n${tools}`);
+    bump(repo, 'a'.repeat(40), 'private-tools');
+    const listed = repo.commit(closed('ignore-all'));
+    const sha = plugin.change(edit);
+    const r = repo.run(plugin.added, 'HEAD');
+    fails(r, `${short(listed)} submodule not fetched: private-tools`);
+    fails(r, `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('user git settings change nothing: ignore = all, renames, submodule summaries', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const plugin = addSubmodule(repo, 'private', ['core/x.ts']);
+    const sha = plugin.change(({ put, sub }) => {
+      sub(['rm', '--quiet', '--', 'core/x.ts']);
+      put('docs/x.md');
+      put('.gitmodules', '[submodule "inner"]\n\tpath = inner\n');
+      sub(['update-index', '--add', '--cacheinfo', `160000,${'a'.repeat(40)},inner`]);
+    });
+    const hostile = join(repo.dir, '.git', 'hostile-config');
+    const ignore = '[submodule "plugins"]\nignore = all\n[submodule "inner"]\nignore = all\n';
+    writeFileSync(hostile, `${ignore}[diff]\nrenames = copies\n[status]\nsubmoduleSummary = 1\n`);
+    const r = repo.runWith({ extra: { GIT_CONFIG_GLOBAL: hostile } }, plugin.added, 'HEAD');
+    fails(r, `${short(sha)} trust path: no Ship-Tier`);
+    fails(r, `${short(sha)} submodule not fetched: private/inner`);
+  });
+
+  test('a submodule with its own .git, moved, is read at its other path', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const { added } = addSubmodule(repo, 'private', ['core/x.ts'], { embedded: true });
+    repo.git(['mv', 'private', 'secret']);
+    const sha = repo.commit('Move the submodule');
+    fails(repo.run(added, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+  });
+
+  test('from a linked worktree, a submodule initialized there and removed is read', (t) => {
+    const repo = makeRepo(t, { config: TRUST_PRIVATE });
+    const { added } = addSubmodule(repo, 'private', ['core/x.ts']);
+    const wt = linkedWorktree(t, repo);
+    const inWt = (args) => repo.gitAt(wt, args);
+    inWt(['config', 'submodule.plugins.url', join(repo.dir, '.git/modules/plugins')]);
+    inWt(['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update', '--init']);
+    rmSync(join(repo.dir, '.git/modules'), { recursive: true }); // the worktree's copy alone
+    inWt(['rm', '--quiet', '--', 'private']);
+    inWt(['commit', '--quiet', '-m', 'Remove the submodule']);
+    const r = repo.runWith({ cwd: wt }, added, 'HEAD');
+    fails(r, `${short(inWt(['rev-parse', 'HEAD']))} trust path: no Ship-Tier`);
+  });
+
+  test('submodule reads never fetch a missing object (GIT_NO_LAZY_FETCH)', (t) => {
+    const repo = makeRepo(t);
+    addSubmodule(repo, 'private', ['core/x.ts']);
+    // A git first on PATH that logs each call with the variable, then runs the real one.
+    const bin = mkdtempSync(join(repo.dir, '.git', 'bin-'));
+    const body = `echo "[$GIT_NO_LAZY_FETCH] $*" >>'${bin}/log'\nPATH="\${PATH#*:}" exec git "$@"`;
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    repo.runWith({ extra: { PATH: `${bin}:${process.env.PATH}` } }, repo.boundary, 'HEAD');
+    const calls = readFileSync(join(bin, 'log'), 'utf8').split('\n');
+    const reads = calls.filter((line) => /cat-file -e \w+\^\{commit\}/.test(line)); // submodule
+    assert.ok(reads.length > 0 && reads.every((line) => line.startsWith('[1] ')), reads.join('\n'));
+  });
+
+  test('a file replaced by a submodule: the file side as a file, the other by its files', (t) => {
+    const repo = makeRepo(t);
+    repo.git(['rm', '--quiet', '--', 'packages/core/a.ts']);
+    const core = addSubmodule(repo, 'packages/core/a.ts', ['x.md'], { name: 'core' });
+    repo.git(['rm', '--quiet', '--', 'apps/web/page.tsx']);
+    const page = addSubmodule(repo, 'apps/web/page.tsx', ['new/page.tsx'], { name: 'page' });
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, `${short(core.added)} trust path: no Ship-Tier`);
+    fails(r, `${short(page.added)} trust path: no Ship-Tier`);
+    assert.ok(!r.out.includes('ids not found'), r.out);
   });
 });
 
@@ -1079,6 +1421,27 @@ describe('the failure message', () => {
 });
 
 describe('config', () => {
+  test('notFetched maps plain submodule paths to reasons, or fails the run', () => {
+    for (const notFetched of [
+      [],
+      'private',
+      { 'private/*': 'x' },
+      { 'a/../b': 'x' },
+      { './a': 'x' },
+      { 'a/': 'x' },
+      { '/a': 'x' },
+      { private: '' },
+      { private: ' ' },
+      { private: 1 },
+      null,
+    ]) {
+      assert.throws(() => parseConfig(JSON.stringify({ ...CONFIG, notFetched })), /notFetched/);
+    }
+    const parsed = (value) => parseConfig(JSON.stringify({ ...CONFIG, notFetched: value }));
+    assert.deepEqual(parsed(undefined).notFetched, {});
+    assert.deepEqual(parsed({ 'a/b.c': 'x' }).notFetched, { 'a/b.c': 'x' });
+  });
+
   test('a config it cannot use fails the run', (t) => {
     const broken = [
       'not json',
