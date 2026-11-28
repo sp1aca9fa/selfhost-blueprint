@@ -4,9 +4,10 @@ Loaded every session through the main repo's `CLAUDE.local.md` (git-ignored; it 
 file). The generic rules are in the public `CLAUDE.md`; this file keeps only what is private.
 
 ## Where things are
-- At the start of every session read `private/ops/actions.md`, the To-dos in `private/ops/notes.md`,
-  and the latest CI runs (`gh run list --workflow CI --limit 3`): a red run on a pushed commit is
-  fixed first, since it holds back the server's update.
+- At the start of every session run `node ops/actions-index.mjs build private/ops/actions.md`, then
+  read `private/ops/actions.md`, the To-dos in `private/ops/notes.md`, and the latest CI runs
+  (`gh run list --workflow CI --limit 3`): a red run on a pushed commit is fixed first, since it
+  holds back the server's update.
 - Separately, `gh run list --workflow Process --limit 3`: a red process run means review the open
   task, and it has no effect on the server. No workflow of that name: the check is not added yet.
 - The owner's setup, sources' quirks and to-dos: `private/ops/notes.md`.

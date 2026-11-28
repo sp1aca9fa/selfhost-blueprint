@@ -64,8 +64,8 @@ session loads it only when it does agent work. It holds:
 ## The owner's files (private ops)
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
-reads it at the start of every session and updates it after every piece of work. The shared setup
-has its own file (below).
+runs `build`, then reads it, at the start of every session (an answer in an item is marked only by a
+build) and updates it after every piece of work. The shared setup has its own file (below).
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
   app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item
@@ -97,19 +97,37 @@ has its own file (below).
   Claude's last reply in it (a line starting `Claude (<date>):`), so Claude answers in the item
   with such a line, or moves the item to the done file. A new item: `new <index> <kind> <prefix>
   "<title>"` creates the file with the next free id, exclusively, so two sessions never write the
-  same file. `build <index>` rebuilds; `check <index>` fails on a stale index or owner text waiting
+  same file. `build <index>` rebuilds; `check <index>` fails on a stale index or owner edits waiting
   in it, a bad header, a file not named `<id>.md`, a duplicate id, an item over 40 lines or an index
-  over 200, so neither grows back unnoticed; detail too long for an item goes in `actions/detail/`
-  (not indexed, not capped, never needed to decide). Filters are plain searches over the headers
-  (for example `grep -l 'blocks: .*B4' actions/*.md`). `split <actions.md>` migrates a whole-text
-  file once: it copies each item's text as it was (a `- [ ]` line, a `**C1.` heading or a `- C1.`
-  bullet starts an item; in a section with neither, every top-level bullet), keeps the order and the
-  headings, turns a lone paragraph at the margin just before an item into a group with that text as
-  its intro, and lists what a person must look at: items over 40 lines, ids it made up, the groups
-  it made, and items holding a plain paragraph that may be section text. A build line in the shape
-  the build writes that differs from the last build (an older copy of the index, or an edited title)
-  stops the build; `new` never reuses an id named in the index or its done file. Each project wires `check` into its own tests (the file is
-  private, so not into public CI).
+  over 200 (the whole file: the work log may live in a linked file), so neither grows back
+  unnoticed; detail too long for an item goes word for word in `actions/detail/` (not indexed, not
+  capped, never needed to decide; before shortening, the fact list of `/build` section 6). Filters
+  are plain searches over the headers (for example `grep -l 'blocks: .*B4' actions/*.md`). `split
+  <actions.md>` migrates a whole-text file once: it copies each item's text as it was (a `- [ ]`
+  line, a `**C1.` heading or a `- C1.` bullet starts an item; in a section with neither, every
+  top-level bullet), keeps the order and the headings, turns a lone paragraph at the margin just
+  before an item into a group with that text as its intro (not one with a `___`, fenced, `$ `,
+  prompt or `[TAG]` line: a paste stays in its item), and lists what a person must look at: items
+  over 40 lines, ids it made up, the groups it made, and items holding a plain paragraph that may be
+  section text. A build line in the shape the build writes that differs from the last build (an
+  older copy of the index, or an edited title) stops the build; `new` never reuses an id named in
+  the index, its done file or a `detail/` file name, so a done entry names the id right after its
+  date. `done <index> <id> "<entry text>"` moves an item out, one run at a time: its file word for
+  word into `detail/<id>.md` (kept), an entry `- <date>: <id> (<title>): <entry text>; detail: ...`
+  first under the done file's heading for its kind (`doneHeadings` in `_config.json`), the file
+  deleted, a build. After `split` (or with an existing `_config.json`), an adopting project adds
+  `doneHeadings` for each kind its `_config.json` uses (only those) and those headings to its done
+  file, then copies the tests (they move one item of each kind through them). `done` stops before moving anything while owner edits wait in the item (written
+  there, or brought in from the index by its first build: a reply, a tick, an untick), while
+  another `done` runs (a lock under a minute old; an older one, left by a stopped run, is taken
+  over) or when the kind has no done heading (add it first). A stop before the file is deleted leaves the item in
+  both places and a rerun finishes; after a stop past the delete, run build. A rerun with another
+  entry text replaces done's own entry. A build stops when a built item line's file is gone and the
+  done file holds no entry from `done` for it (deleted by hand, its id would be free again); an id
+  made by `split` (`<kind>-<n>`) may be renamed, since `new` never hands it out. Each project wires
+  `check` into its own tests (the file is private, so not into public CI). The copies import
+  `process` from `node:process` (no eslint globals needed); a project running prettier lists them in
+  `.prettierignore` (they stay byte for byte).
 - `actions-done.md`: what the owner marked done or decided, newest first, dated; the work log.
 - `notes.md`: the owner's setup, sources' quirks, Claude's own to-dos.
 - `agent-ledger.csv`: one row per reviewer run,

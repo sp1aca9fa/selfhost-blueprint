@@ -78,8 +78,8 @@ The strongest automated layer, before anything reaches the owner.
    the same steps). Still open: to the owner.
 7. Setup edits (this file, a shared agent's text, the profile's domain checklist, the tools at
    trigger b):
-   `claude/` is live on save, so draft in the run folder. Read `$B/private/global-actions.md`
-   first (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
+   `claude/` is live on save, so draft in the run folder. First run `build` on
+   `$B/private/global-actions.md`, then read it (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
    reviews check which kind it is:
    - A doc reviewer's text, while `drill.mjs` has no doc cases: the back-check of the third bullet
      instead of drills.
@@ -283,15 +283,20 @@ Each item, 5-20 lines:
 The actions file is an index, one line per open item, and each item is its own file in `actions/`
 beside it (`<id>.md`; header and limits: the blueprint's `docs/claude-setup.md`, "The owner's
 files"). A project not yet migrated keeps its whole-text file under these same rules until its
-session runs the migration. Read the index, then only the items the work touches; a line marked
+session runs the migration. Run `build`, then read the index (an owner answer written in an item
+since the last build is marked only then), then only the items the work touches; a line marked
 "your reply waits" holds an owner answer to act on, and Claude's answer is a line starting
-`Claude (<date>):` in the item (or the item moves to the done file). A new item is a new file, made
+`Claude (<date>):` in the item, also before the item moves to the done file. A new item is a new file, made
 with `node <ops>/actions-index.mjs new <index> <kind> <prefix> "<title>"` (the next free id, never
 an existing file), a changed one is edited in its file, and nothing is written by hand between the
 index markers. After any item edit,
 `node <ops>/actions-index.mjs build <index>`, and `check` before each commit: it fails on a stale
-index, a bad header, an item over 40 lines or an index over 200. Detail an item cannot hold goes in
-`actions/detail/<id>.md`, linked from the item and never needed to decide.
+index, a bad header, an item over 40 lines or an index over 200. Detail an item cannot hold goes
+word for word in `actions/detail/<id>.md`, linked from the item and never needed to decide. Before
+shortening, list the old text's facts, numbers, reasons, conditions, risks, defaults and owner lines
+in the run's `log.md` (when no task runs, in a `.agent-runs/<date>-<slug>/log.md` made for the
+shortening) and check each against the new text; what is needed to decide stays in the item:
+split, never cut.
 
 A command step is run first on a throwaway copy, and its expected output comes from that run. The
 copy keeps the real repo's git settings, submodules and remote branches, and a run that should fail
@@ -299,8 +304,15 @@ is shown failing. A step that can only run on the server says `Not rehearsed: <w
 added or changed: once per task, `code-reviewer-light` with `Mode: actions`, the file's path and the
 item ids (for an index, also each such item's file and the files of the open steps); one ledger row, reviewer `code-reviewer-light-actions`.
 
-Done items, settled decisions and read comments move to the done file, newest first, dated (an
-indexed item: its text goes there and its file is deleted).
+Done items, settled decisions, read comments and answered ideas move to the done file, newest first,
+each entry `- <date>: <id> (<title>): ...` with the id right after the date (else `new` can hand it
+out again). An indexed item moves with `node <ops>/actions-index.mjs done <index> <id> "<entry
+text>"`: its text word for word to `actions/detail/<id>.md` (kept, and linked from the entry), the
+entry, the file deleted, a build. The entry text carries every choice and condition in the item's
+owner lines (checked like the fact list above). `done` stops while owner edits wait in the item,
+including any its first build brings in from the index (read them, answer with a `Claude (<date>):`
+line), and for a kind with no done heading (add it to the done file and `doneHeadings` first);
+after a stop past the file's delete, run `build`. Never move or delete an item by hand.
 
 ## 7. Setup review (every 10 tasks or every month, whichever comes first)
 
@@ -518,7 +530,8 @@ and the check is tracked (When). A finding still unfixed after that, on text fro
 or the compute step, is open as blocking; there is no third round: the next doc task on that scope
 takes it with its own two rounds (not trigger e). A difference reaches the owner
 only through the list below, stated as its effect in user terms (for example "Sharpe 0.82 against
-0.79 on the sample"), never as math.
+0.79 on the sample"), never as math. Any shortening of a doc's text first lists its facts, numbers,
+reasons, conditions, risks, defaults and owner lines, each checked against the new text (section 6).
 
 **The owner decides only:**
 1. A finding that would change what a requirement asks for (a feature, a target, behavior users

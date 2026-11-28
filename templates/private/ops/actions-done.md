@@ -8,4 +8,6 @@
 
 ## Comments read
 
+## Ideas answered
+
 ## Work log

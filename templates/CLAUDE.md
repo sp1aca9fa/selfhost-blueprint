@@ -40,15 +40,25 @@ If a request conflicts with the requirements, point out the conflict and ask bef
 A. steps to run, B. checks in the app, C. decisions needed (each restated for a non-technical
 reader, with a recommendation), D. comments to know, E. new ideas, F. work log since their last review.
 - It is an index: one line per open item, each item in its own file in `private/ops/actions/`
-  (header format: the blueprint's `docs/claude-setup.md`). Read the index at the start of every
-  session (a line marked "your reply waits" holds the owner's answer), then only the items you
-  work on.
+  (header format: the blueprint's `docs/claude-setup.md`). At the start of every session run `build`
+  (below), then read the index (a line marked "your reply waits" holds the owner's answer; one
+  written in an item is marked only after a build), then only the items you work on.
 - Update it after every piece of work: a new item is a new file (`node ops/actions-index.mjs new
   private/ops/actions.md <kind> <prefix> "<title>"`), a change is made in its file, an answer to the
   owner is a line starting `Claude (<date>):` in the item; then `build`, and `check` before
   committing (it fails on a stale index or an item over 40 lines). Never edit between the markers.
-- It holds only open items: what the owner marks `[x]`, settled decisions and read comments move
-  to `private/ops/actions-done.md` (newest first, dated); the work log moves there once read.
+- It holds only open items: what the owner marks `[x]`, settled decisions, read comments and
+  answered ideas move to `private/ops/actions-done.md`, newest first, with
+  `node ops/actions-index.mjs done private/ops/actions.md <id> "<entry text>"`: an entry
+  `- <date>: <id> (<title>): <entry text>` and the item's text word for word in
+  `actions/detail/<id>.md` (kept). The entry text carries every choice and condition in the owner's
+  lines; `done` stops while owner edits wait in the item, including any its build brings in from
+  the index (read them, answer first), and for a kind with no done heading (add it and
+  `doneHeadings` first); after a stop past the file's delete, run `build`. Never delete an item by
+  hand. The work log moves there once read.
+- Shortening an item never drops text: detail goes word for word to `actions/detail/<id>.md`. First
+  list the old text's facts, numbers, reasons, conditions, risks, defaults and owner lines and check
+  each against the new; what is needed to decide stays in the item: split, never cut.
 - Each item is 5-20 lines and enough to decide on alone, without asking and without other docs:
   the context, every term explained, what happens now and if nothing is done, the options with
   their risks, the recommendation, exactly what to do or answer (`/build` section 6).
