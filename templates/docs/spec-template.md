@@ -15,6 +15,12 @@
 ## Acceptance criteria
 - [ ] <checkable statement>
 
+## User tasks
+<visible changes only: one per line, what a user does and then sees, with each expected value
+written out or named in the seed's fixture facts ("add the seeded game Moon Garden to the Wishlist
+with target 20 EUR; the Deals page then shows its alert at its seeded price, 18 EUR"); "none" with
+no visible change>
+
 ## Out of scope
 - <what not to do; later-stage details>
 

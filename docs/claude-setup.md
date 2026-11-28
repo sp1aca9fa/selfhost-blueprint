@@ -50,9 +50,10 @@ private; otherwise it is public.
 
 Shared agents (this repo's `claude/`), one profile per project (`docs/agents.md`, template in
 `templates/docs/agents.md`). The profile says what the app is and its worst failure, the rules
-files, the trust territory, the domain checklist, what the owner decides, where texts go, the
-CHECKS command, the model and effort per role, which reviews are used, its doc levels and doc
-review focus, and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
+files, the trust territory, its Security paths and Assets, the domain checklist, what the owner
+decides, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
+command, the model and effort per role, which reviews are used, its doc levels and doc review focus,
+and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
 
 ## The loop (`/build <task>`)
@@ -73,7 +74,8 @@ session loads it only when it does agent work. It holds:
 - **Questions sorted before asking**: facts are looked up, conventions and reversible choices
   are taken and reported; only the profile's closed owner list and a few fixed items stop work,
   and even those never block other work. Settled answers become standing rules.
-- **The loop steps**: spec, build, gates, review, triage, commit by name with trailers, logs.
+- **The loop steps**: spec, build, gates, review (with the acceptance tester and the security
+  reviewer where the profile sets them up), triage, commit by name with trailers, logs.
 - **Writing for the owner**: each actions item 5-20 lines, enough to decide on alone; command steps
   rehearsed on a throwaway copy or marked `Not rehearsed: <why>`.
 - **Doc review**, apart from tiers, in a project whose `CLAUDE.md` points to it: in any work, Tier 0
@@ -173,6 +175,13 @@ build) and updates it after every piece of work. The shared setup has its own fi
   separated by `;`; `open`: what is left unsettled, each item `blocking:` or `tracked:`; both always
   quoted). A section no row covers, or covered only with something blocking open, is unreviewed
   (`/build` section 9).
+- `escapes.csv`: one line per bug a review let through, appended (never edited) by the task that
+  fixes it (`/build` section 5, step 9), made at the first escape,
+  `date,found_by,task,stage,what,severe,page` (`found_by`: owner, user, or the slug of the task
+  that found it; `task`: the task that let it through, the run ledger's `escape_of`; `stage`: the
+  first that should have caught it: spec, builder, tests, code-review, ux, trust, acceptance,
+  security, doc-review or unknown; `what`: one line, always quoted; `severe`: 1 or 0, as in the
+  agent ledger; `page`: the page it shows on, or `none`).
 - `process-reviewed.txt`: one sha per line, commits the process audit lists that a session has looked
   at. A session adds a sha only after looking at that commit.
 
@@ -189,7 +198,7 @@ are, at their old width: never guessed or backfilled. A reader goes by the heade
 
 ## Checking the setup itself
 
-An instruction alone does not show that it was followed, or that it works. Four checks, none of
+An instruction alone does not show that it was followed, or that it works. These checks, none of
 which changes what a reviewer looks for:
 
 - **Process check** ([ci.md](ci.md), "Process check"): commit trailers against the changed files, in
@@ -201,6 +210,8 @@ which changes what a reviewer looks for:
   reviews. Limit: no check can see a rehearsal that was skipped; `Not rehearsed` lines are only
   visible.
 - **Drills**, below: what reviews miss, scored by a script rather than by the session.
+- **The escape log** (`escapes.csv`, above): each bug that got past review, by the stage that should
+  have caught it; the setup review proposes a change where 2 or more share a stage.
 - **The global view**, below: counts across projects, for the setup review.
 - **The spend view** (`tools/spend-view.mjs`): where one project's tokens went, from its transcripts,
   with no model calls: main session and agents, by role and by task, and the pools that can shrink

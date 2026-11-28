@@ -28,6 +28,25 @@ Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/bui
 - <single files: `ops/update-server.sh`, ...>
 - `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`
 
+## Security paths
+
+The security reviewer (`/build` section 5, step 6) reviews a Tier 2 or 3 change with a changed file
+under these paths; `Mode: audit` reviews every entry point below. A file here counts as trust
+territory (`/build` section 1); list each path under Trust territory's Paths too, since the process
+check reads only that list.
+- Paths: <auth, access checks, tokens, setup and invite links, server-side handlers (API routes,
+  server actions, loaders; not render-only pages), MCP or SQL tools, seed, demo and fixture data,
+  default config, migrations that create tables: `apps/web/src/routes/api/`, `packages/auth/`,
+  ...>.
+- Entry points, each with its file and who may reach it: <`POST /login`
+  (`apps/web/src/routes/login.ts`): anyone; MCP tool `sql_query` (`packages/mcp/sql.ts`): the
+  owner's local agent, read-only, no sign-in tables>.
+
+## Assets
+
+Sensitive tables, secrets and tokens: <`users`, `sessions`, `totp_secrets`, `setup_links`,
+`feed_tokens`; the `.env` values; the backup key>.
+
 ## Domain checklist
 
 Item 1 of the Tier 2 review and the builder-heavy's extra rules:
@@ -89,6 +108,8 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 | Tier 3: builder-heavy, code-reviewer | opus | xhigh | plan, build, normal and adversarial review |
 | ux-reviewer | sonnet | medium | visible changes |
 | trust-reviewer | - | - | <used or not, and why> |
+| acceptance-tester | sonnet | high | visible changes, with `docs/acceptance.md` |
+| security-reviewer | opus | high | Tier 2 and 3 on Security paths; `Mode: audit` on request |
 | triage | - | - | <used when two or more reviewers ran, or not; doc review at level 2-3 always runs two or more> |
 | challenger | opus | high | direction only, on request, at a stage's start or for a new design in Tier 3 |
 | summarizer | haiku | low | |
@@ -100,13 +121,15 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 
 ## Reviews used
 
-- Tier 0: none. Tier 1: code-reviewer-light (+ ux-reviewer if visible). Tier 2: code-reviewer
-  (+ ux-reviewer, trust-reviewer if visible).
+- Tier 0: none. Tier 1: code-reviewer-light (+ ux-reviewer, acceptance-tester if visible). Tier 2:
+  code-reviewer (+ ux-reviewer, trust-reviewer, acceptance-tester if visible; + security-reviewer
+  on Security paths).
 - Doc review (`/build` section 9), in any tier, Tier 0 included: doc level 1 consistency; level 2
   consistency and clarity; level 3 consistency, source, examples and adversarial; triage
   (`Mode: docs`) when two or more ran.
 - Tier 3: code-reviewer on the plan, then code-reviewer normal and adversarial, triage
-  (+ ux-reviewer, trust-reviewer if visible).
+  (+ ux-reviewer, trust-reviewer, acceptance-tester if visible; + security-reviewer on Security
+  paths).
 - Owner's actions file: code-reviewer-light with `Mode: actions`, once per task, when items with
   commands changed.
 - Page crawler for screenshots: <command, or "not yet">.
@@ -118,6 +141,9 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Ledgers: `private/ops/agent-ledger.csv` (one row per reviewer run) and
   `private/ops/run-ledger.csv` (one row per task); reviewed docs in `private/ops/doc-reviews.csv`.
 - Owner's actions: `private/ops/actions.md` (done items in `actions-done.md`).
+- Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
+  `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
+  while that template says Not ready).
 
 ## Setup changes
 

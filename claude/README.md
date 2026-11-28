@@ -13,8 +13,8 @@ the loop and its lessons (for example: restore probes from a copy in the run fol
 project changes only its profile.
 
 Context cost: every session, in every project, loads only each agent's one-line description
-(about 700 tokens for all fifteen). An agent's body loads only when it runs. A project that does not
-use the loop has no `docs/agents.md`; `/build` then stops at once.
+(about 800 tokens for all seventeen). An agent's body loads only when it runs. A project that does
+not use the loop has no `docs/agents.md`; `/build` then stops at once.
 
 A project's own `.claude/agents/<name>.md` overrides the shared agent of the same name. Use that
 only for a real exception, and say why in the profile.
@@ -36,6 +36,8 @@ and `effort` when it starts an agent, and never goes below them.
 | code-reviewer | Opus, high | Tier 2 review; Tier 3 plan, normal and adversarial reviews |
 | ux-reviewer | Sonnet, medium | visible changes, from screenshots only |
 | trust-reviewer | Sonnet, medium | visible changes showing numbers, money or risk (projects that need it) |
+| acceptance-tester | Sonnet, high | visible changes: uses the dev app on seeded data, one Playwright script per user task |
+| security-reviewer | Opus, high | Tier 2 and 3 changes on the profile's Security paths; `Mode: audit` over its entry points |
 | triage | Opus, medium | merging two or more reviewers' findings |
 | challenger | Opus, high | a second opinion on direction, on request, at a stage's start or for a new design in Tier 3 (`commands/build.md` section 8) |
 | summarizer | Haiku, low | long logs, check or crawl output, pasted server output |
@@ -70,6 +72,8 @@ table. Only the setup review (`commands/build.md` section 7) changes it, with th
 | code-reviewer | Opus high | Opus medium (high for auth and access) | Sonnet high |
 | Tier 3: builder-heavy, code-reviewer | Opus xhigh | Opus xhigh | Opus high |
 | ux-reviewer, trust-reviewer | Sonnet medium | Sonnet medium | Sonnet medium |
+| acceptance-tester | Sonnet high | Sonnet medium | Sonnet medium |
+| security-reviewer | Opus high | Opus high | Sonnet high |
 | triage | Opus medium | Opus medium | Sonnet medium |
 | challenger | Opus high | Opus high | Sonnet high |
 | summarizer | Haiku low | Haiku low | Haiku low |
@@ -83,7 +87,9 @@ table. Only the setup review (`commands/build.md` section 7) changes it, with th
 Why:
 - Opus where correctness depends on reasoning across files; Sonnet for contained work.
 - The higher effort where a miss is silent; `medium` where a miss shows up or is recomputed.
-- Auth and access at `high` in class B: a leak between accounts cannot be recomputed away.
+- Auth and access at `high` in class B, and so the security reviewer: a leak between accounts
+  cannot be recomputed away.
+- The acceptance tester writes and runs scripts rather than judging code: Sonnet, `high` in class A.
 - Never Haiku for code or review; Haiku only for mechanical summaries.
 - `max` is not used by default (much more cost for little over `xhigh`); the owner may ask for it
   on one run.

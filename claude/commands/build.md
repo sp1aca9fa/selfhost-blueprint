@@ -21,14 +21,16 @@ report format from the project's `CLAUDE.md` and nothing else.
 
 ## 1. Tier
 
-Decide by the changed files (`git diff --name-only` for the chunk, or the files the spec will
-touch). The highest tier among them wins. Log the tier with the file or trigger that decided it.
+Decide by the changed files: the files the spec will touch, or the chunk's `git diff --name-only
+--no-renames <range>` (working tree: `HEAD`, plus `git ls-files --others --exclude-standard`) and
+the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
+pointer ids), prefixed `<sub>/`. The highest tier wins; log the file or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
 | 0 | Nothing a user, a job or the data can notice | docs, notes, comments, tests only, a rename with unchanged tests, config with no behavior change | no spec; CHECKS only; never reviewed "to be safe" (exceptions: `Mode: actions`, section 6; doc review, section 9) |
 | 1 | Behavior changes, none in trust territory | CLI output and glue, dev tooling, ops scripts that write no stored data, UI that shows no numbers, signals or money, new texts | spec; `builder`; CHECKS; `code-reviewer-light` (+ `ux-reviewer` if visible) |
-| 2 | Any file on the profile's trust-territory paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy`; CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
+| 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy`; CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
 | 3 | Tier 2 that the normal loop cannot verify (triggers below) | a backfill on real data, a new hash-chain format, the self-update path, a check's own code | section 2 |
 
 Tier 3 triggers (only these, never mere doubt):
@@ -199,12 +201,12 @@ Then:
 1. Read the current stage or phase and the requirement sections the task touches.
 2. Tier (section 1).
 3. Tier 1-3: spec in `.agent-runs/<date>-<slug>/spec.md` from the profile's spec template: goal,
-   acceptance criteria, the requirement sections it rests on (point, don't copy), pages touched,
-   the files each builder may edit (a limit, not a reading list), tier. Unclear current-stage
-   details: the conservative reading, under "Assumed". Unclear later-stage details: left out and put
-   to the owner. The doc text a spec rests on is reviewed first where section 9's "When" says so. A
-   number, rule or reading under "Assumed" that the doc it points to does not hold is written into
-   that doc in this task (section 9).
+   acceptance criteria, user tasks (visible changes), the requirement sections it rests on (point,
+   don't copy), pages touched, the files each builder may edit (a limit, not a reading list), tier.
+   Unclear current-stage details: the conservative reading, under "Assumed". Unclear later-stage
+   details: left out and put to the owner. The doc text a spec rests on is reviewed first where
+   section 9's "When" says so. A number, rule or reading under "Assumed" that the doc it points to
+   does not hold is written into that doc in this task (section 9).
    A new feature or one-off also states its expected gain, in numbers, and a size limit in lines.
    When a measured gain comes in small (a review's "adds 1 of 34") or the limit breaks, stop before
    adding guards, fix rounds or stop tests: the main session compares gain and cost, then drops or
@@ -225,19 +227,46 @@ Then:
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
-5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step
-   4), at most 2 tries. Visible changes: the page
-   crawler once for the changed pages, when the profile names one.
-6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range
-   (or the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
+5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step 4),
+   at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
+   names one; with an acceptance file, its E2E command and crawler gate.
+6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
+   the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
    screenshot paths and one line per page on its purpose, nothing else. Doc hunks at doc level 1-3
-   add their doc reviewers to this message, with one triage for all (section 9). A review stopped
-   by a limit ("Stopped by a limit", below) counts only once its resumed or fresh run returns a
-   full report; triage waits for it.
-7. Triage: the main session checks a single reviewer's findings against the code itself;
-   `triage` with two or more. Fix what is right, take the recommended option on cosmetic asks,
-   skip what is wrong; owner choices to the actions file. Fixes in one batch. Re-review only
-   Tier 2 and 3 logic fixes, by the reviewer that found them. At most 2 fix rounds. In class B only:
+   add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
+   `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
+   and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
+   seed guard test alone (as many passed as it counts, none skipped, else `acceptance: seed not
+   guarded`) and seed (failing: `acceptance: not run (seed)`), then its dev command in the
+   background until step 8, on a free port: a listener (`ss -ltnp 'sport = :<port>'`) is stopped if
+   it is this repo's dev command (cwd in the repo), else `acceptance: not run (port taken)` and an
+   open issue. The tester gets the spec and file paths, the URL, the run folder and three lines
+   copied, never typed: the guard test's result, `seed run:` and `<URL>/__e2e/target`'s answer (same
+   id), the last two redone with the port check at each restart. `REFUSED`: `acceptance: refused
+   <n>: <what>`, fixed in the project, never by changing the inputs. `NOT RUN`: one restart and one
+   retry, then `acceptance: not run (<why>)`; refused, not run or not guarded: all user tasks on the
+   not-tested list. Tier 2 and 3 add `security-reviewer` when a file in the built change (section
+   1's git form) is under the profile's Security paths (none: `security: no Security paths`). It
+   gets the range, the spec path, the CHECKS output, the profile's Security paths, entry points
+   (all; touched: its file changed) and Assets, those files and new handler files there. A touched
+   one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
+   and the report's open issues name each left and each `not listed:` (to add to the profile). A
+   review stopped by a limit (below) counts only once its resumed or fresh run returns a full
+   report; triage waits for it.
+7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
+   with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
+   wrong; owner choices to the actions file. Fixes in one batch. Re-review only Tier 2 and 3 logic
+   fixes, by the reviewer that found them. At most 2 fix rounds. Before triage the tester's lines
+   must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
+   line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
+   and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script",
+   after a fix with the dev command restarted); one that then passes goes to triage as intermittent
+   with both outputs (accepted if caused in the app, rejected if in the script), kept in the run
+   folder until fixed. An expected value changes only once a wrong spec is fixed. Before step 8
+   passing scripts move to the E2E folder and the E2E command runs once (a failure: handled like a
+   failed script of this task); the moved scripts and any logic fix an acceptance finding led to go
+   to a code reviewer (`code-reviewer` in a re-review, else `code-reviewer-light`): does each assert
+   its task's values from the spec or fixture facts? In class B only:
    - No real impact: a finding the main session checked against the data, with no affected row and
      no job or person likely to produce one, goes to the project's to-do list with the query, the
      copy's date and what would make it non-zero; no fix or re-review. It counts as accepted,
@@ -274,9 +303,15 @@ Then:
    blank if none ran. `severe`: accepted findings that would have cost days of wrong values or
    lasting harm if shipped. `fix_caused`: findings aimed at code an earlier fix in the same task
    added. `escape_of`: when the task fixes a bug an earlier review let through, that task's slug,
-   whoever found the bug, the owner included. The main session saves each reviewer's report in full
-   as `reports/<reviewer>-<round>.md` in the run folder. Doc reviews add section 9's rows. Update
-   the actions file (section 6).
+   whoever found the bug, the owner included; such a task's spec first asks for a test reproducing
+   the bug (E2E or a smoke check, else a unit test), run and seen failing before the fix (its output
+   in `log.md`), keeps it, and appends a line per bug to `escapes.csv` in the ledger folder
+   (append-only; columns and stages: the blueprint's `docs/claude-setup.md`). `acceptance-tester`
+   rows: `findings` failed and unclear lines, `accepted` confirmed failures and real spec or app
+   gaps, `rejected` the rest, `severe` also each accepted failure on a page with numbers, money or
+   risk, `fix_caused` 0. `security-reviewer`: `severe` its accepted `critical` and `high` findings.
+   The main session saves each reviewer's report in full as `reports/<reviewer>-<round>.md` in the
+   run folder. Doc reviews add section 9's rows. Update the actions file (section 6).
 10. `summarizer` for long logs, check output, crawl reports or pasted server output.
 
 Stopped by a limit, for every agent: a run is not a result, however finished it looks, when it ends
@@ -285,7 +320,8 @@ time, or is an API `rate_limit_error`), has a line whose text, after any list ma
 starts `BLOCKED (limit):`, has a `not read` or tool-error line naming such a limit, or lacks,
 anywhere in its report (the reply, or the file its prompt named), the line its agent file names
 (`Biggest win:`, `Least sure:`, `Unclear:`, `Verdict:` for a challenger compare, `Approaches:` for
-a blind step, `Counts:` for the acceptance tester if its file names it; for an agent with none
+a blind step, `Counts:` (or a whole-report `REFUSED:` or `NOT RUN:`) for the acceptance tester,
+`Checked:` for the security reviewer; for an agent with none
 named, its output is cut off); lines after it do not matter. A 403 or 429 that the tool shows as
 the host's own answer is a `not read`, not a stop; a 429 as an API error, or 429s from two
 different hosts in a row, is the agent's own limit. After the reset, in the same session and with
@@ -375,10 +411,14 @@ process runs since the last review
 (`gh run list --workflow Process --limit 100`). Doc-only tasks (section 9) count toward neither the
 10 tasks nor the ratios below; the view leaves out their run-ledger rows (no builder), so their
 owner stops are read from the run ledger directly. Triggers:
-- A reviewer over 70% rejected in its last 4 runs (noisy), or with no accepted finding of its
-  own in its last 3 (redundant): propose going lighter or dropping it. Not for the challenger
-  (section 8), nor `back-check` (section 2, step 7), where finding nothing is the good outcome.
+- A reviewer over 70% rejected in its last 4 runs (noisy), or with no accepted finding of its own in
+  its last 3 (redundant): propose going lighter or dropping it. Not for the challenger (section 8),
+  nor `back-check` (section 2, step 7), where finding nothing is the good outcome. For
+  `security-reviewer` (a rare, severe class: finding nothing is expected) they only ask the owner
+  whether to keep it; a proposal to drop `acceptance-tester` gives the E2E tests it added.
 - Any escape in trust territory: propose going heavier there (model, effort, or a checklist item).
+- `escapes.csv` since the last review: 2 or more in one `stage`: propose a change there; append any
+  run-ledger `escape_of` missing there. List projects with no Security paths or acceptance file.
 - More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
   trust-territory paths.
 - Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.

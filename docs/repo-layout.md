@@ -16,6 +16,7 @@ myapp/
     requirements/           00-index.md (status table), area files, stages/, 14-decisions-log.md
     agents.md               the agent profile (for the shared agents)
     spec-template.md        the form for every Tier 1-3 change
+    acceptance.md           the acceptance tester's setup: dev app, guarded seed, E2E folder
     ux-review.md            instructions for the UX reviewer (who they are, what to look for)
     trust-review.md         only when pages show numbers people act on
     setup.md, running.md, backups.md, home-server.md, plugins.md, languages.md, ...
@@ -47,6 +48,7 @@ private/
     agent-ledger.csv        one row per reviewer run
     run-ledger.csv          one row per task (tiers, retries, owner stops, escapes)
     drill-ledger.csv        one row per drill case run, appended only by the runner
+    escapes.csv             one line per bug a review let through, by stage (from the first one)
     drills/                 drill cases and their keys, never public
     process-reviewed.txt    shas of commits the process audit lists that a session has looked at
     server-output/          output the owner pasted from the server, for Claude to read

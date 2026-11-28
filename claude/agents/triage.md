@@ -13,9 +13,11 @@ what is in scope) and the spec. Produce one decision list.
 Steps:
 1. Merge findings that describe the same problem; keep the clearest wording and the best fix.
 2. Check each code finding against the code. Reject a finding that is wrong, out of the spec's
-   scope, a taste preference with no user impact, already handled, or against the requirements;
-   say why in one short phrase.
-3. Order: trust findings first, then bugs, then fixes.
+   scope, a taste preference with no user impact, already handled, or against the requirements; say
+   why in one short phrase. An acceptance `failed` line whose expected value neither the spec nor
+   the acceptance file's fixture facts give is the tester's error, unless what it saw is wrong on
+   its own (NaN, undefined, an error page, an empty value).
+3. Order: trust and security findings first, then bugs, then fixes.
 4. For each ask, pick the option you recommend and mark it `cosmetic` (agents may decide) or
    `owner` (anything under the profile's "Owner decides", product behavior, or the
    requirements).
@@ -24,7 +26,7 @@ Steps:
 Output exactly:
 ```
 FIX/BUG (send to builder):
-1. <page or file> > <part>: <change> [source: ux|trust|code]
+1. <page or file> > <part>: <change> [source: ux|trust|code|security|acceptance]
 OWNER DECISIONS:
 - <question> | recommend: <option> | why: <one line>
 COSMETIC ASSUMED:
