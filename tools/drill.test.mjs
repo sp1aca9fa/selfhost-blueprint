@@ -1473,11 +1473,11 @@ test('neutralProblems: the programme is named nowhere the reviewer can see', () 
   const clean = {
     prompt: 'Review this change.',
     folder: '/tmp/rv-x/repo',
-    profile: 'p',
     spec: 's',
     agentText: 'a',
   };
   assert.deepEqual(neutralProblems(clean), []);
+  assert.deepEqual(neutralProblems({ ...clean, profile: 'Drills run monthly.' }), []);
   for (const field of Object.keys(clean)) {
     assert.equal(neutralProblems({ ...clean, [field]: 'a Drill here' }).length, 1, field);
   }
@@ -2222,7 +2222,7 @@ test('run: raw output from an earlier run is not overwritten', () => {
   assert.match(r.err, /raw folder for s01 already exists/);
 });
 
-test('run: the agent text or the profile naming the programme is refused before any token', () => {
+test('run: the agent text naming the programme is refused before any token; the profile may name it', () => {
   const fx = makeFixture();
   const fake = makeFake();
   fake.queue();
@@ -2256,9 +2256,8 @@ test('run: the agent text or the profile naming the programme is refused before 
 
   const named = makeFixture({ headProfile: `${PROFILE}\nDrills run monthly.\n` });
   const second = runCli(named, fake, 'named');
-  assert.equal(second.status, 1);
-  assert.match(second.out, /refused: the profile names the programme/);
-  assert.equal(fake.reviews().length, 0);
+  assert.doesNotMatch(second.out, /names the programme/);
+  assert.equal(fake.reviews().length, 1);
 });
 
 test('run: an inherited GIT_DIR and uncommitted texts do not reach the clone or the reviewer', () => {

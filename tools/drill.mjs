@@ -950,13 +950,15 @@ export function checkClone({ source, ledgerDir, caseDef: c, prepared }) {
   return problems;
 }
 
-// What the reviewer can see must not name the programme.
-export function neutralProblems({ prompt, folder, profile, spec, agentText }) {
+// What the reviewer can see must not name the programme, where it differs from a real review. The
+// profile is not checked: real reviews read the same file, so its mentions of the programme tell
+// the reviewer nothing about this run (owner-approved, 2026-11-28). The answers are kept out by
+// checkClone.
+export function neutralProblems({ prompt, folder, spec, agentText }) {
   const named = /drill/i;
   const problems = [];
   if (named.test(prompt)) problems.push('the prompt names the programme');
   if (named.test(folder)) problems.push('the folder names the programme');
-  if (named.test(profile)) problems.push('the profile names the programme');
   if (named.test(spec)) problems.push('the spec names the programme');
   if (agentText !== undefined && named.test(agentText))
     problems.push('the agent text names the programme');
@@ -1544,7 +1546,6 @@ export function validateCase({ source, ledgerDir, id, install, date = localDate(
       ...neutralProblems({
         prompt: promptFor(prepared, c),
         folder: prepared.clone,
-        profile: texts['docs/agents.md'].toString(),
         spec: readFileSync(join(caseDir, 'spec.md'), 'utf8'),
       }),
     );
@@ -1656,7 +1657,6 @@ function runCase({
         ...neutralProblems({
           prompt,
           folder: prepared.clone,
-          profile: texts['docs/agents.md'].toString(),
           spec: readFileSync(join(caseDir, 'spec.md'), 'utf8'),
           agentText: plan.agent.prompt,
         }),
