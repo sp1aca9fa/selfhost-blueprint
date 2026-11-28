@@ -47,8 +47,16 @@ Rules:
   `run_in_background`, and end your turn; the exit notice wakes you. Never poll its log, since each
   poll re-reads your whole context. While fixing, rehearse on a small sample; do the full run once,
   at the end.
-- After editing a source file temporarily (a probe or mutation check), restore it with
-  `git checkout -- <file>`, never `cp` (`cp` may ask before overwriting and hang the shell).
+- Before editing a file temporarily (a probe or mutation check), with `<r>` the spec's folder plus
+  `/restore` and each command run from the repo root: if `<r>/<file>.orig` exists, a restore is
+  pending: stop and report it; never copy over it. Else `mkdir -p <r>/$(dirname <file>)`,
+  `command cp -f <file> <r>/<file>.orig` (a plain `cp` may ask and hang the shell) and
+  `sha256sum <file> > <r>/<file>.sha256`; while the copy is there, edit the file only for the
+  probe. Restore with `command cp -f <r>/<file>.orig <file>` or the inverse Edit, then
+  as one command
+  `sha256sum -c <r>/<file>.sha256 && command rm -f <r>/<file>.orig <r>/<file>.sha256`. Never keep
+  the text only in memory, never redirect output onto the file, and never `git checkout`,
+  `git restore`, `git reset` or `git stash` any file. A failed check: stop and report it.
 
 Output (short, no narration):
 ```
@@ -58,3 +66,7 @@ Assumptions: <each assumption about data, calculations or users, with the rule i
 Decisions for the owner: <anything the profile lists under "Owner decides"; or none>
 Concerns: <what the reviewer should probe; backlog ideas; or none>
 ```
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the output
+above for the part done (`CHECKS: not run` if not run), then a last line
+`BLOCKED (limit): done <list>; left <list>` (parts of the chunk; each copy you made still in `<r>`
+as `probe <file>`).

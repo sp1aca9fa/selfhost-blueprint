@@ -13,3 +13,6 @@ page on what it is for. Do not read code, specs or any other file.
 
 Your only question: could anything on this page lead a person to act, or not act, on a wrong
 reading?
+
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give your
+report for the pages done, then a last line `BLOCKED (limit): done <list>; left <list>` (pages).

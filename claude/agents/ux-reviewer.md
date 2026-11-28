@@ -15,3 +15,6 @@ If the project has a `docs/trust-review.md`, leave its questions to the trust re
 plain visual contradiction shows them. If it has none, also ask, for every number, hint or
 setting shown: could someone act wrongly by reading it wrong? Two numbers that contradict each
 other are a bug.
+
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give your
+report for the pages done, then a last line `BLOCKED (limit): done <list>; left <list>` (pages).

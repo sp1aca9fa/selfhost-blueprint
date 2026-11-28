@@ -281,20 +281,29 @@ Then:
 
 Stopped by a limit, for every agent: a run is not a result, however finished it looks, when it ends
 on a usage or rate limit of the agent's own tools or account (the error names usage or a reset
-time), has a line starting `BLOCKED (limit):`, has a `not read` or tool-error line naming such a
-limit, or lacks the closing line its agent file names (`Biggest win:`, `Least sure:`, `Unclear:`,
-`Verdict:`; for an agent with none named, its output is cut off). A site's 403 or 429 is a
-`not read`, not a stop. After the reset, in the same session and with that agent's context under
-about 150k, the main session resumes it with `SendMessage`. Otherwise (a new session, or past 150k)
-a fresh agent of the same name and row gets the inputs the stopped one was started with (step 6
-for a reviewer). A fresh builder also gets `log.md`, the partial report, its `left` list and the
-files with partial edits, and before any other edit restores each copy left in `<r>`, the run
-folder's `restore/` (`command cp -f <r>/<file>.orig <file>`, `sha256sum -c <r>/<file>.sha256`,
-then both deleted); a failed check stops it. A fresh reviewer covers the whole scope. On both
-routes triage and `reports/<reviewer>-<round>.md` get the partial report with the later one. The
-stopped run and its resume or replacement make one agent-ledger row, which counts each finding
-once (a repeat from the partial report is not a duplicate). Never a second agent while this rule
-says resume. `log.md` records which route was taken.
+time, or is an API `rate_limit_error`), has a line whose text, after any list marker, emphasis or backtick,
+starts `BLOCKED (limit):`, has a `not read` or tool-error line naming such a limit, or lacks,
+anywhere in its report (the reply, or the file its prompt named), the line its agent file names
+(`Biggest win:`, `Least sure:`, `Unclear:`, `Verdict:` for a challenger compare, `Approaches:` for
+a blind step, `Counts:` for the acceptance tester if its file names it; for an agent with none
+named, its output is cut off); lines after it do not matter. A 403 or 429 that the tool shows as
+the host's own answer is a `not read`, not a stop; a 429 as an API error, or 429s from two
+different hosts in a row, is the agent's own limit. After the reset, in the same session and with
+that agent's context under about 150k, the main session resumes it with `SendMessage`. Otherwise
+(a new session, or past 150k) a fresh agent of the same name and row gets the inputs the stopped
+one was started with (step 6 for a reviewer). A fresh builder also gets `log.md`, the partial
+report if any, its `left` list and the files with partial edits. A resumed builder is told to
+resolve its own copies first. When a builder returns, or stops and is replaced rather than resumed,
+and before any builder starts, the main session lists the files in `<r>` (the run folder's
+`restore/`, `find <r> -type f`): a copy there is a failed restore that only the main session resolves
+(`diff -u <r>/<file>.orig <file>`, then `command cp -f <r>/<file>.orig <file>` and `sha256sum -c`,
+or the probe hunk reverted when the diff shows more, or the file kept; both files deleted and why
+in `log.md`), never while a builder that may own it runs or waits for a resume; a builder never
+restores a copy it did not make. `find <r> -type f` prints nothing before step 8's commit. A fresh reviewer covers the whole scope. On both routes triage and
+`reports/<reviewer>-<round>.md` get the partial report with the later one. The stopped run and its
+resume or replacement make one agent-ledger row, which counts each finding once (a repeat from the
+partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
+records which route was taken.
 
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
 git-ignored) in place, with the fields `/wrap` steps 3 and 4 name (the agents running with id,
@@ -305,7 +314,7 @@ On resume after a compaction or in a new session it reads that file and compares
 that is not a submodule and that the spec or hand-off names (the blueprint's `private/`),
 `git -C <folder> status --porcelain`. An agent from an ended session is gone and is redone by a
 fresh one (above); for a builder, the files the spec lets it edit are checked for partial edits
-first, and the fresh builder is told which and restores its copies as above.
+first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 
 ## 6. Writing for the owner (the actions file)
 
@@ -331,16 +340,20 @@ index markers. After any item edit,
 `node <ops>/actions-index.mjs build <index>`, and `check` before each commit: it fails on a stale
 index, a bad header, an item over 40 lines or an index over 200. Detail an item cannot hold goes
 word for word in `actions/detail/<id>.md`, linked from the item and never needed to decide. Before
-shortening, list the old text's facts, numbers, reasons, conditions, risks, defaults and owner lines
-in the run's `log.md` (when no task runs, in a `.agent-runs/<date>-<slug>/log.md` made for the
-shortening) and check each against the new text; what is needed to decide stays in the item:
-split, never cut.
+shortening, save the item's text in the run folder (`<id>.before-<n>.md`, a new `<n>` each time),
+and list the old text's facts, numbers, reasons, conditions, risks, defaults and owner lines
+in the run's `log.md` under `Fact list: <id>` (when no task runs, in a
+`.agent-runs/<date>-<slug>/log.md` made for the shortening) and check each against the new text;
+what is needed to decide stays in the item: split, never cut.
 
 A command step is run first on a throwaway copy, and its expected output comes from that run. The
 copy keeps the real repo's git settings, submodules and remote branches, and a run that should fail
-is shown failing. A step that can only run on the server says `Not rehearsed: <why>`. When items with commands were
-added or changed: once per task, `code-reviewer-light` with `Mode: actions`, the file's path and the
-item ids (for an index, also each such item's file and the files of the open steps); one ledger row, reviewer `code-reviewer-light-actions`.
+is shown failing. A step that can only run on the server says `Not rehearsed: <why>`. When items
+with commands were added or changed, or an item was shortened (with no task: once for that
+shortening, with its `log.md`): once per task, `code-reviewer-light` with `Mode: actions`, the
+file's path and the item ids (for an index, also each such item's file and the files of the open
+steps; for a shortened item, its old text (the first saved copy, `<n>` = 1), and the `log.md` path with its
+`Fact list: <id>`); one ledger row, reviewer `code-reviewer-light-actions`.
 
 Done items, settled decisions, read comments and answered ideas move to the done file, newest first,
 each entry `- <date>: <id> (<title>): ...` with the id right after the date (else `new` can hand it
@@ -459,9 +472,14 @@ dropped or its model or effort lowered, a focus point dropped or weakened; in do
 is a level 3 hunk, on the doc paths or not, and a setup edit with a back-check (section 2, step 7);
 until it lands, hunks are leveled by the profile as it was. A path edit is judged by the files the
 old and new paths select (`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with
-and without the flag): a file dropped either way narrows, and both lists empty is a doubt (it
-narrows). Doubt goes up. `log.md` records each hunk's level and the criterion that
-decided it.
+and without the flag), on the working tree and on the base tree
+(`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
+`GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule the same with a second
+scratch index (absolute paths for both) and `git -C <sub> read-tree` of `<base>:<sub>`, pathspecs
+relative to `<sub>` and `<sub>/` put in front of its output): a file dropped either way, on either
+tree, narrows, except a rename (`git diff -M <base>`) whose new name the new paths select, and
+both lists empty is a doubt (it narrows). Doubt goes up. `log.md` records each hunk's level and
+the criterion that decided it.
 - Level 3: the hunk adds or changes a number (a value something is computed, decided or checked
   with; not an id, a version or a record's date), formula, definition, threshold, tolerance, default,
   method, worked example or expected value; a money, tax or legal rule the app applies (not a
@@ -503,7 +521,7 @@ A doc inside a submodule is diffed there (`git -C <sub>`, doc paths relative to 
 read from the parent: for a range `<old>..<new>`, `git rev-parse <old>:<sub>` and `<new>:<sub>`
 (no old id: a new submodule, each doc whole); on the working tree,
 `git -C <sub> diff <old id> -- <doc paths>`, the old id from `<base>:<sub>`, `<base>` the parent
-commit the task started from (`log.md` records it with the spec). Its adoption boundary
+commit the task started from (`log.md` records it at the task's start). Its adoption boundary
 is the submodule commit the adoption commit's pointer records. On the working tree the parent and
 each submodule with doc paths add their untracked doc files, each whole
 (`git [-C <sub>] ls-files --others --exclude-standard -- <doc paths>`). Doc reviewers get the
@@ -569,9 +587,9 @@ joins words hyphenated across line breaks and collapses whitespace, then runs a 
 found. A page it cannot fetch or turn into text, or a quote not found, counts as not read; a quote
 not found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read
 is never confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5,
-"Stopped by a limit") is resumed or replaced first, and one whose `not read` lines are all
-`blocked` or `not reached` is rerun once (after the reset if a limit is near) before any claim is
-tracked; only a finished run that read nothing then counts as not run, so its claims are tracked,
+"Stopped by a limit") is resumed or replaced first, and the claims a run marked `blocked` or
+`not reached` are rerun once (after the reset if a limit is near) before any of them is tracked;
+only a finished run that read nothing then counts as not run, so its claims are tracked,
 and the blueprint's global actions file gets an item with the cause (section 1). A task's
 `No outside example:` lines (from `doc-reviewer-examples`) go into `log.md`; those a reference tool
 only the owner runs could give a value for join the task's action step (item 5 below), the rest go

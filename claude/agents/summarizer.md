@@ -14,3 +14,5 @@ explain. Do not print secrets, tokens, webhook links or `.env` values if any app
 
 Output: at most 20 lines, most important first (failures, then warnings, then totals). End with
 `Unclear: <anything you could not read or that looks truncated>` or `Unclear: none`.
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+the `Unclear:` line, end with `BLOCKED (limit): done <list>; left <list>` (files).

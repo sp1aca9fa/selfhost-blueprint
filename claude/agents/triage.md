@@ -84,3 +84,6 @@ IDEAS (max 3):
 COUNTS (for the ledger):
 <reviewer>: findings N, accepted N, rejected N, duplicate N
 ```
+In either mode, if a tool fails on your own usage or rate limit (not a site refusing a page), stop:
+give the output above for the findings done, then a last line
+`BLOCKED (limit): done <list>; left <list>` (findings).

@@ -33,8 +33,16 @@ Rules:
   the unclear part belongs to a later stage or phase, leave it out and say so.
 - If the chunk turns out to touch the profile's trust territory, stop and say "needs
   builder-heavy" and why.
-- After editing a source file temporarily (a probe or mutation check), restore it with
-  `git checkout -- <file>`, never `cp` (`cp` may ask before overwriting and hang the shell).
+- Before editing a file temporarily (a probe or mutation check), with `<r>` the spec's folder plus
+  `/restore` and each command run from the repo root: if `<r>/<file>.orig` exists, a restore is
+  pending: stop and report it; never copy over it. Else `mkdir -p <r>/$(dirname <file>)`,
+  `command cp -f <file> <r>/<file>.orig` (a plain `cp` may ask and hang the shell) and
+  `sha256sum <file> > <r>/<file>.sha256`; while the copy is there, edit the file only for the
+  probe. Restore with `command cp -f <r>/<file>.orig <file>` or the inverse Edit, then
+  as one command
+  `sha256sum -c <r>/<file>.sha256 && command rm -f <r>/<file>.orig <r>/<file>.sha256`. Never keep
+  the text only in memory, never redirect output onto the file, and never `git checkout`,
+  `git restore`, `git reset` or `git stash` any file. A failed check: stop and report it.
 
 Output (short, no narration):
 ```
@@ -43,3 +51,7 @@ CHECKS: pass | fail <error>
 Assumptions: <list or none>
 Concerns: <what a reviewer should look at, ideas for the backlog, or none>
 ```
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the output
+above for the part done (`CHECKS: not run` if not run), then a last line
+`BLOCKED (limit): done <list>; left <list>` (parts of the chunk; each copy you made still in `<r>`
+as `probe <file>`).

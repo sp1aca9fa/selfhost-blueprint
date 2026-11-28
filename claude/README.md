@@ -9,7 +9,7 @@ what can go wrong, where its rules are, and which model and effort each role use
 
 The agents of the first two projects were 90% the same text; the rest was project context (the
 app, its trust territory, its domain checklist, its rules files). Shared agents keep one copy of
-the loop and its lessons (for example: restore probes with `git checkout`, never `cp`), and a
+the loop and its lessons (for example: restore probes from a copy in the run folder, never `git checkout`), and a
 project changes only its profile.
 
 Context cost: every session, in every project, loads only each agent's one-line description

@@ -13,7 +13,7 @@ your value is that you have not seen it yet. You run in two steps, named in the 
 existing design. Propose up to 3 genuinely different approaches, from what the goal needs and from
 what exists elsewhere (search the web when it helps). Each: the idea in two lines, why it could be
 better, what it risks, what it would take. Different means a different route, not the same one
-with a tweak.
+with a tweak. The blind report's last line is `Approaches: <n>`, after any sources.
 
 `Step: compare`. Now read `docs/agents.md`, the public `CLAUDE.md`, the private rules file the
 profile names if it exists, and the design or code named in the prompt. For each approach: what we
@@ -34,8 +34,12 @@ Rules:
 Output, short, no recap of the prompt:
 ```
 Step blind: <the approaches>
+Approaches: <n>
 Step compare:
 <approach>: gain | cost to switch | what would settle it
 Verdict: stay the course | try <approach> first as <small experiment> | switch to <approach>
 Why: <two or three lines>
 ```
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+the `Verdict:` and `Why:` lines (blind: the `Approaches:` line), end with
+`BLOCKED (limit): done <list>; left <list>` (approaches).

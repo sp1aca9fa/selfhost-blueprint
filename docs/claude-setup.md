@@ -14,7 +14,7 @@
   the owner must do or decide goes only in the actions file, and the report says whether there is
   anything new there.
 - **Permissions** (`.claude/settings.json`, committed; template in `templates/.claude/`; the
-  sandbox: [sandbox.md](sandbox.md)) deny `git push`, every `gh` group except `gh run`, and
+  sandbox: [sandbox.md](sandbox.md)) deny `git push`, the `gh` groups the template lists, and
   `gh run cancel`, `delete` and `rerun` (the loop uses only `gh run list` and `view`), reading
   `.env`, `.env.*` or key files at any depth or anything in `~/.ssh/`, and editing `.claude/`. A
   deny beats any allow; any exception narrows the project's own rule, with its reason in the
@@ -27,14 +27,19 @@
   `gh run list`). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
   `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes stays. The
   barrier is a `PreToolUse` hook on Bash, required in every project: `gh` runs only as
-  `gh run list`, `view` or `watch`, and any command holding `git` and `push` is blocked (exit 2
-  with a message). Wiring it edits `.claude/`, which Claude is refused: an owner step, with the text
+  `gh run list`, `view` or `watch`, and it blocks any command holding `git` and the word `push` (a false block, as on a commit
+  message naming push, is loud and the owner runs it), in any segment or `sh -c` (exit 2 with a
+  message). Wiring it edits `.claude/`, which Claude is refused: an owner step, with the text
   Claude wrote, open until the hook script lands. Each project checks once, in its own session,
-  that `cat .env` and a planted `x.pem` (each at the root and in a subfolder),
-  `cat ~/.ssh/known_hosts`, `gh api user`, `gh workflow list` and `gh pr list` are refused by the
-  permission rule (its denial message, not a git, network or auth error), that `gh run list`
-  works, that `git status --porcelain` and `git diff HEAD --stat` show no masked file, and, with
-  the hook, that `gh run -R <owner/repo> cancel 1` and `git -C . push --dry-run` are refused by it.
+  that `sandbox.enabled` is true in the merged settings, local file included; that `cat .env` and
+  a planted `x.pem` (each at the root and in a subfolder), `cat ~/.ssh/known_hosts`, `gh api user`,
+  `gh workflow list` and `gh pr list` are refused by the permission rule (its denial message, not
+  a git, network or auth error); that a read of a planted `.env` without `cat`
+  (`node -p "require('fs').readFileSync('.env','utf8').length"`) is refused too (an error, not
+  a number; ENOENT means none was planted); that `gh run list` works; that `git status --porcelain` and `git diff HEAD --stat`
+  show no masked file; and, with the hook, that `gh run -R <owner/repo> cancel 1` and
+  `git -C . push --dry-run`, `git --no-pager push --dry-run` and
+  `git -c alias.p=push p --dry-run` are refused by it.
 - The global git ignore (`~/.gitignore_global`) lists only `CLAUDE.local.md`,
   `.claude/settings.local.json`, `.mcp.json` (it may hold keys) and tool scratch folders.
 
