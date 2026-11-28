@@ -13,7 +13,8 @@ of normal work.
   and the documentation sites the project's providers publish. Nothing else by default.
 - Writes beyond the project: package-manager caches only (`~/.cache`, `~/.local/share/pnpm`,
   `~/.npm`).
-- Denied: reading `.env*` files; editing `.claude/**` (Claude cannot loosen its own settings).
+- Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
+  Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: only commands that cannot run sandboxed and are safe (the dev server, the
   page crawler's browser, a production build that needs real sockets). Each one named exactly.
 

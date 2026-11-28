@@ -9,6 +9,9 @@
 ## Pages touched
 <page names as in docs/pages.md; "none" before D1 or with no UI>
 
+## Files the builder may edit
+<paths or globs, per chunk; a new session checks them for a dead builder's partial edits>
+
 ## Acceptance criteria
 - [ ] <checkable statement>
 

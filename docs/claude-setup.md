@@ -13,6 +13,28 @@
   no emoji, restating each item before commenting on it, and reports that hold no actions: what
   the owner must do or decide goes only in the actions file, and the report says whether there is
   anything new there.
+- **Permissions** (`.claude/settings.json`, committed; template in `templates/.claude/`; the
+  sandbox: [sandbox.md](sandbox.md)) deny `git push`, every `gh` group except `gh run`, and
+  `gh run cancel`, `delete` and `rerun` (the loop uses only `gh run list` and `view`), reading
+  `.env`, `.env.*` or key files at any depth or anything in `~/.ssh/`, and editing `.claude/`. A
+  deny beats any allow; any exception narrows the project's own rule, with its reason in the
+  profile's "Setup changes". Under the sandbox a denied file that git tracks is masked
+  (`git status` shows it modified, `git diff` fails on it), so each project renames a tracked
+  `.env.example` to `env.example` (as the template does), and any tracked file matching the key
+  patterns the same way, and updates every path naming it; named patterns in place of `.env.*` are
+  no fallback (they let `.env.production` through). Limits: a `Read` deny binds shell commands
+  (`cat .env`) only under the sandbox; `gh`'s token file cannot be denied (the loop needs
+  `gh run list`). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
+  `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes stays. The
+  barrier is a `PreToolUse` hook on Bash, required in every project: `gh` runs only as
+  `gh run list`, `view` or `watch`, and any command holding `git` and `push` is blocked (exit 2
+  with a message). Wiring it edits `.claude/`, which Claude is refused: an owner step, with the text
+  Claude wrote, open until the hook script lands. Each project checks once, in its own session,
+  that `cat .env` and a planted `x.pem` (each at the root and in a subfolder),
+  `cat ~/.ssh/known_hosts`, `gh api user`, `gh workflow list` and `gh pr list` are refused by the
+  permission rule (its denial message, not a git, network or auth error), that `gh run list`
+  works, that `git status --porcelain` and `git diff HEAD --stat` show no masked file, and, with
+  the hook, that `gh run -R <owner/repo> cancel 1` and `git -C . push --dry-run` are refused by it.
 - The global git ignore (`~/.gitignore_global`) lists only `CLAUDE.local.md`,
   `.claude/settings.local.json`, `.mcp.json` (it may hold keys) and tool scratch folders.
 
@@ -55,7 +77,8 @@ session loads it only when it does agent work. It holds:
   reviewers with different jobs before anything is built from them or pushed (consistency; clarity;
   outside sources; recomputed numbers; edge cases). Text from before adoption is caught up doc by
   doc, about 300 agent runs per project at most before it is reported. The profile names its doc
-  paths, floor and focus; the owner decides only what a short closed list names.
+  paths, floor and focus (an edit narrowing them is a Tier 3 setup edit with a back-check); the
+  owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
   view, the process audit, a batch of drills only if the setup changed; proposals with their numbers
   to the owner, changes
