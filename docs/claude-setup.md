@@ -329,12 +329,16 @@ on the real bug reads as a miss. Findings outside every window are counted, not 
 starts like a finding but has no `file:line` counts as `malformed`.
 
 A case is scored only when the JSON status shows success, the answer's last non-empty line starts
-`Biggest win:` (one report sentence, `No new actions raised.` or `New actions from this round are in
-...`, may follow it), no required read was denied, the model matches and the anchors held. A denied
-bare `git diff`, `log` or `show` is a required read: no shell operator, no global option, no deny-list
-match. A piped or retried command is not, since the bare read stayed open to it; a denial matching the
-deny list is the boundary working. Neither stops anything. A Bash denial with no readable command
-stays unknown.
+with the closing line its reviewer's agent file names (`Biggest win:` for the code reviewers; one
+report sentence, `No new actions raised.` or `New actions from this round are in ...`, may follow
+it), no required read was denied, the model matches and the anchors held. A run stopped by a limit
+(a line starting `BLOCKED (limit):`, or a usage or rate-limit error) prints `rerun`, its row stays
+blank and `run --resume` reruns it after the reset; an answer without its closing line prints `cut
+off`. A case for a reviewer whose findings are not `[bug|fix|ask]` lines, or whose closing line is
+not known, is refused before any token. A denied bare `git diff`, `log` or `show` is a required
+read: no shell operator, no global option, no deny-list match. A piped or retried command is not,
+since the bare read stayed open to it; a denial matching the deny list is the boundary working.
+Neither stops anything. A Bash denial with no readable command stays unknown.
 
 When `caught` is below planted, it is also unknown if an unreadable location could be a file with a
 bug: a finding's path that is a suffix or base name of a window's file, or that whole path under
@@ -367,9 +371,10 @@ Limits:
 - A finding inside a window about something else still counts as caught. A finding over 40 lines on
   the real bug reads as a miss, and only a reader of the raw answer can tell. Many narrow findings
   are counted as other, not capped.
-- A blank arises only on a doubtful miss, so a resume re-draws misses and never catches, and a resumed
-  score can read high. `compare` marks such a case `[resumed]` and says so on the totals line. The
-  view's status line does not mark it.
+- A blank arises on a doubtful miss or on a run stopped by a limit, so a resume re-draws misses and
+  never catches, and a resumed score can read high. `compare` cannot tell a rerun from a doubtful
+  miss and marks both `[resumed]`, saying so on the totals line. The view's status line does not
+  mark it.
 - Only the first `path:line` of a finding is read, so `z.ts:3, y.ts:120: ...` is scored on `z.ts`. A
   tagged line with no file blanks the case, unless a word in it looks like a file
   (`price/volume ratio ...`), when it reads as a miss with `malformed 1`. Both can turn a catch into a

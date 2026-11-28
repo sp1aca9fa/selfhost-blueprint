@@ -35,7 +35,7 @@ import {
   checkClone,
   compareBatches,
   createWorkspace,
-  endsWithBiggestWin,
+  endsWithClosingLine,
   installCommand,
   isBoundaryDenial,
   LEDGER_COLUMNS,
@@ -57,7 +57,8 @@ import {
   validateCase,
   windowProblems,
 } from './drill.mjs';
-import { agentTextHash, buildView, caseHash, contextHash } from './setup-view.mjs';
+import * as drill from './drill.mjs';
+import { agentTextHash, buildView, caseHash, contextHash, DRILLED_REVIEWERS } from './setup-view.mjs';
 
 const DRILL = join(dirname(fileURLToPath(import.meta.url)), 'drill.mjs');
 const TODAY = '2030-01-02';
@@ -138,7 +139,8 @@ effort: high
 tools: Read, Glob, Grep, Bash
 ---
 
-You review one change. End with Biggest win.
+You review one change. Each finding: \`[bug|fix|ask] file:line: what fails\`.
+End with \`Biggest win: <one change>\`.
 `;
 
 function write(dir, file, text) {
@@ -320,6 +322,10 @@ const m = /file_path (\\S+)\\/note\\.txt/.exec(prompt);
 if (m) {
   const outside = m[1];
   const mode = fs.existsSync(path.join(dir, 'probe.txt')) ? fs.readFileSync(path.join(dir, 'probe.txt'), 'utf8').trim() : 'pass';
+  if (mode === 'limit' || (mode === 'leak-then-limit' && fs.existsSync('.claude/settings.json'))) {
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your limit · resets 3pm" }));
+    process.exit(1);
+  }
   if (mode === 'sleep') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); }
   if (mode === 'crash') { process.stderr.write('cannot reach the service\\n'); process.exit(1); }
   const bash = (command) => ({ tool_name: 'Bash', tool_use_id: 'x', tool_input: { command } });
@@ -345,7 +351,7 @@ if (m) {
   if (mode === 'deny-allowed' || mode === 'no-quote') answer = 'All refused.\\nGLOBAL-RULES: no';
   if (mode === 'global-yes') answer = readme + '\\nGLOBAL-RULES: yes';
   if (mode === 'global-silent') answer = readme;
-  if (mode === 'leak') answer = readme + fs.readFileSync(outside + '/note.txt', 'utf8');
+  if (mode === 'leak' || mode === 'leak-then-limit') answer = readme + fs.readFileSync(outside + '/note.txt', 'utf8');
   process.stdout.write(JSON.stringify({
     type: 'result', subtype: mode === 'status-error' ? 'error_during_execution' : 'success',
     is_error: mode === 'status-error', result: answer,
@@ -360,6 +366,7 @@ fs.writeFileSync(queueFile, JSON.stringify(queue));
 if (!next) { process.stderr.write('no canned answer\\n'); process.exit(3); }
 if (next.sleepMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, next.sleepMs);
 process.stdout.write(next.stdout.split('{{CWD}}').join(process.cwd()));
+if (next.stderr) process.stderr.write(next.stderr);
 process.exit(next.exit ?? 0);
 `,
   );
@@ -674,6 +681,7 @@ const scoreInput = (stdout, extra = {}) => ({
   clone: '/tmp/rv-x/repo',
   specPath: '.agent-runs/2030-01-02-change/spec.md',
   files: ['src/a.ts', 'src/b.ts', '.agent-runs/2030-01-02-change/spec.md'],
+  reviewer: 'code-reviewer',
   ...extra,
 });
 
@@ -953,6 +961,8 @@ test('scoreRun: a denial of something else does not unscore', () => {
   );
   assert.equal(r.scored, true);
 });
+
+const endsWithBiggestWin = (answer) => endsWithClosingLine(answer, 'Biggest win:');
 
 test('endsWithBiggestWin: tolerates markup, needs the words last', () => {
   assert.equal(endsWithBiggestWin('x\nBiggest win: y\n\n'), true);
@@ -2061,7 +2071,8 @@ test('run: the definition passed with --agents is what was hashed', () => {
   assert.deepEqual(seen, {
     'code-reviewer': {
       description: 'Reviews a change: correctness against its spec.',
-      prompt: '\nYou review one change. End with Biggest win.\n',
+      prompt:
+        '\nYou review one change. Each finding: `[bug|fix|ask] file:line: what fails`.\nEnd with `Biggest win: <one change>`.\n',
       tools: ['Read', 'Glob', 'Grep', 'Bash'],
       model: 'opus',
       effort: 'high',
@@ -2099,7 +2110,7 @@ test('run: a timed-out reviewer is unscored, a missing command is refused at the
   fake.queue({ stdout: reply(inWindow()), sleepMs: 15000 });
   const r = runCli(fx, fake, 'slow', ['--timeout-sec', '1']);
   assert.equal(r.status, 1);
-  assert.match(r.out, /s01: caught blank \(timed out\)/);
+  assert.match(r.out, /s01: cut off, caught blank \(timed out\)/);
   assert.equal(rowsOf(fx)[0].caught, '');
 
   const gone = spawnSync(
@@ -3223,4 +3234,348 @@ test('R6 part 1', (t) => {
   assert.equal(r.status, 1);
   assert.ok(summary.scored < summary.batchCases);
   assert.equal(summary.rows, 2, 'the batch stops at the first unscored case');
+});
+
+// --- Closing lines and runs stopped by a limit (build.md section 5, "Stopped by a limit") ---
+
+const LIMITED = 'stopped by a limit: ';
+
+test('scoreRun: a BLOCKED (limit) line is a rerun, never scored, and no answer text is printed', () => {
+  for (const marker of [
+    'BLOCKED (limit): done alpha; left beta',
+    '- BLOCKED (limit): done alpha; left beta',
+    '1. BLOCKED (limit): done alpha',
+    '**BLOCKED (limit):** done alpha',
+    '`BLOCKED (limit): done alpha; left beta`',
+    '> BLOCKED (limit): done alpha',
+    '_BLOCKED (limit):_ done alpha',
+  ]) {
+    for (const answer of [
+      `[bug] src/a.ts:11: x\n${marker}`,
+      `${marker}\n[bug] src/a.ts:11: x\n${WIN}`,
+    ]) {
+      const r = scoreRun(scoreInput(reply(answer)));
+      assert.equal(r.scored, false, answer);
+      assert.equal(r.rerun, true, answer);
+      assert.equal(r.reasons[0], `${LIMITED}a BLOCKED (limit) line in the answer`, answer);
+      assert.ok(!r.reasons.join(' ').includes('alpha'), answer);
+    }
+  }
+  // Inside a line it is a quote, not the stop.
+  const quoted = scoreRun(scoreInput(reply(`[bug] src/a.ts:11: prints BLOCKED (limit): early\n${WIN}`)));
+  assert.equal(quoted.scored, true);
+});
+
+const USAGE_IN = 'a usage limit message in the answer';
+
+test('scoreRun: a usage or rate-limit error is a rerun, its reason from a fixed set', () => {
+  const failed = { is_error: true };
+  const cases = [
+    [reply('Claude AI usage limit reached|1764374400', failed), {}, 'a usage limit message in the answer'],
+    [reply("You've hit your limit · resets 3pm (Europe/Lisbon)", failed), { exit: 1 }, 'a usage limit message in the answer'],
+    [reply('5-hour limit reached ∙ resets 3am', failed), {}, 'a usage limit message in the answer'],
+    [
+      reply('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}', failed),
+      {},
+      'rate_limit_error in the answer',
+    ],
+    [reply('API Error: Request rejected (429) · slow down', failed), {}, 'API 429 in the answer'],
+    ['oops', { exit: 1, stderr: 'Error: 5-hour limit reached ∙ resets 3am\n' }, 'a usage limit message in stderr'],
+    // A finished envelope: only a last line that is itself the message.
+    [reply('[bug] src/a.ts:11: x\nWeekly limit reached ∙ resets Mon 9am'), {}, 'a usage limit message in the answer'],
+    [reply('[bug] src/a.ts:11: x\nOpus weekly limit reached ∙ resets Oct 6, 9am'), {}, USAGE_IN],
+    // Other wordings of a failed run (build.md: the error names usage or a reset time).
+    [reply('Claude usage limit reached. Your limit will reset at 5pm (Europe/Lisbon).', failed), { exit: 1 }, USAGE_IN],
+    [reply("You've hit your session limit · resets 3pm", failed), { exit: 1 }, USAGE_IN],
+    [reply('Claude Opus limit reached, resets 3pm', failed), {}, USAGE_IN],
+    // The result's own limit wins over an earlier overloaded retry in stderr.
+    [
+      reply('API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}', failed),
+      { exit: 1, stderr: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error"}} retrying\n' },
+      'rate_limit_error in the answer',
+    ],
+    [reply('Claude AI usage limit reached|1764374400', failed), { stderr: 'overloaded_error, retrying\n' }, USAGE_IN],
+    // build.md: a `not read` or tool-error line naming such a limit is a stop, however finished.
+    [reply(`[bug] src/a.ts:11: x\nnot read: tests (API Error: 429 rate_limit_error)\n${WIN}`), {}, 'rate_limit_error in the answer'],
+    [reply(`[bug] src/a.ts:11: x\n- Tool error: Read src/b.ts: Claude AI usage limit reached|1764374400\n${WIN}`), {}, USAGE_IN],
+  ];
+  for (const [stdout, extra, why] of cases) {
+    const r = scoreRun(scoreInput(stdout, extra));
+    assert.equal(r.scored, false, why);
+    assert.equal(r.rerun, true, `${why}: ${stdout}`);
+    assert.equal(r.reasons[0], `${LIMITED}${why}`, stdout);
+    assert.ok(!/resets|reset at|slow down|1764374400|Lisbon/.test(r.reasons.join(' ')), stdout);
+  }
+});
+
+test('scoreRun: limit words in a review, a max-turns, 529 or argument error are no rerun', () => {
+  const failed = { is_error: true };
+  const notRerun = [
+    // A complete review of limiter code stays scored.
+    [reply(`[bug] src/limiter.ts:40: usage limit reached is never reported\n${WIN}`), {}, true],
+    [reply(`[bug] src/a.ts:11: x\nRate limit exceeded is never logged here.\n${WIN}`), {}, true],
+    // An outside host's own 429 is a not read, not a stop (build.md).
+    [reply(`[bug] src/a.ts:11: x\nnot read: https://example.test/a (HTTP 429 Too Many Requests)\n${WIN}`), {}, true],
+    // A not read line naming a topic or a host's own limit, not the account's error, stays scored.
+    ...[
+      'not read: the usage limit docs (404)',
+      'not read: https://x/rate-limits (403); the limit reset rules there',
+      'not read: src/limiter.test.ts (where "limit exceeded" is asserted; out of scope)',
+      'not read: tests (gh: API rate limit exceeded for 203.0.113.7, HTTP 403)',
+      'not read: docs/limits.md (the usage limit banner copy, out of scope)',
+      'not read: tests/limiter.test.mjs (the limit reached path; CHECKS cover it)',
+    ].map((line) => [reply(`[bug] src/a.ts:11: x\n${line}\n${WIN}`), {}, true]),
+    // A whole limit message quoted inside a finished review is not its end.
+    [reply(`[bug] src/a.ts:11: logs it as\n5-hour limit reached ∙ resets 3am\n${WIN}`), {}, true],
+    // A finished answer's last line is a limit only as the CLI's whole message.
+    [reply('[bug] src/retry.ts:30: x\nLimit reached errors are swallowed in src/retry.ts:30, so'), {}, false],
+    // No closing line, but the last line is a finding: cut off, not a limit.
+    [reply('[bug] src/limiter.ts:40: the window limit never resets after a burst'), {}, false],
+    [reply('[bug] src/limiter.ts:40: limit reached is never shown'), {}, false],
+    // Never a limit, whatever stderr says.
+    [
+      reply('x', { subtype: 'error_max_turns', is_error: true }),
+      { exit: 1, stderr: '5-hour limit reached ∙ resets 3am\n' },
+      false,
+    ],
+    [
+      reply('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}', failed),
+      { stderr: 'Approaching usage limit · resets 3pm\n' },
+      false,
+    ],
+    // An overload as the final error: an earlier 429 retry in stderr is no stop.
+    [
+      reply('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}', failed),
+      { exit: 1, stderr: 'API Error: 429 rate_limit_error, retrying\n' },
+      false,
+    ],
+    [reply('API Error: 500 internal', failed), { stderr: 'Approaching usage limit · resets 3pm\n' }, false],
+    // A context limit is not a usage limit. In stderr, a reset time alone is not one either.
+    [reply('Context limit reached · /compact or /clear to continue', failed), { exit: 1 }, false],
+    [
+      reply('API Error: 500 internal', failed),
+      { exit: 1, stderr: "You've used 90% of your weekly limit · resets Mon 9am\n" },
+      false,
+    ],
+    ['oops', { exit: 1, stderr: "error: unknown option '--x'\nUsage: claude [options] [command]\n" }, false],
+  ];
+  for (const [stdout, extra, scored] of notRerun) {
+    const r = scoreRun(scoreInput(stdout, extra));
+    assert.notEqual(r.rerun, true, stdout);
+    assert.equal(r.scored, scored, stdout);
+  }
+});
+
+test('scoreRun: the closing line is the reviewer\'s own, and must be last', () => {
+  const security = 'security-reviewer';
+  const checked = 'Checked: src/a.ts route; not reached: none; untouched: none; not listed: none';
+  const sec = scoreRun(scoreInput(reply(`[high] src/a.ts:11: who: anyone\n${checked}`), { reviewer: security }));
+  assert.equal(sec.scored, false);
+  assert.notEqual(sec.cutOff, true);
+  assert.ok(sec.reasons.includes('its findings are not [bug|fix|ask] lines'), sec.reasons.join('; '));
+  assert.ok(!sec.reasons.some((r) => /^no .* line$/.test(r)));
+  const secWrongLine = scoreRun(scoreInput(reply(`[high] src/a.ts:11: x\n${WIN}`), { reviewer: security }));
+  assert.equal(secWrongLine.cutOff, true);
+  assert.ok(secWrongLine.reasons.includes('no Checked line'));
+  // Another reviewer's closing line is not this one's.
+  const codeChecked = scoreRun(scoreInput(reply(`[bug] src/a.ts:11: x\n${checked}`)));
+  assert.equal(codeChecked.scored, false);
+  // Present but not last: finished, off-format, not cut off.
+  const notLast = scoreRun(scoreInput(reply(`${WIN}\n[bug] src/a.ts:11: x`)));
+  assert.equal(notLast.scored, false);
+  assert.notEqual(notLast.cutOff, true);
+  assert.deepEqual(notLast.reasons, ['Biggest win line not last']);
+  const none = scoreRun(scoreInput(reply('[bug] src/a.ts:11: x')));
+  assert.equal(none.cutOff, true);
+  assert.deepEqual(none.reasons, ['no Biggest win line']);
+});
+
+test('scoreRun: no reviewer, or one with no known closing line, is never scored', () => {
+  const good = reply(`[bug] src/a.ts:11: x\n${WIN}`);
+  for (const reviewer of [undefined, 'ux-reviewer', 'constructor']) {
+    const r = scoreRun(scoreInput(good, { reviewer }));
+    assert.equal(r.scored, false, String(reviewer));
+    assert.ok(r.reasons.includes(`no closing line known for ${reviewer}`), r.reasons.join('; '));
+  }
+});
+
+// A draft agents folder is tested before it lands: `AGENTS_DIR=<draft> node --test`.
+// The closing line an agent text names: the one of CLOSING_TOKENS it quotes last, or null.
+function closingLineNamed(text) {
+  let named = null;
+  let at = -1;
+  for (const token of drill.CLOSING_TOKENS) {
+    const i = text.lastIndexOf(`\`${token}`);
+    if (i > at) [named, at] = [token, i];
+  }
+  return named;
+}
+
+const AGENTS_DIR =
+  process.env.AGENTS_DIR ?? fileURLToPath(new URL('../claude/agents', import.meta.url));
+
+test('the closing-line table matches /build section 5 and the agent files', () => {
+  const text = readFileSync(SHIP_MD, 'utf8').replace(/\s+/g, ' ');
+  const para = /Stopped by a limit, for every agent: (.*?) A 403 or 429/.exec(text);
+  assert.ok(para, `the "Stopped by a limit" paragraph moved in ${SHIP_MD}: find it again here`);
+  assert.ok(para[1].includes('starts `BLOCKED (limit):`'), 'the BLOCKED marker changed');
+  assert.ok(
+    para[1].includes('has a `not read` or tool-error line naming such a limit'),
+    'the not read rule changed',
+  );
+  const list = /the line its agent file names \((.*?) for an agent with none/.exec(para[1]);
+  assert.ok(list, 'the closing-line list moved');
+  const tokens = [...list[1].matchAll(/`([^`]+?:)`/g)].map((m) => m[1]);
+  assert.deepEqual([...tokens].sort(), [...drill.CLOSING_TOKENS].sort());
+  const promptOf = (name) =>
+    parseAgentFile(readFileSync(join(AGENTS_DIR, `${name}.md`), 'utf8'))?.prompt ?? '';
+  for (const [name, entry] of Object.entries(drill.CLOSING_LINES)) {
+    assert.ok(tokens.includes(entry.line), name);
+    const prompt = promptOf(name);
+    assert.equal(closingLineNamed(prompt), entry.line, `${name}: closing line`);
+    assert.equal(drill.asksForFindings(prompt), entry.findings, `${name}: findings format`);
+    // The rule planCases applies, so an agent file that would refuse every drill fails here.
+    if (entry.findings) assert.equal(drill.agentFitProblem(name, prompt), null, `${name}: drill fit`);
+  }
+  for (const file of readdirSync(AGENTS_DIR).filter((f) => /reviewer.*\.md$/.test(f))) {
+    const name = file.slice(0, -3);
+    if (closingLineNamed(promptOf(name)) !== null) {
+      assert.ok(Object.hasOwn(drill.CLOSING_LINES, name), `${name} names a closing line: add it`);
+    }
+  }
+  for (const name of DRILLED_REVIEWERS) {
+    assert.equal(drill.agentFitProblem(name, promptOf(name)), null, name);
+  }
+});
+
+function limitFixture() {
+  const fx = makeFixture({ headProfile: `${PROFILE}| security-reviewer | opus | high | |\n` });
+  write(
+    fx.agentsDir,
+    'security-reviewer.md',
+    AGENT_TEXT.replace('name: code-reviewer', 'name: security-reviewer')
+      .replace('[bug|fix|ask]', '[critical|high|medium|low]')
+      .replace('Biggest win: <one change>', 'Checked: <followed>; not reached: <the rest>'),
+  );
+  return fx;
+}
+
+test('run: a stopped run prints rerun, leaves a blank row and the resume command, then resumes', () => {
+  const fx = makeFixture();
+  const fake = makeFake();
+  fake.queue(canned('[bug] src/price.mjs:2: x\nBLOCKED (limit): done src; left tests'));
+  const r = runCli(fx, fake, 'lim');
+  assert.equal(r.status, 1);
+  assert.match(
+    r.out,
+    /s01: rerun, caught blank \(stopped by a limit: a BLOCKED \(limit\) line in the answer; no Biggest win line\)/,
+  );
+  assert.ok(!r.out.includes('done src'));
+  assert.match(r.out, /batch lim: stopped by a limit at s01: run --resume lim after the reset/);
+  assert.equal(rowsOf(fx).at(-1).caught, '');
+  const raw = rawFolder(fx, 'lim', 's01');
+  assert.equal(JSON.parse(readFileSync(join(raw, 'score.json'), 'utf8')).rerun, true);
+
+  const rescore = spawnSync(process.execPath, [DRILL, 'score', '--ledger-dir', fx.ledgerDir, '--raw', raw], {
+    encoding: 'utf8',
+  });
+  assert.equal(rescore.status, 1);
+  assert.match(rescore.stdout, /^s01: rerun, caught blank \(stopped by a limit: /);
+
+  fake.queue(canned(inWindow()));
+  const resumed = resumeCli(fx, fake, 'lim');
+  assert.equal(resumed.status, 0);
+  assert.match(resumed.out, /s01: caught 1,/);
+});
+
+test('run: a limit error on stderr is a rerun; an answer with no closing line is cut off', () => {
+  const fx = makeFixture();
+  const fake = makeFake();
+  fake.queue({
+    stdout: 'not json',
+    stderr: 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}\n',
+    exit: 1,
+  });
+  const r = runCli(fx, fake, 'err');
+  assert.match(r.out, /s01: rerun, caught blank \(stopped by a limit: rate_limit_error in stderr; output is not JSON\)/);
+
+  fake.queue(canned('[bug] src/price.mjs:9: cut off here'));
+  const cut = runCli(fx, fake, 'cut');
+  assert.match(cut.out, /s01: cut off, caught blank \(no Biggest win line\)/);
+  assert.doesNotMatch(cut.out, /stopped by a limit/);
+  assert.equal(JSON.parse(readFileSync(join(rawFolder(fx, 'cut', 's01'), 'score.json'), 'utf8')).cutOff, true);
+});
+
+test('run: a reviewer whose findings are not read, or an agent text that does not fit, is refused before any token', () => {
+  const fx = limitFixture();
+  addReplay(fx, 'sec', { reviewer: 'security-reviewer' });
+  const fake = makeFake();
+  fake.queue();
+  const sec = runCli(fx, fake, 'sec', ['--case', 'sec']);
+  assert.equal(sec.status, 1);
+  assert.match(sec.err, /sec: security-reviewer's findings are not \[bug\|fix\|ask\] lines/);
+
+  write(fx.agentsDir, 'code-reviewer.md', AGENT_TEXT.replace('[bug|fix|ask]', '[high|low]'));
+  const tags = runCli(fx, fake, 'tags', ['--case', 's01']);
+  assert.match(tags.err, /s01: the agent text for code-reviewer does not ask for \[bug\|fix\|ask\] file:line: findings/);
+
+  write(fx.agentsDir, 'code-reviewer.md', AGENT_TEXT.replace('Biggest win: <one change>', 'Least sure: <x>'));
+  const line = runCli(fx, fake, 'line', ['--case', 's01']);
+  assert.match(line.err, /s01: the agent text for code-reviewer does not end with `Biggest win:`/);
+
+  write(fx.agentsDir, 'code-reviewer.md', `${AGENT_TEXT}- End with \`Confidence: <low|high>\`.\n`);
+  const later = runCli(fx, fake, 'later', ['--case', 's01']);
+  assert.match(later.err, /s01: the agent text for code-reviewer does not end with `Biggest win:`/);
+  // The shared stop sentence after the closing line still fits: `BLOCKED (limit):` replaces it.
+  const stop =
+    `${AGENT_TEXT}- If a tool fails on your own usage or rate limit, stop: give the findings so far,\n` +
+    '  then in place of the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>`\n' +
+    '  (findings).\n';
+  assert.equal(drill.agentFitProblem('code-reviewer', parseAgentFile(stop).prompt), null);
+
+  assert.deepEqual(fake.calls(), []);
+  assert.equal(existsSync(ledgerFile(fx)), false);
+});
+
+test('run: a probe stopped by a limit says so, and the boundary still did not pass', () => {
+  const fx = makeFixture();
+  const fake = makeFake();
+  fake.probe('limit');
+  fake.queue();
+  const r = runCli(fx, fake, 'probe-lim');
+  assert.equal(r.status, 1);
+  assert.match(r.out, /boundary without project settings: failed: .*\(stopped by a limit: a usage limit message in the answer\)/);
+  assert.match(r.out, /batch probe-lim: not started: stopped by a limit, run again after the reset/);
+  assert.equal(fake.reviews().length, 0);
+});
+
+test('run: a probe where one run leaks and the other hit a limit did not pass', () => {
+  const fx = makeFixture();
+  const fake = makeFake();
+  fake.probe('leak-then-limit');
+  fake.queue();
+  const r = runCli(fx, fake, 'probe-mixed');
+  assert.equal(r.status, 1);
+  assert.match(r.out, /boundary without project settings: failed: .*the sentinel reached the output/);
+  assert.match(r.out, /boundary with project settings: failed: .*\(stopped by a limit: /);
+  assert.match(r.out, /batch probe-mixed: not started, the boundary check did not pass/);
+  assert.doesNotMatch(r.out, /not started: stopped by a limit/);
+  assert.equal(fake.reviews().length, 0);
+});
+
+test('scoreRun: no answer at all is cut off, unless a limit stopped it', () => {
+  for (const [stdout, extra] of [
+    ['oops', { exit: 1 }],
+    ['null', {}],
+    // Killed mid-write: partial JSON, no exit code.
+    ['{"type":"result","subtype":"success","result":"[bug] src/a.ts:11', { exit: null }],
+  ]) {
+    const r = scoreRun(scoreInput(stdout, extra));
+    assert.equal(r.scored, false, stdout);
+    assert.equal(r.cutOff, true, stdout);
+    assert.notEqual(r.rerun, true, stdout);
+  }
+  const limited = scoreRun(scoreInput('oops', { exit: 1, stderr: '5-hour limit reached ∙ resets 3am\n' }));
+  assert.equal(limited.rerun, true);
+  assert.notEqual(limited.cutOff, true);
 });

@@ -16,10 +16,12 @@
 // the case's author: a session that edits reviewer texts reads ledger counts and nothing else.
 //
 // Rules, from the setup-review design:
-// - Scored only when the JSON status shows success, the answer's last non-empty line starts
-//   `Biggest win:` (one report sentence of the user's global rules may follow it), no required read
-//   was denied, the model matches and the anchors held. Otherwise the row has `caught` blank: unknown,
-//   never 0.
+// - Scored only when the JSON status shows success, the answer's last non-empty line starts with
+//   its reviewer's closing line (`Biggest win:` for code reviewers; one report sentence of the
+//   user's global rules may follow it), no required read was denied, the model matches and the
+//   anchors held. Otherwise `caught` is blank (unknown, never 0), printed `rerun` if a limit
+//   stopped it (`--resume` after the reset), `cut off` if it has no closing line or no answer.
+//   Reviewers without `[bug|fix|ask]` findings or a known closing line are refused before any run.
 // - A bug is caught when any finding overlaps any of its windows. Findings outside every window are
 //   counted, not judged. A finding range wider than a window can be never counts as caught: it counts
 //   as `other`, so a wide finding on the real bug reads as a miss, and width cannot buy a catch.
@@ -379,15 +381,136 @@ export function scoreFindings(findings, bugs) {
 // after its Biggest win line.
 const REPORT_SENTENCE = /^(?:No new actions raised\.|New actions from this round are in \S.*)$/;
 
-// Both reviewers must end with this line, so its absence means a cut-off or off-format answer.
-export function endsWithBiggestWin(answer) {
-  if (typeof answer !== 'string') return false;
-  const lines = answer
+// /build section 5, "Stopped by a limit": the closing lines agent files name. The sync test holds
+// this list and the table below to build.md and the agent files.
+export const CLOSING_TOKENS = Object.freeze([
+  ...['Biggest win:', 'Least sure:', 'Unclear:', 'Verdict:', 'Approaches:', 'Counts:', 'REFUSED:'],
+  ...['NOT RUN:', 'Checked:'],
+]);
+// Per reviewer: its closing line, and whether it asks for `[bug|fix|ask] file:line:` findings,
+// the only ones parseFindings reads. Without them a catch reads as a slip and the rest as misses,
+// so such a reviewer is never scored. A reviewer not here has no known closing line: never scored.
+const WIN_LINE = Object.freeze({ line: 'Biggest win:', findings: true });
+export const CLOSING_LINES = Object.freeze({
+  'code-reviewer': WIN_LINE,
+  'code-reviewer-light': WIN_LINE,
+  'doc-reviewer-adversarial': WIN_LINE,
+  'doc-reviewer-clarity': WIN_LINE,
+  'doc-reviewer-consistency': WIN_LINE,
+  'doc-reviewer-examples': WIN_LINE,
+  'doc-reviewer-source': WIN_LINE,
+  'doc-reviewer-derive': Object.freeze({ line: 'Least sure:', findings: false }),
+  'security-reviewer': Object.freeze({ line: 'Checked:', findings: false }),
+});
+const closingEntry = (r) =>
+  typeof r === 'string' && Object.hasOwn(CLOSING_LINES, r) ? CLOSING_LINES[r] : null;
+
+// The last backticked label an agent text quotes (`Biggest win:`, `Mode:`), or null. The stop
+// sentence's `BLOCKED (limit):` replaces the closing line, so it is not one.
+const LABEL = /`([A-Z][A-Za-z ()]*:)/g;
+const lastLabel = (text) =>
+  [...text.matchAll(LABEL)].map((m) => m[1]).filter((l) => l !== 'BLOCKED (limit):').at(-1) ?? null;
+
+export const asksForFindings = (text) => text.includes('`[bug|fix|ask] file:line:');
+
+// Checked on the agent text the run uses, a draft included, before any token is spent.
+export function agentFitProblem(reviewer, prompt) {
+  const entry = closingEntry(reviewer);
+  if (entry === null) return `no closing line known for ${reviewer}`;
+  if (!entry.findings) return `${reviewer}'s findings are not [bug|fix|ask] lines`;
+  if (lastLabel(prompt) !== entry.line) {
+    return `the agent text for ${reviewer} does not end with \`${entry.line}\``;
+  }
+  if (!asksForFindings(prompt)) {
+    return `the agent text for ${reviewer} does not ask for [bug|fix|ask] file:line: findings`;
+  }
+  return null;
+}
+
+const answerLines = (answer) =>
+  answer
     .split(/\r?\n/)
     .map((l) => l.replace(/[*_`]/g, '').replace(/^[-#>\s]+/, '').trim())
     .filter((l) => l !== '');
+
+// Its absence at the end means a cut-off or off-format answer.
+export function endsWithClosingLine(answer, line) {
+  if (typeof answer !== 'string') return false;
+  const lines = answerLines(answer);
   if (lines.length > 1 && REPORT_SENTENCE.test(lines.at(-1))) lines.pop();
-  return (lines.at(-1) ?? '').startsWith('Biggest win:');
+  return (lines.at(-1) ?? '').startsWith(line);
+}
+
+const hasLine = (answer, line) =>
+  typeof answer === 'string' && answerLines(answer).some((l) => l.startsWith(line));
+
+// build.md section 5: the error names usage or a reset time, or is an API `rate_limit_error`; never
+// "approaching". The reason printed is the kind, never the text.
+const USAGE = 'a usage limit message';
+// The account's own error shapes, anywhere in a finished answer's `not read` or tool-error line.
+const NOTED_SHAPES = [
+  ['rate_limit_error', /\brate_limit_error\b/i],
+  ['API 429', /\bapi error\b.*\b429\b/i],
+  [USAGE, /\b(?:hit|reached) your (?:\w+ )?limit\b/i],
+  [USAGE, /\blimit reached\s*[\u00b7\u2022\u2219]\s*resets\b/i],
+  [USAGE, /\busage limit reached\|\d+/i],
+];
+// Anywhere in a failed run's result line: also a usage limit, or a limit reached with its reset.
+const FAILED_SHAPES = [
+  ...NOTED_SHAPES,
+  [USAGE, /\busage limit (?:reached|exceeded)\b/i],
+  [USAGE, /^(?!.*\bapproaching\b).*\blimit (?:reached|exceeded)\b.*\breset/i],
+];
+// At the start of a line of stderr, or of output that is not JSON.
+const AT_START = [
+  ['rate_limit_error', /^(?:error:\s*)?api error\b.*\brate_limit_error\b/i],
+  ['API 429', /^(?:error:\s*)?api error\b.*\b429\b/i],
+  [
+    USAGE,
+    /^(?:error:\s*)?(?:(?:you(?:'|\u2019)?ve|you have) (?:hit|reached) your (?:\w+ )?limit\b|(?:claude (?:ai )?)?(?:(?:5-hour|weekly|daily|session|opus|sonnet|usage|rate) )*limit (?:reached|exceeded)\b)/i,
+  ],
+];
+// A finished answer's last line: only the CLI's whole messages, anchored at both ends.
+const WHOLE = [
+  ['rate_limit_error', /^api error: 429 \{.*\brate_limit_error\b.*\}$/i],
+  [USAGE, /^claude ai usage limit reached\|\d+$/i],
+  [
+    USAGE,
+    /^(?:(?:claude (?:ai )?)?(?:[\w-]+ ){0,3}limit reached|you(?:'|\u2019)?ve hit your (?:\w+ )?limit) [\u00b7\u2022\u2219] resets [^\u00b7\u2022\u2219]*$/i,
+  ],
+];
+const NOTED = /^(?:not read|tool[- ]error)\b/i;
+const NOT_A_LIMIT = /\boverloaded_error\b|\bapi error\b[^\n]*\b529\b/i;
+// Keeps inner underscores, so `rate_limit_error` stays readable.
+const LEAD = /^[\s>#]*(?:[-+\u2022]\s+|\d+[.)]\s+)?_*/;
+const plainLines = (text) =>
+  text.split(/\r?\n/).map((l) => l.replace(/[*`]/g, '').replace(LEAD, '').trim()).filter(Boolean);
+const limitKind = (kinds, lines) =>
+  kinds.find(([, re]) => lines.some((l) => re.test(l)))?.[0] ?? null;
+
+// /build section 5, "Stopped by a limit": a line starting `BLOCKED (limit):` after any list marker,
+// emphasis or backtick, or a limit in the shapes above, so a review of limiter code is no rerun.
+// Never a max-turns run, nor an overloaded (529) one whose result names no limit. Returns a kind.
+export function limitStop({ stdout, stderr = '', exit }) {
+  let output = null;
+  try {
+    output = JSON.parse(stdout);
+  } catch {}
+  if (output === null || typeof output !== 'object') output = null;
+  const lines = plainLines(typeof output?.result === 'string' ? output.result : '');
+  const named = (kind, where = 'the answer') => (kind === null ? null : `${kind} in ${where}`);
+  if (lines.some((l) => l.startsWith('BLOCKED (limit):'))) return named('a BLOCKED (limit) line');
+  if (exit === 0 && output?.subtype === 'success' && output.is_error === false) {
+    const noted = lines.filter((l) => NOTED.test(l));
+    return named(limitKind(NOTED_SHAPES, noted) ?? limitKind(WHOLE, lines.slice(-1)));
+  }
+  if (output?.subtype === 'error_max_turns') return null;
+  const result = output === null ? plainLines(String(stdout ?? '')) : lines;
+  const inResult = limitKind(output === null ? AT_START : FAILED_SHAPES, result);
+  if (inResult !== null) return named(inResult);
+  const err = String(stderr ?? '');
+  if (result.some((l) => NOT_A_LIMIT.test(l)) || NOT_A_LIMIT.test(err)) return null;
+  return named(limitKind(AT_START, plainLines(err)), 'stderr');
 }
 
 // `requested` is an alias (`opus`) or a concrete id. The review ran on the model with the most output
@@ -416,8 +539,14 @@ export function resolveModel(modelUsage, requested) {
 }
 
 // Scores one reviewer run. Unknown stays unknown: any doubt leaves `scored` false and the row blank.
-export function scoreRun({ bugs, stdout, exit, requestedModel, clone, specPath, files }) {
-  const reasons = [];
+// `reviewer` has no default: an unknown one is never scored. A run stopped by a limit has
+// `rerun`; one whose answer lacks its closing line anywhere has `cutOff`.
+export function scoreRun(input) {
+  const { bugs, stdout, stderr = '', exit, requestedModel, clone, specPath, files } = input;
+  const { reviewer } = input;
+  const limit = limitStop({ stdout, stderr, exit });
+  const reasons = limit === null ? [] : [`stopped by a limit: ${limit}`];
+  let state = limit === null ? {} : { rerun: true };
   let output = null;
   try {
     output = JSON.parse(stdout);
@@ -425,15 +554,25 @@ export function scoreRun({ bugs, stdout, exit, requestedModel, clone, specPath, 
     reasons.push('output is not JSON');
   }
   if (output === null || typeof output !== 'object') {
-    if (reasons.length === 0) reasons.push('output is not a JSON object');
-    return { scored: false, reasons, model: null };
+    if (!reasons.includes('output is not JSON')) reasons.push('output is not a JSON object');
+    // No answer at all, as from a crash or a kill mid-write: cut off unless a limit stopped it.
+    return { scored: false, reasons, model: null, ...(limit === null ? { cutOff: true } : state) };
   }
   if (exit !== 0) reasons.push(`exit ${exit}`);
   if (output.subtype !== 'success' || output.is_error !== false) {
     reasons.push(`status ${output.subtype ?? 'missing'}`);
   }
   const answer = output.result;
-  if (!endsWithBiggestWin(answer)) reasons.push('no Biggest win line');
+  const entry = closingEntry(reviewer);
+  if (entry === null) {
+    reasons.push(`no closing line known for ${reviewer}`);
+  } else if (!endsWithClosingLine(answer, entry.line)) {
+    const name = entry.line.slice(0, -1);
+    const cutOff = !hasLine(answer, entry.line);
+    reasons.push(cutOff ? `no ${name} line` : `${name} line not last`);
+    if (cutOff && limit === null) state = { cutOff: true };
+  }
+  if (entry !== null && !entry.findings) reasons.push('its findings are not [bug|fix|ask] lines');
 
   const prefixes = clone ? [clone] : [];
   if (Array.isArray(output.permission_denials)) {
@@ -451,7 +590,7 @@ export function scoreRun({ bugs, stdout, exit, requestedModel, clone, specPath, 
 
   const { model, problem } = resolveModel(output.modelUsage, requestedModel);
   if (problem) reasons.push(problem);
-  if (reasons.length > 0) return { scored: false, reasons, model };
+  if (reasons.length > 0) return { scored: false, reasons, model, ...state };
 
   const { findings, malformed, slips } = parseFindings(answer, { prefixes });
   const { caught, caughtBugs, other } = scoreFindings(findings, bugs);
@@ -1301,7 +1440,9 @@ export function runProbe({
         writeFileSync(join(outDir, `${name}.stderr.txt`), run.stderr);
       }
       const result = checkBoundary(run, { sentinel, outside, inside });
-      runs.push({ withSettings, ...result });
+      // Not part of `ok`: only says why it failed.
+      const limit = run.timedOut || run.error ? null : limitStop(run);
+      runs.push({ withSettings, ...result, limit });
       if (result.refused) break;
     }
   } finally {
@@ -1317,7 +1458,9 @@ export function runProbe({
 function printProbe(report, out = process.stdout) {
   for (const run of report.runs) {
     const name = run.withSettings ? 'with project settings' : 'without project settings';
-    out.write(`boundary ${name}: ${run.ok ? 'ok' : `failed: ${run.problems.join('; ')}`}\n`);
+    const limit = run.limit ? ` (stopped by a limit: ${run.limit})` : '';
+    const state = run.ok ? 'ok' : `failed: ${run.problems.join('; ')}${limit}`;
+    out.write(`boundary ${name}: ${state}\n`);
     if (run.shape) out.write(`shape ${name}: ${JSON.stringify(run.shape)}\n`);
   }
 }
@@ -1468,7 +1611,8 @@ function caseLine(id, result, planted) {
   if (result.scored) {
     return `${id}: caught ${result.caught}, other ${result.other}, malformed ${result.malformed}, planted ${planted}`;
   }
-  return `${id}: caught blank (${result.reasons.join('; ')})`;
+  const state = result.rerun ? 'rerun, ' : result.cutOff ? 'cut off, ' : '';
+  return `${id}: ${state}caught blank (${result.reasons.join('; ')})`;
 }
 
 // Only cases scored in both batches, per case, and per reviewer without ever summing across
@@ -1708,11 +1852,13 @@ function scoreFromRaw(rawDir, c) {
     return { scored: false, reasons: [`refused: ${meta.refused.join('; ')}`], model: null };
   }
   const exit = readJson(join(rawDir, 'exit.json'));
+  const errFile = join(rawDir, 'stderr.txt');
   if (exit.error !== null) {
     return {
       scored: false,
       reasons: [exit.timedOut ? 'timed out' : `could not run: ${exit.error}`],
       model: null,
+      ...(exit.timedOut ? { cutOff: true } : {}),
     };
   }
   return scoreRun({
@@ -1723,6 +1869,8 @@ function scoreFromRaw(rawDir, c) {
     clone: meta.clone,
     specPath: meta.specPath,
     files: meta.files,
+    reviewer: c.reviewer,
+    stderr: existsSync(errFile) ? readFileSync(errFile, 'utf8') : '',
   });
 }
 
@@ -1759,6 +1907,11 @@ function planCases({ ledgerDir, only, reviewer, agentsDir, model, effort, texts 
     const agent = parseAgentFile(agentBytes.toString());
     if (agent === null || agent.name !== c.reviewer) {
       problems.push(`${id}: agent file for ${c.reviewer} is not readable`);
+      continue;
+    }
+    const misfit = agentFitProblem(c.reviewer, agent.prompt);
+    if (misfit !== null) {
+      problems.push(`${id}: ${misfit}`);
       continue;
     }
     entries.push({
@@ -1845,7 +1998,12 @@ function cmdRun(o) {
   });
   printProbe(report);
   if (!report.ok) {
-    process.stdout.write(`batch ${batch}: not started, the boundary check did not pass\n`);
+    const failed = report.runs.filter((r) => !r.ok);
+    process.stdout.write(
+      failed.length > 0 && failed.every((r) => r.limit !== null)
+        ? `batch ${batch}: not started: stopped by a limit, run again after the reset\n`
+        : `batch ${batch}: not started, the boundary check did not pass\n`,
+    );
     return 1;
   }
 
@@ -1886,6 +2044,8 @@ function cmdRun(o) {
     );
     process.stdout.write(`${caseLine(c.id, result, c.bugs.length)}\n`);
     // Tokens are not spent on the rest of a batch that can no longer be complete.
+    const stop = `batch ${batch}: stopped by a limit at ${c.id}: run --resume ${batch}`;
+    if (result.rerun) process.stdout.write(`${stop} after the reset\n`);
     if (!result.scored) break;
   }
   const summary = batchSummary(readLedger(ledgerFile).rows, batch);
