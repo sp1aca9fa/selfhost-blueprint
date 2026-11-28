@@ -31,7 +31,9 @@
   message naming push, is loud and the owner runs it), in any segment or `sh -c` (exit 2 with a
   message). Wiring it edits `.claude/`, which Claude is refused: an owner step, with the text
   Claude wrote, open until the hook script lands. Each project checks once, in its own session,
-  that `sandbox.enabled` is true in the merged settings, local file included; that `cat .env` and
+  that `/status` lists nothing under failed agent, skill or command files, hook matchers that
+  never match or an unavailable sandbox (Claude Code 2.1.327 or later); that
+  `sandbox.enabled` is true in the merged settings, local file included; that `cat .env` and
   a planted `x.pem` (each at the root and in a subfolder), `cat ~/.ssh/known_hosts`, `gh api user`,
   `gh workflow list` and `gh pr list` are refused by the permission rule (its denial message, not
   a git, network or auth error); that a read of a planted `.env` without `cat`
