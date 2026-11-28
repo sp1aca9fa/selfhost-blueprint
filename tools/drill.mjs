@@ -776,6 +776,9 @@ export function prepareClone({ source, caseDir, caseDef: c, workspace, texts, da
   ]);
   git(clone, ['config', 'protocol.allow', 'never']);
   git(clone, ['config', 'core.logAllRefUpdates', 'false']);
+  // A source with many loose objects (over gc.auto) makes the clone's first commit start a detached
+  // auto gc, whose lock then fails the explicit gc below.
+  git(clone, ['config', 'gc.auto', '0']);
   git(clone, ['checkout', '--quiet', '--detach', c.base]);
 
   writeOverlay(clone, texts);
