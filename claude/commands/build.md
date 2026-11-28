@@ -341,6 +341,16 @@ resume or replacement make one agent-ledger row, which counts each finding once 
 partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
 records which route was taken.
 
+Usage: before each wave of agents the main session runs
+`node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's `pct` counts
+only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing; a null
+window, any other age or no JSON line (logged `usage: unknown (no output)`) changes nothing. 5-hour
+over 80%: one agent per wave and no drills; over 95%: no new agent starts, and once the running ones
+return, the hand-off and a stop. Weekly over 85%: no drills; a Tier 2 or 3 task writes the hand-off
+and stops at the next step boundary. Tiers stay as section 1 sets them, and no gate or review is
+dropped. `log.md` gets `usage: ` and the output's `summary` at the task's first check and when the
+action changes, never the word "limit" (stops are counted by it).
+
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
 git-ignored) in place, with the fields `/wrap` steps 3 and 4 name (the agents running with id,
 task, spec path and the files each may edit), after the spec (step 3), before each wave of agents,

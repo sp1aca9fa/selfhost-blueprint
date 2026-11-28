@@ -93,6 +93,16 @@ session loads it only when it does agent work. It holds:
   to the owner, changes
   recorded in the profile. The setup is fixed between reviews, never frozen.
 
+### Usage
+
+The status line script (`tools/usage-statusline.mjs`, set once per machine as `statusLine` in
+`~/.claude/settings.json` with `refreshInterval: 60`) saves the 5-hour and weekly usage to
+`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with its age: a window it cannot vouch
+for is unknown, never 0%, within one window the highest reading is kept, and an idle session's
+older reading never replaces a newer one (deleting the file clears a wrong one). Only sessions with
+a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
+`/build` slows down or stops at its section 5 thresholds.
+
 ## The owner's files (private ops)
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
