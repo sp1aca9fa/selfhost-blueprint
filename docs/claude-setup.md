@@ -112,17 +112,20 @@ build) and updates it after every piece of work. The shared setup has its own fi
   section text. A build line in the shape the build writes that differs from the last build (an
   older copy of the index, or an edited title) stops the build; `new` never reuses an id named in
   the index, its done file or a `detail/` file name, so a done entry names the id right after its
-  date. `done <index> <id> "<entry text>"` moves an item out, one run at a time: its file word for
-  word into `detail/<id>.md` (kept), an entry `- <date>: <id> (<title>): <entry text>; detail: ...`
+  date, and refuses a prefix `<kind>-` (split's ids, which a build lets go). `done <index> <id> "<entry text>"` moves an item out, one run at a time: its file word for
+  word into `detail/<id>.md` (kept; a `moved out (<date>)` line ends each finished move), an entry `- <date>: <id> (<title>): <entry text>; detail: ...`
   first under the done file's heading for its kind (`doneHeadings` in `_config.json`), the file
-  deleted, a build. After `split` (or with an existing `_config.json`), an adopting project adds
+  deleted, a build. After `split` (which lists the kinds with no done heading yet), or with an existing
+  `_config.json`, an adopting project adds
   `doneHeadings` for each kind its `_config.json` uses (only those) and those headings to its done
   file, then copies the tests (they move one item of each kind through them). `done` stops before moving anything while owner edits wait in the item (written
-  there, or brought in from the index by its first build: a reply, a tick, an untick), while
+  there, or brought in from the index by its first build: a reply, or an untick, which leaves a
+  `> owner:` line in the item; a tick is no stop), while
   another `done` runs (a lock under a minute old; an older one, left by a stopped run, is taken
-  over) or when the kind has no done heading (add it first). A stop before the file is deleted leaves the item in
-  both places and a rerun finishes; after a stop past the delete, run build. A rerun with another
-  entry text replaces done's own entry. A build stops when a built item line's file is gone and the
+  over) or when the kind has no done heading (add it first); and it deletes nothing if the item
+  changed after it was copied (another session's build; its entry is taken back): rerun. A stop before the file is deleted leaves the item in
+  both places and a rerun finishes, keeping its entry if the text is the same; after a stop past the delete, run build. An earlier entry (a
+  rerun with another text, a reopened item, the owner's wording) is kept below the new one. A build stops when a built item line's file is gone and the
   done file holds no entry from `done` for it (deleted by hand, its id would be free again); an id
   made by `split` (`<kind>-<n>`) may be renamed, since `new` never hands it out. Each project wires
   `check` into its own tests (the file is private, so not into public CI). The copies import

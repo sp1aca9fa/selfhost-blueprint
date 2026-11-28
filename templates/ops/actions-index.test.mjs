@@ -280,6 +280,9 @@ test('new items get the next free id and never overwrite', () => {
   writeFileSync(index.replace(/\.md$/, '-done.md'), '- 2026-11-28: C12 settled.\n');
   assert.equal(newItem(index, 'decision', 'C', 'After a done one', '2026-11-28'), join(dir, 'C13.md'));
   assert.throws(() => newItem(index, 'nope', 'C', 'x'), /kind "nope"/);
+  // split's <kind>-<n> shape is refused for any configured kind (the hand-delete guard lets those go).
+  assert.throws(() => newItem(index, 'step', 'decision-', 'x'), /prefix "decision-" gives split's <kind>-<n> ids/);
+  assert.equal(newItem(index, 'step', 'steps-', 'not a kind', '2026-11-28'), join(dir, 'steps-1.md'));
   assert.ok(existsSync(join(dir, 'C7.md')));
 });
 
@@ -309,8 +312,9 @@ test('split keeps every line of a whole-text file and builds a clean index', () 
     '## F. Work log since your last review', '', '- 2026-11-27: did things.', '',
   ].join('\n');
   writeFileSync(index, whole);
-  const { count, auto } = split(index, '2026-11-28');
+  const { count, auto, noDone } = split(index, '2026-11-28');
   assert.equal(count, 9);
+  assert.deepEqual(noDone, ['step', 'decision', 'comment']);
   assert.deepEqual(auto, ['step-3.md', 'comment-1.md', 'comment-2.md', 'comment-3.md']);
   assert.match(parseItem(readFileSync(join(root, 'actions', '5.md'), 'utf8')).body, /me@box:~\$ pnpm backup\n\ndone\n___\n?$/);
   const dir = join(root, 'actions');
@@ -334,6 +338,15 @@ test('split keeps every line of a whole-text file and builds a clean index', () 
   assert.match(readFileSync(index, 'utf8'), /<!-- actions-index:end -->\n\n## F\. Work log/);
   assert.deepEqual(check(index), []);
   assert.throws(() => split(index), /already an index/);
+});
+
+test('split from the command line names the kinds done refuses until their done headings are added', () => {
+  const root = mkdtempSync(join(tmpdir(), 'actions-split-'));
+  const index = join(root, 'actions.md');
+  writeFileSync(index, '# Actions\n\n## A. Steps to run\n\n- [ ] 1. Run it.\n\n## E. New ideas\n\n- An idea.\n');
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('./actions-index.mjs', import.meta.url)), 'split', index], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /\nno done heading, so done refuses them until "doneHeadings" in _config\.json and the headings in actions-done\.md are added: step idea\n/);
 });
 
 // ---- done (W21, W22) ----
@@ -374,7 +387,7 @@ test('done moves the item word for word, names the id first, and new never reuse
   assert.ok(lines[h + 2].startsWith('- 2026-11-28: W23 ('), lines[h + 2]);
   for (const l of DONE_FILE.split('\n')) assert.ok(lines.includes(l), `done file lost: ${l}`);
   assert.equal(lines.length, DONE_FILE.split('\n').length + 2);
-  assert.equal(read(dir, 'detail/W23.md'), `# W23: Title W23\n\n## Item text when done (2026-11-28)\n\n${itemText}`);
+  assert.equal(read(dir, 'detail/W23.md'), `# W23: Title W23\n\n## Item text when done (2026-11-28)\n\n${itemText}\nmoved out (2026-11-28)\n`);
   assert.ok(!existsSync(join(dir, 'W23.md')) && !existsSync(join(dir, '.lock')));
   assert.doesNotMatch(region(index), /W23/);
   assert.deepEqual(check(index), []);
@@ -399,7 +412,7 @@ test('done puts the entry first under its heading, after the section text, and k
   const a2 = read(dir, 'A2.md');
   assert.match(doneItem(index, 'A2', 'ran it', { today: '2026-11-28' }), /^- 2026-11-28: A2 \(/);
   assert.match(readFileSync(done, 'utf8'), /## A\. Steps done\n\nIntro words\.\n\n- 2026-11-28: A2 \(Title A2\): ran it; detail: actions\/detail\/A2\.md\n- 2026-11-20: A1 \(old\): done\.\n- 2026-11-28: A2 part one done\.\n/);
-  assert.equal(read(dir, 'detail/A2.md'), `# A2 detail\n\nOld words.\n\n## Item text when done (2026-11-28)\n\n${a2}`);
+  assert.equal(read(dir, 'detail/A2.md'), `# A2 detail\n\nOld words.\n\n## Item text when done (2026-11-28)\n\n${a2}\nmoved out (2026-11-28)\n`);
   doneItem(index, 'W22', 'built', { today: '2026-11-29' });
   doneItem(index, 'W23', 'built', { today: '2026-11-29' });
   assert.match(readFileSync(done, 'utf8'), /## B\. Built\n\n- 2026-11-29: W23 \(.*\n- 2026-11-29: W22 \(.*\n\n## F\. Work log/);
@@ -414,7 +427,7 @@ test('done stopped after any step leaves the item in both places; a rerun, even 
     assert.throws(() => doneItem(index, 'W23', 'built', { today: '2026-11-28', after }), new RegExp(`stop ${stop}`));
     assert.ok(!existsSync(join(dir, '.lock')), `stop ${stop}: lock left`);
     if (stop < 3) assert.equal(read(dir, 'W23.md'), itemText, `stop ${stop}: item file`);
-    if (stop >= 1) assert.ok(read(dir, 'detail/W23.md').endsWith(itemText), `stop ${stop}: detail`);
+    if (stop >= 1) assert.ok(read(dir, 'detail/W23.md').endsWith(stop === 3 ? `${itemText}\nmoved out (2026-11-28)\n` : itemText), `stop ${stop}: detail`);
     if (stop < 3) {
       const out = doneItem(index, 'W23', 'built', { today: '2026-11-29' });
       assert.ok(out.startsWith(stop === 2 ? 'kept the existing entry: - 2026-11-28: W23 (' : '- 2026-11-29: W23 ('), out);
@@ -427,14 +440,97 @@ test('done stopped after any step leaves the item in both places; a rerun, even 
     assert.ok(!existsSync(join(dir, 'W23.md')));
     assert.deepEqual(check(index), []);
   }
-  // A rerun with another text (an owner condition answered after the stop) replaces the tool's own entry.
+  // A rerun with another text (an owner condition answered after the stop, or the owner's own wording
+  // in the entry) adds the new entry first and keeps the earlier one, word for word, below it.
   const { index, done } = doneSetup();
   const after = (n) => { if (n === 2) throw new Error('stop'); };
   assert.throws(() => doneItem(index, 'W23', 'built as planned', { today: '2026-11-28', after }), /stop/);
-  assert.equal(doneItem(index, 'W23', 'built after the drills passed', { today: '2026-11-29' }),
-    '- 2026-11-29: W23 (Title W23): built after the drills passed; detail: actions/detail/W23.md');
-  assert.equal(readFileSync(done, 'utf8').match(/^- \d{4}-\d{2}-\d{2}: W23 \(/gm).length, 1);
-  assert.doesNotMatch(readFileSync(done, 'utf8'), /built as planned/);
+  edited(done, (t) => t.replace('built as planned', 'built as planned, weekends only (owner)'));
+  const earlier = '- 2026-11-28: W23 (Title W23): built as planned, weekends only (owner); detail: actions/detail/W23.md';
+  const entry = '- 2026-11-29: W23 (Title W23): built after the drills passed; detail: actions/detail/W23.md';
+  assert.equal(doneItem(index, 'W23', 'built after the drills passed', { today: '2026-11-29' }), `${entry}\nkept the earlier entry: ${earlier}`);
+  assert.match(readFileSync(done, 'utf8'), new RegExp(`## B\\. Built\n\n${esc(entry)}\n${esc(earlier)}\n\n## F`));
+});
+
+test('a reopened item done again keeps its first entry below the new one', () => {
+  const { dir, index, done } = doneSetup();
+  doneItem(index, 'W23', 'host Tora; the owner said never Saku', { today: '2026-11-01' });
+  doneItem(index, 'W22', 'built', { today: '2026-11-10' });
+  writeFileSync(join(dir, 'W23.md'), item('W23', 'waiting', '', 'Reopened.\n\n> owner: Saku after all\n\nClaude (2026-11-28): Saku.'));
+  build(index);
+  doneItem(index, 'W23', 'host Saku', { today: '2026-11-28' });
+  const built = readFileSync(done, 'utf8').split('## B. Built\n\n')[1].split('\n\n')[0].split('\n');
+  assert.deepEqual(built.map((l) => l.slice(0, 35)), ['- 2026-11-28: W23 (Title W23): host', '- 2026-11-10: W22 (Title W22): buil', '- 2026-11-01: W23 (Title W23): host']);
+  assert.match(built[2], /never Saku/);
+  assert.equal(read(dir, 'detail/W23.md').match(/## Item text when done/g).length, 2);
+  // Reopened again and done with the same text as before: still a new entry, the old one kept.
+  writeFileSync(join(dir, 'W23.md'), item('W23', 'waiting', '', 'Reopened twice.'));
+  build(index);
+  assert.match(doneItem(index, 'W23', 'host Saku', { today: '2026-11-30' }), /^- 2026-11-30: W23 \(Title W23\): host Saku; .*\nkept the earlier entry: - 2026-11-28: W23 /);
+  assert.equal(readFileSync(done, 'utf8').match(/^- \d{4}-\d{2}-\d{2}: W23 \(/gm).length, 3);
+});
+
+const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('a rerun after a stop keeps its one entry, though a stop or a reply added a copy in detail', () => {
+  const stop2 = (n) => { if (n === 2) throw new Error('stop 2'); };
+  const w22 = (done) => readFileSync(done, 'utf8').match(/^- .*: W22 \(.*$/gm);
+  // A: stopped after its entry; an owner reply comes in; Claude answers; the rerun has the same text.
+  const a = doneSetup();
+  assert.throws(() => doneItem(a.index, 'W22', 'built', { today: '2026-11-28', after: stop2 }), /stop 2/);
+  edited(a.index, (t) => t.replace(/(- \[W22\].*)\n/, '$1\n> owner: why?\n'));
+  build(a.index);
+  edited(join(a.dir, 'W22.md'), (t) => `${t}\nClaude (2026-11-28): because.\n`);
+  assert.match(doneItem(a.index, 'W22', 'built', { today: '2026-11-28' }), /^kept the existing entry: /);
+  assert.equal(w22(a.done).length, 1);
+  // B: a "nothing deleted" stop keeps its copy; then a stop after the entry; the next day's rerun.
+  const b = doneSetup();
+  const reply = (n) => { if (n === 1) { edited(b.index, (t) => t.replace(/(- \[W22\].*)\n/, '$1\n> owner: wait\n')); build(b.index); } };
+  assert.throws(() => doneItem(b.index, 'W22', 'built', { today: '2026-11-28', after: reply }), /nothing deleted/);
+  edited(join(b.dir, 'W22.md'), (t) => `${t}\nClaude (2026-11-28): ok.\n`);
+  assert.throws(() => doneItem(b.index, 'W22', 'built after the wait', { today: '2026-11-28', after: stop2 }), /stop 2/);
+  assert.match(doneItem(b.index, 'W22', 'built after the wait', { today: '2026-11-29' }), /^kept the existing entry: - 2026-11-28: W22 /);
+  assert.equal(w22(b.done).length, 1);
+  assert.equal(read(b.dir, 'detail/W22.md').match(/^moved out \(/gm).length, 1);
+  assert.deepEqual([check(a.index), check(b.index)], [[], []]);
+});
+
+test('an untick stops done on every rerun until Claude answers; a tick in the index is no stop', () => {
+  const { dir, index, done } = doneSetup();
+  writeFileSync(join(dir, 'A2.md'), item('A2', 'step', 'status: done\n'));
+  build(index);
+  edited(index, (t) => t.replace('- [x] [A2]', '- [ ] [A2]'));
+  for (const run of [1, 2]) {
+    assert.throws(() => doneItem(index, 'A2', 'ran it', { today: '2026-11-28' }), /nothing moved: owner edits wait in actions\/A2\.md/, `run ${run}`);
+  }
+  assert.match(read(dir, 'A2.md'), /^---\nid: A2\nkind: step\ntitle: Title A2\ndate: 2026-11-28\n---\n\nBody\.\n\n> owner: unticked the box on the index line\n$/);
+  assert.match(region(index), /- \[ \] \[A2\].*\*\*\(your reply waits\)\*\*/);
+  assert.equal(readFileSync(done, 'utf8'), DONE_FILE);
+  edited(join(dir, 'A2.md'), (t) => `${t}\nClaude (2026-11-28): reopened; ran it again.\n`);
+  assert.match(doneItem(index, 'A2', 'ran it again', { today: '2026-11-28' }), /^- 2026-11-28: A2 \(/);
+  assert.ok(!existsSync(join(dir, 'A2.md')));
+  assert.deepEqual(check(index), []);
+  // The owner ticks step A3 in the index, and done follows in the same session.
+  writeFileSync(join(dir, 'A3.md'), item('A3', 'step'));
+  build(index);
+  edited(index, (t) => t.replace('- [ ] [A3]', '- [x] [A3]'));
+  assert.match(doneItem(index, 'A3', 'ran it', { today: '2026-11-28' }), /^- 2026-11-28: A3 \(/);
+  assert.match(read(dir, 'detail/A3.md'), /status: done/);
+});
+
+test('done deletes nothing when the item changes after it was copied, and a rerun loses no reply', () => {
+  const { dir, index, done } = doneSetup();
+  const reply = (n) => { if (n === 1) { edited(index, (t) => t.replace(/(- \[W22\].*)\n/, '$1\n> owner: only after the backup\n')); build(index); } };
+  assert.throws(() => doneItem(index, 'W22', 'built', { today: '2026-11-28', after: reply }), /nothing deleted: actions\/W22\.md changed during done: rerun done/);
+  assert.match(read(dir, 'W22.md'), /> owner: only after the backup\n$/);
+  assert.ok(!existsSync(join(dir, '.lock')));
+  assert.equal(readFileSync(done, 'utf8'), DONE_FILE); // its entry, written before the reply was read, taken back
+  assert.throws(() => doneItem(index, 'W22', 'built', { today: '2026-11-28' }), /nothing moved: owner edits wait/);
+  edited(join(dir, 'W22.md'), (t) => `${t}\nClaude (2026-11-28): after the backup.\n`);
+  doneItem(index, 'W22', 'built after the backup', { today: '2026-11-28' });
+  assert.match(read(dir, 'detail/W22.md'), /> owner: only after the backup\n\nClaude \(2026-11-28\): after the backup\.\n\nmoved out \(2026-11-28\)\n$/);
+  assert.deepEqual(readFileSync(done, 'utf8').match(/^- .*: W22 \(.*$/gm), ['- 2026-11-28: W22 (Title W22): built after the backup; detail: actions/detail/W22.md']);
+  assert.deepEqual(check(index), []);
 });
 
 test('done stops while owner edits wait in the item, and moves it once Claude has answered', () => {
@@ -458,7 +554,7 @@ test('done stops while owner edits wait in the item, and moves it once Claude ha
   assert.ok(!existsSync(join(dir, 'detail')) && !existsSync(join(dir, '.lock')));
   edited(join(dir, 'W23.md'), (t) => `${t}\nClaude (2026-11-28): B, once the backup runs.\n`);
   doneItem(index, 'W23', 'B chosen, only after the backup runs', { today: '2026-11-28' });
-  assert.match(read(dir, 'detail/W23.md'), /> owner: yes, B, but only after the backup runs\n\nClaude \(2026-11-28\): B, once the backup runs\.\n$/);
+  assert.match(read(dir, 'detail/W23.md'), /> owner: yes, B, but only after the backup runs\n\nClaude \(2026-11-28\): B, once the backup runs\.\n\nmoved out \(2026-11-28\)\n$/);
   assert.deepEqual(check(index), []);
 });
 
