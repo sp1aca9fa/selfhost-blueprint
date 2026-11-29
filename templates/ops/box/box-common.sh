@@ -73,12 +73,18 @@ busy() {
 
 # Alerts (Q7): healthchecks only. One file each in OUTBOX, sent to <url>/fail with the text as body,
 # removed only once healthchecks accepted it; every later run retries. Printed as a FAIL line.
+# A queue that cannot be written (a full /var): sent once at once, never dropped unsaid (review round 3).
 alert() {
+  local q=""
   echo "$NAME: FAIL: $*"
   [ "$DRY" = 0 ] || return 0
-  mkdir -p "$OUTBOX"
-  printf '%s: %s\n' "$NAME" "$*" >"$(mktemp "$OUTBOX/$(date +%s).XXXXXX")"
-  flush || echo "$NAME: alert queued (healthchecks did not answer)"
+  if mkdir -p "$OUTBOX" && q="$(mktemp "$OUTBOX/$(date +%s).XXXXXX")" && printf '%s: %s\n' "$NAME" "$*" >"$q"; then
+    flush || echo "$NAME: alert queued (healthchecks did not answer)"
+  else
+    [ -z "$q" ] || rm -f "$q" 2>/dev/null || true # an empty or cut file would block the ping or send a cut text
+    curl -fsS -m 10 --retry 2 -o /dev/null --data-raw "$NAME: $*" "$BOX_HC_UPDATES_URL/fail" ||
+      echo "$NAME: alert not sent: healthchecks did not answer and $OUTBOX cannot be written"
+  fi
 }
 alert_once() { # <key> <text>: at most once a day per key
   local key="$1" today="$(date +%F)"

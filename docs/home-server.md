@@ -147,18 +147,21 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
 Install: `sudo templates/ops/box/install.sh --dry-run` (a fresh box: it reads `box.conf.example`),
 then without `--dry-run`, which writes `/etc/selfhost-box/box.conf` from the example: set the URL
 there and run it again. Install and `--check` ping the check's `/log` and stop if it is not taken.
-Reboot once (the watchdog and GRUB settings start then); `sudo reboot-window --check` then says
-`OK` or why no trial is possible. For the first week `BOX_WINDOW_DRY_RUN=1` (the default) only
-reports (no ping on a day a reboot is due, an alert from the third); after it, set 0 yourself
-(nothing switches it; another value: no reboot, an alert). `sudo reboot-window --now` reboots now
-when needed and idle. Undo: `sudo /usr/local/lib/selfhost-box/install.sh --uninstall` removes it
-all but `box.conf` and the state folder; it refuses while a kernel marked bad is there.
+Reboot once (the watchdog and GRUB settings start then); `sudo reboot-window --check` then says `OK`
+or why no trial is possible. For the first week `BOX_WINDOW_DRY_RUN=1` (as install writes it; no
+line means 0, which reboots) only reports (no ping on a day a reboot is due, an alert from the
+third); after it, set 0 yourself (nothing switches it; another value: no reboot, an alert).
+`sudo reboot-window --now` reboots now when needed and idle. Undo:
+`sudo /usr/local/lib/selfhost-box/install.sh --uninstall` removes it all but `box.conf` and the
+state folder; it refuses while a kernel marked bad is there.
 
 Not seen: a job started by hand or by an app from a unit outside `/etc/systemd/system`, a template
-instance not joined by name, a pull or apt started in the last second before the reboot. Not caught
-(fix by hand): a kernel that hangs before systemd starts the watchdog, or a rewritten initrd or
-rebuild of the kept kernel's version (no trial, no way back): the power button; hung again, a screen
-and keyboard to pick an older kernel in GRUB's "Advanced options" (shown 5 s after a failed boot).
+instance not joined by name, a pull or apt started in the last second before the reboot (after such
+a cut apt run: `sudo dpkg --configure -a`). Not caught (fix by hand): a kernel that hangs before
+systemd starts the watchdog, or a rewritten initrd or rebuild of the kept kernel's version (no
+trial, no way back): the power button; hung again, a screen and keyboard to pick an older kernel in
+GRUB's "Advanced options" (shown 5 s after a failed boot), then mark the hung one bad:
+`echo <hung version> | sudo tee -a /var/lib/selfhost-box/kernels-bad && sudo boot-check --commit-running`.
 An app that crash-loops after its first check passed leaves the box up: restart or roll it back.
 
 ## 8. Turning it off

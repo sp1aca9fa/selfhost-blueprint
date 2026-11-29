@@ -53,25 +53,31 @@ fi
 
 # One line per problem: "kernel: ..." counts against a trial kernel, "app: ..." alerts only (new
 # failures of jobs and member timers, finding 10). Serve config: equal to the snapshot byte for byte;
-# targets and apps: those that answered or were active at the snapshot.
+# targets and apps: those that answered or were active at the snapshot, as copied once at the start
+# (a window run during the polls may retake the snapshot; review round 3). A copy that fails is missing.
+SNAPS="$RUN/judge"
+if [ "$DRY" = 1 ]; then SNAPS="$STATE"; else # a dry run writes nothing
+  mkdir -p "$SNAPS" && rm -f "$SNAPS"/*.snap || { alert "cannot write $SNAPS: nothing judged"; exit 1; }
+  for f in failed apps serve targets; do [ ! -e "$STATE/$f.snap" ] || cp "$STATE/$f.snap" "$SNAPS/" || rm -f "$SNAPS/$f.snap"; done
+fi
 problems() {
   local j t u
   members || echo "kernel: cannot read the apps: $WHY"
   j="$(tailscale status --json)" || j=""
   grep -qE '"BackendState": *"Running"' <<<"$j" || echo "kernel: Tailscale is not running"
-  [ -r "$STATE/failed.snap" ] && [ -r "$STATE/apps.snap" ] && [ -r "$STATE/targets.snap" ] || echo "kernel: no snapshot from before the reboot"
+  [ -r "$SNAPS/failed.snap" ] && [ -r "$SNAPS/apps.snap" ] && [ -r "$SNAPS/targets.snap" ] || echo "kernel: no snapshot from before the reboot"
   if ! j="$(tailscale serve status --json)"; then
     echo "kernel: cannot read the Tailscale Serve config" && j=""
-  elif [ ! -r "$STATE/serve.snap" ] || [ "$j" != "$(cat "$STATE/serve.snap")" ]; then
+  elif [ ! -r "$SNAPS/serve.snap" ] || [ "$j" != "$(cat "$SNAPS/serve.snap")" ]; then
     echo "kernel: the Serve config is not the one from before the reboot"
   fi
-  for t in $(cat "$STATE/targets.snap" 2>/dev/null); do answers "$t" || echo "kernel: $t does not answer (HTTP ${HTTP:-none})"; done
-  for u in $(cat "$STATE/apps.snap" 2>/dev/null); do
+  for t in $(cat "$SNAPS/targets.snap" 2>/dev/null); do answers "$t" || echo "kernel: $t does not answer (HTTP ${HTTP:-none})"; done
+  for u in $(cat "$SNAPS/apps.snap" 2>/dev/null); do
     [ "$(systemctl is-active "$u")" = active ] || echo "kernel: $u is not active"
   done
   u="$(failed_units)" || { echo "kernel: cannot list the failed units"; return 0; }
   for u in $u; do
-    ! grep -qxF "$u" "$STATE/failed.snap" "$STATE/failed.boot" 2>/dev/null || continue
+    ! grep -qxF "$u" "$SNAPS/failed.snap" "$STATE/failed.boot" 2>/dev/null || continue
     if in_list "$u" "${MEMBERS[@]}" "${JOBS[@]}"; then echo "app: $u failed"; else echo "kernel: $u failed"; fi
   done
 }

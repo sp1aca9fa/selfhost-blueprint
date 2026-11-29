@@ -20,7 +20,7 @@ const id = (v) => `gnulinux-advanced-${UUID}>gnulinux-${v}-advanced-${UUID}`;
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const SERVE = '{\n  "Web": {\n    "box.example.ts.net:443": {\n      "Handlers": {\n        "/": {\n          "Proxy": "http://127.0.0.1:3000"\n        }\n      }\n    }\n  }\n}\n';
 const ALLOWED = ('bash env cat ls sort tail head grep sed cut tr mkdir rm rmdir cp mv install stat flock pgrep chmod wc paste '
-  + 'mktemp readlink dirname seq ln touch tee').split(' ');
+  + 'mktemp readlink dirname seq ln touch tee timeout').split(' ');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const REAL = Object.fromEntries([...ALLOWED, 'mawk'].map((c) => [c, which(c)]));
 const LOGGED = 'systemctl grub-editenv grub-reboot grub-set-default update-grub systemd-tmpfiles curl needrestart sync hook'.split(' ');
@@ -32,7 +32,7 @@ case "$1" in
     if [ -f "$f" ]; then s="$(head -1 "$f")"; [ "$(wc -l <"$f")" -le 1 ] || sed -i 1d "$f"; fi
     echo "$s"; [ "$s" = active ] ;;
   start) shift; for u; do echo active >"$sd/$u.state"; done ;;
-  stop) shift; for u; do echo inactive >"$sd/$u.state"; done ;;
+  stop) shift; for u; do echo inactive >"$sd/$u.state"; done; [ "$(cat "$FAKE/stop-hup" 2>/dev/null)" != "$1" ] || kill -HUP $PPID ;;
   list-units) cat "$FAKE/failed" 2>/dev/null || true ;;
   is-system-running) cat "$FAKE/sysstate" 2>/dev/null || echo stopping ;;
   reboot | poweroff) [ ! -f "$FAKE/act-fail" ] || exit 1; [ -f "$FAKE/act-stay" ] || { kill -TERM $PPID; kill -HUP $PPID; } ;; # a shutdown over ssh: TERM, then logind's HUP
@@ -50,11 +50,13 @@ case "$url" in
   *) c="$(cat "$FAKE/http-code" 2>/dev/null || echo 200)"; printf %s "$c"; [ "$c" != 000 ] || exit 7 ;;
 esac`,
   tailscale: 'case "$*" in "status --json") cat "$FAKE/ts-status" ;; "serve status --json") [ ! -f "$FAKE/serve-fail" ] || exit 1; cat "$FAKE/serve.json" ;; *) exit 1 ;; esac',
-  needrestart: '[ ! -f "$FAKE/nr-fail" ] || exit 1; cat "$FAKE/needrestart" 2>/dev/null || true',
+  needrestart: `[ ! -f "$FAKE/nr-fail" ] || exit 1
+[ ! -f "$FAKE/nr-slow" ] || { [ "$(cat /proc/$PPID/comm)" = timeout ] || { echo "needrestart hung" >>"$FAKE/log"; exit 0; }; kill -ALRM $PPID; while :; do :; done; }
+cat "$FAKE/needrestart" 2>/dev/null || true`, // nr-slow: hangs; SIGALRM to timeout is its limit expiring now
   uname: 'cat "$FAKE/uname"',
   id: 'echo "${FAKE_UID:-0}"',
   date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
-  sleep: 'echo $(($(cat "$FAKE/clock") + ${1%%[!0-9]*})) >"$FAKE/clock"',
+  sleep: 'echo $(($(cat "$FAKE/clock") + ${1%%[!0-9]*})) >"$FAKE/clock"; [ ! -x "$FAKE/on-sleep" ] || "$FAKE/on-sleep"',
   hook: 'exit "$(cat "$FAKE/hook-rc" 2>/dev/null || echo 0)"',
 };
 
@@ -256,6 +258,15 @@ for (const [name, setup, code, re, apps] of ABORTS) {
   });
 }
 
+test('box-stop: a HUP while it stops a timer or an app starts that unit again too', () => {
+  for (const [u, back] of [['myapp-daily.timer', 'myapp-daily.timer'], ['myapp-app.service', 'myapp-daily.timer apt-daily.timer apt-daily-upgrade.timer myapp-app.service']]) {
+    fresh();
+    w(f('stop-hup'), `${u}\n`);
+    const a = run('box-stop', ['--reboot']);
+    assert.deepEqual([a.code, acts().at(-1)], [130, `systemctl start ${back}`], a.out);
+  }
+});
+
 test('box-stop --dry-run changes nothing; non-root and bad usage are refused', () => {
   const a = run('box-stop', ['--poweroff', '--dry-run'], { FAKE_UID: '1000' });
   assert.equal(a.code, 0);
@@ -398,6 +409,14 @@ for (const [name, setup, re] of BLOCKED) {
   });
 }
 
+test('window: a blocked trial also names the services on old libraries', () => {
+  kernels([OLD, NEW]);
+  w(f('probe-fs'), 'btrfs\n');
+  nrDue();
+  assert.equal(run('reboot-window').code, 1);
+  assert.match(hc()[0], /cannot be tried: GRUB cannot write grubenv on btrfs\. No reboot; services also run old libraries: foo\.service bar\.service\.$/);
+});
+
 test('window: a trial is not armed after 05:30 unless --now', () => {
   kernels([OLD, NEW]);
   at('05:45');
@@ -463,6 +482,15 @@ for (const [name, setup, code, need, why] of MISSED) {
   });
 }
 
+test('window: missed days are calendar days across a DST change', () => {
+  w(r('run/reboot-required'));
+  conf('BOX_WINDOW_DRY_RUN=1');
+  w(r(`${ST}/due-since`), '2026-03-07\n');
+  at('10:00', '2026-03-09'); // 06:00 in New York, the day after the clocks went forward
+  run('reboot-window', [], { TZ: 'America/New_York' });
+  assert.deepEqual(hc(), [`${URL}/fail reboot-window: no reboot for 3 days while one is needed (a package asked for a reboot): observe mode (BOX_WINDOW_DRY_RUN=1): would reboot (default kernel ${OLD})`]);
+});
+
 test('an alert stays queued until healthchecks takes it; no success ping meanwhile', () => {
   kernels([OLD, NEW]);
   w(f('probe-fs'), 'btrfs\n');
@@ -477,6 +505,16 @@ test('an alert stays queued until healthchecks takes it; no success ping meanwhi
   run('reboot-window');
   assert.deepEqual(hc().map((l) => l.split(' ')[0]), [`${URL}/fail`, URL]);
   assert.equal(fs.readdirSync(outbox).length, 0);
+});
+
+test('an alert that cannot be queued (a full disk) is sent once at once, else says so', () => {
+  w(r(`${ST}/alerts-pending`)); // a file: the queue folder cannot be made
+  w(f('ts-status'), '{}\n');
+  w(f('curl-fail'));
+  assert.match(run('boot-check').out, /alert not sent: healthchecks did not answer and .* cannot be written/);
+  fs.rmSync(f('curl-fail'));
+  assert.equal(run('boot-check').code, 1);
+  assert.deepEqual(hc(), [`${URL}/fail boot-check: after boot: Tailscale is not running`]);
 });
 
 // needrestart (Q1, G31): after dpkg ran in this boot, a listed service makes a reboot needed (same path as a
@@ -501,7 +539,7 @@ test('window: needrestart listing services after dpkg ran reboots through box-st
 });
 
 const NRUNKNOWN = [
-  ['needrestart fails', () => w(f('nr-fail')), 'needrestart -b failed'],
+  ['needrestart fails', () => w(f('nr-fail')), 'needrestart -b failed or ran over 5 min'],
   ['needrestart is missing', () => fs.rmSync(join(BIN, 'needrestart')), 'needrestart is not installed'],
   ['the boot time is unreadable', () => w(r('proc/stat'), 'cpu 1 2 3\n'), 'cannot read the boot time or dpkg\'s status'],
   ['dpkg\'s status is unreadable', () => fs.rmSync(r('var/lib/dpkg/status')), 'cannot read the boot time or dpkg\'s status'],
@@ -522,6 +560,19 @@ for (const [name, setup, why] of NRUNKNOWN) {
   });
 }
 
+test('window: a needrestart that hangs is unknown after 5 min; a newer kernel still boots on trial', () => {
+  nrDue();
+  w(f('nr-slow'));
+  kernels([OLD, NEW]);
+  assert.equal(run('reboot-window').code, 0);
+  assert.deepEqual([hc(), acts().slice(-2), /needrestart hung/.test(log())], [[`${URL}/fail reboot-window: cannot tell whether services run old libraries (needrestart -b failed or ran over 5 min): no reboot for them`], [`grub-reboot ${id(NEW)}`, 'systemctl reboot'], false]);
+});
+
+test('window: --check fails when needrestart is not installed', () => {
+  fs.rmSync(join(BIN, 'needrestart'));
+  assert.deepEqual(run('reboot-window', ['--check']), { code: 1, out: 'reboot-window: FAIL: needrestart is not installed (sudo apt install needrestart)\n' });
+});
+
 test('window: observe mode (BOX_WINDOW_DRY_RUN=1) reports a needrestart reboot, never pings, alerts on day 3; 0 or no line reboots', () => {
   conf('BOX_WINDOW_DRY_RUN=1');
   nrDue();
@@ -541,12 +592,15 @@ test('window: observe mode (BOX_WINDOW_DRY_RUN=1) reports a needrestart reboot, 
 });
 
 test('window: a BOX_WINDOW_DRY_RUN other than 0 or 1 fails closed: no reboot, an alert, --check FAIL', () => {
-  w(r('run/reboot-required'));
-  conf('BOX_WINDOW_DRY_RUN=yes');
-  const fail = `BOX_WINDOW_DRY_RUN=yes in ${r('etc/selfhost-box/box.conf')} is neither 0 (reboots) nor 1 (only reports): no reboot`;
-  assert.deepEqual(run('reboot-window'), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
-  assert.deepEqual([hc(), acts()], [[`${URL}/fail reboot-window: ${fail}`], []]);
-  assert.deepEqual(run('reboot-window', ['--check']), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
+  for (const v of ['yes', '']) { // an empty value is not "no line"
+    fresh();
+    w(r('run/reboot-required'));
+    conf(`BOX_WINDOW_DRY_RUN=${v}`);
+    const fail = `BOX_WINDOW_DRY_RUN=${v} in ${r('etc/selfhost-box/box.conf')} is neither 0 (reboots) nor 1 (only reports): no reboot`;
+    assert.deepEqual(run('reboot-window'), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
+    assert.deepEqual([hc(), acts()], [[`${URL}/fail reboot-window: ${fail}`], []]);
+    assert.deepEqual(run('reboot-window', ['--check']), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
+  }
 });
 
 test('window: box-stop\'s refusal reaches the alert body', () => {
@@ -640,6 +694,13 @@ for (const [name, setup, re] of CHECKS) {
     assert.equal(committed(), false);
   });
 }
+
+test('boot-check judges by the snapshot from its start when a window run retakes it during the polls', () => {
+  w(f('sd/myapp-app.service.state'), 'inactive\n');
+  exe(f('on-sleep'), `: >"$BOX_ROOT/${ST}/apps.snap"`);
+  const a = run('boot-check');
+  assert.deepEqual([a.code, hc()], [1, [`${URL}/fail boot-check: after boot: myapp-app.service is not active`]], a.out);
+});
 
 test('boot-check checks only the Serve targets that answered at the snapshot', () => {
   w(f('http-code'), '000\n');

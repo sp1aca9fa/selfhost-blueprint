@@ -68,8 +68,9 @@ restore() {
 trap '' PIPE # stdout gone (an ssh drop, | head): the next write fails and aborts into restore, which starts the units before it prints
 trap '{ echo; echo "Interrupted: nothing was shut down."; } 2>/dev/null || true; exit 130' INT TERM HUP
 trap restore EXIT
+# Each unit joins STOPPED before its stop: a HUP or TERM during the stop still starts it again.
 for t in "${ALL_TIMERS[@]}"; do
-  if is_running "$t"; then systemctl stop "$t" || die 1 "cannot stop $t"; STOPPED+=("$t"); fi
+  if is_running "$t"; then STOPPED+=("$t"); systemctl stop "$t" || die 1 "cannot stop $t"; fi
 done
 echo "Stopped the timers (they return at the next boot): $(list "${STOPPED[@]}")"
 
@@ -100,7 +101,7 @@ check_running # a job may have started since
 ask_stop
 
 for s in "${APPS[@]}"; do
-  if is_running "$s"; then echo "Stopping $s"; systemctl stop "$s" || die 1 "cannot stop $s"; STOPPED+=("$s"); fi
+  if is_running "$s"; then echo "Stopping $s"; STOPPED+=("$s"); systemctl stop "$s" || die 1 "cannot stop $s"; fi
 done
 for s in $ASKED; do echo "Stopping $s" && systemctl stop "$s" || die 1 "cannot stop $s"; done
 # The hook runs last (review finding 5): reboot-window checks again and arms a trial kernel there.

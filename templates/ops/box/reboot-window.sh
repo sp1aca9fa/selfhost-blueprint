@@ -58,27 +58,29 @@ missed() {
   today="$(date +%F)"
   since="$(cat "$STATE/due-since" 2>/dev/null || echo "$today")"
   [[ ! "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
-    days=$((($(date -d "$today 12:00" +%s) - $(date -d "$since 12:00" +%s)) / 86400 + 1))
+    days=$((($(date -u -d "$today 12:00" +%s) - $(date -u -d "$since 12:00" +%s)) / 86400 + 1)) # UTC: a DST day is 24 h too
   [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -lt 3 ] || alert_once missed "no reboot for $days days while one is needed${need:+ ($need)}: $1"
 }
 # needrestart (Q1, owner G31): when dpkg changed something since this boot, a service still on old
 # libraries (needrestart -b lists it; nothing is restarted one by one) makes a reboot needed (NR_SVC).
-# Unknown (boot time or dpkg's status unreadable, needrestart missing or failing): NR_UNKNOWN says why.
+# Unknown (boot time or dpkg's status unreadable, needrestart missing, failing or over 5 min, as on a
+# hung network mount): NR_UNKNOWN says why.
 needrestart_check() {
   local btime m out
   btime="$(awk '/^btime / { print $2 }' "$R/proc/stat" 2>/dev/null || true)" m="$(stat -c %Y "$R/var/lib/dpkg/status" 2>/dev/null || true)"
   [[ "$btime" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ ]] || { NR_UNKNOWN="cannot read the boot time or dpkg's status"; return 0; }
   [ "$m" -gt "$btime" ] || return 0
   command -v needrestart >/dev/null || { NR_UNKNOWN="needrestart is not installed"; return 0; }
-  out="$(needrestart -b -r l)" || { NR_UNKNOWN="needrestart -b failed"; return 0; }
+  out="$(timeout 300 needrestart -b -r l)" || { NR_UNKNOWN="needrestart -b failed or ran over 5 min"; return 0; }
   NR_SVC="$(sed -n 's/^NEEDRESTART-SVC: //p' <<<"$out" | paste -sd' ')"
 }
 
 load_conf || exit 1
-OBS="${BOX_WINDOW_DRY_RUN:-0}" # 1: only report (the first week, G31); 0 or no line: reboot. Only the owner changes it.
+OBS="${BOX_WINDOW_DRY_RUN-0}" # 1: only report (the first week, G31); 0 or no line: reboot; empty fails closed. Only the owner changes it.
 [[ "$OBS" =~ ^[01]$ ]] || OBS_BAD="BOX_WINDOW_DRY_RUN=$OBS in $CONF is neither 0 (reboots) nor 1 (only reports): no reboot"
 if [ "$MODE" = check ]; then
   [ -z "$OBS_BAD" ] || { echo "reboot-window: FAIL: $OBS_BAD"; exit 1; }
+  command -v needrestart >/dev/null || { echo "reboot-window: FAIL: needrestart is not installed (sudo apt install needrestart)"; exit 1; }
   out="$(box-stop --check)" || { echo "reboot-window: FAIL: $out"; exit 1; }
   kernels || { echo "reboot-window: FAIL: $WHY"; exit 1; }
   why="$(trial_blocker "$RUNNING")"
@@ -134,7 +136,7 @@ if { is_bad "$RUNNING" && [ -n "$COMMITTED" ] && [ "$COMMITTED" != "$RUNNING" ];
 else
   target="$NEWEST" what="trial kernel $NEWEST"
   why="$(trial_blocker "$NEWEST")"
-  [ -z "$why" ] || { alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. No reboot."; exit 1; }
+  [ -z "$why" ] || { alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. No reboot${NR_SVC:+; services also run old libraries: $NR_SVC}."; exit 1; }
   [ "$NOW" = 1 ] || [ "$hm" -le 0530 ] || { echo "reboot-window: busy: too late for a trial today (after 05:30)"; missed "too late for a trial"; exit 75; }
 fi
 why="$(busy)"
