@@ -1,9 +1,95 @@
 # The Claude Code sandbox
 
-Every project runs Claude Code in its sandbox. The sandbox confines shell commands: file writes
-only inside the project (and listed caches), network only to listed domains. It protects against
-a wrong command and against instructions hidden in fetched content; it should not get in the way
-of normal work.
+Every Claude Code session runs in the sandbox, in any folder: the user settings turn it on for all
+sessions ([Every session](#every-session-claudesettingsjson)), and a project made from the template
+adds its own baseline. The sandbox confines shell commands: file writes only inside the project
+(and listed caches), network only to listed domains. It protects against a wrong command and
+against instructions hidden in fetched content; it should not get in the way of normal work.
+
+## Every session (`~/.claude/settings.json`)
+
+The block in [user-settings-sandbox.json](user-settings-sandbox.json) holds the template's sandbox
+switches, network list and cache writes. It denies reads of the credential files: `~/.ssh`, git's
+(`~/.git-credentials`, `~/.config/git/credentials`), `~/.netrc` and Claude Code's own sign-in
+(`~/.claude/.credentials.json`), both for shell commands (`filesystem.denyRead`) and for the Read
+tool (`permissions.deny`). It denies reads of `.env` and `.env.*` in every project under `~/code`,
+and edits of Claude's settings files (`~/.claude/settings*.json`, `.claude/settings*.json`) by the
+Edit and Write tools; shell commands cannot write them either (the sandbox keeps `~/.claude` and
+`.claude/settings*.json` read-only on its own). So a session cannot loosen its own sandbox: a
+settings change Claude wants becomes an owner step. It
+rests on the machine's login setup: `gh` signs in with a fine-grained, read-only token (Actions,
+Contents, Metadata, Pull requests), and the ssh key has a passphrase with no ssh agent, so
+`git push` stays the owner's, typed in their own shell.
+
+What stays readable, and why: `~/.config/gh/hosts.yml` holds the token and `gh` reads it on every
+call; denying it breaks `gh run list`, which the loop needs. The token's own permissions are the
+barrier, plus each project's `gh` deny rules and hook. `~/.gitconfig` stays readable (git needs it).
+Other files in the home folder stay readable to shell commands; writes stay refused.
+
+A project's settings combine with it: arrays are joined, and a project's scalar wins, so a project
+setting `sandbox.enabled: false` turns the sandbox off for its sessions (`/status` shows it).
+
+The merge also lets every session's shell commands write the blueprint's `private/` folder
+(`sandbox.filesystem.allowWrite`, its path taken from where the merge runs): a session in another
+project files items in the blueprint's own actions files (`actions-index.mjs new`, `build`). The
+Read, Edit and Write tools still ask there, as anywhere outside the session's folder.
+
+Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
+copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
+that copy byte for byte, or removes only the block's entries if the file changed since. Then open a
+new session: `/status` shows the sandbox, and `cat ~/.ssh/known_hosts` fails.
+
+```bash
+cd ~/code/<<GROUP>>/selfhost-blueprint
+sed -n '/^```js wire-user-settings$/,/^```$/p' docs/sandbox.md | sed '1d;$d' | node - merge
+sed -n '/^```js wire-user-settings$/,/^```$/p' docs/sandbox.md | sed '1d;$d' | node - undo   # to undo
+```
+
+```js wire-user-settings
+const fs = require('fs'), os = require('os'), path = require('path');
+const f = process.env.SETTINGS || os.homedir() + '/.claude/settings.json', bak = f + '.before-sandbox';
+const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf8'));
+// Sessions in other projects file items in the blueprint's own actions files: its private folder
+// is writable to shell commands (not a working directory), found from the folder this runs in.
+if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const canon = (v) => JSON.stringify(v, (k, x) => isObj(x) ? Object.fromEntries(Object.entries(x).sort()) : x);
+const merge = (c, b) => { for (const [k, v] of Object.entries(b)) {
+  if (Array.isArray(v)) { const a = Array.isArray(c[k]) ? c[k] : []; c[k] = [...a, ...v.filter((x) => !a.includes(x))]; }
+  else if (isObj(v)) c[k] = merge(isObj(c[k]) ? c[k] : {}, v); else c[k] = v; } return c; };
+const unmerge = (c, o, b) => { for (const [k, v] of Object.entries(b)) { if (!(k in c)) continue;
+  if (Array.isArray(v) && Array.isArray(c[k])) { const was = Array.isArray(o[k]) ? o[k] : [];
+    c[k] = c[k].filter((x) => !v.includes(x) || was.includes(x)); if (!(k in o) && !c[k].length) delete c[k]; }
+  else if (isObj(v) && isObj(c[k])) { unmerge(c[k], isObj(o[k]) ? o[k] : {}, v); if (!(k in o) && !Object.keys(c[k]).length) delete c[k]; }
+  else if (k in o) c[k] = o[k]; else delete c[k]; } return c; };
+const write = (text) => { fs.writeFileSync(f + '.tmp', text); fs.renameSync(f + '.tmp', f); };
+const text = fs.readFileSync(f, 'utf8'), cur = JSON.parse(text);
+if (process.argv[2] === 'merge') {
+  const out = merge(JSON.parse(text), block);
+  if (canon(out) === canon(cur)) console.log('already merged: nothing written');
+  else if (fs.existsSync(bak)) { console.log('refused: ' + bak + ' exists from an earlier merge; undo first'); process.exitCode = 1; }
+  else { fs.copyFileSync(f, bak); write(JSON.stringify(out, null, 2) + '\n'); console.log('merged; backup ' + bak); }
+} else if (process.argv[2] === 'undo') {
+  if (!fs.existsSync(bak)) { console.log('no backup: nothing to undo'); process.exit(); }
+  const old = JSON.parse(fs.readFileSync(bak, 'utf8')), out = unmerge(cur, old, block);
+  if (canon(out) === canon(old)) { fs.copyFileSync(bak, f); console.log('restored the backup byte for byte'); }
+  else { write(JSON.stringify(out, null, 2) + '\n'); console.log('removed the block; later edits kept'); }
+  fs.unlinkSync(bak);
+} else { console.log('usage: node - merge|undo'); process.exitCode = 2; }
+```
+
+What it refuses, and the allowance where one exists:
+- A shell command writing outside the session's folder, such as a blueprint session working in a
+  sibling project: add that folder with `/add-dir` or `permissions.additionalDirectories` (the
+  sandbox treats it as a write root). The Edit and Write tools follow permissions, not the sandbox.
+- `git fetch`, `pull` and `ssh` (the key is hidden, and the network allows no ssh): the owner runs
+  them.
+- A nested `claude -p` from a session (`api.anthropic.com` is not listed and `~/.claude` is not
+  writable), so drill runs stay owner commands.
+- The stand-ins below appear at the session folder's root as untracked files in any repo, the
+  blueprint included; ignore them there too.
+- A `.env` is masked from the next command on: one that a command creates stays readable to that
+  same command. A project moved out of `~/code` loses the `.env` rule (its own settings keep theirs).
 
 ## Baseline (`templates/.claude/settings.json`, committed)
 

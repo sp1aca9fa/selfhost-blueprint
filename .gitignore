@@ -2,3 +2,9 @@
 /private/
 # Run folders and the session hand-off (global rules: never committed).
 /.agent-runs/
+# Stand-ins the sandbox puts at the repo root (W52)
+/.bashrc
+/.gitconfig
+/.idea
+/.vscode
+/.mcp.json

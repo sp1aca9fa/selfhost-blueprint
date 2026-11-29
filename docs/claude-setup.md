@@ -23,8 +23,10 @@
   `.env.example` to `env.example` (as the template does), and any tracked file matching the key
   patterns the same way, and updates every path naming it; named patterns in place of `.env.*` are
   no fallback (they let `.env.production` through). Limits: a `Read` deny binds shell commands
-  (`cat .env`) only under the sandbox; `gh`'s token file cannot be denied (the loop needs
-  `gh run list`). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
+  (`cat .env`) only under the sandbox, which every session runs in ([sandbox.md](sandbox.md),
+  Every session); `gh`'s token file stays readable (`gh` reads it on every call, and the loop needs
+  `gh run list`), so that token is read-only, and every session denies reads of the other credential
+  files instead (`~/.ssh`, git's, `~/.netrc`, Claude Code's sign-in). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
   `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes stays. The
   barrier is a `PreToolUse` hook on Bash, required in every project: `gh` runs only as
   `gh run list`, `view` or `watch`, and it blocks any command holding `git` and the word `push` (a false block, as on a commit

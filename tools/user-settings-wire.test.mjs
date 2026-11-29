@@ -1,0 +1,147 @@
+// Tests for the user-settings sandbox wiring in docs/sandbox.md ("Every session"): the owner's two
+// documented lines (sed extracts the fenced script from the doc, node runs it) on synthetic settings
+// files in a temp folder. SETTINGS and HOME point into the temp folder, so ~/.claude is never touched.
+//   node --test tools/user-settings-wire.test.mjs
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const DOC = readFileSync(join(REPO, 'docs/sandbox.md'), 'utf8');
+const BLOCK = JSON.parse(readFileSync(join(REPO, 'docs/user-settings-sandbox.json'), 'utf8'));
+const scratch = mkdtempSync(join(tmpdir(), 'wire-test-'));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+
+// The documented command lines, taken from the doc itself so the test runs what the owner pastes.
+const line = (verb) => {
+  const l = DOC.split('\n').find((x) => x.startsWith('sed ') && x.includes(`| node - ${verb}`));
+  assert.ok(l, `docs/sandbox.md has the ${verb} line`);
+  return l.replace(/\s+#.*$/, '');
+};
+const LINES = { merge: line('merge'), undo: line('undo') };
+
+// A fake blueprint folder: the real doc and block, with or without a private/ folder.
+let n = 0;
+function setup(settingsText, { withPrivate = true } = {}) {
+  const bp = join(scratch, `bp${++n}`);
+  mkdirSync(join(bp, 'docs'), { recursive: true });
+  copyFileSync(join(REPO, 'docs/sandbox.md'), join(bp, 'docs/sandbox.md'));
+  copyFileSync(join(REPO, 'docs/user-settings-sandbox.json'), join(bp, 'docs/user-settings-sandbox.json'));
+  if (withPrivate) mkdirSync(join(bp, 'private'));
+  const home = join(bp, 'home');
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const f = join(home, '.claude/settings.json');
+  writeFileSync(f, settingsText);
+  const run = (verb) => {
+    const r = spawnSync('sh', ['-c', LINES[verb]], { cwd: bp, encoding: 'utf8', env: { ...process.env, HOME: home, SETTINGS: f } });
+    return { code: r.status, out: (r.stdout + r.stderr).trim() };
+  };
+  return { bp, f, bak: `${f}.before-sandbox`, run, read: () => readFileSync(f, 'utf8'), json: () => JSON.parse(readFileSync(f, 'utf8')) };
+}
+
+// Escaped unicode, nested objects and arrays the block does not name: all must survive as values.
+const REAL_LIKE = '{\n  "model": "opus",\n  "autoMode": { "environment": ["a \\u2014 b", "c"] },\n'
+  + '  "statusLine": { "type": "command", "command": "node x.mjs" },\n  "cleanupPeriodDays": 365\n}\n';
+const OVERLAP = '{\n  "permissions": { "allow": ["Bash(ls:*)"], "deny": ["Bash(rm:*)", "Read(~/.ssh/**)"] },\n'
+  + '  "sandbox": { "excludedCommands": ["docker"], "network": { "allowedDomains": ["example.org", "github.com"] } }\n}\n';
+
+describe('merge', () => {
+  it('adds the block and the private folder, keeps a byte-exact backup and every other key', () => {
+    const s = setup(REAL_LIKE);
+    const r = s.run('merge');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /^merged; backup /);
+    assert.equal(readFileSync(s.bak, 'utf8'), REAL_LIKE);
+    const got = s.json(), was = JSON.parse(REAL_LIKE);
+    for (const k of Object.keys(was)) assert.deepEqual(got[k], was[k], k);
+    assert.equal(got.sandbox.enabled, true);
+    assert.equal(got.sandbox.failIfUnavailable, true);
+    assert.equal(got.sandbox.allowUnsandboxedCommands, false);
+    assert.deepEqual(got.sandbox.filesystem.denyRead, BLOCK.sandbox.filesystem.denyRead);
+    assert.deepEqual(got.permissions.deny, BLOCK.permissions.deny);
+    assert.deepEqual(got.sandbox.filesystem.allowWrite, [...BLOCK.sandbox.filesystem.allowWrite, realpathSync(join(s.bp, 'private'))]);
+    assert.equal('additionalDirectories' in got.permissions, false);
+  });
+
+  it('is idempotent: a second merge writes nothing', () => {
+    const s = setup(REAL_LIKE);
+    s.run('merge');
+    const before = s.read();
+    const r = s.run('merge');
+    assert.equal(r.code, 0);
+    assert.equal(r.out, 'already merged: nothing written');
+    assert.equal(s.read(), before);
+  });
+
+  it('joins arrays without duplicates, existing entries first', () => {
+    const s = setup(OVERLAP);
+    s.run('merge');
+    const got = s.json();
+    assert.deepEqual(got.permissions.deny, ['Bash(rm:*)', ...BLOCK.permissions.deny]);
+    assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com', '*.githubusercontent.com']);
+    assert.deepEqual(got.sandbox.excludedCommands, ['docker']);
+    assert.deepEqual(got.permissions.allow, ['Bash(ls:*)']);
+  });
+
+  it('adds no private/ write path when the folder has none', () => {
+    const s = setup(REAL_LIKE, { withPrivate: false });
+    s.run('merge');
+    assert.deepEqual(s.json().sandbox.filesystem.allowWrite, BLOCK.sandbox.filesystem.allowWrite);
+  });
+
+  it('refuses while a backup from an earlier merge exists, writing nothing', () => {
+    const s = setup(OVERLAP);
+    writeFileSync(s.bak, '{}\n');
+    const r = s.run('merge');
+    assert.equal(r.code, 1);
+    assert.match(r.out, /^refused: /);
+    assert.equal(s.read(), OVERLAP);
+    assert.equal(readFileSync(s.bak, 'utf8'), '{}\n');
+  });
+
+  it('stops on a settings file that is not JSON, writing nothing', () => {
+    const s = setup('{ "model": ');
+    assert.notEqual(s.run('merge').code, 0);
+    assert.equal(s.read(), '{ "model": ');
+    assert.equal(existsSync(s.bak), false);
+  });
+});
+
+describe('undo', () => {
+  for (const [name, text] of [['plain settings', REAL_LIKE], ['settings overlapping the block', OVERLAP]]) {
+    it(`restores ${name} byte for byte and removes the backup`, () => {
+      const s = setup(text);
+      s.run('merge');
+      const r = s.run('undo');
+      assert.equal(r.out, 'restored the backup byte for byte');
+      assert.equal(s.read(), text);
+      assert.equal(existsSync(s.bak), false);
+    });
+  }
+
+  it('with no backup does nothing', () => {
+    const s = setup(REAL_LIKE);
+    assert.equal(s.run('undo').out, 'no backup: nothing to undo');
+    assert.equal(s.read(), REAL_LIKE);
+  });
+
+  it('keeps an edit made after the merge and removes only the block', () => {
+    const s = setup(OVERLAP);
+    s.run('merge');
+    const edited = s.json();
+    edited.model = 'sonnet';
+    edited.sandbox.excludedCommands.push('podman');
+    writeFileSync(s.f, `${JSON.stringify(edited, null, 2)}\n`);
+    assert.equal(s.run('undo').out, 'removed the block; later edits kept');
+    const want = JSON.parse(OVERLAP);
+    want.model = 'sonnet';
+    want.sandbox.excludedCommands.push('podman');
+    assert.deepEqual(s.json(), want);
+    assert.equal(existsSync(s.bak), false);
+  });
+});
