@@ -107,7 +107,14 @@ if [ -f "$TRIAL" ]; then
 fi
 # boot-check copies the snapshot first thing on each boot; until it has (/run is cleared at boot),
 # a new snapshot here would hide an app that did not come back (review round 3, re-review 1).
-[ "$DRY" = 1 ] || [ -d "$RUN/judge" ] || { echo "reboot-window: busy: boot-check has not started on this boot"; missed "boot-check has not run since the boot"; exit 75; }
+# Up over 30 min and still no copy: boot-check never ran on this boot (re-review 2): alert, no reboot.
+if [ "$DRY" != 1 ] && [ ! -d "$RUN/judge" ]; then
+  bt="$(awk '/^btime / { print $2 }' "$R/proc/stat" 2>/dev/null || true)"
+  if [[ "$bt" =~ ^[0-9]+$ ]] && [ $(($(date +%s) - bt)) -gt 1800 ]; then
+    alert_once judge "boot-check has not run on this boot: no snapshot, no reboot (sudo systemctl start boot-check)"; exit 1
+  fi
+  echo "reboot-window: busy: boot-check has not started on this boot"; missed "boot-check has not run since the boot"; exit 75
+fi
 # Not on a kernel marked bad: boot-check then compares with the state from before its trial.
 [ "$DRY" = 1 ] || is_bad "$RUNNING" || snapshot || [ -n "$MID" ] || { alert_once snapshot "$WHY"; exit 1; }
 

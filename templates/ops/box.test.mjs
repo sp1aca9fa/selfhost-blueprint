@@ -51,7 +51,7 @@ case "$url" in
 esac`,
   tailscale: 'case "$*" in "status --json") cat "$FAKE/ts-status" ;; "serve status --json") [ ! -f "$FAKE/serve-fail" ] || exit 1; cat "$FAKE/serve.json" ;; *) exit 1 ;; esac',
   needrestart: `[ ! -f "$FAKE/nr-fail" ] || exit 1
-[ ! -f "$FAKE/nr-slow" ] || { [ "$(cat /proc/$PPID/comm)" = timeout ] || { echo "needrestart hung" >>"$FAKE/log"; exit 0; }; trap '' TERM; kill -ALRM $PPID; i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done; kill -ALRM $PPID; while :; do :; done; }
+[ ! -f "$FAKE/nr-slow" ] || { [ "$(cat /proc/$PPID/comm)" = timeout ] || { echo "needrestart hung" >>"$FAKE/log"; exit 0; }; trap '' TERM; kill -ALRM $PPID; i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done; kill -ALRM $PPID; while [ "$SECONDS" -lt 90 ]; do :; done; }
 cat "$FAKE/needrestart" 2>/dev/null || true`, // nr-slow: hangs and ignores TERM (a hung mount); SIGALRM to timeout is its limit expiring now, the second one its -k
   uname: 'cat "$FAKE/uname"',
   id: 'echo "${FAKE_UID:-0}"',
@@ -571,12 +571,22 @@ test('window: a needrestart that hangs is unknown after 5 min; a newer kernel st
 
 test('window: before boot-check has copied this boot\'s snapshot, no snapshot and no reboot (exit 75)', () => {
   fs.rmSync(r('run/selfhost-box/judge'), { recursive: true });
+  w(r('proc/stat'), `cpu 1 2 3\nbtime ${Number(read(f('clock')).trim()) - 600}\n`); // up 10 minutes
   w(r(`${ST}/apps.snap`), 'myapp-app.service\nother-app.service\n');
   w(r('run/reboot-required'));
   const a = run('reboot-window');
   assert.equal(a.code, 75, a.out);
   assert.match(a.out, /busy: boot-check has not started on this boot/);
   assert.equal(fs.readFileSync(r(`${ST}/apps.snap`), 'utf8'), 'myapp-app.service\nother-app.service\n');
+  assert.ok(!acts().includes('systemctl reboot'));
+});
+
+test('window: up over 30 min with no boot-check copy alerts once, no snapshot and no reboot', () => {
+  fs.rmSync(r('run/selfhost-box/judge'), { recursive: true });
+  w(r('run/reboot-required'));
+  const a = run('reboot-window');
+  assert.equal(a.code, 1, a.out);
+  assert.deepEqual(hc(), [`${URL}/fail reboot-window: boot-check has not run on this boot: no snapshot, no reboot (sudo systemctl start boot-check)`]);
   assert.ok(!acts().includes('systemctl reboot'));
 });
 

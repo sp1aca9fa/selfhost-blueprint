@@ -127,7 +127,8 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   (seen also after a power cut), or the running kernel is marked bad (then back to the kept kernel).
 - Busy: an app job or apt runs, a backup pull runs (`rsync --server`), or something holds dpkg's or
   apt's lock files or `/run/selfhost-box/backup-pull.lock`, or `boot-check` has not started since
-  the last boot (so its snapshot stays the one from before). Busy means no reboot; the next run tries
+  the last boot (so its snapshot stays the one from before; up over 30 minutes without it: an
+  alert, since boot-check never ran). Busy means no reboot; the next run tries
   again. The reboot goes through `box-stop` (section 8), which checks again right before it. No
   reboot for 3 days while one is needed: an alert.
 - A new kernel boots once on trial, armed by 05:30. After every boot `boot-check` (up to 8 minutes)
