@@ -50,7 +50,7 @@ case "$url" in
   *) c="$(cat "$FAKE/http-code" 2>/dev/null || echo 200)"; printf %s "$c"; [ "$c" != 000 ] || exit 7 ;;
 esac`,
   tailscale: 'case "$*" in "status --json") cat "$FAKE/ts-status" ;; "serve status --json") [ ! -f "$FAKE/serve-fail" ] || exit 1; cat "$FAKE/serve.json" ;; *) exit 1 ;; esac',
-  needrestart: 'cat "$FAKE/needrestart" 2>/dev/null || true',
+  needrestart: '[ ! -f "$FAKE/nr-fail" ] || exit 1; cat "$FAKE/needrestart" 2>/dev/null || true',
   uname: 'cat "$FAKE/uname"',
   id: 'echo "${FAKE_UID:-0}"',
   date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
@@ -479,16 +479,74 @@ test('an alert stays queued until healthchecks takes it; no success ping meanwhi
   assert.equal(fs.readdirSync(outbox).length, 0);
 });
 
-test('window: needrestart lists services on old libraries after dpkg ran; nothing is restarted', () => {
-  fs.utimesSync(r('var/lib/dpkg/status'), 2000, 2000);
-  w(f('needrestart'), 'NEEDRESTART-VER: 3.6\nNEEDRESTART-SVC: foo.service\nNEEDRESTART-SVC: bar.service\n');
-  assert.equal(run('reboot-window').code, 0);
-  assert.match(hc()[0], /\/fail reboot-window: services still run old libraries, not restarted .*: foo.service bar.service$/);
+// needrestart (Q1, G31): after dpkg ran in this boot, a listed service makes a reboot needed (same path as a
+// package asking); an unknown alerts, no reboot for it.
+const NR = 'NEEDRESTART-VER: 3.6\nNEEDRESTART-KSTA: 1\nNEEDRESTART-SVC: foo.service\nNEEDRESTART-SVC: bar.service\n';
+const nrDue = () => { fs.utimesSync(r('var/lib/dpkg/status'), 2000, 2000); w(f('needrestart'), NR); };
+test('window: needrestart listing services after dpkg ran reboots through box-stop to the default kernel; an empty list does not', () => {
+  nrDue();
+  w(f('needrestart'), 'NEEDRESTART-VER: 3.6\nNEEDRESTART-KSTA: 1\n');
+  assert.deepEqual([run('reboot-window'), hc(), acts()], [{ code: 0, out: 'reboot-window: nothing to do\n' }, [`${URL} nothing to do (kernel ${OLD})`], []]);
+  nrDue();
+  const a = run('reboot-window');
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /reboot needed \(services run old libraries: foo.service bar.service\): stopping the apps[\s\S]*rebooting \(default kernel\)/);
   assert.match(log(), /needrestart -b -r l/);
-  assert.doesNotMatch(log(), /systemctl (restart|reboot)/);
-  fresh();
-  run('reboot-window');
+  assert.doesNotMatch(log(), /systemctl restart|grub-reboot/);
+  assert.deepEqual([acts().at(-1), read(r(`${ST}/due-since`))], ['systemctl reboot', '2026-12-01\n']);
+  fresh(); // after the reboot dpkg's status is older than the boot: needrestart is not asked
+  w(f('needrestart'), NR);
+  assert.deepEqual(run('reboot-window'), { code: 0, out: 'reboot-window: nothing to do\n' });
   assert.doesNotMatch(log(), /needrestart/);
+});
+
+const NRUNKNOWN = [
+  ['needrestart fails', () => w(f('nr-fail')), 'needrestart -b failed'],
+  ['needrestart is missing', () => fs.rmSync(join(BIN, 'needrestart')), 'needrestart is not installed'],
+  ['the boot time is unreadable', () => w(r('proc/stat'), 'cpu 1 2 3\n'), 'cannot read the boot time or dpkg\'s status'],
+  ['dpkg\'s status is unreadable', () => fs.rmSync(r('var/lib/dpkg/status')), 'cannot read the boot time or dpkg\'s status'],
+];
+for (const [name, setup, why] of NRUNKNOWN) {
+  test(`window: ${name} is unknown: an alert once a day, no ping, no reboot for it; another reason still reboots`, () => {
+    nrDue();
+    w(r(`${ST}/due-since`), '2026-11-30\n');
+    setup();
+    const a = run('reboot-window');
+    assert.equal(a.code, 1, a.out);
+    assert.deepEqual([hc(), acts(), read(r(`${ST}/due-since`))],
+      [[`${URL}/fail reboot-window: cannot tell whether services run old libraries (${why}): no reboot for them`], [], '2026-11-30\n']);
+    assert.match(run('reboot-window').out, /\(alerted today\)\n$/);
+    w(r('run/reboot-required'));
+    assert.equal(run('reboot-window').code, 0);
+    assert.equal(acts().at(-1), 'systemctl reboot');
+  });
+}
+
+test('window: observe mode (BOX_WINDOW_DRY_RUN=1) reports a needrestart reboot, never pings, alerts on day 3; 0 or no line reboots', () => {
+  conf('BOX_WINDOW_DRY_RUN=1');
+  nrDue();
+  const msg = `reboot-window: would reboot (default kernel ${OLD}): services run old libraries: foo.service bar.service\n`;
+  for (const d of ['2026-11-29', '2026-11-30']) { at('06:00', d); assert.deepEqual(run('reboot-window'), { code: 0, out: msg }); }
+  assert.deepEqual([hc(), acts()], [[], []]);
+  at('06:00', '2026-12-01');
+  assert.deepEqual(run('reboot-window'), { code: 0, out: `${msg}reboot-window: FAIL: no reboot for 3 days while one is needed (services run old libraries: foo.service bar.service): observe mode (BOX_WINDOW_DRY_RUN=1): would reboot (default kernel ${OLD})\n` });
+  assert.deepEqual([hc().length, acts()], [1, []]);
+  for (const c of ['BOX_WINDOW_DRY_RUN=0', '']) {
+    conf(c);
+    at('04:30');
+    assert.equal(run('reboot-window').code, 0);
+    assert.equal(acts().at(-1), 'systemctl reboot', c);
+    fs.rmSync(f('log'));
+  }
+});
+
+test('window: a BOX_WINDOW_DRY_RUN other than 0 or 1 fails closed: no reboot, an alert, --check FAIL', () => {
+  w(r('run/reboot-required'));
+  conf('BOX_WINDOW_DRY_RUN=yes');
+  const fail = `BOX_WINDOW_DRY_RUN=yes in ${r('etc/selfhost-box/box.conf')} is neither 0 (reboots) nor 1 (only reports): no reboot`;
+  assert.deepEqual(run('reboot-window'), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
+  assert.deepEqual([hc(), acts()], [[`${URL}/fail reboot-window: ${fail}`], []]);
+  assert.deepEqual(run('reboot-window', ['--check']), { code: 1, out: `reboot-window: FAIL: ${fail}\n` });
 });
 
 test('window: box-stop\'s refusal reaches the alert body', () => {
@@ -711,6 +769,7 @@ test('install writes box.conf from the example and fails closed until the URL is
   assert.equal(a.code, 1);
   assert.match(a.out, /BOX_HC_UPDATES_URL is empty/);
   assert.equal(read(r('etc/selfhost-box/box.conf')), read(join(BOX, 'box.conf.example')));
+  assert.match(read(join(BOX, 'box.conf.example')), /^BOX_WINDOW_DRY_RUN=1$/m); // the first week only reports (G31)
   assert.equal(fs.statSync(r('etc/selfhost-box/box.conf')).mode & 0o777, 0o600);
   conf();
   const d = run(INSTALL, ['--dry-run']);

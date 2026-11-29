@@ -122,8 +122,9 @@ after a reboot or restart. `templates/ops/box/` (one copy per box, not per app) 
 morning window when needed and nothing is busy, and tries a new kernel once before keeping it.
 
 - `reboot-window.timer` runs from 04:30 to 06:00 every 15 minutes (the box's time). A reboot is
-  needed when a package asks for one, a newer kernel is installed than the one running (seen also
-  after a power cut), or the running kernel is marked bad (then back to the kept kernel).
+  needed when a package asks, needrestart lists a service on an old library (none restarts alone;
+  needrestart failing: an alert, no reboot for it), a newer kernel is installed than the one running
+  (seen also after a power cut), or the running kernel is marked bad (then back to the kept kernel).
 - Busy: an app job or apt runs, a backup pull runs (`rsync --server`), or something holds dpkg's or
   apt's lock files or `/run/selfhost-box/backup-pull.lock`. Busy means no reboot; the next run tries
   again. The reboot goes through `box-stop` (section 8), which checks again right before it. No
@@ -139,8 +140,6 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   LVM, RAID or encryption under it (GRUB must write `grubenv`), Tailscale running, an active
   hardware watchdog (not softdog; driver `BOX_WATCHDOG_MODULE`, loaded early even if blacklisted)
   and `panic=10`. Without them: no trial, no reboot, an alert each day.
-- needrestart only lists (`$nrconf{restart} = 'l'`): after a package change, services still on old
-  libraries are named in an alert; nothing restarts by itself.
 - Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
   quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
   `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.
@@ -149,16 +148,18 @@ Install: `sudo templates/ops/box/install.sh --dry-run` (a fresh box: it reads `b
 then without `--dry-run`, which writes `/etc/selfhost-box/box.conf` from the example: set the URL
 there and run it again. Install and `--check` ping the check's `/log` and stop if it is not taken.
 Reboot once (the watchdog and GRUB settings start then); `sudo reboot-window --check` then says
-`OK` or why no trial is possible. For the first week `BOX_WINDOW_DRY_RUN=1` only reports (no ping
-on a day a reboot is due, an alert from the third); then set it to 0. `sudo reboot-window --now`
-reboots now when needed and idle. Undo: `sudo /usr/local/lib/selfhost-box/install.sh --uninstall`
-removes it all but `box.conf` and the state folder; it refuses while a kernel marked bad is there.
+`OK` or why no trial is possible. For the first week `BOX_WINDOW_DRY_RUN=1` (the default) only
+reports (no ping on a day a reboot is due, an alert from the third); after it, set 0 yourself
+(nothing switches it; another value: no reboot, an alert). `sudo reboot-window --now` reboots now
+when needed and idle. Undo: `sudo /usr/local/lib/selfhost-box/install.sh --uninstall` removes it
+all but `box.conf` and the state folder; it refuses while a kernel marked bad is there.
 
 Not seen: a job started by hand or by an app from a unit outside `/etc/systemd/system`, a template
-instance not joined by name, a pull or apt started in the last second before the reboot. Not
-caught: a kernel that hangs before systemd starts the watchdog (needs a power cycle); a rewritten
-initrd or a rebuild of the kept kernel's version boots with no trial and no way back; an app that
-crash-loops but answers at the first check passes.
+instance not joined by name, a pull or apt started in the last second before the reboot. Not caught
+(fix by hand): a kernel that hangs before systemd starts the watchdog, or a rewritten initrd or
+rebuild of the kept kernel's version (no trial, no way back): the power button; hung again, a screen
+and keyboard to pick an older kernel in GRUB's "Advanced options" (shown 5 s after a failed boot).
+An app that crash-loops after its first check passed leaves the box up: restart or roll it back.
 
 ## 8. Turning it off
 

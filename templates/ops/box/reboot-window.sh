@@ -8,7 +8,7 @@ NAME=reboot-window
 . "$(dirname "$(readlink -f "$0")")/box-common.sh"
 
 usage() { echo "usage: sudo reboot-window [--now] [--wait <min>] [--dry-run] | --check | --snapshot" >&2; exit 2; }
-NOW=0 WAIT_MIN=10 MODE=run need="" MID=""
+NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --now) NOW=1; shift ;;
@@ -61,20 +61,24 @@ missed() {
     days=$((($(date -d "$today 12:00" +%s) - $(date -d "$since 12:00" +%s)) / 86400 + 1))
   [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -lt 3 ] || alert_once missed "no reboot for $days days while one is needed${need:+ ($need)}: $1"
 }
-# needrestart (Q1, owner default): list only. When dpkg changed something since this boot, services
-# still on old libraries alert once a day; nothing is restarted or rebooted for them.
+# needrestart (Q1, owner G31): when dpkg changed something since this boot, a service still on old
+# libraries (needrestart -b lists it; nothing is restarted one by one) makes a reboot needed (NR_SVC).
+# Unknown (boot time or dpkg's status unreadable, needrestart missing or failing): NR_UNKNOWN says why.
 needrestart_check() {
-  local btime svc
-  btime="$(awk '/^btime / { print $2 }' "$R/proc/stat" || true)"
-  [[ "$btime" =~ ^[0-9]+$ ]] || { alert_once needrestart "cannot read the boot time"; return 0; }
-  [ "$(stat -c %Y "$R/var/lib/dpkg/status")" -gt "$btime" ] || return 0
-  svc="$(needrestart -b -r l)" || { alert_once needrestart "needrestart -b failed"; return 0; }
-  svc="$(sed -n 's/^NEEDRESTART-SVC: //p' <<<"$svc" | paste -sd' ')"
-  [ -z "$svc" ] || alert_once needrestart "services still run old libraries, not restarted (needrestart lists only): $svc"
+  local btime m out
+  btime="$(awk '/^btime / { print $2 }' "$R/proc/stat" 2>/dev/null || true)" m="$(stat -c %Y "$R/var/lib/dpkg/status" 2>/dev/null || true)"
+  [[ "$btime" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ ]] || { NR_UNKNOWN="cannot read the boot time or dpkg's status"; return 0; }
+  [ "$m" -gt "$btime" ] || return 0
+  command -v needrestart >/dev/null || { NR_UNKNOWN="needrestart is not installed"; return 0; }
+  out="$(needrestart -b -r l)" || { NR_UNKNOWN="needrestart -b failed"; return 0; }
+  NR_SVC="$(sed -n 's/^NEEDRESTART-SVC: //p' <<<"$out" | paste -sd' ')"
 }
 
 load_conf || exit 1
+OBS="${BOX_WINDOW_DRY_RUN:-0}" # 1: only report (the first week, G31); 0 or no line: reboot. Only the owner changes it.
+[[ "$OBS" =~ ^[01]$ ]] || OBS_BAD="BOX_WINDOW_DRY_RUN=$OBS in $CONF is neither 0 (reboots) nor 1 (only reports): no reboot"
 if [ "$MODE" = check ]; then
+  [ -z "$OBS_BAD" ] || { echo "reboot-window: FAIL: $OBS_BAD"; exit 1; }
   out="$(box-stop --check)" || { echo "reboot-window: FAIL: $out"; exit 1; }
   kernels || { echo "reboot-window: FAIL: $WHY"; exit 1; }
   why="$(trial_blocker "$RUNNING")"
@@ -86,6 +90,7 @@ if [ "$MODE" = snapshot ]; then snapshot || { echo "reboot-window: FAIL: $WHY"; 
 hm="$(date +%H%M)"
 [ "$NOW" = 1 ] || { [ "$hm" -ge 0430 ] && [ "$hm" -le 0614 ]; } || { echo "reboot-window: nothing to do (outside the window)"; exit 0; }
 [ "$DRY" = 1 ] || flush || echo "reboot-window: queued alerts not sent yet"
+[ -z "$OBS_BAD" ] || { alert_once conf "$OBS_BAD"; exit 1; }
 out="$(box-stop --check)" || { alert_once selfcheck "cannot stop the apps safely, no reboot: ${out#box-stop: FAIL: }"; exit 1; }
 kernels || { alert_once kernels "$WHY"; exit 1; }
 
@@ -101,14 +106,18 @@ fi
 # Not on a kernel marked bad: boot-check then compares with the state from before its trial.
 [ "$DRY" = 1 ] || is_bad "$RUNNING" || snapshot || [ -n "$MID" ] || { alert_once snapshot "$WHY"; exit 1; }
 
-# Reboot needed (minipc plan, policy item 2): a package asks, the running kernel is marked bad, or
-# a newer kernel is installed (seen also after a power cut cleared /run).
+# Reboot needed (minipc plan, policy items 2 and 5, G31): a service runs old libraries, a package
+# asks, a newer kernel is installed (seen also after a power cut cleared /run), or the running kernel
+# is marked bad; the last found names the need. An unknown needrestart alerts, no reboot for it.
+needrestart_check
+[ -z "$NR_UNKNOWN" ] || alert_once needrestart "cannot tell whether services run old libraries ($NR_UNKNOWN): no reboot for them"
+[ -z "$NR_SVC" ] || need="services run old libraries: $NR_SVC"
 [ ! -e "$R/run/reboot-required" ] || need="a package asked for a reboot"
 [ "$NEWEST" = "$RUNNING" ] || need="kernel $NEWEST is installed, $RUNNING runs"
 ! is_bad "$RUNNING" || need="the running kernel $RUNNING is marked bad"
 if [ -z "$need" ]; then
+  [ -z "$NR_UNKNOWN" ] || exit 1 # unknown is not "nothing to do": no ping, the missed days kept
   [ "$DRY" = 1 ] || rm -f "$STATE/due-since"
-  needrestart_check
   ping_ok "nothing to do (kernel $RUNNING)"
   echo "reboot-window: nothing to do"
   exit 0
@@ -130,7 +139,7 @@ else
 fi
 why="$(busy)"
 [ -z "$why" ] || { echo "reboot-window: busy: $why"; missed "$why"; exit 75; }
-if [ "$DRY" = 1 ] || [ "${BOX_WINDOW_DRY_RUN:-0}" = 1 ]; then
+if [ "$DRY" = 1 ] || [ "$OBS" = 1 ]; then
   echo "reboot-window: would reboot ($what): $need"
   [ "$DRY" = 1 ] || missed "observe mode (BOX_WINDOW_DRY_RUN=1): would reboot ($what)" # no ping: a reboot is due
   exit 0
