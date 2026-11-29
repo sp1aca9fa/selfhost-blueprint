@@ -1,0 +1,6 @@
+[Unit]
+Description=Trial kernel deadline, 25 min after every boot
+[Timer]
+OnBootSec=25min
+[Install]
+WantedBy=timers.target

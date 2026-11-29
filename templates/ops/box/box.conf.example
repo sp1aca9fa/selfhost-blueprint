@@ -1,0 +1,8 @@
+# /etc/selfhost-box/box.conf, root only; install.sh never overwrites it (docs/home-server.md section 7).
+# Required: the healthchecks check of the reboot window and boot check (period 1 day, grace 2 days).
+BOX_HC_UPDATES_URL=
+# The hardware watchdog driver: iTCO_wdt on Intel boards, i6300esb in a QEMU VM.
+BOX_WATCHDOG_MODULE=iTCO_wdt
+# 1: the window only reports what it would do (the first week; an alert on day 3 of a due reboot);
+# 0: it reboots. Only you change it, once the week went well (any other value: no reboot, an alert).
+BOX_WINDOW_DRY_RUN=1

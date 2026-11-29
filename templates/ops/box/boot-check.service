@@ -1,0 +1,8 @@
+[Unit]
+Description=Judge the kernel after boot (docs/home-server.md section 7)
+Wants=network-online.target
+After=network-online.target tailscaled.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/boot-check
+TimeoutStartSec=60min
