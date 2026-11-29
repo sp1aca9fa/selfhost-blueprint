@@ -1,0 +1,10 @@
+[Unit]
+Description=Load the hardware watchdog driver by name, past the module blacklist (docs/home-server.md section 7)
+DefaultDependencies=no
+Before=sysinit.target
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/selfhost-box/box.conf
+ExecStart=/sbin/modprobe ${BOX_WATCHDOG_MODULE}
+[Install]
+WantedBy=sysinit.target

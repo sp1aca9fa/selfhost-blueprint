@@ -1,0 +1,5 @@
+# The apps on this box, a list for box-stop, never started (docs/home-server.md section 8).
+[Unit]
+Description=Apps on this box (box-stop's list)
+RefuseManualStart=yes
+RefuseManualStop=yes

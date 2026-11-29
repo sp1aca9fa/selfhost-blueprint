@@ -1,0 +1,10 @@
+[Unit]
+Description=Morning reboot window, every 15 min from 04:30 to 06:00
+[Timer]
+OnCalendar=*-*-* 04:30,45:00
+OnCalendar=*-*-* 05:00,15,30,45:00
+OnCalendar=*-*-* 06:00:00
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target

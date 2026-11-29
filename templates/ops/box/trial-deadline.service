@@ -1,0 +1,6 @@
+[Unit]
+Description=Reboot a trial kernel with no verdict 25 min after boot (docs/home-server.md section 7)
+ConditionPathExists=/var/lib/selfhost-box/trial
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/boot-check --fallback

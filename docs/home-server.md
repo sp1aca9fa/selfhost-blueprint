@@ -115,12 +115,72 @@ Push order matters (the main repo's commit names a submodule commit the server m
 fetch), so each repo sets `git config push.recurseSubmodules on-demand`: a plain `git push` pushes
 the private submodule first.
 
+### The box itself: the reboot window
+
+Ubuntu's unattended-upgrades installs security fixes, but a fixed kernel or library is in use only
+after a reboot or restart. `templates/ops/box/` (one copy per box, not per app) reboots the box in a
+morning window when needed and nothing is busy, and tries a new kernel once before keeping it.
+
+- `reboot-window.timer` runs from 04:30 to 06:00 every 15 minutes (the box's time). A reboot is
+  needed when a package asks for one, a newer kernel is installed than the one running (seen also
+  after a power cut), or the running kernel is marked bad (then back to the kept kernel).
+- Busy: an app job or apt runs, a backup pull runs (`rsync --server`), or something holds dpkg's or
+  apt's lock files or `/run/selfhost-box/backup-pull.lock`. Busy means no reboot; the next run tries
+  again. The reboot goes through `box-stop` (section 8), which checks again right before it. No
+  reboot for 3 days while one is needed: an alert.
+- A new kernel boots once on trial, armed by 05:30. After every boot `boot-check` (up to 8 minutes)
+  keeps it as GRUB's default only when Tailscale runs, the Serve config is the one from before the
+  reboot, every Serve target and app that answered or was active then is so again, and no system
+  unit newly failed. Otherwise the kernel is marked bad (`/var/lib/selfhost-box/kernels-bad`; delete
+  its line to allow it again) and the box goes back to the kept kernel at once. A trial kernel that
+  panics (`panic=10`), hangs (the hardware watchdog), lands in emergency or rescue mode or has no
+  verdict 25 minutes after boot reboots; GRUB then boots the kept kernel.
+- A trial needs `GRUB_DEFAULT=saved` (the installed drop-in sets it), `/boot` on ext4 or FAT with no
+  LVM, RAID or encryption under it (GRUB must write `grubenv`), Tailscale running, an active
+  hardware watchdog (not softdog; driver `BOX_WATCHDOG_MODULE`, loaded early even if blacklisted)
+  and `panic=10`. Without them: no trial, no reboot, an alert each day.
+- needrestart only lists (`$nrconf{restart} = 'l'`): after a package change, services still on old
+  libraries are named in an alert; nothing restarts by itself.
+- Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
+  quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
+  `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.
+
+Install: `sudo templates/ops/box/install.sh --dry-run` (a fresh box: it reads `box.conf.example`),
+then without `--dry-run`, which writes `/etc/selfhost-box/box.conf` from the example: set the URL
+there and run it again. Install and `--check` ping the check's `/log` and stop if it is not taken.
+Reboot once (the watchdog and GRUB settings start then); `sudo reboot-window --check` then says
+`OK` or why no trial is possible. For the first week `BOX_WINDOW_DRY_RUN=1` only reports (no ping
+on a day a reboot is due, an alert from the third); then set it to 0. `sudo reboot-window --now`
+reboots now when needed and idle. Undo: `sudo /usr/local/lib/selfhost-box/install.sh --uninstall`
+removes it all but `box.conf` and the state folder; it refuses while a kernel marked bad is there.
+
+Not seen: a job started by hand or by an app from a unit outside `/etc/systemd/system`, a template
+instance not joined by name, a pull or apt started in the last second before the reboot. Not
+caught: a kernel that hangs before systemd starts the watchdog (needs a power cycle); a rewritten
+initrd or a rebuild of the kept kernel's version boots with no trial and no way back; an app that
+crash-loops but answers at the first check passes.
+
 ## 8. Turning it off
 
-`ops/safe-shutdown.sh` waits for running jobs and updates to finish, stops the timers and apps,
-then powers off (`--also <prefix>` for other apps' units, `--dry-run` to see what it would do). A
-failed or empty unit listing aborts; aborting restarts the timers. A private wrapper can stop all
-of the owner's apps at once.
+`sudo box-stop --poweroff` (or `--reboot`, or `--stop-only` to keep the box on) stops every app on
+the box safely; it is installed with the reboot window (section 7). It stops the app timers and
+apt's timers, waits up to `--wait` minutes (default 15) for running jobs and apt, asks before
+stopping a job still running (no terminal means no; apt never), stops the apps, syncs, then acts.
+Any abort starts again what it stopped; exit 75 means something still ran. `--dry-run` shows the
+steps; `--check` shows what it found or why it refuses.
+
+The apps are the units joined to `selfhost-apps.target`; the jobs are what their timers start and
+joined `Type=oneshot` services (waited for, stopped only after a yes). A unit joins with
+`WantedBy=selfhost-apps.target` in its `[Install]` (the timer templates have it; add it to
+`<<APP>>-app.service`), then `systemctl enable`; for one already enabled:
+`sudo systemctl add-wants selfhost-apps.target <unit>`. box-stop refuses while a unit file in
+`/etc/systemd/system` is neither joined nor a job, since a forgotten app could be cut mid-job: join
+it (for a service a timer starts, the timer; box-stop names it), or name a unit that is not an app
+(one a line) in `/etc/selfhost-box/not-apps`. Template instances (`name@x.service`) are not checked:
+join each by its full name.
+
+`ops/safe-shutdown.sh` still works and calls `box-stop --poweroff` (`--no-poweroff` means
+`--stop-only`; `--also` is no longer needed).
 
 ## 9. The machine's own record
 
