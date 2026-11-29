@@ -141,6 +141,8 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Ledgers: `private/ops/agent-ledger.csv` (one row per reviewer run) and
   `private/ops/run-ledger.csv` (one row per task); reviewed docs in `private/ops/doc-reviews.csv`.
 - Owner's actions: `private/ops/actions.md` (done items in `actions-done.md`).
+- Build records: `private/builds/<date>-<slug>.md` (one per task; format: the blueprint's
+  `docs/claude-setup.md`, "The owner's files").
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
   `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
   while that template says Not ready).

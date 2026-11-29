@@ -53,6 +53,7 @@ private/
     process-reviewed.txt    shas of commits the process audit lists that a session has looked at
     server-output/          output the owner pasted from the server, for Claude to read
     *.sh                    personal scripts
+  builds/                   build records, one per task (format: docs/claude-setup.md)
   docs/                     private docs that are more than notes
   test/fixtures/            real recorded responses
 ```

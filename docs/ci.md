@@ -97,9 +97,20 @@ Ship-Reviews: code-reviewer
 Co-Authored-By: ...
 ```
 
-A trailer anywhere else is not read, so it counts as missing and fails loudly. `Ship-Task` must match
+A trailer anywhere else is not read, so it counts as missing; and a line outside that paragraph
+that starts `Ship-` or `Doc-`, letters and dashes, and a colon (`^(Ship|Doc)-[A-Za-z-]+:`) fails the
+commit at any floor, owner and tier 0 commits included: `<sha> Ship-Task outside the trailer
+paragraph` (an indented or `>` quoted line is shown, not meant; a column-0 line inside a code fence
+is still flagged: indent it; git's own `(cherry picked from commit <sha>)` line may sit in the
+paragraph, as git allows). The check reads a paragraph only when every line is a trailer, stricter
+than git, which also reads one that is at least 25% trailers when it holds a `Signed-off-by` or
+cherry-pick line; such a mixed paragraph fails here: split it. `Ship-Task` must match
 `^[a-z0-9-]+$`, and it is public once pushed: the same no-private-names rule as a commit subject.
-`Ship-Reviews` lists names separated by commas or spaces. A repeated trailer fails.
+`Ship-Reviews` lists names separated by commas or spaces. `Ship-From` names what started the task,
+and since it is public it must be an item id (`^[A-Z]{1,2}-?[0-9]+$`, `C41`), `request YYYY-MM-DD`
+or `escape <slug>`, else `bad Ship-From` on any commit; it is not required. A repeated trailer
+fails. A project that takes this version finds its past such commits listed unclaimed by its next
+`--audit`: review each into `process-reviewed.txt`.
 
 ### The rules
 
@@ -143,8 +154,8 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 | No config at `after` | No workflow there either: pass. Workflow still there: fail. |
 | Merge commit | Not checked and counted; its parents are checked. Limit: conflict edits inside a merge are unseen. |
 | Submodule bump | Judged by the files it changed inside. In CI, listed in `notFetched` and not fetched: no trailers needed (`exempt (gitlink)`), any present are checked. A mixed commit is judged on its other files. |
-| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths. |
-| Owner commit | No automatic exemption. `Ship-Owner: <why>` passes with a notice and joins no task. Otherwise a red run, and the next session reviews the change. An absent attribution line is not the signal: if the harness ever stopped adding it, every commit would pass silently. |
+| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths; a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails. |
+| Owner commit | No automatic exemption. `Ship-Owner: <why>` passes with a notice and joins no task (a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails). Otherwise a red run, and the next session reviews the change. An absent attribution line is not the signal: if the harness ever stopped adding it, every commit would pass silently. |
 | Revert | No exemption: it is a change like any other. |
 | `before` is zeros | Checks boundary..after: the first push of a repo. No earlier config. |
 | `before` not found or not an ancestor (a force push) | Fail, `range unknown`. Never a silent pass. |
@@ -152,8 +163,8 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 
 Every run prints what it counted, for example `pass: checked 2, older 0, exempt 1 (gitlink), exempt
 0 (tier 0), owner 0, merges 0 not checked, not fetched 1`, so a check that read an empty range shows
-it. It prints shas, fixed texts, validated slugs, config names and plain paths (others read `(path
-not shown)`), never commit text or a `notFetched` reason.
+it. It prints shas, fixed texts, validated slugs and trailer keys, config names and plain paths
+(others read `(path not shown)`), never commit text, a `Ship-From` value or a `notFetched` reason.
 
 ### By hand
 

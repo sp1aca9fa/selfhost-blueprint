@@ -205,6 +205,38 @@ and `done` always run on the main checkout's actions file (its absolute path), n
   agent ledger; `page`: the page it shows on, or `none`).
 - `process-reviewed.txt`: one sha per line, commits the process audit lists that a session has looked
   at. A session adds a sha only after looking at that commit.
+- `builds/<date>-<slug>.md` at the root of the repo that holds the profile's `Ledgers:` files
+  (`private/builds/` in the template layout; the blueprint, with no profile: its own `private/`;
+  the profile's "Paths" may name another): the build record, one per Tier 1-3 or doc-only task,
+  named like its run folder; none for Tier 0 work outside a task. Written for the owner, not a
+  developer, and private (never copied into a commit or a public file): at most about 15 lines,
+  each field 1-2 lines, plain words, no file lists; spec, plan and reports are linked (the title's
+  run folder), not copied. The fields, in this order (`Risks` left out when there are none):
+  ```
+  # 2026-11-20 alert-age: [spec, plan, reports](../../.agent-runs/2026-11-20-alert-age/)
+  - What changes for you: each alert shows how old its price is.
+  - Why: "I can't tell when an alert is stale" (you, 2026-11-19), or the item id (C41).
+  - Expected: an alert older than a day is marked; the acceptance run checks it at the task's
+    end (or `none: <why>`).
+  - Risks: alerts from before the change read "age unknown" until their next price.
+  - You must: nothing (or the item id, A12).
+  - Built: Tier 2, code-reviewer and ux-reviewer, 2 rounds, 3 findings fixed.
+  - Undo: revert the commits below; no stored data changed.
+  - Session: `{ cd ~/code/myapp/.claude/worktrees/alert-age 2>/dev/null && [ "$(git branch --show-current)" = wt/alert-age ] || cd ~/code/myapp; } && claude --resume <id>` (this machine)
+  - Commits: abc1234 to def5678 (Ship-Task alert-age), or `uncommitted`
+  ```
+  The main session writes it, never a subagent: `/build` section 5 step 3 starts it (title, what,
+  why, expected, the first session line), a doc-only task when its run folder is made (the trigger
+  from `log.md`); each session that resumes the task adds its own `Session` line; step 9 fills in
+  the rest and commits it with the ledgers. The `cd` enters the session's worktree only while it is
+  on the task's branch (`wt/<slug>`), else the main checkout (first entry of `git worktree list`); a
+  session in the main checkout has only that `cd`. The machine, the cloud link or the `claude/*`
+  branch goes in the parenthesis; with no id: `id unknown`, the folder and the machine. `Commits`
+  names the slug, so `git log --grep='^Ship-Task: <slug>$'` finds them again after a rewrite, and
+  takes one line per repo when the task commits in more than one. The link is relative from the
+  record to the run folder (gone with a removed worktree). A project with no private repo keeps the
+  records in `.agent-runs/builds/` (local only) and says so in its to-do list. A later "Built" view
+  shows one line per record: date, project, what, why.
 
 The shared setup (the loop, the agents, the tools, the class table) has its own pair, never mixed
 into a project's: `global-actions.md` (an index, its items in `private/actions/`, built with

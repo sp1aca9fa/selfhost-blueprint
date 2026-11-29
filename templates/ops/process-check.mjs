@@ -12,8 +12,8 @@
 //
 // Exit 0: pass, or an audit. Exit 1: a rule failed, or the range cannot be trusted. Exit 2: usage.
 //
-// It prints shas, fixed texts, validated slugs, config names and plain paths, never commit text or
-// another path: free text, and CI logs read some lines as commands.
+// It prints shas, fixed texts, validated slugs and keys, config names and plain paths, never commit
+// text or another path: free text, and CI logs read some lines as commands.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -29,7 +29,7 @@ const ALL_ZEROS = /^(0{40}|0{64})$/;
 // A path is printed only in this form: it is free text, and CI logs read some lines as commands.
 const shown = (path) => (/^[A-Za-z0-9._/-]+$/.test(path) ? path : '(path not shown)');
 // Trailers that ask to be checked, on a commit of any floor. Ship-Owner is handled apart.
-const TASK_TRAILERS = ['Ship-Task', 'Ship-Tier', 'Ship-Tier-Why', 'Ship-Reviews'];
+const TASK_TRAILERS = ['Ship-Task', 'Ship-Tier', 'Ship-Tier-Why', 'Ship-Reviews', 'Ship-From'];
 const UNREAD_HINT = [
   'By hand: check the submodule out (or git refuses to open it: safe.directory) and run again.',
   'In CI: list it in notFetched in the config (docs/ci.md, "Process check").',
@@ -117,31 +117,59 @@ export function parseConfig(text) {
   };
 }
 
-/**
- * Only the last paragraph is read, and only when every line of it is a trailer (or a continuation
- * of one) and it is not the subject. A trailer in a body paragraph is therefore missing, and fails
- * loudly. Empty values count as absent. Keys are exact: `ship-tier` is not read.
- */
-export function parseTrailers(message) {
+// A line meant as one of this check's trailers: `Ship-` or `Doc-`, letters and dashes, a colon,
+// at the very start of the line (an indented or `>` quoted line is shown, not meant).
+const TRAILER_LIKE = /^((?:Ship|Doc)-[A-Za-z-]+):/;
+// The line `git cherry-pick -x` adds; git reads a trailer paragraph that holds it.
+const CHERRY_PICKED = /^\(cherry picked from commit [0-9a-f]{40}(?:[0-9a-f]{24})?\)$/;
+
+// The message's lines outside the trailer paragraph (all of them when it is rejected), and the
+// entries of that paragraph.
+function splitMessage(message) {
   const lines = message.replace(/\r\n/g, '\n').split('\n');
   while (lines.length > 0 && lines.at(-1).trim() === '') lines.pop();
   while (lines.length > 0 && lines[0].trim() === '') lines.shift();
-  const trailers = new Map();
+  const none = { body: lines, entries: [] };
   const lastBlank = lines.findLastIndex((line) => line.trim() === '');
-  if (lastBlank === -1) return trailers;
+  if (lastBlank === -1) return none;
   const entries = [];
   for (const line of lines.slice(lastBlank + 1)) {
     const match = /^([A-Za-z0-9][A-Za-z0-9-]*):\s*(.*)$/.exec(line);
     if (match) entries.push({ key: match[1], value: match[2].trim() });
+    else if (CHERRY_PICKED.test(line)) continue;
     else if (/^\s/.test(line) && entries.length > 0) {
       entries.at(-1).value = `${entries.at(-1).value} ${line.trim()}`.trim();
-    } else return trailers;
+    } else return none;
   }
-  for (const { key, value } of entries) {
+  return { body: lines.slice(0, lastBlank), entries };
+}
+
+/**
+ * Only the last paragraph is read, and only when every line of it is a trailer (or a continuation
+ * of one) and it is not the subject. A trailer in a body paragraph is therefore missing, and fails
+ * loudly. Empty values count as absent. Keys are exact: `ship-tier` is not read, and git's own
+ * `(cherry picked from commit <sha>)` line may sit in the paragraph, as git allows.
+ */
+export function parseTrailers(message) {
+  const trailers = new Map();
+  for (const { key, value } of splitMessage(message).entries) {
     if (value !== '') trailers.set(key, [...(trailers.get(key) ?? []), value]);
   }
   return trailers;
 }
+
+/** Keys of `Ship-` and `Doc-` lines outside the trailer paragraph, once each, in order. */
+export function strayTrailers(message) {
+  const keys = splitMessage(message).body.map((line) => TRAILER_LIKE.exec(line)?.[1]);
+  return [...new Set(keys.filter(Boolean))];
+}
+
+// Ship-From is public once pushed, so only an id passes: an item id (W51, B12, C-79),
+// `request <YYYY-MM-DD>` or `escape <slug>` (the slug as Ship-Task's). Never free text.
+const fromOk = (value) =>
+  /^[A-Z]{1,2}-?[0-9]+$/.test(value) ||
+  /^request \d{4}-\d{2}-\d{2}$/.test(value) ||
+  (value.startsWith('escape ') && SLUG.test(value.slice('escape '.length)));
 
 /** A gitlink on one side, a gitlink or nothing on the other. A file replaced by one is a file. */
 function isGitlink(file) {
@@ -172,7 +200,9 @@ export function floorOf(files, matchers) {
 /**
  * Judges commits, oldest first. Each commit with floor 1 or more needs Ship-Task and a Ship-Tier at
  * or above the floor; a lower claim needs Ship-Tier-Why. A commit of floor 0 needs nothing, but any
- * trailer it carries is checked. Ship-Owner passes with a notice and joins no task.
+ * trailer it carries is checked. Ship-Owner passes with a notice and joins no task. At any floor,
+ * owner commits too, a `Ship-` or `Doc-` line outside the trailer paragraph fails, and so does a
+ * Ship-From that is not an id.
  */
 export function judgeCommits(commits, config, { ci = false } = {}) {
   const failures = [];
@@ -183,6 +213,10 @@ export function judgeCommits(commits, config, { ci = false } = {}) {
   for (const commit of commits) {
     const short = commit.sha.slice(0, 12);
     const values = (key) => commit.trailers.get(key) ?? [];
+    // Any floor, owner commits too: a trailer git cannot read was meant, and is missing; and a
+    // Ship-From that is not an id would publish free text.
+    for (const key of commit.stray) failures.push(`${short} ${key} outside the trailer paragraph`);
+    if (!values('Ship-From').every(fromOk)) failures.push(`${short} bad Ship-From`);
     if (values('Ship-Tier-Why').length > 0) counts.why += 1;
 
     if (values('Ship-Owner').length > 0) {
@@ -210,7 +244,7 @@ export function judgeCommits(commits, config, { ci = false } = {}) {
     counts.checked += 1;
 
     const prefix = floor === 2 ? 'trust path: ' : floor === 1 ? 'floor 1: ' : '';
-    for (const key of ['Ship-Task', 'Ship-Tier', 'Ship-Reviews']) {
+    for (const key of ['Ship-Task', 'Ship-Tier', 'Ship-Reviews', 'Ship-From']) {
       if (values(key).length > 1) failures.push(`${short} more than one ${key}`);
     }
 
@@ -488,7 +522,8 @@ function readCommit(git, sha, readSubmodule) {
     files.push(...sub.files);
     unseen.push(...sub.unseen);
   }
-  return { sha, files, unseen, trailers: parseTrailers(git(['show', '-s', '--format=%B', sha])) };
+  const message = git(['show', '-s', '--format=%B', sha]);
+  return { sha, files, unseen, trailers: parseTrailers(message), stray: strayTrailers(message) };
 }
 
 // Read from the commit, not the working tree, so a dirty tree cannot change the verdict.

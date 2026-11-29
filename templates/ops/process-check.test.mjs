@@ -21,6 +21,7 @@ import {
   parseConfig,
   parseTrailers,
   profilePathBullets,
+  strayTrailers,
 } from './process-check.mjs';
 
 const OPS = import.meta.dirname;
@@ -875,7 +876,9 @@ describe('trailers', () => {
       ATTRIBUTION,
     ].join('\n');
     const sha = repo.change('packages/core/a.ts', text);
-    fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, `${short(sha)} trust path: no Ship-Tier`);
+    hasLine(r.out, `${short(sha)} Ship-Reviews outside the trailer paragraph`);
   });
 
   test('a last paragraph with a line that is no trailer is not read', () => {
@@ -887,7 +890,9 @@ describe('trailers', () => {
     assert.equal(parseTrailers('Ship-Tier: 2\nShip-Task: x\n\n').size, 0);
     const repo = makeRepo(t);
     const sha = repo.change('packages/core/a.ts', 'Ship-Tier: 2');
-    fails(repo.run(repo.boundary, 'HEAD'), `${short(sha)} trust path: no Ship-Tier`);
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, `${short(sha)} trust path: no Ship-Tier`);
+    hasLine(r.out, `${short(sha)} Ship-Tier outside the trailer paragraph`);
   });
 
   test('parsing: continuation lines, CRLF, empty values, exact keys', () => {
@@ -946,6 +951,243 @@ describe('trailers', () => {
     const r = repo.run(repo.boundary, 'HEAD');
     assert.equal(r.status, 1);
     assert.ok(!r.out.includes('planted'), r.out);
+  });
+});
+
+describe('Ship and Doc lines outside the trailer paragraph', () => {
+  // A paragraph of trailers above a separate attribution paragraph: git reads only the last one.
+  const above = (subject, ...lines) => [subject, '', lines.join('\n'), '', ATTRIBUTION].join('\n');
+  const DOC_TASK = ['Ship-Task: words', 'Ship-Tier: 0', 'Doc-Level: 1', 'Doc-Reviews: doc'];
+  const outside = (sha, key) => `${short(sha)} ${key} outside the trailer paragraph`;
+  /** The lines naming this commit, in order: failures only, no notice. */
+  const problemLines = (r, sha) => r.out.split('\n').filter((line) => line.startsWith(short(sha)));
+  const strayCount = (r) =>
+    r.out.split('\n').filter((line) => line.endsWith(' outside the trailer paragraph')).length;
+
+  test('fails at floor 0, 1 and 2: one line per key, in order', (t) => {
+    for (const [path, extra] of [
+      ['docs/a.md', []],
+      ['src/glue.ts', ['floor 1: no Ship-Tier', 'floor 1: no Ship-Task']],
+      ['packages/core/a.ts', ['trust path: no Ship-Tier', 'trust path: no Ship-Task']],
+    ]) {
+      const repo = makeRepo(t);
+      const sha = repo.change(path, above('Docs', ...DOC_TASK));
+      const r = repo.run(repo.boundary, 'HEAD');
+      assert.equal(r.status, 1, r.out);
+      assert.deepEqual(problemLines(r, sha), [
+        outside(sha, 'Ship-Task'),
+        outside(sha, 'Ship-Tier'),
+        outside(sha, 'Doc-Level'),
+        outside(sha, 'Doc-Reviews'),
+        ...extra.map((line) => `${short(sha)} ${line}`),
+      ]);
+      // A stray-only floor-0 commit still counts as tier 0: its failure line names it.
+      if (extra.length === 0) assert.match(r.out, /^fail: checked 0, .* exempt 1 \(tier 0\)/m);
+    }
+  });
+
+  test('a good trailer paragraph does not cover Doc lines in the body', (t) => {
+    const repo = makeRepo(t);
+    const text = [
+      'Change',
+      '',
+      'Doc-Level: 1',
+      'Doc-Reviews: doc-reviewer',
+      '',
+      'Ship-Task: good-task',
+      'Ship-Tier: 2',
+      'Ship-Reviews: code-reviewer',
+      ATTRIBUTION,
+    ].join('\n');
+    const sha = repo.change('packages/core/a.ts', text);
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.equal(r.status, 1, r.out);
+    const lines = [outside(sha, 'Doc-Level'), outside(sha, 'Doc-Reviews')];
+    assert.deepEqual(problemLines(r, sha), lines);
+  });
+
+  test('an owner commit fails too, and its notice is still printed', (t) => {
+    const repo = makeRepo(t);
+    const text = ['Mine', '', 'Ship-Task: x', '', 'Ship-Owner: urgent fix', ATTRIBUTION].join('\n');
+    const sha = repo.change('packages/core/a.ts', text);
+    const r = repo.run(repo.boundary, 'HEAD');
+    fails(r, outside(sha, 'Ship-Task'));
+    hasLine(r.out, `notice ${short(sha)} Ship-Owner: no review check on this commit`);
+  });
+
+  test('an indented or quoted line is shown, not meant: passes', (t) => {
+    const repo = makeRepo(t);
+    const text = ['Docs', '', 'Shown:', '', '    Ship-Task: x', '', '> Ship-Task: x'];
+    repo.change('docs/a.md', [...text, '', ATTRIBUTION].join('\n'));
+    passes(repo.run(repo.boundary, 'HEAD'), 'exempt 1 (tier 0)');
+  });
+
+  test('a mention in running text, with good trailers, passes', (t) => {
+    const repo = makeRepo(t);
+    const text = closed('good-task').replace('\n\n', '\n\nIt explains the Ship-Task: line.\n\n');
+    repo.change('packages/core/a.ts', text);
+    passes(repo.run(repo.boundary, 'HEAD'), 'pass: checked 1,');
+  });
+
+  test('a rejected last paragraph, and a message with no blank line, are all outside', (t) => {
+    const repo = makeRepo(t);
+    const rejected = ['Docs', '', 'Ship-Task: words', 'Ship-Tier: 0', 'A closing sentence.'];
+    const one = repo.change('docs/a.md', rejected.join('\n'));
+    const two = repo.change('docs/a.md', 'Ship-Task: x');
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.equal(r.status, 1, r.out);
+    assert.deepEqual(problemLines(r, one), [outside(one, 'Ship-Task'), outside(one, 'Ship-Tier')]);
+    assert.deepEqual(problemLines(r, two), [outside(two, 'Ship-Task')]);
+  });
+
+  test('a key outside twice is named once', (t) => {
+    const repo = makeRepo(t);
+    const text = ['Docs', '', 'Ship-Task: a', '', 'Ship-Task: b', '', ATTRIBUTION].join('\n');
+    const sha = repo.change('docs/a.md', text);
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.equal(r.status, 1, r.out);
+    assert.deepEqual(problemLines(r, sha), [outside(sha, 'Ship-Task')]);
+  });
+
+  test('a key with a dash inside is named whole', (t) => {
+    const repo = makeRepo(t);
+    const sha = repo.change('docs/a.md', above('Docs', 'Ship-Tier-Why: comment only'));
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.equal(r.status, 1, r.out);
+    assert.deepEqual(problemLines(r, sha), [outside(sha, 'Ship-Tier-Why')]);
+  });
+
+  test('--audit lists a stray-only floor-0 commit as unclaimed', (t) => {
+    const repo = makeRepo(t);
+    const sha = repo.change('docs/a.md', above('Docs', ...DOC_TASK));
+    const r = repo.run('--audit');
+    passes(r, 'unclaimed 1, unreviewed 1,');
+    hasLine(r.out, `unclaimed 1: ${short(sha)}`);
+  });
+
+  test('a push that changes the config prints the line once, with no suffix', (t) => {
+    const repo = makeRepo(t);
+    const before = repo.git(['rev-parse', 'HEAD']);
+    repo.write('ops/process-check.json', `${JSON.stringify({ ...CONFIG, tier2New: [] })}\n`);
+    repo.commit(closed('harmless'));
+    const sha = repo.change('docs/a.md', above('Docs', 'Ship-Task: words'));
+    const r = repo.run(before, 'HEAD');
+    const notice = 'notice this push changes the config: judged by both, a failure of either fails';
+    hasLine(r.out, notice);
+    assert.deepEqual(problemLines(r, sha), [outside(sha, 'Ship-Task')]);
+    assert.equal(strayCount(r), 1, r.out);
+  });
+
+  test('strayTrailers: subject, CRLF, no blank line, empty, order, cherry-pick line', () => {
+    const pick = `(cherry picked from commit ${'a'.repeat(40)})`;
+    assert.deepEqual(strayTrailers('Ship-Tier: 2'), ['Ship-Tier']);
+    assert.deepEqual(strayTrailers('Ship-Task: x\nShip-Tier: 0'), ['Ship-Task', 'Ship-Tier']);
+    assert.deepEqual(strayTrailers(''), []);
+    assert.deepEqual(strayTrailers(closed('x')), []);
+    assert.deepEqual(strayTrailers('S\r\n\r\nShip-Task: x\r\n'), []);
+    assert.deepEqual(strayTrailers('S\r\n\r\nShip-Task: x\r\n\r\nOther: y\r\n'), ['Ship-Task']);
+    const mixed = 'S\n\nDoc-Level: 1\nShip-Task: x\nDoc-Level: 2\n\nA sentence.';
+    assert.deepEqual(strayTrailers(mixed), ['Doc-Level', 'Ship-Task']);
+    assert.deepEqual(strayTrailers('S\n\nship-task: x\n\nOther: y'), []);
+    for (const sha of ['a'.repeat(40), 'b'.repeat(64)]) {
+      const text = `S\n\nShip-Task: x\n(cherry picked from commit ${sha})`;
+      assert.deepEqual(strayTrailers(text), []);
+      assert.deepEqual(parseTrailers(text).get('Ship-Task'), ['x']);
+    }
+    for (const last of ['(see notes)', '(cherry picked from commit abc1234)', `${pick} x`]) {
+      assert.deepEqual(strayTrailers(`S\n\nShip-Task: x\n${last}`), ['Ship-Task']);
+      assert.equal(parseTrailers(`S\n\nShip-Task: x\n${last}`).size, 0);
+    }
+  });
+});
+
+describe('Ship-From', () => {
+  const REVIEWED = ['Ship-Tier: 1', 'Ship-Reviews: code-reviewer-light'];
+  const task = (slug, ...more) => message('Change', `Ship-Task: ${slug}`, ...REVIEWED, ...more);
+  const problemLines = (r, sha) => r.out.split('\n').filter((line) => line.startsWith(short(sha)));
+
+  test('a known key: twice fails, alone at floor 0 is a task, empty counts as absent', (t) => {
+    const repo = makeRepo(t);
+    const twice = repo.change('src/glue.ts', task('twice', 'Ship-From: C41', 'Ship-From: C42'));
+    const alone = repo.change('docs/a.md', message('Docs', 'Ship-From: C41'));
+    const once = repo.change('src/glue.ts', task('once', 'Ship-From: W51'));
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.deepEqual(problemLines(r, twice), [`${short(twice)} more than one Ship-From`]);
+    assert.deepEqual(problemLines(r, alone), [`${short(alone)} no Ship-Task`]);
+    assert.deepEqual(problemLines(r, once), []);
+    const empty = makeRepo(t);
+    empty.change('docs/a.md', message('Docs', 'Ship-From:'));
+    passes(empty.run(empty.boundary, 'HEAD'), 'checked 0, older 0, exempt 0 (gitlink), exempt 1');
+  });
+
+  test('only an id passes, the value is never printed, an owner commit is checked too', (t) => {
+    const good = ['W51', 'G32', 'B12', 'C79', 'C-79', 'AB12', 'request 2026-11-29'];
+    good.push('escape fix-alert-age');
+    const bad = [
+      'Acme1',
+      'Shopco1',
+      'ABC1',
+      'w51',
+      'W',
+      '51',
+      'C41 and C42',
+      'C41,C42',
+      'request yesterday',
+      'request 2026-11-29 chat',
+      'escape Fix_Age',
+      'escape ',
+      'asked in chat',
+    ];
+    const repo = makeRepo(t);
+    const from = (slug, ...values) =>
+      repo.change('src/glue.ts', task(slug, ...values.map((value) => `Ship-From: ${value}`)));
+    const passed = good.map((value, i) => from(`good-${i}`, value));
+    const failed = bad.map((value, i) => from(`bad-${i}`, value));
+    failed.push(repo.change('src/glue.ts', task('folded', 'Ship-From: C41', '  and more')));
+    const two = from('two', 'Acme1', 'asked in chat');
+    const mine = message('Mine', 'Ship-Owner: urgent', 'Ship-From: Acme1');
+    const owner = repo.change('src/glue.ts', mine);
+    const r = repo.run(repo.boundary, 'HEAD');
+    assert.equal(r.status, 1, r.out);
+    for (const sha of passed) assert.deepEqual(problemLines(r, sha), [], short(sha));
+    for (const sha of [...failed, owner]) {
+      assert.deepEqual(problemLines(r, sha), [`${short(sha)} bad Ship-From`], short(sha));
+    }
+    const both = [`${short(two)} bad Ship-From`, `${short(two)} more than one Ship-From`];
+    assert.deepEqual(problemLines(r, two), both);
+    for (const text of ['Acme1', 'Shopco1', 'yesterday', 'Fix_Age', 'chat', 'and more', 'C41']) {
+      assert.ok(!r.out.includes(text), `${text} printed:\n${r.out}`);
+    }
+  });
+});
+
+describe('a cherry-picked commit', () => {
+  test('git cherry-pick -x keeps the trailers read, as git reads them', (t) => {
+    const repo = makeRepo(t);
+    repo.git(['branch', 'side']);
+    const code = repo.change('src/glue.ts', closed('picked', 1, 'code-reviewer-light'));
+    const doc = repo.change('docs/a.md', message('Docs', 'Ship-Task: doc-picked', 'Ship-Tier: 0'));
+    repo.git(['checkout', '--quiet', 'side']);
+    repo.git(['cherry-pick', '-x', code, doc]);
+    passes(repo.run(repo.boundary, 'side'), 'pass: checked 2,');
+    for (const rev of ['side~1', 'side']) {
+      const text = repo.git(['show', '-s', '--format=%B', rev]);
+      assert.match(text, /[^\n]\n\(cherry picked from commit [0-9a-f]{40}\)$/);
+      const byGit = repo.git(['log', '-1', '--format=%(trailers:key=Ship-Task,valueonly)', rev]);
+      assert.deepEqual(parseTrailers(text).get('Ship-Task'), [byGit]);
+    }
+  });
+
+  test('another closing line, or a short sha, still rejects the paragraph', (t) => {
+    const repo = makeRepo(t);
+    const text = closed('picked', 1, 'code-reviewer-light');
+    const notes = repo.change('src/glue.ts', `${text}\n(see notes)`);
+    const shortSha = repo.change('src/glue.ts', `${text}\n(cherry picked from commit abc1234)`);
+    const r = repo.run(repo.boundary, 'HEAD');
+    for (const sha of [notes, shortSha]) {
+      hasLine(r.out, `${short(sha)} Ship-Task outside the trailer paragraph`);
+      hasLine(r.out, `${short(sha)} floor 1: no Ship-Task`);
+    }
   });
 });
 

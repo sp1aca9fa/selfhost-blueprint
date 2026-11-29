@@ -212,7 +212,10 @@ Then:
    adding guards, fix rounds or stop tests: the main session compares gain and cost, then drops or
    shelves the feature or records in the log why it goes on. Dropping something the owner asked
    for by name is an owner choice (section 4). Nothing the requirements or the domain checklist
-   require is dropped this way.
+   require is dropped this way. With the spec the main session starts the task's build record
+   (format: the blueprint's `docs/claude-setup.md`) with the spec's `Trigger:`, the expected result
+   and its session line: `$CLAUDE_CODE_SESSION_ID` if this grep succeeds, else `id unknown` with the
+   folder and machine: `grep -qs '<date>-<slug>' ~/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl`.
 4. Build chunk by chunk: `builder` for Tier 1, `builder-heavy` for Tier 2 and 3, design, an
    ambiguous spec, or after a builder failed. Give the spec path, the chunk and CHECKS; never
    paste code. Small changes the project's `CLAUDE.md` names, the main session does itself (an
@@ -287,12 +290,22 @@ Then:
      test is removed this way. Step 3's limits on dropping apply.
 8. Commit files by name (never `git add -A`); the owner pushes. Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
-   paragraph with the attribution. Each task's last commit before a planned push adds `Ship-Reviews:`
-   the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to fix, an
-   `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a rename) carries
-   the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level 1-3, or one
-   taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9) where
-   `Ship-Reviews:` goes. When `ops/process-check.json` exists, run
+   paragraph with the attribution. Each task's last commit before a planned push adds
+   `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
+   fix, an `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a
+   rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
+   1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
+   where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
+   the trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id
+   takes its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`,
+   and the record's Why says where it came from. After each commit of such a task
+   `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
+   --format='%(trailers:only,unfold)' | grep -cE
+   '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
+   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
+   `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
+   `^([A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with
+   no id above); else amend. When `ops/process-check.json` exists, run
    `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
    the blueprint's `docs/ci.md`).
 9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,
@@ -311,7 +324,9 @@ Then:
    gaps, `rejected` the rest, `severe` also each accepted failure on a page with numbers, money or
    risk, `fix_caused` 0. `security-reviewer`: `severe` its accepted `critical` and `high` findings.
    The main session saves each reviewer's report in full as `reports/<reviewer>-<round>.md` in the
-   run folder. Doc reviews add section 9's rows. Update the actions file (section 6).
+   run folder. Doc reviews add section 9's rows. The build record (step 3) is finished (an Expected
+   check after today becomes a to-do, or an owner step when only the owner can check it) and
+   committed with the ledgers in the private repo. Update the actions file (section 6).
 10. `summarizer` for long logs, check output, crawl reports or pasted server output.
 
 Stopped by a limit, for every agent: a run is not a result, however finished it looks, when it ends
@@ -361,6 +376,7 @@ that is not a submodule and that the spec or hand-off names (the blueprint's `pr
 `git -C <folder> status --porcelain`. An agent from an ended session is gone and is redone by a
 fresh one (above); for a builder, the files the spec lets it edit are checked for partial edits
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
+A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 
 ## 6. Writing for the owner (the actions file)
 
@@ -597,7 +613,8 @@ second fix round, its unfixed findings become blocking open items. Models and ef
 
 **When.**
 - Doc-only work is its own task: a run folder and `log.md`; its commits carry `Ship-Task: <slug>`
-  and `Ship-Tier: 0`. A task's doc hunks are reviewed together once, however many commits carry
+  and `Ship-Tier: 0`; a build record (section 5 steps 3 and 9) starts with the folder, `log.md`'s
+  first line its trigger. A task's doc hunks are reviewed together once, however many commits carry
   them: before push, and before the first commit carrying text a builder in the task builds from.
 - Inside a Tier 1-3 task, doc hunks join step 6's batch, one triage for all.
 - Before building (section 5, step 3): text at doc level 2-3 the spec rests on that changed after
