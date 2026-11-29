@@ -5,6 +5,14 @@ One set of agents for every project built on this blueprint, linked into `~/.cla
 `docs/agents.md` (template: `../templates/docs/agents.md`), that tells the agents what the app is,
 what can go wrong, where its rules are, and which model and effort each role uses there.
 
+The links point into the base: `<main checkout>-base`, a read-only worktree detached at the local
+`main`, so a branch or an uncommitted edit in the main checkout is never live. `install.sh --check`
+shows the links and the base's state. Only the owner moves the base, in their own shell, at the end
+of the push step: `"<main checkout>-base/claude/install.sh" --advance`, or `--reseat` after an amend
+or rebase (`--reseat --repair` for an edited base; it saves the changed files first). Undo: point
+`~/.claude/agents` and `commands` back here with `ln -sfn`, then `chmod -R u+w <base> &&
+rm <base>/private && git worktree unlock <base> && git worktree remove <base>`.
+
 ## Why shared
 
 The agents of the first two projects were 90% the same text; the rest was project context (the
