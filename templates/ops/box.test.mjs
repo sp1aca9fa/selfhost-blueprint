@@ -586,7 +586,7 @@ test('window: up over 30 min with no boot-check copy alerts once, no snapshot an
   w(r('run/reboot-required'));
   const a = run('reboot-window');
   assert.equal(a.code, 1, a.out);
-  assert.deepEqual(hc(), [`${URL}/fail reboot-window: boot-check has not run on this boot: no snapshot, no reboot (sudo systemctl start boot-check)`]);
+  assert.deepEqual(hc(), [`${URL}/fail reboot-window: boot-check has not copied its snapshot on this boot (not run, or failed: journalctl -u boot-check): no snapshot, no reboot`]);
   assert.ok(!acts().includes('systemctl reboot'));
 });
 

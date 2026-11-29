@@ -111,7 +111,7 @@ fi
 if [ "$DRY" != 1 ] && [ ! -d "$RUN/judge" ]; then
   bt="$(awk '/^btime / { print $2 }' "$R/proc/stat" 2>/dev/null || true)"
   if [[ "$bt" =~ ^[0-9]+$ ]] && [ $(($(date +%s) - bt)) -gt 1800 ]; then
-    alert_once judge "boot-check has not run on this boot: no snapshot, no reboot (sudo systemctl start boot-check)"; exit 1
+    alert_once judge "boot-check has not copied its snapshot on this boot (not run, or failed: journalctl -u boot-check): no snapshot, no reboot"; exit 1
   fi
   echo "reboot-window: busy: boot-check has not started on this boot"; missed "boot-check has not run since the boot"; exit 75
 fi
