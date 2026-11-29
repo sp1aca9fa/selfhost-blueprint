@@ -51,8 +51,8 @@ case "$url" in
 esac`,
   tailscale: 'case "$*" in "status --json") cat "$FAKE/ts-status" ;; "serve status --json") [ ! -f "$FAKE/serve-fail" ] || exit 1; cat "$FAKE/serve.json" ;; *) exit 1 ;; esac',
   needrestart: `[ ! -f "$FAKE/nr-fail" ] || exit 1
-[ ! -f "$FAKE/nr-slow" ] || { [ "$(cat /proc/$PPID/comm)" = timeout ] || { echo "needrestart hung" >>"$FAKE/log"; exit 0; }; kill -ALRM $PPID; while :; do :; done; }
-cat "$FAKE/needrestart" 2>/dev/null || true`, // nr-slow: hangs; SIGALRM to timeout is its limit expiring now
+[ ! -f "$FAKE/nr-slow" ] || { [ "$(cat /proc/$PPID/comm)" = timeout ] || { echo "needrestart hung" >>"$FAKE/log"; exit 0; }; trap '' TERM; kill -ALRM $PPID; i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done; kill -ALRM $PPID; while :; do :; done; }
+cat "$FAKE/needrestart" 2>/dev/null || true`, // nr-slow: hangs and ignores TERM (a hung mount); SIGALRM to timeout is its limit expiring now, the second one its -k
   uname: 'cat "$FAKE/uname"',
   id: 'echo "${FAKE_UID:-0}"',
   date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
@@ -107,6 +107,7 @@ function fresh() {
   unit('apt-daily-upgrade.timer', { state: 'active' });
   for (const u of ['myapp-app.service', 'myapp-daily.service', 'myapp-daily.timer']) w(r(`etc/systemd/system/${u}`), '[Unit]\n');
   fs.mkdirSync(r('boot'), { recursive: true });
+  fs.mkdirSync(r('run/selfhost-box/judge'), { recursive: true }); // boot-check has started on this boot
   kernels([OLD]);
   w(env(), `saved_entry=${id(OLD)}\n`);
   w(r('proc/sys/kernel/random/boot_id'), 'boot-1\n');
@@ -135,7 +136,7 @@ const CLOSED = [which('bash'), '-c', '{ trap "" PIPE; while printf x 2>/dev/null
 function run(cmd, args = [], extra = {}, tty = '', closed = false) {
   const e = { PATH: `${SCRIPTS}:${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, TZ: 'UTC', LC_ALL: 'C', ...extra };
   const c = [cmd.includes('/') ? cmd : join(SCRIPTS, cmd), ...args], [x, ...a] = tty ? [...PTY, ...c] : closed ? [...CLOSED, ...c] : c;
-  const p = spawnSync(x, a, { encoding: 'utf8', input: tty, env: e });
+  const p = spawnSync(x, a, { encoding: 'utf8', input: tty, env: e, timeout: 60000 }); // a hang fails, never blocks
   return { code: p.status, out: p.stdout + p.stderr };
 }
 // A real lock or process holder in its own process group; it prints "ok" once it holds.
@@ -566,6 +567,17 @@ test('window: a needrestart that hangs is unknown after 5 min; a newer kernel st
   kernels([OLD, NEW]);
   assert.equal(run('reboot-window').code, 0);
   assert.deepEqual([hc(), acts().slice(-2), /needrestart hung/.test(log())], [[`${URL}/fail reboot-window: cannot tell whether services run old libraries (needrestart -b failed or ran over 5 min): no reboot for them`], [`grub-reboot ${id(NEW)}`, 'systemctl reboot'], false]);
+});
+
+test('window: before boot-check has copied this boot\'s snapshot, no snapshot and no reboot (exit 75)', () => {
+  fs.rmSync(r('run/selfhost-box/judge'), { recursive: true });
+  w(r(`${ST}/apps.snap`), 'myapp-app.service\nother-app.service\n');
+  w(r('run/reboot-required'));
+  const a = run('reboot-window');
+  assert.equal(a.code, 75, a.out);
+  assert.match(a.out, /busy: boot-check has not started on this boot/);
+  assert.equal(fs.readFileSync(r(`${ST}/apps.snap`), 'utf8'), 'myapp-app.service\nother-app.service\n');
+  assert.ok(!acts().includes('systemctl reboot'));
 });
 
 test('window: --check fails when needrestart is not installed', () => {

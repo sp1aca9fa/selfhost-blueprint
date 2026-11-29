@@ -14,6 +14,13 @@ need_root
 [ "$MODE" != fallback ] || { read -r tk _ tb _ 2>/dev/null <"$TRIAL" && [ "$tk" = "$(uname -r)" ] && [ "$tb" != "$(boot_id)" ] || exit 0
   echo "boot-check: the trial kernel $tk has no verdict: rebooting to the committed kernel"; systemctl reboot --force; exit 0; } # no config read
 load_conf || exit 1
+# The snapshot is copied first thing in a run, before any check can stop this script: the window
+# takes no snapshot on a boot until this copy exists (reboot-window.sh; review round 3, re-review 1).
+SNAPS="$RUN/judge"
+if [ "$DRY" = 1 ]; then SNAPS="$STATE"; elif [ "$MODE" = run ]; then # a dry run writes nothing
+  mkdir -p "$SNAPS" && rm -f "$SNAPS"/*.snap || { alert "cannot write $SNAPS: nothing judged"; exit 1; }
+  for f in failed apps serve targets; do [ ! -e "$STATE/$f.snap" ] || cp "$STATE/$f.snap" "$SNAPS/" || rm -f "$SNAPS/$f.snap"; done
+fi
 kernels || { alert "$WHY"; exit 1; }
 commit() {
   local id
@@ -55,11 +62,7 @@ fi
 # failures of jobs and member timers, finding 10). Serve config: equal to the snapshot byte for byte;
 # targets and apps: those that answered or were active at the snapshot, as copied once at the start
 # (a window run during the polls may retake the snapshot; review round 3). A copy that fails is missing.
-SNAPS="$RUN/judge"
-if [ "$DRY" = 1 ]; then SNAPS="$STATE"; else # a dry run writes nothing
-  mkdir -p "$SNAPS" && rm -f "$SNAPS"/*.snap || { alert "cannot write $SNAPS: nothing judged"; exit 1; }
-  for f in failed apps serve targets; do [ ! -e "$STATE/$f.snap" ] || cp "$STATE/$f.snap" "$SNAPS/" || rm -f "$SNAPS/$f.snap"; done
-fi
+# (The copy is made right after the config is read, above.)
 problems() {
   local j t u
   members || echo "kernel: cannot read the apps: $WHY"

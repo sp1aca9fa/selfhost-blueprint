@@ -71,7 +71,7 @@ needrestart_check() {
   [[ "$btime" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ ]] || { NR_UNKNOWN="cannot read the boot time or dpkg's status"; return 0; }
   [ "$m" -gt "$btime" ] || return 0
   command -v needrestart >/dev/null || { NR_UNKNOWN="needrestart is not installed"; return 0; }
-  out="$(timeout 300 needrestart -b -r l)" || { NR_UNKNOWN="needrestart -b failed or ran over 5 min"; return 0; }
+  out="$(timeout -k 30 300 needrestart -b -r l)" || { NR_UNKNOWN="needrestart -b failed or ran over 5 min"; return 0; }
   NR_SVC="$(sed -n 's/^NEEDRESTART-SVC: //p' <<<"$out" | paste -sd' ')"
 }
 
@@ -105,6 +105,9 @@ if [ -f "$TRIAL" ]; then
     exit 75
   fi
 fi
+# boot-check copies the snapshot first thing on each boot; until it has (/run is cleared at boot),
+# a new snapshot here would hide an app that did not come back (review round 3, re-review 1).
+[ "$DRY" = 1 ] || [ -d "$RUN/judge" ] || { echo "reboot-window: busy: boot-check has not started on this boot"; missed "boot-check has not run since the boot"; exit 75; }
 # Not on a kernel marked bad: boot-check then compares with the state from before its trial.
 [ "$DRY" = 1 ] || is_bad "$RUNNING" || snapshot || [ -n "$MID" ] || { alert_once snapshot "$WHY"; exit 1; }
 

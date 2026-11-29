@@ -123,10 +123,11 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
 
 - `reboot-window.timer` runs from 04:30 to 06:00 every 15 minutes (the box's time). A reboot is
   needed when a package asks, needrestart lists a service on an old library (none restarts alone;
-  needrestart failing: an alert, no reboot for it), a newer kernel is installed than the one running
+  needrestart failing or over 5 minutes: an alert, no reboot for it), a newer kernel is installed than the one running
   (seen also after a power cut), or the running kernel is marked bad (then back to the kept kernel).
 - Busy: an app job or apt runs, a backup pull runs (`rsync --server`), or something holds dpkg's or
-  apt's lock files or `/run/selfhost-box/backup-pull.lock`. Busy means no reboot; the next run tries
+  apt's lock files or `/run/selfhost-box/backup-pull.lock`, or `boot-check` has not started since
+  the last boot (so its snapshot stays the one from before). Busy means no reboot; the next run tries
   again. The reboot goes through `box-stop` (section 8), which checks again right before it. No
   reboot for 3 days while one is needed: an alert.
 - A new kernel boots once on trial, armed by 05:30. After every boot `boot-check` (up to 8 minutes)
