@@ -11,7 +11,8 @@
 // docs/claude-setup.md):
 // - Lists compare entries as exact strings, ignoring order and duplicates. A reworded entry is a
 //   removal plus an addition. A non-string entry, or a container that changes type, is unknown.
-// - Booleans are type-strict: only an explicit move to the tight value tightens ("true" or 1 never).
+// - Booleans are type-strict: only an explicit move to the tight value tightens ("true" or 1 never),
+//   and a non-boolean old value makes any change unknown (the old file may have been skipped).
 // - An added deny or ask entry must match RULE, an added deniedDomains entry DOMAIN; else unknown.
 // - The script never judges patterns: a narrower allow-side entry is still an added entry (exit 1).
 // - A key not in the table, at any depth, is unknown when it changes and ignored when it does not.
@@ -20,6 +21,7 @@
 // - JSON only: comments, a BOM, a trailing comma, a duplicate key at any depth (JSON.parse keeps the
 //   last one silently), a top level that is not an object, a missing or unreadable file, a usage
 //   error and a crash all exit 1. A file added or removed exits 1 (a new file may replace another).
+//   So does a file over 256 KiB (Claude Code skips settings over 2 MiB, dropping every deny).
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -60,7 +62,7 @@ function judge(row, o, n, path, out) {
   if (canon(o) === canon(n)) return;
   if (row.never) return put('unknown', opOf(o, n), entryOf(o, n));
   if ('tight' in row) {
-    const kind = n === row.tight ? 'tightens' : typeof n === 'boolean' || n === undefined ? 'loosens' : 'unknown';
+    const kind = o !== undefined && typeof o !== 'boolean' ? 'unknown' : n === row.tight ? 'tightens' : typeof n === 'boolean' || n === undefined ? 'loosens' : 'unknown';
     return put(kind, opOf(o, n), entryOf(o, n));
   }
   if ((o !== undefined && !Array.isArray(o)) || (n !== undefined && !Array.isArray(n))) return put('unknown', opOf(o, n), entryOf(o, n));
@@ -112,6 +114,7 @@ function dupKey(text) {
 }
 
 function parse(text, side) {
+  if (Buffer.byteLength(text) > 256 * 1024) throw new Error(`${side}: over 256 KiB`);
   if (text.charCodeAt(0) === 0xfeff) throw new Error(`${side}: starts with a BOM`);
   let v;
   try { v = JSON.parse(text); } catch (e) { throw new Error(`${side}: not JSON: ${e.message}`); }

@@ -47,6 +47,7 @@ const CASES = [
   ['allowUnsandboxed removed', (s) => delete S(s).allowUnsandboxedCommands, 1, 'loosens sandbox.allowUnsandboxedCommands removed false'],
   ['allowUnsandboxed off', (s) => { S(s).allowUnsandboxedCommands = false; }, 0, 'tightens sandbox.allowUnsandboxedCommands changed true -> false', LOOSE],
   ['L2 allowUnsandboxed 0', (s) => { S(s).allowUnsandboxedCommands = 0; }, 1, 'unknown sandbox.allowUnsandboxedCommands changed true -> 0', LOOSE],
+  ['failIfUnavailable from "yes" (the old file may have been skipped)', (s) => { S(s).failIfUnavailable = true; }, 1, 'unknown sandbox.failIfUnavailable changed "yes" -> true', mod((s) => { S(s).failIfUnavailable = 'yes'; })],
   ['allowedDomains removed', (s) => N(s).allowedDomains.splice(1, 1), 0, 'tightens sandbox.network.allowedDomains removed "github.com"'],
   ['allowedDomains added', (s) => N(s).allowedDomains.push('api.example.com'), 1, 'loosens sandbox.network.allowedDomains added "api.example.com"'],
   ['L5 allowedDomains narrower', (s) => { N(s).allowedDomains[2] = 'api.github.com'; }, 1, 'loosens sandbox.network.allowedDomains added "api.github.com"'],
@@ -102,6 +103,7 @@ describe('settings-tighten: files and parsing', () => {
   bad('a BOM', `﻿${TPL}`, TPL, 'old: starts with a BOM');
   bad('a trailing comma', TPL, TPL.replace('"Write(./.claude/**)"', '"Write(./.claude/**)",'), 'new: not JSON');
   bad('top level not an object', TPL, '[]', 'the top level is not an object');
+  bad('a file over 256 KiB', TPL, mod((s) => P(s).deny.push(...Array.from({ length: 9000 }, (_, i) => `Bash(never-${i}-${'x'.repeat(20)}:*)`))), 'new: over 256 KiB');
 });
 
 describe('settings-tighten: the command line', () => {
