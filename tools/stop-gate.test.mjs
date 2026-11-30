@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -342,6 +342,20 @@ describe('refuses once, with the /wrap reason', () => {
     write(join(dir, 'a.txt'), 'changed\n', T_NEW);
     assert.match(refuses(run(stop(other), { CLAUDE_PROJECT_DIR: dir })), /a\.txt/);
     allows(run(stop(dir), { CLAUDE_PROJECT_DIR: other }));
+  });
+  it('CLAUDE_PROJECT_DIR outside any repo falls back to cwd', () => {
+    const dir = project();
+    const plain = join(scratch, `plain-${(count += 1)}`);
+    mkdirSync(plain, { recursive: true });
+    write(join(dir, 'a.txt'), 'changed\n', T_NEW);
+    assert.match(refuses(run(stop(dir), { CLAUDE_PROJECT_DIR: plain })), /a\.txt/);
+  });
+  it('an untracked symlink created after the hand-off', () => {
+    const dir = project();
+    symlinkSync('a.txt', join(dir, 'link.txt'));
+    const t = new Date(T_NEW * 1000);
+    lutimesSync(join(dir, 'link.txt'), t, t);
+    assert.match(refuses(run(stop(dir))), /link\.txt/);
   });
   it('lists at most three changes and counts the rest', () => {
     const dir = project();

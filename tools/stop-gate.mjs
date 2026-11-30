@@ -100,7 +100,7 @@ function changeTime(repo, { xy, path }, handoffAbs) {
   if (resolve(abs) === handoffAbs) return null;
   const st = lstatOrNull(abs);
   // Untracked and empty or not a regular file: a sandbox stand-in, or an empty file (no work).
-  if (st && xy === '??' && (!st.isFile() || st.size === 0)) return null;
+  if (st && xy === '??' && (!(st.isFile() || st.isSymbolicLink()) || (st.isFile() && st.size === 0))) return null;
   if (st) return st.isFile() || st.isSymbolicLink() ? st.mtimeMs : null;
   // Deleted: removing a file updates its folder's mtime; walk up to the nearest folder still there.
   let dir = dirname(abs);
@@ -138,7 +138,10 @@ function projectRoot(cwd, git, env) {
     const r = git(dir, ['rev-parse', '--show-toplevel']);
     return r.status === 0 && r.stdout.trim() ? resolve(r.stdout.trim()) : null;
   };
-  if (env.CLAUDE_PROJECT_DIR) return toplevel(env.CLAUDE_PROJECT_DIR);
+  if (env.CLAUDE_PROJECT_DIR) {
+    const t = toplevel(env.CLAUDE_PROJECT_DIR);
+    if (t) return t;
+  }
   let top = toplevel(cwd);
   if (top === null) return null;
   // A submodule inside a submodule: climb a few levels at most.
