@@ -13,10 +13,11 @@
 // - `seen_at`, a reading's data time: its transcript's mtime (the session's last activity; stat
 //   only, never read or printed), at most now; now with no path or a failed stat. An idle
 //   session's status line resends its old values every minute.
-// - Usage within one window only grows. Readings with resets at most SAME_RESET_S apart are one
-//   window: the higher percent is kept, with the newer `seen_at`. Another window's reading replaces
-//   the stored one unless it is older (a stored `seen_at` missing or in the future is the oldest):
-//   a bad stored value lasts until the next live reading; an idle session cannot undo a busy one's.
+// - The newer reading wins (W67): a reading replaces the stored one unless its `seen_at` is older
+//   (a stored `seen_at` missing or in the future is the oldest), within one window too, so a lower
+//   percent shows (a plan change or a server correction keeps the reset). Readings with resets at
+//   most SAME_RESET_S apart are one window: on an equal `seen_at` the higher percent is kept. A bad
+//   stored value lasts until the next live reading; an idle session cannot undo a busy one's.
 // - A window the input lacks keeps the stored one; a stored window past its reset is dropped; an
 //   input with no valid window writes nothing. `read_at` and `session_id` are the newest write's.
 // - The write is atomic: a temp file in the same folder, then a rename.
@@ -77,9 +78,11 @@ const seenOf = (w) => (isNumber(w.seen_at) ? w.seen_at : -Infinity);
 export function mergeWindow(stored, incoming) {
   if (!incoming) return stored ?? null;
   if (!stored) return incoming;
-  if (Math.abs(incoming.resets_at - stored.resets_at) > SAME_RESET_S) return seenOf(incoming) >= seenOf(stored) ? incoming : stored;
-  const higher = incoming.used_percentage >= stored.used_percentage ? incoming : stored;
-  return { ...higher, seen_at: Math.max(seenOf(incoming), seenOf(stored)) };
+  const si = seenOf(incoming);
+  const ss = seenOf(stored);
+  if (si !== ss) return si > ss ? incoming : stored;
+  const sameWindow = Math.abs(incoming.resets_at - stored.resets_at) <= SAME_RESET_S;
+  return sameWindow && stored.used_percentage > incoming.used_percentage ? stored : incoming;
 }
 
 // `{data}`, or `{why}`: 'no file' or 'unreadable file' (bad JSON, another version, no read time).

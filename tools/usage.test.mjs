@@ -99,6 +99,21 @@ describe('recording a status line', () => {
     assert.equal(stored(file).five_hour.used_percentage, 87);
   });
 
+  it('a newer lower reading of the same window replaces a higher one (W67: plan change)', () => {
+    const file = freshFile();
+    record(file, NOW, status(win(30, NOW + 2 * H), win(26, NOW + 3 * D), 'old', transcript(NOW - 60)));
+    record(file, NOW + 60, status(win(4, NOW + 2 * H), win(0, NOW + 3 * D + 60), 'new', transcript(NOW + 30)));
+    assert.deepEqual(stored(file).seven_day, win(0, NOW + 3 * D + 60, NOW + 30));
+    assert.equal(stored(file).five_hour.used_percentage, 4);
+    // The older session's resent reading does not bring the old high back; an equal time keeps the higher.
+    record(file, NOW + 120, status(win(30, NOW + 2 * H), win(26, NOW + 3 * D), 'old', transcript(NOW - 60)));
+    assert.equal(stored(file).seven_day.used_percentage, 0);
+    record(file, NOW + 180, status(null, win(5, NOW + 3 * D), 'tie', transcript(NOW + 30)));
+    assert.equal(stored(file).seven_day.used_percentage, 5);
+    record(file, NOW + 240, status(null, win(2, NOW + 3 * D), 'tie', transcript(NOW + 30)));
+    assert.equal(stored(file).seven_day.used_percentage, 5);
+  });
+
   it('a newer reading of another instance takes the input, a leaked window included', () => {
     const file = fileWith({ read_at: NOW - 60, seven_day: win(10, NOW + 6.9 * D, NOW - 60) });
     assert.equal(record(file, NOW, status(null, win(90, NOW + 2 * D), 'aaaa1111', transcript(NOW - 5))).line, '5h ? | 7d 90%');
