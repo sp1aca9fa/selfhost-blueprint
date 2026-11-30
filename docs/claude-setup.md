@@ -105,6 +105,25 @@ older reading never replaces a newer one (deleting the file clears a wrong one).
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` slows down or stops at its section 5 thresholds.
 
+### Stop gate (auto-wrap)
+
+The global rules ask Claude to run `/wrap`'s steps unasked when a piece of work is finished, and to
+skip them for answers that changed nothing. `tools/stop-gate.mjs`, a Claude Code Stop hook, enforces
+that from facts rather than judgment (W64). Each time Claude ends a turn it checks whether anything
+changed since the hand-off (`.agent-runs/handoff.md`) was last written: a regular file in
+`git status` of the session's repo, its nested `private/` repo or a submodule newer than the
+hand-off, or a commit at HEAD not older than it. Git-ignored paths, the hand-off itself and the
+sandbox's empty stand-in files at a repo root never count. If something changed it refuses the stop
+once, telling Claude to run `/wrap` steps 1-5 (task finished) or only steps 3-4 (work in progress),
+then stop; the rewritten hand-off makes the next stop pass. It never refuses twice in a row, and lets
+the stop through on any error, after about 2 s, outside a git repo, and in a repo whose hand-off path
+is not git-ignored (not set up for hand-offs). What it cannot see (an idea or decision raised in chat
+with no file change) stays with the rule. A project whose rules name another hand-off path sets
+`STOP_GATE_HANDOFF`; `STOP_GATE_NESTED` (comma-separated) replaces the nested repo list.
+
+Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
+`"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
+
 ## The owner's files (private ops)
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
