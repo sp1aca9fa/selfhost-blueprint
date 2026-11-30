@@ -12,7 +12,7 @@ const scratch = mkdtempSync(join(tmpdir(), 'usage-test-'));
 Object.assign(process.env, { HOME: scratch, CLAUDE_CONFIG_DIR: join(scratch, 'config'), CLAUDE_USAGE_FILE: join(scratch, 'env-usage.json'), TZ: 'UTC' });
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-const { STALE_AFTER_S, WINDOWS, assess, checkWindow, dataTime, describeUsage, recordStatus, usageFile } = await import('./usage.mjs');
+const { STALE_AFTER_S, TAIL_BYTES, WINDOWS, assess, checkWindow, dataTime, describeUsage, recordStatus, usageFile } = await import('./usage.mjs');
 const SCRIPT = fileURLToPath(new URL('./usage.mjs', import.meta.url));
 
 const [H, D] = [3600, 86400];
@@ -25,13 +25,20 @@ const status = (five, seven, session = 'aaaa1111', transcript = undefined) => ({
   rate_limits: { ...(five && { five_hour: five }), ...(seven && { seven_day: seven }) },
 });
 let count = 0;
-// A transcript file whose mtime is the session's last activity.
-const transcript = (mtimeS) => {
+// Transcript lines as Claude Code writes them (only `type`, `timestamp` and `message.model` count).
+const iso = (s) => new Date(s * 1000).toISOString();
+const reply = (s, model = 'claude-opus-5-5') => JSON.stringify({ type: 'assistant', timestamp: iso(s), message: { role: 'assistant', model } });
+const META = JSON.stringify({ type: 'summary', summary: 'a title' });
+const transcriptOf = (lines, end = '\n') => {
   const path = join(scratch, `transcript-${(count += 1)}.jsonl`);
-  writeFileSync(path, '{}\n');
-  utimesSync(path, mtimeS, mtimeS);
+  writeFileSync(path, lines.join('\n') + end);
+  utimesSync(path, NOW, NOW); // the mtime never counts
   return path;
 };
+// A transcript whose last real reply is at replyS, a metadata line after it.
+const transcript = (replyS) => transcriptOf([reply(replyS - 50), reply(replyS), META]);
+// A filler line of exactly `bytes` bytes, its line end not included.
+const filler = (bytes) => `{"type":"user","p":"${'x'.repeat(bytes - 22)}"}`;
 const freshFile = () => {
   const dir = join(scratch, `case-${(count += 1)}`);
   mkdirSync(dir);
@@ -41,7 +48,7 @@ const stored = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const record = (file, nowS, input) => recordStatus(input, { file, nowS, timeZone: 'UTC' });
 const fileWith = (data) => {
   const file = freshFile();
-  writeFileSync(file, JSON.stringify({ version: 1, session_id: 'aaaa1111', ...data }));
+  writeFileSync(file, JSON.stringify({ version: 1, session_id: 'aaaa1111', read_from: 'reply', ...data }));
   return file;
 };
 
@@ -77,8 +84,9 @@ describe('recording a status line', () => {
     const file = freshFile();
     const out = record(file, NOW + 0.7, status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D)));
     assert.deepEqual(out, { line: '5h 23% (resets 21:26) | 7d 41%', saved: true });
-    const expected = { version: 1, read_at: NOW, session_id: 'aaaa1111', five_hour: win(23.4, NOW + 2 * H, NOW) };
-    assert.deepEqual(stored(file), { ...expected, seven_day: win(41, NOW + 3 * D, NOW) });
+    const expected = { version: 1, read_at: NOW - 30, read_from: 'reply', session_id: 'aaaa1111', five_hour: win(23.4, NOW + 2 * H, NOW - 30) };
+    record(file, NOW + 0.7, status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D), 'aaaa1111', transcript(NOW - 30)));
+    assert.deepEqual(stored(file), { ...expected, seven_day: win(41, NOW + 3 * D, NOW - 30) });
   });
 
   it('a window missing from the input is not written', () => {
@@ -88,15 +96,29 @@ describe('recording a status line', () => {
     assert.doesNotMatch(readFileSync(file, 'utf8'), /"used_percentage":0/);
   });
 
-  it('an idle session cannot lower the same window; a higher reading raises it', () => {
+  it("an idle session cannot lower the same window and keeps a busy one's reply time and session id", () => {
     const file = freshFile();
-    record(file, NOW, status(win(85, NOW + 2 * H), win(60, NOW + 3 * D), 'busy'));
+    record(file, NOW, status(win(85, NOW + 2 * H), win(60, NOW + 3 * D), 'busy', transcript(NOW - 20)));
     const idle = record(file, NOW + 60, status(win(40, NOW + 2 * H + 30), win(20, NOW + 3 * D), 'idle', transcript(NOW - H)));
     assert.equal(idle.line.slice(0, 7), '5h 85% ');
-    const windows = { five_hour: win(85, NOW + 2 * H, NOW), seven_day: win(60, NOW + 3 * D, NOW) };
-    assert.deepEqual(stored(file), { version: 1, read_at: NOW + 60, session_id: 'idle', ...windows });
-    record(file, NOW + 120, status(win(87, NOW + 2 * H), null, 'busy'));
+    const windows = { five_hour: win(85, NOW + 2 * H, NOW - 20), seven_day: win(60, NOW + 3 * D, NOW - 20) };
+    assert.deepEqual(stored(file), { version: 1, read_at: NOW - 20, read_from: 'reply', session_id: 'busy', ...windows });
+    record(file, NOW + 120, status(win(87, NOW + 2 * H), null, 'busy', transcript(NOW + 100)));
     assert.equal(stored(file).five_hour.used_percentage, 87);
+  });
+
+  it('a reading with no reply time counts as the oldest: it never replaces a dated one (W67 limit 2)', () => {
+    const file = freshFile();
+    record(file, NOW, status(win(45, NOW + 2 * H), win(60, NOW + 3 * D), 'busy', transcript(NOW - 600)));
+    for (const path of [undefined, join(scratch, 'gone.jsonl')]) {
+      assert.equal(record(file, NOW + 60, status(win(10, NOW + 2 * H), win(5, NOW + 4 * D), 'nopath', path)).line.slice(0, 7), '5h 45% ');
+    }
+    assert.deepEqual(stored(file), { version: 1, read_at: NOW - 600, read_from: 'reply', session_id: 'busy', five_hour: win(45, NOW + 2 * H, NOW - 600), seven_day: win(60, NOW + 3 * D, NOW - 600) });
+    // With nothing dated stored, it is written undated (a seen_at in the input is not taken), dated
+    // by the write and flagged.
+    const none = freshFile();
+    record(none, NOW + 0.4, status(win(10, NOW + 2 * H, NOW), null, 'nopath'));
+    assert.deepEqual(stored(none), { version: 1, read_at: NOW, read_from: 'refresh', session_id: 'nopath', five_hour: win(10, NOW + 2 * H) });
   });
 
   it('a newer lower reading of the same window replaces a higher one (W67: plan change)', () => {
@@ -142,15 +164,22 @@ describe('recording a status line', () => {
     assert.deepEqual(stored(file).five_hour, win(50, NOW + H));
   });
 
-  it('dates a reading by its transcript mtime, at most now; now with no path or a failed stat', () => {
-    assert.equal(dataTime(transcript(NOW - H), NOW), NOW - H);
-    assert.equal(dataTime(transcript(NOW + H), NOW), NOW);
-    for (const path of [undefined, '', 42, join(scratch, 'no-transcript.jsonl'), join(transcript(NOW - H), 'x')]) {
-      assert.equal(dataTime(path, NOW), NOW, String(path));
-    }
-    const locked = transcript(NOW - H);
-    chmodSync(locked, 0); // stat only: a transcript that cannot be read still gives its mtime
-    assert.equal(dataTime(locked, NOW), NOW - H);
+  it("an idle session's fresh writes keep the age of its last reply: 600 s counts, 601 s is stale", () => {
+    const file = freshFile();
+    const idle = status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D), 'idle', transcript(NOW - 601));
+    for (const at of [NOW, NOW + 60, NOW + 120]) record(file, at, idle);
+    const out = assess(file, NOW + 120);
+    assert.deepEqual([out.ageSeconds, out.ageFrom, out.stale, out.summary], [721, 'reply', true, '5h 23.4% 7d 41% age 12m stale']);
+    assert.equal(assess(file, NOW - 1).stale, false);
+  });
+
+  it('a file from before D2 reads as refresh until a newer reply', () => {
+    const file = fileWith({ read_from: undefined, read_at: NOW - 5, five_hour: win(23.4, NOW + 2 * H, NOW - 5) });
+    assert.equal(assess(file, NOW).summary, '5h 23.4% 7d unknown (not reported) age 5s (refresh)');
+    record(file, NOW, status(win(23.4, NOW + 2 * H), null, 'aaaa1111', transcript(NOW - 10)));
+    assert.deepEqual([stored(file).read_at, stored(file).read_from], [NOW - 5, 'refresh']);
+    record(file, NOW, status(win(23.4, NOW + 2 * H), null, 'aaaa1111', transcript(NOW - 1)));
+    assert.deepEqual([stored(file).read_at, stored(file).read_from], [NOW - 1, 'reply']);
   });
 
   it('a stored window past its reset is dropped, and so is an input window past its reset', () => {
@@ -185,13 +214,77 @@ describe('recording a status line', () => {
       const file = freshFile();
       writeFileSync(file, text);
       record(file, NOW, status(win(5, NOW + H), null));
-      assert.deepEqual(stored(file).five_hour, win(5, NOW + H, NOW));
+      assert.deepEqual(stored(file).five_hour, win(5, NOW + H));
     }
   });
 
   it('throws without a file, so no default path is ever written by a test', () => {
     assert.throws(() => recordStatus(status(win(5, NOW + H), null), { nowS: NOW }), /path required/);
     assert.throws(() => assess(undefined, NOW), /path required/);
+  });
+});
+
+describe("a reading's data time (G30 D2)", () => {
+  it('dates a reading by its last real reply, not the file mtime', () => {
+    assert.equal(dataTime(transcriptOf([reply(NOW - 300)]), NOW), NOW - 300);
+  });
+
+  it('the last of several replies counts; a local command, metadata, a request blob or a synthetic reply after it does not', () => {
+    const path = transcriptOf([
+      reply(NOW - 300),
+      reply(NOW - 100),
+      JSON.stringify({ type: 'system', subtype: 'local_command', timestamp: iso(NOW - 5), content: 'assistant' }),
+      JSON.stringify({ type: 'user', timestamp: iso(NOW - 4), message: { role: 'user', content: 'x' } }),
+      META,
+      JSON.stringify({ type: 'api-request-blob', message: { model: 'claude-opus-5-5', messages: [{ role: 'assistant' }] } }),
+      reply(NOW - 2, '<synthetic>'),
+    ]);
+    assert.equal(dataTime(path, NOW), NOW - 100);
+  });
+
+  it('no transcript time: unknown (null), never now or a guess', () => {
+    const folder = join(scratch, 'a-folder');
+    mkdirSync(folder);
+    const noTime = JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5' } });
+    const at = (ts) => JSON.stringify({ type: 'assistant', timestamp: ts, message: { model: 'claude-opus-5-5' } });
+    const paths = [undefined, '', 42, join(scratch, 'no-transcript.jsonl'), join(transcript(NOW - H), 'x'), folder];
+    paths.push(transcriptOf([META, JSON.stringify({ type: 'user', timestamp: iso(NOW - 4) })]), transcriptOf([noTime]));
+    paths.push(transcriptOf([at('5')]), transcriptOf([at('2026-11-28T19:00:00.000+09:00')]), transcriptOf([at(NOW)]));
+    // A reply after now, after an older valid one: the newest decides, nothing further back.
+    paths.push(transcriptOf([reply(NOW - 60), reply(NOW + 60)]));
+    for (const path of paths) assert.equal(dataTime(path, NOW), null, String(path));
+  });
+
+  it('an unreadable transcript is unknown', { skip: process.getuid?.() === 0 }, () => {
+    const locked = transcript(NOW - H);
+    chmodSync(locked, 0);
+    assert.equal(dataTime(locked, NOW), null);
+  });
+
+  it('reads only the last 1 MiB: a reply before it is not found, one at its end is', () => {
+    const far = [reply(NOW - 500), filler(TAIL_BYTES + 10), META];
+    assert.equal(dataTime(transcriptOf(far), NOW), null);
+    assert.equal(dataTime(transcriptOf([...far, reply(NOW - 7)]), NOW), NOW - 7);
+  });
+
+  it('a tail that starts inside a line does not read that line', () => {
+    // The cut line parses on its own (leading spaces), so only dropping it gives null.
+    assert.equal(dataTime(transcriptOf([' '.repeat(2000) + reply(NOW - 50), filler(TAIL_BYTES - 1000)]), NOW), null);
+  });
+
+  it('a file under 1 MiB keeps its first line', () => {
+    assert.equal(dataTime(transcriptOf([reply(NOW - 50), filler(TAIL_BYTES - 1000)]), NOW), NOW - 50);
+  });
+
+  it('a reply starting exactly 1 MiB before the end is read', () => {
+    const line = reply(NOW - 50);
+    const path = transcriptOf([META, line, filler(TAIL_BYTES - line.length - 2)]);
+    assert.equal(statSync(path).size - readFileSync(path, 'utf8').indexOf(line), TAIL_BYTES);
+    assert.equal(dataTime(path, NOW), NOW - 50);
+  });
+
+  it('a half-written last line is skipped, not the end of the search', () => {
+    assert.equal(dataTime(transcriptOf([reply(NOW - 50), '{"type":"assistant","timestamp":"20'], ''), NOW), NOW - 50);
   });
 });
 
@@ -226,9 +319,18 @@ describe('reading the file', () => {
       fiveHour: { pct: 23.4, resetsAt: '2026-11-28T21:26:40.000Z' },
       sevenDay: { pct: 41, resetsAt: '2026-12-01T19:26:40.000Z' },
       ageSeconds: 120,
+      ageFrom: 'reply',
       stale: false,
       summary: '5h 23.4% 7d 41% age 2m',
     });
+  });
+
+  it('no transcript: the age and the summary say refresh', () => {
+    const file = freshFile();
+    record(file, NOW - 30, status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D)));
+    const out = assess(file, NOW);
+    assert.deepEqual([out.ageFrom, out.stale, out.summary], ['refresh', false, '5h 23.4% 7d 41% age 30s (refresh)']);
+    assert.match(describeUsage(file, NOW, 'UTC')[0], /, read 30 s ago, no reply time \(session aaaa1111\)$/);
   });
 
   it(`${STALE_AFTER_S} s is not stale, one more is, and the windows are still given`, () => {
@@ -266,18 +368,20 @@ describe('reading the file', () => {
       [fileWith({ read_at: 'soon', ...both }), 'unreadable file'],
     ];
     for (const [file, why] of cases) {
-      assert.deepEqual(assess(file, NOW), { fiveHour: null, sevenDay: null, ageSeconds: null, stale: true, summary: `unknown (${why}) stale` });
+      assert.deepEqual(assess(file, NOW), { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: `unknown (${why}) stale` });
     }
   });
 
   it('prints the path, the age and each window for the owner', () => {
     const file = fileWith({ read_at: NOW - 840, five_hour: win(97, NOW - 60), seven_day: both.seven_day });
     assert.deepEqual(describeUsage(file, NOW, 'UTC'), [
-      `${file.replace(scratch, '~')}, read 14 min ago (session aaaa1111): stale (no session has reported for 14 min)`,
+      `${file.replace(scratch, '~')}, last reply 14 min ago (session aaaa1111): stale (no reply for 14 min)`,
       '5-hour: unknown (reset at 19:25 passed)',
       'Weekly: 41% used, resets Tue 1 Dec 19:26',
     ]);
     assert.deepEqual(describeUsage(join(scratch, 'none.json'), NOW, 'UTC'), ['No usage file at ~/none.json: usage unknown (stale).']);
+    const refresh = fileWith({ read_from: 'refresh', read_at: NOW - 840, seven_day: both.seven_day });
+    assert.match(describeUsage(refresh, NOW, 'UTC')[0], /, read 14 min ago, no reply time \(session aaaa1111\): stale \(no session has reported for 14 min\)$/);
   });
 });
 
@@ -294,7 +398,7 @@ describe('the command', () => {
   it('--json prints the assessment; no file still exits 0', () => {
     const none = run('--json');
     assert.equal(none.status, 0);
-    assert.deepEqual(JSON.parse(none.stdout), { fiveHour: null, sevenDay: null, ageSeconds: null, stale: true, summary: 'unknown (no file) stale' });
+    assert.deepEqual(JSON.parse(none.stdout), { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (no file) stale' });
     const nowS = Math.floor(Date.now() / 1000);
     writeFileSync(process.env.CLAUDE_USAGE_FILE, JSON.stringify({ version: 1, read_at: nowS, five_hour: win(12, nowS + H) }));
     const out = JSON.parse(run('--json').stdout);

@@ -10,16 +10,22 @@
 // - Unknown stays unknown: a window missing, malformed, out of range (now < resets_at <= now + 2 x
 //   its length: room for clock lag; milliseconds fail) or past its reset is null, never 0. A
 //   percent over 100 is kept as given: it is over every threshold.
-// - `seen_at`, a reading's data time: its transcript's mtime (the session's last activity; stat
-//   only, never read or printed), at most now; now with no path or a failed stat. An idle
-//   session's status line resends its old values every minute.
+// - `seen_at`, a reading's data time (G30 D2): the `timestamp` of the session's last real reply
+//   in its transcript (the last `assistant` entry whose model is not `<synthetic>`, within the last
+//   TAIL_BYTES), at most now. Not the mtime: local commands and metadata move it with no new API
+//   response (W67 limit 1). Only the time is kept; nothing of the transcript is printed or stored.
+//   No reply time (no path, unreadable, no real reply, a bad or future time): `seen_at` is left
+//   out, so the reading counts as the oldest (W67 limit 2). An idle session's status line resends
+//   its old values every minute.
 // - The newer reading wins (W67): a reading replaces the stored one unless its `seen_at` is older
 //   (a stored `seen_at` missing or in the future is the oldest), within one window too, so a lower
 //   percent shows (a plan change or a server correction keeps the reset). Readings with resets at
 //   most SAME_RESET_S apart are one window: on an equal `seen_at` the higher percent is kept. A bad
 //   stored value lasts until the next live reading; an idle session cannot undo a busy one's.
 // - A window the input lacks keeps the stored one; a stored window past its reset is dropped; an
-//   input with no valid window writes nothing. `read_at` and `session_id` are the newest write's.
+//   input with no valid window writes nothing. `read_at` is the newest `seen_at` written (the
+//   write time if a written window has none), `read_from` its source (`reply` or `refresh`),
+//   `session_id` the session that dated it. The age counts from `read_at`.
 // - The write is atomic: a temp file in the same folder, then a rename.
 // - Stale: no file, an unreadable one, a read over 10 minutes old (spec) or in the future, or a
 //   stored window past its reset; the summary (the loop's log line) then ends in " stale" (spec
@@ -27,7 +33,7 @@
 // - Every time in the file is epoch seconds. The path is resolved at call time, never at import.
 
 import { randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,13 +70,44 @@ export function checkWindow(raw, spec, nowS) {
   return { window };
 }
 
-// A status line input's data time (`seen_at`, rules above), in seconds.
+export const TAIL_BYTES = 1024 * 1024;
+const REPLY_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/;
+
+// The time of the transcript's last real reply in seconds (`seen_at`, rules above), or null. The
+// open never blocks (a FIFO path), and only a regular file is read.
 export function dataTime(transcriptPath, nowS) {
-  if (typeof transcriptPath !== 'string' || transcriptPath === '') return nowS;
+  if (typeof transcriptPath !== 'string' || transcriptPath === '') return null;
+  let fd;
   try {
-    return Math.min(nowS, statSync(transcriptPath).mtimeMs / 1000);
+    fd = openSync(transcriptPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const file = fstatSync(fd);
+    if (!file.isFile()) return null;
+    const { size } = file;
+    // One byte back, so a line starting exactly TAIL_BYTES before the end is seen whole.
+    const start = Math.max(0, size - TAIL_BYTES - 1);
+    const buf = Buffer.alloc(size - start);
+    const got = readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.subarray(0, got).toString('utf8').split('\n');
+    if (start > 0) lines.shift(); // cut by the tail, or empty
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!lines[i].includes('"assistant"')) continue;
+      let entry;
+      try {
+        entry = JSON.parse(lines[i]);
+      } catch {
+        continue; // a half-written line is skipped, not the end of the search
+      }
+      const model = entry?.message?.model;
+      if (entry?.type !== 'assistant' || typeof model !== 'string' || model === '<synthetic>') continue;
+      // The newest real reply decides; a bad or future time is unknown, never a guess.
+      const at = REPLY_TIME.test(entry.timestamp) ? Date.parse(entry.timestamp) / 1000 : NaN;
+      return Number.isFinite(at) && at <= nowS ? at : null;
+    }
+    return null;
   } catch {
-    return nowS;
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -129,19 +166,34 @@ export function recordStatus(input, { file, nowS, timeZone }) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { line: 'usage ?', saved: false };
   if (input.rate_limits == null) return { line: 'usage: not reported yet', saved: false };
   const limits = typeof input.rate_limits === 'object' ? input.rate_limits : {};
-  const seenS = Math.floor(dataTime(input.transcript_path, nowS));
+  const replyAt = dataTime(input.transcript_path, nowS);
+  const seenS = replyAt === null ? null : Math.floor(replyAt);
   const incoming = {};
   for (const spec of WINDOWS) {
     const window = checkWindow(limits[spec.key], spec, nowS).window;
-    incoming[spec.key] = window ? { ...window, seen_at: seenS } : null;
+    const plain = window && { used_percentage: window.used_percentage, resets_at: window.resets_at };
+    incoming[spec.key] = plain ? { ...plain, ...(seenS !== null && { seen_at: seenS }) } : null;
   }
   if (WINDOWS.every((spec) => !incoming[spec.key])) return { line: statusText(incoming, nowS, timeZone), saved: false };
   const stored = readUsage(file).data ?? {};
-  const id = input.session_id;
-  const record = { version: VERSION, read_at: Math.floor(nowS), session_id: typeof id === 'string' && SESSION_ID.test(id) ? id : null };
+  const plainId = (id) => (typeof id === 'string' && SESSION_ID.test(id) ? id : null);
+  const record = { version: VERSION };
   for (const spec of WINDOWS) {
     const merged = mergeWindow(checkWindow(stored[spec.key], spec, nowS).window ?? null, incoming[spec.key]);
     if (merged) record[spec.key] = merged;
+  }
+  const times = WINDOWS.filter((spec) => record[spec.key]).map((spec) => record[spec.key].seen_at);
+  if (!times.every(isNumber)) {
+    // An undated window was written: its age is unknown, so the write time, flagged (today's rule).
+    Object.assign(record, { read_at: Math.floor(nowS), read_from: 'refresh', session_id: plainId(input.session_id) });
+  } else {
+    const readAt = Math.max(...times);
+    const fromStored = readAt === stored.read_at && stored.read_from === 'reply';
+    const own = readAt === seenS;
+    record.read_at = readAt;
+    record.read_from = own || fromStored ? 'reply' : 'refresh';
+    // The session that dated it, never one session's reply time with another's id.
+    record.session_id = own ? plainId(input.session_id) : plainId(stored.session_id);
   }
   try {
     writeAtomic(file, `${JSON.stringify(record)}\n`);
@@ -161,23 +213,26 @@ function inspect(file, nowS) {
   const read = readUsage(file);
   if (!read.data) return { why: read.why };
   const age = Math.floor(nowS - read.data.read_at);
+  // A file without `read_from` (from before D2) is `refresh`.
+  const from = read.data.read_from === 'reply' ? 'reply' : 'refresh';
   const checks = WINDOWS.map((spec) => ({ spec, ...checkWindow(read.data[spec.key], spec, nowS) }));
   const stale = age > STALE_AFTER_S || age < 0 || checks.some((c) => c.why === 'reset passed');
-  return { data: read.data, age, checks, stale };
+  return { data: read.data, age, from, checks, stale };
 }
 
-// The machine form for /build: {fiveHour, sevenDay, ageSeconds, stale, summary}.
+// The machine form for /build: {fiveHour, sevenDay, ageSeconds, ageFrom, stale, summary}.
 export function assess(file, nowS) {
   const seen = inspect(file, nowS);
-  const result = { fiveHour: null, sevenDay: null, ageSeconds: null, stale: true, summary: `unknown (${seen.why})` };
+  const result = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: `unknown (${seen.why})` };
   if (seen.data) {
     for (const { spec, window } of seen.checks) {
       if (window) result[spec.name] = { pct: window.used_percentage, resetsAt: new Date(window.resets_at * 1000).toISOString() };
     }
     result.ageSeconds = seen.age;
+    result.ageFrom = seen.from;
     result.stale = seen.stale;
     const parts = seen.checks.map(({ spec, window, why }) => `${spec.short} ${window ? `${window.used_percentage}%` : `unknown (${why})`}`);
-    result.summary = `${parts.join(' ')} age ${shortAge(seen.age)}`;
+    result.summary = `${parts.join(' ')} age ${shortAge(seen.age)}${seen.from === 'refresh' ? ' (refresh)' : ''}`;
   }
   if (result.stale) result.summary += ' stale';
   return result;
@@ -189,11 +244,12 @@ export function describeUsage(file, nowS, timeZone) {
   const seen = inspect(file, nowS);
   if (seen.why === 'no file') return [`No usage file at ${shown}: usage unknown (stale).`];
   if (!seen.data) return [`${shown} is unreadable: usage unknown (stale).`];
-  const { age, checks, stale } = seen;
+  const { age, from, checks, stale } = seen;
   const id = typeof seen.data.session_id === 'string' && SESSION_ID.test(seen.data.session_id) ? seen.data.session_id : null;
-  let head = `${shown}, read ${age < 0 ? 'in the future' : `${longAge(age)} ago`}${id ? ` (session ${id.slice(0, 8)})` : ''}`;
+  const when = age < 0 ? 'in the future' : `${longAge(age)} ago`;
+  let head = `${shown}, ${from === 'reply' ? `last reply ${when}` : `read ${when}, no reply time`}${id ? ` (session ${id.slice(0, 8)})` : ''}`;
   if (age < 0) head += ': stale (read time in the future)';
-  else if (age > STALE_AFTER_S) head += `: stale (no session has reported for ${longAge(age)})`;
+  else if (age > STALE_AFTER_S) head += `: stale (${from === 'reply' ? 'no reply' : 'no session has reported'} for ${longAge(age)})`;
   else if (stale) head += ': stale (a reset has passed)';
   const lines = [head];
   for (const { spec, window, why, resetsAt } of checks) {
@@ -218,7 +274,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
   } catch (err) {
     // The message goes to stderr only: the summary is log text and never holds the word "limit".
     console.error(String(err?.message ?? err));
-    const unknown = { fiveHour: null, sevenDay: null, ageSeconds: null, stale: true, summary: 'unknown (error) stale' };
+    const unknown = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (error) stale' };
     console.log(json ? JSON.stringify(unknown) : 'usage unknown (error)');
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -60,19 +60,28 @@ describe('the status line command', () => {
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).five_hour.used_percentage, 23.4);
   });
 
-  it('dates the reading by its transcript; no path or a failed stat gives now; exit 0', () => {
+  it("dates the reading by its transcript's last reply; none leaves it undated, flagged; exit 0", () => {
     const reset = nowS() + 2 * H;
+    const replyAt = reset - 4 * H;
     const old = join(scratch, 'old.jsonl');
-    writeFileSync(old, '{}\n');
-    utimesSync(old, reset - 4 * H, reset - 4 * H);
-    for (const [path, seenAt] of [[old, reset - 4 * H], [join(scratch, 'missing.jsonl'), null], [42, null]]) {
-      const [file, before] = [freshFile(), nowS()];
+    const reply = { type: 'assistant', timestamp: new Date(replyAt * 1000).toISOString(), message: { model: 'claude-opus-5-5' } };
+    writeFileSync(old, `${JSON.stringify(reply)}\n{"type":"summary"}\n`);
+    for (const [path, seenAt, from] of [[old, replyAt, 'reply'], [join(scratch, 'missing.jsonl'), undefined, 'refresh'], [42, undefined, 'refresh']]) {
+      const file = freshFile();
       const result = run(input(23.4, reset, 'aaaa1111', path), file);
       assert.equal(result.status, 0);
       assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41%\n$/);
-      const seen = JSON.parse(readFileSync(file, 'utf8')).five_hour.seen_at;
-      assert.ok(seenAt === null ? seen >= before && seen <= nowS() : seen === seenAt, `${path}: ${seen}`);
+      const saved = JSON.parse(readFileSync(file, 'utf8'));
+      assert.deepEqual([saved.five_hour.seen_at, saved.read_from], [seenAt, from], String(path));
     }
+  });
+
+  it('a FIFO transcript path: a line within 3 s, exit 0', { skip: spawnSync('mkfifo', ['--help']).error !== undefined }, () => {
+    const fifo = join(scratch, 'fifo.jsonl');
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+    const result = spawnSync(process.execPath, [SCRIPT], { input: input(23.4, nowS() + 2 * H, 'aaaa1111', fifo), encoding: 'utf8', timeout: 3000, env: { ...process.env, CLAUDE_USAGE_FILE: freshFile() } });
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /^5h 23% /);
   });
 
   it('bad input: exit 0, a short line, no file', () => {
