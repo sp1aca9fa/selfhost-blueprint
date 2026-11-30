@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { HANDOFF, STAND_INS, parseStatus } from './stop-gate.mjs';
+import { HANDOFF, parseStatus } from './stop-gate.mjs';
 
 // Every repo is a throwaway under $TMPDIR; git reads no user or system config (HOME is the scratch
 // folder), so the owner's real repos and settings are never touched.
@@ -13,6 +13,8 @@ const scratch = mkdtempSync(join(tmpdir(), 'stop-gate-test-'));
 Object.assign(process.env, { HOME: scratch, GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: join(scratch, 'xdg') });
 delete process.env.STOP_GATE_HANDOFF;
 delete process.env.STOP_GATE_NESTED;
+// Set when the tests run inside a Claude Code session; each case passes its own where it needs one.
+delete process.env.CLAUDE_PROJECT_DIR;
 const children = new Set();
 after(() => {
   for (const child of children) child.kill('SIGKILL');
@@ -40,10 +42,13 @@ const write = (p, text, t) => {
   writeFileSync(p, text);
   if (t !== undefined) setTime(p, t);
 };
+// HEAD's reflog dates every HEAD move; a test dates it like the move it stands for.
+const ageHead = (dir, t) => setTime(resolve(dir, git(dir, ['rev-parse', '--git-path', 'logs/HEAD']).trim()), t);
 const commit = (dir, msg, t) => {
   const date = `@${t} +0000`;
   git(dir, ['add', '-A']);
   git(dir, ['commit', '-q', '--allow-empty', '-m', msg], { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+  ageHead(dir, t);
 };
 
 // A repo like a set-up project: .agent-runs/ git-ignored, one commit before the hand-off, a hand-off
@@ -65,6 +70,14 @@ const run = (input, env = {}) => {
   const text = typeof input === 'string' ? input : JSON.stringify(input);
   const r = spawnSync(process.execPath, [SCRIPT], { input: text, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 10000 });
   return { code: r.status, out: r.stdout, err: r.stderr };
+};
+const nestedRepo = (dir, name = 'private') => {
+  const nested = join(dir, name);
+  mkdirSync(nested, { recursive: true });
+  git(nested, ['init', '-q', '-b', 'main']);
+  write(join(nested, 'items.md'), 'i\n', T_OLD);
+  commit(nested, 'p', T_OLD);
+  return nested;
 };
 const stop = (cwd, extra = {}) => ({ session_id: 's1', transcript_path: join(scratch, 't.jsonl'), cwd, stop_hook_active: false, ...extra });
 // A plain allow has no error on stderr: a rule let the stop through, not the error fallback.
@@ -125,6 +138,13 @@ describe('lets the stop through', () => {
     }
     allows(run(stop(dir)));
   });
+  it('empty untracked files anywhere (the stand-ins under .claude/, a new empty file)', () => {
+    const dir = project();
+    for (const name of ['.claude/agents', '.claude/commands', '.claude/settings.json', 'sub/.zshrc', 'sub/empty.txt']) {
+      write(join(dir, name), '', T_NEW);
+    }
+    allows(run(stop(dir)));
+  });
   it('stop_hook_active: never refuses twice in a row, whatever changed', () => {
     const dir = project();
     write(join(dir, 'a.txt'), 'changed\n', T_NEW);
@@ -166,7 +186,8 @@ describe('refuses once, with the /wrap reason', () => {
     const reason = refuses(run(stop(dir)));
     assert.match(reason, /sub\/b\.txt/);
     assert.match(reason, /\/wrap steps 1-5/);
-    assert.match(reason, /only\s+\/wrap steps 3-4/);
+    assert.match(reason, /only\s+\/wrap step 3 \(list the agents\) and step 5 \(rewrite the hand-off\)/);
+    assert.match(reason, /did not make \(another session, the owner\): name them in the hand-off; do not commit them\./);
     assert.match(reason, /agents running, waiting on the owner/);
     assert.match(reason, /Then stop\./);
     assert.match(reason, /\.agent-runs\/handoff\.md/);
@@ -200,20 +221,50 @@ describe('refuses once, with the /wrap reason', () => {
     const dir = project();
     write(join(dir, 'c.txt'), 'c\n', T_OLD + 10);
     commit(dir, 'later', T_NEW);
-    assert.match(refuses(run(stop(dir))), /commit [0-9a-f]+/);
+    assert.match(refuses(run(stop(dir))), /HEAD moved/);
   });
-  it('a commit in the same second as the hand-off counts as newer', () => {
+  it('a fast-forward to a branch committed before the hand-off, with a clean tree', () => {
     const dir = project();
-    commit(dir, 'same second', T_HANDOFF);
-    refuses(run(stop(dir)));
+    git(dir, ['checkout', '-q', '-b', 'feat']);
+    write(join(dir, 'f.txt'), 'f\n', T_OLD + 5);
+    commit(dir, 'feat', T_OLD + 5);
+    git(dir, ['checkout', '-q', 'main']);
+    ageHead(dir, T_OLD + 6);
+    allows(run(stop(dir)));
+    git(dir, ['merge', '-q', '--ff-only', 'feat']);
+    assert.match(refuses(run(stop(dir))), /HEAD moved/);
   });
-  it('a stand-in name that is not empty, or not at the repo root, is a real change', () => {
+  it('a reset --hard back to an older commit, with a clean tree', () => {
+    const dir = project();
+    write(join(dir, 'c.txt'), 'c\n', T_OLD + 5);
+    commit(dir, 'second', T_OLD + 5);
+    allows(run(stop(dir)));
+    git(dir, ['reset', '-q', '--hard', 'HEAD~1']);
+    setTime(dir, T_OLD + 5); // the deleted c.txt dates by its folder: only HEAD's move is left to see
+    assert.match(refuses(run(stop(dir))), /HEAD moved/);
+  });
+  it('without a reflog, the HEAD commit time decides', () => {
+    const dir = project();
+    git(dir, ['config', 'core.logAllRefUpdates', 'false']);
+    rmSync(join(dir, '.git', 'logs'), { recursive: true });
+    allows(run(stop(dir)));
+    write(join(dir, 'c.txt'), 'c\n', T_OLD + 5);
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'later'], { GIT_AUTHOR_DATE: `@${T_NEW} +0000`, GIT_COMMITTER_DATE: `@${T_NEW} +0000` });
+    assert.match(refuses(run(stop(dir))), /HEAD moved/);
+  });
+  it('a stand-in name that is not empty is a real change', () => {
     const dir = project();
     write(join(dir, '.profile'), 'export X=1\n', T_NEW);
     assert.match(refuses(run(stop(dir))), /\.profile/);
     const dir2 = project();
-    write(join(dir2, 'sub', '.zshrc'), '', T_NEW);
-    assert.match(refuses(run(stop(dir2))), /sub\/\.zshrc/);
+    write(join(dir2, '.claude', 'agents'), 'x\n', T_NEW);
+    assert.match(refuses(run(stop(dir2))), /\.claude\/agents/);
+  });
+  it('a tracked file emptied after the hand-off is a real change', () => {
+    const dir = project();
+    write(join(dir, 'a.txt'), '', T_NEW);
+    assert.match(refuses(run(stop(dir))), /a\.txt/);
   });
   it('a tracked stand-in name that changes is a real change', () => {
     const dir = project();
@@ -245,7 +296,7 @@ describe('refuses once, with the /wrap reason', () => {
     git(priv, ['init', '-q', '-b', 'main']);
     write(join(priv, 'items.md'), 'i\n', T_OLD);
     commit(priv, 'p', T_NEW);
-    assert.match(refuses(run(stop(dir))), /commit [0-9a-f]+ in private\//);
+    assert.match(refuses(run(stop(dir))), /HEAD moved in private\//);
   });
   it('a nested repo named in STOP_GATE_NESTED', () => {
     const dir = project();
@@ -262,10 +313,35 @@ describe('refuses once, with the /wrap reason', () => {
     const lib = project({ handoff: false });
     const dir = project();
     git(dir, ['submodule', 'add', '-q', lib, 'lib']);
+    ageHead(join(dir, 'lib'), T_OLD);
     commit(dir, 'submodule', T_OLD + 1);
     allows(run(stop(dir)));
     write(join(dir, 'lib', 'a.txt'), 'changed\n', T_NEW);
     assert.match(refuses(run(stop(dir))), /lib\/a\.txt/);
+  });
+  it('cwd inside the nested private/ repo: the outer project decides', () => {
+    const dir = project();
+    const priv = nestedRepo(dir);
+    allows(run(stop(priv)));
+    write(join(dir, 'a.txt'), 'changed\n', T_NEW);
+    assert.match(refuses(run(stop(join(priv)))), /a\.txt/);
+  });
+  it('cwd inside a submodule: the superproject decides', () => {
+    const lib = project({ handoff: false });
+    const dir = project();
+    git(dir, ['submodule', 'add', '-q', lib, 'lib']);
+    ageHead(join(dir, 'lib'), T_OLD);
+    commit(dir, 'submodule', T_OLD + 1);
+    allows(run(stop(join(dir, 'lib'))));
+    write(join(dir, 'sub', 'b.txt'), 'changed\n', T_NEW);
+    assert.match(refuses(run(stop(join(dir, 'lib')))), /sub\/b\.txt/);
+  });
+  it('CLAUDE_PROJECT_DIR decides over cwd', () => {
+    const dir = project();
+    const other = project();
+    write(join(dir, 'a.txt'), 'changed\n', T_NEW);
+    assert.match(refuses(run(stop(other), { CLAUDE_PROJECT_DIR: dir })), /a\.txt/);
+    allows(run(stop(dir), { CLAUDE_PROJECT_DIR: other }));
   });
   it('lists at most three changes and counts the rest', () => {
     const dir = project();
@@ -343,7 +419,8 @@ describe('parts', () => {
     ]);
     assert.deepEqual(parseStatus(''), []);
   });
-  it('the stand-in list covers every file W64 names', () => {
-    for (const n of ['.bash_profile', '.gitmodules', '.profile', '.ripgreprc', '.zprofile', '.zshrc']) assert.ok(STAND_INS.has(n), n);
+  it('the blueprint ignores every sandbox stand-in W64 names', () => {
+    const ignore = readFileSync(fileURLToPath(new URL('../.gitignore', import.meta.url)), 'utf8').split('\n');
+    for (const n of ['.bash_profile', '.gitmodules', '.profile', '.ripgreprc', '.zprofile', '.zshrc']) assert.ok(ignore.includes(`/${n}`), n);
   });
 });

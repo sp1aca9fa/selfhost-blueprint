@@ -110,12 +110,16 @@ a terminal status line write it, so `claude -p` runs and other surfaces leave it
 The global rules ask Claude to run `/wrap`'s steps unasked when a piece of work is finished, and to
 skip them for answers that changed nothing. `tools/stop-gate.mjs`, a Claude Code Stop hook, enforces
 that from facts rather than judgment (W64). Each time Claude ends a turn it checks whether anything
-changed since the hand-off (`.agent-runs/handoff.md`) was last written: a regular file in
-`git status` of the session's repo, its nested `private/` repo or a submodule newer than the
-hand-off, or a commit at HEAD not older than it. Git-ignored paths, the hand-off itself and the
-sandbox's empty stand-in files at a repo root never count. If something changed it refuses the stop
-once, telling Claude to run `/wrap` steps 1-5 (task finished) or only steps 3-4 (work in progress),
-then stop; the rewritten hand-off makes the next stop pass. It never refuses twice in a row, and lets
+changed since the hand-off (`.agent-runs/handoff.md`) was last written, in the session's project
+(the repo of `CLAUDE_PROJECT_DIR`; else of the shell's folder, climbing out of a submodule or a
+nested `private/`): a regular file in `git status` of that repo, its nested `private/` repo or a
+submodule newer than the hand-off, or HEAD moved after it (commit, merge, pull, reset: the date of
+HEAD's reflog). Git-ignored paths, the hand-off itself and untracked files that are empty or not
+regular (the sandbox's stand-ins) never count. If something changed it refuses the stop once,
+telling Claude to run `/wrap` steps 1-5 (task finished: commit, then the hand-off naming the
+commits) or only steps 3 and 5 (work in progress: agents, hand-off), to name changes it did not make
+in the hand-off without committing them, then stop; the rewritten hand-off makes the next stop
+pass. It never refuses twice in a row, and lets
 the stop through on any error, after about 2 s, outside a git repo, and in a repo whose hand-off path
 is not git-ignored (not set up for hand-offs). What it cannot see (an idea or decision raised in chat
 with no file change) stays with the rule. A project whose rules name another hand-off path sets

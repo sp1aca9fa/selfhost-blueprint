@@ -367,7 +367,7 @@ dropped. `log.md` gets `usage: ` and the output's `summary` at the task's first 
 action changes, never the word "limit" (stops are counted by it).
 
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
-git-ignored) in place, with the fields `/wrap` steps 3 and 4 name (the agents running with id,
+git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents running with id,
 task, spec path and the files each may edit), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
 On resume after a compaction or in a new session it reads that file and compares it with

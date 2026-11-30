@@ -13,22 +13,27 @@
 //   refuses at most once in a row and can never loop.
 // - Any error, bad input, git missing or slow, or the time budget (BUDGET_MS, no network) used up:
 //   allow. A broken gate must never trap a session.
-// - cwd not in a git repo: allow.
+// - The project root: the repo of CLAUDE_PROJECT_DIR (the folder the session started in), else of
+//   cwd. Claude's shell can sit inside a nested repo or a submodule (cd carries across commands),
+//   so without CLAUDE_PROJECT_DIR the root climbs to the superproject of a submodule, and from a
+//   repo named in NESTED (the blueprint's or Saku's `private/`) to the repo around it.
+//   Not in a git repo: allow.
 // - Otherwise refuse when something changed since the hand-off was last written (its mtime):
-//   * a path in `git status` (tracked or untracked) of the repo of cwd, of each nested repo the
-//     project names (NESTED: the blueprint's and Saku's `private/`, a separate repo the outer one
-//     ignores) and of each git submodule, whose mtime is newer than the hand-off. Only regular
-//     files and symlinks count (a nested repo, a submodule folder or a device is not a change in
-//     itself); a deleted file counts by its folder's mtime. Git-ignored paths never show in git
-//     status; the hand-off itself never counts; the sandbox's stand-in files at a repo root
-//     (STAND_INS: untracked, empty or not a regular file) never count.
-//   * a commit at HEAD (of the repo or a nested repo) not older than the hand-off. Commit times
-//     have whole seconds, so a commit in the same second as the hand-off counts as newer: the cost
-//     is one extra refusal, never a missed hand-off update. The global rules already ask for a
-//     hand-off update after each commit.
-// - Hand-off missing: any status path counts as changed (no commit check: there is no time to
+//   * a path in `git status` (tracked or untracked) of the root repo, of each nested repo the
+//     project names (NESTED, a separate repo the outer one ignores) and of each git submodule,
+//     whose mtime is newer than the hand-off. Only regular files and symlinks count (a nested
+//     repo, a submodule folder or a device is not a change in itself); a deleted file counts by
+//     its folder's mtime. Git-ignored paths never show in git status; the hand-off itself never
+//     counts. An untracked entry that is empty or not a regular file never counts, anywhere: the
+//     sandbox's stand-ins (at a repo root: .bashrc, .profile, .zshrc...; under .claude/: agents,
+//     commands, settings.json...) are like that, so is a new empty file, which holds no work.
+//   * HEAD moved in one of those repos after the hand-off (a commit, merge, pull, reset, checkout):
+//     the mtime of HEAD's reflog (`git rev-parse --git-path logs/HEAD`), which every such move
+//     appends to; a fast-forward to an older commit or a reset back has no newer commit time.
+//     Without a reflog (core.logAllRefUpdates off), the HEAD commit's time instead.
+// - Hand-off missing: any status path counts as changed (no HEAD check: there is no time to
 //   compare with). But a repo whose hand-off path is not git-ignored is not set up for hand-offs
-//   (/wrap step 4 would not create it there), so it is never gated: allow.
+//   (/wrap step 5 would not create it there), so it is never gated: allow.
 // A hand-off written after the last change makes the next stop pass: that is the intended path.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
@@ -42,12 +47,6 @@ export const HANDOFF = '.agent-runs/handoff.md';
 // Nested repos the projects name, relative to the repo root; checked only where one exists.
 // STOP_GATE_NESTED (comma-separated; empty for none) replaces the list.
 export const NESTED = ['private'];
-// Files the Claude Code sandbox mounts at a repo root (W52, W64). Outside the sandbox they show as
-// empty untracked files; they are also in the blueprint's .gitignore.
-export const STAND_INS = new Set([
-  '.bash_profile', '.bashrc', '.gitconfig', '.gitmodules', '.idea', '.mcp.json', '.profile',
-  '.ripgreprc', '.vscode', '.zprofile', '.zshrc',
-]);
 // The whole run stays under about 2 s (W64); every git call gets only what is left of it.
 export const BUDGET_MS = 1800;
 const EXAMPLES = 3;
@@ -100,7 +99,8 @@ function changeTime(repo, { xy, path }, handoffAbs) {
   // hang on that comparison.
   if (resolve(abs) === handoffAbs) return null;
   const st = lstatOrNull(abs);
-  if (st && xy === '??' && !path.includes('/') && STAND_INS.has(path) && (!st.isFile() || st.size === 0)) return null;
+  // Untracked and empty or not a regular file: a sandbox stand-in, or an empty file (no work).
+  if (st && xy === '??' && (!st.isFile() || st.size === 0)) return null;
   if (st) return st.isFile() || st.isSymbolicLink() ? st.mtimeMs : null;
   // Deleted: removing a file updates its folder's mtime; walk up to the nearest folder still there.
   let dir = dirname(abs);
@@ -112,11 +112,12 @@ function changeTime(repo, { xy, path }, handoffAbs) {
   }
 }
 
+const nestedNames = (env) => (env.STOP_GATE_NESTED === undefined
+  ? NESTED
+  : env.STOP_GATE_NESTED.split(',').map((s) => s.trim()).filter(Boolean));
+
 function nestedRepos(top, git, env) {
-  const names = env.STOP_GATE_NESTED === undefined
-    ? NESTED
-    : env.STOP_GATE_NESTED.split(',').map((s) => s.trim()).filter(Boolean);
-  const found = names.map((n) => join(top, n));
+  const found = nestedNames(env).map((n) => join(top, n));
   const modules = join(top, '.gitmodules');
   const st = lstatOrNull(modules);
   if (st && st.isFile() && st.size > 0) {
@@ -131,15 +132,50 @@ function nestedRepos(top, git, env) {
   return [...new Set(found)].filter((d) => existsSync(join(d, '.git')));
 }
 
+// The repo whose hand-off decides (see the rules above), or null outside a git repo.
+function projectRoot(cwd, git, env) {
+  const toplevel = (dir) => {
+    const r = git(dir, ['rev-parse', '--show-toplevel']);
+    return r.status === 0 && r.stdout.trim() ? resolve(r.stdout.trim()) : null;
+  };
+  if (env.CLAUDE_PROJECT_DIR) return toplevel(env.CLAUDE_PROJECT_DIR);
+  let top = toplevel(cwd);
+  if (top === null) return null;
+  // A submodule inside a submodule: climb a few levels at most.
+  for (let i = 0; i < 5; i += 1) {
+    const up = git(top, ['rev-parse', '--show-superproject-working-tree']);
+    const sup = up.status === 0 ? up.stdout.trim() : '';
+    if (!sup) break;
+    top = resolve(sup);
+  }
+  for (const n of nestedNames(env)) {
+    const tail = `${sep}${n.split('/').join(sep)}`;
+    if (!top.endsWith(tail)) continue;
+    const outer = toplevel(top.slice(0, -tail.length) || sep);
+    if (outer !== null) return outer;
+  }
+  return top;
+}
+
+// When HEAD last moved in a repo (ms), or null for a repo with no commit yet.
+function headMoved(repo, git) {
+  const p = git(repo, ['rev-parse', '--git-path', 'logs/HEAD']);
+  if (p.status === 0 && p.stdout.trim()) {
+    const st = lstatOrNull(resolve(repo, p.stdout.trim()));
+    if (st) return st.mtimeMs;
+  }
+  const log = git(repo, ['log', '-1', '--format=%ct']);
+  return log.status === 0 && log.stdout.trim() ? Number(log.stdout.trim()) * 1000 : null;
+}
+
 // The verdict for one Stop event: { block: false, why } or { block: true, reason, changes }.
 export function decide(input, { env = process.env, deadline = Date.now() + BUDGET_MS } = {}) {
   if (input === null || typeof input !== 'object') throw new Error('hook input is not a JSON object');
   if (input.stop_hook_active) return { block: false, why: 'stop_hook_active: already refused once' };
   const git = makeGit(deadline);
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-  const topR = git(cwd, ['rev-parse', '--show-toplevel']);
-  if (topR.status !== 0) return { block: false, why: 'not in a git repo' };
-  const top = resolve(topR.stdout.trim());
+  const top = projectRoot(cwd, git, env);
+  if (top === null) return { block: false, why: 'not in a git repo' };
 
   const handoffRel = env.STOP_GATE_HANDOFF || HANDOFF;
   const handoffAbs = resolve(isAbsolute(handoffRel) ? handoffRel : join(top, handoffRel));
@@ -168,14 +204,10 @@ export function decide(input, { env = process.env, deadline = Date.now() + BUDGE
       if (t !== null && (handoffMs === null || t > handoffMs)) changes.push(label(entry.path));
     }
     if (handoffMs !== null) {
-      const log = git(repo, ['log', '-1', '--format=%ct %h']);
-      // A repo with no commit yet exits non-zero: nothing to compare.
-      if (log.status === 0 && log.stdout.trim()) {
-        const [ct, hash] = log.stdout.trim().split(' ');
-        if (Number(ct) >= Math.floor(handoffMs / 1000)) {
-          const where = relative(top, repo).split(sep).join('/');
-          changes.push(`commit ${hash}${where ? ` in ${where}/` : ''}`);
-        }
+      const moved = headMoved(repo, git);
+      if (moved !== null && moved > handoffMs) {
+        const where = relative(top, repo).split(sep).join('/');
+        changes.push(`HEAD moved${where ? ` in ${where}/` : ''}`);
       }
     }
   }
@@ -184,12 +216,13 @@ export function decide(input, { env = process.env, deadline = Date.now() + BUDGE
   const shown = changes.slice(0, EXAMPLES).join(', ') + (changes.length > EXAMPLES ? ` and ${changes.length - EXAMPLES} more` : '');
   const handoffShown = relative(top, handoffAbs).split(sep).join('/');
   const reason = [
-    `Stop gate (W64): files or commits changed since the hand-off (${handoffShown}) was last written`,
+    `Stop gate (W64): files or HEAD changed since the hand-off (${handoffShown}) was last written`,
     `${handoffMs === null ? ' (there is none yet)' : ''}: ${shown}.`,
     ' The auto-wrap rule applies (global rules: run /wrap\'s steps unasked when a piece of work is finished).',
     ' If the task is finished, run /wrap steps 1-5 now and fold its report into your final reply.',
     ' If work is still in progress (agents running, waiting on the owner or on a usage reset), do only',
-    ' /wrap steps 3-4 (list the agents, rewrite the hand-off). Then stop.',
+    ' /wrap step 3 (list the agents) and step 5 (rewrite the hand-off). Then stop.',
+    ' Changes this session did not make (another session, the owner): name them in the hand-off; do not commit them.',
   ].join('');
   return { block: true, reason, changes };
 }

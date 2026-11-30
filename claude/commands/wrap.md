@@ -18,15 +18,15 @@ Work through these in order, quietly; fix gaps instead of listing them.
    project's rules or Claude's memory (check for an existing entry first; update, do not duplicate).
 3. Agents. List every agent still running (id, task, spec path, files it may edit). Do not wait for
    them; the hand-off says what to check.
-4. Hand-off. Rewrite the project's hand-off file (`.agent-runs/handoff.md` unless the project's rules
+4. Commit. Commit finished work that the project's rules allow Claude to commit, with the normal
+   message rules. Leave unfinished work uncommitted and named in the hand-off. Never push.
+5. Hand-off. Rewrite the project's hand-off file (`.agent-runs/handoff.md` unless the project's rules
    name another; git-ignored) in place, short, as current state: the owner's request and chat
-   instructions the work still depends on; the plan with each step's state (done with its commit,
-   in progress, next); decisions taken and why; agents from step 3; uncommitted changes and what
-   they are; what to check first on resume. Nothing in progress: write only
+   instructions the work still depends on; the plan with each step's state (done with its commit
+   from step 4, in progress, next); decisions taken and why; agents from step 3; uncommitted
+   changes and what they are; what to check first on resume. Nothing in progress: write only
    "No work in progress (<date>)". If the hand-off path is not git-ignored, say so in the report
    instead of creating it in a tracked place.
-5. Commit. Commit finished work that the project's rules allow Claude to commit, with the normal
-   message rules. Leave unfinished work uncommitted and named in the hand-off. Never push.
 6. Report, short: what was filed where (one line each), the hand-off state, and the push commands
    for each repo with unpushed commits (for the blueprint, both repos). End with the line the
    global rules require about new actions.

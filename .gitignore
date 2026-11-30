@@ -2,7 +2,7 @@
 /private/
 # Run folders and the session hand-off (global rules: never committed).
 /.agent-runs/
-# Stand-ins the sandbox puts at the repo root (W52, W64; tools/stop-gate.mjs STAND_INS). Ignoring
+# Stand-ins the sandbox puts at the repo root (W52, W64; tools/stop-gate.mjs also skips them). Ignoring
 # affects only untracked files, so a real tracked .gitmodules would still count.
 /.bash_profile
 /.bashrc
