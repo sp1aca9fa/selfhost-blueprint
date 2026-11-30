@@ -5,14 +5,17 @@ One set of agents for every project built on this blueprint, linked into `~/.cla
 `docs/agents.md` (template: `../templates/docs/agents.md`), that tells the agents what the app is,
 what can go wrong, where its rules are, and which model and effort each role uses there.
 
-The links point into the base: `<main checkout>-base`, a read-only worktree detached at `main` as
-pushed to origin, so a branch, a local commit or an uncommitted edit in the main checkout is never
-live. `install.sh --check` shows the links and the base's state. Only the owner moves the base, in
-their own shell, at the end of the push step: `"<main checkout>-base/claude/install.sh" --advance`,
-or `--reseat` after an amend or rebase (`--reseat --repair` for an edited base; it saves the changed
-files first). A move that changes `install.sh` prints the change and waits for `--installer-read`.
-Undo: point `~/.claude/agents` and `commands` back here with `ln -sfn`, then `chmod -R u+w <base> &&
-rm <base>/private && git -C <main checkout> worktree unlock <base> && git -C <main checkout> worktree remove <base>`.
+The links point into the base: `<main checkout>-base`, a read-only clone of its own, detached at the
+`main` commit the owner names, so a branch, a local commit or an uncommitted edit in the main checkout
+is never live. A fresh install takes that sha: `claude/install.sh <sha>`. `install.sh --check` shows
+the links and the base's state against `origin/main` as last fetched. Only the owner moves the base,
+in their own shell, at the end of the push step, with the sha their push printed for `main`:
+`"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend or
+rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
+first). Each move fetches that commit from the main checkout with every object checked; one that
+changes `install.sh` prints the change and waits for `--installer-read=<id>`. Undo: point
+`~/.claude/agents` and `commands` back here with `ln -sfn`, then
+`chmod -R u+w <base> && rm <base>/private && rm -rf <base>`.
 
 ## Why shared
 

@@ -65,7 +65,7 @@ and the paths of the spec template, run logs, ledger and actions file. Why and h
 ## The loop (`/build <task>`)
 
 One copy for every project: [claude/commands/build.md](../claude/commands/build.md), linked into
-`~/.claude/commands` from the read-only base (`<main checkout>-base`, at `main` as on origin; see
+`~/.claude/commands` from the read-only base (`<main checkout>-base`, its own clone at the `main` commit the owner names; see
 [claude/README.md](../claude/README.md)). Projects point to it from their `CLAUDE.md` instead of
 repeating it, so a session loads it only when it does agent work. It holds:
 
