@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Links this blueprint's shared agents and commands into the user's Claude Code folder
 # (${CLAUDE_CONFIG_DIR:-~/.claude}/agents and /commands), so every project on this machine sees them.
-# The links point into the base, a worktree at <main checkout>-base, detached at the local `main`
+# The links point into the base, a worktree at <main checkout>-base, detached at origin's `main`
 # and read-only, so a branch or an uncommitted edit in the main checkout is never live (W53, G33).
 #
 #   claude/install.sh                    make or keep the base, then link (shows the links first)
 #   claude/install.sh --check            show the links and the base's state, change nothing
-#   claude/install.sh --advance          move the base forward to main (only from an ancestor of it)
+#   claude/install.sh --advance          move the base forward to origin's main (only from an ancestor of it)
 #   claude/install.sh --reseat           move the base to main after an amend or rebase (shows the diff)
 #   claude/install.sh --reseat --repair  the same for an edited or writable base; saves its changed
 #                                        files under <git-common-dir>/base-repair-<stamp>/ first
+#   add --installer-read to a move        after reading the change to install.sh that it printed
 #
 # Only the owner advances, in their own shell, at the end of the push step, with the base's own copy:
 # "<main checkout>-base/claude/install.sh" --advance. Sessions run sandboxed and cannot write the base;
@@ -17,21 +18,25 @@
 # is refused and nothing changes. Undo: claude/README.md.
 set -euo pipefail
 main() {
-  export GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C
+  export GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C GIT_PAGER=cat
   g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
   die() { echo "install.sh: $*" >&2; exit 1; }
-  local mode here top n d t old bad=0 force=()
+  local mode here top n d t old bad=0 force=() seen=''
+  [ "${*: -1}" != --installer-read ] || { seen=1; set -- "${@:1:$#-1}"; }
   case "$*" in
     '') mode=install ;; --check) mode=check ;; --advance) mode=advance ;; --reseat) mode=reseat ;;
-    '--reseat --repair') mode=repair ;; *) die 'usage: install.sh [--check | --advance | --reseat [--repair]]' ;;
+    '--reseat --repair') mode=repair ;; *) die 'usage: install.sh [--check | --advance | --reseat [--repair]] [--installer-read]' ;;
   esac
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   top=$(g -C "$here" rev-parse --show-toplevel 2>/dev/null) && [ "$(cd "$top" && pwd -P)/claude" = "$here" ] ||
     die "not the claude/ folder of a git checkout: $here (nothing changed)"
   MAIN=$(g -C "$here" worktree list --porcelain); MAIN=${MAIN%%$'\n'*}; MAIN=$(cd "${MAIN#worktree }" && pwd -P)
-  BASE="$MAIN-base" REF=main CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  BASE="$MAIN-base" REF=refs/heads/main CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
   COMMON=$(cd "$(g -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)
-  TIP=$(g -C "$MAIN" rev-parse -q --verify "refs/heads/$REF^{commit}") || die "no local branch $REF (nothing changed)"
+  # A move takes $REF from origin: a session can move the local ref, never the config naming origin.
+  if [ $mode = check ]; then TIP=$REF; else t=$(g -C "$MAIN" ls-remote origin "$REF") || die "cannot read $REF on origin (offline?): nothing changed"
+    TIP=$(awk -v r="$REF" '$2 == r && $1 ~ /^[0-9a-f]+$/ { print $1 }' <<<"$t"); fi
+  TIP=$(g -C "$MAIN" rev-parse -q --verify "${TIP:-none}^{commit}") || die "no commit here for $REF${t:+ on origin} (git fetch first; nothing changed)"
   nofilter() { local f; if f=$(g -C "$1" config --name-only --get-regexp '^filter\.'); then
     die "a filter driver is configured (${f%%$'\n'*}): it could rewrite the live texts (nothing changed)"
     elif [ $? -ne 1 ]; then die "git config failed in $1"; fi; }
@@ -44,13 +49,17 @@ main() {
   guard() { RO=1; }
   hasmd() { local l; l=$(g -C "$MAIN" ls-tree --name-only "$1" -- claude/agents/ claude/commands/) &&
     grep -q '^claude/agents/[^/]*\.md$' <<<"$l" && grep -q '^claude/commands/[^/]*\.md$' <<<"$l"; }
+  # Attributes (eol, encoding, ident) rewrite what a checkout writes while status stays clean.
+  noattr() { local a; a=$(g -C "$MAIN" ls-tree -r -z --name-only "$TIP" -- claude/agents claude/commands |
+    g -C "$MAIN" check-attr --source "$TIP" -a -z --stdin | tr '\0' ' ') || die 'git check-attr failed (nothing changed)'
+    [ -z "$a" ] || die "git attributes apply to the live texts (${a:0:100}): nothing changed"; }
   privlink() { if [ -L "$BASE/private" ] && [ "$(readlink "$BASE/private")" = "$MAIN/private" ]; then return 0
     elif [ -e "$BASE/private" ] || [ -L "$BASE/private" ]; then die "$BASE/private is not the link to $MAIN/private"; fi
     chmod u+w "$BASE"; ln -s "$MAIN/private" "$BASE/private"; }
   # The first live file whose bytes differ from HEAD's tree, by hash, so fsmonitor, a filter or an
   # index flag cannot hide it from status; nothing when all match.
   content() { local want have='' f files=()
-    want=$(g -C "$BASE" ls-tree -r --format='%(objectname) %(path)' HEAD -- claude/agents claude/commands)
+    want=$(g -c core.quotePath=false -C "$BASE" ls-tree -r --format='%(objectname) %(path)' HEAD -- claude/agents claude/commands)
     mapfile -t files < <(cd "$BASE" && find claude/agents claude/commands ! -type d 2>/dev/null)
     for f in "${files[@]}"; do [ ! -L "$BASE/$f" ] && [ -f "$BASE/$f" ] || { echo "$f (not a regular file)"; return 0; }; done
     [ ${#files[@]} -eq 0 ] || have=$(printf '%s\n' "${files[@]}" | g -C "$BASE" hash-object --no-filters --stdin-paths |
@@ -111,6 +120,7 @@ main() {
     state
     case $ST in
       missing | registered) hasmd "$TIP" || die "main has no agents or commands: nothing changed"
+        noattr
         [ $ST = missing ] || force=(-f -f)
         guard; g -C "$MAIN" worktree add -q "${force[@]}" --detach "$BASE" "$TIP"
         g -C "$MAIN" worktree lock --reason 'the live agents and commands (claude/install.sh)' "$BASE" ;;
@@ -139,7 +149,11 @@ main() {
     *) baseline; die 'nothing moved' ;;
   esac
   hasmd "$TIP" || die "main (${TIP:0:7}) has no agents or commands: the base is unchanged"
-  old=$(g -C "$BASE" rev-parse HEAD)
+  noattr; old=$(g -C "$BASE" rev-parse HEAD)
+  # The owner runs the base's copy at the next move, outside the sandbox: a change to it is read first.
+  if [ -z "$seen" ] && ! g -C "$MAIN" diff --quiet --no-ext-diff --no-textconv "$old" "$TIP" -- claude/install.sh; then
+    g -C "$MAIN" diff --no-ext-diff --no-textconv "$old" "$TIP" -- claude/install.sh
+    die 'claude/install.sh changes (above): read it, then rerun with --installer-read added (nothing moved)'; fi
   guard
   if [ $mode = repair ]; then
     d=$(mktemp -d "$COMMON/base-repair-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
@@ -150,7 +164,7 @@ main() {
       if [ -e "$t" ] || [ -L "$t" ]; then cp -R --parents --no-preserve=mode -- "$t" "$d/"; fi; done)
     echo "saved the base's changed files and its diff in $d"
   fi
-  [ $mode = advance ] || { echo "base: ${old:0:7} -> ${TIP:0:7}"; g -C "$MAIN" diff --stat "$old" "$TIP" -- claude/; }
+  echo "base: ${old:0:7} -> ${TIP:0:7}"; g -C "$MAIN" diff --stat "$old" "$TIP" -- claude/
   chmod u+w "$BASE" 2>/dev/null || die 'cannot write the base: run this in your own shell, not in a sandboxed session'
   perms u+w
   if [ $mode = repair ]; then
