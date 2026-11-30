@@ -364,6 +364,9 @@ resume is not running), the main session runs
 only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing. A null
 window, any other age or no JSON line (logged `usage: unknown (no output)`) means agents start
 unchecked: a run with no status line (`claude -p`) is not protected.
+The check runs in a reply after the one that writes the hand-off, so the status line has dated the
+newest reply (the tool waits up to 2 s for it). Other sessions' running agents (`agentsOther`, when
+not null) count among the agents already running, at 5 each.
 5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
 running plus its own stays under 100. Expected costs, in percent of the 5-hour window, measured on
 the Pro plan (take the upper end; on a larger plan they are smaller): a builder or builder-heavy

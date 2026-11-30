@@ -56,7 +56,7 @@ describe('the status line command', () => {
     const file = freshFile();
     const result = run(input(23.4, nowS() + 2 * H), file);
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41%\n$/);
+    assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41% \(resets [A-Z][a-z]{2} \d\d:\d\d\)\n$/);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).five_hour.used_percentage, 23.4);
   });
 
@@ -70,7 +70,7 @@ describe('the status line command', () => {
       const file = freshFile();
       const result = run(input(23.4, reset, 'aaaa1111', path), file);
       assert.equal(result.status, 0);
-      assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41%\n$/);
+      assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41% \(resets [A-Z][a-z]{2} \d\d:\d\d\)\n$/);
       const saved = JSON.parse(readFileSync(file, 'utf8'));
       assert.deepEqual([saved.five_hour.seen_at, saved.read_from], [seenAt, from], String(path));
     }
@@ -82,6 +82,20 @@ describe('the status line command', () => {
     const result = spawnSync(process.execPath, [SCRIPT], { input: input(23.4, nowS() + 2 * H, 'aaaa1111', fifo), encoding: 'utf8', timeout: 3000, env: { ...process.env, CLAUDE_USAGE_FILE: freshFile() } });
     assert.equal(result.status, 0);
     assert.match(result.stdout, /^5h 23% /);
+  });
+
+  it('puts the project folder first, a worktree name after it (W63)', () => {
+    const reset = nowS() + 2 * H;
+    const at = (where) => run(JSON.stringify({ ...JSON.parse(input(23.4, reset)), ...where }), freshFile()).stdout;
+    const cases = [
+      [{ workspace: { project_dir: '/home/u/code/selfhost-blueprint' }, cwd: '/home/u/code/other' }, 'selfhost-blueprint | 5h 23%'],
+      [{ cwd: '/home/u/code/Tora/' }, 'Tora | 5h 23%'],
+      [{ workspace: { project_dir: '/home/u/code/selfhost-blueprint/.claude/worktrees/g33-base' } }, 'selfhost-blueprint wt:g33-base | 5h 23%'],
+      [{ cwd: '/home/u/x\u001b[31m' }, 'x?[31m | 5h 23%'],
+      [{ workspace: { project_dir: 42 } }, '5h 23%'],
+    ];
+    for (const [where, start] of cases) assert.ok(at(where).startsWith(`${start} (resets `), `${JSON.stringify(where)}: ${at(where)}`);
+    assert.equal(run(JSON.stringify({ session_id: 'x', cwd: '/home/u/Saku' }), freshFile()).stdout, 'Saku | usage: not reported yet\n');
   });
 
   it('bad input: exit 0, a short line, no file', () => {
@@ -98,7 +112,7 @@ describe('the status line command', () => {
   it('a folder that cannot be written still gives a line, exit 0', () => {
     const result = run(input(23.4, nowS() + 2 * H), join(scratch, 'no-such-folder', 'usage.json'));
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41% \(not saved\)\n$/);
+    assert.match(result.stdout, /^5h 23% \(resets \d\d:\d\d\) \| 7d 41% \(resets [A-Z][a-z]{2} \d\d:\d\d\) \(not saved\)\n$/);
   });
 
   it('beside a broken usage.mjs: usage ?, exit 0', () => {

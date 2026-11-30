@@ -84,15 +84,20 @@ describe('recording a status line', () => {
   it('writes both windows as given, the read time and the session id', () => {
     const file = freshFile();
     const out = record(file, NOW + 0.7, status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D)));
-    assert.deepEqual(out, { line: '5h 23% (resets 21:26) | 7d 41%', saved: true });
+    assert.deepEqual(out, { line: '5h 23% (resets 21:26) | 7d 41% (resets Tue 19:26)', saved: true });
     const expected = { version: 1, read_at: NOW - 30, read_from: 'reply', session_id: 'aaaa1111', five_hour: win(23.4, NOW + 2 * H, NOW - 30) };
     record(file, NOW + 0.7, status(win(23.4, NOW + 2 * H), win(41, NOW + 3 * D), 'aaaa1111', transcript(NOW - 30)));
     assert.deepEqual(stored(file), { ...expected, seven_day: win(41, NOW + 3 * D, NOW - 30) });
   });
 
+  it('the status line gives the weekly reset with its weekday (W63)', () => {
+    const line = record(freshFile(), NOW, status(win(23.4, NOW + 2 * H), win(41, NOW + 6 * D + 8 * H))).line;
+    assert.equal(line, '5h 23% (resets 21:26) | 7d 41% (resets Sat 03:26)');
+  });
+
   it('a window missing from the input is not written', () => {
     const file = freshFile();
-    assert.equal(record(file, NOW, status(null, win(41, NOW + 3 * D))).line, '5h ? | 7d 41%');
+    assert.equal(record(file, NOW, status(null, win(41, NOW + 3 * D))).line, '5h ? | 7d 41% (resets Tue 19:26)');
     assert.equal('five_hour' in stored(file), false);
     assert.doesNotMatch(readFileSync(file, 'utf8'), /"used_percentage":0/);
   });
@@ -139,7 +144,7 @@ describe('recording a status line', () => {
 
   it('a newer reading of another instance takes the input, a leaked window included', () => {
     const file = fileWith({ read_at: NOW - 60, seven_day: win(10, NOW + 6.9 * D, NOW - 60) });
-    assert.equal(record(file, NOW, status(null, win(90, NOW + 2 * D), 'aaaa1111', transcript(NOW - 5))).line, '5h ? | 7d 90%');
+    assert.equal(record(file, NOW, status(null, win(90, NOW + 2 * D), 'aaaa1111', transcript(NOW - 5))).line, '5h ? | 7d 90% (resets Mon 19:26)');
     assert.deepEqual(stored(file).seven_day, win(90, NOW + 2 * D, NOW - 5));
     for (const seen of [undefined, NOW + 500]) {
       // No seen_at, or one in the future: the oldest, so even a day-old transcript replaces it.
@@ -153,7 +158,7 @@ describe('recording a status line', () => {
     const file = freshFile();
     record(file, NOW, status(null, win(90, NOW + 3 * D + 2 * H), 'busy', transcript(NOW - 30)));
     const idle = status(null, win(40, NOW + 3 * D), 'idle', transcript(NOW - H));
-    for (const minute of [1, 2, 3]) assert.equal(record(file, NOW + 60 * minute, idle).line, '5h ? | 7d 90%');
+    for (const minute of [1, 2, 3]) assert.equal(record(file, NOW + 60 * minute, idle).line, '5h ? | 7d 90% (resets Tue 21:26)');
     assert.deepEqual(stored(file).seven_day, win(90, NOW + 3 * D + 2 * H, NOW - 30));
     record(file, NOW + 240, status(null, win(40, NOW + 3 * D), 'idle', transcript(NOW + 200)));
     assert.deepEqual(stored(file).seven_day, win(40, NOW + 3 * D, NOW + 200));

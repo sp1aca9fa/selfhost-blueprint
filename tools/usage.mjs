@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Claude usage (the 5-hour and weekly windows) as the status line saved it, for the owner and for
-// /build's throttle (section 5, "Usage"). No dependencies, no model calls.
+// /build's start check (section 5, "Usage"). No dependencies, no model calls.
 //
 //   node tools/usage.mjs [--json] [--session <id>]
 //
@@ -9,7 +9,7 @@
 // terminal status line (not `claude -p`). Rules (W32; plan in the usage-file run, reviewed):
 // - Unknown stays unknown: a window missing, malformed, out of range (now < resets_at <= now + 2 x
 //   its length: room for clock lag; milliseconds fail) or past its reset is null, never 0. A
-//   percent over 100 is kept as given: it is over every threshold.
+//   percent over 100 is kept as given.
 // - `seen_at`, a reading's data time (G30 D2): the `timestamp` of the session's last real reply
 //   in its transcript (the last `assistant` entry whose model is not `<synthetic>`, within the last
 //   TAIL_BYTES), at most now. Not the mtime: local commands and metadata move it with no new API
@@ -153,11 +153,14 @@ const clock = (epochS, nowS, timeZone) => {
   return new Intl.DateTimeFormat('en-GB', options).format(new Date(epochS * 1000)).replace(',', '');
 };
 
-// The status line: `5h 23% (resets 15:00) | 7d 41%`, an unknown window as `5h ?`.
+// The status line: `5h 23% (resets 15:00) | 7d 41% (resets Fri 03:00)` (W63: the weekly reset
+// with its weekday, as it can be days away), an unknown window as `5h ?`.
+const weekday = (epochS, timeZone) =>
+  new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(new Date(epochS * 1000));
 export function statusText(record, nowS, timeZone) {
   const [five, seven] = WINDOWS.map((spec) => record[spec.key] ?? null);
   const left = five ? `5h ${Math.round(five.used_percentage)}% (resets ${clock(five.resets_at, nowS, timeZone)})` : '5h ?';
-  return `${left} | ${seven ? `7d ${Math.round(seven.used_percentage)}%` : '7d ?'}`;
+  return `${left} | ${seven ? `7d ${Math.round(seven.used_percentage)}% (resets ${weekday(seven.resets_at, timeZone)})` : '7d ?'}`;
 }
 
 // The status line's work: checks the input's windows, merges them into the file, returns the line.
