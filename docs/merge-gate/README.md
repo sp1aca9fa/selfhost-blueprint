@@ -19,16 +19,20 @@ the owner bypass-merge a PR that fails a check, and their own PR on an owned pat
 the author's approval)? A no blocks both. `require_last_push_approval` is off (it would fail T1).
 
 Once the ruleset is on, `main` takes no direct push, the owner's included: work goes on branches and
-PRs merge on GitHub. The push step becomes `git pull --ff-only`, then `install.sh --advance`, which
-already takes `main` from origin (`REF` in `install.sh`).
+PRs merge on GitHub. The push step becomes `git pull --ff-only`, then `install.sh --advance <sha>` with
+the merge commit's sha as GitHub shows it.
 
 The apply step first passes these on a throwaway repo. The App: T3 cannot push a workflow change, T5
 cannot push or force-push `main`, T12 cannot merge a PR failing `settings-tighten` (actor 5 excludes
-it). Review: T1 a PR touching no owned path merges with no approval; T2 one touching `claude/` waits
+it). Review: T1 a PR touching no owned path merges with no approval, and squash and rebase merges are
+refused (if the API rejects `allowed_merge_methods`, drop it; build.md's drill line then reads "the
+commit, or the merge that landed it"); T2 one touching `claude/` waits
 for the owner; T8 an approval is dismissed when the App pushes again; T9 an App PR adding or editing a
 CODEOWNERS file at any of the three places waits; T13 the owner's own PR on `claude/` merges only by
 bypass. Checks: T4 a settings loosening fails; T6 a status from anything but GitHub Actions does not
 count, and `gh api repos/<o>/<r>/commits/<sha>/check-runs --jq '.check_runs[].app.id'` prints 15368;
-T11 retargeting a PR to `main` reruns the check and fails it. T7 GitHub shows no CODEOWNERS errors.
+T11 retargeting a PR to `main` reruns the check and fails it; T14 two PRs on one head, one onto
+an App-made branch whose `tools/settings-tighten.mjs` always passes: no run of the second sets main's
+check. T7 GitHub shows no CODEOWNERS errors.
 T10 the owner's direct push is refused, a bypass merge of a failing PR works as Q5 chose, and
 `GET repos/<o>/<r>/rulesets/<id>` shows the admin role as the bypass actor.

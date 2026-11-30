@@ -5,13 +5,9 @@
 **/CLAUDE*.md @<owner-login>
 /.gitattributes @<owner-login>
 **/.gitattributes @<owner-login>
-/tools/drill.mjs @<owner-login>
-/tools/settings-tighten.mjs @<owner-login>
-/tools/settings-tighten.test.mjs @<owner-login>
+# Every tool: some run outside the sandbox, and an owned tool imports the others.
+/tools/ @<owner-login>
 # Code and settings that run outside the sandbox.
-/tools/usage-statusline.mjs @<owner-login>
-/tools/usage.mjs @<owner-login>
-/tools/setup-view.mjs @<owner-login>
 /docs/sandbox.md @<owner-login>
 /docs/user-settings-sandbox.json @<owner-login>
 # The gate itself, at every place GitHub reads a CODEOWNERS file.

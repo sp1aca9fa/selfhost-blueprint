@@ -2,13 +2,15 @@
 # action to its full commit sha; none is guessed here.
 name: checks
 on:
-  pull_request: { types: [opened, synchronize, reopened, edited] }
+  pull_request: { branches: [main], types: [opened, synchronize, reopened, edited] }
 permissions:
   contents: read
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
+      # Only a PR onto main may post these checks: GitHub matches them by head sha, shared by every PR.
+      - run: '[ "$GITHUB_BASE_REF" = main ] || { echo "checks: not a PR onto main"; exit 1; }'
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
@@ -16,6 +18,7 @@ jobs:
   settings-tighten:
     runs-on: ubuntu-latest
     steps:
+      - run: '[ "$GITHUB_BASE_REF" = main ] || { echo "checks: not a PR onto main"; exit 1; }'
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - uses: actions/setup-node@v4
