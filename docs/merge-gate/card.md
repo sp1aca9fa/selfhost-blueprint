@@ -12,11 +12,9 @@ text or the author's reasoning. A change that cannot be reduced to one plain que
 6. **Script flags**: <every `loosens` and `unknown` line of `settings-tighten` verbatim; `tightens`
    lines past 3 as the verdict and what they share>; process check: <passed, or what is missing>
 7. **Yes / no**
-8. **Undo**: revert the PR on GitHub, one click.
+8. **Undo**: <the revert; then what makes it live: pull and --advance, the installer again, or "nothing on a machine">
 
-Minimum kind: a network domain, an MCP server, `env`, a credential path, a hook or new code that
-runs outside the sandbox is at least 3; deploy, server, backups and accounts are 4. Until A41 (no
-write credential in sessions) and W52 (the sandbox in every session) are done, domains, MCP, hooks,
-code that runs and credential paths are 4, since their limit rests on those two; an added deny stays 2.
+Minimum kind: a domain, MCP server, `env`, credential path, hook or code run outside the sandbox is 3
+(4 until A41 and W52 are done); deploy, server, backups and accounts are 4; an added deny stays 2.
 
 Which kinds need no card is the owner's standing answer, recorded here when given: none yet.
