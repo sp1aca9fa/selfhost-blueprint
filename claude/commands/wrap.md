@@ -28,5 +28,6 @@ Work through these in order, quietly; fix gaps instead of listing them.
    "No work in progress (<date>)". If the hand-off path is not git-ignored, say so in the report
    instead of creating it in a tracked place.
 6. Report, short: what was filed where (one line each), the hand-off state, and the push commands
-   for each repo with unpushed commits (for the blueprint, both repos). End with the line the
-   global rules require about new actions.
+   for each repo with unpushed commits (for the blueprint, both repos), each starting with
+   `test ! -e "$(git rev-parse --git-dir)/commondir" &&` (a session can plant that file to run code at
+   the owner's push; W69). End with the line the global rules require about new actions.
