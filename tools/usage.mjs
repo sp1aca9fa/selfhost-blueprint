@@ -2,7 +2,7 @@
 // Claude usage (the 5-hour and weekly windows) as the status line saved it, for the owner and for
 // /build's throttle (section 5, "Usage"). No dependencies, no model calls.
 //
-//   node tools/usage.mjs [--json]
+//   node tools/usage.mjs [--json] [--session <id>]
 //
 // Only tools/usage-statusline.mjs writes the file, from the `rate_limits` Claude Code gives a
 // status line: subscription only, after a session's first reply, and only in sessions with a
@@ -33,7 +33,7 @@
 // - Every time in the file is epoch seconds. The path is resolved at call time, never at import.
 
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -238,6 +238,60 @@ export function assess(file, nowS) {
   return result;
 }
 
+// The check's fresh reading (plan 1b): a reply's own status line write can land just after the
+// check starts, so a reading old by age (not a passed reset, a future time or no file) waits up to
+// waitMs for `read_at` to change, then is assessed again.
+export const WRITE_WAIT_MS = 2000;
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export function assessWaiting(file, { now = () => Date.now() / 1000, pause = sleep, waitMs = WRITE_WAIT_MS } = {}) {
+  const first = assess(file, now());
+  if (!(first.ageSeconds > STALE_AFTER_S)) return first;
+  const readAt = () => readUsage(file).data?.read_at;
+  const was = readAt();
+  for (let waited = 0; waited < waitMs; waited += 100) {
+    pause(100);
+    if (readAt() !== was) break;
+  }
+  return assess(file, now());
+}
+
+// Other sessions' running agents (plan 1c2): subagent transcripts (`agent-*.jsonl` in
+// <config>/projects/*/<session>/subagents/) written in the last AGENTS_WITHIN_S, this session's
+// own skipped. Stat only: no transcript is opened. Null (unknown, never 0) with no projects folder
+// or no plain own id, since own agents could not be told apart. A folder that cannot be read, or a
+// file gone between list and stat, is skipped.
+export const AGENTS_WITHIN_S = 120;
+const OWN_ID = /^[A-Za-z0-9-]{1,128}$/;
+export function otherAgents(configDir, ownId, nowS) {
+  if (typeof ownId !== 'string' || !OWN_ID.test(ownId)) return null;
+  const dirs = (path) => {
+    try {
+      return readdirSync(path, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+  };
+  const projects = dirs(join(configDir, 'projects'));
+  if (!projects) return null;
+  let count = 0;
+  for (const project of projects.filter((d) => d.isDirectory())) {
+    for (const session of dirs(join(configDir, 'projects', project.name)) ?? []) {
+      if (!session.isDirectory() || session.name === ownId) continue;
+      const folder = join(configDir, 'projects', project.name, session.name, 'subagents');
+      for (const entry of dirs(folder) ?? []) {
+        if (!/^agent-.*\.jsonl$/.test(entry.name)) continue;
+        try {
+          const ageS = nowS - statSync(join(folder, entry.name)).mtimeMs / 1000;
+          if (ageS <= AGENTS_WITHIN_S && ageS >= -5) count += 1; // 5 s of clock skew
+        } catch {
+          // gone between list and stat
+        }
+      }
+    }
+  }
+  return count;
+}
+
 export function describeUsage(file, nowS, timeZone) {
   const home = homedir();
   const shown = file.startsWith(`${home}/`) ? `~${file.slice(home.length)}` : file;
@@ -263,18 +317,30 @@ export function describeUsage(file, nowS, timeZone) {
 // realpath: run through a symlinked folder, argv[1] is the link and import.meta.url the target.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  if (args.some((arg) => arg !== '--json')) {
-    console.error('usage: node tools/usage.mjs [--json]');
+  const at = args.indexOf('--session');
+  // The own session id, by default the one Claude Code's Bash tool sets.
+  const ownId = at === -1 ? process.env.CLAUDE_CODE_SESSION_ID : args[at + 1];
+  const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1);
+  if (rest.some((arg) => arg !== '--json') || (at !== -1 && (ownId === undefined || ownId.startsWith('--')))) {
+    console.error('usage: node tools/usage.mjs [--json] [--session <id>]');
     process.exit(2);
   }
-  const json = args.includes('--json');
+  const json = rest.includes('--json');
   try {
-    const [file, nowS] = [usageFile(), Date.now() / 1000];
-    console.log(json ? JSON.stringify(assess(file, nowS)) : describeUsage(file, nowS).join('\n'));
+    const file = usageFile();
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    if (json) {
+      const result = assessWaiting(file);
+      console.log(JSON.stringify({ ...result, agentsOther: otherAgents(configDir, ownId, Date.now() / 1000) }));
+    } else {
+      const nowS = Date.now() / 1000;
+      const agents = otherAgents(configDir, ownId, nowS);
+      console.log([...describeUsage(file, nowS), `other sessions' agents (2 min): ${agents ?? 'unknown'}`].join('\n'));
+    }
   } catch (err) {
     // The message goes to stderr only: the summary is log text and never holds the word "limit".
     console.error(String(err?.message ?? err));
-    const unknown = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (error) stale' };
+    const unknown = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (error) stale', agentsOther: null };
     console.log(json ? JSON.stringify(unknown) : 'usage unknown (error)');
   }
 }

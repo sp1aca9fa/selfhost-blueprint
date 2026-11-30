@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,7 +12,8 @@ const scratch = mkdtempSync(join(tmpdir(), 'usage-test-'));
 Object.assign(process.env, { HOME: scratch, CLAUDE_CONFIG_DIR: join(scratch, 'config'), CLAUDE_USAGE_FILE: join(scratch, 'env-usage.json'), TZ: 'UTC' });
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-const { STALE_AFTER_S, TAIL_BYTES, WINDOWS, assess, checkWindow, dataTime, describeUsage, recordStatus, usageFile } = await import('./usage.mjs');
+const { STALE_AFTER_S, TAIL_BYTES, WINDOWS, assess, assessWaiting, checkWindow, dataTime, describeUsage, otherAgents, recordStatus, usageFile } =
+  await import('./usage.mjs');
 const SCRIPT = fileURLToPath(new URL('./usage.mjs', import.meta.url));
 
 const [H, D] = [3600, 86400];
@@ -385,6 +386,102 @@ describe('reading the file', () => {
   });
 });
 
+describe('a fresh reading at the check (plan 1b)', () => {
+  const both = { five_hour: win(23.4, NOW + 2 * H), seven_day: win(41, NOW + 3 * D) };
+  // A fake clock: each pause moves it on by the pause and may run a step.
+  const clock = (onPause = () => {}) => {
+    let ms = NOW * 1000;
+    let pauses = 0;
+    return { now: () => ms / 1000, pause: (wait) => ((ms += wait), (pauses += 1), onPause(pauses)), pauses: () => pauses };
+  };
+
+  it('a reading over 600 s old waits for a newer write and assesses it again', () => {
+    const file = fileWith({ read_at: NOW - 900, ...both });
+    const c = clock((n) => n === 3 && writeFileSync(file, JSON.stringify({ version: 1, read_at: NOW, read_from: 'reply', ...both })));
+    const out = assessWaiting(file, c);
+    assert.deepEqual([out.stale, out.ageSeconds, c.pauses()], [false, 0, 3]);
+  });
+
+  it('no newer write within 2 s: the stale reading', () => {
+    const c = clock();
+    const out = assessWaiting(fileWith({ read_at: NOW - 900, ...both }), c);
+    assert.deepEqual([out.stale, out.ageSeconds, c.pauses()], [true, 902, 20]);
+  });
+
+  it('no wait for a fresh reading, a passed reset, a future time or no file', () => {
+    const files = [fileWith({ read_at: NOW - 600, ...both }), fileWith({ read_at: NOW - 30, ...both, five_hour: win(90, NOW - 60) })];
+    files.push(fileWith({ read_at: NOW + 30, ...both }), join(scratch, 'none', 'usage.json'));
+    for (const file of files) {
+      const c = clock();
+      assessWaiting(file, c);
+      assert.equal(c.pauses(), 0, file);
+    }
+  });
+
+  it('the command waits for the status line to date the reply', { timeout: 10000 }, async () => {
+    const nowS = Math.floor(Date.now() / 1000);
+    const file = fileWith({ read_at: nowS - 900, five_hour: win(23.4, nowS + 2 * H) });
+    const started = Date.now();
+    const child = spawn(process.execPath, [SCRIPT, '--json'], { env: { ...process.env, CLAUDE_USAGE_FILE: file } });
+    let out = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    const closed = new Promise((resolve) => child.on('close', resolve));
+    setTimeout(() => writeFileSync(file, JSON.stringify({ version: 1, read_at: Math.floor(Date.now() / 1000), read_from: 'reply', five_hour: win(23.4, nowS + 2 * H) })), 1000);
+    await closed;
+    assert.equal(JSON.parse(out).stale, false);
+    assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+  });
+});
+
+describe("other sessions' agents (plan 1c2)", () => {
+  // A config folder with subagent transcripts at the given mtimes: [session, name, mtime].
+  const config = (files) => {
+    const dir = join(scratch, `config-${(count += 1)}`);
+    for (const [session, name, mtimeS] of files) {
+      const folder = name.startsWith('agent-') ? join(dir, 'projects', '-p', session, 'subagents') : join(dir, 'projects', '-p');
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, name), '{}\n');
+      utimesSync(join(folder, name), mtimeS, mtimeS);
+    }
+    mkdirSync(join(dir, 'projects'), { recursive: true });
+    return dir;
+  };
+
+  it('agentsOther counts subagent transcripts written in the last 120 s', () => {
+    const files = [['s1', 'agent-a.jsonl', NOW - 10], ['s1', 'agent-b.jsonl', NOW - 120], ['s2', 'agent-c.jsonl', NOW - 121]];
+    files.push(['s2', 'agent-d.jsonl', NOW + 60], ['s2', 'agent-e.meta.json', NOW - 1], ['s3', 's3.jsonl', NOW - 1]);
+    assert.equal(otherAgents(config(files), 'own', NOW), 2);
+  });
+
+  it('agentsOther is null without a projects folder, a session id or with a bad one; 0 with an empty folder', () => {
+    const dir = config([['s1', 'agent-a.jsonl', NOW - 10]]);
+    for (const id of [undefined, '', '../x', 'a/b', 42]) assert.equal(otherAgents(dir, id, NOW), null, String(id));
+    assert.equal(otherAgents(join(scratch, 'no-config'), 'own', NOW), null);
+    assert.equal(otherAgents(config([]), 'own', NOW), 0);
+    const run = (args, env) => JSON.parse(spawnSync(process.execPath, [SCRIPT, '--json', ...args], { encoding: 'utf8', env }).stdout).agentsOther;
+    const { CLAUDE_CODE_SESSION_ID: _, ...noId } = process.env;
+    assert.equal(run([], { ...noId, CLAUDE_CONFIG_DIR: dir }), null);
+    assert.equal(run(['--session', '../x'], { ...noId, CLAUDE_CONFIG_DIR: dir }), null);
+  });
+
+  it("agentsOther skips this session's own subagents", () => {
+    const dir = config([['own-1', 'agent-a.jsonl', NOW - 5], ['other-2', 'agent-b.jsonl', NOW - 5]]);
+    assert.equal(otherAgents(dir, 'own-1', NOW), 1);
+    const nowS = Math.floor(Date.now() / 1000);
+    const live = config([['own-1', 'agent-a.jsonl', nowS - 5], ['other-2', 'agent-b.jsonl', nowS - 5]]);
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: live, CLAUDE_CODE_SESSION_ID: 'own-1' };
+    const out = spawnSync(process.execPath, [SCRIPT, '--json'], { encoding: 'utf8', env });
+    assert.equal(JSON.parse(out.stdout).agentsOther, 1);
+    assert.match(spawnSync(process.execPath, [SCRIPT, '--session', 'other-2'], { encoding: 'utf8', env }).stdout, /\nother sessions' agents \(2 min\): 1$/m);
+  });
+
+  it('agentsOther opens no file: a mode 000 subagent transcript still counts', { skip: process.getuid?.() === 0 }, () => {
+    const dir = config([['s1', 'agent-a.jsonl', NOW - 5]]);
+    chmodSync(join(dir, 'projects', '-p', 's1', 'subagents', 'agent-a.jsonl'), 0);
+    assert.equal(otherAgents(dir, 'own', NOW), 1);
+  });
+});
+
 describe('the command', () => {
   const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
 
@@ -398,7 +495,8 @@ describe('the command', () => {
   it('--json prints the assessment; no file still exits 0', () => {
     const none = run('--json');
     assert.equal(none.status, 0);
-    assert.deepEqual(JSON.parse(none.stdout), { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (no file) stale' });
+    const unknown = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: 'unknown (no file) stale' };
+    assert.deepEqual(JSON.parse(none.stdout), { ...unknown, agentsOther: null });
     const nowS = Math.floor(Date.now() / 1000);
     writeFileSync(process.env.CLAUDE_USAGE_FILE, JSON.stringify({ version: 1, read_at: nowS, five_hour: win(12, nowS + H) }));
     const out = JSON.parse(run('--json').stdout);
@@ -411,6 +509,8 @@ describe('the command', () => {
   it('an unknown argument exits 2', () => {
     assert.equal(run('--bogus').status, 2);
     assert.equal(run('--json', 'x').status, 2);
+    assert.equal(run('--json', '--session').status, 2);
+    assert.equal(run('--session', '--json').status, 2);
   });
 
   it('runs through a symlinked folder', () => {
