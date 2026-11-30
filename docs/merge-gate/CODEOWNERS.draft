@@ -1,0 +1,22 @@
+# Draft, not live: applied as .github/CODEOWNERS (README.md here). The last matching line wins.
+/claude/ @<owner-login>
+/templates/CLAUDE.md @<owner-login>
+/templates/.claude/ @<owner-login>
+/tools/drill.mjs @<owner-login>
+/tools/settings-tighten.mjs @<owner-login>
+/tools/settings-tighten.test.mjs @<owner-login>
+# Code and settings that run outside the sandbox.
+/tools/usage-statusline.mjs @<owner-login>
+/tools/usage.mjs @<owner-login>
+/tools/setup-view.mjs @<owner-login>
+/docs/sandbox.md @<owner-login>
+/docs/user-settings-sandbox.json @<owner-login>
+# The gate itself, at every place GitHub reads a CODEOWNERS file.
+/.github/ @<owner-login>
+/CODEOWNERS @<owner-login>
+/docs/CODEOWNERS @<owner-login>
+/docs/merge-gate/ @<owner-login>
+/.claude/ @<owner-login>
+**/.mcp.json @<owner-login>
+# No owner: these are judged by the settings-tighten check, so a tighten-only change needs no review.
+**/.claude/settings*.json

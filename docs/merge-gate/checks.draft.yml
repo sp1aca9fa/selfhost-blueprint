@@ -1,0 +1,40 @@
+# Draft, not live: applied as .github/workflows/checks.yml (README.md here). When applying, pin each
+# action to its full commit sha; none is guessed here.
+name: checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: node --test tools/*.test.mjs
+  settings-tighten:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      # The base's copy of the script judges the change, so the PR cannot rewrite its own judge.
+      - uses: actions/checkout@v4
+        with: { ref: '${{ github.event.pull_request.base.sha }}', path: gate }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - shell: bash
+        env: { BASE_SHA: '${{ github.event.pull_request.base.sha }}' }
+        run: |
+          set -euo pipefail
+          git cat-file -e "$BASE_SHA^{commit}" || { echo "settings-tighten: base $BASE_SHA not found"; exit 1; }
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD -- \
+            ':(glob,icase)**/.claude/settings*.json' docs/user-settings-sandbox.json >"$RUNNER_TEMP/list"
+          n=0 bad=0
+          while IFS= read -r -d '' f; do
+            n=$((n + 1)) old=none new=none
+            if git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then old="$RUNNER_TEMP/old"; git show "$BASE_SHA:$f" >"$old"; fi
+            if git cat-file -e "HEAD:$f" 2>/dev/null; then new="$RUNNER_TEMP/new"; git show "HEAD:$f" >"$new"; fi
+            echo "== $f"; node gate/tools/settings-tighten.mjs --old "$old" --new "$new" || bad=1
+          done <"$RUNNER_TEMP/list"
+          [ "$n" -gt 0 ] || echo 'no settings file changed'
+          exit "$bad"
