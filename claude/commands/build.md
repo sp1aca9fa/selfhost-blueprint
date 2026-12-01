@@ -412,8 +412,8 @@ Then:
    `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
    no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
    a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
-   only through a local session that runs this loop on the tip the cloud task's report names (`git
-   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   only through a local session that runs this loop on the tip the cloud task's report names
+   (`git rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
    remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
    `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
    in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
