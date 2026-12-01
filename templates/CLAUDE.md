@@ -25,8 +25,9 @@ If a request conflicts with the requirements, point out the conflict and ask bef
 - Small changes: one feature or fix per commit, with tests.
 - A dependency, an external service or a cost only as `/build` section 4 rows 2a-2d allow (the
   dependency's own licence: only MIT, Apache 2.0, BSD and ISC, plus GPL, LGPL or AGPL for a private
-  tool only the owner uses, kept in the private submodule or a private repo; no new GPL, LGPL or
-  AGPL package in a public repo, direct or transitive). A session that cannot read `/build` (a cloud
+  tool only the owner uses, kept in the private submodule or a private repo; no package newly
+  under GPL, LGPL or AGPL in a public repo, direct or transitive). A session that cannot read
+  `/build` (a cloud
   task) adds none of them and names the need in its report.
 - Never commit API keys, `.env` files or real data to the public repo. Real recorded responses go
   only in the private submodule.
@@ -42,7 +43,8 @@ If a request conflicts with the requirements, point out the conflict and ask bef
   only when the owner's ask names that push (starting the task is not it) and after it has read
   `private/ops/claude-rules.md` and checked its branch name, its commits and their messages for
   private names, `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says
-  why). It opens no pull request and writes no `Ship-Reviews:`. The branch is never merged on GitHub
+  why). It opens no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its
+  report. The branch is never merged on GitHub
   (the server deploys `main`): it reaches `main` only through a local session that runs `/build` on
   the tip the cloud task's report names (`git rev-parse origin/claude/<x>` must match it; else the
   owner fetches, an owner step while the remote is ssh) at its tier and commits it, then the owner's

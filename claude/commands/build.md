@@ -252,10 +252,11 @@ Every would-be question is one of four kinds; only the last stops anything.
    2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
    and the pinned version and every version the lockfile change adds or bumps 7 or more days old
    (the package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`),
-   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0) ; in a public
-   repo, no GPL, LGPL or AGPL package among the names the lockfile change adds (a new version of a
-   name already there is not one; `pnpm licenses list --json` before and after, the new names and
-   their licences logged); a release
+   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); in a public
+   repo, no package the lockfile change brings under GPL, LGPL or AGPL (a new name, or a name
+   already there whose licence changed to one of them; a new version under the same licence is not
+   one; `pnpm licenses list --json` before and after, the new names and changed licences logged); a
+   release
    within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
    transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
    advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
@@ -406,35 +407,37 @@ Then:
    pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). A cloud task (Claude
    Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
    ask names that push (starting the task is not it) and after it has read the project's private
-   rules file and checked its branch name, its commits and their messages for private names, `.env`
-   files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens no pull
-   request and writes no `Ship-Reviews:`. Such a branch is never merged on GitHub (the server and
-   `~/.claude` follow `main`): it reaches `main` only through a local session that runs this loop on
-   the tip the cloud task's report names (`git rev-parse origin/claude/<x>` must match it; else the
-   owner fetches, an owner step while the remote is ssh) at its tier and commits it, then the
-   owner's push. It is read on GitHub, by `git diff main...origin/claude/<x>` from the main
-   checkout, or in a separate clone or worktree in which no Claude session starts while its
-   `.claude/`, `.mcp.json`, or any `CLAUDE.md` or `CLAUDE.local.md` differs from `main` (a session
-   there runs that branch's settings, sandbox, hooks and MCP servers); never checked out in the main
-   checkout (in the blueprint that makes it live). Each commit of a Tier 1-3 task ends with
-   `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one paragraph
-   with the attribution. Each task's last commit before a planned push adds `Ship-Reviews:` the
-   reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to fix, an
-   `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a rename)
-   carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level 1-3, or
-   one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9) where
-   `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public: the
-   trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id takes
-   its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`, and
-   the record's Why says where it came from. After each commit of such a task `git log -1
-   --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
+   rules file and checked its branch name, its commits and their messages for private names,
+   `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
+   no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
+   a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
+   only through a local session that runs this loop on the tip the cloud task's report names (`git
+   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
+   `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
+   in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
+   `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
+   hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
+   live). Each commit of a Tier 1-3 task ends
+   with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
+   paragraph with the attribution. Each task's last commit before a planned push adds
+   `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
+   fix, an `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a
+   rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
+   1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
+   where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
+   the trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id
+   takes its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`,
+   and the record's Why says where it came from. After each commit of such a task
+   `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
    --format='%(trailers:only,unfold)' | grep -cE
    '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
-   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and `git log -1
-   --format='%(trailers:key=Ship-From,valueonly)'` one value matching `^([A-Z]{1,2}-?[0-9]+|request
-   [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with no id above); else amend. When
-   `ops/process-check.json` exists, run `node ops/process-check.mjs origin/main` at the task's end,
-   so CI is only the backstop (rules: the blueprint's `docs/ci.md`).
+   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
+   `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
+   `^([A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with
+   no id above); else amend. When `ops/process-check.json` exists, run
+   `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
+   the blueprint's `docs/ci.md`).
 9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,
    chunks, gate results, finding counts, decisions, and each agent started with its id and state:
    running, done, stopped by limit, resumed or replaced). One row per reviewer run in the agent
