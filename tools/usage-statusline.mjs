@@ -38,13 +38,14 @@ async function readStdin() {
 // `selfhost-blueprint wt:g33-base`. The project from `workspace.project_dir`, else `cwd`; the
 // worktree (<project>/.claude/worktrees/<name>) from `workspace.current_dir`, else `cwd`, so a
 // session that moves into one mid-way shows it; a current folder outside the project keeps the
-// project_dir's worktree. Control characters never reach the terminal.
+// project_dir's worktree. The first `.claude/worktrees/<name>` in the path counts, never a
+// worktree's own `.claude` deeper in it (fix 2 A7). Control characters never reach the terminal.
 const parts = (d) => (typeof d === 'string' ? d.split(/[\\/]+/).filter(Boolean) : []);
 const first = (...dirs) => dirs.find((d) => typeof d === 'string' && d !== '');
 const treeAt = (p, i) => (p[i] === '.claude' && p[i + 1] === 'worktrees' && p[i + 2]) || null;
 function place(input) {
   let root = parts(first(input?.workspace?.project_dir, input?.cwd));
-  const at = root.lastIndexOf('.claude');
+  const at = root.findIndex((_, i) => i >= 1 && treeAt(root, i));
   const started = at >= 1 ? treeAt(root, at) : null;
   if (started) root = root.slice(0, at);
   if (!root.length) return '';

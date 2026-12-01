@@ -96,6 +96,9 @@ describe('the status line command', () => {
       [{ workspace: { project_dir: '/home/u/p' }, cwd: '/home/u/p/.claude/worktrees/x' }, 'p wt:x | 5h 23%'],
       [{ workspace: { project_dir: '/home/u/p/.claude/worktrees/g33', current_dir: '/home/u/p' } }, 'p | 5h 23%'],
       [{ workspace: { project_dir: '/home/u/p/.claude/worktrees/g33', current_dir: '/tmp' } }, 'p wt:g33 | 5h 23%'],
+      // A worktree's own .claude folder deeper in the path is not the project's (fix 2 A7).
+      [{ workspace: { project_dir: '/home/u/p/.claude/worktrees/g33/.claude/skills' } }, 'p wt:g33 | 5h 23%'],
+      [{ cwd: '/home/u/p/.claude/worktrees/g33/.claude' }, 'p wt:g33 | 5h 23%'],
       [{ cwd: '/home/u/x\u001b[31m' }, 'x?[31m | 5h 23%'],
       [{ workspace: { project_dir: 42 } }, '5h 23%'],
     ];

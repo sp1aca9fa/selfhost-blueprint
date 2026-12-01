@@ -155,13 +155,20 @@ const clock = (epochS, nowS, timeZone) => {
   return new Intl.DateTimeFormat('en-GB', options).format(new Date(epochS * 1000)).replace(',', '');
 };
 
-// The status line: `5h 23% (resets 15:00) | 7d 41% (resets Fri 03:00)` (W63: the weekly reset
-// with its weekday, as it can be days away; with its date when over 6 days away, so it never reads
-// as later today), an unknown window as `5h ?`.
+// A day number for the local calendar date of epochS in timeZone.
+const localDay = (epochS, timeZone) => {
+  const format = new Intl.DateTimeFormat('en-GB', { year: 'numeric', month: 'numeric', day: 'numeric', timeZone });
+  const part = Object.fromEntries(format.formatToParts(new Date(epochS * 1000)).map((p) => [p.type, Number(p.value)]));
+  return Date.UTC(part.year, part.month - 1, part.day) / 86400000;
+};
+// The weekly reset with its weekday, as it can be days away (W63); with its date when its local date
+// is 7 or more days after today's, so it never reads as today. Local calendar dates, not seconds:
+// a DST change moves the local time by an hour (fix 2 A6).
 const weekly = (epochS, nowS, timeZone) =>
-  epochS - nowS > 6 * 86400
+  localDay(epochS, timeZone) - localDay(nowS, timeZone) > 6
     ? clock(epochS, nowS, timeZone)
     : new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(new Date(epochS * 1000));
+// The status line: `5h 23% (resets 15:00) | 7d 41% (resets Fri 03:00)`, an unknown window as `5h ?`.
 export function statusText(record, nowS, timeZone) {
   const [five, seven] = WINDOWS.map((spec) => record[spec.key] ?? null);
   const left = five ? `5h ${Math.round(five.used_percentage)}% (resets ${clock(five.resets_at, nowS, timeZone)})` : '5h ?';
@@ -219,9 +226,8 @@ const shortAge = (s) =>
 const longAge = (s) =>
   s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : s < 86400 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 86400)} d`;
 
-function inspect(file, nowS) {
+function inspect(file, nowS, read = readUsage(file)) {
   requireFile(file);
-  const read = readUsage(file);
   if (!read.data) return { why: read.why };
   const { data } = read;
   const readAge = isNumber(data.read_at) ? Math.floor(nowS - data.read_at) : null;
@@ -240,8 +246,8 @@ function inspect(file, nowS) {
 
 // The machine form for /build: {fiveHour, sevenDay, ageSeconds, ageFrom, stale, summary}; each
 // window {pct, resetsAt, ageSeconds}.
-export function assess(file, nowS) {
-  const seen = inspect(file, nowS);
+export function assess(file, nowS, read = undefined) {
+  const seen = inspect(file, nowS, read);
   const result = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: `unknown (${seen.why})` };
   if (seen.data) {
     for (const { spec, window, age } of seen.checks) {
@@ -257,21 +263,19 @@ export function assess(file, nowS) {
   return result;
 }
 
-// The check's fresh reading (plan 1b): a reply's own status line write can land just after the
-// check starts, and another session's write or an older own one can hide this session's newer
-// usage. So unless the stored reading is this session's (`ownId`) and at most OWN_WRITE_S old,
-// it waits up to waitMs (2 s in all) for a write that changes `read_at` or `session_id`, then
-// is assessed again. No readable file: no wait.
+// The check's fresh reading (plan 1b; fix 2 A1): the check runs in a reply whose own status line
+// write lands only after it starts (a debounce and a node start), so any stored reading, this
+// session's newest included, can miss what agents spent since. It always waits up to waitMs (2 s
+// in all) for a write that changes `read_at` or `session_id`, then is assessed again. No readable
+// file: no wait. One read decides both the no-wait case and the mark (A3).
 export const WRITE_WAIT_MS = 2000;
-export const OWN_WRITE_S = 30;
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function assessWaiting(file, { ownId, now = () => Date.now() / 1000, pause = sleep, waitMs = WRITE_WAIT_MS } = {}) {
-  const first = assess(file, now());
-  const data = readUsage(file).data;
-  const own = typeof ownId === 'string' && SESSION_ID.test(ownId) && data?.session_id === ownId;
-  if (!data || (own && isNumber(first.ageSeconds) && first.ageSeconds >= 0 && first.ageSeconds <= OWN_WRITE_S)) return first;
+export function assessWaiting(file, { now = () => Date.now() / 1000, pause = sleep, waitMs = WRITE_WAIT_MS } = {}) {
+  requireFile(file);
+  const read = readUsage(file);
+  if (!read.data) return assess(file, now(), read);
   const mark = (d) => d && `${d.read_at}|${d.session_id}`;
-  const was = mark(data);
+  const was = mark(read.data);
   for (let waited = 0; waited < waitMs; waited += 100) {
     pause(100);
     if (mark(readUsage(file).data) !== was) break;
@@ -332,8 +336,11 @@ export function describeUsage(file, nowS, timeZone) {
   else if (age > STALE_AFTER_S) head += `: stale (${from === 'reply' ? 'no reply' : 'no session has reported'} for ${longAge(age)})`;
   else if (stale) head += ': stale (a reset has passed)';
   const lines = [head];
-  for (const { spec, window, why, resetsAt } of checks) {
-    if (window) lines.push(`${spec.label}: ${window.used_percentage}% used, resets ${clock(window.resets_at, nowS, timeZone)}`);
+  // Each window with its own age (fix 2 A5): the head's reply time is only the newest window's.
+  const old = (s) => (s === null ? 'age unknown' : `${longAge(s)} old`);
+  for (const { spec, window, why, resetsAt, age: windowAge } of checks) {
+    const at = spec.key === 'seven_day' ? weekly : clock;
+    if (window) lines.push(`${spec.label}: ${window.used_percentage}% used, resets ${at(window.resets_at, nowS, timeZone)} (${old(windowAge)})`);
     else if (why === 'reset passed') lines.push(`${spec.label}: unknown (reset at ${clock(resetsAt, nowS, timeZone)} passed)`);
     else lines.push(`${spec.label}: unknown (${why})`);
   }
@@ -344,7 +351,7 @@ export function describeUsage(file, nowS, timeZone) {
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const at = args.indexOf('--session');
-  // The own session id (the wait and agentsOther), by default the one Claude Code's Bash tool sets.
+  // The own session id (agentsOther), by default the one Claude Code's Bash tool sets.
   const ownId = at === -1 ? process.env.CLAUDE_CODE_SESSION_ID : args[at + 1];
   const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1);
   if (rest.some((arg) => arg !== '--json') || (at !== -1 && (ownId === undefined || ownId.startsWith('--')))) {
@@ -356,7 +363,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     const file = usageFile();
     const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     if (json) {
-      const result = assessWaiting(file, { ownId });
+      const result = assessWaiting(file);
       console.log(JSON.stringify({ ...result, agentsOther: otherAgents(configDir, ownId, Date.now() / 1000) }));
     } else {
       const nowS = Date.now() / 1000;

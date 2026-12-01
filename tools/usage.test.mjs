@@ -13,7 +13,7 @@ const scratch = mkdtempSync(join(tmpdir(), 'usage-test-'));
 Object.assign(process.env, { HOME: scratch, CLAUDE_CONFIG_DIR: join(scratch, 'config'), CLAUDE_USAGE_FILE: join(scratch, 'env-usage.json'), TZ: 'UTC', CLAUDE_CODE_SESSION_ID: 'aaaa1111' });
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-const { STALE_AFTER_S, TAIL_BYTES, WINDOWS, assess, assessWaiting, checkWindow, dataTime, describeUsage, otherAgents, recordStatus, usageFile } =
+const { STALE_AFTER_S, TAIL_BYTES, WINDOWS, assess, assessWaiting, checkWindow, dataTime, describeUsage, otherAgents, recordStatus, statusText, usageFile } =
   await import('./usage.mjs');
 const SCRIPT = fileURLToPath(new URL('./usage.mjs', import.meta.url));
 
@@ -93,11 +93,18 @@ describe('recording a status line', () => {
     assert.deepEqual(stored(file), { ...expected, seven_day: win(41, NOW + 3 * D, NOW - 30) });
   });
 
-  it('the status line gives the weekly reset with its weekday (W63), and its date when over 6 days away', () => {
+  it('the status line gives the weekly reset with its weekday (W63), and its date when its local date is 7 days on', () => {
     const weekly = (resetS) => record(freshFile(), NOW, status(win(23.4, NOW + 2 * H), win(41, resetS))).line.split(' | ')[1];
     assert.equal(weekly(NOW + 6 * D), '7d 41% (resets Fri 19:26)');
-    assert.equal(weekly(NOW + 6 * D + 1), '7d 41% (resets Fri 4 Dec 19:26)');
+    assert.equal(weekly(NOW + 6 * D + 4 * H + 33 * 60), '7d 41% (resets Fri 23:59)');
+    assert.equal(weekly(NOW + 6 * D + 4 * H + 34 * 60), '7d 41% (resets Sat 5 Dec 00:00)');
     assert.equal(weekly(NOW + 6 * D + 8 * H), '7d 41% (resets Sat 5 Dec 03:26)');
+    // Local calendar dates across a DST change (fix 2 A6): 5 d 23 h 45 min to next Monday's 00:15
+    // (spring, an hour lost) is still 7 dates on; 7 d 40 min to Sunday (autumn) is 6 dates on.
+    const berlin = (nowS, resetS) => statusText({ seven_day: win(41, resetS) }, nowS, 'Europe/Berlin').split(' | ')[1];
+    const utc = (...a) => Date.UTC(...a) / 1000;
+    assert.equal(berlin(utc(2027, 2, 22, 22, 30), utc(2027, 2, 28, 22, 15)), '7d 41% (resets Mon 29 Mar 00:15)');
+    assert.equal(berlin(utc(2027, 9, 24, 22, 10), utc(2027, 9, 31, 22, 50)), '7d 41% (resets Sun 23:50)');
   });
 
   it('a window missing from the input is not written', () => {
@@ -139,7 +146,9 @@ describe('recording a status line', () => {
     const out = assess(file, NOW);
     assert.deepEqual([out.fiveHour.ageSeconds, out.sevenDay.ageSeconds, out.ageSeconds, out.stale], [2 * H, 5, 2 * H, true]);
     assert.equal(out.summary, '5h 20% 7d 31% age 2h stale');
-    assert.match(describeUsage(file, NOW, 'UTC')[0], /, last reply 5 s ago \(session busy\): stale \(a window is 2 h old\)$/);
+    const [head, ...windows] = describeUsage(file, NOW, 'UTC');
+    assert.match(head, /, last reply 5 s ago \(session busy\): stale \(a window is 2 h old\)$/);
+    assert.deepEqual(windows, ['5-hour: 20% used, resets 20:26 (2 h old)', 'Weekly: 31% used, resets Tue 19:26 (5 s old)']);
   });
 
   it('an undated write never dates the file: the stored read time stays and the age is unknown (A1)', () => {
@@ -151,6 +160,7 @@ describe('recording a status line', () => {
     assert.deepEqual([out.fiveHour.ageSeconds, out.sevenDay.ageSeconds, out.ageSeconds, out.stale], [2 * H, null, null, true]);
     assert.equal(out.summary, '5h 20% 7d 30% age unknown stale');
     assert.match(describeUsage(file, NOW, 'UTC')[0], /, last reply 2 h ago \(session old\): stale \(no reply time\)$/);
+    assert.equal(describeUsage(file, NOW, 'UTC')[2], 'Weekly: 30% used, resets Tue 19:26 (age unknown)');
   });
 
   it('a newer lower reading of the same window replaces a higher one (W67: plan change)', () => {
@@ -405,7 +415,7 @@ describe('reading the file', () => {
     assert.deepEqual(describeUsage(file, NOW, 'UTC'), [
       `${file.replace(scratch, '~')}, last reply 14 min ago (session aaaa1111): stale (no reply for 14 min)`,
       '5-hour: unknown (reset at 19:25 passed)',
-      'Weekly: 41% used, resets Tue 1 Dec 19:26',
+      'Weekly: 41% used, resets Tue 19:26 (14 min old)',
     ]);
     assert.deepEqual(describeUsage(join(scratch, 'none.json'), NOW, 'UTC'), ['No usage file at ~/none.json: usage unknown (stale).']);
     const refresh = fileWith({ read_from: 'refresh', ...dated(NOW - 840, { seven_day: both.seven_day }) });
@@ -422,47 +432,54 @@ describe('a fresh reading at the check (plan 1b)', () => {
     return { now: () => ms / 1000, pause: (wait) => ((ms += wait), (pauses += 1), onPause(pauses)), pauses: () => pauses };
   };
 
-  const own = (c) => ({ ...c, ownId: 'aaaa1111' });
-
   it('a reading over 600 s old waits for a newer write and assesses it again', () => {
     const file = fileWith(dated(NOW - 900, both));
     const c = clock((n) => n === 3 && writeFileSync(file, JSON.stringify({ version: 1, read_from: 'reply', ...dated(NOW, both) })));
-    const out = assessWaiting(file, own(c));
+    const out = assessWaiting(file, c);
     assert.deepEqual([out.stale, out.ageSeconds, c.pauses()], [false, 0, 3]);
   });
 
   it('no newer write within 2 s: the stale reading', () => {
     const c = clock();
-    const out = assessWaiting(fileWith(dated(NOW - 900, both)), own(c));
+    const out = assessWaiting(fileWith(dated(NOW - 900, both)), c);
     assert.deepEqual([out.stale, out.ageSeconds, c.pauses()], [true, 902, 20]);
   });
 
-  it("waits unless the reading is this session's and at most 30 s old (A2)", () => {
+  it("always waits for the reply's own write, a fresh own reading too (fix 2 A1)", () => {
+    // Nothing writes: every readable file waits the full 2 s (this session's 1 s old reading too).
     const cases = [
-      [own, dated(NOW - 30, both), 0],
-      [own, dated(NOW - 31, both), 20],
-      [own, { session_id: 'other', ...dated(NOW - 5, both) }, 20],
-      [(c) => c, dated(NOW - 5, both), 20],
-      [own, { read_at: NOW - 5, ...both }, 20],
+      dated(NOW - 1, both),
+      dated(NOW - 30, both),
+      { session_id: 'other', ...dated(NOW - 5, both) },
+      { read_at: NOW - 5, ...both },
+      dated(NOW - 30, { ...both, five_hour: win(90, NOW - 60) }),
     ];
-    for (const [who, data, pauses] of cases) {
+    for (const data of cases) {
       const c = clock();
-      assessWaiting(fileWith(data), who(c));
-      assert.equal(c.pauses(), pauses, JSON.stringify(data));
+      assessWaiting(fileWith(data), c);
+      assert.equal(c.pauses(), 20, JSON.stringify(data));
     }
-    // This session's write ends the wait even when its reply is not the newest.
-    const file = fileWith({ session_id: 'other', ...dated(NOW - 5, both) });
-    const c = clock((n) => n === 2 && writeFileSync(file, JSON.stringify({ version: 1, read_from: 'reply', ...dated(NOW - 5, both) })));
-    assessWaiting(file, own(c));
-    assert.equal(c.pauses(), 2);
+    // This session's reading 20 s old; the reply's own write lands on the 3rd pause and is the one
+    // assessed, with what agents spent since (ADV1).
+    const file = fileWith(dated(NOW - 20, both));
+    const newer = { version: 1, session_id: 'aaaa1111', read_from: 'reply', ...dated(NOW, { ...both, five_hour: win(24.4, NOW + 2 * H) }) };
+    const c = clock((n) => n === 3 && writeFileSync(file, JSON.stringify(newer)));
+    const out = assessWaiting(file, c);
+    assert.deepEqual([out.fiveHour.pct, out.ageSeconds, c.pauses()], [24.4, 0, 3]);
+    // A write by another session with the same reply time ends the wait too.
+    const other = fileWith({ session_id: 'other', ...dated(NOW - 5, both) });
+    const d = clock((n) => n === 2 && writeFileSync(other, JSON.stringify({ version: 1, session_id: 'aaaa1111', read_from: 'reply', ...dated(NOW - 5, both) })));
+    assessWaiting(other, d);
+    assert.equal(d.pauses(), 2);
   });
 
-  it('no wait for a fresh own reading, with a passed reset too, or no file', () => {
-    const files = [fileWith(dated(NOW - 30, { ...both, five_hour: win(90, NOW - 60) })), join(scratch, 'none', 'usage.json')];
-    for (const file of files) {
+  it('no wait without a readable file', () => {
+    const bad = freshFile();
+    writeFileSync(bad, 'not json');
+    for (const file of [join(scratch, 'none', 'usage.json'), bad]) {
       const c = clock();
-      assessWaiting(file, own(c));
-      assert.equal(c.pauses(), 0, file);
+      const out = assessWaiting(file, c);
+      assert.deepEqual([c.pauses(), out.stale, out.fiveHour], [0, true, null], file);
     }
   });
 
@@ -547,10 +564,10 @@ describe('the command', () => {
     assert.deepEqual(JSON.parse(none.stdout), { ...unknown, agentsOther: null });
     const nowS = Math.floor(Date.now() / 1000);
     writeFileSync(process.env.CLAUDE_USAGE_FILE, JSON.stringify({ version: 1, session_id: 'aaaa1111', ...dated(nowS, { five_hour: win(12, nowS + H) }) }));
-    // This session's fresh reading (CLAUDE_CODE_SESSION_ID): no 2 s wait.
+    // This session's fresh reading (CLAUDE_CODE_SESSION_ID) still waits 2 s for a newer write (A1).
     const started = Date.now();
     const out = JSON.parse(run('--json').stdout);
-    assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`);
+    assert.ok(Date.now() - started >= 1900, `${Date.now() - started} ms`);
     assert.equal(out.fiveHour.pct, 12);
     assert.equal(out.sevenDay, null);
     assert.equal(out.stale, false);
