@@ -66,8 +66,18 @@ lasting, light where they are visible or recomputed.
 ## 5. Hosting
 
 On the home server: section 2-7 of [home-server.md](home-server.md) (a new port and job minute in
-the private table). On the main PC: `ops/copy-backups.sh install <<SERVER_ALIAS>> ~/backups/<<APP>>`
-([main-pc.md](main-pc.md)). Record the real values in `private/ops/notes.md`.
+the private table). On the main PC ([main-pc.md](main-pc.md)), the backup copy runs only through
+run-pushed ([sandbox.md](sandbox.md#commands-that-must-run-outside-the-sandbox)):
+- The project's `ops/run-pushed.conf` from the template, with the server alias filled in; it and
+  `ops/copy-backups.sh` go on the profile's trust-territory paths. Committed, then pushed by the
+  owner.
+- `~/backups/<<APP>>` and `~/.local/share/<<APP>>/analysis` exist and are write-protected for every
+  Claude session in the user settings (`sandbox.filesystem.denyWrite`, plus `Edit` and `Write`
+  denies in `permissions.deny`, in `~/` form): an owner step, before the first copy.
+- The owner adds the project with O1 (`run-pushed-install.sh --project`), then, once the table is on
+  main, registers the Windows task with O4 (`run-pushed-install.sh --task <<APP>>`).
+
+Record the real values in `private/ops/notes.md`.
 
 ## 6. First loop
 
