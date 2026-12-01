@@ -19,6 +19,20 @@ not use the loop has no `docs/agents.md`; `/build` then stops at once.
 A project's own `.claude/agents/<name>.md` overrides the shared agent of the same name. Use that
 only for a real exception, and say why in the profile.
 
+## How a change lands
+
+A session cannot write the live rules in the main checkout, so it cannot rewrite its own guards. A
+change to the blueprint is built and reviewed on a branch (`wt/<name>` or `worktree-agent-<hex>`).
+When its reviews are done, the session adds the branch name as a line of `private/land-queue.txt`
+(one name per line, in landing order; `#` comments and blank lines skipped), and the actions file
+holds one step: land the waiting branches. The owner runs `tools/land-all.sh --dry-run`, then
+`tools/land-all.sh`, from a terminal outside the sandbox with no session open in the folder. It
+refuses unless the checkout is the main one (not a linked worktree), on `main` with no change to a
+tracked file, and every queued line is one local branch of that form; it merges the branches main
+does not have yet in queue order, stops at the first conflict with `git merge --abort` (nothing after
+it is tried), prints one line per branch, and never pushes or edits the queue. The owner then pushes
+as usual; the next session removes the landed lines after checking `git branch --merged main`.
+
 ## Roles and defaults
 
 The loop itself (tiers, Tier 3, questions, the owner's actions file, the setup review) is in
