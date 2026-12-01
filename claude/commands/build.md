@@ -400,6 +400,13 @@ fresh one (above); for a builder, the files the spec lets it edit are checked fo
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 
+ETA (W62): after the plan and at each hand-off rewrite, the main session reads the clock (`date`,
+never a guess), estimates the finish from the stages left (chunks, checks, reviews, fix rounds; from
+earlier tasks' `eta:` log lines once measured), logs `eta: <now> <stage> <finish>` and rewrites the
+run folder's `eta.json` for the status line: `task`, `stage`, `finish` (ISO, from `date -Iseconds -d
+'+<n> min'`), `paused` (null, or why: a usage or owner wait), `done` (true at the end), `updated`.
+Progress notes give the finish once, then on a 15+ min move or when a usage wait will likely cut it.
+
 ## 6. Writing for the owner (the actions file)
 
 The owner decides from the actions file alone, without asking and without opening other docs.
