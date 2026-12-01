@@ -19,15 +19,23 @@
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
   C.lang = +(store("g7-6-lang-" + (root.getAttribute("data-app") || "")) || 0);
   C.L = function (x) { if (x == null) return ""; if (typeof x === "string") return x; return x[C.lang] || x[0]; };
-  C.n = function (v, d) { return v == null ? "No data" : Number(v).toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }); };
-  C.yen = function (v) { if (v == null) return "No data"; return (v < 0 ? "-¥" : "¥") + C.n(Math.abs(v)); };
-  C.usd = function (v) { if (v == null) return "No data"; return (v < 0 ? "-$" : "$") + C.n(Math.abs(v), 2); };
-  C.signedYen = function (v) { return v >= 0 ? "▲ +¥" + C.n(v) : "▼ -¥" + C.n(-v); };
-  C.pct = function (v, d) { if (v == null) return "No data"; return (v > 0 ? "+" : v < 0 ? "-" : "") + Math.abs(v).toFixed(d == null ? 1 : d) + "%"; };
+  /* Unknown stays unknown (docs/design.md, "Tables and numbers"): a value is known only when it is a
+     finite number or a numeric string. null, undefined, "", NaN, Infinity and anything else format as
+     "No data", never as 0, "NaN" or "∞". */
+  var known = (C.known = function (v) {
+    return (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && isFinite(Number(v));
+  });
+  C.n = function (v, d) { return !known(v) ? "No data" : Number(v).toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }); };
+  C.yen = function (v) { if (!known(v)) return "No data"; v = Number(v); return (v < 0 ? "-¥" : "¥") + C.n(Math.abs(v)); };
+  C.usd = function (v) { if (!known(v)) return "No data"; v = Number(v); return (v < 0 ? "-$" : "$") + C.n(Math.abs(v), 2); };
+  C.signedYen = function (v) { if (!known(v)) return "No data"; v = Number(v); return v >= 0 ? "▲ +¥" + C.n(v) : "▼ -¥" + C.n(-v); };
+  C.pct = function (v, d) { if (!known(v)) return "No data"; v = Number(v); return (v > 0 ? "+" : v < 0 ? "-" : "") + Math.abs(v).toFixed(d == null ? 1 : d) + "%"; };
   C.tone = function (v) { return v > 0 ? "good" : v < 0 ? "bad" : ""; };
   /* amounts hidden by the eye (Tora) */
   C.amt = function (txt) { return '<span class="amt"><span>' + txt + "</span></span>"; };
   C.figYen = function (v, signed) {
+    if (!known(v)) return "No data";
+    v = Number(v);
     var s = signed ? (v >= 0 ? "+" : "-") : "";
     return C.amt(s + '<span class="cur">¥</span>' + C.n(Math.abs(v)));
   };

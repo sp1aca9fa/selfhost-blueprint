@@ -1,13 +1,17 @@
 // Design base: the fit check (docs/design.md). Screenshots pages at the design sizes, light and dark, and
-// reports what breaks the size rule: a page taller than the window at desktop sizes ("scrolls N px"),
-// a page on the 4K not enlarged to the full HD layout ("not enlarged"), sideways page scroll at any
-// size, console errors, failed requests.
-// Generic version of the 6 Levels sample's shared/shoot.mjs.
+// reports what breaks the size rule: a page taller than the window at the desktop sizes ("scrolls N
+// layout px"), a page not laid out at its full HD width ("not enlarged" on a bigger monitor, "zoomed too
+// far" when zoomed where it should not be), sideways page scroll at any size, console errors, failed
+// requests. A failed font request is a warning only (WARN line): the base loads no web font, so one
+// comes from the project's own font files and the page still renders with the fallback.
+// Generic version of the 6 Levels sample's shared/shoot.mjs. A project keeps it in scripts/, not in
+// the static design/ folder (docs/design.md, "Using the base").
 //
-// Usage: node design/shoot.mjs <outdir> <page> [page ...] [--sizes=fhd,phone] [--themes=light] [--query=a=1&b=2]
+// Usage: node scripts/shoot.mjs <outdir> <page> [page ...] [--sizes=fhd,phone] [--themes=light] [--query=a=1&b=2]
 //   <page>: a URL (http://localhost:3000/positions) or an .html file path.
 //   Each page opens with ?theme=<light|dark> plus --query, and the browser's colour scheme set to match.
-//   Writes <outdir>/<page name>-<size>-<theme>.png (full page). Last line: the verdict; exit 1 on problems.
+//   Writes <outdir>/<page name>-<size>-<theme>.png (full page); two pages with the same name refuse.
+//   Last line: the verdict; exit 1 on problems (the fit check's FAIL counts as a CHECKS failure).
 // Playwright comes from the project (playwright or playwright-core in node_modules), nothing is downloaded.
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -26,8 +30,10 @@ export const SIZES = [
   ["4k", 3840, 2030, 3840, 2160],
 ];
 export const THEMES = ["light", "dark"];
-// Sizes where the main view must fit the window (the desktop and half layouts on the full HD and 4K).
-export const FIT = new Set(["fhd", "4khalf", "4k"]);
+// Sizes where the main view must fit the window: the desktop layout, at full HD and on the full 4K
+// window. G28 rule 2 says "on desktop"; the half layout (portrait, 4khalf) is its own layout and may
+// scroll like the phone.
+export const FIT = new Set(["fhd", "4k"]);
 
 export function parseArgs(argv) {
   const opt = { sizes: SIZES, themes: THEMES, query: "" };
@@ -49,7 +55,14 @@ export function parseArgs(argv) {
     else throw new Error(`unknown option: --${k}`);
   }
   const [out, ...pages] = rest;
-  if (!out || !pages.length) throw new Error("usage: node design/shoot.mjs <outdir> <page> [page ...] [--sizes=..] [--themes=..] [--query=..]");
+  if (!out || !pages.length) throw new Error("usage: node scripts/shoot.mjs <outdir> <page> [page ...] [--sizes=..] [--themes=..] [--query=..]");
+  // Two pages that map to one file name would overwrite each other's screenshots: refuse.
+  const seen = new Map();
+  for (const p of pages) {
+    const n = pageName(p);
+    if (seen.has(n)) throw new Error(`two pages share the file name "${n}": ${seen.get(n)} and ${p}`);
+    seen.set(n, p);
+  }
   return { out, pages, ...opt };
 }
 
@@ -62,11 +75,22 @@ export function pageUrl(arg, theme, query) {
   return u.href;
 }
 
-// A file name for a page: its last two path parts ("saku/positions.html" -> "saku-positions").
+// A file name for a page: its last two path parts ("saku/positions.html" -> "saku-positions"), and for
+// a URL its query and hash as a slug ("/app/positions#tab=a" -> "app-positions-tab-a"), so page tabs
+// get their own shots.
 export function pageName(arg) {
-  const p = /^(https?|file):/.test(arg) ? new URL(arg).pathname : arg;
+  const isUrl = /^(https?|file):/.test(arg);
+  const u = isUrl ? new URL(arg) : null;
+  const p = isUrl ? u.pathname : arg;
   const parts = p.replace(/\.html?$/, "").split(/[\\/]/).filter(Boolean).slice(-2);
-  return parts.join("-") || "index";
+  const base = parts.join("-") || "index";
+  const extra = isUrl ? (u.search + u.hash).replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "") : "";
+  return extra ? `${base}-${extra}` : base;
+}
+
+// A failed request for a font (its type, a font file, or a font CDN): a warning, not a problem.
+export function isFontRequest(url, type) {
+  return type === "font" || /\.(woff2?|ttf|otf)([?#]|$)/i.test(url) || /^https?:\/\/fonts\.(googleapis|gstatic)\.com\//.test(url);
 }
 
 // The layout width a size must get: its window width scaled as on a full HD monitor (1920 on the 4K,
@@ -77,15 +101,21 @@ export function layoutWidth(label) {
   return Math.round(s[1] * 1920 / Math.max(s[3], 1920));
 }
 
-// What a measured page breaks. m: { sw, iw, sh, ih } (scroll and window width and height, CSS px) and
-// z, the zoom on <html> as the browser computes it (1 when scale.js did not run).
+// What a measured page breaks. m: { sw, iw, sh, ih } (scroll and window width and height, window px) and
+// z, the zoom on <html> as the browser computes it (1 when scale.js did not run). The scroll is reported
+// in layout px (window px / zoom: 60 layout px on the 4K are 120 window px), the unit the page is built in;
+// with no readable zoom it stays in window px, said so.
 export function problemsOf(label, m) {
   const out = [];
+  const z = m.z > 0 ? m.z : null;
   if (m.sw > m.iw + 1) out.push("horizontal page scroll");
-  if (FIT.has(label) && m.sh > m.ih + 2) out.push(`scrolls ${m.sh - m.ih} px`);
-  const want = layoutWidth(label), got = Math.round(m.iw / m.z);
-  if (!(m.z > 0)) out.push("zoom unknown: could not read the zoom on <html>");
-  else if (Math.abs(got - want) > 1) out.push(`not enlarged: lays out ${got} px wide, not ${want} (load design/scale.js first)`);
+  if (FIT.has(label) && m.sh > m.ih + 2) {
+    out.push(z ? `scrolls ${Math.round((m.sh - m.ih) / z)} layout px` : `scrolls ${m.sh - m.ih} window px`);
+  }
+  if (!z) { out.push("zoom unknown: could not read the zoom on <html>"); return out; }
+  const want = layoutWidth(label), got = Math.round(m.iw / z);
+  if (got - want > 1) out.push(`not enlarged: lays out ${got} px wide, not ${want} (load design/scale.js first)`);
+  else if (want - got > 1) out.push(`zoomed too far: lays out ${got} px wide, not ${want} (zoom ${z}; scale.js zooms only above full HD)`);
   return out;
 }
 
@@ -103,7 +133,7 @@ async function main() {
   const { chromium } = loadPlaywright();
   fs.mkdirSync(a.out, { recursive: true });
   const browser = await chromium.launch();
-  let bad = 0, shots = 0;
+  let bad = 0, shots = 0, warned = 0;
   for (const p of a.pages) {
     if (!/^(https?|file):/.test(p) && !fs.existsSync(p)) { console.log(`MISSING ${p}`); bad++; continue; }
     for (const [label, w, h, sw, sh] of a.sizes) {
@@ -111,10 +141,13 @@ async function main() {
         const ctx = await browser.newContext({ viewport: { width: w, height: h }, screen: { width: sw, height: sh },
           deviceScaleFactor: 1, colorScheme: theme, reducedMotion: "reduce" });
         const page = await ctx.newPage();
-        const errs = [];
+        const errs = [], warns = [];
         page.on("console", (m) => { if (m.type() === "error") errs.push(m.text()); });
         page.on("pageerror", (e) => errs.push(String(e)));
-        page.on("requestfailed", (r) => errs.push("request failed: " + r.url()));
+        page.on("requestfailed", (r) => {
+          if (isFontRequest(r.url(), r.resourceType())) warns.push("font request failed: " + r.url());
+          else errs.push("request failed: " + r.url());
+        });
         await page.goto(pageUrl(p, theme, a.query), { waitUntil: "networkidle" });
         await page.waitForTimeout(400);
         const name = `${pageName(p)}-${label}-${theme}.png`;
@@ -124,13 +157,15 @@ async function main() {
           z: parseFloat(getComputedStyle(document.documentElement).zoom) }));
         const all = [...new Set(errs), ...problemsOf(label, m)];
         shots++;
+        if (warns.length) { warned++; console.log(`WARN ${name}: ${[...new Set(warns)].join(" | ")}`); }
         if (all.length) { bad++; console.log(`${name}: ${all.join(" | ")}`); }
         await ctx.close();
       }
     }
   }
   await browser.close();
-  console.log(bad ? `FAIL: ${bad} of ${shots} shots with problems` : `PASS: ${shots} shots clean`);
+  const w = warned ? ` (${warned} with font warnings)` : "";
+  console.log(bad ? `FAIL: ${bad} of ${shots} shots with problems${w}` : `PASS: ${shots} shots clean${w}`);
   process.exit(bad ? 1 : 0);
 }
 

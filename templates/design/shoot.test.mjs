@@ -1,7 +1,7 @@
 // Tests for the fit check's pure parts (no browser).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, SIZES } from "./shoot.mjs";
+import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, isFontRequest, SIZES, FIT } from "./shoot.mjs";
 
 test("parseArgs: defaults are every size and both themes", () => {
   const a = parseArgs(["out", "a.html"]);
@@ -37,17 +37,34 @@ test("pageUrl: theme and query go on the URL; a file path becomes a file URL", (
   assert.match(pageUrl("http://h/p", "dark", "theme=light"), /theme=dark$/);
 });
 
-test("pageName: the last two path parts, without .html", () => {
+test("pageName: the last two path parts, without .html, and a URL's query and hash as a slug", () => {
   assert.equal(pageName("/x/6-levels/saku/positions.html"), "saku-positions");
-  assert.equal(pageName("http://localhost:3000/app/positions?tab=1"), "app-positions");
+  assert.equal(pageName("http://localhost:3000/app/positions"), "app-positions");
+  assert.equal(pageName("http://localhost:3000/app/positions?tab=1"), "app-positions-tab-1");
+  assert.equal(pageName("http://localhost:3000/app/positions#tab=a"), "app-positions-tab-a");
   assert.equal(pageName("http://localhost:3000/"), "index");
 });
 
-test("problemsOf: page scroll counts only at the fit sizes; sideways scroll at any size", () => {
+test("pages with the same file name refuse; tabs in the hash get their own names", () => {
+  // two tabs of one page: two names, both shot
+  const a = parseArgs(["out", "http://h/app/positions#tab=a", "http://h/app/positions#tab=b"]);
+  assert.equal(a.pages.length, 2);
+  assert.notEqual(pageName(a.pages[0]), pageName(a.pages[1]));
+  // the same name twice would overwrite one page's screenshots with the other's
+  assert.throws(() => parseArgs(["out", "x/saku/positions.html", "y/saku/positions.html"]),
+    /two pages share the file name "saku-positions": x\/saku\/positions\.html and y\/saku\/positions\.html/);
+  assert.throws(() => parseArgs(["out", "a.html", "a.html"]), /two pages share the file name "a"/);
+});
+
+test("problemsOf: page scroll counts only at the desktop sizes, in layout px; sideways scroll at any size", () => {
   const fits = { sw: 1920, iw: 1920, sh: 942, ih: 940, z: 1 };
   assert.deepEqual(problemsOf("fhd", fits), []); // 2 px rounding allowed
-  assert.deepEqual(problemsOf("fhd", { ...fits, sh: 1000 }), ["scrolls 60 px"]);
-  assert.deepEqual(problemsOf("4k", { sw: 3840, iw: 3840, sh: 1000, ih: 940, z: 2 }), ["scrolls 60 px"]);
+  assert.deepEqual(problemsOf("fhd", { ...fits, sh: 1000 }), ["scrolls 60 layout px"]);
+  // on the 4K the window px are twice the layout px: 120 window px are 60 layout px
+  assert.deepEqual(problemsOf("4k", { sw: 3840, iw: 3840, sh: 2150, ih: 2030, z: 2 }), ["scrolls 60 layout px"]);
+  // the half window on the 4K is the half layout: it may scroll (G28 rule 2 says desktop)
+  assert.ok(!FIT.has("4khalf"));
+  assert.deepEqual(problemsOf("4khalf", { sw: 1920, iw: 1920, sh: 2068, ih: 2030, z: 2 }), []);
   assert.deepEqual(problemsOf("phone", { sw: 390, iw: 390, sh: 3000, ih: 844, z: 1 }), []); // the phone scrolls
   assert.deepEqual(problemsOf("portrait", { sw: 1080, iw: 1080, sh: 2500, ih: 1790, z: 1 }), []);
   assert.deepEqual(problemsOf("phone", { sw: 400, iw: 390, sh: 844, ih: 844, z: 1 }), ["horizontal page scroll"]);
@@ -71,9 +88,11 @@ test("problemsOf: a 4K shot not enlarged (zoom 1) is relaid and reported; zoom 2
     ["not enlarged: lays out 3840 px wide, not 1920 (load design/scale.js first)"]);
   assert.deepEqual(problemsOf("4khalf", { sw: 1920, iw: 1920, sh: 2030, ih: 2030, z: 1 }),
     ["not enlarged: lays out 1920 px wide, not 960 (load design/scale.js first)"]);
-  // a page zoomed where it should not be (full HD) is reported too
+  // a page zoomed where it should not be (full HD) is reported as zoomed too far, not "not enlarged"
   assert.deepEqual(problemsOf("fhd", { sw: 1920, iw: 1920, sh: 940, ih: 940, z: 2 }),
-    ["not enlarged: lays out 960 px wide, not 1920 (load design/scale.js first)"]);
+    ["zoomed too far: lays out 960 px wide, not 1920 (zoom 2; scale.js zooms only above full HD)"]);
+  assert.deepEqual(problemsOf("4k", { ...k, z: 4 }),
+    ["zoomed too far: lays out 960 px wide, not 1920 (zoom 4; scale.js zooms only above full HD)"]);
 });
 
 test("problemsOf: an unreadable zoom is reported, never taken as 1", () => {
@@ -81,4 +100,17 @@ test("problemsOf: an unreadable zoom is reported, never taken as 1", () => {
   for (const z of [NaN, undefined, 0]) {
     assert.deepEqual(problemsOf("4k", { ...k, z }), ["zoom unknown: could not read the zoom on <html>"], String(z));
   }
+  // a scroll with no readable zoom stays in window px and says so
+  assert.deepEqual(problemsOf("4k", { ...k, sh: 2150, z: NaN }),
+    ["scrolls 120 window px", "zoom unknown: could not read the zoom on <html>"]);
+});
+
+test("isFontRequest: font files, font-type requests and font CDNs are fonts; other requests are not", () => {
+  assert.ok(isFontRequest("https://fonts.googleapis.com/css2?family=Geist", "stylesheet"));
+  assert.ok(isFontRequest("https://fonts.gstatic.com/s/geist/v1/x.woff2", "font"));
+  assert.ok(isFontRequest("http://localhost:3000/design/fonts/Geist.woff2?v=2", "other"));
+  assert.ok(isFontRequest("http://localhost:3000/x", "font"));
+  assert.ok(!isFontRequest("http://localhost:3000/design/tokens.css", "stylesheet"));
+  assert.ok(!isFontRequest("http://localhost:3000/api/positions", "fetch"));
+  assert.ok(!isFontRequest("http://localhost:3000/woff2-report.json", "fetch"));
 });

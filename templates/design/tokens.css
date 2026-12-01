@@ -3,14 +3,16 @@
    height and a small type step. Components
    (levels.css) read these tokens and nothing else; a level never gets its own component.
    - Pro (Saku, much data): cool neutrals, the densest spacing.
-   - Standard (Tora, some data): stone neutrals (slightly warmer than Pro), a little more room.
-   - Friendly (the hub, less data): blush sand and espresso (cues from 5 Warm, its own palette), rounder,
-     with fewer things per screen. Warmth never comes from bigger elements.
+   - Standard (Tora, some data): warm paper neutrals (visibly warmer than Pro), a little more room.
+   - Friendly (the hub, less data): blush sand and espresso, rounder, with fewer things per screen.
+     Warmth never comes from bigger elements.
    The page sets three attributes on <html>: data-level (pro, standard or friendly; Saku pro, Tora standard,
    the hub friendly), data-theme (light or dark: there are no colours without it) and data-app (the accent).
    Status colours keep their meaning everywhere: good green, warning amber, bad / data problem / loss red.
-   The accent (per app, below) marks focus, selection, links and the primary button, never a state. */
-@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;600&display=swap");
+   The accent (per app, below) marks focus, selection, links and the primary button, never a state.
+   Fonts: no web font is loaded from here (a font CDN sees every visitor and is blocked in the sandbox).
+   Geist and Noto Sans JP are used when the project self-hosts them (docs/design.md, "Type"); otherwise
+   the system fallbacks below. */
 
 :root {
   --font: "Geist", "Noto Sans JP", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -76,9 +78,9 @@
     --fill-alpha: .14;
 }
 
-/* ---------- Standard (Tora, some data): warmer neutrals (warm paper, not blue-grey), a little more room ----------
-   Visible steps from Pro (fix round 1: the first tuning read as the same level): body 14 (Pro 13.5),
-   rows 36 (Pro 32), gaps +2, radius 10 (Pro 8). Figures and the title stay. */
+/* ---------- Standard (Tora, some data): warm paper neutrals (not blue-grey), a little more room ----------
+   Steps from Pro, meant to be seen: body 14 (Pro 13.5), rows 36 (Pro 32), gaps +2, radius 10 (Pro 8).
+   Figures and the title stay. */
 :root[data-level="standard"] {
     --t-title: 20px; --lh-title: 26px;
     --t-block: 14px;
@@ -194,9 +196,11 @@
 :root[data-app="tora"][data-theme="dark"]  { --accent: #9C86FF; --accent-ink: #120A33; --accent-soft: #1D1A3D; --accent-text: #B5A5FF; }
 :root[data-app="saku"][data-theme="light"] { --accent: #0D6EDD; --accent-ink: #FFFFFF; --accent-soft: #E6F0FC; --accent-text: #0956B0; }
 :root[data-app="saku"][data-theme="dark"]  { --accent: #5AA6FF; --accent-ink: #04162E; --accent-soft: #0E2140; --accent-text: #7DB8FF; }
-/* hub: a deep petrol blue, clearly apart from the green "Running" pill (fix round 1) and darker and greener than Saku's blue */
+/* hub: a deep petrol blue, clearly apart from the green "Running" pill and darker and greener than Saku's blue */
 :root[data-app="hub"][data-theme="light"]  { --accent: #0B5E86; --accent-ink: #FFFFFF; --accent-soft: #E2EEF5; --accent-text: #0A5379; }
 :root[data-app="hub"][data-theme="dark"]   { --accent: #62B9E3; --accent-ink: #03192A; --accent-soft: #0F2634; --accent-text: #86CCEE; }
-/* Pro and Standard light use grey surfaces: the selected-row tint blends from the surface so it never reads whiter than it. */
-:root[data-level="pro"][data-theme="light"][data-app], :root[data-level="standard"][data-theme="light"][data-app] {
+/* Pro and Standard light use grey surfaces: the selected-row tint blends from the surface so it never reads whiter than it.
+   Pro is also the level of a page with no data-level (as in the level blocks above). */
+:root:not([data-level])[data-theme="light"][data-app], :root[data-level="pro"][data-theme="light"][data-app],
+:root[data-level="standard"][data-theme="light"][data-app] {
   --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
