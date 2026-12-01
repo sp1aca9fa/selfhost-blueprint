@@ -1,43 +1,54 @@
 # Acceptance setup
 
-Not ready (2026-11-28): reviews found ways for this seed guard to write to a database that is not
-the seed's (the blueprint's global actions, the acceptance guard item). No project fills this file
-or points its Acceptance line here until that item is built and this line is gone; until then the
-profile's Acceptance line says `none yet` and nothing here runs.
-
 Read by the acceptance tester and the main session (`/build` section 5, steps 5-7): the tester uses
-the dev app on seeded data only.
+the dev app on seeded data only. Covered: one SQLite file, its path fixed in code, takes every write
+of an e2e run; a database server needs its own Tier 3 task first.
 
-- Database: `<.e2e/seed.db>`, a local file or a database on `localhost`, named by the e2e env file
-  (`<.env.e2e>`): the only one the seed writes, the dev command reads and the E2E tests open.
-- Seed command: `<pnpm seed:e2e>`. Dev command: `<pnpm dev:e2e>` (e2e mode), serving
-  `<http://localhost:3100>` (host `localhost` or `127.0.0.1` only). Both load only the e2e env file
-  and, before any write or migration, check the target read-only: they refuse (exit `<3>`, `refused:
-  not an e2e database`) unless it is local and empty or holds the table `<e2e_seed_marker>`, which
-  only the seed creates. A missing SQLite file counts as empty and is neither opened nor created; an
-  error in the check is a refusal. In e2e mode both also refuse (exit `<3>`, `refused: outbound
-  credential set`) when any of `<SMTP_URL, DISCORD_WEBHOOK_URL, PUSH_TOKEN>` is set, from any env
-  file; sends, live fetches and server caches are off.
-- The seed resets in place (rows deleted and reinserted in one transaction, never the file deleted
-  or the database dropped), writes a new seed-run id to the marker table and prints `seed run: <id>`
-  after the commit. The dev command serves `GET <URL>/__e2e/target`: `seed run: <id>; outbound:
-  off`, the id read from the database on each request.
-- Seed guard test: `<packages/db/seed-guard.test.ts>`, part of CHECKS, run alone with `<pnpm vitest
-  run packages/db/seed-guard.test.ts>`. It runs each command in a fresh temp folder with a copy of
-  the e2e env file and its own `.env` (never the repo's), planting in both: a non-empty database
-  with no marker that opens (a file in the temp folder or a throwaway database), and one outbound
-  credential (a URL under `.invalid`). Each test asserts that refusal's exit and message and the
-  planted database unchanged: `<4>` tests (a run alone reports that many passed).
+- Launcher: `e2e/launch.mjs` and `e2e/verdict.mjs`, from the blueprint's `templates/e2e/` (their
+  headers list the checks); every e2e command runs through it, inside the sandbox, never excluded.
+  `e2e/e2e.env`, committed, no secrets: `<APP>_E2E=1` (e2e mode) and every `env.example` name, empty
+  or local. CHECKS: `node e2e/launch.mjs --check`, and a test that `env.example` names every
+  variable the code reads (dynamic reads listed by hand).
+- Database: in e2e mode the one resolver (`<packages/db/src/env.ts>`) returns `<repo
+  root>/.e2e/seed.db`, reads no database variable and no env file, and puts data, state, backup and
+  cache folders under `.e2e/`; every default under the home folder refuses when `HOME` is unset. It
+  and the client factory (`<packages/db/src/client.ts>`) refuse (exit 3, stderr `refused: not the
+  e2e database: <why>`) a symlinked `.e2e` or `seed.db` or `nlink` above 1; the factory also a
+  missing file (the seed alone creates it), an open file other than that path (`PRAGMA
+  database_list`, after `realpath`) or no marker row, before the first query, then re-checks by path
+  before every call (no link, `nlink` 1, same device and inode). Marker: table `e2e_seed_marker`,
+  one row (`id = 1`) holding `seed_run`, never in the schema. Outside e2e mode the factory refuses a
+  `file:` database holding it (`refused: e2e seed database outside e2e mode`); a hosted URL gets no
+  extra query. E2e mode with `NODE_ENV=production` refuses to start. Nothing deletes a refused file.
+  The driver's open call is only in the factory and `<the read-only scripts>` (a source test).
+- Seed: `<pnpm seed:e2e>` writes the marker first, resets in place in one transaction, writes a new
+  `seed_run`, prints `seed run: <id>` and reads no file outside the repo.
+- Dev command: `<pnpm dev:e2e>`: sends, live fetches and server caches off; its own build folder
+  (Next: `distDir: '.next-e2e'`). Only in e2e mode (404 otherwise) `GET <URL>/e2e-target` answers
+  `seed run: <id>; outbound: off` (id read per request): `off` only with `E2E_BLANKED` set, its
+  names empty, and no other variable outside `E2E_SET` holding a non-local URL or named like
+  `KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|WEBHOOK` (any case); else `outbound: set <names>` (or
+  `unknown`).
+- Seed guard test: `<packages/db/seed-guard.test.ts>`, in CHECKS, alone: `<command>`. Each case runs
+  the command's own entry point from its real folder in a temp tree, never the repo's files, and
+  asserts the exit, the stderr line and every planted file unchanged (hash, inode). The 21 cases: at
+  the e2e path an unmarked file, a symlink, `.e2e` a symlink, a hard link, no file, a swap after the
+  first query; an outside `DATABASE_URL`, a `.invalid` URL and secret names (environment, both
+  `.env` files); no `e2e.env`; `.env` unreadable; a spec writing through the factory; the home
+  default (under `.e2e/home`; `HOME` unset: refused); the target outside e2e mode; production;
+  normal mode on a marked file; a second run; the config; two seeds; beside a normal dev server; a
+  hosted URL; the source test. It ends `seed guard: passed <k> of 21`, valid only with exit 0.
+- E2E folder: `<e2e/>`. Config: `use.baseURL` = `webServer.url` = `<http://localhost:3100>`
+  (`localhost` or `127.0.0.1`), `webServer.command` = seed then dev command, `reuseExistingServer:
+  false`. Global setup: the helper's seed-run id must match the target's, with `outbound: off`; it
+  prints `e2e target: seed run <id>; outbound: off`, else fails the run before any test.
+- Read-only helper: `<e2e/helpers/seed-db.ts>`: the fixed file, read-only, through the same checks.
+- Run one script: `node e2e/launch.mjs --expect <file> -- playwright test --reporter=line,json
+  <file>` (it reseeds), counted only when its last line is `e2e verdict: ok`. E2E command: the same
+  with `--expect <files>` and no file after `json`; it joins `/build` step 5's gates for visible
+  changes.
 - Fixture facts: `<e2e/fixture-facts.md>`: the seeded records a test may expect (names, values with
   units and currency), the frozen date, and how the dev command and the browser are set to it.
 - Synthetic user: `<e2e-user@example.test>`, created by the seed (never a real account).
-- E2E folder: `<e2e/>`, with the project's Playwright config and its guard (a non-local base URL or
-  database fails before any test runs).
-- Read-only helper: `<e2e/helpers/seed-db.ts>`: opens the database above read-only, refuses one
-  without the marker table.
-- Run one script: `<ACCEPTANCE_DIR=<folder> pnpm exec playwright test <file>>`: its global setup
-  runs the seed, then fails unless `<URL>/__e2e/target` shows the seed run id just printed; then the
-  script runs with the project's config and guard, also from outside the E2E folder.
-- E2E command: `<pnpm test:e2e>`; joins `/build` step 5's gates for visible changes.
 - Crawler gate: <yes: every route on seeded data, failing on a non-200, a console error, or "NaN",
   "undefined", "[object Object]" in the page text; or "not supported">.

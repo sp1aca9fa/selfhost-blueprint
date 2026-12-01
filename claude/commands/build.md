@@ -28,7 +28,10 @@ report format from the project's `CLAUDE.md` and nothing else.
 Decide by the changed files: the files the spec will touch, or the chunk's `git diff --name-only
 --no-renames <range>` (working tree: `HEAD`, plus `git ls-files --others --exclude-standard`) and
 the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
-pointer ids), prefixed `<sub>/`. The highest tier wins; log the file or trigger that decided it.
+pointer ids), prefixed `<sub>/`; a submodule with no id at one end (added or removed): every file
+`git ls-tree -r --name-only <the other id>` lists in its repo (removed, its folder gone:
+`--git-dir=.git/modules/<sub>`), prefixed `<sub>/`. The highest tier wins; log the file or trigger
+that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
@@ -76,9 +79,9 @@ that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
 project's row. CHECKS for any blueprint edit: `node --test` on `$B/tools/*.test.mjs`,
-`$B/templates/ops/*.test.mjs` and `$B/templates/design/*.test.mjs` (globs unquoted, so zsh fails on a
-missing folder; a run of 0 tests is a failure), with `SHIP_MD=<draft>` while this file is a draft,
-and again once it lands.
+`$B/templates/ops/*.test.mjs`, `$B/templates/design/*.test.mjs` and `$B/templates/e2e/*.test.mjs`
+(globs unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure), with
+`SHIP_MD=<draft>` while this file is a draft, and again once it lands.
 Owner items about the shared setup go only to `$B/private/global-actions.md`, never to a project's
 actions file.
 
@@ -347,19 +350,17 @@ Then:
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
    and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
-   seed guard test alone (as many passed as it counts, none skipped, else `acceptance: seed not
-   guarded`) and seed (failing: `acceptance: not run (seed)`), then its dev command in the
-   background until step 8, on a free port: a listener (`ss -ltnp 'sport = :<port>'`) is stopped if
-   it is this repo's dev command (cwd in the repo), else `acceptance: not run (port taken)` and an
-   open issue. The tester gets the spec and file paths, the URL, the run folder and three lines
-   copied, never typed: the guard test's result, `seed run:` and `<URL>/__e2e/target`'s answer (same
-   id), the last two redone with the port check at each restart. `REFUSED`: `acceptance: refused
-   <n>: <what>`, fixed in the project, never by changing the inputs. `NOT RUN`: one restart and one
-   retry, then `acceptance: not run (<why>)`; refused, not run or not guarded: all user tasks on the
-   not-tested list. Tier 2 and 3 add `security-reviewer` when a file in the built change (section
-   1's git form) is under the profile's Security paths (none: `security: no Security paths`). It
-   gets the range, the spec path, the CHECKS output, the profile's Security paths, entry points
-   (all; touched: its file changed) and Assets, those files and new handler files there. A touched
+   seed guard test alone; only when it exits 0 and prints `seed guard: passed <N> of <N>` with N the
+   count that file states does it copy that line, `; exit 0` added, into the tester's prompt, never
+   typed (else `acceptance: seed not guarded`). It never seeds or starts the dev command itself
+   (each "Run one script" does, through the launcher). The tester gets the spec and file paths, the
+   URL, the run folder and that line. `REFUSED`: `acceptance: refused <n>: <what>`, fixed in the
+   project, never by changing the inputs. `NOT RUN`: one retry, then `acceptance: not run (<why>)`.
+   Refused, not run or not guarded: all user tasks on the not-tested list and an open issue. Tier 2
+   and 3 add `security-reviewer` when a file in the built change (section 1's git form) is under
+   the profile's Security paths (none: `security: no Security paths`). It gets the range, the spec
+   path, the CHECKS output, the profile's Security paths, entry points (all; touched: its file
+   changed) and Assets, those files and new handler files there. A touched
    one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
    and the report's open issues name each left and each `not listed:` (to add to the profile). A
    review stopped by a limit (below) counts only once its resumed or fresh run returns a full
@@ -377,12 +378,13 @@ Then:
    Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
-   and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script",
-   after a fix with the dev command restarted); one that then passes goes to triage as intermittent
+   and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script");
+   one that then passes goes to triage as intermittent
    with both outputs (accepted if caused in the app, rejected if in the script), kept in the run
    folder until fixed. An expected value changes only once a wrong spec is fixed. Before step 8
-   passing scripts move to the E2E folder and the E2E command runs once (a failure: handled like a
-   failed script of this task); the moved scripts and any logic fix an acceptance finding led to go
+   passing scripts move to the E2E folder and the E2E command runs once with `--expect` the moved
+   files, counting only with `e2e verdict: ok` (else: handled like a failed script of this task);
+   the moved scripts and any logic fix an acceptance finding led to go
    to a code reviewer (`code-reviewer` in a re-review, else `code-reviewer-light`): does each assert
    its task's values from the spec or fixture facts? In class B only:
    - No real impact: a finding the main session checked against the data, with no affected row and
@@ -448,8 +450,9 @@ Then:
    added. `escape_of`: when the task fixes a bug an earlier review let through, that task's slug,
    whoever found the bug, the owner included; such a task's spec first asks for a test reproducing
    the bug (E2E or a smoke check, else a unit test), run and seen failing before the fix (its output
-   in `log.md`), keeps it, and appends a line per bug to `escapes.csv` in the ledger folder
-   (append-only; columns and stages: the blueprint's `docs/claude-setup.md`). `acceptance-tester`
+   in `log.md`), keeps it, and appends a line per bug to `escapes.csv` in the ledger folder, its own
+   slug as `fixed_by`, skipping a bug whose `fixed_by` and `what` are already there (append-only;
+   columns and stages: the blueprint's `docs/claude-setup.md`). `acceptance-tester`
    rows: `findings` failed and unclear lines, `accepted` confirmed failures and real spec or app
    gaps, `rejected` the rest, `severe` also each accepted failure on a page with numbers, money or
    risk, `fix_caused` 0. `security-reviewer`: `severe` its accepted `critical` and `high` findings.
@@ -608,7 +611,10 @@ owner stops are read from the run ledger directly. Triggers:
   their own: Claude decides whether to keep it, logged (section 4); a proposal to drop `acceptance-tester` gives the E2E tests it added.
 - Any escape in trust territory: propose going heavier there (model, effort, or a checklist item).
 - `escapes.csv` since the last review: 2 or more in one `stage`: propose a change there; append any
-  run-ledger `escape_of` missing there. List projects with no Security paths or acceptance file.
+  run-ledger `escape_of` missing there (a row's `slug` and `escape_of` against a line's `fixed_by`
+  and `task`). List projects with no Security paths or acceptance file. Of a project's last 5 tasks
+  whose `log.md` has an `acceptance:` line other than `none` or `no user tasks`, 2 or more refused,
+  not run or not guarded: a fix task for its acceptance setup.
 - More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
   trust-territory paths.
 - Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.

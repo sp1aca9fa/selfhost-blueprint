@@ -32,6 +32,7 @@ myapp/
   plugins-public/           public plug-ins and the plug-in template
   ops/                      generic server and PC scripts, systemd unit templates, the process check
   scripts/                  dev tooling (docs build, typecheck of private plug-ins, crawl)
+  e2e/                      E2E tests, config, e2e.env, launch.mjs and verdict.mjs
   private/                  the private submodule (not checked out in CI or by others)
   .agent-runs/              Claude's run logs, raw drill answers (git-ignored)
 ```

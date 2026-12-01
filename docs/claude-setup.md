@@ -230,8 +230,9 @@ and `done` always run on the main checkout's actions file (its absolute path), n
   (`/build` section 9).
 - `escapes.csv`: one line per bug a review let through, appended (never edited) by the task that
   fixes it (`/build` section 5, step 9), made at the first escape,
-  `date,found_by,task,stage,what,severe,page` (`found_by`: owner, user, or the slug of the task
-  that found it; `task`: the task that let it through, the run ledger's `escape_of`; `stage`: the
+  `date,found_by,task,fixed_by,stage,what,severe,page` (`found_by`: owner, user, or the slug of the
+  task that found it; `task`: the task that let it through, the run ledger's `escape_of`;
+  `fixed_by`: the slug of the task appending the line, the run ledger's `slug`; `stage`: the
   first that should have caught it: spec, builder, tests, code-review, ux, trust, acceptance,
   security, doc-review or unknown; `what`: one line, always quoted; `severe`: 1 or 0, as in the
   agent ledger; `page`: the page it shows on, or `none`).
@@ -315,9 +316,9 @@ An edit to the loop or to a shared agent's text is Tier 3 trigger b when it chan
 gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
 criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
-Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
-and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
-the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
+Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`,
+`templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` (unquoted; 0 tests is a failure), with
+`SHIP_MD=<draft>` while the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
 could let more through gets a back-check on past tasks instead (`/build` section 2, step 7). The
