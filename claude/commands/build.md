@@ -530,6 +530,10 @@ that is not a submodule and that the spec or hand-off names (the blueprint's `pr
 fresh one (above); for a builder, the files the spec lets it edit are checked for partial edits
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
+A task kept in a worktree goes on in one Claude Code made for this session or its agent
+(`isolation: worktree`), first reset to the task's newest branch (`git reset --hard <branch>`),
+since the sandbox keeps a worktree another session made read-only. The hand-off names the task's
+newest branch.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
