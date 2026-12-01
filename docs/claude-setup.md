@@ -307,7 +307,8 @@ which changes what a reviewer looks for:
 
 Any edit to the loop or to a shared agent's text is Tier 3 trigger b, and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
-Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, with `SHIP_MD=<draft>` while
+Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
+and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
 the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
