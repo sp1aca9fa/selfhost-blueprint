@@ -9,8 +9,9 @@ This file is the loop for every project built on the blueprint, used by `/build`
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
-say so and stop; the blueprint itself (the shared setup) runs without one, at class A and its Tier
-3 row (`$B/claude/README.md`).
+say so and stop. Only the blueprint repo itself (top level `$B`, or a run-folder clone whose
+origin is `$B`) runs without one: class A's rows (`$B/claude/README.md`), its ledgers in the run
+folder.
 
 Section 9 (doc review), and every rule here that names it or a doc level, applies only in a project
 that has adopted it: its `CLAUDE.md` points to section 9 ("after adoption" means from that commit).
@@ -82,11 +83,14 @@ The strongest automated layer, before anything reaches the owner.
    it: the project session commits the patch once the back-check call is logged.
 5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
    `triage` merges.
-6. Fixes: at most 2 rounds. One third round only when each fix is one reviewer's exact
-   replacement text, or restores text an earlier round removed (never merged, adapted or extended),
-   its changed lines then get one normal re-review; `log.md`: `Third round (G34): <n> fixes`. Still
-   open: one different approach or a smaller scope (a new plan, the same steps). Still open: section
-   4, rows 6a-6b.
+6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never when section 5
+   step 7's `fix_caused` rule applies; never in a second approach) only when each fix is text quoted
+   in a reviewer's report saved in full, committed character for character, or restores removed text
+   a finding asks back (given the finding the removal fixed); a code fix adds a test failing without
+   it. Then CHECKS, a grep that each text is in place, and a re-review by that reviewer in its mode;
+   what it finds is still open, never another round. `log.md`: `Third round (G34): <finding>
+   <report> grep ok` per fix. Still open: one different approach or a smaller scope (a new plan, the
+   same steps). Still open: section 4, rows 6a-6b.
 7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
@@ -98,8 +102,9 @@ The strongest automated layer, before anything reaches the owner.
      instead of drills.
    - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
      text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
-     last complete batch blocks landing unless one rerun at the n `drill.mjs compare` printed is not
-     below the last complete batch's count; both counts are logged (section 4). A typo is never
+     last complete batch blocks landing unless a single rerun (no second) at the n `drill.mjs
+     compare` printed is not below the last complete batch's count; both counts are logged (section
+     4). A typo is never
      fixed alone: one in a shared agent's text goes to the global actions file's "Waiting for the
      next edit", one in a checklist to that project's to-do list, each with the file and line; the
      next real edit of that text takes it.
@@ -200,9 +205,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    over any row. A Claude row's condition in doubt counts as unmet. Unmet: Claude skips that option
    and logs it (1a: the deploy waits for rollback; 2a: wait until the version is 7 days old, or
    another library or its own code; 2b: another service or its own code; 5c: the conservative
-   reading); the owner's only when Claude would still take that option and the unmet condition is
-   itself a category (2b's sending nothing private, 2d's cap, 4a), or no alternative exists (asked
-   as a want: "feature X carries this risk").
+   reading); the owner's only when (a) Claude still wants that option and the unmet condition is
+   itself a category (2b's sending nothing private, 2d's cap, 4a), or (b) no alternative exists
+   (asked as a want: "feature X carries this risk").
    Doubt on 1c, 3a, 4b or 5b goes to the owner.
 
    | Row | Who | When |
@@ -231,8 +236,10 @@ Every would-be question is one of four kinds; only the last stops anything.
    within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
    transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
    advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
-   `minimumReleaseAgeExclude` naming it); every other version the change adds still waits;
-   `security-reviewer` also diffs that version's published contents against the previous one; logged. Only the main session adds a dependency.
+   `minimumReleaseAgeExclude` naming it, removed once that version is 7 days old, a to-do with the
+   date); every other version the change adds still waits; `security-reviewer` also diffs that
+   version's published contents against the version it replaces; logged. Only the main session adds
+   a dependency.
    4a checks, inside the owner's run block: a backup under a unique name, its listing or checksum
    checked; the restore-test date from the ops notes the project's rules name, aborting when none or
    over 30 days old (or the rules' fewer); OK printed. 4a also needs a way back, rehearsed (section
@@ -342,7 +349,8 @@ Then:
    wrong; owner choices to the actions file. Triage's `owner` marks and a builder's "Decisions for
    the owner" are hints: each is sorted by section 4 first, those re-sorted as Claude's logged as
    decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
-   fixes, by the reviewer that found them. At most 2 fix rounds. Before triage the tester's lines
+   fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
+   Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
    and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script",
