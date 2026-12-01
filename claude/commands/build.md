@@ -9,7 +9,8 @@ This file is the loop for every project built on the blueprint, used by `/build`
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
-say so and stop.
+say so and stop; the blueprint itself (the shared setup) runs without one, at class A and its Tier
+3 row (`$B/claude/README.md`).
 
 Section 9 (doc review), and every rule here that names it or a doc level, applies only in a project
 that has adopted it: its `CLAUDE.md` points to section 9 ("after adoption" means from that commit).
@@ -81,8 +82,11 @@ The strongest automated layer, before anything reaches the owner.
    it: the project session commits the patch once the back-check call is logged.
 5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
    `triage` merges.
-6. Fixes: at most 2 rounds. Still open: one different approach or a smaller scope (a new plan,
-   the same steps). Still open: section 4, rows 6a-6b.
+6. Fixes: at most 2 rounds. One third round only when each fix is one reviewer's exact
+   replacement text, or restores text an earlier round removed (never merged, adapted or extended),
+   its changed lines then get one normal re-review; `log.md`: `Third round (G34): <n> fixes`. Still
+   open: one different approach or a smaller scope (a new plan, the same steps). Still open: section
+   4, rows 6a-6b.
 7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
@@ -581,6 +585,7 @@ owner stops are read from the run ledger directly. Triggers:
   - `Section unit` (section 9): count; check one part against the whole file.
   - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
   - `Source copy` (section 9): count; for one, find its quote in the committed file.
+  - `Third round (G34)` (section 2, step 6): count; for one, compare each fix with its report.
 - Doc commits since the last review and after adoption, on the profile's doc paths, by task
   (`Ship-Task`): each task whose last commit before its push has no `Doc-Level:`, and each doc
   commit with no task, is looked at; a hunk at doc level 1-3 in it is reviewed now (section 9).
