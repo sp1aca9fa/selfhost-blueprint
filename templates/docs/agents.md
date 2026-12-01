@@ -2,7 +2,8 @@
 
 Read by the shared agents (see the blueprint's `claude/README.md`) and by the orchestrator. The
 loop is the shared `/build` (`~/.claude/commands/build.md`); this file holds only what differs here.
-Keep it short: the agents read it on every run.
+Keep it short: the agents read it on every run. It points to rules (`/build`, the requirements)
+and never restates their procedure.
 
 ## The app
 
@@ -69,9 +70,12 @@ review then follows it (`/build` section 9).>
 Doc review (`/build` section 9) levels each changed doc hunk by its content; this section only
 raises a level.
 - Docs: <the paths that hold docs, for example `CLAUDE.md`, `README.md`, `docs/`, the glossary in
-  `packages/content/en.json`>. Excluded: <generated files, reviewed through their sources, for
-  example `REQUIREMENTS.md`; a license text>.
+  `packages/content/en.json`>, read as git glob pathspecs (`*` within one folder, `**/` at any
+  depth, the top included). Excluded: <generated files, reviewed through their sources, for example
+  `REQUIREMENTS.md`; a license text>.
 - Floor: <1, 2 or 3>, the lowest level of any doc hunk not at level 0.
+- Section units: <what one section is in a doc without headings (default for JSON files under
+  "Texts and time": their top-level keys); or none>.
 - Paths that raise: <for example `docs/requirements/` at least 2>.
 - Reference tool: <the outside tool whose results this project matches, and where its docs are; or
   none>.
@@ -153,6 +157,8 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
   `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
   while that template says Not ready).
+- Owner's source copies: <`sources/` in the private repo (for example `collectors/sources/`;
+  saved and committed only by the owner, `/build` section 9, Sources), or none>.
 
 ## Setup changes
 

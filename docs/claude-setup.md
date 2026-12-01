@@ -237,6 +237,12 @@ and `done` always run on the main checkout's actions file (its absolute path), n
   agent ledger; `page`: the page it shows on, or `none`).
 - `process-reviewed.txt`: one sha per line, commits the process audit lists that a session has looked
   at. A session adds a sha only after looking at that commit.
+- `sources/<file>` in the private repo (the profile's Paths: "Owner's source copies"): the owner's
+  copy of a source page Claude cannot read live, saved and committed only by the owner (Claude never
+  writes there); its first line (a PDF's: in `<file>.source`) is `saved <date> from <url>`. It
+  counts once the owner's answer to the tracked step says they saved it, and only while unchanged
+  since the commit that added it; it backs only claims up to that date or that commit's, whichever
+  is earlier (`/build` section 9, Sources).
 - `builds/<date>-<slug>.md` at the root of the repo that holds the profile's `Ledgers:` files
   (`private/builds/` in the template layout; the blueprint, with no profile: its own `private/`;
   the profile's "Paths" may name another): the build record, one per Tier 1-3 or doc-only task,
