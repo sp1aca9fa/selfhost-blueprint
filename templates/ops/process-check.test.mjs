@@ -1182,7 +1182,7 @@ describe('Ship-From', () => {
 
   test('only an id passes, the value is never printed, an owner commit is checked too', (t) => {
     const good = ['W51', 'G32', 'B12', 'C79', 'C-79', 'AB12', 'request 2026-11-29'];
-    good.push('escape fix-alert-age');
+    good.push('escape fix-alert-age', 'global A39', 'global C-79', 'global BL12');
     const bad = [
       'Acme1',
       'Shopco1',
@@ -1197,6 +1197,16 @@ describe('Ship-From', () => {
       'escape Fix_Age',
       'escape ',
       'asked in chat',
+      'global',
+      'global ',
+      'global a39',
+      'Global A39',
+      'global  A39',
+      'globalA39',
+      'global A39 B2',
+      'global request 2026-11-29',
+      'global escape fix-alert-age',
+      'A39 global',
     ];
     const repo = makeRepo(t);
     const from = (slug, ...values) =>

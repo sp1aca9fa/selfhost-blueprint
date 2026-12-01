@@ -109,8 +109,9 @@ may precede a trailer's colon (`Ship-Tier : 2`); a test compares the reader with
 `git interpret-trailers --parse` on generated messages. `Ship-Task` must match `^[a-z0-9-]+$`, and
 it is public once pushed: the same no-private-names rule as a commit subject.
 `Ship-Reviews` lists names separated by commas or spaces. `Ship-From` names what started the task,
-and since it is public it must be an item id (`^[A-Z]{1,2}-?[0-9]+$`, `C41`), `request YYYY-MM-DD`
-or `escape <slug>`, else `bad Ship-From` on any commit; it is not required. A repeated trailer
+and since it is public it must be an item id (`^[A-Z]{1,2}-?[0-9]+$`, `C41`), a global item's id
+as `global <id>` (`global A39`, an item of the blueprint's global index), `request YYYY-MM-DD` or
+`escape <slug>`, else `bad Ship-From` on any commit; it is not required. A repeated trailer
 fails. A project that takes this version finds its past such commits listed unclaimed by its next
 `--audit`: review each into `process-reviewed.txt`.
 

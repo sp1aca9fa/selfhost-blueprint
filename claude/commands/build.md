@@ -426,16 +426,18 @@ Then:
    rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
    1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
    where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
-   the trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id
-   takes its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`,
-   and the record's Why says where it came from. After each commit of such a task
+   the trigger's item, to-do or backlog id (`C41`, `BL12`), `global <id>` for an item of the
+   blueprint's global index (`global A39`: the project's own `A39` is another item),
+   `request YYYY-MM-DD` or `escape <slug>`; the owner's words that answer or split an item take
+   its id; a row with no id: no `Ship-From`, and the record's Why says where it came from. After
+   each commit of such a task
    `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
    --format='%(trailers:only,unfold)' | grep -cE
    '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
    count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
    `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
-   `^([A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with
-   no id above); else amend. When `ops/process-check.json` exists, run
+   `^((global )?[A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing
+   only with no id above); else amend. When `ops/process-check.json` exists, run
    `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
    the blueprint's `docs/ci.md`).
 9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,

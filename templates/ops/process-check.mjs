@@ -172,10 +172,11 @@ export function strayTrailers(message) {
   return [...new Set(keys.filter(Boolean))];
 }
 
-// Ship-From is public once pushed, so only an id passes: an item id (W51, B12, C-79),
+// Ship-From is public once pushed, so only an id passes: an item id (W51, B12, C-79), a global
+// item's as `global <id>` (`global A39`: the project's own A39 is another item),
 // `request <YYYY-MM-DD>` or `escape <slug>` (the slug as Ship-Task's). Never free text.
 const fromOk = (value) =>
-  /^[A-Z]{1,2}-?[0-9]+$/.test(value) ||
+  /^(global )?[A-Z]{1,2}-?[0-9]+$/.test(value) ||
   /^request \d{4}-\d{2}-\d{2}$/.test(value) ||
   (value.startsWith('escape ') && SLUG.test(value.slice('escape '.length)));
 
