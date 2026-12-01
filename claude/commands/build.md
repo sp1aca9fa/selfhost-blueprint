@@ -9,7 +9,11 @@ This file is the loop for every project built on the blueprint, used by `/build`
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
-say so and stop.
+say so and stop. Only the blueprint repo itself runs without one (top level `$B` or one of its
+worktrees: `readlink -f "$(git rev-parse --git-common-dir)"` against `readlink -f "$B/.git"`; or
+a run-folder clone: `readlink -f <origin>` against `readlink -f "$B"`): class A's rows
+(`$B/claude/README.md`), its ledgers in
+`$B/private/ledgers/` (committed in the private repo).
 
 Section 9 (doc review), and every rule here that names it or a doc level, applies only in a project
 that has adopted it: its `CLAUDE.md` points to section 9 ("after adoption" means from that commit).
@@ -38,7 +42,14 @@ Tier 3 triggers (only these, never mere doubt):
   delete, a restore. Exception: in a class B project, a one-off meeting every condition of the
   recoverable route (end of section 2) is Tier 2 with that route's steps; section 4 still applies.
 - b. The safety net's own code: data checks, health grading, gates, CI, fault injection, alert
-  delivery, any edit to this file or to a shared agent's text, a profile edit narrowing the
+  delivery, an edit to this file or a shared agent's text changing reviewer inputs (the text of a
+  reviewer, `triage`, `summarizer`, `acceptance-tester` or the challenger; what a review or drill is
+  given), gates (a tier, trigger, review, check, drill, rehearsal, fault injection, back-check or
+  owner gate; any check the main session runs (a fact list, a trailer or usage check, a count or
+  limit); what triage (section 5, step 7) rejects, parks or drops; anything section 2 step 7's
+  last bullet lists as letting more through; a never, only or must rule on stored data, access,
+  secrets, commits, pushes, dependencies or public text, here or in a builder's text, or an
+  agent's or session's do-not rule) or thresholds (a count or limit), a profile edit narrowing the
   project's doc review (section 9, "Levels"; section 2, step 7).
 - c. An integrity format: hashed or append-only records, canonical serialization, the backup
   format, signatures; authentication or cryptography design (not a routine access check).
@@ -50,14 +61,24 @@ Moves:
 - Doubt between 0, 1 and 2: take the higher one.
 - A Tier 0 or 1 change that fails CHECKS twice moves up one tier.
 - A Tier 2 bug still open after 2 fix rounds moves to Tier 3 (trigger e), not to the owner.
-- A Tier 3 change still open after its second approach goes to the owner, with the evidence.
+- A Tier 3 change still open after its second approach: section 4, rows 6a-6b, with the evidence.
 
 The shared setup (the blueprint, `B=$(readlink -f ~/.claude/commands)/../..`): an edit to this file
-or a shared agent's text is trigger b, and so is a tools edit that changes how drills are scored,
+or a shared agent's text is trigger b only when it changes reviewer inputs, gates or thresholds as
+trigger b lists them. Any other is Tier 2, drafted in the run folder: its spec's acceptance criteria
+quote trigger b's list and section 2 step 7's let-through list word for word and say the edit
+changes none of them, with each changed sentence and why, and `log.md` copies it; every fix-round
+edit to such a text adds its sentences to the spec's list and is re-reviewed against the criterion;
+any `code-reviewer` finding or ask about this criterion, or that the edit drops or loosens a rule,
+makes it Tier 3, and the main session records it and never rejects, merges or resolves it by
+editing. Trigger b also takes a tools edit
+that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
-project's row. CHECKS for any blueprint edit: `node --test` on
-`$B/tools/*.test.mjs`, with `SHIP_MD=<draft>` while this file is a draft, and again once it lands.
+project's row. CHECKS for any blueprint edit: `node --test` on `$B/tools/*.test.mjs`,
+`$B/templates/ops/*.test.mjs` and `$B/templates/design/*.test.mjs` (globs unquoted, so zsh fails on a
+missing folder; a run of 0 tests is a failure), with `SHIP_MD=<draft>` while this file is a draft,
+and again once it lands.
 Owner items about the shared setup go only to `$B/private/global-actions.md`, never to a project's
 actions file.
 
@@ -72,29 +93,41 @@ The strongest automated layer, before anything reaches the owner.
 3. Rehearse every irreversible step on a copy (synthetic data or a backup copy) with a tested
    way back; the output must match the plan's expected output. While fixing, rehearse on a small
    sample; the evidence is one full run at the end. The real run on the server is then one owner
-   step with the rehearsal's evidence attached.
+   step with the rehearsal's evidence attached: hands, since the session cannot reach the server
+   (section 4, Steps), not a decision.
 4. Safety-net changes (trigger b): fault injection shows every fault caught before is still
    caught. For a profile edit narrowing the project's doc review, step 7's back-check stands in for
-   it, and the owner's agreement is the gate.
+   it: the project session commits the patch once the back-check call is logged.
 5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
    `triage` merges.
-6. Fixes: at most 2 rounds. Still open: one different approach or a smaller scope (a new plan,
-   the same steps). Still open: to the owner.
-7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
+6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never in a second
+   approach) only when each fix is the replacement its own finding proposes, quoted in that
+   reviewer's report saved in full (never triage's text, never two merged), committed character for
+   character, or restores removed text a finding asks back (given the finding the removal fixed); a
+   code fix adds a test failing without it. Then CHECKS, a `grep -cF` (the quoted text and the
+   file both through `tr -s ' \n' ' '`) that each text is in place, and a re-review by that
+   reviewer in its
+   mode; what it finds is still open, never another round. `log.md` per fix: `Third round (G34):
+   <finding> <report> grep ok`, and for a code fix `; <test> failed without the fix` with its output.
+   Still open: one different approach or a smaller scope (a new plan, the same steps). Still open:
+   section 4, rows 6a-6b.
+7. Setup edits (this file or a shared agent's text at trigger b, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
-   and lands as one commit once the owner agrees, and its reviews get the patch's path as the change
+   and lands as one commit by the project session (step 4), and its reviews get the patch's path as the change
    (doc reviewers: the patch in place of the range). First run `build` on
    `$B/private/global-actions.md`, then read it (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
    reviews check which kind it is:
    - A doc reviewer's text, while `drill.mjs` has no doc cases: the back-check of the third bullet
      instead of drills.
-   - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7),
-     a text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than
-     the last complete batch goes to the owner with the numbers, quoting the n `drill.mjs compare`
-     printed. A typo is never fixed alone: one in a shared agent's text goes to the global actions
-     file's "Waiting for the next edit", one in a checklist to that project's to-do list, each with
-     the file and line; the next real edit of that text takes it.
+   - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
+     text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
+     last complete batch blocks landing unless a single rerun (no second) at the n `drill.mjs
+     compare` printed is not below the last complete batch's count; both counts are logged (section
+     4). A typo is never
+     fixed alone: one in a shared agent's text goes to the global actions file's "Waiting for the
+     next edit", one in a checklist to that project's to-do list, each with the file and line; the
+     next real edit of that text takes it.
    - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
      change goes into `REVIEWER_INPUTS` in `$B/tools/drill.mjs`, which builds both that sentence and
      the drill prompt; a test fails while the two differ. Then the drills for every project, each
@@ -103,20 +136,21 @@ The strongest automated layer, before anything reaches the owner.
      complete batch for the reviewer dated on or after the edit's commit; until then reports keep
      it under Open issues by name.
    - Any other edit, other prompts included (modes, UX and trust inputs, finding limits): no drills,
-     since reviewers never read this file and a batch cannot see it. One that could let more
-     through (fewer or lighter reviews, a lower finding limit, a narrower tier or trigger, findings
-     parked or dropped, a profile edit narrowing the project's doc review) gets a back-check: a
-     fresh `code-reviewer` at the Tier 3 row applies the new rule to every project's (for a profile
-     edit, that project's) past task logs, saved reports and ledger rows, and counts which findings
-     or reviews it would have changed and how serious they were (`severe`, accepted). It says how
-     many tasks it read in full; a task without saved reports is unknown, never none. Its prompt
-     asks for a count table, not findings, so the 12-finding limit does not apply. One agent-ledger
-     row, reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them
-     once accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe,
-     `fix_caused` 0. The counts go to the global actions file, section C (for a profile edit, that
-     project's actions file), and the edit lands only once the owner agrees. The edit also adds its
-     rule to section 7's list (a profile edit: to the profile's "Setup changes") and says what a
-     task's `log.md` records each time it is used.
+     since reviewers never read this file and a batch cannot see it. One that could let more through
+     (fewer or lighter reviews, a lower finding limit, a narrower tier or trigger, findings parked
+     or dropped, a profile edit narrowing the project's doc review) gets a back-check: a fresh
+     `code-reviewer` at the Tier 3 row applies the new rule to every project's (for a profile edit,
+     that project's) past task logs, saved reports and ledger rows, and counts which findings or
+     reviews it would have changed and how serious they were (`severe`, accepted). It says how many
+     tasks it read in full; a task without saved reports is unknown, never none. Its prompt asks for
+     a count table, not findings, so the 12-finding limit does not apply. One agent-ledger row,
+     reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them once
+     accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe, `fix_caused` 0.
+     An edit that would have changed a finding once rated severe and accepted does not land (a
+     blocked edit is narrowed and back-checked again, or dropped, logged); else Claude decides,
+     logged with the counts (section 4). A `claude/` edit then lands at the owner's merge, a profile
+     patch by the project session. The edit also adds its rule to section 7's list (a profile edit:
+     to the profile's "Setup changes") and says what a task's `log.md` records each time it is used.
 
 **Recoverable route (class B only).** For a one-time change to stored data that meets all of these.
 A condition in doubt counts as false, and then the task stays Tier 3.
@@ -155,7 +189,8 @@ names this route and its mode.
    own, outside section 5 step 7's count, re-reviewed by a normal pass, not another adversarial one.
    Still open: trigger e.
 5. After the last fix, the fault script and the full rehearsal run again on the final commit, and
-   the owner's step names that commit. The real run and any undo stay owner steps.
+   the owner's step names that commit. The real run and any undo stay owner steps (hands, as in
+   step 3 of the first list).
 
 On this route commits carry `Ship-Tier: 2`, and the task's last commit adds
 `Ship-Reviews: code-reviewer`. A condition found false before the real run, by a finding a test does
@@ -176,14 +211,80 @@ the profile's table names (for example auth work at `high`). Never below the tab
 
 Every would-be question is one of four kinds; only the last stops anything.
 1. A fact: look it up (code, docs, the provider's current docs). Never ask.
-2. A convention: take the usual default; list it under "Assumed".
-3. A reversible choice: take the recommended option, keep it easy to undo, say so in the report.
-4. An owner choice: only what the profile's "Owner decides" lists, plus always: pushing or
-   deploying; a new dependency, service or cost; publishing; an irreversible action on real
-   data; a conflict with the requirements; a Tier 3 change still open (section 2).
-   Owner choices from a doc review: only section 9's list.
+2. A convention: take the usual default; list it under "Assumed" and log it (below).
+3. A reversible choice: take the recommended option, keep it easy to undo, report and log it.
+4. An owner choice (the owner's G46): only what they want (features, targets, scope), facts only
+   they know, their identity or hands, making something public, money moved or data that cannot be
+   restored, and anything whose worst case is someone's data leaving. Claude's reading of G46 (the
+   owner changes it at global actions D8): money moved is a payment, transfer or order the action
+   itself executes (not 2d, nor 1b's code that later trades); data leaving is private data reaching
+   anyone outside what the owner owns or already uses, the owner's only as a change's purpose or a
+   risk the reviews leave open; what the owner gets is which quantities, signals or features exist
+   and any target or limit the requirements set (another computed value of an existing quantity is
+   5c, logged with the difference and the reference value). The rest is Claude's. The categories win
+   over any row. A Claude row's condition in doubt counts as unmet. Unmet: Claude skips that option
+   and logs it (1a: the deploy waits for rollback; 2a: wait until the version is 7 days old, or
+   another library or its own code; 2b: another service or its own code; 5c: the conservative
+   reading); the owner's only when (a) Claude still wants that option and the unmet condition is
+   itself a category (2b's sending nothing private, 2d's cap, 4a), or (b) no alternative exists
+   (asked as a want: "feature X carries this risk").
+   Doubt on 1c, 3a, 4b or 5b goes to the owner.
+
+   | Row | Who | When |
+   |---|---|---|
+   | 1a | Claude | a reviewed deploy with automatic rollback, to a private repo or the box; the push stays a batched owner step until G44's checker exists |
+   | 1b | Claude | a deploy changing money, live signals or production data, with a work-log line; its data change also meets 4a, else 4b |
+   | 1c | owner | what deploys, or where |
+   | 2a | Claude | an open-source library, a version bump or a lockfile refresh meeting the 2a list below |
+   | 2b | Claude | a public read-only service, no account or cost, within its terms, sending nothing private (no holdings, keys, personal data, the owner's identity) |
+   | 2c | owner | opening or paying for an account; a sign-in |
+   | 2d | Claude | metered use of an account the owner already pays for, keeping this project's costs in the calendar month under the profile's monthly cap, with its currency (none set: 0); over: owner |
+   | 3a | owner | making anything public: a repo, page, post or release; a push to a public repo (until G44 settles it) |
+   | 3b | Claude | private pages or repos, drafts |
+   | 4a | Claude | an irreversible action on real data (still Tier 3) whose run block passed its rehearsal with the 4a checks below |
+   | 4b | owner | any other irreversible action on real data; messages sent in the owner's name; money moved |
+   | 5a | Claude | a conflict with the requirements where something names the current side (section 9, item 1) |
+   | 5b | owner | a change to what the owner gets (a money figure's currency or period included), or to a target or the scope |
+   | 5c | Claude | a technical or statistical detail the requirements leave open, with a standard answer; how a page shows things (rounding, units but not a money figure's currency or period, decimals, formats) |
+   | 6a | Claude | a Tier 3 change still open after its second approach (section 2) that a test settles |
+   | 6b | owner | one whose open point changes what the owner gets (a smaller scope or a shelved change counts) or hits a category, asked as a want with its worst case; else Claude takes the option whose failure is loud and reversible, logged |
+
+   2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
+   and the pinned version and every version the lockfile change adds or bumps 7 or more days old
+   (the package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`),
+   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); in a public
+   repo, no package the lockfile change brings under GPL, LGPL or AGPL (a new name, or a name
+   already there whose licence changed to one of them; a new version under the same licence is not
+   one; `pnpm licenses list --json` before and after, the new names and changed licences logged); a
+   release
+   within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
+   transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
+   advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
+   `minimumReleaseAgeExclude` naming it, removed once that version is 7 days old, a to-do with the
+   date); every other version the change adds still waits; `security-reviewer` also diffs that
+   version's published contents against the version it replaces; logged. Only the main session adds
+   a dependency.
+   4a checks, inside the owner's run block: a backup under a unique name, its listing or checksum
+   checked; the restore-test date from the ops notes the project's rules name, aborting when none or
+   over 30 days old (or the rules' fewer); OK printed. 4a also needs a way back, rehearsed (section
+   2 step 3), that loses nothing written after the action.
+   The profile's "Owner decides" only adds the project's own wants, private facts and identity or
+   hands items. A wider entry makes no owner stop: Claude decides and logs it, and the setup review
+   (section 7) flags it for removal. Doc reviews: section 9's list, within this rule.
+   Steps: identity or hands (a sign-in, passkey, payment, physical machine, account-owner setting):
+   owner. Blocked only by the sandbox or permissions (a push, ssh, a server command, section 2 step
+   3's real run): automate, one setup item per kind (shared setup: the global actions file) or the
+   open item covering it, adding the task's need (pushes: G44), never built inside the task; until
+   then one batched owner block. Landing a `claude/` edit: the owner's merge, kept on purpose (live
+   on save). A look Claude could take itself (crawler, Playwright, logs, CI): Claude. Reading for
+   awareness: no step.
 
 Then:
+- Calls of kinds 3-4, and of kind 2 on data, calculations, money, statistics or tax, are logged
+  with their reason in the assumptions file the project's rules name (none: `assumptions.md` beside
+  its actions file, never in a public repo), newest first; other conventions in the task's build
+  record. Shared setup: under `## E. Decided` in `$B/private/global-actions-done.md`, as
+  `- <date>: <id or slug>: Claude's call: <call, reason>`.
 - The profile's "Standing rules" settle questions the owner already answered once; apply them,
   never ask again. When the owner settles a new kind of question, add it there.
 - Never block on the owner: an owner choice goes into the actions file (section C) with a
@@ -204,14 +305,15 @@ Then:
    acceptance criteria, user tasks (visible changes), the requirement sections it rests on (point,
    don't copy), pages touched, the files each builder may edit (a limit, not a reading list), tier.
    Unclear current-stage details: the conservative reading, under "Assumed". Unclear later-stage
-   details: left out and put to the owner. The doc text a spec rests on is reviewed first where
+   details: left out; a want goes to the owner (section 4, row 5b), a technical detail is decided
+   and logged (5c). The doc text a spec rests on is reviewed first where
    section 9's "When" says so. A number, rule or reading under "Assumed" that the doc it points to
    does not hold is written into that doc in this task (section 9).
    A new feature or one-off also states its expected gain, in numbers, and a size limit in lines.
    When a measured gain comes in small (a review's "adds 1 of 34") or the limit breaks, stop before
    adding guards, fix rounds or stop tests: the main session compares gain and cost, then drops or
    shelves the feature or records in the log why it goes on. Dropping something the owner asked
-   for by name is an owner choice (section 4). Nothing the requirements or the domain checklist
+   for by name is an owner choice (section 4, row 5b). Nothing the requirements or the domain checklist
    require is dropped this way. With the spec the main session starts the task's build record
    (format: the blueprint's `docs/claude-setup.md`) with the spec's `Trigger:`, the expected result
    and its session line: `$CLAUDE_CODE_SESSION_ID` if this grep succeeds, else `id unknown` with the
@@ -224,6 +326,8 @@ Then:
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
+   - Parallel builders: each brief names that builder's own scratch folder by absolute path,
+     `<run folder>/scratch-<A|B|...>`.
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
      with `run_in_background`, ends its turn and wakes on the exit notice. Never poll a log: each
      poll re-reads the whole context.
@@ -235,7 +339,11 @@ Then:
    names one; with an acceptance file, its E2E command and crawler gate.
 6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
    the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
-   screenshot paths and one line per page on its purpose, nothing else. Doc hunks at doc level 1-3
+   screenshot paths and one line per page on its purpose, nothing else. Each gets at most about 15
+   screenshots, split by page (all widths and themes of a page to one), then by language, then by
+   state; more go to more of them in that message. Every screenshot of a changed page goes to some
+   `ux-reviewer`, and each of a page in trust territory to some `trust-reviewer`; any not sent:
+   `log.md` `ux:` (or `trust:`) `not sent <files>` and the not-tested list. Doc hunks at doc level 1-3
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
    and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
@@ -255,11 +363,18 @@ Then:
    one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
    and the report's open issues name each left and each `not listed:` (to add to the profile). A
    review stopped by a limit (below) counts only once its resumed or fresh run returns a full
-   report; triage waits for it.
+   report; triage waits for it. Screenshots a UX or trust reviewer named "not reviewed" or left off
+   its opened list (all of them when that list is longer than its tool-use count, summed over its
+   resumed runs) go once to fresh reviewers of that kind, at most about 15 each, split as above,
+   with their pages' purpose lines; any still left: `log.md` `ux: not reviewed <files>` (or
+   `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
-   wrong; owner choices to the actions file. Fixes in one batch. Re-review only Tier 2 and 3 logic
-   fixes, by the reviewer that found them. At most 2 fix rounds. Before triage the tester's lines
+   wrong; owner choices to the actions file. Triage's `owner` marks and a builder's "Decisions for
+   the owner" are hints: each is sorted by section 4 first, those re-sorted as Claude's logged as
+   decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
+   fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
+   Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
    and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script",
@@ -288,7 +403,22 @@ Then:
      cost days of wrong values, lasting harm or the profile's named worst failure, or that touches
      auth, access, leaks, backup, restore or undo, is fixed as usual, and no such code or its fault
      test is removed this way. Step 3's limits on dropping apply.
-8. Commit files by name (never `git add -A`); the owner pushes. Each commit of a Tier 1-3 task ends
+8. Commit files by name (never `git add -A`); the owner pushes `main` and a local session never
+   pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). A cloud task (Claude
+   Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
+   ask names that push (starting the task is not it) and after it has read the project's private
+   rules file and checked its branch name, its commits and their messages for private names,
+   `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
+   no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
+   a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
+   only through a local session that runs this loop on the tip the cloud task's report names (`git
+   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
+   `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
+   in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
+   `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
+   hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
+   live). Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
    paragraph with the attribution. Each task's last commit before a planned push adds
    `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
@@ -325,7 +455,7 @@ Then:
    risk, `fix_caused` 0. `security-reviewer`: `severe` its accepted `critical` and `high` findings.
    The main session saves each reviewer's report in full as `reports/<reviewer>-<round>.md` in the
    run folder. Doc reviews add section 9's rows. The build record (step 3) is finished (an Expected
-   check after today becomes a to-do, or an owner step when only the owner can check it) and
+   check after today becomes a to-do, or an owner step only when it needs the owner's identity or hands, section 4 Steps) and
    committed with the ledgers in the private repo. Update the actions file (section 6).
 10. `summarizer` for long logs, check output, crawl reports or pasted server output.
 
@@ -356,18 +486,40 @@ resume or replacement make one agent-ledger row, which counts each finding once 
 partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
 records which route was taken.
 
-Usage: before each wave of agents the main session runs
-`node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's `pct` counts
-only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing; a null
-window, any other age or no JSON line (logged `usage: unknown (no output)`) changes nothing. 5-hour
-over 80%: one agent per wave and no drills; over 95%: no new agent starts, and once the running ones
-return, the hand-off and a stop. Weekly over 85%: no drills; a Tier 2 or 3 task writes the hand-off
-and stops at the next step boundary. Tiers stay as section 1 sets them, and no gate or review is
-dropped. `log.md` gets `usage: ` and the output's `summary` at the task's first check and when the
-action changes, never the word "limit" (stops are counted by it).
+Usage (the owner's rule): reaching a limit is fine; losing work is not. An agent cut off by a limit
+is redone, so its usage is spent twice. Before starting any agent (a `SendMessage` resume or a
+fresh replacement after a stop counts as a start at the agent's full cost; an agent waiting for a
+resume is not running), the main session runs
+`node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's check uses
+its `pct` as given. When that window's `ageSeconds` is null or over 600 the real value may be
+higher: it still counts as given, and never for the weekly ratio. A null window skips only its own
+check; no JSON line (logged `usage: unknown (no output)`) skips both, so agents start unchecked, as
+in a run with no status line (`claude -p`). `stale` and the top-level `ageSeconds` are for the log
+only. The check runs in a reply after the one that writes the
+hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
+(`agentsOther`, when not null) count among the agents already running, at 8 each.
+5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
+running plus its own stays under 100. Expected costs, in percent of the 5-hour window, measured on
+the Pro plan (take the upper end; on a larger plan they are smaller): a builder or builder-heavy
+chunk 8, one Opus reviewer 5, a triage 2, any other agent 5 until measured; a drill batch counts
+as one reviewer (its runs are sequential and `--resume` keeps the finished ones). So fewer agents run at once as the window fills. Each time an agent
+returns, the main session reruns usage.mjs and the check. When the next agent does not fit even
+with no agent running, it writes the hand-off first, may then do build work itself (never a
+review, keeping the hand-off current at each step boundary), and waits for the reset: unattended,
+with `/loop` wakeups of at most an hour, the last a few minutes after the reset; attended, it names
+the reset time and ends its turn. Then it continues.
+Weekly: no throttle; use as much of it as possible. The same check runs on the weekly `pct` before
+every agent, with weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly
+`pct` rise divided by the 5-hour `pct` rise over the session's first full window, logged once),
+and 1 per agent until that is measured. When nothing fits, the main session may build itself as
+above, then writes the hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
+output's `summary` and the action (`start`, `hold` while agents return, `wait 5h`, `wait weekly`)
+at the task's first check and when the action changes, never the word "limit" (stops are counted
+by it).
 
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
-git-ignored) in place, with the fields `/wrap` steps 3 and 4 name (the agents running with id,
+git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents running with id,
 task, spec path and the files each may edit), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
 On resume after a compaction or in a new session it reads that file and compares it with
@@ -378,9 +530,21 @@ fresh one (above); for a builder, the files the spec lets it edit are checked fo
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 
+ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
+`date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
+`.agent-runs/*/log.md` once there are some), logs `eta: <now> <stage> <finish>` (`<stage>`: the one
+starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish` (`date -Iseconds -d
+'+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the first rewrite after the
+wait ends), `done` (true after its last commit, or when stopped or shelved), `updated`, `session`
+($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session, then whenever it is 15+ min
+from the last finish they gave, or when a window's `pct` plus the expected costs of the agents left
+(usage rule) reaches 100 before the finish; then also that window's reset time.
+
 ## 6. Writing for the owner (the actions file)
 
 The owner decides from the actions file alone, without asking and without opening other docs.
+An item asks only what section 4 gives the owner; a judgment call is decided and logged
+(section 4, Then), never filed as a question.
 Each item, 5-20 lines:
 - What it is about and why it came up, with the context the owner may not have.
 - Every term explained in plain words; numbers with their units.
@@ -440,14 +604,16 @@ owner stops are read from the run ledger directly. Triggers:
 - A reviewer over 70% rejected in its last 4 runs (noisy), or with no accepted finding of its own in
   its last 3 (redundant): propose going lighter or dropping it. Not for the challenger (section 8),
   nor `back-check` (section 2, step 7), where finding nothing is the good outcome. For
-  `security-reviewer` (a rare, severe class: finding nothing is expected) they only ask the owner
-  whether to keep it; a proposal to drop `acceptance-tester` gives the E2E tests it added.
+  `security-reviewer` (a rare, severe class: finding nothing is expected) they never drop it on
+  their own: Claude decides whether to keep it, logged (section 4); a proposal to drop `acceptance-tester` gives the E2E tests it added.
 - Any escape in trust territory: propose going heavier there (model, effort, or a checklist item).
 - `escapes.csv` since the last review: 2 or more in one `stage`: propose a change there; append any
   run-ledger `escape_of` missing there. List projects with no Security paths or acceptance file.
 - More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
   trust-territory paths.
 - Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.
+- A profile "Owner decides" entry wider than section 4's rule, or one Claude decided under that
+  rule since the last review: flagged for removal, done in that project's session.
 - Builder retries in more than 1 in 3 tasks: propose a stronger builder or smaller chunks.
 - A spend pool over 10% of the total: propose how to shrink it, without cutting a review the
   drills have not measured.
@@ -459,8 +625,17 @@ owner stops are read from the run ledger directly. Triggers:
   now; doc questions settled without the owner (section 9's "never" list; `log.md` lists each with
   its basis): count doc-review owner stops and check a sample of those settled without the owner;
   `tracked:` and `blocking:` items still open in `doc-reviews.csv` (section 9): count each kind, with
-  the oldest's age.
+  the oldest's age; edits to this file or a shared agent's text taken as Tier 2 (section 1;
+  commits with `Ship-Tier: 2` touching `claude/commands/build.md` or `claude/agents/`): count them
+  and read each since the last review; one that changed an item on trigger b's list is an escape
+  and gets section 2's steps now.
   Any `escape_of` pointing at one of them: propose removing that rule.
+  - `Cut (W8)` (section 9): count; check one cut rule is in its pointed-to text.
+  - `Level 0 kind with a value` (section 9): count; check each move.
+  - `Section unit` (section 9): count; check one part against the whole file.
+  - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
+  - `Source copy` (section 9): count; for one, find its quote in the committed file.
+  - `Third round (G34)` (section 2, step 6): count; for one, compare each fix with its report.
 - Doc commits since the last review and after adoption, on the profile's doc paths, by task
   (`Ship-Task`): each task whose last commit before its push has no `Doc-Level:`, and each doc
   commit with no task, is looked at; a hunk at doc level 1-3 in it is reviewed now (section 9).
@@ -469,15 +644,18 @@ owner stops are read from the run ledger directly. Triggers:
   sha to that file; only `unreviewed` above 0 is open. Log the count of red process runs; none at all
   despite pushes: the check may have gone quiet, so look at the workflow.
 
-Each proposal goes into an actions file (section C) with its numbers: one about a project's own
-setup (its profile, models, paths) into that project's file; one about the shared setup (this loop,
-the agents, the tools, the class table) into `$B/private/global-actions.md` (section 1), and never
-into a project's file. Read that file at the start of each setup review. The setup changes only
-when the owner agrees; the profile's "Setup changes" records the date and the reason. A lesson
+Each proposal is Claude's call (section 4), logged with its numbers: one about a project's own
+setup (its profile, models, paths) in that project's assumptions file, its work in that project's
+session; one about the shared setup (this loop, the agents, the tools, the class table) in
+`$B/private/global-actions-done.md`, its work an item in `$B/private/global-actions.md` (section 1),
+never in a project's file. Read that file at the start of each setup review. A `claude/` change lands
+at the owner's merge (section 4 Steps), a profile change by the project session; the profile's "Setup changes" records the date and
+the reason. A lesson
 that holds for every project goes to the blueprint. A proposal about a project's own setup may
 rest on evidence from other projects (acceptance only hints; drill scores are the basis for
-comparing models), but is written per project, in each affected project's actions file, against its
-risk class: never below its class table. A change to the class table itself is a blueprint change the owner approves.
+comparing models), but is decided per project, logged in each affected project's assumptions file, against
+its risk class: never below its class table. A change to the class table itself is a blueprint
+change, landing at the owner's merge like any other.
 
 Drills measure what reviews miss (commands, cases, limits: the blueprint's `docs/claude-setup.md`).
 - A batch runs only when the setup changed, since a rerun on an unchanged setup mostly measures
@@ -511,35 +689,38 @@ integrity format), not one that fixes, rehearses or extends an existing design: 
 is written, compare once it is drafted, before the plan review. Never per routine change. Two
 steps of one agent: start it with `Step: blind`, the goal and the constraints only (not the current
 design); when it returns, continue the same agent with `Step: compare` and the design to read. The
-main session judges the verdict: what changes direction or a requirement goes to the owner through
-the actions file, ideas to the backlog.
+main session judges the verdict: what changes a requirement or what the owner gets goes to the owner
+through the actions file (section 4, row 5b), a technical direction is Claude's call, logged, and
+ideas go to the backlog.
 
 Evaluation: one agent-ledger row per run, reviewer `challenger`: `findings` the approaches
 proposed; `accepted` 1 if the run changed a decision, or gave a new reason that settled one (a
 well-argued "stay the course" counts), else 0; `rejected` the rest. Its value is irregular, so the
 noisy and redundant triggers do not apply and time without a run says nothing. After every 6 runs,
 the setup review reports how many of them had `accepted` 1 and the main session's opinion; with none
-in 6 it asks the owner whether to keep it. It is never dropped or lightened without the owner.
+in 6 Claude decides whether to keep it, logged with the counts (section 4); dropping or lightening
+it is a setup change (section 7).
 
 ## 9. Doc review
 
 Builders, tests and reference implementations are all written from the docs, so a wrong rule in a
 doc passes every test. Doc review checks doc text by its content, apart from tiers: in any work,
 Tier 0 included, every changed doc hunk at doc level 1-3 is reviewed ("When"), from adoption (top
-of this file). A doc is a file on the profile's doc paths ("Doc levels"); a generated file it
-excludes is reviewed through its sources. The doc reviewers are generic; the profile's "Doc levels"
-and "Doc review focus" say what matters in the project.
+of this file). A doc is a file the profile's doc paths ("Doc levels") select under
+`git --glob-pathspecs` (every command; `log.md` at first use: `Doc paths: glob <n> files, default
+<m>`); a generated file it excludes is reviewed through its sources. The doc reviewers are generic;
+the profile's "Doc levels" and "Doc review focus" say what matters in the project.
 
 **Levels** ("doc level 0-3", L0-L3 in logs; never D0-D3, which are stage names). Each changed hunk
 is leveled by its content, and the highest hunk sets the change's level. The profile's floor and
 paths only raise a level, never lower it. A profile edit, in any section, that narrows doc review
-by its effect (a doc file or path dropped, a lower floor or level, a new exclusion, a doc reviewer
-dropped or its model or effort lowered, a focus point dropped or weakened; in doubt, it narrows)
-is a level 3 hunk, on the doc paths or not, and a setup edit with a back-check (section 2, step 7);
-until it lands, hunks are leveled by the profile as it was. A path edit is judged by the files the
-old and new paths select (`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with
-and without the flag), on the working tree and on the base tree
-(`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
+by its effect (a doc file or path dropped, a lower floor or level, a new exclusion, a section unit
+set or made smaller, a doc reviewer dropped or its model or effort lowered, a focus point dropped or
+weakened; in doubt, it narrows) is a level 3 hunk, on the doc paths or not, and a setup edit with a
+back-check (section 2, step 7); until it lands, hunks are leveled by the profile as it was. A path
+edit is judged by the files the old and new paths select (`git [--glob-pathspecs] ls-files
+--recurse-submodules -- <paths>`, with and without the flag), on the working tree and on the base
+tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
 `GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule the same with a second
 scratch index (absolute paths for both) and `git -C <sub> read-tree` of `<base>:<sub>`, pathspecs
 relative to `<sub>` and `<sub>/` put in front of its output): a file dropped either way, on either
@@ -559,9 +740,13 @@ the criterion that decided it.
   are followed only once the harm is done).
 - Level 1: other steps people or agents follow (setup, runbooks, troubleshooting); help text without
   definitions.
-- Level 0: notes, logs, ledgers, the backlog, run folders, work logs, actions files (they keep
+- Level 0: notes, logs (not the decisions log), ledgers, the backlog, run folders, work logs, build records, the
+  assumptions file (section 4), actions files (they keep
   `Mode: actions`, section 6); a wording-only hunk (no number, rule, step or meaning changed).
-  Nothing is built from these: a fact code relies on moves to a doc at its level first.
+  These files stay level 0 whatever they state, unless "Doc levels" names that file or a section of
+  it for review at level 1-3 (then leveled by content; a pattern or folder merely holding it
+  does not count); a fact or value to build from moves first to its governing doc (`log.md`: `Level
+  0 kind with a value: <file>:<line> -> <doc>`).
 
 **Reviewers**, one agent each, started in one message (parallel). Each is its own ledger name, so
 section 7's noisy and redundant triggers apply to each.
@@ -595,8 +780,12 @@ commit range (or the working tree; for a submodule doc, the submodule's ends and
 the doc paths with each hunk's level, the sections in scope, the untracked doc files, and the spec
 path inside a task; `doc-reviewer-examples` and `doc-reviewer-clarity` get
 `git diff <range> -- <doc paths>` (run the same way) instead of the range, which may hold code.
-The scope is the changed hunks and the sections they touch; a doc
-without headings is in scope whole; in an append-only log (the decisions log), only its new entries,
+The scope is the changed hunks and the sections they touch; a doc without headings is in scope
+whole, or by its section unit once a `doc-reviews.csv` row covers it whole (set in "Doc levels";
+default for JSON under "Texts and time":
+top-level keys, changed when the value differs between the two ends per language file, from
+`git show` of both, parsed, not hunk headers; `log.md`: `Section unit: <file> by <unit>`); in an
+append-only log (the decisions log), only its new entries,
 and a past entry found wrong is corrected by a new entry, never edited. Each reviewer reads the
 whole doc as context, and a finding is in scope when either side of it touches the scope. Two or
 more ran: `triage` with `Mode: docs`; one: the main session checks its findings against the docs
@@ -635,7 +824,7 @@ second fix round, its unfixed findings become blocking open items. Models and ef
   `tracked:` (a level 3 claim whose source was not read, a reference check only the owner can run).
   A tracked item takes the conservative reading (by the profile's domain checklist and worst
   failure), written into the doc as assumed. A task's tracked items become one action step (item 5
-  below: the owner checks them, or puts a copy of the source in `private/`), and its report lists
+  below: the owner checks them, or saves a copy of the source as Sources says), and its report lists
   them under Open issues. A tracked check that later disagrees: the doc is fixed, and the code built
   from it becomes a code task with `escape_of` (section 5, step 9).
 - Catch-up (text from before adoption): one task per doc, or per group of small related docs, scope
@@ -650,51 +839,71 @@ second fix round, its unfixed findings become blocking open items. Models and ef
 page again. It fetches with `curl` (declaring the host in the call's `allowed_domains` where the
 sandbox needs it), turns a PDF into text with `pdftotext` when installed, removes HTML tags, and in
 page and quote decodes HTML entities, applies Unicode NFKC, maps curly quotes and dashes to ASCII,
-joins words hyphenated across line breaks and collapses whitespace, then runs a fixed-string `grep`; it reads only found or not
-found. A page it cannot fetch or turn into text, or a quote not found, counts as not read; a quote
-not found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read
-is never confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5,
-"Stopped by a limit") is resumed or replaced first, and the claims a run marked `blocked` or
-`not reached` are rerun once (after the reset if a limit is near) before any of them is tracked;
-only a finished run that read nothing then counts as not run, so its claims are tracked,
-and the blueprint's global actions file gets an item with the cause (section 1). A task's
-`No outside example:` lines (from `doc-reviewer-examples`) go into `log.md`; those a reference tool
-only the owner runs could give a value for join the task's action step (item 5 below), the rest go
-to the project's to-do list.
+joins words hyphenated across line breaks and collapses whitespace, then runs a fixed-string `grep`;
+it reads only found or not found. A page it cannot fetch or turn into text (after curl, the page
+crawler or Playwright where the session has one), or a quote not found, counts as not read; a host
+only the sandbox blocks is a setup item (section 4, Steps), not an owner step. A saved copy counts
+only for a page unreadable live: `sources/<file>` in the private repo the profile's Paths name
+(none: no copy counts), headed `saved <date> from <url>` as cited (a PDF: in `<file>.source`), once
+the owner's answer to the tracked step says they saved it from that URL (`log.md`: `Source copy:
+<file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private repo>`, `log --format=%h
+-- sources/<file> [sources/<file>.source]` prints exactly one commit, `status --porcelain` on them
+nothing, each exits 0, and `log --diff-filter=A --format=%cs` a date (else not read). Its date: the
+earlier of that and the header's; searched like a page, it confirms no claim dated later, a later
+year or version, or current behavior (an ask). Claude never writes under `sources/`. A quote not
+found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the
+source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read is never
+confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5, "Stopped
+by a limit") is resumed or replaced first, and the claims a run marked `blocked` or `not reached`
+are rerun once (after the reset if a limit is near) before any of them is tracked; only a finished
+run that read nothing then counts as not run, so its claims are tracked, and the blueprint's global
+actions file gets an item with the cause (section 1). A task's `No outside example:` lines (from
+`doc-reviewer-examples`) go into `log.md`; those a reference tool only the owner runs could give a
+value for join the task's action step (item 5 below), the rest go to the project's to-do list.
 
 **Fixes.** The main session edits the docs. Every doc hunk changed after the batch, fixes included
 (by a doc or code fix round, or the text the compute step writes), is leveled again by its content;
 at level 1-3 its changed lines are re-reviewed by the agent that found it, if any, plus its new
-level's full set. At most 2 fix rounds; the second round's changed lines still get that re-review,
-a review and not a third round. Still open, or the reviewers disagree on what is right:
-`builder-heavy` (Tier 3 row) computes both readings on synthetic cases in the run folder, and in the
-reference tool the profile names when the session can run it. The reading that matches the reference
-tool, or else the conservative one (by the profile's domain checklist and worst failure), is taken
-and recorded as assumed. A reference tool the session cannot run: the conservative reading is taken
-and the check is tracked (When). A finding still unfixed after that, including one the re-review of
-the last fix round's or the compute step's text finds, is open as blocking; there is no third round:
-the next doc task on that scope takes it with its own two rounds (not trigger e). Changed lines at
-level 1-3 that no re-review has read never count as reviewed: until one has, the row's `open` holds
-`blocking: not re-reviewed`. A difference reaches the owner only through the list below, stated as
-its effect in user terms (for example "Sharpe 0.82 against 0.79 on the sample"), never as math. Any
-shortening of a doc's text first lists its facts, numbers, reasons, conditions, risks, defaults and
-owner lines, each checked against the new text (section 6).
+level's full set. At most 2 fix rounds; the second round's changed lines still get that re-review, a
+review and not a third round. Findings mostly ambiguities in text this task's fixes added: the next
+fix round (else the next task there) cuts it to pointers, a rule the pointed-to text lacks kept as
+one sentence; a cut hunk is leveled by what it removes (never wording only), its re-review, given
+the removed lines, the pointed-to section and the main session's list of the facts they hold (one
+line each, per shortening-list item below), returns per fact `found: <path:line>` quoting it, or
+`missing` (the main session greps each quote at its path:line; not there: `missing`) (restored as
+one sentence in that round; after the last, the row's `open` holds `blocking: cut rule missing`;
+`log.md`: `Cut (W8): <doc> <section>; findings left <n>; kept <n>; missing <n>`). Still open, or the
+reviewers disagree on what is right: `builder-heavy` (Tier 3 row) computes both readings on
+synthetic cases in the run folder, and in the reference tool the profile names when the session can
+run it. The reading that matches the reference tool, or else the conservative one (by the profile's
+domain checklist and worst failure), is taken and recorded as assumed. A reference tool the session
+cannot run: the conservative reading is taken and the check is tracked (When). A finding still
+unfixed after that, including one the re-review of the last fix round's or the compute step's text
+finds, is open as blocking; there is no third round: the next doc task on that scope takes it with
+its own two rounds (not trigger e). Changed lines at level 1-3 that no re-review has read never
+count as reviewed: until one has, the row's `open` holds `blocking: not re-reviewed`. A difference
+reaches the owner only through the list below, stated as its effect in user terms (for example
+"Sharpe 0.82 against 0.79 on the sample"), never as math. Any shortening of a doc's text first lists
+its facts, numbers, reasons, conditions, risks, defaults and owner lines, each checked against the
+new text (section 6).
 
 **The owner decides only:**
-1. A finding that would change what a requirement asks for (a feature, a target, behavior users
-   see), or a doc that contradicts the requirements where no source decides which is right. A
+1. A finding that would change what the owner gets (section 4), or a doc that contradicts the
+   requirements on that where no source decides which is right (a technical one: the Fixes step). A
    correction that makes a requirement match its source, the reference tool, or another requirement
    that a dated decisions-log entry, the current stage file or an owner answer names as the current
    side, is a doc fix, with a decisions-log entry and one line per doc in the actions file's work
-   log (section F; information, no action). Two requirements with nothing naming the current side:
-   this item.
-2. A choice on the profile's "Owner decides" list that nothing settles (a source, a standing rule
-   such as "as the reference tool does", an earlier answer). Where a list entry names what settles
-   it ("tax rules the owner's cases do not settle"), that entry wins over the "never" list below.
-3. An approval the project's rules require (a pre-registration, a formula before validation,
-   targets), and any change to something the owner approved or that was registered.
-4. A difference left after the Fixes step that changes a number the user sees and is on the
-   profile's list.
+   log (section F; information, no action). Two requirements differing on what the owner gets,
+   with nothing naming the current side: this item.
+2. A choice on the profile's "Owner decides" list (within section 4's rule) that nothing settles (a source, a standing rule
+   such as "as the reference tool does", an earlier answer). Where an entry within section 4's
+   rule names what settles it ("the owner's tax cases"), it wins over the "never" list below; a
+   wider entry is flagged by the setup review.
+3. The targets a pre-registration commits to (its formulas and thresholds are Claude's, section 4
+   5c, logged and frozen once registered), or another want the project's rules have the owner
+   approve; and any change to something the owner approved or that was registered.
+4. A difference left after the Fixes step that changes a number the user sees, is on the
+   profile's list, and changes what the owner gets (section 4; another computed value is 5c).
 5. An external check only the owner can run (a golden value from a tool behind their account, a
    source the session could not read): an action step (section 6), not a decision.
 

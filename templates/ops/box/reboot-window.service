@@ -1,0 +1,7 @@
+[Unit]
+Description=Morning reboot window (docs/home-server.md section 7)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/reboot-window
+SuccessExitStatus=75
+TimeoutStartSec=40min

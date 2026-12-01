@@ -1,0 +1,7 @@
+[Unit]
+Description=Boot check, 2 min after every boot
+[Timer]
+OnBootSec=2min
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

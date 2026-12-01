@@ -27,7 +27,7 @@
   Every session); `gh`'s token file stays readable (`gh` reads it on every call, and the loop needs
   `gh run list`), so that token is read-only, and every session denies reads of the other credential
   files instead (`~/.ssh`, git's, `~/.netrc`, Claude Code's sign-in). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
-  `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes stays. The
+  `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes `main`, and a local session never pushes, stays. The
   barrier is a `PreToolUse` hook on Bash, required in every project: `gh` runs only as
   `gh run list`, `view` or `watch`, and it blocks any command holding `git` and the word `push` (a false block, as on a commit
   message naming push, is loud and the owner runs it), in any segment or `sh -c` (exit 2 with a
@@ -56,8 +56,8 @@ private; otherwise it is public.
 
 Shared agents (this repo's `claude/`), one profile per project (`docs/agents.md`, template in
 `templates/docs/agents.md`). The profile says what the app is and its worst failure, the rules
-files, the trust territory, its Security paths and Assets, the domain checklist, what the owner
-decides, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
+files, the trust territory, its Security paths and Assets, the domain checklist, the owner's own
+wants, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
 command, the model and effort per role, which reviews are used, its doc levels and doc review focus,
 and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
@@ -79,8 +79,9 @@ repeating it, so a session loads it only when it does agent work. It holds:
 - **Models and efforts** exactly from the profile's table (set once from the risk class,
   [claude/README.md](../claude/README.md)).
 - **Questions sorted before asking**: facts are looked up, conventions and reversible choices
-  are taken and reported; only the profile's closed owner list and a few fixed items stop work,
-  and even those never block other work. Settled answers become standing rules.
+  are taken, reported and logged; only `/build` section 4's owner rows (wants, private facts,
+  identity or hands, publishing, money or unrestorable data, data leaving) and the project's own
+  wants stop work, and even those never block other work. Settled answers become standing rules.
 - **The loop steps**: spec, build, gates, review (with the acceptance tester and the security
   reviewer where the profile sets them up), triage, commit by name with trailers, logs.
 - **Writing for the owner**: each actions item 5-20 lines, enough to decide on alone; command steps
@@ -94,19 +95,48 @@ repeating it, so a session loads it only when it does agent work. It holds:
   paths, floor and focus (an edit narrowing them is a Tier 3 setup edit with a back-check); the
   owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
-  view, the process audit, a batch of drills only if the setup changed; proposals with their numbers
-  to the owner, changes
-  recorded in the profile. The setup is fixed between reviews, never frozen.
+  view, the process audit, a batch of drills only if the setup changed; proposals are Claude's call,
+  logged with their numbers, changes recorded in the profile. The setup is fixed between reviews, never frozen.
 
 ### Usage
 
 The status line script (`tools/usage-statusline.mjs`, set once per machine as `statusLine` in
 `~/.claude/settings.json` with `refreshInterval: 60`) saves the 5-hour and weekly usage to
-`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with its age: a window it cannot vouch
-for is unknown, never 0%, within one window the highest reading is kept, and an idle session's
-older reading never replaces a newer one (deleting the file clears a wrong one). Only sessions with
+`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with each window's age, counted from the last
+real reply of the session that reported it (an idle terminal's refresh does not make it new): a
+window it cannot vouch for is unknown, never 0%, within one window the newer reading wins (at the same time the higher
+one), and an idle session's older reading never replaces a newer one (deleting the file clears a
+wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
-`/build` slows down or stops at its section 5 thresholds.
+`/build` starts an agent only while it can finish before a limit; when none fits it writes the
+hand-off and waits for that window's reset (section 5's usage rule). The line also shows the
+session's `/build` task and its expected finish (`w62-eta ~14:00`, `late` once passed, or `paused`),
+from `<project_dir>/.agent-runs/*/eta.json` (format in `claude/commands/build.md`, "ETA (W62)").
+After rolling these tools back to an older commit, an older reader shows usage unknown until the next
+status line run; deleting `~/.claude/usage.json` is safe.
+
+### Stop gate (auto-wrap)
+
+The global rules ask Claude to run `/wrap`'s steps unasked when a piece of work is finished, and to
+skip them for answers that changed nothing. `tools/stop-gate.mjs`, a Claude Code Stop hook, enforces
+that from facts rather than judgment (W64). Each time Claude ends a turn it checks whether anything
+changed since the hand-off (`.agent-runs/handoff.md`) was last written, in the session's project
+(the repo of `CLAUDE_PROJECT_DIR`; else of the shell's folder, climbing out of a submodule or a
+nested `private/`): a regular file in `git status` of that repo, its nested `private/` repo or a
+submodule newer than the hand-off, or HEAD moved after it (commit, merge, pull, reset: the date of
+HEAD's reflog). Git-ignored paths, the hand-off itself and untracked files that are empty or not
+regular (the sandbox's stand-ins) never count. If something changed it refuses the stop once,
+telling Claude to run `/wrap` steps 1-5 (task finished: commit, then the hand-off naming the
+commits) or only steps 3 and 5 (work in progress: agents, hand-off), to name changes it did not make
+in the hand-off without committing them, then stop; the rewritten hand-off makes the next stop
+pass. It never refuses twice in a row, and lets
+the stop through on any error, after about 2 s, outside a git repo, and in a repo whose hand-off path
+is not git-ignored (not set up for hand-offs). What it cannot see (an idea or decision raised in chat
+with no file change) stays with the rule. A project whose rules name another hand-off path sets
+`STOP_GATE_HANDOFF`; `STOP_GATE_NESTED` (comma-separated) replaces the nested repo list.
+
+Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
+`"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
 
 ## The owner's files (private ops)
 
@@ -210,6 +240,12 @@ and `done` always run on the main checkout's actions file (its absolute path), n
   agent ledger; `page`: the page it shows on, or `none`).
 - `process-reviewed.txt`: one sha per line, commits the process audit lists that a session has looked
   at. A session adds a sha only after looking at that commit.
+- `sources/<file>` in the private repo (the profile's Paths: "Owner's source copies"): the owner's
+  copy of a source page Claude cannot read live, saved and committed only by the owner (Claude never
+  writes there); its first line (a PDF's: in `<file>.source`) is `saved <date> from <url>`. It
+  counts once the owner's answer to the tracked step says they saved it, and only while unchanged
+  since the commit that added it; it backs only claims up to that date or that commit's, whichever
+  is earlier (`/build` section 9, Sources).
 - `builds/<date>-<slug>.md` at the root of the repo that holds the profile's `Ledgers:` files
   (`private/builds/` in the template layout; the blueprint, with no profile: its own `private/`;
   the profile's "Paths" may name another): the build record, one per Tier 1-3 or doc-only task,
@@ -278,9 +314,12 @@ which changes what a reviewer looks for:
   nothing about quality; only drills do that. Task rows start with tasks begun after 2026-11-07,
   when agent descriptions began carrying the slug.
 
-Any edit to the loop or to a shared agent's text is Tier 3 trigger b, and so is a tools edit that
+An edit to the loop or to a shared agent's text is Tier 3 trigger b when it changes reviewer inputs,
+gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
+criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
-Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, with `SHIP_MD=<draft>` while
+Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
+and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
 the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
@@ -407,10 +446,10 @@ the word `drill` is in the profile, the agent text, the spec, the prompt or the 
 **Comparing.** `compare` uses only cases scored in both batches, per case and per reviewer, never
 summed across reviewers, and says when fewer than 3 are common. It prints each side's model and
 effort, and labels a pair that differs in model, effort, `agent_text` or `context_text`; such a pair
-stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower count
-goes to the owner with
-the n compared, and n matters: with no real change at 70% true recall, the second of two runs is
-lower 35% of the time at n=4 and 29% at n=2.
+stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower
+count blocks landing unless the rerun's count at the n compared is not below the last complete
+batch's (`/build` section 2, step 7), and n matters: with no real change at 70% true recall, the
+second of two runs is lower 35% of the time at n=4 and 29% at n=2.
 
 Limits:
 - Replayed bugs are ones a reviewer already caught, so recall reads high. Planted bugs are written

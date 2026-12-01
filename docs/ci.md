@@ -27,7 +27,7 @@ set, so nothing in CI reaches live sources.
   first (never retried until green, never skipped).
 - Never loosen a check to make CI pass; report the failure.
 - Claude checks the latest runs at the start of every session
-  (`gh run list --workflow CI --limit 3`) and fixes a red run first, unasked: it holds back the
+  (`gh run list --workflow CI --branch main --limit 3`) and fixes a red run first, unasked: it holds back the
   server's update, and the owner never has to watch GitHub's emails.
 - Separately, a red run of the process workflow (`gh run list --workflow Process --limit 3`) means
   review the open task. It has no effect on the server ("Process check" below).
@@ -98,14 +98,16 @@ Co-Authored-By: ...
 ```
 
 A trailer anywhere else is not read, so it counts as missing; and a line outside that paragraph
-that starts `Ship-` or `Doc-`, letters and dashes, and a colon (`^(Ship|Doc)-[A-Za-z-]+:`) fails the
-commit at any floor, owner and tier 0 commits included: `<sha> Ship-Task outside the trailer
-paragraph` (an indented or `>` quoted line is shown, not meant; a column-0 line inside a code fence
-is still flagged: indent it; git's own `(cherry picked from commit <sha>)` line may sit in the
-paragraph, as git allows). The check reads a paragraph only when every line is a trailer, stricter
-than git, which also reads one that is at least 25% trailers when it holds a `Signed-off-by` or
-cherry-pick line; such a mixed paragraph fails here: split it. `Ship-Task` must match
-`^[a-z0-9-]+$`, and it is public once pushed: the same no-private-names rule as a commit subject.
+that starts `Ship-` or `Doc-`, letters and dashes, and a colon (`^(Ship|Doc)-[A-Za-z-]+[ \t]*:`)
+fails the commit at any floor, owner and tier 0 commits included: `<sha> Ship-Task outside the
+trailer paragraph` (an indented or `>` quoted line is shown, not meant; a column-0 line inside a
+code fence is still flagged: indent it; git's own `(cherry picked from commit <sha>)` line may sit
+in the paragraph, as git allows). The check reads a paragraph only when every line is a trailer,
+stricter than git, which also reads one that is at least 25% trailers when it holds a
+`Signed-off-by` or cherry-pick line; such a mixed paragraph fails here: split it. As in git, blanks
+may precede a trailer's colon (`Ship-Tier : 2`); a test compares the reader with
+`git interpret-trailers --parse` on generated messages. `Ship-Task` must match `^[a-z0-9-]+$`, and
+it is public once pushed: the same no-private-names rule as a commit subject.
 `Ship-Reviews` lists names separated by commas or spaces. `Ship-From` names what started the task,
 and since it is public it must be an item id (`^[A-Z]{1,2}-?[0-9]+$`, `C41`), `request YYYY-MM-DD`
 or `escape <slug>`, else `bad Ship-From` on any commit; it is not required. A repeated trailer
@@ -126,7 +128,8 @@ fails. A project that takes this version finds its past such commits listed uncl
   does without the commits. By hand, check it out and run again. Only in CI does a path listed in
   `notFetched` and not fetched pass, with a notice; ids not found still fail. `not fetched N` counts
   every submodule not read, listed or not. A submodule inside a submodule is not read: it counts as
-  not fetched, at its full path.
+  not fetched, at its full path, so by hand its bump always fails, checked out or not, and its files
+  are checked by hand. No project has one; reading nested ones waits until one does.
 - **Each commit with floor 1 or more** needs `Ship-Task` and a `Ship-Tier` at or above the floor. A
   lower claim needs `Ship-Tier-Why: <reason>` and prints a notice: paths cannot see a comment-only
   change or a rename, which are Tier 0.

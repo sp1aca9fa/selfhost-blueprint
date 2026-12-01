@@ -18,6 +18,7 @@ myapp/
     spec-template.md        the form for every Tier 1-3 change
     acceptance.md           the acceptance tester's setup: dev app, guarded seed, E2E folder
     ux-review.md            instructions for the UX reviewer (who they are, what to look for)
+    design.md               the shared design base: levels, tokens, components, the fit check
     trust-review.md         only when pages show numbers people act on
     setup.md, running.md, backups.md, home-server.md, plugins.md, languages.md, ...
     backlog.md              ideas not in the current stage

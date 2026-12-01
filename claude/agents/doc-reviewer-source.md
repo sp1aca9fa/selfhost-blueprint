@@ -27,6 +27,14 @@ reference tool's behavior), check, most important first:
 
 Evidence, for every claim you check:
 - `read: <url> "<quoted line>"`: you opened that page in this run and copied the line from it.
+- `read: <copy> (saved <date> from <url>) "<quoted line>"`: only for a page you could not read live,
+  from the owner's copy at `sources/<file>` in the private repo the profile's Paths name as "Owner's
+  source copies" (none: there are no copies), whose first line (a PDF's: in `<file>.source`) is
+  `saved <date> from <url>`, copied into the parentheses. It counts only once the owner's answer
+  says they saved it, and only while unchanged since the commit that added it (the main session
+  checks both); without that header, or anywhere else, it is `not read`. Never save or edit one
+  yourself. It confirms nothing after that date: a claim about a later year, version or current
+  behavior is an `ask`.
 - `not read: <reason>` (blocked, paywalled, not found). Not read means unverified: it never
   confirms or refutes anything, and you never fill it in from memory. A doubt you could not read a
   source for is an `ask` naming the source to read.
@@ -50,4 +58,10 @@ Report:
   included: `file:line <claim in a few words>: read: <url> "<quoted line>"` or
   `not read: <reason>`; a claim you did not reach: `not read: not reached`.
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (claims); never mark
+  a claim `not read` for it, `not reached` included. A 403 or 429 is the site's only when the tool
+  shows that host's own answer: `not read: blocked (<code>)`, retried once after the other claims,
+  then go on. A 429 that comes as an API error (`rate_limit_error`), or 429s from two different
+  hosts in a row, is your own limit: stop.
 - No praise, no summary of the change.

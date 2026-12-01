@@ -2,7 +2,8 @@
 
 Read by the shared agents (see the blueprint's `claude/README.md`) and by the orchestrator. The
 loop is the shared `/build` (`~/.claude/commands/build.md`); this file holds only what differs here.
-Keep it short: the agents read it on every run.
+Keep it short: the agents read it on every run. It points to rules (`/build`, the requirements)
+and never restates their procedure.
 
 ## The app
 
@@ -36,8 +37,8 @@ territory (`/build` section 1); list each path under Trust territory's Paths too
 check reads only that list.
 - Paths: <auth, access checks, tokens, setup and invite links, server-side handlers (API routes,
   server actions, loaders; not render-only pages), MCP or SQL tools, seed, demo and fixture data,
-  default config, migrations that create tables: `apps/web/src/routes/api/`, `packages/auth/`,
-  ...>.
+  default config, migrations that create tables, dependency manifests and lockfiles:
+  `apps/web/src/routes/api/`, `packages/auth/`, `package.json`, `pnpm-lock.yaml`, ...>.
 - Entry points, each with its file and who may reach it: <`POST /login`
   (`apps/web/src/routes/login.ts`): anyone; MCP tool `sql_query` (`packages/mcp/sql.ts`): the
   owner's local agent, read-only, no sign-in tables>.
@@ -56,19 +57,25 @@ Item 1 of the Tier 2 review and the builder-heavy's extra rules:
 
 ## Owner decides
 
-A closed list: anything not here (or in `/build` section 4's fixed items) the orchestrator decides
-and reports. <What changes the meaning of a number, signal or alert; how money or risk is shown;
-which data is trusted. Where something settles an entry (a source, the reference tool, the owner's
-cases), name it in the entry: doc review then follows it (`/build` section 9).>
+Only what `/build` section 4's rule leaves to the owner and this project adds: its own wants (which
+numbers, signals, features or targets a page offers), facts only the owner knows, what needs their
+identity or hands. Never a judgment call (a formula, a threshold, how a number is formatted):
+Claude decides and logs those (section 4). Monthly cost cap: <amount and currency; none: 0, every
+cost goes to the owner>. <For example: which markets the app covers; the tax cases the owner's
+taxes follow. Where something settles an entry (the owner's cases), name it in the entry: doc
+review then follows it (`/build` section 9).>
 
 ## Doc levels
 
 Doc review (`/build` section 9) levels each changed doc hunk by its content; this section only
 raises a level.
 - Docs: <the paths that hold docs, for example `CLAUDE.md`, `README.md`, `docs/`, the glossary in
-  `packages/content/en.json`>. Excluded: <generated files, reviewed through their sources, for
-  example `REQUIREMENTS.md`; a license text>.
+  `packages/content/en.json`>, read as git glob pathspecs (`*` within one folder, `**/` at any
+  depth, the top included). Excluded: <generated files, reviewed through their sources, for example
+  `REQUIREMENTS.md`; a license text>.
 - Floor: <1, 2 or 3>, the lowest level of any doc hunk not at level 0.
+- Section units: <what one section is in a doc without headings (default for JSON files under
+  "Texts and time": their top-level keys); or none>.
 - Paths that raise: <for example `docs/requirements/` at least 2>.
 - Reference tool: <the outside tool whose results this project matches, and where its docs are; or
   none>.
@@ -132,7 +139,9 @@ The orchestrator passes these values as `model` and `effort` when it starts each
   paths).
 - Owner's actions file: code-reviewer-light with `Mode: actions`, once per task, when items with
   commands changed.
-- Page crawler for screenshots: <command, or "not yet">.
+- Page crawler for screenshots (`/build` step 5): <command, or "not yet">. An app with pages names
+  the fit check (`docs/design.md`): `node scripts/shoot.mjs .agent-runs/<run>/shots <changed pages>`;
+  its output goes in the run folder, and a `FAIL` fails the step-5 gate like a CHECKS failure.
 
 ## Paths
 
@@ -141,11 +150,15 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Ledgers: `private/ops/agent-ledger.csv` (one row per reviewer run) and
   `private/ops/run-ledger.csv` (one row per task); reviewed docs in `private/ops/doc-reviews.csv`.
 - Owner's actions: `private/ops/actions.md` (done items in `actions-done.md`).
+- Assumptions: `assumptions.md` beside the actions file (`private/ops/assumptions.md`), never a
+  path in a public repo (Claude's calls with their reasons, newest first; `/build` section 4).
 - Build records: `private/builds/<date>-<slug>.md` (one per task; format: the blueprint's
   `docs/claude-setup.md`, "The owner's files").
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
   `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
   while that template says Not ready).
+- Owner's source copies: <`sources/` in the private repo (for example `collectors/sources/`;
+  saved and committed only by the owner, `/build` section 9, Sources), or none>.
 
 ## Setup changes
 

@@ -93,7 +93,7 @@ the rules, the spec and the code.
 ## Choosing per project: the risk class
 
 Each profile names one risk class, chosen once when the project starts; the class fixes the
-table. Only the setup review (`commands/build.md` section 7) changes it, with the owner's yes.
+table. Only the setup review (`commands/build.md` section 7) changes it; the change lands at the owner's merge.
 
 - **A, silent and lasting**: money or tax, append-only or hash-chained records, signals people
   act on; a bug cannot be recomputed away.

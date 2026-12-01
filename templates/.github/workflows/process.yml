@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # The whole history, to find where the check starts. The private submodule is not checked
-      # out; a bump shows only as a gitlink.
+      # out: a bump of it passes only when listed in notFetched, with a notice, and fails otherwise.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

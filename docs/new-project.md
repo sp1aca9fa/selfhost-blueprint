@@ -38,12 +38,17 @@ The template's `private/ops/` lands inside the private submodule; commit it ther
 that runs `node ops/actions-index.mjs check private/ops/actions.md` when the submodule is checked
 out (skipped when it is not), so the actions index cannot go stale or grow unnoticed. Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
 private files (`grep -rn '<<' .` lists them). Remove what the project does not use (the trust
-review, the container files, the jobs units).
+review, the container files, the jobs units, and `design/` with `docs/design.md` when it has no
+pages). An app with pages moves the four page files of `design/` into its web app's static files
+and the fit check with its tests into `scripts/`, adds them to CHECKS (`docs/design.md`, "Using
+the base"), and fills in the "Page crawler" line of `docs/agents.md` with the fit check, so the
+`/build` step-5 gate runs it on every changed page.
 
 ## 3. The agent profile
 
 `docs/agents.md`: what the app is and its worst failure, the trust territory, the Security paths and
-Assets, the domain checklist, "Owner decides", texts and time zone, CHECKS, the models table, and
+Assets, the domain checklist, "Owner decides" (project wants only, `/build`
+section 4), texts and time zone, CHECKS, the models table, and
 the Acceptance line: `none yet` until the app has pages and a guarded seed (and while the template says Not ready), then
 `docs/acceptance.md` filled in from its template. Choose models with
 [claude/README.md](../claude/README.md), "Choosing per project": heavy where mistakes are silent and

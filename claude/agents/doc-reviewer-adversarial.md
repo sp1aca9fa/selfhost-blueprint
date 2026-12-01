@@ -38,4 +38,6 @@ Report:
   `[bug|fix|ask] file:line: the input or state; what the text gives (or both readings) and what
   goes wrong; one concrete change to the text`.
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).
 - No praise, no summary of the change.
