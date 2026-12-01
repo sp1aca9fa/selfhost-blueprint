@@ -360,13 +360,12 @@ Usage (the owner's rule): reaching a limit is fine; losing work is not. An agent
 is redone, so its usage is spent twice. Before starting any agent (a `SendMessage` resume or a
 fresh replacement after a stop counts as a start at the agent's full cost; an agent waiting for a
 resume is not running), the main session runs
-`node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's `pct` counts
-only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing. At any
-other age a window whose reset has not passed counts its `pct` as a floor (usage only rises), never
-for the weekly ratio; only a null window or no JSON line (logged `usage: unknown (no output)`) means
-agents start unchecked: a run with no status line (`claude -p`) is not protected. The check runs in
-a reply after the one that writes the hand-off (the tool waits up to 2 s for the status line's write
-unless the reading is this session's and at most 30 s old). Other sessions' running agents
+`node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each non-null window's
+`pct` always counts, and a `stale` from a passed reset alone changes nothing. When that window's
+`ageSeconds` is null, negative or over 600 it counts as a floor and never for the weekly ratio. Only
+a null window or no JSON line (logged `usage: unknown (no output)`) starts unchecked: a run with no
+status line (`claude -p`) is not protected. The check runs in a reply after the one that writes the
+hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
 (`agentsOther`, when not null) count among the agents already running, at 8 each.
 5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
 running plus its own stays under 100. Expected costs, in percent of the 5-hour window, measured on
