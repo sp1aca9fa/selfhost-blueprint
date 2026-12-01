@@ -42,7 +42,14 @@ Tier 3 triggers (only these, never mere doubt):
   delete, a restore. Exception: in a class B project, a one-off meeting every condition of the
   recoverable route (end of section 2) is Tier 2 with that route's steps; section 4 still applies.
 - b. The safety net's own code: data checks, health grading, gates, CI, fault injection, alert
-  delivery, any edit to this file or to a shared agent's text, a profile edit narrowing the
+  delivery, an edit to this file or a shared agent's text changing reviewer inputs (the text of a
+  reviewer, `triage`, `summarizer`, `acceptance-tester` or the challenger; what a review or drill is
+  given), gates (a tier, trigger, review, check, drill, rehearsal, fault injection, back-check or
+  owner gate; any check the main session runs (a fact list, a trailer or usage check, a count or
+  limit); what triage (section 5, step 7) rejects, parks or drops; anything section 2 step 7's
+  last bullet lists as letting more through; a never, only or must rule on stored data, access,
+  secrets, commits, pushes, dependencies or public text, here or in a builder's text, or an
+  agent's or session's do-not rule) or thresholds (a count or limit), a profile edit narrowing the
   project's doc review (section 9, "Levels"; section 2, step 7).
 - c. An integrity format: hashed or append-only records, canonical serialization, the backup
   format, signatures; authentication or cryptography design (not a routine access check).
@@ -57,7 +64,15 @@ Moves:
 - A Tier 3 change still open after its second approach: section 4, rows 6a-6b, with the evidence.
 
 The shared setup (the blueprint, `B=$(readlink -f ~/.claude/commands)/../..`): an edit to this file
-or a shared agent's text is trigger b, and so is a tools edit that changes how drills are scored,
+or a shared agent's text is trigger b only when it changes reviewer inputs, gates or thresholds as
+trigger b lists them. Any other is Tier 2, drafted in the run folder: its spec's acceptance criteria
+quote trigger b's list and section 2 step 7's let-through list word for word and say the edit
+changes none of them, with each changed sentence and why, and `log.md` copies it; every fix-round
+edit to such a text adds its sentences to the spec's list and is re-reviewed against the criterion;
+any `code-reviewer` finding or ask about this criterion, or that the edit drops or loosens a rule,
+makes it Tier 3, and the main session records it and never rejects, merges or resolves it by
+editing. Trigger b also takes a tools edit
+that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
 project's row. CHECKS for any blueprint edit: `node --test` on `$B/tools/*.test.mjs`,
@@ -96,7 +111,7 @@ The strongest automated layer, before anything reaches the owner.
    <finding> <report> grep ok`, and for a code fix `; <test> failed without the fix` with its output.
    Still open: one different approach or a smaller scope (a new plan, the same steps). Still open:
    section 4, rows 6a-6b.
-7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
+7. Setup edits (this file or a shared agent's text at trigger b, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
    and lands as one commit by the project session (step 4), and its reviews get the patch's path as the change
@@ -237,7 +252,11 @@ Every would-be question is one of four kinds; only the last stops anything.
    2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
    and the pinned version and every version the lockfile change adds or bumps 7 or more days old
    (the package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`),
-   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release
+   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); in a public
+   repo, no package the lockfile change brings under GPL, LGPL or AGPL (a new name, or a name
+   already there whose licence changed to one of them; a new version under the same licence is not
+   one; `pnpm licenses list --json` before and after, the new names and changed licences logged); a
+   release
    within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
    transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
    advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
@@ -384,7 +403,22 @@ Then:
      cost days of wrong values, lasting harm or the profile's named worst failure, or that touches
      auth, access, leaks, backup, restore or undo, is fixed as usual, and no such code or its fault
      test is removed this way. Step 3's limits on dropping apply.
-8. Commit files by name (never `git add -A`); the owner pushes. Each commit of a Tier 1-3 task ends
+8. Commit files by name (never `git add -A`); the owner pushes `main` and a local session never
+   pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). A cloud task (Claude
+   Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
+   ask names that push (starting the task is not it) and after it has read the project's private
+   rules file and checked its branch name, its commits and their messages for private names,
+   `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
+   no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
+   a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
+   only through a local session that runs this loop on the tip the cloud task's report names (`git
+   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
+   `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
+   in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
+   `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
+   hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
+   live). Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
    paragraph with the attribution. Each task's last commit before a planned push adds
    `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
@@ -591,7 +625,10 @@ owner stops are read from the run ledger directly. Triggers:
   now; doc questions settled without the owner (section 9's "never" list; `log.md` lists each with
   its basis): count doc-review owner stops and check a sample of those settled without the owner;
   `tracked:` and `blocking:` items still open in `doc-reviews.csv` (section 9): count each kind, with
-  the oldest's age.
+  the oldest's age; edits to this file or a shared agent's text taken as Tier 2 (section 1;
+  commits with `Ship-Tier: 2` touching `claude/commands/build.md` or `claude/agents/`): count them
+  and read each since the last review; one that changed an item on trigger b's list is an escape
+  and gets section 2's steps now.
   Any `escape_of` pointing at one of them: propose removing that rule.
   - `Cut (W8)` (section 9): count; check one cut rule is in its pointed-to text.
   - `Level 0 kind with a value` (section 9): count; check each move.

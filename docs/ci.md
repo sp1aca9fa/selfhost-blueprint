@@ -27,7 +27,7 @@ set, so nothing in CI reaches live sources.
   first (never retried until green, never skipped).
 - Never loosen a check to make CI pass; report the failure.
 - Claude checks the latest runs at the start of every session
-  (`gh run list --workflow CI --limit 3`) and fixes a red run first, unasked: it holds back the
+  (`gh run list --workflow CI --branch main --limit 3`) and fixes a red run first, unasked: it holds back the
   server's update, and the owner never has to watch GitHub's emails.
 - Separately, a red run of the process workflow (`gh run list --workflow Process --limit 3`) means
   review the open task. It has no effect on the server ("Process check" below).

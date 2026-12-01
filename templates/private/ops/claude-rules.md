@@ -7,7 +7,7 @@ file). The generic rules are in the public `CLAUDE.md`; this file keeps only wha
 - At the start of every session run `node ops/actions-index.mjs build private/ops/actions.md` (in a
   git worktree: on the main checkout's file, by its absolute path), then
   read `private/ops/actions.md`, the To-dos in `private/ops/notes.md`, and the latest CI runs
-  (`gh run list --workflow CI --limit 3`): a red run on a pushed commit is fixed first, since it
+  (`gh run list --workflow CI --branch main --limit 3`): a red run on a pushed commit is fixed first, since it
   holds back the server's update.
 - Separately, `gh run list --workflow Process --limit 3`: a red process run means review the open
   task, and it has no effect on the server. No workflow of that name: the check is not added yet.
