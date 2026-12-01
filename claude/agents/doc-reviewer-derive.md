@@ -26,3 +26,5 @@ For each question:
 Report, per question: `Q<n>: rule | conventions | basis | example`. No comparison with the doc: the
 main session diffs your rule with the doc's and triage sorts each difference (one side wrong, a
 convention, a product choice). End with `Least sure: <the choice you would most want checked>`.
+If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+the `Least sure:` line, end with `BLOCKED (limit): done <list>; left <list>` (questions).
