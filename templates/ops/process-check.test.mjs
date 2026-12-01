@@ -1621,6 +1621,20 @@ describe('a push that changes the config', () => {
     );
   });
 
+  test('in CI, the config before the push honors notFetched too', (t) => {
+    const repo = makeRepo(t);
+    const before = repo.git(['rev-parse', 'HEAD']);
+    repo.write('ops/process-check.json', edited({ tier2New: [] }));
+    repo.commit(closed('harmless'));
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(before, 'HEAD');
+    passes(r, 'not fetched 1');
+    hasLine(r.out, `notice ${short(sha)} private: submodule not fetched, files not counted`);
+    // By hand both configs fail it, so the line prints once, with no suffix.
+    fails(repo.run(before, 'HEAD'), `${short(sha)} submodule not fetched: private`);
+  });
+
   test('an unchanged config is read once: no notice', (t) => {
     const repo = makeRepo(t);
     const before = repo.git(['rev-parse', 'HEAD']);

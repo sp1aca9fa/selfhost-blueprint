@@ -126,7 +126,8 @@ fails. A project that takes this version finds its past such commits listed uncl
   does without the commits. By hand, check it out and run again. Only in CI does a path listed in
   `notFetched` and not fetched pass, with a notice; ids not found still fail. `not fetched N` counts
   every submodule not read, listed or not. A submodule inside a submodule is not read: it counts as
-  not fetched, at its full path.
+  not fetched, at its full path, so by hand its bump always fails, checked out or not, and its files
+  are checked by hand. No project has one; reading nested ones waits until one does.
 - **Each commit with floor 1 or more** needs `Ship-Task` and a `Ship-Tier` at or above the floor. A
   lower claim needs `Ship-Tier-Why: <reason>` and prints a notice: paths cannot see a comment-only
   change or a rename, which are Tier 0.
