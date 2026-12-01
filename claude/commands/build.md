@@ -224,6 +224,8 @@ Then:
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
+   - Parallel builders: each brief names that builder's own scratch subfolder (such as
+     `$TMPDIR/<slug>-<chunk>`).
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
      with `run_in_background`, ends its turn and wakes on the exit notice. Never poll a log: each
      poll re-reads the whole context.
@@ -235,7 +237,9 @@ Then:
    names one; with an acceptance file, its E2E command and crawler gate.
 6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
    the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
-   screenshot paths and one line per page on its purpose, nothing else. Doc hunks at doc level 1-3
+   screenshot paths and one line per page on its purpose, nothing else. One `ux-reviewer` gets at
+   most about 15 screenshots, split by app or by width; more go to more `ux-reviewer`s in that
+   message. Doc hunks at doc level 1-3
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
    and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
