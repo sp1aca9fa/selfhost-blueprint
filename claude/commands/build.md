@@ -398,7 +398,7 @@ Then:
 8. Commit files by name (never `git add -A`); the owner pushes `main` (section 4, rows 1a and 3a),
    and a local session never pushes (a cloud task, Claude Code on the web, pushes only its own
    `claude/*` branch, to a public repo only when the owner asks for that push; such a branch is
-   read on GitHub or in a separate worktree, never checked out in the main checkout (in the
+   read on GitHub or in a separate clone or worktree, never checked out in the main checkout (in the
    blueprint that makes it live)). Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
    paragraph with the attribution. Each task's last commit before a planned push adds
