@@ -295,6 +295,34 @@ describe('run-pushed install', () => {
     assert.equal(w.backups().length, 2);
   });
 
+  it('T20 O1 counts a protection already written in absolute form as present, never a settings-relative one', () => {
+    const w = world({ settings: {} });
+    const h = w.home;
+    const planted = {
+      // The // form is a slash before the absolute path: home /tmp/x gives //tmp/x.
+      permissions: { deny: [`Edit(/${h}/code/p2/.env)`, 'Write(/code/p2/.env)', `Read(/${h}/.local/share/run-pushed/**)`] },
+      sandbox: { filesystem: { denyRead: [`${h}/.local/share/run-pushed`], denyWrite: [`${h}/code/p2/.env`, `${h}/.local/share/run-pushed/`] } },
+    };
+    writeFileSync(w.sf, JSON.stringify(planted, null, 2) + '\n');
+    const r = w.run([
+      '--project', 'p1', 'https://github.com/x/p1', join(h, 'code/p1'),
+      '--project', 'p2', 'https://github.com/x/p2', join(h, 'code/p2'), '--env', join(h, 'code/p2/.env'),
+    ]);
+    assert.equal(r.status, 0, r.out);
+    // Added: Edit and Write on the area, two status commands per project (exclusion and allow), and
+    // Write(~/code/p2/.env), since the single-slash rule is relative to a settings folder, not home.
+    assert.match(r.stdout, /^settings: 7 entries added; backup /m);
+    const s = w.settings();
+    assert.deepEqual(s.sandbox.filesystem.denyRead, planted.sandbox.filesystem.denyRead);
+    assert.deepEqual(s.sandbox.filesystem.denyWrite, planted.sandbox.filesystem.denyWrite);
+    assert.deepEqual(s.permissions.deny, [
+      ...planted.permissions.deny,
+      'Edit(~/.local/share/run-pushed/**)',
+      'Write(~/.local/share/run-pushed/**)',
+      'Write(~/code/p2/.env)',
+    ]);
+  });
+
   it('T20 O1 refuses bad input and unreadable settings before touching the area', () => {
     for (const [args, code, why, settings] of [
       [['--project', 'p1', 'https://github.com.invalid/x/p1', 'CO'], 2, /not a GitHub https URL/],
