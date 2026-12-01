@@ -25,10 +25,11 @@ report format from the project's `CLAUDE.md` and nothing else.
 
 ## 1. Tier
 
-Decide by the changed files: the files the spec will touch, or the chunk's `git diff --name-only
---no-renames <range>` (working tree: `HEAD`, plus `git ls-files --others --exclude-standard`) and
-the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
-pointer ids), prefixed `<sub>/`. The highest tier wins; log the file or trigger that decided it.
+Decide by the changed files: the files the spec will touch, or the chunk's
+`git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
+`git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
+from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`. The highest
+tier wins; log the file or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
