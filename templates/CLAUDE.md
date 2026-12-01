@@ -23,8 +23,9 @@ If a request conflicts with the requirements, point out the conflict and ask bef
   ask, don't invent.
 - Don't implement unrequested features; put ideas in `docs/backlog.md` and mention them.
 - Small changes: one feature or fix per commit, with tests.
-- Ask before adding a dependency (MIT, Apache 2.0, BSD, ISC only; never GPL/AGPL/LGPL), an
-  external service, or anything that could cost money.
+- Ask before adding a dependency (MIT, Apache 2.0, BSD, ISC only, plus GPL, LGPL or AGPL for a
+  private tool only the owner uses (kept in the private submodule or a private repo, never a
+  dependency of a public repo)), an external service, or anything that could cost money.
 - Never commit API keys, `.env` files or real data to the public repo. Real recorded responses go
   only in the private submodule.
 - Requirement changes: edit the files in `docs/requirements/`, run `pnpm docs:build`, add a
