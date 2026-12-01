@@ -356,15 +356,33 @@ resume or replacement make one agent-ledger row, which counts each finding once 
 partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
 records which route was taken.
 
-Usage: before each wave of agents the main session runs
+Usage (the owner's rule): reaching a limit is fine; losing work is not. An agent cut off by a limit
+is redone, so its usage is spent twice. Before starting any agent (a `SendMessage` resume or a
+fresh replacement after a stop counts as a start at the agent's full cost; an agent waiting for a
+resume is not running), the main session runs
 `node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's `pct` counts
-only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing; a null
-window, any other age or no JSON line (logged `usage: unknown (no output)`) changes nothing. 5-hour
-over 80%: one agent per wave and no drills; over 95%: no new agent starts, and once the running ones
-return, the hand-off and a stop. Weekly over 85%: no drills; a Tier 2 or 3 task writes the hand-off
-and stops at the next step boundary. Tiers stay as section 1 sets them, and no gate or review is
-dropped. `log.md` gets `usage: ` and the output's `summary` at the task's first check and when the
-action changes, never the word "limit" (stops are counted by it).
+only while `ageSeconds` is 0 to 600, and a `stale` from a passed reset alone changes nothing. A null
+window, any other age or no JSON line (logged `usage: unknown (no output)`) means agents start
+unchecked: a run with no status line (`claude -p`) is not protected.
+5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
+running plus its own stays under 100. Expected costs, in percent of the 5-hour window, measured on
+the Pro plan (take the upper end; on a larger plan they are smaller): a builder or builder-heavy
+chunk 8, one Opus reviewer 5, a triage 2, any other agent 5 until measured; a drill batch counts
+as one reviewer (its runs are sequential and `--resume` keeps the finished ones). So fewer agents run at once as the window fills. Each time an agent
+returns, the main session reruns usage.mjs and the check. When the next agent does not fit even
+with no agent running, it writes the hand-off first, may then do build work itself (never a
+review, keeping the hand-off current at each step boundary), and waits for the reset: unattended,
+with `/loop` wakeups of at most an hour, the last a few minutes after the reset; attended, it names
+the reset time and ends its turn. Then it continues.
+Weekly: no throttle; use as much of it as possible. The same check runs on the weekly `pct` before
+every agent, with weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly
+`pct` rise divided by the 5-hour `pct` rise over the session's first full window, logged once),
+and 1 per agent until that is measured. When nothing fits, the main session may build itself as
+above, then writes the hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
+output's `summary` and the action (`start`, `hold` while agents return, `wait 5h`, `wait weekly`)
+at the task's first check and when the action changes, never the word "limit" (stops are counted
+by it).
 
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
 git-ignored) in place, with the fields `/wrap` steps 3 and 4 name (the agents running with id,
