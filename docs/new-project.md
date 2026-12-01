@@ -23,7 +23,13 @@ git init -b main <<APP>> && cd <<APP>>
 # The private repo (create it empty on GitHub first, private):
 git submodule add git@github.com:<<USER>>/<<APP>>-private.git private
 git config push.recurseSubmodules on-demand    # a plain `git push` pushes private/ first
+for g in .git .git/modules/private; do printf '.\n' > "$g/commondir"; done   # why: sandbox.md
 ```
+
+Then the owner adds both `commondir` files' absolute paths to `~/.claude/settings.json`, each in
+`sandbox.filesystem.denyWrite` and as `Edit(<path>)` in `permissions.deny`; a new session then
+checks that `: >> <path>` (which writes nothing) is refused for each. A private repo or submodule
+added later gets the same.
 
 Copy the templates and rename:
 

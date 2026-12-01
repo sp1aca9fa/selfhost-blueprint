@@ -93,6 +93,13 @@ What it refuses, and the allowance where one exists:
 - A `.env` is masked from the next command on: one that a command creates stays readable to that
   same command. A project moved out of `~/code` loses the `.env` rule (its own settings keep theirs).
 
+Each repo's git folder (a submodule's too, `.git/modules/<name>`) holds a `commondir` with `.`: one a
+session planted could point git at its own config and hooks, run at the owner's next git command or
+prompt there, outside the sandbox. Two entries in the owner's settings keep each file:
+`sandbox.filesystem.denyWrite` stops shell commands, `Edit(<path>)` in `permissions.deny` the Edit
+and Write tools (they follow permissions, not the sandbox). The paths differ per machine, so the
+shared block lacks them; a new repo adds its own ([new-project.md](new-project.md), Repos).
+
 ## Baseline (`templates/.claude/settings.json`, committed)
 
 - `sandbox.enabled: true`, `failIfUnavailable: true` (no silent fallback to no sandbox),
