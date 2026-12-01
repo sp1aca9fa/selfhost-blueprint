@@ -25,14 +25,15 @@ const line = (verb) => {
 };
 const LINES = { merge: line('merge'), undo: line('undo') };
 
-// A fake blueprint folder: the real doc and block, with or without a private/ folder.
+// A fake blueprint folder: the real doc and block, with or without a private/ and a tools/ folder.
 let n = 0;
-function setup(settingsText, { withPrivate = true } = {}) {
+function setup(settingsText, { withPrivate = true, withTools = false } = {}) {
   const bp = join(scratch, `bp${++n}`);
   mkdirSync(join(bp, 'docs'), { recursive: true });
   copyFileSync(join(REPO, 'docs/sandbox.md'), join(bp, 'docs/sandbox.md'));
   copyFileSync(join(REPO, 'docs/user-settings-sandbox.json'), join(bp, 'docs/user-settings-sandbox.json'));
   if (withPrivate) mkdirSync(join(bp, 'private'));
+  if (withTools) mkdirSync(join(bp, 'tools'));
   const home = join(bp, 'home');
   mkdirSync(join(home, '.claude'), { recursive: true });
   const f = join(home, '.claude/settings.json');
@@ -86,6 +87,24 @@ describe('merge', () => {
     assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com', '*.githubusercontent.com']);
     assert.deepEqual(got.sandbox.excludedCommands, ['docker']);
     assert.deepEqual(got.permissions.allow, ['Bash(ls:*)']);
+  });
+
+  it('denies sessions the tools/ folder (shell writes and the Edit tool), and undo removes it', () => {
+    const s = setup(REAL_LIKE, { withTools: true });
+    s.run('merge');
+    const t = realpathSync(join(s.bp, 'tools'));
+    const got = s.json();
+    assert.deepEqual(got.sandbox.filesystem.denyWrite, [t]);
+    assert.deepEqual(got.permissions.deny, [...BLOCK.permissions.deny, `Edit(/${t}/**)`]);
+    assert.equal(s.run('merge').out, 'already merged: nothing written');
+    assert.equal(s.run('undo').out, 'restored the backup byte for byte');
+    assert.equal(s.read(), REAL_LIKE);
+  });
+
+  it('adds no tools/ deny when the folder has none', () => {
+    const s = setup(REAL_LIKE);
+    s.run('merge');
+    assert.equal('denyWrite' in s.json().sandbox.filesystem, false);
   });
 
   it('adds no private/ write path when the folder has none', () => {
