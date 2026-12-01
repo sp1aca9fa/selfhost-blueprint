@@ -1,7 +1,7 @@
 // Tests for the fit check's pure parts (no browser).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, isFontRequest, SIZES, FIT } from "./shoot.mjs";
+import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, isFontRequest, classifyEvent, SIZES, FIT } from "./shoot.mjs";
 
 test("parseArgs: defaults are every size and both themes", () => {
   const a = parseArgs(["out", "a.html"]);
@@ -113,4 +113,25 @@ test("isFontRequest: font files, font-type requests and font CDNs are fonts; oth
   assert.ok(!isFontRequest("http://localhost:3000/design/tokens.css", "stylesheet"));
   assert.ok(!isFontRequest("http://localhost:3000/api/positions", "fetch"));
   assert.ok(!isFontRequest("http://localhost:3000/woff2-report.json", "fetch"));
+});
+
+test("classifyEvent: a failed load is judged on its response or failure event; a font only warns", () => {
+  const font = "http://localhost:3000/design/fonts/NotoSansJP.woff2";
+  const data = "http://localhost:3000/api/positions";
+  // Chromium's own console line for any failed load is dropped: the response or requestfailed event carries it.
+  assert.equal(classifyEvent({ kind: "console", type: "error", text: "Failed to load resource: the server responded with a status of 404 (Not Found)" }), null);
+  assert.equal(classifyEvent({ kind: "console", type: "error", text: "Failed to load resource: net::ERR_FILE_NOT_FOUND" }), null);
+  assert.equal(classifyEvent({ kind: "console", type: "error", text: "TypeError: x is undefined" }), "err");
+  assert.equal(classifyEvent({ kind: "console", type: "warning", text: "Failed to load resource: x" }), null);
+  assert.equal(classifyEvent({ kind: "console", type: "log", text: "hello" }), null);
+  assert.equal(classifyEvent({ kind: "pageerror" }), "err");
+  assert.equal(classifyEvent({ kind: "response", status: 404, url: font, resourceType: "font" }), "warn");
+  assert.equal(classifyEvent({ kind: "response", status: 404, url: data, resourceType: "fetch" }), "err");
+  assert.equal(classifyEvent({ kind: "response", status: 500, url: "http://localhost:3000/design/tokens.css", resourceType: "stylesheet" }), "err");
+  assert.equal(classifyEvent({ kind: "response", status: 400, url: data, resourceType: "fetch" }), "err");
+  assert.equal(classifyEvent({ kind: "response", status: 399, url: data, resourceType: "fetch" }), null);
+  assert.equal(classifyEvent({ kind: "response", status: 200, url: font, resourceType: "font" }), null);
+  assert.equal(classifyEvent({ kind: "requestfailed", url: "file:///app/design/fonts/x.woff2", resourceType: "font" }), "warn");
+  assert.equal(classifyEvent({ kind: "requestfailed", url: data, resourceType: "fetch" }), "err");
+  assert.throws(() => classifyEvent({ kind: "dialog" }), /unknown event kind/);
 });

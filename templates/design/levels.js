@@ -403,7 +403,9 @@
     var H = fill ? Math.max(100, el.clientHeight) : o.h || 240, n = o.x.length, end = o.end == null ? n - 1 : o.end;
     var vis = o.series.filter(function (s) { return !s.hidden; });
     var lo = Infinity, hi = -Infinity;
-    vis.forEach(function (s) { for (var i = 0; i <= end; i++) { var v = s.values[i]; if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } } });
+    /* A value is drawn only when known (C.known): null, undefined, NaN, Infinity and non-numeric strings are
+       missing, never 0 and never a point (docs/design.md, "Tables and numbers"). */
+    vis.forEach(function (s) { for (var i = 0; i <= end; i++) { var v = s.values[i]; if (known(v)) { v = +v; if (v < lo) lo = v; if (v > hi) hi = v; } } });
     (o.hlines || []).forEach(function (l) { if (l.fit !== false) { lo = Math.min(lo, l.y); hi = Math.max(hi, l.y); } });
     (o.bands || []).forEach(function (b) { if (b.fit) { lo = Math.min(lo, b.from); hi = Math.max(hi, b.to); } });
     if (o.yMin != null) lo = Math.min(lo, o.yMin); if (o.yMax != null) hi = Math.max(hi, o.yMax);
@@ -468,8 +470,8 @@
     vis.forEach(function (s) {
       var d = "", first = null, last = null, pen = false;
       for (var i = 0; i <= end; i++) {
-        var v = s.values[i]; if (v == null) { if (s.gaps) pen = false; continue; }
-        d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1); pen = true; if (first == null) first = i; last = i;
+        var v = s.values[i]; if (!known(v)) { if (s.gaps) pen = false; continue; }
+        d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(+v).toFixed(1); pen = true; if (first == null) first = i; last = i;
       }
       if (!d) return;
       if (s.area) {
@@ -481,7 +483,7 @@
     var lastLab = -1e9;
     (o.markers || []).forEach(function (m) {
       if (m.i > end) return;
-      var s0 = vis[0], v = s0 && s0.values[m.i], x = X(m.i), y = v != null ? Y(v) : T;
+      var s0 = vis[0], v = s0 && s0.values[m.i], x = X(m.i), y = known(v) ? Y(+v) : T;
       g += '<line x1="' + x + '" x2="' + x + '" y1="' + T + '" y2="' + (H - B) + '" style="stroke:' + m.color + ';stroke-width:1;stroke-dasharray:2 3;opacity:.7"/>' +
         '<circle cx="' + x + '" cy="' + y + '" r="4.5" style="fill:var(--surface);stroke:' + m.color + ';stroke-width:2"><title>' + esc(m.label) + "</title></circle>";
       /* short labels: skipped when too close to the previous one; anchored left of the line near the right edge */
@@ -502,7 +504,7 @@
       var date = o.x[i];
       lg.innerHTML = '<span class="date">' + esc(o.dateFmt ? o.dateFmt(date) : C.dateLabel(date, true)) + "</span>" + vis.map(function (s) {
         var v = s.values[i];
-        return '<span class="k"><i style="color:' + s.color + ';background:' + s.color + '"' + (s.dash ? ' class="dash"' : "") + "></i>" + esc(s.name) + " <b>" + (v == null ? "No trade" : (s.fmt || yFmt)(v)) + "</b></span>";
+        return '<span class="k"><i style="color:' + s.color + ';background:' + s.color + '"' + (s.dash ? ' class="dash"' : "") + "></i>" + esc(s.name) + " <b>" + (!known(v) ? "No trade" : (s.fmt || yFmt)(+v)) + "</b></span>";
       }).join("");
     }
     legend(end);
@@ -511,7 +513,7 @@
       var r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / (r.width || W); /* window px to SVG px (zoom) */
       var i = Math.round((px - L) / (W - L - R) * (n - 1)); i = Math.max(0, Math.min(end, i));
       hov.style.display = ""; xl.setAttribute("x1", X(i)); xl.setAttribute("x2", X(i));
-      vis.forEach(function (s, k) { var v = s.values[i]; dots[k].style.display = v == null ? "none" : ""; if (v != null) { dots[k].setAttribute("cx", X(i)); dots[k].setAttribute("cy", Y(v)); } });
+      vis.forEach(function (s, k) { var v = s.values[i]; dots[k].style.display = known(v) ? "" : "none"; if (known(v)) { dots[k].setAttribute("cx", X(i)); dots[k].setAttribute("cy", Y(+v)); } });
       legend(i);
     }
     svg.addEventListener("mousemove", move);
@@ -519,19 +521,25 @@
     return { X: X, Y: Y };
   };
 
-  /* vertical bars (histogram, crisis bars). o: {bins:[{label, v, color}], h, yFmt, refX:{at,label}} */
+  /* vertical bars (histogram, crisis bars). o: {bins:[{label, v, color}], h, yFmt, refX:{at,label}}
+     A bin with an unknown v (not C.known) keeps its slot and label but gets no bar and no title: never a
+     0 bar or "label: null". With no known bin the scale is 0 to 1. */
   C.bars = function (el, o) {
     if (!el) return; var W = el.clientWidth; if (!W) return;
     var fill = el.classList.contains("chart-fill");
     var H = fill ? Math.max(100, el.clientHeight) : o.h || 180, n = o.bins.length, L = 30, R = 6, T = 14, B = 24;
-    var hi = Math.max.apply(null, o.bins.map(function (b) { return b.v; })), lo = Math.min(0, Math.min.apply(null, o.bins.map(function (b) { return b.v; })));
+    var vals = o.bins.filter(function (b) { return known(b.v); }).map(function (b) { return +b.v; });
+    var hi = vals.length ? Math.max.apply(null, vals) : 1, lo = Math.min(0, Math.min.apply(null, vals));
     var nt = niceTicks(lo, hi, 3), tk = nt.ticks; hi = Math.max(hi, tk[tk.length - 1]); lo = Math.min(lo, tk[0]);
     function Y(v) { return T + (1 - (v - lo) / (hi - lo)) * (H - T - B); }
     var bw = (W - L - R) / n, g = "";
     tk.forEach(function (t) { var y = Math.round(Y(t)) + .5; g += '<line class="grid-l" x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '"/><text x="' + (L - 6) + '" y="' + (y + 3.5) + '" text-anchor="end">' + (o.yFmt ? o.yFmt(t) : t) + "</text>"; });
     o.bins.forEach(function (b, i) {
-      var y0 = Y(Math.max(0, b.v)), y1 = Y(Math.min(0, b.v)), x = L + i * bw + bw * 0.12;
-      g += '<rect x="' + x.toFixed(1) + '" y="' + y0.toFixed(1) + '" width="' + (bw * 0.76).toFixed(1) + '" height="' + Math.max(1, y1 - y0).toFixed(1) + '" rx="2" style="fill:' + b.color + '"><title>' + esc(b.title || b.label + ": " + b.v) + "</title></rect>";
+      var x = L + i * bw + bw * 0.12;
+      if (known(b.v)) {
+        var bv = +b.v, y0 = Y(Math.max(0, bv)), y1 = Y(Math.min(0, bv));
+        g += '<rect x="' + x.toFixed(1) + '" y="' + y0.toFixed(1) + '" width="' + (bw * 0.76).toFixed(1) + '" height="' + Math.max(1, y1 - y0).toFixed(1) + '" rx="2" style="fill:' + b.color + '"><title>' + esc(b.title || b.label + ": " + bv) + "</title></rect>";
+      }
       if (b.label && (o.every ? i % o.every === 0 : true)) g += '<text x="' + (L + i * bw + bw / 2) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(b.label) + "</text>";
     });
     if (o.ref) { var x = L + o.ref.at * bw; g += '<line x1="' + x + '" x2="' + x + '" y1="' + (T - 6) + '" y2="' + (H - B) + '" style="stroke:var(--ink);stroke-width:1.25;stroke-dasharray:4 3"/><text x="' + (x + 5) + '" y="' + (T + 2) + '" class="halo" style="fill:var(--ink)">' + esc(o.ref.label) + "</text>"; }

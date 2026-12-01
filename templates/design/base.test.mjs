@@ -59,6 +59,54 @@ test("levels.js: known values keep their sign, currency and digits; 0 is a known
   assert.equal(C.figYen(0, true), '<span class="amt"><span>+<span class="cur">¥</span>0</span></span>');
 });
 
+// A chart box for C.line and C.bars: a fixed size, and the stubs their hover code asks of the drawn svg.
+function chartBox() {
+  const stub = () => ({ style: {}, setAttribute: () => {}, addEventListener: () => {}, getBoundingClientRect: () => ({ left: 0, width: 600 }),
+    querySelector: () => stub(), querySelectorAll: () => [stub(), stub(), stub()] });
+  return { clientWidth: 600, clientHeight: 240, classList: { contains: () => false }, style: {}, innerHTML: "",
+    querySelector: () => stub() };
+}
+// The d of each drawn line (the stroked paths, not the area fills).
+const linePaths = (html) => [...html.matchAll(/<path d="([^"]*)" style="fill:none/g)].map((m) => m[1]);
+
+test("levels.js C.line: an unknown value is a missing point, never NaN in the path or a 0 point", () => {
+  const C = loadC();
+  const x = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"];
+  const draw = (values, gaps) => { const el = chartBox(); C.line(el, { x, series: [{ name: "a", values, color: "red", gaps }] }); return el.innerHTML; };
+  const clean = draw([10, 20, null, 40, 50]);
+  for (const v of [NaN, undefined, Infinity, "", "n/a"]) {
+    const html = draw([10, 20, v, 40, 50]);
+    assert.doesNotMatch(html, /NaN|Infinity/, String(v));
+    assert.deepEqual(linePaths(html), linePaths(clean), String(v) + " is drawn like null");
+    assert.equal(linePaths(html)[0].match(/[ML]/g).length, 4, String(v) + ": four points");
+  }
+  // with gaps the line breaks at the unknown value: two pieces
+  assert.equal(linePaths(draw([10, 20, NaN, 40, 50], true))[0].match(/M/g).length, 2);
+  // a numeric string is a number; an all-unknown series draws no line and no NaN axis
+  assert.deepEqual(linePaths(draw([10, 20, "30", 40, 50])), linePaths(draw([10, 20, 30, 40, 50])));
+  const none = draw([NaN, null, undefined, "", Infinity]);
+  assert.equal(linePaths(none).length, 0);
+  assert.doesNotMatch(none, /NaN|Infinity/);
+});
+
+test("levels.js C.bars: an unknown bin gets no bar and no title; its label stays", () => {
+  const C = loadC();
+  const draw = (vs) => { const el = chartBox(); C.bars(el, { bins: vs.map((v, i) => ({ label: "b" + i, v, color: "red" })) }); return el.innerHTML; };
+  for (const v of [null, undefined, NaN, Infinity, "", "n/a"]) {
+    const html = draw([5, v, -3]);
+    assert.equal((html.match(/<rect /g) || []).length, 2, String(v) + ": two bars");
+    assert.doesNotMatch(html, /b1: /, String(v) + ": no title for the unknown bin");
+    assert.match(html, />b1<\/text>/, String(v) + ": the label stays");
+    assert.doesNotMatch(html, /NaN|Infinity|null|undefined/, String(v));
+  }
+  // 0 is a known value: a bar (1 px) with its title
+  assert.match(draw([5, 0, -3]), /<title>b1: 0<\/title>/);
+  // no known bin at all: no bar, a 0 to 1 scale, no NaN
+  const none = draw([null, NaN]);
+  assert.equal((none.match(/<rect /g) || []).length, 0);
+  assert.doesNotMatch(none, /NaN|Infinity/);
+});
+
 // tokens.css as a list of [selector list, body] rules (comments dropped).
 function rules(css) {
   const out = [];

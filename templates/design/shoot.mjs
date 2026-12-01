@@ -2,8 +2,9 @@
 // reports what breaks the size rule: a page taller than the window at the desktop sizes ("scrolls N
 // layout px"), a page not laid out at its full HD width ("not enlarged" on a bigger monitor, "zoomed too
 // far" when zoomed where it should not be), sideways page scroll at any size, console errors, failed
-// requests. A failed font request is a warning only (WARN line): the base loads no web font, so one
-// comes from the project's own font files and the page still renders with the fallback.
+// requests (no answer, or HTTP 400 and up). A failed font request is a warning only (WARN line): the
+// base loads no web font, so one comes from the project's own font files and the page still renders
+// with the fallback.
 // Generic version of the 6 Levels sample's shared/shoot.mjs. A project keeps it in scripts/, not in
 // the static design/ folder (docs/design.md, "Using the base").
 //
@@ -93,6 +94,22 @@ export function isFontRequest(url, type) {
   return type === "font" || /\.(woff2?|ttf|otf)([?#]|$)/i.test(url) || /^https?:\/\/fonts\.(googleapis|gstatic)\.com\//.test(url);
 }
 
+// What one browser event means for the check: "err" (a problem), "warn" (a font that did not load) or
+// null (nothing). ev.kind: "console" { type, text }, "pageerror", "requestfailed" { url, resourceType }
+// or "response" { status, url, resourceType }. Chromium also logs every failed load as a console error
+// ("Failed to load resource: ..."), with no way to tell a font apart there; those are dropped, because
+// the same load comes as a "response" (status 400 and up) or a "requestfailed" event, classified here.
+export function classifyEvent(ev) {
+  const failed = () => (isFontRequest(ev.url, ev.resourceType) ? "warn" : "err");
+  switch (ev.kind) {
+    case "console": return ev.type === "error" && !/^Failed to load resource\b/.test(ev.text) ? "err" : null;
+    case "pageerror": return "err";
+    case "requestfailed": return failed();
+    case "response": return ev.status >= 400 ? failed() : null;
+    default: throw new Error(`unknown event kind: ${ev.kind}`);
+  }
+}
+
 // The layout width a size must get: its window width scaled as on a full HD monitor (1920 on the 4K,
 // 960 for the half window there), so a bigger monitor enlarges the page and never relays it.
 export function layoutWidth(label) {
@@ -142,12 +159,13 @@ async function main() {
           deviceScaleFactor: 1, colorScheme: theme, reducedMotion: "reduce" });
         const page = await ctx.newPage();
         const errs = [], warns = [];
-        page.on("console", (m) => { if (m.type() === "error") errs.push(m.text()); });
-        page.on("pageerror", (e) => errs.push(String(e)));
-        page.on("requestfailed", (r) => {
-          if (isFontRequest(r.url(), r.resourceType())) warns.push("font request failed: " + r.url());
-          else errs.push("request failed: " + r.url());
-        });
+        const note = (ev, line) => { const c = classifyEvent(ev); if (c === "err") errs.push(line); else if (c === "warn") warns.push(line); };
+        page.on("console", (m) => note({ kind: "console", type: m.type(), text: m.text() }, m.text()));
+        page.on("pageerror", (e) => note({ kind: "pageerror" }, String(e)));
+        page.on("requestfailed", (r) => note({ kind: "requestfailed", url: r.url(), resourceType: r.resourceType() },
+          `request failed: ${r.url()}`));
+        page.on("response", (r) => note({ kind: "response", status: r.status(), url: r.url(), resourceType: r.request().resourceType() },
+          `HTTP ${r.status()}: ${r.url()}`));
         await page.goto(pageUrl(p, theme, a.query), { waitUntil: "networkidle" });
         await page.waitForTimeout(400);
         const name = `${pageName(p)}-${label}-${theme}.png`;
