@@ -12,7 +12,8 @@ text or the author's reasoning. A change that cannot be reduced to one plain que
 6. **Script flags**: <every `loosens` and `unknown` line of `settings-tighten` verbatim; `tightens`
    lines past 3 as the verdict and what they share>; process check: <passed, or what is missing>
 7. **Yes / no**
-8. **Undo**: <the revert; then what makes it live: `test ! -e .git/commondir && git pull --ff-only`
+8. **Undo**: <the revert; then what makes it live:
+   `test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git pull --ff-only`
    and `cd ~ && "<main checkout>-base/claude/install.sh" --advance <full 40-hex sha of the revert's merge commit>`
    (G33 itself: the undo in `claude/README.md`), the first install again, or "nothing on a machine">
 

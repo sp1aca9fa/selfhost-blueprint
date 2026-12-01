@@ -19,7 +19,8 @@ the owner bypass-merge a PR that fails a check, and their own PR on an owned pat
 the author's approval)? A no blocks both. `require_last_push_approval` is off (it would fail T1).
 
 Once the ruleset is on, `main` takes no direct push, the owner's included: work goes on branches and
-PRs merge on GitHub. The push step becomes `test ! -e .git/commondir && git pull --ff-only`, then
+PRs merge on GitHub. The push step becomes
+`test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git pull --ff-only`, then
 `cd ~ && "<main checkout>-base/claude/install.sh" --advance <sha>` with the merge commit's full 40-hex sha copied from its GitHub page (the
 URL holds it), never from a local ref or `FETCH_HEAD` (see `claude/README.md`).
 

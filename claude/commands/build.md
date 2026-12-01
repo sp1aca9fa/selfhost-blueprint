@@ -410,12 +410,13 @@ Then:
      test is removed this way. Step 3's limits on dropping apply.
 8. Commit files by name (never `git add -A`); the owner pushes `main` and a local session never
    pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). In the blueprint the
-   owner pushes with `test ! -e .git/commondir && git -c core.abbrev=no push` and ends the step with
-   `cd ~ && "$B/claude/install.sh" --advance <sha>`, `<sha>` the full 40 hex that push printed for
-   `main`, never a local ref, `FETCH_HEAD` or a short id (`--reseat <sha>` after an amend or
-   rebase), which fetches GitHub's `main` with every object checked and moves the live base to
-   `<sha>` only when it is on `main`'s first-parent chain; the loop never runs either.
-   A cloud task (Claude
+   owner pushes with
+   `test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git -c core.abbrev=no push`
+   and ends the step with `cd ~ && "$B/claude/install.sh" --advance <sha>`, `<sha>` the full 40
+   hex that push printed for `main`, never a local ref, `FETCH_HEAD` or a short id
+   (`--reseat <sha>` after an amend or rebase), which fetches GitHub's `main` with every object
+   checked and moves the live base to `<sha>` only when it is on `main`'s first-parent chain; the
+   loop never runs either. A cloud task (Claude
    Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
    ask names that push (starting the task is not it) and after it has read the project's private
    rules file and checked its branch name, its commits and their messages for private names,

@@ -6,17 +6,21 @@ One set of agents for every project built on this blueprint, linked into `~/.cla
 what can go wrong, where its rules are, and which model and effort each role uses there.
 
 The links point into the base: `<main checkout>-base`, a read-only clone of its own, detached at the
-`main` commit the owner names, so a branch, a local commit or an uncommitted edit in the main checkout
-is never live. `<sha>` is always `main`'s full 40-hex commit id, copied from the owner's own push
-output (`test ! -e .git/commondir && git -c core.abbrev=no push`) or, once PRs merge on GitHub, from
-the merge commit's page there; never from a ref or `FETCH_HEAD` in the main checkout, and never
-shortened: a session can grind a commit to match any short prefix. `install.sh` never runs from the
-main checkout and never runs git there: only from a clone the owner made, fetching from GitHub.
+`main` commit the owner names, so a branch, a local commit or an uncommitted edit in the main
+checkout is never live. `<sha>` is always `main`'s full 40-hex commit id, copied from the owner's
+own push output
+(`test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git -c core.abbrev=no push`) or, once
+PRs merge on GitHub, from the merge commit's page there; never from a ref or `FETCH_HEAD` in the
+main checkout, and never shortened: a session can grind a commit to match any short prefix.
+`install.sh` never runs from the main checkout and never runs git there: only from a clone the owner
+made, fetching from GitHub.
 
-The `test ! -e .git/commondir &&` prefix on the owner's git commands in the main checkout catches a
-commondir planted beforehand (it points git at a session's config and hooks); it is no guard against a
-running session, which can plant it between the test and git. Until W69's fix lands, the owner runs
-git in the main checkout with no Claude session open.
+The `test "$(cat .git/commondir 2>/dev/null || echo .)" = . &&` prefix on the owner's git commands
+in the main checkout passes with no commondir or with the one W69's fix writes (`.`, the
+repository's own `.git`) and stops at any other content: a commondir planted beforehand points git
+at a session's config and hooks. It is no guard against a running session, which can change it
+between the test and git. Until W69's fix lands, the owner runs git in the main checkout with no
+Claude session open.
 
 Every line below runs in the owner's own shell and starts with `cd ~`, since a relative PATH entry
 such as `./bin` finds commands in the current folder. `cd ~` and the prefix guard only the line

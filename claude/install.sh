@@ -46,6 +46,11 @@ main() {
   # Origin is GitHub's (C3): never a local path, whose clone copies objects unhashed and whose spelling
   # (./, x/../, a link) no text compare can pin, nor another host.
   ghurl() { [[ $1 =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
+  # The repo's own .git (W69's fix): no commondir, or the one that fix writes, "." and one newline,
+  # read by the shell, no git (read -d '' fails at the end, so a NUL byte is refused too). Any other
+  # content points git at another repository's config and hooks.
+  owngit() { local f=$1/.git/commondir c=''; if [ ! -e "$f" ] && [ ! -L "$f" ]; then return 0; fi
+    [ -f "$f" ] && [ ! -L "$f" ] && ! IFS= read -r -d '' c <"$f" && [ "$c" = $'.\n' ]; }
   local mode here top n d t old blob self bad=0 pin='' seen='' marg='' route
   case "${1-}" in --main=?*) marg=${1#*=}; shift ;; esac
   case "${*: -1}" in --installer-read=*) seen=${*: -1}; seen=${seen#*=}; set -- "${@:1:$#-1}" ;; esac
@@ -66,7 +71,7 @@ main() {
   cd / # no git call finds a repository in the caller's folder (often the main checkout)
   # The routes (A1, A2): the main checkout's copy, or any other, is refused before git runs anywhere.
   route="install.sh runs only as \"<main checkout>-base/claude/install.sh\", or for a first install from a fresh clone at <sha> with --main= (claude/README.md); not $(vis "$self") (nothing changed)"
-  [ "${here##*/}" = claude ] && [ -d "$top/.git" ] && [ ! -L "$top/.git" ] && [ ! -e "$top/.git/commondir" ] || die "$route"
+  [ "${here##*/}" = claude ] && [ -d "$top/.git" ] && [ ! -L "$top/.git" ] && owngit "$top" || die "$route"
   if [ -n "$marg" ]; then
     # The main checkout (A3): the folder whose .git is a real folder, not a link or a gitfile, so not a
     # subfolder or a linked worktree. A relative path resolves from / (the cd above).
