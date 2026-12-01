@@ -685,10 +685,11 @@ the criterion that decided it.
   are followed only once the harm is done).
 - Level 1: other steps people or agents follow (setup, runbooks, troubleshooting); help text without
   definitions.
-- Level 0: notes, logs, ledgers, the backlog, run folders, work logs, actions files (they keep
+- Level 0: notes, logs, ledgers, the backlog, run folders, work logs, build records, the
+  assumptions file (section 4), actions files (they keep
   `Mode: actions`, section 6); a wording-only hunk (no number, rule, step or meaning changed).
   These files stay level 0 whatever they state, unless "Doc levels" names that file or a section of
-  it by its own path or at a level (then leveled by content; a pattern or folder merely holding it
+  it for review at level 1-3 (then leveled by content; a pattern or folder merely holding it
   does not count); a fact or value to build from moves first to its governing doc (`log.md`: `Level
   0 kind with a value: <file>:<line> -> <doc>`).
 
@@ -782,49 +783,53 @@ second fix round, its unfixed findings become blocking open items. Models and ef
 page again. It fetches with `curl` (declaring the host in the call's `allowed_domains` where the
 sandbox needs it), turns a PDF into text with `pdftotext` when installed, removes HTML tags, and in
 page and quote decodes HTML entities, applies Unicode NFKC, maps curly quotes and dashes to ASCII,
-joins words hyphenated across line breaks and collapses whitespace, then runs a fixed-string `grep`; it reads only found or not
-found. A page it cannot fetch or turn into text, or a quote not found, counts as not read. A saved
-copy counts only for a page unreadable live: `sources/<file>` in the private repo the profile's
-Paths name (none: no copy counts), headed `saved <date> from <url>` as cited (a PDF: in
-`<file>.source`), once the owner's answer to the tracked step says they saved it from that URL
-(`log.md`: `Source copy: <file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private
-repo>`, `log --format=%h -- <file> [<file>.source]` prints exactly one commit, `status --porcelain`
-on them nothing, both exit 0, and `log --diff-filter=A --format=%cs` a date (else not read). Its
-date: the earlier of that and the header's; searched like a page, it confirms no claim dated later,
-a later year or version, or current behavior (an ask). Claude never writes under `sources/`. A quote
-not found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read
-is never confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5,
-"Stopped by a limit") is resumed or replaced first, and the claims a run marked `blocked` or
-`not reached` are rerun once (after the reset if a limit is near) before any of them is tracked;
-only a finished run that read nothing then counts as not run, so its claims are tracked,
-and the blueprint's global actions file gets an item with the cause (section 1). A task's
-`No outside example:` lines (from `doc-reviewer-examples`) go into `log.md`; those a reference tool
-only the owner runs could give a value for join the task's action step (item 5 below), the rest go
-to the project's to-do list.
+joins words hyphenated across line breaks and collapses whitespace, then runs a fixed-string `grep`;
+it reads only found or not found. A page it cannot fetch or turn into text (after curl, the page
+crawler or Playwright where the session has one), or a quote not found, counts as not read; a host
+only the sandbox blocks is a setup item (section 4, Steps), not an owner step. A saved copy counts
+only for a page unreadable live: `sources/<file>` in the private repo the profile's Paths name
+(none: no copy counts), headed `saved <date> from <url>` as cited (a PDF: in `<file>.source`), once
+the owner's answer to the tracked step says they saved it from that URL (`log.md`: `Source copy:
+<file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private repo>`, `log --format=%h
+-- sources/<file> [sources/<file>.source]` prints exactly one commit, `status --porcelain` on them
+nothing, each exits 0, and `log --diff-filter=A --format=%cs` a date (else not read). Its date: the
+earlier of that and the header's; searched like a page, it confirms no claim dated later, a later
+year or version, or current behavior (an ask). Claude never writes under `sources/`. A quote not
+found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the
+source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read is never
+confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5, "Stopped
+by a limit") is resumed or replaced first, and the claims a run marked `blocked` or `not reached`
+are rerun once (after the reset if a limit is near) before any of them is tracked; only a finished
+run that read nothing then counts as not run, so its claims are tracked, and the blueprint's global
+actions file gets an item with the cause (section 1). A task's `No outside example:` lines (from
+`doc-reviewer-examples`) go into `log.md`; those a reference tool only the owner runs could give a
+value for join the task's action step (item 5 below), the rest go to the project's to-do list.
 
 **Fixes.** The main session edits the docs. Every doc hunk changed after the batch, fixes included
 (by a doc or code fix round, or the text the compute step writes), is leveled again by its content;
 at level 1-3 its changed lines are re-reviewed by the agent that found it, if any, plus its new
-level's full set. At most 2 fix rounds; the second round's changed lines still get that re-review,
-a review and not a third round. Findings mostly ambiguities in text this task's fixes added: the
-next fix round (else the next task there) cuts it to pointers, a rule the pointed-to text lacks kept
-as one sentence; a cut hunk is leveled by what it removes (never wording only), its re-review, given
-the removed lines and pointed-to section, returns per shortening-list item (below) the removed lines
-hold `found: <path:line>` quoting it, or `missing` (restored as one sentence in that round; after
-the last, the row's `open` holds `blocking: cut rule missing`; `log.md`: `Cut (W8): <doc> <section>;
-findings left <n>; kept <n>; missing <n>`). Still open, or the reviewers disagree on what is right:
-`builder-heavy` (Tier 3 row) computes both readings on synthetic cases in the run folder, and in the
-reference tool the profile names when the session can run it. The reading that matches the reference
-tool, or else the conservative one (by the profile's domain checklist and worst failure), is taken
-and recorded as assumed. A reference tool the session cannot run: the conservative reading is taken
-and the check is tracked (When). A finding still unfixed after that, including one the re-review of
-the last fix round's or the compute step's text finds, is open as blocking; there is no third round:
-the next doc task on that scope takes it with its own two rounds (not trigger e). Changed lines at
-level 1-3 that no re-review has read never count as reviewed: until one has, the row's `open` holds
-`blocking: not re-reviewed`. A difference reaches the owner only through the list below, stated as
-its effect in user terms (for example "Sharpe 0.82 against 0.79 on the sample"), never as math. Any
-shortening of a doc's text first lists its facts, numbers, reasons, conditions, risks, defaults and
-owner lines, each checked against the new text (section 6).
+level's full set. At most 2 fix rounds; the second round's changed lines still get that re-review, a
+review and not a third round. Findings mostly ambiguities in text this task's fixes added: the next
+fix round (else the next task there) cuts it to pointers, a rule the pointed-to text lacks kept as
+one sentence; a cut hunk is leveled by what it removes (never wording only), its re-review, given
+the removed lines, the pointed-to section and the main session's list of the facts they hold (one
+line each, per shortening-list item below), returns per fact `found: <path:line>` quoting it, or
+`missing` (the main session greps each quote at its path:line; not there: `missing`) (restored as
+one sentence in that round; after the last, the row's `open` holds `blocking: cut rule missing`;
+`log.md`: `Cut (W8): <doc> <section>; findings left <n>; kept <n>; missing <n>`). Still open, or the
+reviewers disagree on what is right: `builder-heavy` (Tier 3 row) computes both readings on
+synthetic cases in the run folder, and in the reference tool the profile names when the session can
+run it. The reading that matches the reference tool, or else the conservative one (by the profile's
+domain checklist and worst failure), is taken and recorded as assumed. A reference tool the session
+cannot run: the conservative reading is taken and the check is tracked (When). A finding still
+unfixed after that, including one the re-review of the last fix round's or the compute step's text
+finds, is open as blocking; there is no third round: the next doc task on that scope takes it with
+its own two rounds (not trigger e). Changed lines at level 1-3 that no re-review has read never
+count as reviewed: until one has, the row's `open` holds `blocking: not re-reviewed`. A difference
+reaches the owner only through the list below, stated as its effect in user terms (for example
+"Sharpe 0.82 against 0.79 on the sample"), never as math. Any shortening of a doc's text first lists
+its facts, numbers, reasons, conditions, risks, defaults and owner lines, each checked against the
+new text (section 6).
 
 **The owner decides only:**
 1. A finding that would change what the owner gets (section 4), or a doc that contradicts the
