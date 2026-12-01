@@ -22,6 +22,7 @@ everything, and Claude Code building and reviewing changes through a fixed loop 
 | [docs/new-project.md](docs/new-project.md) | Starting a new project from this blueprint, step by step |
 | [claude/](claude/README.md) | The shared agents and `/build`, linked into `~/.claude` by `claude/install.sh` |
 | [templates/](templates/) | Files to copy into a new project (rename `myapp`, `MyApp`, `MYAPP`) |
+| [templates/design/](templates/design/) | The shared design base: a project with pages puts `design/` in its web app's static files, loads it as [templates/docs/design.md](templates/docs/design.md) says and sets its level and accent there |
 
 ## Setting up a machine
 

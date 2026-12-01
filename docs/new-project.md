@@ -38,7 +38,9 @@ The template's `private/ops/` lands inside the private submodule; commit it ther
 that runs `node ops/actions-index.mjs check private/ops/actions.md` when the submodule is checked
 out (skipped when it is not), so the actions index cannot go stale or grow unnoticed. Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
 private files (`grep -rn '<<' .` lists them). Remove what the project does not use (the trust
-review, the container files, the jobs units).
+review, the container files, the jobs units, and `design/` with `docs/design.md` when it has no
+pages). An app with pages moves `design/` into its web app's static files (`docs/design.md`, "Using
+the base").
 
 ## 3. The agent profile
 
