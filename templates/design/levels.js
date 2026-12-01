@@ -529,7 +529,7 @@
     var fill = el.classList.contains("chart-fill");
     var H = fill ? Math.max(100, el.clientHeight) : o.h || 180, n = o.bins.length, L = 30, R = 6, T = 14, B = 24;
     var vals = o.bins.filter(function (b) { return known(b.v); }).map(function (b) { return +b.v; });
-    var hi = vals.length ? Math.max.apply(null, vals) : 1, lo = Math.min(0, Math.min.apply(null, vals));
+    var hi = vals.length ? Math.max(0, Math.max.apply(null, vals)) : 1, lo = Math.min(0, Math.min.apply(null, vals));
     var nt = niceTicks(lo, hi, 3), tk = nt.ticks; hi = Math.max(hi, tk[tk.length - 1]); lo = Math.min(lo, tk[0]);
     function Y(v) { return T + (1 - (v - lo) / (hi - lo)) * (H - T - B); }
     var bw = (W - L - R) / n, g = "";

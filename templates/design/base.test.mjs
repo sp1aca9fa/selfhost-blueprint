@@ -99,6 +99,13 @@ test("levels.js C.bars: an unknown bin gets no bar and no title; its label stays
     assert.match(html, />b1<\/text>/, String(v) + ": the label stays");
     assert.doesNotMatch(html, /NaN|Infinity|null|undefined/, String(v));
   }
+  // all known bins negative, with or without a missing one: bars hang from a 0 line inside the chart
+  for (const vs of [[-3, null], [-3, -1]]) {
+    const html = draw(vs);
+    const ys = [...html.matchAll(/<rect [^>]*\by="(-?[\d.]+)"/g)].map((m) => +m[1]);
+    assert.ok(ys.length > 0 && ys.every((y) => y >= 14), JSON.stringify(vs) + ": bars start inside the chart, got " + ys);
+    assert.match(html, />0<\/text>/, JSON.stringify(vs) + ": a 0 tick");
+  }
   // 0 is a known value: a bar (1 px) with its title
   assert.match(draw([5, 0, -3]), /<title>b1: 0<\/title>/);
   // no known bin at all: no bar, a 0 to 1 scale, no NaN
