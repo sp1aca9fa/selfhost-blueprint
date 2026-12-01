@@ -132,7 +132,9 @@ The orchestrator passes these values as `model` and `effort` when it starts each
   paths).
 - Owner's actions file: code-reviewer-light with `Mode: actions`, once per task, when items with
   commands changed.
-- Page crawler for screenshots: <command, or "not yet">.
+- Page crawler for screenshots (`/build` step 5): <command, or "not yet">. An app with pages names
+  the fit check (`docs/design.md`): `node scripts/shoot.mjs .agent-runs/<run>/shots <changed pages>`;
+  its output goes in the run folder, and a `FAIL` fails the step-5 gate like a CHECKS failure.
 
 ## Paths
 

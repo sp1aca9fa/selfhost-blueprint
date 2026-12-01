@@ -1,0 +1,206 @@
+/* Design base: tokens (from the owner's 6 Levels design sample; rules in docs/design.md).
+   One design system, three levels that differ only here: colour temperature, radius, spacing, row
+   height and a small type step. Components
+   (levels.css) read these tokens and nothing else; a level never gets its own component.
+   - Pro (Saku, much data): cool neutrals, the densest spacing.
+   - Standard (Tora, some data): warm paper neutrals (visibly warmer than Pro), a little more room.
+   - Friendly (the hub, less data): blush sand and espresso, rounder, with fewer things per screen.
+     Warmth never comes from bigger elements.
+   The page sets three attributes on <html>: data-level (pro, standard or friendly; Saku pro, Tora standard,
+   the hub friendly), data-theme (light or dark: there are no colours without it) and data-app (the accent).
+   Status colours keep their meaning everywhere: good green, warning amber, bad / data problem / loss red.
+   The accent (per app, below) marks focus, selection, links and the primary button, never a state.
+   Fonts: no web font is loaded from here (a font CDN sees every visitor and is blocked in the sandbox).
+   Geist and Noto Sans JP are used when the project self-hosts them (docs/design.md, "Type"); otherwise
+   the system fallbacks below. */
+
+:root {
+  --font: "Geist", "Noto Sans JP", system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* 4 px spacing steps, shared by every level */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+}
+
+/* ---------- Pro (Saku): the densest; cool neutrals ---------- */
+:root, :root[data-level="pro"] {
+    /* type: a small step per level */
+    --t-title: 20px; --lh-title: 26px;     /* page title */
+    --t-block: 13.5px;                      /* panel titles, tabs */
+    --t-body: 13.5px; --lh: 19px;           /* body, table cells */
+    --t-meta: 12.5px; --lh-meta: 17px;      /* secondary text, table heads, labels */
+    --t-tiny: 12px;                         /* the floor: nothing smaller */
+    --t-fig: 24px; --lh-fig: 30px;          /* stat figures */
+    --t-fig-s: 18px; --lh-fig-s: 24px;      /* smaller figures, allocations */
+    /* space */
+    --gap: 12px;                            /* between panels */
+    --pad: 20px;                            /* content inset */
+    --panel-px: 14px; --panel-py: 12px;     /* inside a panel */
+    --hd-h: 40px;                           /* panel header */
+    --fig-px: 16px; --fig-py: 10px;         /* figure strip cells */
+    /* rows and controls */
+    --row: 32px; --row-dense: 28px; --th-h: 30px;
+    --ctl-h: 30px; --ctl-h-sm: 26px; --tab-h: 38px; --nav-h: 32px;
+    /* shape */
+    --r-block: 8px; --r-ctl: 6px; --r-feature: 10px; --r-pill: 999px;
+    /* frame */
+    --nav-w: 208px; --rail-w: 56px; --day-h: 32px;
+}
+
+:root[data-theme="light"], :root[data-level="pro"][data-theme="light"] {
+    color-scheme: light;
+    /* Soft greys, never pure white (the owner, 2026-11-29: white strains the eyes). */
+    --canvas: #DADFE5; --side: #E1E5EA; --surface: #E7EAEE; --sunken: #DEE2E7; --hover: #DDE1E7;
+    --line: #C9CFD8; --line-strong: #AEB7C3;
+    --ink: #0B1526; --muted: #485264; --faint: #4C566A;
+    --good: #0A6B3A; --good-bg: #D3EADC;
+    --warn: #8A4A00; --warn-bg: #F1E2C2; --warn-edge: #D88E1E;
+    --bad: #B81C2A; --bad-bg: #F1D6D9;
+    --neutral-bg: #D8DDE4;
+    --slate: #7A8597; --slate-2: #B1BAC7; --series-3: #C9741F; --series-4: #23897D;
+    --feature: #0B1526; --feature-ink: #F3F6FA; --feature-muted: #A7B2C4; --feature-line: #26324A;
+    --shadow-feature: 0 1px 2px rgba(11, 21, 38, .08), 0 8px 24px -12px rgba(11, 21, 38, .30);
+    --shadow-pop: 0 12px 32px -8px rgba(11, 21, 38, .22), 0 0 0 1px #C3CAD4;
+    --fill-alpha: .09;
+}
+
+:root[data-theme="dark"], :root[data-level="pro"][data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: #070B14; --side: #0A101C; --surface: #0D1422; --sunken: #0A101C; --hover: #131C2E;
+    --line: #1C2536; --line-strong: #2C3850;
+    --ink: #E8EDF5; --muted: #9AA5B8; --faint: #8893A9;
+    --good: #3FCF8E; --good-bg: #0C2A20;
+    --warn: #F5B454; --warn-bg: #2A1F0C; --warn-edge: #C98A2C;
+    --bad: #FF6B7D; --bad-bg: #2E1219;
+    --neutral-bg: #172033;
+    --slate: #8C97AB; --slate-2: #4A5670; --series-3: #F0A35E; --series-4: #4FC7B6;
+    --feature: #111B2E; --feature-ink: #EEF2F8; --feature-muted: #9AA6BA; --feature-line: #24314A;
+    --shadow-feature: 0 0 0 1px #24314A;
+    --shadow-pop: 0 16px 40px rgba(0, 0, 0, .55), 0 0 0 1px #2C3850;
+    --fill-alpha: .14;
+}
+
+/* ---------- Standard (Tora, some data): warm paper neutrals (not blue-grey), a little more room ----------
+   Steps from Pro, meant to be seen: body 14 (Pro 13.5), rows 36 (Pro 32), gaps +2, radius 10 (Pro 8).
+   Figures and the title stay. */
+:root[data-level="standard"] {
+    --t-title: 20px; --lh-title: 26px;
+    --t-block: 14px;
+    --t-body: 14px; --lh: 20px;
+    --t-meta: 12.5px; --lh-meta: 17px;
+    --t-tiny: 12px;
+    --t-fig: 24px; --lh-fig: 30px;
+    --t-fig-s: 18px; --lh-fig-s: 24px;
+    --gap: 14px;
+    --pad: 22px;
+    --panel-px: 15px; --panel-py: 13px;
+    --hd-h: 42px;
+    --fig-px: 16px; --fig-py: 11px;
+    --row: 36px; --row-dense: 31px; --th-h: 32px;
+    --ctl-h: 32px; --ctl-h-sm: 27px; --tab-h: 40px; --nav-h: 34px;
+    --r-block: 10px; --r-ctl: 7px; --r-feature: 14px; --r-pill: 999px;
+    --nav-w: 212px; --rail-w: 56px; --day-h: 32px;
+}
+
+:root[data-level="standard"][data-theme="light"] {
+    color-scheme: light;
+    /* Soft warm greys, never pure white (as Pro). */
+    --canvas: #E0DCD3; --side: #E7E3DB; --surface: #ECE9E2; --sunken: #E3DFD6; --hover: #E2DED5;
+    --line: #D2CCC0; --line-strong: #B7B0A2;
+    --ink: #1B1813; --muted: #4D483F; --faint: #524D44;
+    --good: #0A6B3A; --good-bg: #D3EADC;
+    --warn: #8A4A00; --warn-bg: #F1E2C2; --warn-edge: #D88E1E;
+    --bad: #B81C2A; --bad-bg: #F1D6D9;
+    --neutral-bg: #DDD8CD;
+    --slate: #847E73; --slate-2: #BDB6A9; --series-3: #C9741F; --series-4: #23897D;
+    --feature: #1B1813; --feature-ink: #F7F4EE; --feature-muted: #B3ADA2; --feature-line: #34302A;
+    --shadow-feature: 0 1px 2px rgba(40, 32, 20, .08), 0 8px 24px -12px rgba(40, 32, 20, .30);
+    --shadow-pop: 0 12px 32px -8px rgba(40, 32, 20, .20), 0 0 0 1px #CBC4B6;
+    --fill-alpha: .09;
+}
+
+:root[data-level="standard"][data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: #0E0D0B; --side: #13120F; --surface: #191714; --sunken: #13120F; --hover: #211F1B;
+    --line: #2A2723; --line-strong: #3C3832;
+    --ink: #EFECE6; --muted: #ADA79D; --faint: #9D978D;
+    --good: #3FCF8E; --good-bg: #0C2A20;
+    --warn: #F5B454; --warn-bg: #2A1F0C; --warn-edge: #C98A2C;
+    --bad: #FF6B7D; --bad-bg: #2E1219;
+    --neutral-bg: #23201B;
+    --slate: #9E988D; --slate-2: #57524A; --series-3: #F0A35E; --series-4: #4FC7B6;
+    --feature: #1D1B17; --feature-ink: #F1EEE8; --feature-muted: #ABA59B; --feature-line: #36322B;
+    --shadow-feature: 0 0 0 1px #36322B;
+    --shadow-pop: 0 16px 40px rgba(0, 0, 0, .55), 0 0 0 1px #3C3832;
+    --fill-alpha: .14;
+}
+
+/* ---------- Friendly (hub, less data): warm, rounder, fewer things per screen ----------
+   Warmth from colour (blush sand and espresso, not cream and terracotta: the accent stays the app's own),
+   radius and air between things, never from bigger elements: type and controls are Standard's sizes;
+   only line height, gaps, insets and radius grow. Fewer things per screen is a page rule (tabs, one list
+   and a detail panel), not a token. */
+:root[data-level="friendly"] {
+    --t-title: 20px; --lh-title: 28px;
+    --t-block: 14px;
+    --t-body: 14px; --lh: 21px;
+    --t-meta: 12.5px; --lh-meta: 18px;
+    --t-tiny: 12px;
+    --t-fig: 24px; --lh-fig: 30px;
+    --t-fig-s: 18px; --lh-fig-s: 24px;
+    --gap: 16px;
+    --pad: 24px;
+    --panel-px: 18px; --panel-py: 14px;
+    --hd-h: 46px;
+    --fig-px: 18px; --fig-py: 12px;
+    --row: 38px; --row-dense: 32px; --th-h: 32px;
+    --ctl-h: 32px; --ctl-h-sm: 28px; --tab-h: 40px; --nav-h: 36px;
+    --r-block: 14px; --r-ctl: 10px; --r-feature: 18px; --r-pill: 999px;
+    --nav-w: 216px; --rail-w: 60px; --day-h: 34px;
+}
+
+:root[data-level="friendly"][data-theme="light"] {
+    color-scheme: light;
+    --canvas: #F8EEE8; --side: #FFF8F4; --surface: #FFFCFA; --sunken: #F5EBE5; --hover: #F9F0EB;
+    --line: #EDE0D8; --line-strong: #D9C7BD;
+    --ink: #2B1F1B; --muted: #66544E; --faint: #6E5C55;
+    --good: #0B7740; --good-bg: #E6F5EC;
+    --warn: #9A5300; --warn-bg: #FFF3DC; --warn-edge: #E89B26;
+    --bad: #C8202F; --bad-bg: #FCEBED;
+    --neutral-bg: #F1E5DE;
+    --slate: #8C7D76; --slate-2: #CDBDB4; --series-3: #C9741F; --series-4: #4E63B8;
+    --feature: #2B1F1B; --feature-ink: #FBF3EE; --feature-muted: #C9B8B0; --feature-line: #48372F;
+    --shadow-feature: 0 1px 2px rgba(60, 34, 24, .08), 0 10px 28px -14px rgba(60, 34, 24, .34);
+    --shadow-pop: 0 14px 34px -10px rgba(60, 34, 24, .24), 0 0 0 1px #E6D6CC;
+    --fill-alpha: .10;
+}
+
+:root[data-level="friendly"][data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: #14100E; --side: #1A1512; --surface: #201A17; --sunken: #1A1512; --hover: #2A221E;
+    --line: #342A25; --line-strong: #4B3D36;
+    --ink: #F5ECE7; --muted: #C3B3AB; --faint: #AF9F97;
+    --good: #3FCF8E; --good-bg: #0C2A20;
+    --warn: #F5B454; --warn-bg: #2A1F0C; --warn-edge: #C98A2C;
+    --bad: #FF6B7D; --bad-bg: #2E1219;
+    --neutral-bg: #2C231F;
+    --slate: #A8978E; --slate-2: #5A4B44; --series-3: #F0A35E; --series-4: #93A2F0;
+    --feature: #271F1B; --feature-ink: #F7EEE9; --feature-muted: #C2B1A9; --feature-line: #3F322C;
+    --shadow-feature: 0 0 0 1px #3F322C;
+    --shadow-pop: 0 16px 40px rgba(0, 0, 0, .6), 0 0 0 1px #4B3D36;
+    --fill-alpha: .14;
+}
+
+/* ---------- accents, one token set per app (all levels), chosen by data-app ----------
+   A new app adds its own four tokens for light and dark here (text pairs at AA contrast).
+   accent: buttons, focus, the selected nav item; accent-soft: selected backgrounds; accent-text: links on surface */
+:root[data-app="tora"][data-theme="light"] { --accent: #6741F5; --accent-ink: #FFFFFF; --accent-soft: #EEEAFF; --accent-text: #5530E0; }
+:root[data-app="tora"][data-theme="dark"]  { --accent: #9C86FF; --accent-ink: #120A33; --accent-soft: #1D1A3D; --accent-text: #B5A5FF; }
+:root[data-app="saku"][data-theme="light"] { --accent: #0D6EDD; --accent-ink: #FFFFFF; --accent-soft: #E6F0FC; --accent-text: #0956B0; }
+:root[data-app="saku"][data-theme="dark"]  { --accent: #5AA6FF; --accent-ink: #04162E; --accent-soft: #0E2140; --accent-text: #7DB8FF; }
+/* hub: a deep petrol blue, clearly apart from the green "Running" pill and darker and greener than Saku's blue */
+:root[data-app="hub"][data-theme="light"]  { --accent: #0B5E86; --accent-ink: #FFFFFF; --accent-soft: #E2EEF5; --accent-text: #0A5379; }
+:root[data-app="hub"][data-theme="dark"]   { --accent: #62B9E3; --accent-ink: #03192A; --accent-soft: #0F2634; --accent-text: #86CCEE; }
+/* Pro and Standard light use grey surfaces: the selected-row tint blends from the surface so it never reads whiter than it.
+   Pro is also the level of a page with no data-level (as in the level blocks above). */
+:root:not([data-level])[data-theme="light"][data-app], :root[data-level="pro"][data-theme="light"][data-app],
+:root[data-level="standard"][data-theme="light"][data-app] {
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
