@@ -972,6 +972,10 @@ describe('trailers', () => {
       ['  lead', 'Ship-Task: x'],
       ['Ship-Task: x', '---'],
       ['ship-task: x', 'Doc-Level: 1'],
+      // A whitespace-led line after the cherry-pick line continues that line, never the trailer
+      // before it (review round 1).
+      ['Ship-Reviews: a', `(cherry picked from commit ${'a'.repeat(40)})`, '  b', '\tc', 'Ship-Tier: 2', '  d'],
+      [`(cherry picked from commit ${'b'.repeat(40)})`, '  a', 'Ship-Task: x'],
     ];
     const ends = ['', '\n', '\n\n \n'];
     const byGit = (text) => {
@@ -1004,7 +1008,7 @@ describe('trailers', () => {
         }
       }
     }
-    assert.equal(compared, 720);
+    assert.equal(compared, 864);
   });
 });
 

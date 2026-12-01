@@ -134,11 +134,17 @@ function splitMessage(message) {
   const lastBlank = lines.findLastIndex((line) => line.trim() === '');
   if (lastBlank === -1) return none;
   const entries = [];
+  let picked = false;
   for (const line of lines.slice(lastBlank + 1)) {
     // As git reads one: blanks may sit between the key and its colon (`Ship-Tier : 2`).
     const match = /^([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*:\s*(.*)$/.exec(line);
-    if (match) entries.push({ key: match[1], value: match[2].trim() });
-    else if (CHERRY_PICKED.test(line)) continue;
+    if (match) {
+      entries.push({ key: match[1], value: match[2].trim() });
+      picked = false;
+    } else if (CHERRY_PICKED.test(line)) picked = true;
+    // A whitespace-led line after the cherry-pick line continues that line, no trailer: git
+    // drops it, so it never joins the trailer before (W54, review round 1).
+    else if (/^\s/.test(line) && picked) continue;
     else if (/^\s/.test(line) && entries.length > 0) {
       entries.at(-1).value = `${entries.at(-1).value} ${line.trim()}`.trim();
     } else return none;
