@@ -10,8 +10,9 @@ main session before any Tier 1-3 work done without `/build`, and before any doc 
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
 say so and stop. Only the blueprint repo itself runs without one (top level `$B` or one of its
-worktrees: `git rev-parse --git-common-dir` resolves to `$B/.git`; or a run-folder clone whose
-origin resolves, `readlink -f`, to `$B`): class A's rows (`$B/claude/README.md`), its ledgers in
+worktrees: `readlink -f "$(git rev-parse --git-common-dir)"` against `readlink -f "$B/.git"`; or
+a run-folder clone: `readlink -f <origin>` against `readlink -f "$B"`): class A's rows
+(`$B/claude/README.md`), its ledgers in
 `$B/private/ledgers/` (committed in the private repo).
 
 Section 9 (doc review), and every rule here that names it or a doc level, applies only in a project
@@ -88,8 +89,9 @@ The strongest automated layer, before anything reaches the owner.
    approach) only when each fix is the replacement its own finding proposes, quoted in that
    reviewer's report saved in full (never triage's text, never two merged), committed character for
    character, or restores removed text a finding asks back (given the finding the removal fixed); a
-   code fix adds a test failing without it. Then CHECKS, a grep (line breaks and indentation
-   collapsed: `tr -s ' \n' ' '`) that each text is in place, and a re-review by that reviewer in its
+   code fix adds a test failing without it. Then CHECKS, a `grep -cF` (the quoted text and the
+   file both through `tr -s ' \n' ' '`) that each text is in place, and a re-review by that
+   reviewer in its
    mode; what it finds is still open, never another round. `log.md` per fix: `Third round (G34):
    <finding> <report> grep ok`, and for a code fix `; <test> failed without the fix` with its output.
    Still open: one different approach or a smaller scope (a new plan, the same steps). Still open:
