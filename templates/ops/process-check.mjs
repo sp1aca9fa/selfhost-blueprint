@@ -118,8 +118,9 @@ export function parseConfig(text) {
 }
 
 // A line meant as one of this check's trailers: `Ship-` or `Doc-`, letters and dashes, a colon,
-// at the very start of the line (an indented or `>` quoted line is shown, not meant).
-const TRAILER_LIKE = /^((?:Ship|Doc)-[A-Za-z-]+):/;
+// at the very start of the line (an indented or `>` quoted line is shown, not meant). Blanks may
+// precede the colon, as git allows in a trailer.
+const TRAILER_LIKE = /^((?:Ship|Doc)-[A-Za-z-]+)[ \t]*:/;
 // The line `git cherry-pick -x` adds; git reads a trailer paragraph that holds it.
 const CHERRY_PICKED = /^\(cherry picked from commit [0-9a-f]{40}(?:[0-9a-f]{24})?\)$/;
 
@@ -134,7 +135,8 @@ function splitMessage(message) {
   if (lastBlank === -1) return none;
   const entries = [];
   for (const line of lines.slice(lastBlank + 1)) {
-    const match = /^([A-Za-z0-9][A-Za-z0-9-]*):\s*(.*)$/.exec(line);
+    // As git reads one: blanks may sit between the key and its colon (`Ship-Tier : 2`).
+    const match = /^([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*:\s*(.*)$/.exec(line);
     if (match) entries.push({ key: match[1], value: match[2].trim() });
     else if (CHERRY_PICKED.test(line)) continue;
     else if (/^\s/.test(line) && entries.length > 0) {

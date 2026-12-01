@@ -98,14 +98,16 @@ Co-Authored-By: ...
 ```
 
 A trailer anywhere else is not read, so it counts as missing; and a line outside that paragraph
-that starts `Ship-` or `Doc-`, letters and dashes, and a colon (`^(Ship|Doc)-[A-Za-z-]+:`) fails the
-commit at any floor, owner and tier 0 commits included: `<sha> Ship-Task outside the trailer
-paragraph` (an indented or `>` quoted line is shown, not meant; a column-0 line inside a code fence
-is still flagged: indent it; git's own `(cherry picked from commit <sha>)` line may sit in the
-paragraph, as git allows). The check reads a paragraph only when every line is a trailer, stricter
-than git, which also reads one that is at least 25% trailers when it holds a `Signed-off-by` or
-cherry-pick line; such a mixed paragraph fails here: split it. `Ship-Task` must match
-`^[a-z0-9-]+$`, and it is public once pushed: the same no-private-names rule as a commit subject.
+that starts `Ship-` or `Doc-`, letters and dashes, and a colon (`^(Ship|Doc)-[A-Za-z-]+[ \t]*:`)
+fails the commit at any floor, owner and tier 0 commits included: `<sha> Ship-Task outside the
+trailer paragraph` (an indented or `>` quoted line is shown, not meant; a column-0 line inside a
+code fence is still flagged: indent it; git's own `(cherry picked from commit <sha>)` line may sit
+in the paragraph, as git allows). The check reads a paragraph only when every line is a trailer,
+stricter than git, which also reads one that is at least 25% trailers when it holds a
+`Signed-off-by` or cherry-pick line; such a mixed paragraph fails here: split it. As in git, blanks
+may precede a trailer's colon (`Ship-Tier : 2`); a test compares the reader with
+`git interpret-trailers --parse` on generated messages. `Ship-Task` must match `^[a-z0-9-]+$`, and
+it is public once pushed: the same no-private-names rule as a commit subject.
 `Ship-Reviews` lists names separated by commas or spaces. `Ship-From` names what started the task,
 and since it is public it must be an item id (`^[A-Z]{1,2}-?[0-9]+$`, `C41`), `request YYYY-MM-DD`
 or `escape <slug>`, else `bad Ship-From` on any commit; it is not required. A repeated trailer
