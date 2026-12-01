@@ -24,8 +24,10 @@ only for a real exception, and say why in the profile.
 Sessions cannot write the live rules in the main checkout (`claude/commands`, `claude/agents`), so a
 change to the blueprint is built and reviewed on a branch (`wt/<name>` or `worktree-agent-<hex>`).
 When its reviews are done, the session adds a line `<branch> <base>..<tip>` to
-`private/land-queue.txt` (the range the last review was given, full shas, in landing order; `#`
-comments and blank lines skipped), and the actions file holds one step: land the waiting branches.
+`private/land-queue.txt` (full shas, in landing order; `#` comments and blank lines skipped): the base
+is where the branch started at its first review (main's tip then, or the tip of the branch it was
+built on, which needs its own earlier line), the tip its last reviewed tip. The actions file then
+holds one step: land the waiting branches.
 The owner runs `tools/land-all.sh --dry-run`, then `tools/land-all.sh`, from a terminal outside the
 sandbox with no session open in the folder, and only once sessions cannot write `tools/` (the
 user-settings merge in `docs/sandbox.md` denies it; from a session, `test -w tools/land-all.sh`
@@ -33,8 +35,9 @@ fails): a session that could rewrite the script would run its own code with the 
 refuses unless the checkout is the main one, on `main` with a clean tree, git shows exactly what the
 shas name (no shallow history, grafts, replace refs, attribute overrides or hidden tracked files, and
 a clean `git fsck`), and each branch is still at its reviewed tip with its base in main or in an
-earlier line. It merges each tip main does not have yet, in queue order, stops at the first conflict
-with `git merge --abort` (nothing after it is tried), prints one line per branch, and never pushes or
+earlier line; a symlinked queue is refused, and a refusal shows a line's number, never its text. It
+merges each tip main does not have yet, in queue order, stops at the first conflict with
+`git merge --abort` (nothing after it is tried), prints one line per branch, and never pushes or
 edits the queue. The owner then pushes as usual; the next session clears a line once its tip is in
 main (`git merge-base --is-ancestor <tip> main`).
 

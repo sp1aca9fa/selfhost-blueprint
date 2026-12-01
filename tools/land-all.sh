@@ -9,10 +9,13 @@
 # fails): a session that could rewrite this file would run its own code here.
 #
 # Sessions only write the queue, private/land-queue.txt: one line per reviewed branch, in landing
-# order, `<branch> <base>..<tip>` with the range its last review was given (full 40-hex shas; the
-# branch wt/<a-z 0-9 . _ -> or worktree-agent-<hex>). Lines starting with `#` and blank lines are
-# skipped. The tip pins what lands: a branch that moved since review is refused, the sha itself is
-# merged, and main..<tip> must stay inside <base>..<tip>.
+# order, `<branch> <base>..<tip>` (full 40-hex shas; the branch wt/<a-z 0-9 . _ -> or
+# worktree-agent-<hex>). <base> is where the branch started at its first review: main's tip then,
+# or the tip of the branch it was built on (that branch needs its own earlier line). <tip> is its
+# last reviewed tip. Lines starting with `#` and blank lines are skipped. The tip pins what lands: a
+# branch that moved since review is refused, the sha itself is merged, and main..<tip> must stay
+# inside <base>..<tip>. The queue and private/ must not be symlinks, and a refusal never prints a
+# line's text (only its number), so a queue pointed at a secret cannot show it.
 #
 # It refuses (exit 2, nothing changed), before any merge:
 # - unless this is the top of a main checkout (.git a real directory, .git/commondir absent or
@@ -82,7 +85,10 @@ fail() {
 show() { printf '%s\n' "$1" | sed 's/^/  git: /' >&2; } # git's own lines, indented
 
 usage() {
-  echo "usage: tools/land-all.sh [--dry-run]" >&2
+  echo "usage: tools/land-all.sh [--dry-run]
+The queue, private/land-queue.txt: one line per branch, in landing order: <branch> <base>..<tip>
+(full shas). <base>: where the branch started at its first review, main's tip then or the tip of
+the branch it was built on (that branch needs its own earlier line). <tip>: its last reviewed tip." >&2
   exit "$1"
 }
 
@@ -151,7 +157,10 @@ x="$(git fsck --no-dangling --no-progress 2>&1)" || {
   refuse "git fsck found a problem (its lines above): an object may be damaged or forged"
 }
 
-# The queue: every line checked, and every tip pinned, before anything is merged.
+# The queue: every line checked, and every tip pinned, before anything is merged. A symlinked
+# private/ or queue could point at any file the owner can read: refused.
+[ ! -L private ] || refuse "$here/private is a symlink: the queue must be a file in this checkout"
+[ ! -L "$QUEUE" ] || refuse "$here/$QUEUE is a symlink: the queue must be a file in this checkout"
 [ -f "$QUEUE" ] && [ -r "$QUEUE" ] || refuse "no readable queue file $here/$QUEUE"
 names=()
 tips=()
@@ -169,7 +178,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   n=$((n + 1))
   [[ "$line" =~ $BLANK_RE || "$line" =~ $COMMENT_RE ]] && continue
   [[ "$line" =~ $LINE_RE ]] ||
-    refuse "$QUEUE line $n is not \"<branch> <base>..<tip>\" (wt/<a-z0-9._-> or worktree-agent-<hex>, two full shas): $(printf '%q' "$line")"
+    refuse "$QUEUE line $n is not \"<branch> <base>..<tip>\" (wt/<a-z0-9._-> or worktree-agent-<hex>, two full shas)"
   b="${BASH_REMATCH[1]}"
   base="${BASH_REMATCH[2]}"
   tip="${BASH_REMATCH[3]}"

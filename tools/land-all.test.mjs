@@ -337,6 +337,39 @@ describe('refusals: nothing changes', () => {
     expectRefusedBoth(/no readable queue file .*private\/land-queue\.txt/);
   });
 
+  const TOKEN = 'ghp_FAKETOKEN0123456789abcdefABCDEF';
+  /** Refused in both modes, nothing changed, and the fake token in neither stdout nor stderr. */
+  const expectSilentRefusal = (reason) => {
+    const before = state();
+    for (const args of [[], ['--dry-run']]) {
+      const r = run(args);
+      expectRefused(r, reason);
+      assert.equal(`${r.out}${r.err}`.includes('FAKETOKEN'), false, r.err);
+    }
+    assert.deepEqual(state(), before);
+  };
+
+  it('a queue symlinked to another file (a fake token): exit 2, the token never printed', () => {
+    const secret = join(dir, 'secret.txt');
+    writeFileSync(secret, `${TOKEN}\n`);
+    rmSync(queuePath());
+    symlinkSync(secret, queuePath());
+    expectSilentRefusal(/land-all: refused: .*private\/land-queue\.txt is a symlink: the queue must be a file in this checkout\n$/);
+  });
+
+  it('private/ as a symlink to a folder holding a good queue', () => {
+    queueOf('wt/ready');
+    const elsewhere = join(dir, 'elsewhere');
+    renameSync(join(repo, 'private'), elsewhere);
+    symlinkSync(elsewhere, join(repo, 'private'));
+    expectRefusedBoth(/land-all: refused: .*\/private is a symlink: the queue must be a file in this checkout\n$/);
+  });
+
+  it('a queue line holding a fake token: refused by its number, the token never printed', () => {
+    queue(`${entry('wt/ready')}\n${TOKEN}\n`);
+    expectSilentRefusal(/private\/land-queue\.txt line 2 is not "<branch> <base>\.\.<tip>" \(wt\/<a-z0-9\._-> or worktree-agent-<hex>, two full shas\)\n$/);
+  });
+
   const range = () => `${git(repo, 'rev-parse', 'main')}..${git(repo, 'rev-parse', 'wt/ready')}`;
   for (const [what, line] of [
     ['a name only', () => 'wt/ready'],
@@ -363,7 +396,7 @@ describe('refusals: nothing changes', () => {
     it(`a queue line with ${what}, even after a good line`, () => {
       branch('wt/first');
       queue(`${entry('wt/first')}\n${line()}\n`);
-      expectRefusedBoth(/private\/land-queue\.txt line 2 is not "<branch> <base>\.\.<tip>"/);
+      expectRefusedBoth(/private\/land-queue\.txt line 2 is not "<branch> <base>\.\.<tip>" \([^\n]*two full shas\)\n$/);
       assert.equal(existsSync(join(dir, 'pwned')) || existsSync(join(repo, 'pwned')), false);
     });
   }
@@ -419,6 +452,14 @@ describe('refusals: nothing changes', () => {
     branch('wt/upper', 'upper.txt', 'upper\n', 'wt/lower');
     queue(`${entry('wt/ready')}\n${entry('wt/upper', lower)}\n`);
     expectRefusedBoth(new RegExp(`wt/upper needs ${s7(lower)} in main first`));
+  });
+
+  it('--help says what the base and the tip of a queue line are', () => {
+    const r = run(['--help']);
+    assert.equal(r.status, 0);
+    assert.equal(r.out, '');
+    assert.match(r.err, /^usage: tools\/land-all\.sh \[--dry-run\]\n/);
+    assert.match(r.err, /<base>: where the branch started at its first review, main's tip then or the tip of\nthe branch it was built on \(that branch needs its own earlier line\)\. <tip>: its last reviewed tip\./);
   });
 
   it('an unknown argument', () => {
