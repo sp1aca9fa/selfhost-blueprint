@@ -99,7 +99,7 @@ session loads it only when it does agent work. It holds:
 
 The status line script (`tools/usage-statusline.mjs`, set once per machine as `statusLine` in
 `~/.claude/settings.json` with `refreshInterval: 60`) saves the 5-hour and weekly usage to
-`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with its age, counted from the last
+`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with each window's age, counted from the last
 real reply of the session that reported it (an idle terminal's refresh does not make it new): a
 window it cannot vouch for is unknown, never 0%, within one window the newer reading wins (at the same time the higher
 one), and an idle session's older reading never replaces a newer one (deleting the file clears a
