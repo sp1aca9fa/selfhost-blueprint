@@ -19,7 +19,8 @@ Work through these in order, quietly; fix gaps instead of listing them.
 3. Agents. List every agent still running (id, task, spec path, files it may edit). Do not wait for
    them; the hand-off says what to check.
 4. Commit. Commit finished work that the project's rules allow Claude to commit, with the normal
-   message rules. Leave unfinished work uncommitted and named in the hand-off. Never push.
+   message rules. Leave unfinished work uncommitted and named in the hand-off. Never push (a cloud
+   task, Claude Code on the web: only its own `claude/*` branch, as `/build` section 5 step 8 says).
 5. Hand-off. Rewrite the project's hand-off file (`.agent-runs/handoff.md` unless the project's rules
    name another; git-ignored) in place, short, as current state: the owner's request and chat
    instructions the work still depends on; the plan with each step's state (done with its commit

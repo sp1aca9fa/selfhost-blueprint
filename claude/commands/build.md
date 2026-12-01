@@ -382,7 +382,11 @@ Then:
      cost days of wrong values, lasting harm or the profile's named worst failure, or that touches
      auth, access, leaks, backup, restore or undo, is fixed as usual, and no such code or its fault
      test is removed this way. Step 3's limits on dropping apply.
-8. Commit files by name (never `git add -A`); the owner pushes. Each commit of a Tier 1-3 task ends
+8. Commit files by name (never `git add -A`); the owner pushes `main` (section 4, rows 1a and 3a),
+   and a local session never pushes (a cloud task, Claude Code on the web, pushes only its own
+   `claude/*` branch, to a public repo only when the owner asks for that push; such a branch is
+   read on GitHub or in a separate worktree, never checked out in the main checkout (in the
+   blueprint that makes it live)). Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
    paragraph with the attribution. Each task's last commit before a planned push adds
    `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to

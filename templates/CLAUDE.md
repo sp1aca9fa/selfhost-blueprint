@@ -32,8 +32,12 @@ If a request conflicts with the requirements, point out the conflict and ask bef
 - Unsure about a provider's limits or terms: check its current docs and record the findings.
 - Never `git add -A`; add files by name (so a commit holds only what was meant: never a stray
   `.env`, data file, scratch output or another session's edits). Commit when a piece of work is
-  done and tested; the owner pushes (a plain `git push` pushes the private submodule first:
-  `push.recurseSubmodules=on-demand`).
+  done and tested; the owner pushes `main`, and a cloud task (Claude Code on the web) may push its
+  own `claude/*` branch and nothing else, with `git push --recurse-submodules=no`, to a public repo
+  only when the owner asks for that push; a local session never pushes (a plain `git push` pushes
+  the private submodule first: `push.recurseSubmodules=on-demand`). Who decides a push or a deploy:
+  `/build` section 4 (rows 1a and 3a). A `claude/*` branch is reviewed on GitHub or in a separate
+  worktree, never by checkout in the main checkout.
 
 ## The owner's actions file
 `private/ops/actions.md` is the one place the owner looks for anything they need to do or decide:
