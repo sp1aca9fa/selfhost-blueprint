@@ -429,6 +429,65 @@ describe('ops/ci-status.sh and the process job', () => {
     assert.ok(keys.includes('steps'), 'the job-level keys were read');
   });
 
+  it('nothing renames the process run: no job-level name or strategy in its job', () => {
+    // Renamed, the gate would count a red process run as CI and hold every update.
+    const jobs = readJobs(readFileSync(join(WORKFLOWS, 'process.yml'), 'utf8'));
+    const keys = jobs.get('process-check').map(({ key }) => key);
+    assert.ok(!keys.includes('name'), 'job-level name');
+    assert.ok(!keys.includes('strategy'), 'job-level strategy');
+    assert.ok(keys.includes('steps'), 'the job-level keys were read');
+  });
+
+  // The steps of one job: each `- ` item's keys at the step's indent, read like readJobs. A step
+  // written another way (flow style, a block run) reads as keys this test then does not accept.
+  function readSteps(yaml, jobId) {
+    const lines = yaml.split('\n');
+    const start = lines.findIndex((line) => new RegExp(`^ {2}${jobId}\\s*:`).test(line));
+    const steps = [];
+    let inSteps = false;
+    for (const line of lines.slice(start + 1)) {
+      if (/^ {0,2}[^\s#]/.test(line)) break;
+      if (/^ {4}[^\s#]/.test(line)) inSteps = /^ {4}steps\s*:\s*$/.test(line);
+      if (!inSteps) continue;
+      const item = /^ {6}- ([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+      const key = /^ {8}([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+      if (item) steps.push(new Map([[item[1], item[2].trim()]]));
+      else if (/^ {6}-/.test(line)) steps.push(new Map([['(unread)', line.trim()]]));
+      else if (key && steps.length) steps.at(-1).set(key[1], key[2].trim());
+    }
+    return steps;
+  }
+
+  it('check runs check:all and build, and no step can turn a failure green', () => {
+    const ci = readFileSync(join(WORKFLOWS, 'ci.yml'), 'utf8');
+    const steps = readSteps(ci, 'check');
+    const runs = steps.map((step) => step.get('run'));
+    // Exactly these commands: `pnpm check:all || true` would pass on a failure.
+    assert.ok(runs.includes('pnpm check:all'), 'a step runs pnpm check:all');
+    assert.ok(runs.includes('pnpm build'), 'a step runs pnpm build');
+    for (const step of steps) {
+      assert.ok(!step.has('(unread)'), `a step this test cannot read: ${step.get('(unread)')}`);
+      // A step-level if: skips the step, continue-on-error lets the job pass its failure.
+      assert.ok(!step.has('if'), `a step with if: (${[...step.keys()]})`);
+      assert.ok(!step.has('continue-on-error'), `a step with continue-on-error (${[...step.keys()]})`);
+    }
+    const keys = readJobs(ci).get('check').map(({ key }) => key);
+    assert.ok(!keys.includes('continue-on-error'), 'job-level continue-on-error');
+  });
+
+  it('workflow files use no YAML anchors, aliases or merge keys, which readJobs cannot see', () => {
+    // `<<: *base` could carry a job-level if: or name: past every test above.
+    for (const file of workflowFiles()) {
+      readFileSync(join(WORKFLOWS, file), 'utf8')
+        .split('\n')
+        .forEach((raw, i) => {
+          const line = raw.replace(/(^|\s)#.*$/, '');
+          assert.ok(!/(^|[\s{,])<<\s*:/.test(line), `${file}:${i + 1}: a merge key`);
+          assert.ok(!/(^|[:\-[{,])\s*[&*][A-Za-z0-9_.-]/.test(line), `${file}:${i + 1}: an anchor or alias`);
+        });
+    }
+  });
+
   it('only ci.yml has a job check, and no other job takes either name', () => {
     const files = workflowFiles();
     assert.ok(files.includes('ci.yml'));

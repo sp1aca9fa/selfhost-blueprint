@@ -240,8 +240,10 @@ What keeps this true: `ops/process-check.test.mjs` asserts the job id in `proces
 in `ci-status.sh`, and that the job sets no `name:` (it would rename the check run). The gate's own
 tests (`ops/ci-status.test.mjs` in the templates; in a project they belong in the normal suite, so
 they run in the job the server waits on) read every workflow file: only `ci.yml` has a job `check`,
-only `process.yml` a job `process-check`, no other job is named either, and `check` sets no job-level
-`name:` or `strategy:`. A step's `name:` is fine.
+only `process.yml` a job `process-check`, no other job is named either, neither job sets a job-level
+`name:` or `strategy:`, `check` runs `pnpm check:all` and `pnpm build` with no step-level `if:` and
+no `continue-on-error`, and no workflow uses YAML anchors, aliases or merge keys (the tests read
+jobs by indent, so `<<: *base` could carry an `if:` past them). A step's `name:` is fine.
 
 ### Adding it to a project
 
