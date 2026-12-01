@@ -70,6 +70,13 @@ const CASES = [
   ['container changes type', (s) => { s.sandbox = []; }, 1, 'unknown sandbox changed'],
   ['non-string entry', (s) => P(s).deny.push(5), 1, 'unknown permissions.deny added 5'],
   ...['Bash(rm:*', 'Bash(rm:*)\n', 'Fetch(x)', 'Bash(()', 'Bash()', ' Read(x)'].map((r) => [`malformed rule ${JSON.stringify(r)}`, (s) => P(s).deny.push(r), 1, `unknown permissions.deny added ${JSON.stringify(r)}`]),
+  // G40 Q2: a deny or ask naming a review tool or the rules it reads is unknown, any case.
+  ...['Read(./CLAUDE.md)', 'Read(**/agents/**)', 'Edit(docs/agents.md)', 'Read(~/.claude/commands/**)', 'Bash(node tools/drill.mjs:*)',
+    'Read(private/global-actions.md)', 'Write(.agent-runs/**)', 'Bash(node templates/ops/process-check.mjs:*)', 'Read(./Claude.MD)', 'Read(claude/**)']
+    .map((r) => [`G40 Q2 review-tool deny ${JSON.stringify(r)}`, (s) => P(s).deny.push(r), 1, `unknown permissions.deny added ${JSON.stringify(r)}`]),
+  ['G40 Q2 review-tool ask', (s) => P(s).ask.push('Read(./CLAUDE.local.md)'), 1, 'unknown permissions.ask added "Read(./CLAUDE.local.md)"', ASK],
+  ['G40 Q2 a plain deny beside one still tightens', (s) => { P(s).deny.push('Bash(curl:*)', 'Read(tools/**)'); }, 1, 'tightens permissions.deny added "Bash(curl:*)"'],
+  ['G40 Q2 counts only the review-tool line', (s) => { P(s).deny.push('Bash(curl:*)', 'Read(tools/**)'); }, 1, 'settings-tighten: not tighten-only, 1 lines'],
   ['order and duplicates ignored', (s) => { P(s).deny.reverse(); P(s).deny.push(P(s).deny[0]); }, 0, 'settings-tighten: no setting changed'],
   ['mixed counts only the bad lines', (s) => { P(s).deny.push('Bash(curl:*)'); P(s).allow = ['Bash(curl:*)']; }, 1, 'settings-tighten: not tighten-only, 1 lines'],
 ];

@@ -14,6 +14,7 @@
 // - Booleans are type-strict: only an explicit move to the tight value tightens ("true" or 1 never),
 //   and a non-boolean old value makes any change unknown (the old file may have been skipped).
 // - An added deny or ask entry must match RULE, an added deniedDomains entry DOMAIN; else unknown.
+// - An added deny or ask entry naming a review tool or the rules it reads is unknown (REVIEWED).
 // - The script never judges patterns: a narrower allow-side entry is still an added entry (exit 1).
 // - A key not in the table, at any depth, is unknown when it changes and ignored when it does not.
 // - Paths are arrays, so a key holding a dot ("permissions.deny") never matches a row; such a key
@@ -28,6 +29,14 @@ import { fileURLToPath } from 'node:url';
 // The forms the template and W52 use. The edge characters exclude parens, so "Bash(()" is unknown.
 const RULE = /^(Bash|Read|Edit|Write)\([^\s()](?:[^()\n\r\t]*[^\s()])?\)$/;
 const DOMAIN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/;
+// G40 Q2 (the owner: yes, G43 B, 2026-12-02): a deny or ask aimed at the review tools ("do not
+// read the rules file") could switch a check off quietly, so it needs the owner's review. A closed
+// list, matched anywhere in the entry, any case: the agents and commands folders, docs/agents.md
+// and .agent-runs (agent), tools/, CLAUDE.md and every .claude or claude/ folder, the actions
+// files, the process check. Known limit: a pattern reaching them without naming them
+// (Read(**/*.md)) still tightens.
+const REVIEWED = ['agent', 'command', 'tool', 'claude', 'action', 'process-check'];
+const reviewed = (e) => REVIEWED.some((w) => e.toLowerCase().includes(w));
 const key = (p) => JSON.stringify(p);
 
 // add: an added entry tightens when it matches the grammar; a removed one loosens.
@@ -70,7 +79,7 @@ function judge(row, o, n, path, out) {
   const ns = new Map((n ?? []).map((e) => [canon(e), e]));
   for (const [k, e] of ns) {
     if (os.has(k)) continue;
-    const kind = typeof e !== 'string' ? 'unknown' : row.add ? (row.add.test(e) ? 'tightens' : 'unknown') : 'loosens';
+    const kind = typeof e !== 'string' ? 'unknown' : row.add ? (row.add.test(e) && !(row.add === RULE && reviewed(e)) ? 'tightens' : 'unknown') : 'loosens';
     put(kind, 'added', k);
   }
   for (const [k, e] of os) if (!ns.has(k)) put(typeof e !== 'string' ? 'unknown' : row.add ? 'loosens' : 'tightens', 'removed', k);

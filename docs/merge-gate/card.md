@@ -17,6 +17,7 @@ text or the author's reasoning. A change that cannot be reduced to one plain que
    (G33 itself: the undo in `claude/README.md`), the first install again, or "nothing on a machine">
 
 Minimum kind: a domain, MCP server, `env`, credential path, hook or code run outside the sandbox is 3
-(4 until A41 and W52 are done); deploy, server, backups and accounts are 4; an added deny stays 2.
+(4 until A41 and W52 are done); deploy, server, backups and accounts are 4; an added deny stays 2
+(the script flags one naming a review tool or the rules it reads `unknown`, G40 Q2).
 
 Which kinds need no card is the owner's standing answer, recorded here when given: none yet.
