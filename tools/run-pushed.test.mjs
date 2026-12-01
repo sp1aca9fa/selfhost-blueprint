@@ -11,9 +11,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -138,6 +140,14 @@ function world({ files = BASE, wrapper = PATCHED, checkout = true } = {}) {
   return w;
 }
 const marker = (w, name) => join(w.root, `marker-${name}`);
+const present = (p) => {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
 const markerScript = (w, name) => `#!/bin/sh\ntouch ${marker(w, name)}\nexit 1\n`;
 
 describe('run-pushed (wrapper)', () => {
@@ -354,6 +364,10 @@ describe('run-pushed (wrapper)', () => {
     assert.equal(r2.status, 6, r2.out);
     assert.match(r2.stderr, /ops\/data.sql on main/);
     assert.doesNotMatch(r2.out, /PUSHED/);
+    // status says refused even when an earlier file of the entry differs in the checkout.
+    writeTree(u.co, { 'ops/hello.sh': 'echo EDITED\n' });
+    const s = u.run(['p1', 'status']);
+    assert.match(s.stdout, /^run-pushed: entry hello: refused \(ops\/data.sql is a link, a folder or missing on main\)$/m);
   });
 
   it('T9 runs no git hook in the clone', () => {
@@ -438,6 +452,7 @@ describe('run-pushed (wrapper)', () => {
   it('T13 parses the table strictly, never as shell (exit 6)', () => {
     for (const [table, why] of [
       [conf('run hello ops/hello.sh', `run bad ops/hello.sh $(touch\${IFS}MARK)`), 'bad argument'],
+      [conf('run hello ops/hello.sh', 'run bad ops/hello.sh -oProxyCommand=touch'), 'bad argument'],
       [conf('run hello ops/hello.sh', 'run bad ops/hello.sh `touch MARK`'), 'bad argument'],
       [conf('run hello ../x/hello.sh'), 'bad path'],
       [conf('run hello /etc/passwd'), 'bad path'],
@@ -466,24 +481,58 @@ describe('run-pushed (wrapper)', () => {
     assert.match(r2.stderr, /no ops\/run-pushed.conf on main/);
   });
 
-  it('T14 links the checkout\'s .env only for env entries, and only a plain file', () => {
+  it('T14 links only the env file O1 recorded, only for env entries, and only a plain file', () => {
     const files = {
       'ops/run-pushed.conf': conf('run withenv ops/show.sh', 'env withenv', 'run noenv ops/show.sh'),
       'ops/show.sh': 'if [ -e .env ]; then echo "ENV: $(cat .env)"; else echo NOENV; fi\n',
     };
+    // None recorded (a 3-field line): the env entry refuses before anything runs, nothing is linked.
     const w = world({ files });
     writeFileSync(join(w.co, '.env'), 'SECRET=1\n');
+    const r0 = w.run(['p1', 'withenv']);
+    assert.equal(r0.status, 6, r0.out);
+    assert.match(r0.stderr, /entry withenv reads an env file but the install recorded none \(rerun O1 with --env\); nothing ran/);
+    assert.doesNotMatch(r0.out, /ENV|SECRET/);
+    assert.equal(present(join(w.clone, '.env')), false);
+    const s0 = w.run(['p1', 'status']);
+    assert.equal(s0.status, 0, s0.out);
+    assert.match(s0.stdout, /^run-pushed: entry withenv: refused \(env: no --env file recorded; rerun O1 with --env\)$/m);
+    assert.match(s0.stdout, /^run-pushed: entry noenv: same$/m);
+    assert.doesNotMatch(s0.stdout, /env file:/);
+    assert.match(w.run(['p1', 'noenv']).stdout, /NOENV/);
+    // Recorded (a 4th field): exactly that file is linked, not the checkout's .env.
+    const envf = join(w.co, 'config/run.env');
+    mkdirSync(dirname(envf));
+    writeFileSync(envf, 'RECORDED=1\n');
+    w.setConf(`p1 file://${w.bare} ${w.co} ${envf}\n`);
     const r = w.run(['p1', 'withenv']);
     assert.equal(r.status, 0, r.out);
-    assert.match(r.stdout, /ENV: SECRET=1/);
+    assert.match(r.stdout, /ENV: RECORDED=1/);
+    assert.doesNotMatch(r.out, /SECRET/);
+    assert.equal(readlinkSync(join(w.clone, '.env')), envf);
+    assert.ok(w.run(['p1', 'status']).stdout.includes(`\nrun-pushed: env file: ${envf}\n`));
     const r2 = w.run(['p1', 'noenv']);
     assert.match(r2.stdout, /NOENV/);
+    // A recorded file outside the checkout, with .., or a fifth field: exit 6, nothing runs.
+    for (const [line, why] of [
+      [`${join(w.root, 'other.env')}`, /env file is not a plain path in its checkout/],
+      [`${w.co}/../other.env`, /env file is not a plain path in its checkout/],
+      [`${envf} extra`, /bad or second line for p1/],
+    ]) {
+      w.setConf(`p1 file://${w.bare} ${w.co} ${line}\n`);
+      const rb = w.run(['p1', 'noenv']);
+      assert.equal(rb.status, 6, `${line}: ${rb.out}`);
+      assert.match(rb.stderr, why);
+      assert.doesNotMatch(rb.out, /NOENV/);
+    }
+    // A link at the recorded path is never linked.
     const l = world({ files });
     writeFileSync(join(l.root, 'other'), 'LINKED=1\n');
     symlinkSync(join(l.root, 'other'), join(l.co, '.env'));
+    l.setConf(`p1 file://${l.bare} ${l.co} ${join(l.co, '.env')}\n`);
     const r3 = l.run(['p1', 'withenv']);
     assert.equal(r3.status, 0, r3.out);
-    assert.match(r3.stdout, /run-pushed: warning: no .env in the checkout/);
+    assert.match(r3.stdout, /run-pushed: warning: no env file at /);
     assert.match(r3.stdout, /NOENV/);
     assert.doesNotMatch(r3.out, /LINKED/);
   });
@@ -546,6 +595,8 @@ describe('run-pushed (wrapper)', () => {
     assert.equal(existsSync(join(scratch, 'never')), false);
     assert.doesNotMatch(r.out, /PUSHED|PLANTED/);
     assert.match(w.readLog(), /^\S+ status$/m);
+    // The first record is the baseline: nothing is new or changed yet.
+    assert.doesNotMatch(r.stdout, /changed on main|new on main|changed since last run/);
     writeFileSync(join(w.area, 'probe'), '');
     const sha2 = w.push({ 'ops/data.sql': 'select 2;\n' });
     const r2 = w.run(['p1', 'status']);
@@ -557,13 +608,38 @@ describe('run-pushed (wrapper)', () => {
     assert.match(r2.stdout, change);
     assert.match(w.readLog(), change);
     assert.ok(sha2);
+    const listed = (out) =>
+      [...out.matchAll(/^run-pushed: changed on main \d{4}-\d\d-\d\d \d\d:\d\d: (\S+) [0-9a-f]{7}$/gm)].map((m) => m[1]);
+    assert.deepEqual(listed(r2.stdout), ['ops/data.sql']);
+    // An entry's log shows its last 20 lines, the wrapper's own log its last 3.
     mkdirSync(join(w.area, 'state/p1/app'), { recursive: true });
-    writeFileSync(join(w.area, 'state/p1/app/copy.log'), 'one\ntwo\nthree\nfour\n');
+    writeFileSync(join(w.area, 'state/p1/app/copy.log'), Array.from({ length: 25 }, (_, i) => `line${i + 1}`).join('\n') + '\n');
     const r3 = w.run(['p1', 'status']);
-    assert.match(r3.stdout, /^run-pushed: log app\/copy.log \| two$/m);
-    assert.match(r3.stdout, /^run-pushed: log app\/copy.log \| four$/m);
-    assert.doesNotMatch(r3.stdout, /copy.log \| one/);
+    const tail = r3.stdout.match(/^run-pushed: log app\/copy.log \| .*$/gm);
+    assert.deepEqual(tail, Array.from({ length: 20 }, (_, i) => `run-pushed: log app/copy.log | line${i + 6}`));
+    assert.equal(r3.stdout.match(/^run-pushed: log p1.log \| /gm).length, 3);
     assert.doesNotMatch(r3.stdout, /^run-pushed: changed since last run/m);
+    assert.deepEqual(listed(r3.stdout), ['ops/data.sql']);
+    // The table switches an entry to a new script: the table changed and the script is new on main,
+    // and both stay listed after a run and two more status calls, until 7 days have passed.
+    w.push({
+      'ops/run-pushed.conf': conf('run hello ops/hello.sh', 'run touch ops/other.sh', 'uses touch ops/data.sql'),
+      'ops/other.sh': 'true\n',
+    });
+    const r4 = w.run(['p1', 'status']);
+    assert.match(r4.stdout, /^run-pushed: new on main ops\/other.sh [0-9a-f]{7}$/m);
+    assert.match(r4.stdout, /^run-pushed: changed since last run ops\/run-pushed.conf [0-9a-f]{7} -> [0-9a-f]{7}$/m);
+    const all = ['ops/data.sql', 'ops/other.sh', 'ops/run-pushed.conf'];
+    assert.deepEqual(listed(r4.stdout), all);
+    assert.equal(w.run(['p1', 'hello', '--main']).status, 0);
+    w.run(['p1', 'status']);
+    const r5 = w.run(['p1', 'status']);
+    assert.doesNotMatch(r5.stdout, /changed since last run|new on main/);
+    assert.deepEqual(listed(r5.stdout), all);
+    const blobs = join(w.area, 'log/p1.blobs');
+    const eightDays = Math.floor(Date.now() / 1000) - 8 * 86400;
+    writeFileSync(blobs, readFileSync(blobs, 'utf8').replace(/ \d+$/gm, ` ${eightDays}`));
+    assert.deepEqual(listed(w.run(['p1', 'status']).stdout), []);
   });
 
   it('T18 a force-pushed main runs the new tip', () => {

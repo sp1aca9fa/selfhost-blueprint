@@ -153,9 +153,10 @@ run-pushed, the blueprint's wrapper, installed by the owner as
 
 The table, `ops/run-pushed.conf` (template: `templates/ops/run-pushed.conf`):
 `run <name> <script> [args...]` (bash runs main's copy with these arguments), `uses <name> <file>...`
-(files the script reads, compared like the script), `env <name>` (the checkout's `.env` is linked
-into the run; only when needed). The name `status` is reserved; an unfilled `<<...>>` placeholder
-fails the argument check, so an unfinished table refuses.
+(files the script reads, compared like the script), `env <name>` (the env file O1 recorded with
+`--env` is linked into the run as `.env`; with none recorded the entry refuses; only when needed).
+The name `status` is reserved. An argument never starts with `-`, and an unfilled `<<...>>`
+placeholder fails the argument check, so an unfinished table refuses.
 
 Rules for an entry (the reviewer checks them on every change to the table or an entry's files):
 - bash and system tools only: no Windows programs (`.exe`, `cmd`, `powershell`), checked by grep;
@@ -171,17 +172,24 @@ Rules for an entry (the reviewer checks them on every change to the table or an 
 
 From a session: run exactly `<home>/.local/share/run-pushed/run-pushed.sh <project> <entry>`, the
 absolute path as the user settings hold it, alone in its command (no `cd`, pipe, redirect or second
-command): anything else runs sandboxed, and the wrapper refuses there because it cannot write the
-area. `<project> status` comes first. It prints main's commit and fetch time, `area: ok`, the last
-log lines, and for each entry `entry <name>: same`, or `differs`, `cannot read` or `refused` with
-the file, then `files <name>:` with its files, and `not in settings: rerun O1` when the user
-settings lack the entry. `changed since last run` in the output or the log means an entry's file
-changed on main. A changed entry is tested sandboxed, committed and pushed by the owner, then run.
+command): anything else runs sandboxed, where the wrapper cannot even be read (O1's read protection
+of the area gives a permission error); if that protection ever lapses, the wrapper still refuses, as
+it cannot write the area. `<project> status` comes first. It prints:
+- main's commit and fetch time, `area: ok`, and `env file: <path>` when O1 recorded one;
+- the last 3 lines of the wrapper's log and the last 20 of each entry log (the `*.log` files in the
+  entry's state folder; sessions can read an entry's log only here);
+- `changed on main <date time>: <file> <blob>` for each change to the table or an entry's file first
+  seen in the last 7 days (the first call also prints `new on main` or `changed since last run`
+  once, and logs it);
+- for each entry `entry <name>: same`, or `differs`, `cannot read` or `refused` with the reason,
+  then `files <name>:` with its files, and `not in settings: rerun O1` when the user settings lack
+  the entry.
+A changed entry is tested sandboxed, committed and pushed by the owner, then run.
 
 Wrapper exit codes: the entry's own, or 2 usage (or not called by its absolute path), 3 a file
 differs from main or cannot be compared, 4 no main fetched yet, 5 the area is not owner-only or not
-writable (a sandboxed call), 6 a bad URL, table or entry, 8 another run of the project held the lock
-for 15 minutes.
+writable (a sandboxed call), 6 a bad URL, table or entry (or an `env` entry with no env file
+recorded), 8 another run of the project held the lock for 15 minutes.
 
 Install (the owner, in a WSL terminal, from a fresh clone of the blueprint's main, with every Claude
 session closed; `<<GITHUB>>` is the GitHub account holding the repos):
@@ -189,25 +197,33 @@ session closed; `<<GITHUB>>` is the GitHub account holding the repos):
 cd ~ && d=$(mktemp -d) && git clone -q --depth 1 https://github.com/<<GITHUB>>/selfhost-blueprint "$d/bp" && bash "$d/bp/tools/run-pushed-install.sh" --project <<APP>> https://github.com/<<GITHUB>>/<<APP>> ~/code/<<GROUP>>/<<APP>> --env ~/code/<<GROUP>>/<<APP>>/.env; rm -rf "$d"
 ```
 - O1 (above; `--project` repeats per project, `--env` only for a project with an `env` entry):
-  installs the wrapper, adds the projects, and adds to `~/.claude/settings.json` what is missing:
-  the area's read and write protections, each project's exact `status` command (as an exclusion and
-  an allow rule), the entries already on main, and the write protection of each `--env` file. Rerun
-  it when `tools/run-pushed.sh` changes on the blueprint's main (no self-update).
+  installs the wrapper, adds the projects (an `--env` file is recorded as the project's env file,
+  one per project), and adds to `~/.claude/settings.json` what is missing: the area's read and
+  write protections, each project's exact `status` command (as an exclusion and an allow rule), the
+  entries already on main, and the write protection of each `--env` file. Rerun it when
+  `tools/run-pushed.sh` changes on the blueprint's main (no self-update).
 - O4, once per project after its table is on main: the same line with `--task <<APP>>` in place of
   the `--project` arguments. It points the Windows task `<<APP>>-backup-copy` at
   `conhost.exe --headless wsl.exe -d <distro> --exec <wrapper> <<APP>> copy-backups --main`, reads
   the action back, and only on an exact match adds the entries and lifts the write protection of
   the `copy-backups` entry's files and `~/.local/state/<<APP>>`. It prints the previous action; on
-  `read back: differs` nothing was lifted.
-- Undo: the same line with `--uninstall` in place of the arguments. It re-adds what O4 lifted,
-  restores and checks each task's previous action (stopping there on a difference), then removes
-  exactly the entries it added and deletes the area.
+  `read back: differs` nothing was lifted. It changes nothing (exit 6) unless `status` shows the
+  entry as `same`, `differs` or `cannot read` (not missing or `refused`).
+- Undo: the same line with `--uninstall` in place of the arguments. It re-adds what O4 lifted.
+  A previous action ran the checkout's script, which sessions could edit after O4, so it comes back
+  only while `status` says `entry copy-backups: same` and `~/.local/state/<<APP>>` holds no link;
+  otherwise the task is removed and the output says `removing instead of restoring (<reason>); its
+  previous action was: <action>`. Each task is checked (stopping there on a difference). Then it
+  removes the entries it added for the area and the commands, keeps each `--env` file's write
+  protection (`kept ...`), and deletes the area.
 - Every run that changes the settings keeps a dated backup next to them
   (`settings.json.before-run-pushed-<date>`) and records the change in the area's
-  `settings-manifest.json`. A path written as `~/x` and as its absolute form count as the same entry.
+  `settings-manifest.json`. In the sandbox lists (`denyRead`, `denyWrite`) `~/x` and
+  `/home/<user>/x` are the same entry; in `Read`/`Edit`/`Write` rules `~/x` equals
+  `//home/<user>/x`, and a single-slash `/x` (relative to the settings folder) equals neither.
 - Install exit codes: 0 done or nothing to do, 1 the settings cannot be read or written or a Windows
-  call failed, 2 usage or a bad argument, 6 the entry `copy-backups` is not on main, 7 a Windows task
-  did not read back as set (nothing else changed).
+  call failed, 2 usage or a bad argument, 6 the entry `copy-backups` is missing or refused on main,
+  7 a Windows task did not read back as set (nothing else changed).
 
 Limits: the exact entries hold only while Claude Code matches the whole command text, so any added
 word, operator or newline makes a call fall back to the sandbox; the repos must stay public for

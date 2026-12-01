@@ -38,7 +38,8 @@ URL_RE='^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'
 PROTOCOLS=(-c protocol.allow=never -c protocol.https.allow=always)
 NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
 PATH_RE='^[A-Za-z0-9._/-]+$'
-ARG_RE='^[A-Za-z0-9._,:=@+/-]+$'
+# A table argument never starts with '-': a script that hands it on (ssh, curl) cannot take it as an option.
+ARG_RE='^[A-Za-z0-9._,:=@+/][A-Za-z0-9._,:=@+/-]*$'
 CO_RE='^/[A-Za-z0-9._/-]+$'
 
 usage() {
@@ -89,21 +90,24 @@ if [ ! -w "$AREA" ] || [ ! -w "$AREA/locks" ] || [ ! -w "$AREA/log" ] || [ ! -w 
   exit 5
 fi
 
-# The project's line in projects.conf (written only by the install): name url checkout.
+# The project's line in projects.conf (written only by the install): name url checkout [envfile].
+# The env file is the one O1's --env write-protected; only it is ever linked into a run.
 URL=
 CO=
+ENVF=
 while IFS= read -r line || [ -n "$line" ]; do
   case $line in '' | '#'*) continue ;; esac
   set -f
   f=($line)
   set +f
   [ ${#f[@]} -gt 0 ] && [ "${f[0]}" = "$P" ] || continue
-  if [ ${#f[@]} -ne 3 ] || [ -n "$URL" ]; then
+  if [ ${#f[@]} -lt 3 ] || [ ${#f[@]} -gt 4 ] || [ -n "$URL" ]; then
     echo "run-pushed: projects.conf has a bad or second line for $P; nothing ran" >&2
     exit 6
   fi
   URL=${f[1]}
   CO=${f[2]}
+  ENVF=${f[3]:-}
 done <"$AREA/projects.conf"
 [ -n "$URL" ] || { echo "run-pushed: no project $P in projects.conf; nothing ran" >&2; exit 6; }
 if ! [[ $URL =~ $URL_RE ]] || [[ $URL == *..* ]]; then
@@ -112,6 +116,10 @@ if ! [[ $URL =~ $URL_RE ]] || [[ $URL == *..* ]]; then
 fi
 if ! [[ $CO =~ $CO_RE ]] || [[ $CO == *..* ]]; then
   echo "run-pushed: $P's checkout path is not a plain absolute path: $CO; nothing ran" >&2
+  exit 6
+fi
+if [ -n "$ENVF" ] && { ! [[ $ENVF =~ $CO_RE ]] || [[ $ENVF == *..* ]] || [[ $ENVF != "$CO"/* ]]; }; then
+  echo "run-pushed: $P's env file is not a plain path in its checkout: $ENVF; nothing ran" >&2
   exit 6
 fi
 
@@ -205,17 +213,20 @@ if [ "$E" = status ]; then
   done
   shopt -u dotglob nullglob
   if [ ${#odd[@]} -eq 0 ]; then echo "run-pushed: area: ok"; else echo "run-pushed: area: unexpected ${odd[*]}"; fi
+  [ -z "$ENVF" ] || echo "run-pushed: env file: $ENVF"
+  # tail_of <name> <file> <lines>: the wrapper's own log shows 3 lines, an entry's logs 20 (sessions
+  # read an entry's log only here: the area is closed to them).
   tail_of() {
     [ -f "$2" ] && [ ! -L "$2" ] || return 0
     local l
     while IFS= read -r l; do
       echo "run-pushed: log $1 | ${l//[$'\001'-$'\037'$'\177']/?}"
-    done < <(tail -n 3 -- "$2")
+    done < <(tail -n "$3" -- "$2")
   }
-  tail_of "$P.log" "$LOG"
+  tail_of "$P.log" "$LOG" 3
   if [ -d "$AREA/state/$P" ] && [ ! -L "$AREA/state/$P" ]; then
     while IFS= read -r -d '' f; do
-      tail_of "${f#"$AREA/state/$P/"}" "$f"
+      tail_of "${f#"$AREA/state/$P/"}" "$f" 20
     done < <(find "$AREA/state/$P" -type f -name '*.log' -print0 2>/dev/null | sort -z)
   fi
   log "status"
@@ -275,12 +286,22 @@ files_of() {
   set +f
 }
 
-# Each file's blob on main, against the last call's record: a change is printed and logged once.
+# The table's and each entry file's blob on main, against the record: lines <path> <blob> <when
+# first seen, epoch seconds>. A changed blob or a path new to a non-empty record is printed and logged
+# once here, and every status lists it for 7 days (a session that saw the one-time line cannot hide
+# it). The first record ever holds 0 as the time: it is the baseline, never shown as a change.
 BLOBS=$AREA/log/$P.blobs
-declare -A OLD=() NEW=()
+NOW=$(date +%s)
+declare -A OLD=() SEEN=() NEW=()
 if [ -f "$BLOBS" ] && [ ! -L "$BLOBS" ]; then
-  while read -r p b; do [ -z "$p" ] || OLD[$p]=$b; done <"$BLOBS"
+  while read -r p b t; do
+    [ -n "$p" ] || continue
+    OLD[$p]=$b
+    if [[ ${t:-} =~ ^[0-9]{1,12}$ ]]; then SEEN[$p]=$t; else SEEN[$p]=0; fi
+  done <"$BLOBS"
 fi
+HAD=${#OLD[@]}
+NEW[ops/run-pushed.conf]=$("${G[@]}" rev-parse -q --verify "$SHA:ops/run-pushed.conf")
 for x in "${NAMES[@]}"; do
   while IFS= read -r p; do
     b=$("${G[@]}" rev-parse -q --verify "$SHA:$p" 2>/dev/null) || continue
@@ -288,29 +309,51 @@ for x in "${NAMES[@]}"; do
   done < <(files_of "$x")
 done
 for p in "${!NEW[@]}"; do
-  if [ -n "${OLD[$p]:-}" ] && [ "${OLD[$p]}" != "${NEW[$p]}" ]; then
+  if [ -z "${OLD[$p]:-}" ]; then
+    if [ "$HAD" -gt 0 ]; then
+      say "new on main $p ${NEW[$p]:0:7}"
+      SEEN[$p]=$NOW
+    else
+      SEEN[$p]=0
+    fi
+  elif [ "${OLD[$p]}" != "${NEW[$p]}" ]; then
     say "changed since last run $p ${OLD[$p]:0:7} -> ${NEW[$p]:0:7}"
+    SEEN[$p]=$NOW
   fi
   OLD[$p]=${NEW[$p]}
 done
-for p in "${!OLD[@]}"; do printf '%s %s\n' "$p" "${OLD[$p]}"; done >"$BLOBS.tmp"
+for p in "${!OLD[@]}"; do printf '%s %s %s\n' "$p" "${OLD[$p]}" "${SEEN[$p]:-0}"; done >"$BLOBS.tmp"
 mv -f -- "$BLOBS.tmp" "$BLOBS"
 
 if [ "$E" = status ]; then
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    t=${SEEN[$p]:-0}
+    if [ "$t" -gt 0 ] && [ $((NOW - t)) -lt $((7 * 86400)) ]; then
+      echo "run-pushed: changed on main $(date -d "@$t" '+%F %R'): $p ${OLD[$p]:0:7}"
+    fi
+  done < <(printf '%s\n' "${!OLD[@]}" | sort)
   case $AREA in
     */.local/share/run-pushed) SETTINGS=${AREA%/.local/share/run-pushed}/.claude/settings.json ;;
     *) SETTINGS= ;;
   esac
   for x in "${NAMES[@]}"; do
     state=same
-    while IFS= read -r p; do
-      if ! blob_ok "$p"; then
-        state="refused ($p is a link, a folder or missing on main)"
-        break
-      fi
-      r=$(compare "$p")
-      [ "$r" = same ] || { state="$r ($p)"; break; }
-    done < <(files_of "$x")
+    if [ -n "${ENVS[$x]:-}" ] && [ -z "$ENVF" ]; then
+      state="refused (env: no --env file recorded; rerun O1 with --env)"
+    else
+      # As a run: every file is checked on main first (refused wins), then compared.
+      while IFS= read -r p; do
+        if ! blob_ok "$p"; then
+          state="refused ($p is a link, a folder or missing on main)"
+          break
+        fi
+      done < <(files_of "$x")
+      while [ "$state" = same ] && IFS= read -r p; do
+        r=$(compare "$p")
+        [ "$r" = same ] || state="$r ($p)"
+      done < <(files_of "$x")
+    fi
     echo "run-pushed: entry $x: $state"
     echo "run-pushed: files $x: $(files_of "$x" | tr '\n' ' ' | sed 's/ $//')"
     c="$SELF $P $x"
@@ -337,14 +380,16 @@ if [ -z "$MAIN" ]; then
   done < <(files_of "$E")
 fi
 
-# env entries: the checkout's .env, linked (never copied) when it is a plain file, so the real file
-# stays under the sandbox's read mask and the install's write protection.
+# env entries: exactly the env file O1 recorded (and write-protected) with --env, linked (never
+# copied) as the run's .env when it is a plain file, so the real file stays under the sandbox's read
+# mask and the install's write protection. None recorded: the entry refuses.
 if [ -n "${ENVS[$E]:-}" ]; then
+  [ -n "$ENVF" ] || die 6 "entry $E reads an env file but the install recorded none (rerun O1 with --env); nothing ran"
   if [ -e "$CLONE/.env" ] || [ -L "$CLONE/.env" ]; then die 6 "main holds a .env; nothing ran"; fi
-  if [ -f "$CO/.env" ] && [ ! -L "$CO/.env" ]; then
-    ln -s -- "$CO/.env" "$CLONE/.env"
+  if [ -f "$ENVF" ] && [ ! -L "$ENVF" ]; then
+    ln -s -- "$ENVF" "$CLONE/.env"
   else
-    say "warning: no .env in the checkout; alerts that need it are off"
+    say "warning: no env file at $ENVF (missing, a link or not a file); alerts that need it are off"
   fi
 fi
 

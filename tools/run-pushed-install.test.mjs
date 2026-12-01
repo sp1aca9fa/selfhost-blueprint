@@ -17,6 +17,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -48,6 +49,7 @@ after(() => {
 // The stub: decodes -EncodedCommand, keeps tasks in STUB_STATE, logs each call with whether the
 // settings still held the run-pushed entries and the area still existed at that moment.
 // STUB_MODE=stuck: every change exits 0 but changes nothing (a register that silently fails).
+// STUB_MODE=nostart: Start-ScheduledTask fails (exit 1); everything else works.
 const STUB = `#!${process.execPath}
 const fs = require('fs');
 const f = process.env.STUB_STATE;
@@ -79,7 +81,10 @@ const action = () => {
 };
 if (script.includes('Unregister-ScheduledTask')) { if (!stuck) delete st.tasks[name]; }
 else if (script.includes('Register-ScheduledTask') || script.includes('Set-ScheduledTask')) { if (!stuck) st.tasks[name] = action(); }
-else if (script.includes('Start-ScheduledTask')) st.started.push(name);
+else if (script.includes('Start-ScheduledTask')) {
+  if (process.env.STUB_MODE === 'nostart') { save(); process.exit(1); }
+  st.started.push(name);
+}
 else if (script.includes('Get-ScheduledTask')) {
   const t = st.tasks[name];
   process.stdout.write(t ? 'ACTIONS=1\\r\\nEXECUTE=' + t.execute + '\\r\\nARGUMENTS=' + t.arguments + '\\r\\n' : 'NONE\\r\\n');
@@ -203,6 +208,10 @@ const ENTRY_CONF = {
   'ops/copy-backups.sh': 'echo copied\n',
   'ops/scrub.sql': 'select 1;\n',
 };
+// The checkout holding the same entry files as main (status: same).
+const checkoutLikeMain = (w) => {
+  for (const [k, v] of Object.entries(ENTRY_CONF)) writeFileSync(join(w.home, 'code/p1', k), v);
+};
 // A68-style write protections on p1's entry files, its state, backups and analysis folders, and .env.
 function plantA68(w) {
   const s = w.settings();
@@ -252,7 +261,10 @@ describe('run-pushed install', () => {
     assert.equal(mode(join(w.area, 'projects.conf')), '400');
     assert.equal(mode(join(w.area, 'settings-manifest.json')), '600');
     assert.equal(readFileSync(join(w.area, 'run-pushed.sh'), 'utf8'), WRAPPER);
-    assert.match(readFileSync(join(w.area, 'projects.conf'), 'utf8'), new RegExp(`^p2 https://github.com/x/p2 ${w.home}/code/p2$`, 'm'));
+    // The --env file is p2's 4th field (the only file the wrapper links into an env entry); p1 has none.
+    const pc = readFileSync(join(w.area, 'projects.conf'), 'utf8');
+    assert.match(pc, new RegExp(`^p2 https://github.com/x/p2 ${w.home}/code/p2 ${w.home}/code/p2/\\.env$`, 'm'));
+    assert.match(pc, new RegExp(`^p1 https://github.com/x/p1 ${w.home}/code/p1$`, 'm'));
     const P = `${w.area}/run-pushed.sh`;
     const want = {
       permissions: {
@@ -331,12 +343,13 @@ describe('run-pushed install', () => {
       [['--project', 'p1', 'https://github.com/x/p1', 'relative/co'], 2, /not a plain absolute path/],
       [['--project', 'p1', 'https://github.com/x/p1', 'CO', '--env', 'CO/.env'], 2, /missing, a link or not a file/],
       [['--project', 'p1', 'https://github.com/x/p1', 'CO', 'extra'], 2, /usage/],
+      [['--project', 'p2', 'https://github.com/x/p2', 'CO2', '--env', 'CO2/.env', '--env', 'CO2/.env'], 2, /a second --env for p2/],
       [['--project', 'p1', 'https://github.com/x/p1', 'CO'], 1, /cannot be read as JSON/, '{"permissions": '],
       [['--project', 'p1', 'https://github.com/x/p1', 'CO'], 1, /unexpected shape/, '{"sandbox": {"excludedCommands": "x"}}'],
     ]) {
       const w = world({ settings });
       const raw = w.raw();
-      const r = w.run(args.map((x) => x.replace('CO', join(w.home, 'code/p1'))));
+      const r = w.run(args.map((x) => x.replace('CO2', join(w.home, 'code/p2')).replace('CO', join(w.home, 'code/p1'))));
       assert.equal(r.status, code, `${args.join(' ')}: ${r.out}`);
       assert.match(r.stderr, why);
       assert.equal(existsSync(w.area), false);
@@ -353,7 +366,7 @@ describe('run-pushed install', () => {
     const raw = w.raw();
     const r0 = w.run(['--task', 'p1'], { ps: true });
     assert.equal(r0.status, 6, r0.out);
-    assert.match(r0.stderr, /no entry copy-backups on p1's main/);
+    assert.match(r0.stderr, /no runnable entry copy-backups on p1's main \(status exit 0\); nothing changed/);
     assert.equal(w.stub().calls.length, 0);
     assert.equal(w.raw(), raw);
 
@@ -403,6 +416,41 @@ describe('run-pushed install', () => {
     assert.deepEqual(JSON.parse(readFileSync(join(w.area, 'settings-manifest.json'), 'utf8')).tasks.p1.previous, old);
   });
 
+  it('T22 --task refuses an entry the wrapper would refuse (exit 6, no Windows call, settings unchanged)', () => {
+    for (const [extra, why] of [
+      ['uses copy-backups ops/missing.sql\n', /entry copy-backups: refused \(ops\/missing\.sql is a link, a folder or missing on main\)/],
+      ['env copy-backups\n', /entry copy-backups: refused \(env: no --env file recorded; rerun O1 with --env\)/],
+    ]) {
+      const w = world();
+      w.o1();
+      w.push({ ...ENTRY_CONF, 'ops/run-pushed.conf': ENTRY_CONF['ops/run-pushed.conf'] + extra });
+      plantA68(w);
+      const raw = w.raw();
+      const backups = w.backups().length;
+      const r = w.run(['--task', 'p1'], { ps: true });
+      assert.equal(r.status, 6, r.out);
+      assert.match(r.stderr, why);
+      assert.match(r.stderr, /no runnable entry copy-backups on p1's main \(status exit 0\); nothing changed/);
+      assert.equal(w.stub().calls.length, 0);
+      assert.equal(w.raw(), raw);
+      assert.equal(w.backups().length, backups);
+    }
+  });
+
+  it('T22 --task: a task that cannot be started says so and never prints task started', () => {
+    const w = world();
+    w.o1();
+    w.push(ENTRY_CONF);
+    plantA68(w);
+    const r = w.run(['--task', 'p1'], { ps: true, env: { STUB_MODE: 'nostart' } });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.stdout, /^read back: matches$/m);
+    assert.doesNotMatch(r.stdout, /task started/);
+    assert.match(r.stderr, /the task is set but could not be started; it runs at the next trigger/);
+    assert.deepEqual(w.stub().started, []);
+    assert.match(r.stdout, /^settings: added 2, lifted /m);
+  });
+
   it('T22 --task: a register that exits 0 but leaves the old action reads back as differs, exit 7, nothing lifted', () => {
     const w = world();
     w.o1();
@@ -446,6 +494,7 @@ describe('run-pushed install', () => {
     const planted = w.settings();
     w.o1();
     w.push(ENTRY_CONF);
+    checkoutLikeMain(w);
     assert.equal(w.run(['--task', 'p1'], { ps: true }).status, 0);
     const s = w.settings();
     s.permissions.allow.push('Bash(ls)');
@@ -466,10 +515,50 @@ describe('run-pushed install', () => {
     assert.equal(check.settingsHadEntries, true);
     assert.equal(check.areaExisted, true);
     assert.equal(existsSync(w.area), false);
+    // The --env file's write protection O1 added stays: the file still holds secrets.
+    assert.match(r.stdout, /^ {2}kept deny: Write\(~\/code\/p2\/\.env\) \(an env file's write protection\)$/m);
     const want = structuredClone(planted);
     want.permissions.allow = ['Bash(ls)'];
+    want.permissions.deny.push('Write(~/code/p2/.env)');
     want.sandbox.excludedCommands = [];
     assert.deepEqual(sorted(w.settings()), sorted(want));
+  });
+
+  it('T24 --uninstall removes the task instead of restoring it over an edited entry script or a linked state file, and says so', () => {
+    for (const [plant, why] of [
+      [(w) => writeFileSync(join(w.home, 'code/p1/ops/copy-backups.sh'), 'echo EDITED\n'), 'entry copy-backups: differs \\(ops/copy-backups\\.sh\\)'],
+      [
+        (w) => {
+          mkdirSync(join(w.home, '.local/state/p1/app'), { recursive: true });
+          symlinkSync(join(w.home, '.bashrc'), join(w.home, '.local/state/p1/app/copy-backups.log'));
+        },
+        'a link in its state folder: [^)]*/\\.local/state/p1/app/copy-backups\\.log',
+      ],
+    ]) {
+      const w = world();
+      plantA68(w);
+      w.o1();
+      w.push(ENTRY_CONF);
+      checkoutLikeMain(w);
+      assert.equal(w.run(['--task', 'p1'], { ps: true }).status, 0);
+      plant(w);
+      const old = OLD_ACTION(w);
+      const r = w.run(['--uninstall'], { ps: true });
+      assert.equal(r.status, 0, r.out);
+      const line = new RegExp(`^task p1-backup-copy: removing instead of restoring \\(${why}\\); its previous action was: `, 'm');
+      assert.match(r.stdout, line);
+      assert.ok(r.stdout.includes(`; its previous action was: ${old.execute} ${old.arguments}\n`), r.stdout);
+      assert.doesNotMatch(r.stdout, /restoring conhost/);
+      assert.equal(w.stub().tasks['p1-backup-copy'], undefined);
+      assert.ok(!w.stub().calls.some((c) => c.script?.includes('Set-ScheduledTask')));
+      assert.match(r.stdout, /^read back: matches$/m);
+      assert.match(r.stdout, /^run-pushed: area deleted$/m);
+      assert.equal(existsSync(w.area), false);
+      assert.equal(existsSync(join(w.home, '.bashrc')), false);
+      const s = w.settings();
+      assert.ok(s.permissions.deny.includes('Write(~/code/p2/.env)'));
+      assert.ok(s.sandbox.filesystem.denyWrite.includes('~/code/p1/ops/copy-backups.sh'));
+    }
   });
 
   it('T24 --uninstall stops (exit 7) with the entries and the area in place when a task does not read back', () => {

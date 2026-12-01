@@ -66,7 +66,7 @@ Result 0 is success; 0xC000013A (3221225786) means the console was closed or WSL
 
 Claude's read-only tools (MCP servers, queries) open the analysis copy read-only, never the live
 database. Its freshness is its file time, which is the newest backup's (the copy log is in
-run-pushed's area, which no session can read; `status` shows the wrapper's last log lines). Sources
+run-pushed's area, which no session can read; `<wrapper> <<APP>> status` shows its last 20 lines). Sources
 marked `noAi` are left out of anything Claude reads.
 
 ## Talking to the server

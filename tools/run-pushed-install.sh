@@ -3,19 +3,23 @@
 # it in a WSL terminal, from a fresh clone of the blueprint's GitHub main, with every Claude session
 # closed. A session cannot run it usefully: the sandbox lets it write neither the area nor ~/.claude.
 #   run-pushed-install.sh --project <name> <url> <checkout> [--env <file>] ...   (O1, repeatable)
-#       installs the wrapper in ~/.local/share/run-pushed (the area), adds the projects, and adds to
+#       installs the wrapper in ~/.local/share/run-pushed (the area), adds the projects (with the
+#       --env file, the only one the wrapper will link into an env entry's run), and adds to
 #       ~/.claude/settings.json what is missing: the area's protections, each project's exact
 #       status and entry commands, and the write protection of each --env file
 #   run-pushed-install.sh --task <project>    (O4) points the Windows task <project>-backup-copy at
 #       the wrapper, checks it, then adds the entry commands and lifts the write protection of the
 #       copy-backups entry's files and ~/.local/state/<project>
-#   run-pushed-install.sh --uninstall         re-adds the write protections --task lifted, restores
-#       each task's previous action and checks it (stops there on a difference), then removes exactly
-#       the settings entries it added and deletes the area
+#   run-pushed-install.sh --uninstall         re-adds the write protections --task lifted, then for
+#       each task restores its previous action only while the checkout's entry files equal main's
+#       and its state folder holds no link (else removes the task and prints the old action), and
+#       checks it (stops there on a difference); then removes the settings entries it added for the
+#       area and the commands (keeping the --env files' write protection) and deletes the area
 # Every run that changes the settings first keeps a dated backup next to them, and records what it
 # changed in the area's settings-manifest.json. Exit codes: 0 done or nothing to do, 1 the settings
 # cannot be read or written, or a Windows call failed, 2 usage or a bad argument, 6 the entry
-# copy-backups is not on main, 7 a Windows task did not read back as set (nothing else changed).
+# copy-backups is missing or refused on main, 7 a Windows task did not read back as set (nothing
+# else changed).
 # This file stays ASCII-only.
 set -euo pipefail
 umask 077
@@ -228,13 +232,19 @@ if (op === 'check') {
   }
   if (r) console.log(`settings: ${r} write protections re-added; backup ${shown(home, save(f, s))}`);
 } else if (op === 'unadd') {
-  // Removes exactly the entries the manifest says were added, nothing else.
+  // Removes exactly the entries the manifest says were added for the area and its commands, nothing
+  // else. An --env file's write protection stays: the file still holds secrets a session must not
+  // redirect, run-pushed or not.
   const [f, mf, home] = a;
   const s = readSettings(f);
   const m = readManifest(mf);
   let n = 0;
   for (const [k, v] of m.added) {
     if (!PLACES[k]) continue;
+    if (!v.includes('/.local/share/run-pushed')) {
+      if (peek(s, k).includes(v)) console.log(`  kept ${k}: ${v} (an env file's write protection)`);
+      continue;
+    }
     const l = peek(s, k);
     const i = l.indexOf(v);
     if (i < 0) continue;
@@ -300,7 +310,7 @@ need_settings() {
 # status_of <project>: the installed wrapper's status (it fetches main); sets STATUS and STATUS_RC.
 status_of() {
   STATUS_RC=0
-  STATUS=$(env -i PATH=/usr/bin:/bin "$AREA/run-pushed.sh" "$1" status 2>&1) || STATUS_RC=$?
+  STATUS=$(env -i PATH=/usr/bin:/bin "$AREA/run-pushed.sh" "$1" status 2>&1 </dev/null) || STATUS_RC=$?
 }
 entries_of() { sed -n 's/^run-pushed: entry \([a-z0-9-]*\): .*/\1/p' <<<"$1" | sort -u; }
 blueprint_sha() {
@@ -334,6 +344,10 @@ case $1 in
           [[ $e =~ $CO_RE ]] && [[ $e != *..* ]] || fail "the env file is not a plain absolute path: $e"
           [ -f "$e" ] && [ ! -L "$e" ] || fail "the env file is missing, a link or not a file: $e (a protection on a missing file is not known to hold)"
           case $e in "$co"/*) ;; *) fail "the env file $e is not in the checkout of ${names[-1]} ($co)" ;; esac
+          i=$((${#lines[@]} - 1))
+          [ "${lines[$i]}" = "${names[-1]} $url $co" ] || fail "a second --env for ${names[-1]}: one env file per project"
+          # The 4th field of the project's line: the only file the wrapper links into an env entry.
+          lines[$i]="${lines[$i]} $e"
           envs+=("$e")
           ;;
         *) usage ;;
@@ -357,7 +371,7 @@ case $1 in
     mv -f -- "$AREA/.run-pushed.sh.tmp" "$AREA/run-pushed.sh"
     # A project named again gets its new line in its old place; new projects go at the end.
     {
-      echo "# run-pushed projects (written by tools/run-pushed-install.sh): name url checkout"
+      echo "# run-pushed projects (written by tools/run-pushed-install.sh): name url checkout [envfile]"
       used=()
       if [ -f "$AREA/projects.conf" ]; then
         while IFS= read -r l; do
@@ -412,17 +426,21 @@ case $1 in
     [[ $P =~ $NAME_RE ]] || fail "bad project name: $P"
     [ -x "$AREA/run-pushed.sh" ] && [ -f "$AREA/projects.conf" ] && [ -f "$MANIFEST" ] ||
       fail "run-pushed is not installed; run O1 (--project) first"
-    CO=$(sed -n "s|^$P [^ ]* \(/[^ ]*\)\$|\1|p" "$AREA/projects.conf")
+    CO=$(sed -n "s|^$P [^ ]* \(/[^ ]*\)\( /[^ ]*\)\{0,1\}\$|\1|p" "$AREA/projects.conf")
     [ -n "$CO" ] || fail "no project $P in $AREA/projects.conf; add it with --project first"
     DISTRO=${WSL_DISTRO_NAME:-}
     [[ $DISTRO =~ $DISTRO_RE ]] || fail "run this from a WSL terminal (WSL_DISTRO_NAME is '${DISTRO}')"
     need_settings
     status_of "$P"
-    grep -q '^run-pushed: entry copy-backups: ' <<<"$STATUS" || {
+    # Only an entry the wrapper would run: same, or differs or cannot read in the checkout (a --main
+    # run ignores the checkout). Missing, or refused (a link, a folder or a missing file on main, an
+    # env entry with no --env file): nothing changes.
+    if [ "$STATUS_RC" != 0 ] ||
+      ! grep -qE '^run-pushed: entry copy-backups: (same|differs \(.*\)|cannot read \(.*\))$' <<<"$STATUS"; then
       printf '%s\n' "$STATUS" >&2
-      echo "run-pushed-install: no entry copy-backups on $P's main (status exit $STATUS_RC); nothing changed" >&2
+      echo "run-pushed-install: no runnable entry copy-backups on $P's main (status exit $STATUS_RC); nothing changed" >&2
       exit 6
-    }
+    fi
     sed -n '1p' <<<"$STATUS"
     files=$(sed -n 's/^run-pushed: files copy-backups: //p' <<<"$STATUS")
     if env -u WSL_INTEROP timeout 30 "$POWERSHELL" -NoProfile -NonInteractive -Command 'Write-Output ok' </dev/null 2>/dev/null | grep -q ok; then
@@ -457,10 +475,11 @@ Register-ScheduledTask -TaskName $(ps_quote "$TASK") -Description $(ps_quote "$P
       exit 7
     fi
     echo "read back: matches"
-    ps "Start-ScheduledTask -TaskName $(ps_quote "$TASK")" >/dev/null || {
+    if ps "Start-ScheduledTask -TaskName $(ps_quote "$TASK")" >/dev/null; then
+      echo "task started"
+    else
       echo "run-pushed-install: the task is set but could not be started; it runs at the next trigger" >&2
-    }
-    echo "task started"
+    fi
 
     {
       for x in $(entries_of "$STATUS"); do
@@ -493,12 +512,36 @@ Register-ScheduledTask -TaskName $(ps_quote "$TASK") -Description $(ps_quote "$P
     tasks=$(js tasks "$MANIFEST")
     # Order: the lifted write protections come back first (only adds protection; the tasks still run
     # the wrapper), then each task's previous action, checked; only then the entries and the area go.
+    # A previous action runs the checkout's script unsandboxed, writing into ~/.local/state/<p>, both
+    # session-writable since --task. It comes back only while the wrapper says the checkout's entry
+    # files equal main's and that folder holds no link; else the task is removed and its old action
+    # printed, for the owner to set again after a look.
     js relift "$SETTINGS" "$MANIFEST" "$HOME"
     done_tasks=
     while IFS=$'\t' read -r p name kind ex args; do
       [ -n "$p" ] || continue
-      if [ "$kind" = none ]; then
-        echo "task $name: removing (there was none before)"
+      why=
+      if [ "$kind" = some ]; then
+        status_of "$p"
+        if [ "$STATUS_RC" != 0 ]; then
+          why="the wrapper's status exited $STATUS_RC"
+        elif ! grep -qx 'run-pushed: entry copy-backups: same' <<<"$STATUS"; then
+          why=$(sed -n 's/^run-pushed: \(entry copy-backups: .*\)$/\1/p' <<<"$STATUS" | head -n 1)
+          [ -n "$why" ] || why="no entry copy-backups on main"
+        else
+          st=$HOME/.local/state/$p
+          if [ -e "$st" ] || [ -L "$st" ]; then
+            lnk=$(find "$st" -type l -print -quit 2>/dev/null) || lnk="$st (it could not be searched)"
+            [ -z "$lnk" ] || why="a link in its state folder: $lnk"
+          fi
+        fi
+      fi
+      if [ "$kind" = none ] || [ -n "$why" ]; then
+        if [ "$kind" = none ]; then
+          echo "task $name: removing (there was none before)"
+        else
+          echo "task $name: removing instead of restoring ($why); its previous action was: $ex${args:+ $args}"
+        fi
         ps "Unregister-ScheduledTask -TaskName $(ps_quote "$name") -Confirm:\$false" || true
         want=none
       else
