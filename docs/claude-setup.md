@@ -135,6 +135,23 @@ with no file change) stays with the rule. A project whose rules name another han
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
 `"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
 
+### Brief first (one-week trial, I38)
+
+`/brief` (`claude/commands/brief.md`) has Claude write a short brief before acting on any request
+that is not a quick lookup: the goal, what the owner is really after, what done looks like, the
+limits, the files that matter and the route, meaning the agent or command that already holds the
+instructions ("challenge this" goes to the challenger with a brief written for it, "wrap up" to
+`/wrap`, a question is answered directly). The reply starts with two lines, "I read this as: ...;
+route: ...", so a misreading shows at once, and Claude asks first only when the answer is needed
+now. A `UserPromptSubmit` hook in `~/.claude/settings.json` (the owner's step; Claude may not edit
+it) adds one fixed line to every prompt: `printf "Unless this is a quick lookup: write the brief and
+pick the route first (command /brief).\n"`, so no file runs. `/sharpen <prompt>` is separate and on
+demand: it returns a rewritten prompt (what a top professional would also do, assumptions marked)
+and does not run it. After a week, measure: did replies start with the brief, which misreadings it
+caught or let through, and the tokens (the hook line, the two lines, the two commands' descriptions
+in every session, about 100 together, agents started that the owner did not ask for). Then keep,
+change or drop it (the owner step has the line that removes the hook).
+
 ## The owner's files (private ops)
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
