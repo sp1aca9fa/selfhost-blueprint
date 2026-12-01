@@ -94,7 +94,7 @@ The strongest automated layer, before anything reaches the owner.
      instead of drills.
    - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
      text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
-     last complete batch blocks landing unless a rerun at the n `drill.mjs compare` printed is not
+     last complete batch blocks landing unless one rerun at the n `drill.mjs compare` printed is not
      below the last complete batch's count; both counts are logged (section 4). A typo is never
      fixed alone: one in a shared agent's text goes to the global actions file's "Waiting for the
      next edit", one in a checklist to that project's to-do list, each with the file and line; the
@@ -196,8 +196,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    over any row. A Claude row's condition in doubt counts as unmet. Unmet: Claude skips that option
    and logs it (1a: the deploy waits for rollback; 2a: wait until the version is 7 days old, or
    another library or its own code; 2b: another service or its own code; 5c: the conservative
-   reading); the owner's only when that condition is itself a category (2b's sending nothing
-   private, 2d's cap, 4a) or no alternative exists (asked as a want: "feature X carries this risk").
+   reading); the owner's only when Claude would still take that option and the unmet condition is
+   itself a category (2b's sending nothing private, 2d's cap, 4a), or no alternative exists (asked
+   as a want: "feature X carries this risk").
    Doubt on 1c, 3a, 4b or 5b goes to the owner.
 
    | Row | Who | When |
@@ -225,8 +226,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release
    within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
    transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
-   advisory skips the 7 days with a `security-reviewer` pass (pnpm `minimumReleaseAgeExclude`),
-   logged. Only the main session adds a dependency.
+   advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
+   `minimumReleaseAgeExclude` naming it); every other version the change adds still waits;
+   `security-reviewer` also diffs that version's published contents against the previous one; logged. Only the main session adds a dependency.
    4a checks, inside the owner's run block: a backup under a unique name, its listing or checksum
    checked; the restore-test date from the ops notes the project's rules name, aborting when none or
    over 30 days old (or the rules' fewer); OK printed. 4a also needs a way back, rehearsed (section
