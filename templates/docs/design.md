@@ -43,12 +43,14 @@ compact sizing of the "Dense" one), chosen on 2026-11-29.
   full 4K window. It reports a desktop page taller than the window, at full HD and on the 4K
   ("scrolls N layout px"); a page not laid out at its full HD width ("not enlarged": wider, so a
   bigger monitor would relay it; "zoomed too far": narrower, zoomed where it should not be);
-  sideways page scroll, console errors and failed requests; and exits 1 on any. A failed font
-  request is only a warning (`WARN` line). Two pages with the same file name refuse; tabs in the
-  URL hash get their own names.
-- The fit check is the builder's gate, not the UX reviewer's (who gets screenshots only): whoever
-  changes a page runs it, saves its output in the run folder, and a `FAIL` counts as a CHECKS
-  failure. Its screenshots are the ones the UX reviewer gets.
+  sideways page scroll, console errors and failed requests (no answer, or HTTP 400 and up); and
+  exits 1 on any. A failed font request is only a warning (`WARN` line). Two pages with the same
+  file name refuse; tabs in the URL hash get their own names.
+- The fit check is the builder's gate, not the UX reviewer's (who gets screenshots only): it is the
+  page crawler named in `docs/agents.md`, so `/build` step 5 runs it on the changed pages
+  (`node scripts/shoot.mjs .agent-runs/<run>/shots <changed pages>`), its output goes in the run
+  folder, and a `FAIL` fails that gate like a CHECKS failure. Its screenshots are the ones the UX
+  reviewer gets.
 - Every changed page gets the looks check in `docs/ux-review.md`.
 - Each app keeps its own words and page tabs in its own docs (the sample's are in the owner's
   private design samples).

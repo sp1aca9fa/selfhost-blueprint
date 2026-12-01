@@ -40,8 +40,9 @@ out (skipped when it is not), so the actions index cannot go stale or grow unnot
 private files (`grep -rn '<<' .` lists them). Remove what the project does not use (the trust
 review, the container files, the jobs units, and `design/` with `docs/design.md` when it has no
 pages). An app with pages moves the four page files of `design/` into its web app's static files
-and the fit check with its tests into `scripts/`, and adds them to CHECKS (`docs/design.md`, "Using
-the base").
+and the fit check with its tests into `scripts/`, adds them to CHECKS (`docs/design.md`, "Using
+the base"), and fills in the "Page crawler" line of `docs/agents.md` with the fit check, so the
+`/build` step-5 gate runs it on every changed page.
 
 ## 3. The agent profile
 

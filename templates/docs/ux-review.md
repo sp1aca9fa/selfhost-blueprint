@@ -14,8 +14,9 @@ user who does not know the math behind it">>.
   1920x940); and one 4K shot to check the page is enlarged, not relaid. The fit check
   (`scripts/shoot.mjs`) takes them.
 - One line per page: what it is for and who opens it.
-- Nothing else: the fit check's verdict is the builder's gate (`docs/design.md`), not the
-  reviewer's; a page that fails it is fixed before it reaches the reviewer.
+- Nothing else: the fit check's verdict is the builder's gate (`docs/design.md`; `/build` step 5
+  runs it as the page crawler named in `docs/agents.md`), not the reviewer's; a page that fails it
+  is fixed before it reaches the reviewer.
 
 ## What to look for
 - Can a first-time user tell what the page is for and what to do next?
