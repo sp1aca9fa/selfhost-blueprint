@@ -10,9 +10,12 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 #
 # A session can write the main checkout, its .git and its claude/install.sh, so this script never runs
 # git there and runs only from a clone the owner made, in the owner's own shell (claude/README.md):
-#   first install, from a fresh clone at <sha> (G33's merge or later):
+#   first install, from a fresh clone at <sha>, main's current head on GitHub; the owner's line checks
+#   that itself (K1), since the copy it runs is <sha>'s own and a branch's copy would skip its checks:
 #     cd ~ && T=$(mktemp -d /tmp/bp.XXXXXX) && git clone --no-checkout <GitHub URL> "$T/bp" &&
-#       git -C "$T/bp" checkout -q --detach <sha> && grep -qF -- --main= "$T/bp/claude/install.sh" &&
+#       git -C "$T/bp" checkout -q --detach <sha> &&
+#       { [ "$(git -C "$T/bp" rev-parse refs/remotes/origin/main)" = <sha> ] || { echo 'that sha is not main on GitHub now'; false; }; } &&
+#       { grep -qF -- --main= "$T/bp/claude/install.sh" || { echo 'that sha predates G33'; false; }; } &&
 #       "$T/bp/claude/install.sh" --main=<main checkout> <sha>
 #   every other mode, as cd ~ && "<main checkout>-base/claude/install.sh":
 #     (nothing)                 re-run: show the links, keep the base, link (also the way back to the
@@ -28,8 +31,9 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 # the merge commit's GitHub page, never from a ref or FETCH_HEAD in the main checkout: a session can
 # grind a planted commit to match any short prefix. The base fetches origin's main from origin's URL
 # (the fresh clone's, on GitHub, kept in the base's own config) with every object re-hashed, and takes
-# <sha> only when it is that commit or an ancestor. Every run that can relink or move ends with the
-# links and the base against origin's main now: exit 0 only at `base: <main checkout>-base: current`.
+# <sha> only when it is that commit or on its first-parent chain. Every run that can relink or move
+# ends with the links and the base against origin's main now: exit 0 only at `base: <main
+# checkout>-base: current`.
 # Only the owner moves the base. Sessions run sandboxed and cannot write the base; never add it to any
 # allowWrite. A real folder, or a link outside this blueprint, at either place is refused and nothing
 # changes. Undo: claude/README.md.
@@ -90,7 +94,7 @@ main() {
   BASE="$MAIN-base" TIP=$pin
   # Origin's main now (C2): the one ref named exactly refs/heads/main (ls-remote's pattern also lists a
   # decoy such as refs/heads/a/refs/heads/main); empty when unreachable, read as unknown, never a guess.
-  origin_main() { local l h r; [ -n "$URL" ] && l=$(g ls-remote -q -- "$URL" refs/heads/main 2>/dev/null) || return 0
+  origin_main() { local l h r; ghurl "$URL" && l=$(g ls-remote -q -- "$URL" refs/heads/main 2>/dev/null) || return 0
     while IFS=$'\t' read -r h r; do
       if [ "$r" = refs/heads/main ] && [[ $h =~ ^[0-9a-f]{40}$ ]]; then echo "$h"; return 0; fi; done <<<"$l"; }
   nofilter() { local f; if f=$(g -C "$1" config --name-only --get-regexp '^filter\.'); then
@@ -103,12 +107,16 @@ main() {
     { echo "install.sh: the base is not read-only: run --check" >&2; r=1; }; exit $((r ? 1 : 0))' EXIT && trap 'exit 1' INT TERM
   guard() { RO=1; }
   # Origin's main, and only it (exact refspec), into the repo $1 as refs/claudebase/main, from origin's
-  # URL as a plain argument: index-pack re-hashes every object it receives. The pin must be that commit
-  # or its ancestor (C2): one only on a branch, a pull request or a fork is never fetched, and is refused.
-  fetch() { g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head -- "$URL" +refs/heads/main:refs/claudebase/main ||
+  # URL (GitHub's only, K3) as a plain argument: index-pack re-hashes every object it receives. The pin
+  # must be that commit or one on its first-parent chain (C2, K2): one only on a branch, a pull request
+  # or a fork is never fetched, and an inner commit of a merged branch (one reverted inside the branch
+  # included) is no state main ever had; both are refused. The list is read whole first: grep -q
+  # closing the pipe early would fail rev-list under pipefail.
+  fetch() { local l; ghurl "$URL" || die "origin is not on GitHub ($(vis "${URL:-none}")): nothing moved"
+    g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head -- "$URL" +refs/heads/main:refs/claudebase/main ||
       die "cannot fetch origin's main into the base: origin not reachable, a damaged object, or the base is not writable here (nothing moved)"
-    g -C "$1" merge-base --is-ancestor "$TIP" refs/claudebase/main 2>/dev/null ||
-      die "${TIP:0:7} is not on origin's main: not pushed yet, only on another branch, or not a commit (nothing moved)"; }
+    l=$(g -C "$1" rev-list --first-parent refs/claudebase/main) && grep -qxF -- "$TIP" <<<"$l" ||
+      die "${TIP:0:7} is not on origin's main: not pushed yet, only on another branch or inside a merged one, or not a commit (nothing moved)"; }
   # TIP's own checks, in the repo $1 that fetched it, before any checkout: agents and commands present;
   # every entry under them a file (100644 or 100755: never a link, which would serve whatever it points
   # at, nor a submodule), its name free of control bytes (C0, DEL, C1 as UTF-8), since names reach the
@@ -194,10 +202,12 @@ main() {
     else echo "$1: ${2}none"; return 1; fi; }
   # Every run that can relink or move the base ends here (C2): the links, origin's main now and the base
   # against it, the base line last; exit 0 only when both links lead into the base and it is current. A
-  # pin behind origin's main ends behind or stale, exit 1.
-  checked() { link agents '' || bad=1; link commands '' || bad=1; TIP=$(origin_main); t=${TIP:0:7}
+  # pin behind origin's main ends behind or stale, exit 1. Links that miss a clean base (after the undo's
+  # first step, say) print the line that links them to it again (K5).
+  checked() { local l=0; link agents '' || l=1; link commands '' || l=1; TIP=$(origin_main); t=${TIP:0:7}
     echo "main: ${t:-unknown}, origin's main now (a status line: move only to the sha your push printed)"
-    state; baseline; [ "$ST" = current ] || bad=1; exit $bad; }
+    state; [ $l = 0 ] || { bad=1; ! clean || echo "relink: cd ~ && \"$BASE/claude/install.sh\""; }
+    baseline; [ "$ST" = current ] || bad=1; exit $bad; }
 
   if [ $mode = check ]; then checked; fi
   # The lock is the main checkout folder itself, opened read-only: no file is made or followed.
