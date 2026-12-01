@@ -20,10 +20,10 @@ The brief, in this order:
 
 | The owner says (any wording) | Route |
 |---|---|
-| "challenge this", "poke holes", "is this the right approach" | `challenger`: `Step: blind` with the goal and limits only, then `Step: compare` with the design and files (`/build` section 8); the full brief, not the owner's words |
+| "challenge this", "poke holes" | `challenger` (`/build` section 8): `Step: blind` with the brief's goal and limits only (no files, no current design), then `Step: compare` with the design and the brief's files; never the owner's words alone |
 | "is this right", "review this", "look it over" | `code-reviewer` for a change in a trust territory; the doc reviewers for a doc (`/build` section 9); else read it yourself and say what you checked |
 | "check the docs", "are these consistent" | the doc reviewers for the doc's level (`/build` section 9) |
-| "build X", "add X", "fix X" | `/build X` in a project with `docs/agents.md`; elsewhere do it yourself, same care |
+| "build X", "add X", "fix X" | `/build X` where `/build` runs (a project with `docs/agents.md`, or the blueprint itself, as `/build`'s first lines say); elsewhere do it yourself, same care |
 | "wrap up", "I'm stopping" | `/wrap` |
 | "sharpen this prompt" | `/sharpen` |
 | a question | answer directly, no agent |
@@ -40,3 +40,4 @@ The two lines are how the owner catches a misreading at once. Ask a question fir
 answer is needed now: two readings would lead to different work that costs a lot or cannot be
 undone. Otherwise take the conservative reading and mark it "assumed". A quick lookup (one fact, one
 file, one command) gets the answer and no brief.
+A slash command the owner typed is its own route: no brief, no two lines.

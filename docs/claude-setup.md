@@ -143,14 +143,20 @@ limits, the files that matter and the route, meaning the agent or command that a
 instructions ("challenge this" goes to the challenger with a brief written for it, "wrap up" to
 `/wrap`, a question is answered directly). The reply starts with two lines, "I read this as: ...;
 route: ...", so a misreading shows at once, and Claude asks first only when the answer is needed
-now. A `UserPromptSubmit` hook in `~/.claude/settings.json` (the owner's step; Claude may not edit
-it) adds one fixed line to every prompt: `printf "Unless this is a quick lookup: write the brief and
-pick the route first (command /brief).\n"`, so no file runs. `/sharpen <prompt>` is separate and on
-demand: it returns a rewritten prompt (what a top professional would also do, assumptions marked)
-and does not run it. After a week, measure: did replies start with the brief, which misreadings it
-caught or let through, and the tokens (the hook line, the two lines, the two commands' descriptions
-in every session, about 100 together, agents started that the owner did not ask for). Then keep,
-change or drop it (the owner step has the line that removes the hook).
+now; a slash command the owner typed is its own route, with no brief. A `UserPromptSubmit` hook in
+`~/.claude/settings.json` (the owner's step; Claude may not edit it) adds one fixed line to each
+prompt of an interactive session, so no file runs: `case "$CLAUDE_CODE_ENTRYPOINT" in cli) printf
+"Unless this is a quick lookup or a slash command: write the brief and pick the route first (command
+/brief).\n";; esac`. A `claude -p` run, such as a project's data import, gets nothing. `/sharpen
+<prompt>` is separate and on demand: it returns a rewritten prompt (what a top professional would
+also do, assumptions marked) and does not run it. After a week, measure: did replies start with the
+brief, which misreadings it caught or let through, and the tokens (the hook line and the two lines on
+each request; the `/brief` body, about 650 tokens, each time it loads; the two descriptions, about
+80, in every session), and agents started that the owner did not ask for. Then keep, change or drop
+it. Wiring: `"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "<the line above>",
+"timeout": 5}]}]` beside `Stop` in `"hooks"`; the owner's add and remove one-liners are in the shared
+setup's I38 item. Dropping it removes the hook and deletes `claude/commands/brief.md`, whose
+description alone still says to use it first.
 
 ## The owner's files (private ops)
 
