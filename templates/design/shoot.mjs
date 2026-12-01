@@ -1,6 +1,7 @@
 // Design base: the fit check (docs/design.md). Screenshots pages at the design sizes, light and dark, and
 // reports what breaks the size rule: a page taller than the window at desktop sizes ("scrolls N px"),
-// sideways page scroll at any size, console errors, failed requests.
+// a page on the 4K not enlarged to the full HD layout ("not enlarged"), sideways page scroll at any
+// size, console errors, failed requests.
 // Generic version of the 6 Levels sample's shared/shoot.mjs.
 //
 // Usage: node design/shoot.mjs <outdir> <page> [page ...] [--sizes=fhd,phone] [--themes=light] [--query=a=1&b=2]
@@ -13,9 +14,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
 
-// [label, viewport w, h, screen w, h]: phone, a portrait full HD screen, full HD (1920x940 window),
-// a half window on a 4K at Windows 100%, a full 4K window. scale.js zooms by screen width, so the 4K
-// sizes lay out at half their pixels.
+// [label, viewport w, h, screen w, h]. The layouts of the size rule (the owner, G28, 2026-11-29):
+// phone; half (a portrait full HD screen, and a half window on a 4K at Windows 100%); desktop at full HD
+// (1920x940 window); and one full 4K window to check the page is enlarged, not relaid. scale.js zooms
+// by screen width, so the 4K sizes lay out at half their pixels.
 export const SIZES = [
   ["phone", 390, 844, 390, 844],
   ["portrait", 1080, 1790, 1080, 1920],
@@ -67,11 +69,23 @@ export function pageName(arg) {
   return parts.join("-") || "index";
 }
 
-// What a measured page breaks. m: { sw, iw, sh, ih } (scroll and window width and height, CSS px).
+// The layout width a size must get: its window width scaled as on a full HD monitor (1920 on the 4K,
+// 960 for the half window there), so a bigger monitor enlarges the page and never relays it.
+export function layoutWidth(label) {
+  const s = SIZES.find((x) => x[0] === label);
+  if (!s) throw new Error(`unknown size: ${label}`);
+  return Math.round(s[1] * 1920 / Math.max(s[3], 1920));
+}
+
+// What a measured page breaks. m: { sw, iw, sh, ih } (scroll and window width and height, CSS px) and
+// z, the zoom on <html> as the browser computes it (1 when scale.js did not run).
 export function problemsOf(label, m) {
   const out = [];
   if (m.sw > m.iw + 1) out.push("horizontal page scroll");
   if (FIT.has(label) && m.sh > m.ih + 2) out.push(`scrolls ${m.sh - m.ih} px`);
+  const want = layoutWidth(label), got = Math.round(m.iw / m.z);
+  if (!(m.z > 0)) out.push("zoom unknown: could not read the zoom on <html>");
+  else if (Math.abs(got - want) > 1) out.push(`not enlarged: lays out ${got} px wide, not ${want} (load design/scale.js first)`);
   return out;
 }
 
@@ -106,7 +120,8 @@ async function main() {
         const name = `${pageName(p)}-${label}-${theme}.png`;
         await page.screenshot({ path: path.join(a.out, name), fullPage: true });
         const m = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth,
-          sh: document.documentElement.scrollHeight, ih: window.innerHeight }));
+          sh: document.documentElement.scrollHeight, ih: window.innerHeight,
+          z: parseFloat(getComputedStyle(document.documentElement).zoom) }));
         const all = [...new Set(errs), ...problemsOf(label, m)];
         shots++;
         if (all.length) { bad++; console.log(`${name}: ${all.join(" | ")}`); }

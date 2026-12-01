@@ -2,10 +2,11 @@
 
 <<This app's level (Pro, Standard or Friendly) and its accent.>>
 
-One design system for every app: one set of components (`design/levels.css`, `design/levels.js`)
-and three levels that differ only in tokens (`design/tokens.css`). If a level ever needs its own
-component, it is no longer one system. It comes from the owner's 6 Levels design sample (the look of
-the "Clean" sample at the compact sizing of the "Dense" one), chosen on 2026-11-29.
+One design system with three levels (Pro, Standard, Friendly) that change only tokens (the owner,
+G28, 2026-11-29): one set of components for every app (`design/levels.css`, `design/levels.js`) and
+the levels in `design/tokens.css`. If a level ever needs its own component, it is no longer one
+system. It comes from the owner's 6 Levels design sample (the look of the "Clean" sample at the
+compact sizing of the "Dense" one), chosen on 2026-11-29.
 
 | Level | App | Data per screen | Character |
 |---|---|---|---|
@@ -32,18 +33,20 @@ the "Clean" sample at the compact sizing of the "Dense" one), chosen on 2026-11-
   own nav; the components and charts stay. Fire `g7-level` after changing `data-level` and
   `g7-theme` after changing `data-theme` (the sample's event names) so pages rebuild and redraw.
 - Fit check: `node design/shoot.mjs <outdir> <page URL or file> [...]` (Playwright from the
-  project) screenshots every page at phone, portrait, full HD (1920x940), half 4K and 4K, light and
-  dark; it reports any page taller than the window at full HD and on the 4K ("scrolls N px"),
-  sideways page scroll, console errors and failed requests, and exits 1 on any.
+  project) screenshots every page, light and dark, at the three layouts and one 4K check: phone;
+  half (a portrait full HD screen, and a half window on the 4K); desktop at full HD (1920x940); a
+  full 4K window. It reports any page taller than the window at full HD and on the 4K ("scrolls N
+  px"), a page not enlarged on the 4K ("not enlarged": it lays out wider than full HD, so it would
+  be relaid), sideways page scroll, console errors and failed requests, and exits 1 on any.
 - Every changed page gets the looks check in `docs/ux-review.md`.
 - Each app keeps its own words and page tabs in its own docs (the sample's are in the owner's
   private design samples).
 
 ## The size rule
 
-> Waits on G28 (the owner's decision on the screen, scrolling and extra-room rules): the wording of
-> which screen pages are designed for, how they grow on a bigger monitor, and which layouts exist
-> goes here. What follows is how the base works today.
+Pages are designed for a full HD window (about 1920x940) and enlarged on bigger monitors, never
+relaid with more columns; layouts: phone, half (a portrait screen or half window), desktop. (The
+owner, G28, 2026-11-29.)
 
 Pages are checked at a full HD window, about 1920x940 (the fit check). `design/scale.js` zooms
 `<html>` on a bigger monitor, so the layout space is never wider than about 1920. Consequences:
@@ -60,10 +63,14 @@ Pages are checked at a full HD window, about 1920x940 (the fit check). `design/s
 
 ## No unnecessary scrolling
 
-> Waits on G28: the wording of what must fit without scrolling, what may scroll, where separate
-> concerns and explanations go, and where extra room goes. The base already has the parts for it:
-> `.panel.scroll` (a list of one kind that scrolls inside its panel, table heads pinned), page tabs,
-> tooltips (`C.tip`) and folds (`C.fold`, `details.fold`). The phone scrolls, with the same tabs.
+On desktop a page's main view fits without vertical scrolling; only a list of one kind scrolls,
+inside its own panel; separate concerns go to tabs; explanations behind tooltips. Room the page does
+not need goes to a detail panel of the selected thing, never another concern. (The owner, G28,
+2026-11-29.)
+
+The base has the parts for it: `.panel.scroll` (a list of one kind that scrolls inside its panel,
+table heads pinned), page tabs, tooltips (`C.tip`) and folds (`C.fold`, `details.fold`). The phone
+scrolls, with the same tabs.
 
 ## Navigation (the same in every app)
 
