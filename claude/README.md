@@ -18,22 +18,29 @@ commondir planted beforehand (it points git at a session's config and hooks); it
 running session, which can plant it between the test and git. Until W69's fix lands, the owner runs
 git in the main checkout with no Claude session open.
 
-First install, in the owner's own shell, from a fresh clone of GitHub at `<sha>` (`main`'s commit as
-GitHub shows it); `cd ~` first, since a relative PATH entry such as `./bin` finds commands in the
-current folder:
-`cd ~ && T=$(mktemp -d) && git clone --no-checkout <GitHub URL> "$T/bp" && git -C "$T/bp" checkout -q --detach <sha> && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`.
-It refuses a clone at another commit, an edited copy, a clone made from the main checkout or under it,
-and a `--main=` that is not the folder holding a real `.git` folder. Every later run is the base's own
-copy, `"<main checkout>-base/claude/install.sh"`; the main checkout's copy, or any other, refuses every
-mode. `--check` shows the links and the base against GitHub's `main` now (unknown when unreachable).
-Only the owner moves the base, in their own shell, at the end of the push step:
-`"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend or
-rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
-first). Each move fetches that commit from GitHub with every object checked, and refuses one whose
-agents or commands hold a link or a control byte in a name; one that changes `install.sh` prints the
-change and waits for `--installer-read=<id>`, the full blob id it printed. Undo: point
-`~/.claude/agents` and `commands` back here with `ln -sfn`, then
-`chmod -R u+w <base> && rm <base>/private && rm -rf <base>`. The temp clone can go once installed.
+Every line below runs in the owner's own shell and starts with `cd ~`, since a relative PATH entry
+such as `./bin` finds commands in the current folder. First install, from a fresh clone of GitHub at
+`<sha>` (`main`'s commit as GitHub shows it, G33's merge or later: an older `install.sh` has no
+`--main=`, and the `grep` stops the line before it runs):
+`cd ~ && T=$(mktemp -d /tmp/bp.XXXXXX) && git clone --no-checkout <GitHub URL> "$T/bp" && git -C "$T/bp" checkout -q --detach <sha> && grep -qF -- --main= "$T/bp/claude/install.sh" && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`.
+Success ends `base: <main checkout>-base: current at <sha7>`. It refuses a clone at another commit,
+an edited copy, an origin not on GitHub (`https://github.com/`, `git@github.com:`,
+`ssh://git@github.com/`), a clone under the main checkout, a `<sha>` not on GitHub's `main`, and a
+`--main=` that is not the folder holding a real `.git` folder or sits inside another checkout. Every
+later run is the base's own copy, `cd ~ && "<main checkout>-base/claude/install.sh"`: with no
+arguments it links to the base again; the main checkout's copy, or any other, refuses every mode.
+`--check` shows the links and the base against GitHub's `main` now (unknown when unreachable).
+Only the owner moves the base, at the end of the push step:
+`cd ~ && "<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend
+or rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
+first). Each move fetches GitHub's `main` with every object checked, takes `<sha>` only on it, and
+refuses one whose agents or commands hold a link or a control byte in a name; one that changes
+`install.sh` prints the change and waits for `--installer-read=<id>`, the full blob id it printed.
+Every run ends with the links and the base against GitHub's `main`, exit 0 only when current. Undo
+(G33's own undo too; never `--advance` to a commit before it): point `~/.claude/agents` and `commands`
+back here with `ln -sfn`, then `chmod -R u+w <base> && rm <base>/private && rm -rf <base>`; after the
+first step alone, the base's copy with no arguments links back to the base. The temp clone can go
+once installed.
 
 ## Why shared
 
