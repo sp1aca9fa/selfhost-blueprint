@@ -50,4 +50,6 @@ Report:
   `ask`: two places disagree and nothing in the repo settles which is right; give the options, the
   one you recommend and its basis (a source, a dated decision, or a reason).
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).
 - No praise, no summary of the change.

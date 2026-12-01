@@ -45,4 +45,6 @@ Report:
   `file:line <section>: <a case to check> | <where its value could come from: the reference tool,
   a source's table or a hand check>`.
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).
 - No praise, no summary of the change.
