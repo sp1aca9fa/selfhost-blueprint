@@ -99,13 +99,16 @@ session loads it only when it does agent work. It holds:
 
 The status line script (`tools/usage-statusline.mjs`, set once per machine as `statusLine` in
 `~/.claude/settings.json` with `refreshInterval: 60`) saves the 5-hour and weekly usage to
-`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with its age: a window it cannot vouch
-for is unknown, never 0%, within one window the newer reading wins (at the same time the higher
+`~/.claude/usage.json`, and `node tools/usage.mjs` prints it with each window's age, counted from the last
+real reply of the session that reported it (an idle terminal's refresh does not make it new): a
+window it cannot vouch for is unknown, never 0%, within one window the newer reading wins (at the same time the higher
 one), and an idle session's older reading never replaces a newer one (deleting the file clears a
 wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` starts an agent only while it can finish before a limit; when none fits it writes the
-hand-off and waits for that window's reset (section 5's usage rule).
+hand-off and waits for that window's reset (section 5's usage rule). After rolling these tools back
+to an older commit, an older reader shows usage unknown until the next status line run; deleting
+`~/.claude/usage.json` is safe.
 
 ### Stop gate (auto-wrap)
 
