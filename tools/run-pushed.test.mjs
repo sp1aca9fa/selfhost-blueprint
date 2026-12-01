@@ -539,6 +539,8 @@ describe('run-pushed (wrapper)', () => {
     assert.match(r.stdout, /^run-pushed: area: ok$/m);
     assert.match(r.stdout, /^run-pushed: entry hello: differs \(ops\/hello.sh\)$/m);
     assert.match(r.stdout, /^run-pushed: entry touch: same$/m);
+    assert.match(r.stdout, /^run-pushed: files touch: ops\/touch.sh ops\/data.sql$/m);
+    assert.match(r.stdout, /^run-pushed: files hello: ops\/hello.sh$/m);
     assert.match(r.stdout, /^run-pushed: entry hello: not in settings: rerun O1$/m);
     assert.doesNotMatch(r.stdout, /entry touch: not in settings/);
     assert.equal(existsSync(join(scratch, 'never')), false);

@@ -312,6 +312,7 @@ if [ "$E" = status ]; then
       [ "$r" = same ] || { state="$r ($p)"; break; }
     done < <(files_of "$x")
     echo "run-pushed: entry $x: $state"
+    echo "run-pushed: files $x: $(files_of "$x" | tr '\n' ' ' | sed 's/ $//')"
     c="$SELF $P $x"
     if [ -z "$SETTINGS" ]; then
       echo "run-pushed: entry $x: settings not checked (the area is not under ~/.local/share)"
