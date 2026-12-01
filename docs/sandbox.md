@@ -36,6 +36,11 @@ The merge also lets every session's shell commands write the blueprint's `privat
 project files items in the blueprint's own actions files (`actions-index.mjs new`, `build`). The
 Read, Edit and Write tools still ask there, as anywhere outside the session's folder.
 
+It also denies every session writes to the blueprint's `tools/` (`sandbox.filesystem.denyWrite`
+and an `Edit` deny, same path rule): the owner runs scripts there outside the sandbox
+(`tools/land-all.sh`, the status line), so a session that could rewrite one would run its code
+with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails.
+
 Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
 copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
 that copy byte for byte, or removes only the block's entries if the file changed since. Then open a
@@ -54,6 +59,9 @@ const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf
 // Sessions in other projects file items in the blueprint's own actions files: its private folder
 // is writable to shell commands (not a working directory), found from the folder this runs in.
 if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
+// Its tools/ holds scripts the owner runs outside the sandbox: no session may rewrite them.
+if (fs.existsSync('tools')) { const t = path.resolve('tools'), fsb = block.sandbox.filesystem;
+  fsb.denyWrite = [...(fsb.denyWrite || []), t]; block.permissions.deny.push('Edit(/' + t + '/**)'); }
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const canon = (v) => JSON.stringify(v, (k, x) => isObj(x) ? Object.fromEntries(Object.entries(x).sort()) : x);
 const merge = (c, b) => { for (const [k, v] of Object.entries(b)) {

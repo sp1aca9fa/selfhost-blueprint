@@ -21,17 +21,22 @@ only for a real exception, and say why in the profile.
 
 ## How a change lands
 
-A session cannot write the live rules in the main checkout, so it cannot rewrite its own guards. A
+Sessions cannot write the live rules in the main checkout (`claude/commands`, `claude/agents`), so a
 change to the blueprint is built and reviewed on a branch (`wt/<name>` or `worktree-agent-<hex>`).
-When its reviews are done, the session adds the branch name as a line of `private/land-queue.txt`
-(one name per line, in landing order; `#` comments and blank lines skipped), and the actions file
-holds one step: land the waiting branches. The owner runs `tools/land-all.sh --dry-run`, then
-`tools/land-all.sh`, from a terminal outside the sandbox with no session open in the folder. It
-refuses unless the checkout is the main one (not a linked worktree), on `main` with no change to a
-tracked file, and every queued line is one local branch of that form; it merges the branches main
-does not have yet in queue order, stops at the first conflict with `git merge --abort` (nothing after
-it is tried), prints one line per branch, and never pushes or edits the queue. The owner then pushes
-as usual; the next session removes the landed lines after checking `git branch --merged main`.
+When its reviews are done, the session adds a line `<branch> <base>..<tip>` to
+`private/land-queue.txt` (the range the last review was given, full shas, in landing order; `#`
+comments and blank lines skipped), and the actions file holds one step: land the waiting branches.
+The owner runs `tools/land-all.sh --dry-run`, then `tools/land-all.sh`, from a terminal outside the
+sandbox with no session open in the folder, and only once sessions cannot write `tools/` (the
+user-settings merge in `docs/sandbox.md` denies it; from a session, `test -w tools/land-all.sh`
+fails): a session that could rewrite the script would run its own code with the owner's rights. It
+refuses unless the checkout is the main one, on `main` with a clean tree, git shows exactly what the
+shas name (no shallow history, grafts, replace refs, attribute overrides or hidden tracked files, and
+a clean `git fsck`), and each branch is still at its reviewed tip with its base in main or in an
+earlier line. It merges each tip main does not have yet, in queue order, stops at the first conflict
+with `git merge --abort` (nothing after it is tried), prints one line per branch, and never pushes or
+edits the queue. The owner then pushes as usual; the next session clears a line once its tip is in
+main (`git merge-base --is-ancestor <tip> main`).
 
 ## Roles and defaults
 
