@@ -106,8 +106,10 @@ What it refuses, and the allowance where one exists:
   `~/.npm`).
 - Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
-- `excludedCommands`: only commands that cannot run sandboxed and are safe (the dev server, the
-  page crawler's browser, a production build that needs real sockets). Each one named exactly.
+- `excludedCommands`: none, in the committed or the local settings. A command that must run
+  outside the sandbox becomes a run-pushed entry ([below](#commands-that-must-run-outside-the-sandbox));
+  the only exclusions are run-pushed's exact entries, which the owner's install writes into the user
+  settings. A dev server, a page crawler's browser or a production build run sandboxed (Limits).
 
 ## Per project
 
@@ -132,6 +134,85 @@ commonly fail:
   inside the sandbox; never add them.
 - Writes outside the repo and `$TMPDIR` are refused. Tests use `os.tmpdir()`, never a literal
   `/tmp`, and a test that clears a script's environment passes `TMPDIR` on.
+
+## Commands that must run outside the sandbox
+
+The rule: a command a session runs outside the sandbox runs only what is on the project's GitHub
+main, never the checkout, since a session can write the checkout. Such a command is an entry of
+run-pushed, the blueprint's wrapper, installed by the owner as
+`~/.local/share/run-pushed/run-pushed.sh` (the area, a folder no session can read or write).
+- Each call fetches the project's main over anonymous https into the wrapper's own clone in the
+  area, compares the checkout's copy of the entry's files with main's, and refuses (naming the file)
+  on any difference. Otherwise it runs main's copy, with the arguments fixed in main's
+  `ops/run-pushed.conf`, under `env -i` with a fixed environment. `XDG_STATE_HOME` is the area's
+  `state/<project>`, so an entry's state and logs stay owner-only. A session's edit can make a call
+  refuse, never make it run.
+- The push is the only gate: what reaches main runs as the owner at the next call, or within hours
+  through a Windows task. `ops/run-pushed.conf` and every entry's files are on the project's
+  trust-territory paths, so each change gets a Tier 2 review.
+
+The table, `ops/run-pushed.conf` (template: `templates/ops/run-pushed.conf`):
+`run <name> <script> [args...]` (bash runs main's copy with these arguments), `uses <name> <file>...`
+(files the script reads, compared like the script), `env <name>` (the checkout's `.env` is linked
+into the run; only when needed). The name `status` is reserved; an unfilled `<<...>>` placeholder
+fails the argument check, so an unfinished table refuses.
+
+Rules for an entry (the reviewer checks them on every change to the table or an entry's files):
+- bash and system tools only: no Windows programs (`.exe`, `cmd`, `powershell`), checked by grep;
+  no node or pnpm.
+- Never execute or source anything from the checkout or another place a session can write.
+- Write only outside every session's writable places, or inside an existing folder every session
+  has write-protected (`denyWrite`). A protected path stays protected only while it exists when a
+  session starts; the entry never deletes it.
+- Treat what it reads from places a session can write (names and contents) as untrusted data.
+- Send a secret only to a URL from pushed code or from a file no session can write (an `env` file
+  the install protected). No secret on stdout: the output goes back to the session.
+- Safe to repeat.
+
+From a session: run exactly `<home>/.local/share/run-pushed/run-pushed.sh <project> <entry>`, the
+absolute path as the user settings hold it, alone in its command (no `cd`, pipe, redirect or second
+command): anything else runs sandboxed, and the wrapper refuses there because it cannot write the
+area. `<project> status` comes first. It prints main's commit and fetch time, `area: ok`, the last
+log lines, and for each entry `entry <name>: same`, or `differs`, `cannot read` or `refused` with
+the file, then `files <name>:` with its files, and `not in settings: rerun O1` when the user
+settings lack the entry. `changed since last run` in the output or the log means an entry's file
+changed on main. A changed entry is tested sandboxed, committed and pushed by the owner, then run.
+
+Wrapper exit codes: the entry's own, or 2 usage (or not called by its absolute path), 3 a file
+differs from main or cannot be compared, 4 no main fetched yet, 5 the area is not owner-only or not
+writable (a sandboxed call), 6 a bad URL, table or entry, 8 another run of the project held the lock
+for 15 minutes.
+
+Install (the owner, in a WSL terminal, from a fresh clone of the blueprint's main, with every Claude
+session closed; `<<GITHUB>>` is the GitHub account holding the repos):
+```bash
+cd ~ && d=$(mktemp -d) && git clone -q --depth 1 https://github.com/<<GITHUB>>/selfhost-blueprint "$d/bp" && bash "$d/bp/tools/run-pushed-install.sh" --project <<APP>> https://github.com/<<GITHUB>>/<<APP>> ~/code/<<GROUP>>/<<APP>> --env ~/code/<<GROUP>>/<<APP>>/.env; rm -rf "$d"
+```
+- O1 (above; `--project` repeats per project, `--env` only for a project with an `env` entry):
+  installs the wrapper, adds the projects, and adds to `~/.claude/settings.json` what is missing:
+  the area's read and write protections, each project's exact `status` command (as an exclusion and
+  an allow rule), the entries already on main, and the write protection of each `--env` file. Rerun
+  it when `tools/run-pushed.sh` changes on the blueprint's main (no self-update).
+- O4, once per project after its table is on main: the same line with `--task <<APP>>` in place of
+  the `--project` arguments. It points the Windows task `<<APP>>-backup-copy` at
+  `conhost.exe --headless wsl.exe -d <distro> --exec <wrapper> <<APP>> copy-backups --main`, reads
+  the action back, and only on an exact match adds the entries and lifts the write protection of
+  the `copy-backups` entry's files and `~/.local/state/<<APP>>`. It prints the previous action; on
+  `read back: differs` nothing was lifted.
+- Undo: the same line with `--uninstall` in place of the arguments. It re-adds what O4 lifted,
+  restores and checks each task's previous action (stopping there on a difference), then removes
+  exactly the entries it added and deletes the area.
+- Every run that changes the settings keeps a dated backup next to them
+  (`settings.json.before-run-pushed-<date>`) and records the change in the area's
+  `settings-manifest.json`. A path written as `~/x` and as its absolute form count as the same entry.
+- Install exit codes: 0 done or nothing to do, 1 the settings cannot be read or written or a Windows
+  call failed, 2 usage or a bad argument, 6 the entry `copy-backups` is not on main, 7 a Windows task
+  did not read back as set (nothing else changed).
+
+Limits: the exact entries hold only while Claude Code matches the whole command text, so any added
+word, operator or newline makes a call fall back to the sandbox; the repos must stay public for
+anonymous reads (a private one keeps running its last fetched main with a warning); submodule files
+are not in the run copy; entries are bash only, so a dev server, crawl or build stays sandboxed.
 
 ## Limits
 

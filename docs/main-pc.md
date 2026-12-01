@@ -12,7 +12,7 @@ copies and the analysis copies, and is where Claude reads data from.
 | this blueprint | `~/code/<<GROUP>>/selfhost-blueprint` (agents linked into `~/.claude`) |
 | off-box backup copies | `~/backups/<<APP>>/` (one folder per app) |
 | analysis copy | `~/.local/share/<<APP>>/analysis/<<APP>>.db` |
-| copy logs | `~/.local/state/<<APP>>/copy-backups.log` |
+| copy logs | `~/.local/share/run-pushed/state/<<APP>>/<<APP>>/copy-backups.log` (run-pushed's area) |
 
 A local development database and its backups (if any) stay in the app's normal data folder,
 never in `~/backups/`, so the mirror never deletes or mixes them.
@@ -22,27 +22,38 @@ never in `~/backups/`, so the mirror never deletes or mixes them.
 Each app ships the same script shape (template: `templates/ops/copy-backups.sh`):
 
 ```bash
-ops/copy-backups.sh <<SERVER_ALIAS>> ~/backups/<<APP>>            # copy now
-ops/copy-backups.sh install <<SERVER_ALIAS>> ~/backups/<<APP>>    # the Windows task
+ops/copy-backups.sh <<SERVER_ALIAS>> [folder]    # copy now (default folder ~/backups/<<APP>>)
 ```
+
+On this PC it runs only through run-pushed, as the entry `copy-backups` of the project's
+`ops/run-pushed.conf` ([sandbox.md](sandbox.md#commands-that-must-run-outside-the-sandbox)): the
+Windows task and a session's call both run GitHub main's copy, never the checkout's.
 
 - It counts the server's non-empty backups over ssh (BatchMode, no prompts) and mirrors them with
   rsync. Deletions mirror the server's pruning only when the server holds 3 or more backups; with
   fewer (a new or wiped disk) nothing is deleted here. A failed count stops the run without
   copying or deleting.
-- It then unpacks the newest backup into the analysis copy: to a `.part` file, SQLite's integrity
-  check (when `sqlite3` is installed), WAL and SHM files of the old copy removed, moved into place,
-  and given the backup's time (so a rewritten same-day backup refreshes it).
-- It refuses to run when `CI` or `VERCEL` is set.
+- It then unpacks the newest backup into the analysis copy: to a fresh `mktemp` part file, SQLite's
+  integrity check (when `sqlite3` is installed), WAL and SHM files of the old copy removed, renamed
+  into place, and given the backup's time (so a rewritten same-day backup refreshes it).
+- `~/backups/<<APP>>` and the analysis folder are write-protected for every Claude session (user
+  settings, `denyWrite` plus `Edit` and `Write` denies), so no session can plant a link where the
+  copy writes; a linked log, state folder or analysis folder is refused as a second layer.
+- The host must be a plain name (never an ssh option). It refuses to run when `CI` or `VERCEL` is set.
 
 ## Windows tasks without a window
 
 A task that starts `wsl.exe` directly opens a console window each run; closing it kills the run
-mid-copy. The install form registers the task through a hidden console instead:
+mid-copy. The blueprint's `tools/run-pushed-install.sh --task <<APP>>` (owner step O4,
+[sandbox.md](sandbox.md#commands-that-must-run-outside-the-sandbox)) registers the task through a
+hidden console, running the wrapper directly (`--exec`: no login shell, no profile):
 
 ```
-conhost.exe --headless wsl.exe -d <distro> -- bash -lc "<script> <args>"
+C:\Windows\System32\conhost.exe --headless wsl.exe -d <distro> --exec ~/.local/share/run-pushed/run-pushed.sh <<APP>> copy-backups --main
 ```
+
+(The registered action holds the absolute path.) O4 prints the previous action, reads the new one
+back and stops on any difference.
 
 Task settings: 10 minutes after logon and every 6 hours from 00:30, start when available (catches
 up after sleep), only with a network, on battery too, 30-minute limit, a second start ignored
@@ -54,8 +65,9 @@ Result 0 is success; 0xC000013A (3221225786) means the console was closed or WSL
 ## Reading data
 
 Claude's read-only tools (MCP servers, queries) open the analysis copy read-only, never the live
-database. Its freshness is the copy log's newest backup name. Sources marked `noAi` are left out
-of anything Claude reads.
+database. Its freshness is its file time, which is the newest backup's (the copy log is in
+run-pushed's area, which no session can read; `status` shows the wrapper's last log lines). Sources
+marked `noAi` are left out of anything Claude reads.
 
 ## Talking to the server
 
