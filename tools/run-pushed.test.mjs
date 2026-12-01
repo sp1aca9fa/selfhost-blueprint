@@ -409,7 +409,7 @@ describe('run-pushed (wrapper)', () => {
     assert.match(b.out, /waiting for another run of p1/);
   });
 
-  it('T11 refuses a checkout file that is a link (even to an identical copy) or not a plain file (exit 3)', () => {
+  it('T11 refuses a checkout file that is a link (even to an identical copy), sits under a linked folder, or is not a plain file (exit 3)', () => {
     const w = world();
     copyFileSync(join(w.co, 'ops/hello.sh'), join(w.co, 'ops/copy.sh'));
     unlinkSync(join(w.co, 'ops/hello.sh'));
@@ -428,6 +428,15 @@ describe('run-pushed (wrapper)', () => {
     const m = world();
     unlinkSync(join(m.co, 'ops/hello.sh'));
     assert.equal(m.run(['p1', 'hello']).status, 3);
+    // A linked ops/ folder holding identical copies: only the real path checkout/ops/hello.sh is read.
+    const d = world();
+    renameSync(join(d.co, 'ops'), join(d.root, 'elsewhere'));
+    symlinkSync(join(d.root, 'elsewhere'), join(d.co, 'ops'));
+    const r3 = d.run(['p1', 'hello']);
+    assert.equal(r3.status, 3, r3.out);
+    assert.match(r3.stderr, /ops\/hello.sh in the checkout cannot be compared/);
+    assert.doesNotMatch(r3.out, /PUSHED/);
+    assert.match(d.run(['p1', 'status']).stdout, /^run-pushed: entry hello: cannot read \(ops\/hello\.sh\)$/m);
   });
 
   it('T12 GitHub unreachable: runs the last fetched main with a warning; nothing fetched yet: exit 4', () => {

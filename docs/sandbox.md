@@ -143,7 +143,7 @@ run-pushed, the blueprint's wrapper, installed by the owner as
 `~/.local/share/run-pushed/run-pushed.sh` (the area, a folder no session can read or write).
 - Each call fetches the project's main over anonymous https into the wrapper's own clone in the
   area, compares the checkout's copy of the entry's files with main's, and refuses (naming the file)
-  on any difference. Otherwise it runs main's copy, with the arguments fixed in main's
+  on any difference (a checkout file is read only at its own real path, never through a link). Otherwise it runs main's copy, with the arguments fixed in main's
   `ops/run-pushed.conf`, under `env -i` with a fixed environment. `XDG_STATE_HOME` is the area's
   `state/<project>`, so an entry's state and logs stay owner-only. A session's edit can make a call
   refuse, never make it run.
@@ -209,13 +209,13 @@ cd ~ && d=$(mktemp -d) && git clone -q --depth 1 https://github.com/<<GITHUB>>/s
   the `copy-backups` entry's files and `~/.local/state/<<APP>>`. It prints the previous action; on
   `read back: differs` nothing was lifted. It changes nothing (exit 6) unless `status` shows the
   entry as `same`, `differs` or `cannot read` (not missing or `refused`).
-- Undo: the same line with `--uninstall` in place of the arguments. It re-adds what O4 lifted.
-  A previous action ran the checkout's script, which sessions could edit after O4, so it comes back
-  only while `status` says `entry copy-backups: same` and `~/.local/state/<<APP>>` holds no link;
-  otherwise the task is removed and the output says `removing instead of restoring (<reason>); its
-  previous action was: <action>`. Each task is checked (stopping there on a difference). Then it
-  removes the entries it added for the area and the commands, keeps each `--env` file's write
-  protection (`kept ...`), and deletes the area.
+- Undo: the same line with `--uninstall` in place of the arguments. It re-adds what O4 lifted,
+  then removes each task and prints `task <name>: removed; its previous action was: <action>`. The
+  previous action is never restored: it ran the checkout's script unsandboxed, the very thing this
+  removes; the owner can set it again by hand after a look. Each removal is checked (stopping there
+  on a difference). Then it removes the entries it added for the area and the commands, keeps each
+  `--env` file's write protection (`kept ...`), and deletes the area. The Windows backup copies stop
+  until a task is set again.
 - Every run that changes the settings keeps a dated backup next to them
   (`settings.json.before-run-pushed-<date>`) and records the change in the area's
   `settings-manifest.json`. In the sandbox lists (`denyRead`, `denyWrite`) `~/x` and

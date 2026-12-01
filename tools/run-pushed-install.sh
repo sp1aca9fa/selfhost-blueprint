@@ -10,11 +10,11 @@
 #   run-pushed-install.sh --task <project>    (O4) points the Windows task <project>-backup-copy at
 #       the wrapper, checks it, then adds the entry commands and lifts the write protection of the
 #       copy-backups entry's files and ~/.local/state/<project>
-#   run-pushed-install.sh --uninstall         re-adds the write protections --task lifted, then for
-#       each task restores its previous action only while the checkout's entry files equal main's
-#       and its state folder holds no link (else removes the task and prints the old action), and
-#       checks it (stops there on a difference); then removes the settings entries it added for the
-#       area and the commands (keeping the --env files' write protection) and deletes the area
+#   run-pushed-install.sh --uninstall         re-adds the write protections --task lifted, then
+#       removes each task and prints its previous action (never restored: it ran the checkout's
+#       script unsandboxed), checking each (stops there on a difference); then removes the settings
+#       entries it added for the area and the commands (keeping the --env files' write protection)
+#       and deletes the area
 # Every run that changes the settings first keeps a dated backup next to them, and records what it
 # changed in the area's settings-manifest.json. Exit codes: 0 done or nothing to do, 1 the settings
 # cannot be read or written, or a Windows call failed, 2 usage or a bad argument, 6 the entry
@@ -511,55 +511,28 @@ Register-ScheduledTask -TaskName $(ps_quote "$TASK") -Description $(ps_quote "$P
     need_settings
     tasks=$(js tasks "$MANIFEST")
     # Order: the lifted write protections come back first (only adds protection; the tasks still run
-    # the wrapper), then each task's previous action, checked; only then the entries and the area go.
-    # A previous action runs the checkout's script unsandboxed, writing into ~/.local/state/<p>, both
-    # session-writable since --task. It comes back only while the wrapper says the checkout's entry
-    # files equal main's and that folder holds no link; else the task is removed and its old action
-    # printed, for the owner to set again after a look.
+    # the wrapper), then each task is removed and checked; only then the entries and the area go.
+    # A previous action is never restored: it ran the checkout's script unsandboxed, the very thing
+    # this tool removes, and that script and ~/.local/state/<p> were session-writable since --task.
+    # It is printed, for the owner to set again by hand after a look if they want it.
     js relift "$SETTINGS" "$MANIFEST" "$HOME"
     done_tasks=
     while IFS=$'\t' read -r p name kind ex args; do
       [ -n "$p" ] || continue
-      why=
-      if [ "$kind" = some ]; then
-        status_of "$p"
-        if [ "$STATUS_RC" != 0 ]; then
-          why="the wrapper's status exited $STATUS_RC"
-        elif ! grep -qx 'run-pushed: entry copy-backups: same' <<<"$STATUS"; then
-          why=$(sed -n 's/^run-pushed: \(entry copy-backups: .*\)$/\1/p' <<<"$STATUS" | head -n 1)
-          [ -n "$why" ] || why="no entry copy-backups on main"
-        else
-          st=$HOME/.local/state/$p
-          if [ -e "$st" ] || [ -L "$st" ]; then
-            lnk=$(find "$st" -type l -print -quit 2>/dev/null) || lnk="$st (it could not be searched)"
-            [ -z "$lnk" ] || why="a link in its state folder: $lnk"
-          fi
-        fi
-      fi
-      if [ "$kind" = none ] || [ -n "$why" ]; then
-        if [ "$kind" = none ]; then
-          echo "task $name: removing (there was none before)"
-        else
-          echo "task $name: removing instead of restoring ($why); its previous action was: $ex${args:+ $args}"
-        fi
-        ps "Unregister-ScheduledTask -TaskName $(ps_quote "$name") -Confirm:\$false" || true
-        want=none
-      else
-        echo "task $name: restoring $ex${args:+ $args}"
-        a=
-        [ -z "$args" ] || a=" -Argument $(ps_quote "$args")"
-        ps "Set-ScheduledTask -TaskName $(ps_quote "$name") -Action (New-ScheduledTaskAction -Execute $(ps_quote "$ex")$a) | Out-Null" || true
-        want=$(printf 'some\t%s\t%s' "$ex" "$args")
-      fi
+      ps "Unregister-ScheduledTask -TaskName $(ps_quote "$name") -Confirm:\$false" || true
       got=$(task_action "$name") || got=unreadable
-      if [ "$got" != "$want" ]; then
+      if [ "$got" != none ]; then
         echo "read back: differs for $name"
-        echo "  expected: $(show_action "$want")"
+        echo "  expected: $(show_action none)"
         echo "  found:    $(show_action "$got")"
-        echo "run-pushed-install: stopped; the run-pushed entries and the area are unchanged${done_tasks:+ (already restored:$done_tasks)}" >&2
+        echo "run-pushed-install: stopped; the run-pushed entries and the area are unchanged${done_tasks:+ (already removed:$done_tasks)}" >&2
         exit 7
       fi
-      echo "read back: matches"
+      if [ "$kind" = some ]; then
+        echo "task $name: removed; its previous action was: $ex${args:+ $args}"
+      else
+        echo "task $name: removed; its previous action was: none"
+      fi
       done_tasks="$done_tasks $name"
     done <<<"$tasks"
     js unadd "$SETTINGS" "$MANIFEST" "$HOME"

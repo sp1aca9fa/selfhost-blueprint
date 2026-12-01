@@ -189,15 +189,19 @@ blob_ok() {
   esac
   return 1
 }
-# compare <path>: the checkout's copy against main's. A link or anything but a plain file is not
-# read; cmp gets 10 seconds. Prints same, differs or cannot read.
+# compare <path>: the checkout's copy against main's. The file is read only when its real path is
+# exactly the checkout's real path plus <path>, so a link anywhere on the way (the file, or a folder
+# such as a linked ops/) is not followed, and only a plain file is read; cmp gets 10 seconds. Prints
+# same, differs or cannot read.
 compare() {
-  local f=$CO/$1 rc=0
-  if [ -L "$f" ] || [ ! -f "$f" ]; then
+  local f=$CO/$1 rc=0 real top
+  real=$(realpath -e -- "$f" 2>/dev/null) || real=
+  top=$(cd -P -- "$CO" 2>/dev/null && pwd) || top=
+  if [ -z "$real" ] || [ -z "$top" ] || [ "$real" != "$top/$1" ] || [ -L "$real" ] || [ ! -f "$real" ]; then
     echo "cannot read"
     return 0
   fi
-  timeout 10 cmp -s -- "$CLONE/$1" "$f" </dev/null || rc=$?
+  timeout 10 cmp -s -- "$CLONE/$1" "$real" </dev/null || rc=$?
   case $rc in 0) echo same ;; 1) echo differs ;; *) echo "cannot read" ;; esac
 }
 

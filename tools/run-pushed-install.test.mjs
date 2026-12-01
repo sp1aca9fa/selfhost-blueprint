@@ -15,6 +15,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -488,7 +489,7 @@ describe('run-pushed install', () => {
     assert.ok(w.settings().sandbox.filesystem.denyWrite.includes('~/code/p1/.claude/x.json'));
   });
 
-  it('T24 --uninstall restores and checks each task first, then removes exactly what was added, then the area', () => {
+  it('T24 --uninstall removes and checks each task first, printing its previous action (never restored), then removes exactly what was added, then the area', () => {
     const w = world();
     plantA68(w);
     const planted = w.settings();
@@ -500,17 +501,18 @@ describe('run-pushed install', () => {
     s.permissions.allow.push('Bash(ls)');
     writeFileSync(w.sf, JSON.stringify(s, null, 2) + '\n');
     const calls = w.stub().calls.length;
+    const old = OLD_ACTION(w);
     const r = w.run(['--uninstall'], { ps: true });
     assert.equal(r.status, 0, r.out);
-    assert.match(r.stdout, /^task p1-backup-copy: restoring conhost\.exe --headless/m);
-    assert.match(r.stdout, /^read back: matches$/m);
+    assert.ok(r.stdout.includes(`\ntask p1-backup-copy: removed; its previous action was: ${old.execute} ${old.arguments}\n`), r.stdout);
     assert.match(r.stdout, /^run-pushed: area deleted$/m);
     const st = w.stub();
-    assert.deepEqual(st.tasks['p1-backup-copy'], OLD_ACTION(w));
+    assert.equal(st.tasks['p1-backup-copy'], undefined);
     const mine = st.calls.slice(calls);
-    const set = mine.findIndex((c) => c.script?.includes('Set-ScheduledTask'));
-    assert.ok(set >= 0);
-    const check = mine[set + 1];
+    assert.ok(!mine.some((c) => c.script?.includes('Set-ScheduledTask') || c.script?.includes('Register-ScheduledTask -')));
+    const un = mine.findIndex((c) => c.script?.includes('Unregister-ScheduledTask'));
+    assert.ok(un >= 0);
+    const check = mine[un + 1];
     assert.match(check.script, /Get-ScheduledTask/);
     assert.equal(check.settingsHadEntries, true);
     assert.equal(check.areaExisted, true);
@@ -524,15 +526,40 @@ describe('run-pushed install', () => {
     assert.deepEqual(sorted(w.settings()), sorted(want));
   });
 
-  it('T24 --uninstall removes the task instead of restoring it over an edited entry script or a linked state file, and says so', () => {
-    for (const [plant, why] of [
-      [(w) => writeFileSync(join(w.home, 'code/p1/ops/copy-backups.sh'), 'echo EDITED\n'), 'entry copy-backups: differs \\(ops/copy-backups\\.sh\\)'],
+  it('T24 --uninstall removes the task whatever sessions did to the checkout or the state (edited script, linked log, linked ops/, a script renamed on main)', () => {
+    const co = (w) => join(w.home, 'code/p1');
+    for (const [label, plant] of [
+      ['edited script', (w) => writeFileSync(join(co(w), 'ops/copy-backups.sh'), 'echo EDITED\n')],
       [
+        'linked state file',
         (w) => {
           mkdirSync(join(w.home, '.local/state/p1/app'), { recursive: true });
           symlinkSync(join(w.home, '.bashrc'), join(w.home, '.local/state/p1/app/copy-backups.log'));
         },
-        'a link in its state folder: [^)]*/\\.local/state/p1/app/copy-backups\\.log',
+      ],
+      [
+        // Same content, so a compare of the last path part says same; the folder lives where sessions write.
+        'linked ops/ folder',
+        (w) => {
+          renameSync(join(co(w), 'ops'), join(w.home, 'elsewhere'));
+          symlinkSync(join(w.home, 'elsewhere'), join(co(w), 'ops'));
+        },
+      ],
+      [
+        // Main's table names a new script; the old one (the previous action's) is edited in the checkout.
+        'script renamed on main',
+        (w) => {
+          const moved = { ...ENTRY_CONF, 'ops/run-pushed.conf': 'run copy-backups ops/copy.sh host1\nuses copy-backups ops/scrub.sql\n', 'ops/copy.sh': ENTRY_CONF['ops/copy-backups.sh'] };
+          delete moved['ops/copy-backups.sh'];
+          rmSync(join(w.src, 'ops/copy-backups.sh'));
+          w.push(moved);
+          writeFileSync(join(co(w), 'ops/copy.sh'), moved['ops/copy.sh']);
+          writeFileSync(join(co(w), 'ops/run-pushed.conf'), moved['ops/run-pushed.conf']);
+          writeFileSync(join(co(w), 'ops/copy-backups.sh'), 'echo EDITED\n');
+          // The wrapper sees only main's files: same, so a status gate would have restored the old action.
+          const st = spawnSync(join(w.area, 'run-pushed.sh'), ['p1', 'status'], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+          assert.match(st.stdout, /^run-pushed: entry copy-backups: same$/m, st.stdout + st.stderr);
+        },
       ],
     ]) {
       const w = world();
@@ -540,24 +567,20 @@ describe('run-pushed install', () => {
       w.o1();
       w.push(ENTRY_CONF);
       checkoutLikeMain(w);
-      assert.equal(w.run(['--task', 'p1'], { ps: true }).status, 0);
+      assert.equal(w.run(['--task', 'p1'], { ps: true }).status, 0, label);
       plant(w);
       const old = OLD_ACTION(w);
       const r = w.run(['--uninstall'], { ps: true });
-      assert.equal(r.status, 0, r.out);
-      const line = new RegExp(`^task p1-backup-copy: removing instead of restoring \\(${why}\\); its previous action was: `, 'm');
-      assert.match(r.stdout, line);
-      assert.ok(r.stdout.includes(`; its previous action was: ${old.execute} ${old.arguments}\n`), r.stdout);
-      assert.doesNotMatch(r.stdout, /restoring conhost/);
-      assert.equal(w.stub().tasks['p1-backup-copy'], undefined);
-      assert.ok(!w.stub().calls.some((c) => c.script?.includes('Set-ScheduledTask')));
-      assert.match(r.stdout, /^read back: matches$/m);
-      assert.match(r.stdout, /^run-pushed: area deleted$/m);
-      assert.equal(existsSync(w.area), false);
-      assert.equal(existsSync(join(w.home, '.bashrc')), false);
+      assert.equal(r.status, 0, `${label}: ${r.out}`);
+      assert.ok(r.stdout.includes(`\ntask p1-backup-copy: removed; its previous action was: ${old.execute} ${old.arguments}\n`), `${label}: ${r.stdout}`);
+      assert.equal(w.stub().tasks['p1-backup-copy'], undefined, label);
+      assert.ok(!w.stub().calls.some((c) => c.script?.includes('Set-ScheduledTask')), label);
+      assert.match(r.stdout, /^run-pushed: area deleted$/m, label);
+      assert.equal(existsSync(w.area), false, label);
+      assert.equal(existsSync(join(w.home, '.bashrc')), false, label);
       const s = w.settings();
-      assert.ok(s.permissions.deny.includes('Write(~/code/p2/.env)'));
-      assert.ok(s.sandbox.filesystem.denyWrite.includes('~/code/p1/ops/copy-backups.sh'));
+      assert.ok(s.permissions.deny.includes('Write(~/code/p2/.env)'), label);
+      assert.ok(s.sandbox.filesystem.denyWrite.includes('~/code/p1/ops/copy-backups.sh'), label);
     }
   });
 
@@ -586,7 +609,7 @@ describe('run-pushed install', () => {
     assert.match(r1.stdout, /^previous action: none$/m);
     const r = w.run(['--uninstall'], { ps: true });
     assert.equal(r.status, 0, r.out);
-    assert.match(r.stdout, /^task p1-backup-copy: removing \(there was none before\)$/m);
+    assert.match(r.stdout, /^task p1-backup-copy: removed; its previous action was: none$/m);
     assert.equal(w.stub().tasks['p1-backup-copy'], undefined);
     assert.equal(existsSync(w.area), false);
     const r2 = w.run(['--uninstall'], { ps: true });
