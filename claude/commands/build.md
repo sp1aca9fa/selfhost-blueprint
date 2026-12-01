@@ -576,6 +576,11 @@ owner stops are read from the run ledger directly. Triggers:
   `tracked:` and `blocking:` items still open in `doc-reviews.csv` (section 9): count each kind, with
   the oldest's age.
   Any `escape_of` pointing at one of them: propose removing that rule.
+  - `Cut (W8)` (section 9): count; check one cut rule is in its pointed-to text.
+  - `Level 0 kind with a value` (section 9): count; check each move.
+  - `Section unit` (section 9): count; check one part against the whole file.
+  - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
+  - `Source copy` (section 9): count; for one, find its quote in the committed file.
 - Doc commits since the last review and after adoption, on the profile's doc paths, by task
   (`Ship-Task`): each task whose last commit before its push has no `Doc-Level:`, and each doc
   commit with no task, is looked at; a hunk at doc level 1-3 in it is reviewed now (section 9).
@@ -646,20 +651,21 @@ it is a setup change (section 7).
 Builders, tests and reference implementations are all written from the docs, so a wrong rule in a
 doc passes every test. Doc review checks doc text by its content, apart from tiers: in any work,
 Tier 0 included, every changed doc hunk at doc level 1-3 is reviewed ("When"), from adoption (top
-of this file). A doc is a file on the profile's doc paths ("Doc levels"); a generated file it
-excludes is reviewed through its sources. The doc reviewers are generic; the profile's "Doc levels"
-and "Doc review focus" say what matters in the project.
+of this file). A doc is a file the profile's doc paths ("Doc levels") select under
+`git --glob-pathspecs` (every command; `log.md` at first use: `Doc paths: glob <n> files, default
+<m>`); a generated file it excludes is reviewed through its sources. The doc reviewers are generic;
+the profile's "Doc levels" and "Doc review focus" say what matters in the project.
 
 **Levels** ("doc level 0-3", L0-L3 in logs; never D0-D3, which are stage names). Each changed hunk
 is leveled by its content, and the highest hunk sets the change's level. The profile's floor and
 paths only raise a level, never lower it. A profile edit, in any section, that narrows doc review
-by its effect (a doc file or path dropped, a lower floor or level, a new exclusion, a doc reviewer
-dropped or its model or effort lowered, a focus point dropped or weakened; in doubt, it narrows)
-is a level 3 hunk, on the doc paths or not, and a setup edit with a back-check (section 2, step 7);
-until it lands, hunks are leveled by the profile as it was. A path edit is judged by the files the
-old and new paths select (`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with
-and without the flag), on the working tree and on the base tree
-(`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
+by its effect (a doc file or path dropped, a lower floor or level, a new exclusion, a section unit
+set or made smaller, a doc reviewer dropped or its model or effort lowered, a focus point dropped or
+weakened; in doubt, it narrows) is a level 3 hunk, on the doc paths or not, and a setup edit with a
+back-check (section 2, step 7); until it lands, hunks are leveled by the profile as it was. A path
+edit is judged by the files the old and new paths select (`git [--glob-pathspecs] ls-files
+--recurse-submodules -- <paths>`, with and without the flag), on the working tree and on the base
+tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
 `GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule the same with a second
 scratch index (absolute paths for both) and `git -C <sub> read-tree` of `<base>:<sub>`, pathspecs
 relative to `<sub>` and `<sub>/` put in front of its output): a file dropped either way, on either
@@ -681,7 +687,10 @@ the criterion that decided it.
   definitions.
 - Level 0: notes, logs, ledgers, the backlog, run folders, work logs, actions files (they keep
   `Mode: actions`, section 6); a wording-only hunk (no number, rule, step or meaning changed).
-  Nothing is built from these: a fact code relies on moves to a doc at its level first.
+  These files stay level 0 whatever they state, unless "Doc levels" names that file or a section of
+  it by its own path or at a level (then leveled by content; a pattern or folder merely holding it
+  does not count); a fact or value to build from moves first to its governing doc (`log.md`: `Level
+  0 kind with a value: <file>:<line> -> <doc>`).
 
 **Reviewers**, one agent each, started in one message (parallel). Each is its own ledger name, so
 section 7's noisy and redundant triggers apply to each.
@@ -715,8 +724,11 @@ commit range (or the working tree; for a submodule doc, the submodule's ends and
 the doc paths with each hunk's level, the sections in scope, the untracked doc files, and the spec
 path inside a task; `doc-reviewer-examples` and `doc-reviewer-clarity` get
 `git diff <range> -- <doc paths>` (run the same way) instead of the range, which may hold code.
-The scope is the changed hunks and the sections they touch; a doc
-without headings is in scope whole; in an append-only log (the decisions log), only its new entries,
+The scope is the changed hunks and the sections they touch; a doc without headings is in scope
+whole, or by its section unit (set in "Doc levels"; default for JSON under "Texts and time":
+top-level keys, changed when the value differs between the two ends per language file, from
+`git show` of both, parsed, not hunk headers; `log.md`: `Section unit: <file> by <unit>`); in an
+append-only log (the decisions log), only its new entries,
 and a past entry found wrong is corrected by a new entry, never edited. Each reviewer reads the
 whole doc as context, and a finding is in scope when either side of it touches the scope. Two or
 more ran: `triage` with `Mode: docs`; one: the main session checks its findings against the docs
@@ -755,7 +767,7 @@ second fix round, its unfixed findings become blocking open items. Models and ef
   `tracked:` (a level 3 claim whose source was not read, a reference check only the owner can run).
   A tracked item takes the conservative reading (by the profile's domain checklist and worst
   failure), written into the doc as assumed. A task's tracked items become one action step (item 5
-  below: the owner checks them, or puts a copy of the source in `private/`), and its report lists
+  below: the owner checks them, or saves a copy of the source as Sources says), and its report lists
   them under Open issues. A tracked check that later disagrees: the doc is fixed, and the code built
   from it becomes a code task with `escape_of` (section 5, step 9).
 - Catch-up (text from before adoption): one task per doc, or per group of small related docs, scope
@@ -771,7 +783,15 @@ page again. It fetches with `curl` (declaring the host in the call's `allowed_do
 sandbox needs it), turns a PDF into text with `pdftotext` when installed, removes HTML tags, and in
 page and quote decodes HTML entities, applies Unicode NFKC, maps curly quotes and dashes to ASCII,
 joins words hyphenated across line breaks and collapses whitespace, then runs a fixed-string `grep`; it reads only found or not
-found. A page it cannot fetch or turn into text, or a quote not found, counts as not read; a quote
+found. A page it cannot fetch or turn into text, or a quote not found, counts as not read. A saved
+copy counts only for a page unreadable live: `sources/<file>` in the private repo the profile's
+Paths name (none: no copy counts), headed `saved <date> from <url>` as cited (a PDF: in
+`<file>.source`), once the owner's answer to the tracked step says they saved it from that URL
+(`log.md`: `Source copy: <file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private
+repo>`, `log --format=%h -- <file> [<file>.source]` prints exactly one commit, `status --porcelain`
+on them nothing, both exit 0, and `log --diff-filter=A --format=%cs` a date (else not read). Its
+date: the earlier of that and the header's; searched like a page, it confirms no claim dated later,
+a later year or version, or current behavior (an ask). Claude never writes under `sources/`. A quote
 not found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read
 is never confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5,
 "Stopped by a limit") is resumed or replaced first, and the claims a run marked `blocked` or
@@ -786,7 +806,13 @@ to the project's to-do list.
 (by a doc or code fix round, or the text the compute step writes), is leveled again by its content;
 at level 1-3 its changed lines are re-reviewed by the agent that found it, if any, plus its new
 level's full set. At most 2 fix rounds; the second round's changed lines still get that re-review,
-a review and not a third round. Still open, or the reviewers disagree on what is right:
+a review and not a third round. Findings mostly ambiguities in text this task's fixes added: the
+next fix round (else the next task there) cuts it to pointers, a rule the pointed-to text lacks kept
+as one sentence; a cut hunk is leveled by what it removes (never wording only), its re-review, given
+the removed lines and pointed-to section, returns per shortening-list item (below) the removed lines
+hold `found: <path:line>` quoting it, or `missing` (restored as one sentence in that round; after
+the last, the row's `open` holds `blocking: cut rule missing`; `log.md`: `Cut (W8): <doc> <section>;
+findings left <n>; kept <n>; missing <n>`). Still open, or the reviewers disagree on what is right:
 `builder-heavy` (Tier 3 row) computes both readings on synthetic cases in the run folder, and in the
 reference tool the profile names when the session can run it. The reading that matches the reference
 tool, or else the conservative one (by the profile's domain checklist and worst failure), is taken
