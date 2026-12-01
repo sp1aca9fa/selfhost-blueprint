@@ -331,16 +331,17 @@ export function describeUsage(file, nowS, timeZone) {
   const last = when === null ? 'no reply time' : from === 'reply' ? `last reply ${when}` : `read ${when}, no reply time`;
   let head = `${shown}, ${last}${id ? ` (session ${id.slice(0, 8)})` : ''}`;
   if (readAge < 0) head += ': stale (read time in the future)';
-  else if (age === null) head += ': stale (no reply time)';
+  else if (age === null) head += checks.some((c) => c.window) ? ': stale (a window has no reply time)' : ': stale';
   else if (age > STALE_AFTER_S && age !== readAge) head += `: stale (a window is ${longAge(age)} old)`;
   else if (age > STALE_AFTER_S) head += `: stale (${from === 'reply' ? 'no reply' : 'no session has reported'} for ${longAge(age)})`;
   else if (stale) head += ': stale (a reset has passed)';
   const lines = [head];
-  // Each window with its own age (fix 2 A5): the head's reply time is only the newest window's.
-  const old = (s) => (s === null ? 'age unknown' : `${longAge(s)} old`);
+  // Each window with its own age (fix 2 A5): the head's reply time is only the newest window's, so a
+  // window as old as it leaves its age out (fix 3 A4); an unknown age always shows.
+  const old = (s) => (s !== null && s === readAge ? '' : ` (${s === null ? 'age unknown' : `${longAge(s)} old`})`);
   for (const { spec, window, why, resetsAt, age: windowAge } of checks) {
     const at = spec.key === 'seven_day' ? weekly : clock;
-    if (window) lines.push(`${spec.label}: ${window.used_percentage}% used, resets ${at(window.resets_at, nowS, timeZone)} (${old(windowAge)})`);
+    if (window) lines.push(`${spec.label}: ${window.used_percentage}% used, resets ${at(window.resets_at, nowS, timeZone)}${old(windowAge)}`);
     else if (why === 'reset passed') lines.push(`${spec.label}: unknown (reset at ${clock(resetsAt, nowS, timeZone)} passed)`);
     else lines.push(`${spec.label}: unknown (${why})`);
   }
