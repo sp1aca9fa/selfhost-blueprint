@@ -8,7 +8,7 @@ NAME=reboot-window
 . "$(dirname "$(readlink -f "$0")")/box-common.sh"
 
 usage() { echo "usage: sudo reboot-window [--now] [--wait <min>] [--dry-run] | --check | --snapshot" >&2; exit 2; }
-NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN="" late="" kb=""
+NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN="" late="" kb="" kmsg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --now) NOW=1; shift ;;
@@ -37,6 +37,10 @@ if [ "$MODE" = hook ]; then
     [ -z "$why" ] || { echo "reboot-window: FAIL: no reboot into the kept kernel: $why"; exit 1; }
     mkdir -p "$STATE" && echo "$(date +%F) $(boot_id)" >"$KEPT.new" && mv "$KEPT.new" "$KEPT" ||
       { echo "reboot-window: FAIL: cannot write $KEPT: no reboot"; exit 1; }
+    # The window's staged alert goes to the queue only now (sent after the boot by boot-check's flush,
+    # triage-1 fix 2): never a reboot that goes unsaid (a mark from this boot does not count).
+    mkdir -p "$OUTBOX" && mv "$KEPTMSG" "$OUTBOX/$(date +%s).kept" ||
+      { echo "reboot-window: FAIL: cannot queue its alert ($KEPTMSG): no reboot"; exit 1; }
     echo "reboot-window: rebooting (kept kernel $RUNNING)"; exit 0
   fi
   id="$(entry_id "$HOOK_K")" || { echo "reboot-window: FAIL: no single GRUB entry for kernel $HOOK_K"; exit 1; }
@@ -62,7 +66,8 @@ snapshot() {
   for a in failed apps serve targets; do mv "$STATE/$a.new" "$STATE/$a.snap"; done
 }
 # A run at or after 06:00 without the needed reboot counts the days since it became due; from the
-# third it alerts once a day (W37: alert after 3 missed days).
+# third it alerts once a day (W37: alert after 3 missed days). A reboot into the kept kernel leaves
+# the new kernel's need due, so the text says the need waited, not that no reboot came (triage-1 fix 4).
 missed() {
   local since today days="an unknown number of"
   [ "$NOW" = 0 ] && [ "$(date +%H%M)" -ge 0600 ] || return 0
@@ -70,7 +75,7 @@ missed() {
   since="$(cat "$STATE/due-since" 2>/dev/null || echo "$today")"
   [[ ! "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
     days=$((($(date -u -d "$today 12:00" +%s) - $(date -u -d "$since 12:00" +%s)) / 86400 + 1)) # UTC: a DST day is 24 h too
-  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -lt 3 ] || alert_once missed "no reboot for $days days while one is needed${need:+ ($need)}: $1"
+  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -lt 3 ] || alert_once missed "a needed reboot has waited $days days${need:+ ($need)}: $1"
 }
 # needrestart (Q1, owner G31): when dpkg changed something since this boot, a service still on old
 # libraries (needrestart -b lists it; nothing is restarted one by one) makes a reboot needed (NR_SVC).
@@ -156,19 +161,20 @@ if { is_bad "$RUNNING" && [ -n "$COMMITTED" ] && [ "$COMMITTED" != "$RUNNING" ];
   { [ -n "$SAVED" ] && [ "$(entry_id "$NEWEST" || true)" = "$SAVED" ]; }; then
   target=default what="default kernel ${COMMITTED:-$NEWEST}"
   grep -qF 'set default="${saved_entry}"' "$GRUBDIR/grub.cfg" || { alert_once default "a reboot is needed ($need) but grub.cfg does not boot saved_entry (GRUB_DEFAULT is not saved): no reboot"; exit 1; }
+  ne="$(next_entry)" && [ -z "$ne" ] || { alert_once default "a reboot is needed ($need) but GRUB's one-shot next_entry is set (${ne:-grubenv unreadable}): no reboot"; exit 1; }
 else
   target="$NEWEST" what="trial kernel $NEWEST" gb="$(grub_blocker "$NEWEST")"
   why="${gb:-$(box_blocker)}"
   [ -n "$why" ] || [ "$NOW" = 1 ] || [ "$hm" -le 0530 ] || late="too late for a trial today (after 05:30)"
   if [ -n "$why$late" ] && [ -n "$NR_SVC" ] && [ -z "$gb" ]; then kb="$(kept_blocker)"; [ -n "$kb" ] || target=kept; fi
-  if [ "$target" = kept ]; then
-    what="kept kernel $RUNNING" k="reboots"
-    [ "$OBS$DRY" = 00 ] || k="would reboot (dry run)"
-    [ -n "$late" ] || alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. The window $k into the kept kernel $RUNNING instead, for the services on old libraries: $NR_SVC."
+  if [ "$target" = kept ]; then # the reboot itself is alerted by the hook, once it is sure (triage-1 fix 2)
+    what="kept kernel $RUNNING"
+    [ -n "$late" ] || alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why."
     need="services run old libraries: $NR_SVC; kernel $NEWEST waits: ${why:-$late}"
+    kmsg="rebooting into the kept kernel $RUNNING for the services on old libraries: $NR_SVC; kernel $NEWEST waits: ${why:-$late}"
   else
     [ -z "$why" ] || { alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. No reboot${kb:+ (none into the kept kernel: $kb)}${NR_SVC:+; services also run old libraries: $NR_SVC}."; exit 1; }
-    [ -z "$late" ] || { echo "reboot-window: busy: $late"; missed "too late for a trial"; exit 75; }
+    [ -z "$late" ] || { echo "reboot-window: busy: $late"; missed "too late for a trial${kb:+; none into the kept kernel: $kb}"; exit 75; }
   fi
 fi
 why="$(busy)"
@@ -179,12 +185,16 @@ if [ "$DRY" = 1 ] || [ "$OBS" = 1 ]; then
   exit 0
 fi
 
+[ -z "$kmsg" ] || { mkdir -p "$STATE" && printf '%s: %s\n' "$NAME" "$kmsg" >"$KEPTMSG"; } ||
+  { alert_once kept "cannot write $KEPTMSG: no reboot into the kept kernel"; exit 1; }
 echo "reboot-window: reboot needed ($need): stopping the apps"
 rc=0
 box-stop --reboot --wait "$WAIT_MIN" --before-reboot "reboot-window --hook $target" 2>&1 | tee "$STATE/last-stop.log" || rc="${PIPESTATUS[0]}"
 [ "$rc" != 0 ] || exit 0
+rm -f "$KEPTMSG" # no reboot: its staged alert would be untrue
 [ ! -f "$TRIAL" ] || [ "$(cut -d' ' -f3 "$TRIAL")" != "$(boot_id)" ] || disarm
-why="$(grep -F 'FAIL:' "$STATE/last-stop.log" | tail -1)" || why="box-stop exit $rc" # its reason, not the restart line after it
+why="$(grep -F 'reboot-window: FAIL:' "$STATE/last-stop.log" | tail -1)" || # the hook's reason first, else box-stop's
+  why="$(grep -F 'FAIL:' "$STATE/last-stop.log" | tail -1)" || why="box-stop exit $rc" # not the restart line after it
 [ "$rc" != 75 ] || { echo "reboot-window: busy: box-stop gave up"; missed "$why"; exit 75; }
 alert "the reboot ($what) failed: $why"
 exit 1

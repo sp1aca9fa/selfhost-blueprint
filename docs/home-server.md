@@ -130,7 +130,7 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   the last boot (so its snapshot stays the one from before; up over 30 minutes without it: an
   alert, since boot-check never ran). Busy means no reboot; the next run tries
   again. The reboot goes through `box-stop` (section 8), which checks again right before it. No
-  reboot for 3 days while one is needed: an alert.
+  reboot for 3 days while one is needed (or the new kernel waiting 3 days): an alert.
 - A new kernel boots once on trial, armed by 05:30. After every boot `boot-check` (up to 8 minutes)
   keeps it as GRUB's default only when Tailscale runs, the Serve config is the one from before the
   reboot, every Serve target and app that answered or was active then is so again, and no system
@@ -143,9 +143,11 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   active hardware watchdog (not softdog; driver `BOX_WATCHDOG_MODULE`, loaded early even if
   blacklisted), and it is armed by 05:30. Without them: no trial, an alert each day naming why (too
   late in the day: none; the next morning tries again). The box still reboots only when services run
-  old libraries and the block is Tailscale, the watchdog or the hour, never GRUB: into the kept kernel
+  old libraries and the block is Tailscale stopped or logged out (tailscaled itself down: the
+  snapshot fails, an alert, no reboot), the watchdog or the hour, never GRUB: into the kept kernel
   (the running one and GRUB's saved default, no one-shot entry set; checked again right before the
-  reboot), at most once a day (`/var/lib/selfhost-box/kept-reboot`); the alert names that kernel.
+  reboot), at most once a day (`/var/lib/selfhost-box/kept-reboot`). Each such reboot is alerted
+  after it, naming that kernel and why the new one waits (also when too late).
 - Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
   quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
   `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.

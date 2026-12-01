@@ -6,7 +6,7 @@ if [ -n "$R" ] && [ ! -e "$R/.box-test-root" ]; then
   exit 1
 fi
 CONF="$R/etc/selfhost-box/box.conf" STATE="$R/var/lib/selfhost-box" RUN="$R/run/selfhost-box" GRUBDIR="$R/boot/grub"
-TRIAL="$STATE/trial" BAD="$STATE/kernels-bad" OUTBOX="$STATE/alerts-pending" KEPT="$STATE/kept-reboot"
+TRIAL="$STATE/trial" BAD="$STATE/kernels-bad" OUTBOX="$STATE/alerts-pending" KEPT="$STATE/kept-reboot" KEPTMSG="$STATE/kept-reboot-alert"
 LOCKS=("$R/var/lib/dpkg/lock-frontend" "$R/var/lib/dpkg/lock" "$R/var/lib/apt/lists/lock"
   "$R/var/cache/apt/archives/lock" "$RUN/backup-pull.lock")
 DRY=0 WHY=""
@@ -168,13 +168,14 @@ box_blocker() {
 }
 trial_blocker() { local w; w="$(grub_blocker "$1")"; [ -n "$w" ] || w="$(box_blocker)"; [ -z "$w" ] || echo "$w"; }
 
-# G36 (owner, 2026-12-02): when a new kernel cannot be tried, a reboot into the kept kernel lets library
-# fixes in. The kept kernel is the one running now, not marked bad and GRUB's saved default (COMMITTED);
-# GRUB boots it next: grub.cfg boots saved_entry and no one-shot next_entry is set. At most one such
-# reboot a day: $KEPT holds "<date> <boot id>" from the hook (this boot's id: that reboot never came;
-# unreadable counts as done). Prints the first reason there is none.
+# G36 (Claude's call under G46, 2026-12-02): when a new kernel cannot be tried, a reboot into the kept
+# kernel lets library fixes in. The kept kernel is the one running now, not marked bad and GRUB's saved
+# default (COMMITTED); GRUB boots it next: grub.cfg boots saved_entry and no one-shot next_entry is set.
+# At most one such reboot a day: $KEPT holds "<date> <boot id>" from the hook (this boot's id: that
+# reboot never came). An unreadable mark counts as done on the day it was written (its file time; an
+# unknown time counts as today), never later (triage-1 fix 3). Prints the first reason there is none.
 kept_blocker() {
-  local ne d="" b=""
+  local ne d="" b="" m
   ! is_bad "$RUNNING" || { echo "the running kernel $RUNNING is marked bad"; return 0; }
   [ -n "$COMMITTED" ] && [ "$COMMITTED" = "$RUNNING" ] || { echo "GRUB's default is not the running kernel $RUNNING"; return 0; }
   grep -qF 'set default="${saved_entry}"' "$GRUBDIR/grub.cfg" || { echo "grub.cfg does not boot saved_entry"; return 0; }
@@ -182,6 +183,10 @@ kept_blocker() {
   [ -z "$ne" ] || { echo "GRUB's one-shot next_entry is set ($ne)"; return 0; }
   [ -e "$KEPT" ] || return 0
   read -r d b <"$KEPT" 2>/dev/null || true
-  [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && { [ "$d" != "$(date +%F)" ] || [ "$b" = "$(boot_id)" ]; } ||
-    echo "the box already rebooted into the kept kernel today (or $KEPT is unreadable)"
+  if [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    [ "$d" != "$(date +%F)" ] || [ "$b" = "$(boot_id)" ] || echo "the box already rebooted into the kept kernel today"
+  else
+    m="$(stat -c %Y "$KEPT" 2>/dev/null || true)"
+    [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -lt "$(date -d "$(date +%F)" +%s)" ] || echo "$KEPT is unreadable and was written today"
+  fi
 }
