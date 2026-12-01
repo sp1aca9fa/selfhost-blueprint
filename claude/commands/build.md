@@ -9,9 +9,10 @@ This file is the loop for every project built on the blueprint, used by `/build`
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
 trust-territory paths, models and efforts, owner list, standing rules, CHECKS, paths. No profile:
-say so and stop. Only the blueprint repo itself (top level `$B`, or a run-folder clone whose
-origin is `$B`) runs without one: class A's rows (`$B/claude/README.md`), its ledgers in the run
-folder.
+say so and stop. Only the blueprint repo itself runs without one (top level `$B` or one of its
+worktrees: `git rev-parse --git-common-dir` resolves to `$B/.git`; or a run-folder clone whose
+origin resolves, `readlink -f`, to `$B`): class A's rows (`$B/claude/README.md`), its ledgers in
+`$B/private/ledgers/` (committed in the private repo).
 
 Section 9 (doc review), and every rule here that names it or a doc level, applies only in a project
 that has adopted it: its `CLAUDE.md` points to section 9 ("after adoption" means from that commit).
@@ -83,14 +84,16 @@ The strongest automated layer, before anything reaches the owner.
    it: the project session commits the patch once the back-check call is logged.
 5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
    `triage` merges.
-6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never when section 5
-   step 7's `fix_caused` rule applies; never in a second approach) only when each fix is text quoted
-   in a reviewer's report saved in full, committed character for character, or restores removed text
-   a finding asks back (given the finding the removal fixed); a code fix adds a test failing without
-   it. Then CHECKS, a grep that each text is in place, and a re-review by that reviewer in its mode;
-   what it finds is still open, never another round. `log.md`: `Third round (G34): <finding>
-   <report> grep ok` per fix. Still open: one different approach or a smaller scope (a new plan, the
-   same steps). Still open: section 4, rows 6a-6b.
+6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never in a second
+   approach) only when each fix is the replacement its own finding proposes, quoted in that
+   reviewer's report saved in full (never triage's text, never two merged), committed character for
+   character, or restores removed text a finding asks back (given the finding the removal fixed); a
+   code fix adds a test failing without it. Then CHECKS, a grep (line breaks and indentation
+   collapsed: `tr -s ' \n' ' '`) that each text is in place, and a re-review by that reviewer in its
+   mode; what it finds is still open, never another round. `log.md` per fix: `Third round (G34):
+   <finding> <report> grep ok`, and for a code fix `; <test> failed without the fix` with its output.
+   Still open: one different approach or a smaller scope (a new plan, the same steps). Still open:
+   section 4, rows 6a-6b.
 7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
