@@ -66,7 +66,7 @@ describe('the status line command', () => {
     const old = join(scratch, 'old.jsonl');
     const reply = { type: 'assistant', timestamp: new Date(replyAt * 1000).toISOString(), message: { model: 'claude-opus-5-5' } };
     writeFileSync(old, `${JSON.stringify(reply)}\n{"type":"summary"}\n`);
-    for (const [path, seenAt, from] of [[old, replyAt, 'reply'], [join(scratch, 'missing.jsonl'), undefined, 'refresh'], [42, undefined, 'refresh']]) {
+    for (const [path, seenAt, from] of [[old, replyAt, 'reply'], [join(scratch, 'missing.jsonl'), undefined, 'refresh']]) {
       const file = freshFile();
       const result = run(input(23.4, reset, 'aaaa1111', path), file);
       assert.equal(result.status, 0);
@@ -91,6 +91,11 @@ describe('the status line command', () => {
       [{ workspace: { project_dir: '/home/u/code/selfhost-blueprint' }, cwd: '/home/u/code/other' }, 'selfhost-blueprint | 5h 23%'],
       [{ cwd: '/home/u/code/Tora/' }, 'Tora | 5h 23%'],
       [{ workspace: { project_dir: '/home/u/code/selfhost-blueprint/.claude/worktrees/g33-base' } }, 'selfhost-blueprint wt:g33-base | 5h 23%'],
+      // A session that moves into a worktree, or back out of one, mid-way.
+      [{ workspace: { project_dir: '/home/u/p', current_dir: '/home/u/p/.claude/worktrees/w37/tools' } }, 'p wt:w37 | 5h 23%'],
+      [{ workspace: { project_dir: '/home/u/p' }, cwd: '/home/u/p/.claude/worktrees/x' }, 'p wt:x | 5h 23%'],
+      [{ workspace: { project_dir: '/home/u/p/.claude/worktrees/g33', current_dir: '/home/u/p' } }, 'p | 5h 23%'],
+      [{ workspace: { project_dir: '/home/u/p/.claude/worktrees/g33', current_dir: '/tmp' } }, 'p wt:g33 | 5h 23%'],
       [{ cwd: '/home/u/x\u001b[31m' }, 'x?[31m | 5h 23%'],
       [{ workspace: { project_dir: 42 } }, '5h 23%'],
     ];

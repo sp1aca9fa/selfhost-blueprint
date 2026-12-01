@@ -23,12 +23,14 @@
 //   most SAME_RESET_S apart are one window: on an equal `seen_at` the higher percent is kept. A bad
 //   stored value lasts until the next live reading; an idle session cannot undo a busy one's.
 // - A window the input lacks keeps the stored one; a stored window past its reset is dropped; an
-//   input with no valid window writes nothing. `read_at` is the newest `seen_at` written (the
-//   write time if a written window has none), `read_from` its source (`reply` or `refresh`),
-//   `session_id` the session that dated it. The age counts from `read_at`.
+//   input with no valid window writes nothing. `read_at` is the newest `seen_at` written (an
+//   undated window never sets it: with none dated the stored one stays, else none), `read_from`
+//   its source (`reply` or `refresh`), `session_id` the session that dated it.
+// - Each window's age counts from its own `seen_at` (none: unknown); the reading's age is its
+//   oldest window's, so a fresh window never makes an old one look fresh.
 // - The write is atomic: a temp file in the same folder, then a rename.
-// - Stale: no file, an unreadable one, a read over 10 minutes old (spec) or in the future, or a
-//   stored window past its reset; the summary (the loop's log line) then ends in " stale" (spec
+// - Stale: no file, an unreadable one, an age over 10 minutes (spec), unknown or in the future,
+//   or a stored window past its reset; the summary (the loop's log line) then ends in " stale" (spec
 //   acceptance 3). A valid window is still given when stale: /build decides.
 // - Every time in the file is epoch seconds. The path is resolved at call time, never at import.
 
@@ -122,7 +124,7 @@ export function mergeWindow(stored, incoming) {
   return sameWindow && stored.used_percentage > incoming.used_percentage ? stored : incoming;
 }
 
-// `{data}`, or `{why}`: 'no file' or 'unreadable file' (bad JSON, another version, no read time).
+// `{data}`, or `{why}`: 'no file' or 'unreadable file' (bad JSON, another version, a bad read time).
 export function readUsage(file) {
   let data;
   try {
@@ -130,7 +132,7 @@ export function readUsage(file) {
   } catch (err) {
     return { why: err?.code === 'ENOENT' ? 'no file' : 'unreadable file' };
   }
-  const ok = data && typeof data === 'object' && data.version === VERSION && isNumber(data.read_at);
+  const ok = data && typeof data === 'object' && data.version === VERSION && (data.read_at === undefined || isNumber(data.read_at));
   return ok ? { data } : { why: 'unreadable file' };
 }
 
@@ -154,13 +156,16 @@ const clock = (epochS, nowS, timeZone) => {
 };
 
 // The status line: `5h 23% (resets 15:00) | 7d 41% (resets Fri 03:00)` (W63: the weekly reset
-// with its weekday, as it can be days away), an unknown window as `5h ?`.
-const weekday = (epochS, timeZone) =>
-  new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(new Date(epochS * 1000));
+// with its weekday, as it can be days away; with its date when over 6 days away, so it never reads
+// as later today), an unknown window as `5h ?`.
+const weekly = (epochS, nowS, timeZone) =>
+  epochS - nowS > 6 * 86400
+    ? clock(epochS, nowS, timeZone)
+    : new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(new Date(epochS * 1000));
 export function statusText(record, nowS, timeZone) {
   const [five, seven] = WINDOWS.map((spec) => record[spec.key] ?? null);
   const left = five ? `5h ${Math.round(five.used_percentage)}% (resets ${clock(five.resets_at, nowS, timeZone)})` : '5h ?';
-  return `${left} | ${seven ? `7d ${Math.round(seven.used_percentage)}% (resets ${weekday(seven.resets_at, timeZone)})` : '7d ?'}`;
+  return `${left} | ${seven ? `7d ${Math.round(seven.used_percentage)}% (resets ${weekly(seven.resets_at, nowS, timeZone)})` : '7d ?'}`;
 }
 
 // The status line's work: checks the input's windows, merges them into the file, returns the line.
@@ -185,10 +190,13 @@ export function recordStatus(input, { file, nowS, timeZone }) {
     const merged = mergeWindow(checkWindow(stored[spec.key], spec, nowS).window ?? null, incoming[spec.key]);
     if (merged) record[spec.key] = merged;
   }
-  const times = WINDOWS.filter((spec) => record[spec.key]).map((spec) => record[spec.key].seen_at);
-  if (!times.every(isNumber)) {
-    // An undated window was written: its age is unknown, so the write time, flagged (today's rule).
-    Object.assign(record, { read_at: Math.floor(nowS), read_from: 'refresh', session_id: plainId(input.session_id) });
+  const times = WINDOWS.map((spec) => record[spec.key]?.seen_at).filter(isNumber);
+  if (!times.length) {
+    // Nothing dated: an undated window never dates the file, so the stored read time stays, or none.
+    const keep = isNumber(stored.read_at);
+    record.read_from = keep && stored.read_from === 'reply' ? 'reply' : 'refresh';
+    if (keep) record.read_at = stored.read_at;
+    record.session_id = plainId(keep ? stored.session_id : input.session_id);
   } else {
     const readAt = Math.max(...times);
     const fromStored = readAt === stored.read_at && stored.read_from === 'reply';
@@ -215,45 +223,58 @@ function inspect(file, nowS) {
   requireFile(file);
   const read = readUsage(file);
   if (!read.data) return { why: read.why };
-  const age = Math.floor(nowS - read.data.read_at);
+  const { data } = read;
+  const readAge = isNumber(data.read_at) ? Math.floor(nowS - data.read_at) : null;
   // A file without `read_from` (from before D2) is `refresh`.
-  const from = read.data.read_from === 'reply' ? 'reply' : 'refresh';
-  const checks = WINDOWS.map((spec) => ({ spec, ...checkWindow(read.data[spec.key], spec, nowS) }));
-  const stale = age > STALE_AFTER_S || age < 0 || checks.some((c) => c.why === 'reset passed');
-  return { data: read.data, age, from, checks, stale };
+  const from = data.read_from === 'reply' ? 'reply' : 'refresh';
+  const checks = WINDOWS.map((spec) => {
+    const check = checkWindow(data[spec.key], spec, nowS);
+    return { spec, ...check, age: isNumber(check.window?.seen_at) ? Math.floor(nowS - check.window.seen_at) : null };
+  });
+  // The oldest given window's age (unknown if one is undated); with no window, the read time's.
+  const given = checks.filter((c) => c.window);
+  const age = !given.length ? readAge : given.some((c) => c.age === null) ? null : Math.max(...given.map((c) => c.age));
+  const stale = age === null || age > STALE_AFTER_S || age < 0 || checks.some((c) => c.why === 'reset passed');
+  return { data, age, readAge, from, checks, stale };
 }
 
-// The machine form for /build: {fiveHour, sevenDay, ageSeconds, ageFrom, stale, summary}.
+// The machine form for /build: {fiveHour, sevenDay, ageSeconds, ageFrom, stale, summary}; each
+// window {pct, resetsAt, ageSeconds}.
 export function assess(file, nowS) {
   const seen = inspect(file, nowS);
   const result = { fiveHour: null, sevenDay: null, ageSeconds: null, ageFrom: null, stale: true, summary: `unknown (${seen.why})` };
   if (seen.data) {
-    for (const { spec, window } of seen.checks) {
-      if (window) result[spec.name] = { pct: window.used_percentage, resetsAt: new Date(window.resets_at * 1000).toISOString() };
+    for (const { spec, window, age } of seen.checks) {
+      if (window) result[spec.name] = { pct: window.used_percentage, resetsAt: new Date(window.resets_at * 1000).toISOString(), ageSeconds: age };
     }
     result.ageSeconds = seen.age;
     result.ageFrom = seen.from;
     result.stale = seen.stale;
     const parts = seen.checks.map(({ spec, window, why }) => `${spec.short} ${window ? `${window.used_percentage}%` : `unknown (${why})`}`);
-    result.summary = `${parts.join(' ')} age ${shortAge(seen.age)}${seen.from === 'refresh' ? ' (refresh)' : ''}`;
+    result.summary = `${parts.join(' ')} age ${seen.age === null ? 'unknown' : shortAge(seen.age)}${seen.from === 'refresh' ? ' (refresh)' : ''}`;
   }
   if (result.stale) result.summary += ' stale';
   return result;
 }
 
 // The check's fresh reading (plan 1b): a reply's own status line write can land just after the
-// check starts, so a reading old by age (not a passed reset, a future time or no file) waits up to
-// waitMs for `read_at` to change, then is assessed again.
+// check starts, and another session's write or an older own one can hide this session's newer
+// usage. So unless the stored reading is this session's (`ownId`) and at most OWN_WRITE_S old,
+// it waits up to waitMs (2 s in all) for a write that changes `read_at` or `session_id`, then
+// is assessed again. No readable file: no wait.
 export const WRITE_WAIT_MS = 2000;
+export const OWN_WRITE_S = 30;
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function assessWaiting(file, { now = () => Date.now() / 1000, pause = sleep, waitMs = WRITE_WAIT_MS } = {}) {
+export function assessWaiting(file, { ownId, now = () => Date.now() / 1000, pause = sleep, waitMs = WRITE_WAIT_MS } = {}) {
   const first = assess(file, now());
-  if (!(first.ageSeconds > STALE_AFTER_S)) return first;
-  const readAt = () => readUsage(file).data?.read_at;
-  const was = readAt();
+  const data = readUsage(file).data;
+  const own = typeof ownId === 'string' && SESSION_ID.test(ownId) && data?.session_id === ownId;
+  if (!data || (own && isNumber(first.ageSeconds) && first.ageSeconds >= 0 && first.ageSeconds <= OWN_WRITE_S)) return first;
+  const mark = (d) => d && `${d.read_at}|${d.session_id}`;
+  const was = mark(data);
   for (let waited = 0; waited < waitMs; waited += 100) {
     pause(100);
-    if (readAt() !== was) break;
+    if (mark(readUsage(file).data) !== was) break;
   }
   return assess(file, now());
 }
@@ -264,9 +285,8 @@ export function assessWaiting(file, { now = () => Date.now() / 1000, pause = sle
 // or no plain own id, since own agents could not be told apart. A folder that cannot be read, or a
 // file gone between list and stat, is skipped.
 export const AGENTS_WITHIN_S = 120;
-const OWN_ID = /^[A-Za-z0-9-]{1,128}$/;
 export function otherAgents(configDir, ownId, nowS) {
-  if (typeof ownId !== 'string' || !OWN_ID.test(ownId)) return null;
+  if (typeof ownId !== 'string' || !SESSION_ID.test(ownId)) return null;
   const dirs = (path) => {
     try {
       return readdirSync(path, { withFileTypes: true });
@@ -301,11 +321,14 @@ export function describeUsage(file, nowS, timeZone) {
   const seen = inspect(file, nowS);
   if (seen.why === 'no file') return [`No usage file at ${shown}: usage unknown (stale).`];
   if (!seen.data) return [`${shown} is unreadable: usage unknown (stale).`];
-  const { age, from, checks, stale } = seen;
+  const { age, readAge, from, checks, stale } = seen;
   const id = typeof seen.data.session_id === 'string' && SESSION_ID.test(seen.data.session_id) ? seen.data.session_id : null;
-  const when = age < 0 ? 'in the future' : `${longAge(age)} ago`;
-  let head = `${shown}, ${from === 'reply' ? `last reply ${when}` : `read ${when}, no reply time`}${id ? ` (session ${id.slice(0, 8)})` : ''}`;
-  if (age < 0) head += ': stale (read time in the future)';
+  const when = readAge === null ? null : readAge < 0 ? 'in the future' : `${longAge(readAge)} ago`;
+  const last = when === null ? 'no reply time' : from === 'reply' ? `last reply ${when}` : `read ${when}, no reply time`;
+  let head = `${shown}, ${last}${id ? ` (session ${id.slice(0, 8)})` : ''}`;
+  if (readAge < 0) head += ': stale (read time in the future)';
+  else if (age === null) head += ': stale (no reply time)';
+  else if (age > STALE_AFTER_S && age !== readAge) head += `: stale (a window is ${longAge(age)} old)`;
   else if (age > STALE_AFTER_S) head += `: stale (${from === 'reply' ? 'no reply' : 'no session has reported'} for ${longAge(age)})`;
   else if (stale) head += ': stale (a reset has passed)';
   const lines = [head];
@@ -321,7 +344,7 @@ export function describeUsage(file, nowS, timeZone) {
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const at = args.indexOf('--session');
-  // The own session id, by default the one Claude Code's Bash tool sets.
+  // The own session id (the wait and agentsOther), by default the one Claude Code's Bash tool sets.
   const ownId = at === -1 ? process.env.CLAUDE_CODE_SESSION_ID : args[at + 1];
   const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1);
   if (rest.some((arg) => arg !== '--json') || (at !== -1 && (ownId === undefined || ownId.startsWith('--')))) {
@@ -333,7 +356,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     const file = usageFile();
     const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     if (json) {
-      const result = assessWaiting(file);
+      const result = assessWaiting(file, { ownId });
       console.log(JSON.stringify({ ...result, agentsOther: otherAgents(configDir, ownId, Date.now() / 1000) }));
     } else {
       const nowS = Date.now() / 1000;

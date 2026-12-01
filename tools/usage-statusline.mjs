@@ -35,16 +35,23 @@ async function readStdin() {
 }
 
 // The session's project folder name first, a worktree's name after it (W63):
-// `selfhost-blueprint wt:g33-base`. From `workspace.project_dir`, else `cwd`; worktrees are
-// <project>/.claude/worktrees/<name>. Control characters never reach the terminal.
+// `selfhost-blueprint wt:g33-base`. The project from `workspace.project_dir`, else `cwd`; the
+// worktree (<project>/.claude/worktrees/<name>) from `workspace.current_dir`, else `cwd`, so a
+// session that moves into one mid-way shows it; a current folder outside the project keeps the
+// project_dir's worktree. Control characters never reach the terminal.
+const parts = (d) => (typeof d === 'string' ? d.split(/[\\/]+/).filter(Boolean) : []);
+const first = (...dirs) => dirs.find((d) => typeof d === 'string' && d !== '');
+const treeAt = (p, i) => (p[i] === '.claude' && p[i + 1] === 'worktrees' && p[i + 2]) || null;
 function place(input) {
-  const dir = [input?.workspace?.project_dir, input?.cwd].find((d) => typeof d === 'string' && d !== '');
-  if (!dir) return '';
-  const parts = dir.split(/[\\/]+/).filter(Boolean);
-  const at = parts.lastIndexOf('worktrees');
-  const tree = at >= 2 && at < parts.length - 1 && parts[at - 1] === '.claude';
-  const name = tree ? `${parts[at - 2]} wt:${parts[at + 1]}` : (parts.at(-1) ?? '');
-  return name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
+  let root = parts(first(input?.workspace?.project_dir, input?.cwd));
+  const at = root.lastIndexOf('.claude');
+  const started = at >= 1 ? treeAt(root, at) : null;
+  if (started) root = root.slice(0, at);
+  if (!root.length) return '';
+  const here = parts(first(input?.workspace?.current_dir, input?.cwd));
+  const inside = here.length >= root.length && root.every((p, i) => here[i] === p);
+  const tree = inside ? treeAt(here, root.length) : started;
+  return `${root.at(-1)}${tree ? ` wt:${tree}` : ''}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
 }
 
 async function main() {
