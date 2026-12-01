@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -180,5 +180,100 @@ describe('the status line command', () => {
     const last = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(last.five_hour.used_percentage, 40);
     assert.equal(last.session_id, 'idle');
+  });
+});
+
+describe("the status line's task ETA (W62)", () => {
+  let projects = 0;
+  // A project folder with run folders; each run is [folder, eta (object or raw text), age in s].
+  const project = (runs) => {
+    const dir = join(scratch, `project-${(projects += 1)}`);
+    mkdirSync(join(dir, '.agent-runs'), { recursive: true });
+    for (const [name, eta, ageS = 0] of runs) {
+      mkdirSync(join(dir, '.agent-runs', name), { recursive: true });
+      const file = join(dir, '.agent-runs', name, 'eta.json');
+      writeFileSync(file, typeof eta === 'string' ? eta : JSON.stringify(eta));
+      const at = Date.now() / 1000 - ageS;
+      utimesSync(file, at, at);
+    }
+    return dir;
+  };
+  const line = (dir, where = 'project_dir') => {
+    const base = JSON.parse(input(23.4, nowS() + 2 * H));
+    const at = where === 'project_dir' ? { workspace: { project_dir: dir } } : { cwd: dir };
+    const result = run(JSON.stringify({ ...base, ...at }), freshFile());
+    assert.equal(result.status, 0);
+    return result.stdout;
+  };
+  const name = (dir) => dir.split('/').at(-1);
+  // TZ is UTC for every child (top of the file), so the clock text is the UTC one.
+  const today = new Date();
+  today.setUTCHours(23, 59, 0, 0);
+  const tomorrow = new Date(today.getTime() + 3 * H * 1000 + 4 * 60 * 1000);
+  const dm = `${String(tomorrow.getUTCDate()).padStart(2, '0')}/${String(tomorrow.getUTCMonth() + 1).padStart(2, '0')}`;
+  const eta = (task, finish, more = {}) => ({ task, stage: 'review 1', finish, paused: null, done: false, updated: new Date().toISOString(), ...more });
+
+  it('shows the task and its finish after the project name; the date only when not today', () => {
+    const dir = project([['2026-12-01-w62-eta', eta('w62-eta', today.toISOString())]]);
+    assert.ok(line(dir).startsWith(`${name(dir)} | w62-eta ~23:59 | 5h 23% (resets `), line(dir));
+    const later = project([['2026-12-01-w62-eta', eta('w62-eta', tomorrow.toISOString().replace('Z', '+00:00'))]]);
+    assert.ok(line(later, 'cwd').startsWith(`${name(later)} | w62-eta ~03:03 ${dm} | 5h 23%`), line(later, 'cwd'));
+    const offset = project([['2026-12-01-w62-eta', eta('w62-eta', '2026-12-01T14:00:00+09:00')]]);
+    assert.match(line(offset), /\| w62-eta ~05:00( 01\/12)? \| 5h 23%/);
+  });
+
+  it('paused, or no readable finish: says so, never a made-up time', () => {
+    const cases = [
+      [eta('t', today.toISOString(), { paused: 'usage 5h until 15:20' }), 't paused'],
+      [eta('t', null), 't ~?'],
+      [eta('t', 'soon'), 't ~?'],
+      [eta('t', 1767225600), 't ~?'],
+      [{ task: 't' }, 't ~?'],
+      [eta('t\u001b[31m', today.toISOString()), 't?[31m ~23:59'],
+      [eta('x'.repeat(60), today.toISOString()), `${'x'.repeat(40)} ~23:59`],
+    ];
+    for (const [file, shown] of cases) {
+      const dir = project([['2026-12-01-t', file]]);
+      assert.ok(line(dir).startsWith(`${name(dir)} | ${shown} | 5h 23%`), `${JSON.stringify(file)}: ${line(dir)}`);
+    }
+  });
+
+  it('the newest unfinished file by time wins; done, stale, unparsable and taskless ones are skipped', () => {
+    const dir = project([
+      ['2026-12-01-a-newest-done', eta('done-one', today.toISOString(), { done: true }), 10],
+      ['2026-12-01-b-half-written', '{"task":"half', 20],
+      ['2026-12-01-c-no-task', eta(42, today.toISOString()), 30],
+      ['2026-11-01-d-old-name-new-file', eta('picked', today.toISOString()), 40],
+      ['2026-12-01-e-older', eta('older', today.toISOString()), 50],
+      ['2026-12-01-f-array', '[]', 5],
+    ]);
+    assert.ok(line(dir).startsWith(`${name(dir)} | picked ~23:59 | 5h`), line(dir));
+    const stale = project([['2026-12-01-stale', eta('stale', today.toISOString()), 25 * H]]);
+    assert.ok(line(stale).startsWith(`${name(stale)} | 5h 23%`), line(stale));
+  });
+
+  it('no run folders, odd entries or a huge file: no task, the line as before, exit 0', () => {
+    const none = join(scratch, `project-${(projects += 1)}`);
+    mkdirSync(none);
+    const asFile = join(scratch, `project-${(projects += 1)}`);
+    mkdirSync(asFile);
+    writeFileSync(join(asFile, '.agent-runs'), 'not a folder');
+    const odd = project([]);
+    mkdirSync(join(odd, '.agent-runs', 'x', 'eta.json'), { recursive: true });
+    writeFileSync(join(odd, '.agent-runs', 'handoff.md'), 'x');
+    const huge = project([['2026-12-01-huge', JSON.stringify({ ...eta('huge', today.toISOString()), pad: 'x'.repeat(5000) })]]);
+    for (const dir of [none, asFile, odd, huge, join(scratch, 'no-such-project')]) {
+      assert.ok(line(dir).startsWith(`${name(dir)} | 5h 23% (resets `), line(dir));
+    }
+    const saku = project([['2026-12-01-t', eta('t', today.toISOString())]]);
+    assert.equal(run(JSON.stringify({ session_id: 'x', cwd: saku }), freshFile()).stdout, `${name(saku)} | t ~23:59 | usage: not reported yet\n`);
+  });
+
+  it('reads only the 64 last run folders by name', () => {
+    const runs = Array.from({ length: 64 }, (_, i) => [`2026-12-${String((i % 28) + 1).padStart(2, '0')}-r${String(i).padStart(2, '0')}`, '{}']);
+    const dir = project([['2026-01-01-first', eta('first', today.toISOString())], ...runs]);
+    assert.ok(line(dir).startsWith(`${name(dir)} | 5h 23%`), line(dir));
+    const fewer = project([['2026-01-01-first', eta('first', today.toISOString())], ...runs.slice(1)]);
+    assert.ok(line(fewer).startsWith(`${name(fewer)} | first ~23:59 | 5h 23%`), line(fewer));
   });
 });

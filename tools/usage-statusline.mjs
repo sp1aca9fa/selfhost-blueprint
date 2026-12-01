@@ -8,7 +8,11 @@
 //   "statusLine": {"type": "command", "command": "node <blueprint>/tools/usage-statusline.mjs",
 //                  "refreshInterval": 60}
 
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
 const FALLBACK = 'usage ?';
+const clean = (text) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
 // Claude Code pipes the JSON at once; a pipe still open after this is not its input.
 const STDIN_WAIT_MS = 2000;
 
@@ -52,7 +56,64 @@ function place(input) {
   const here = parts(first(input?.workspace?.current_dir, input?.cwd));
   const inside = here.length >= root.length && root.every((p, i) => here[i] === p);
   const tree = inside ? treeAt(here, root.length) : started;
-  return `${root.at(-1)}${tree ? ` wt:${tree}` : ''}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
+  return clean(`${root.at(-1)}${tree ? ` wt:${tree}` : ''}`);
+}
+
+// The session's /build task and its expected finish (W62), after the project name:
+// `w62-eta ~14:00`, `~03:00 12/12` when not today (day/month, the owner's example), `w62-eta paused`
+// while a usage or owner wait holds it, `w62-eta ~?` with no readable finish (unknown stays
+// unknown). Read from `<dir>/.agent-runs/*/eta.json`, which /build's main session rewrites at each
+// step boundary (format: claude/commands/build.md, "ETA"): {"task", "stage", "finish" (ISO with
+// offset), "paused" (null or a reason), "done", "updated"}. Cheap and bounded, as it runs every
+// refresh: one readdir, the MAX_RUNS last folder names, a stat each, files under 4 KB. The newest
+// by mtime that is under 24 h old, parses, names a task and is not done wins; anything else is
+// skipped. Any error gives '' (no task shown), never a broken line.
+const MAX_RUNS = 64;
+const MAX_AGE_MS = 24 * 3600 * 1000;
+const MAX_BYTES = 4096;
+
+function taskEta(dir, nowMs) {
+  try {
+    const runs = join(dir, '.agent-runs');
+    const names = readdirSync(runs, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort()
+      .reverse()
+      .slice(0, MAX_RUNS);
+    const found = [];
+    for (const name of names) {
+      try {
+        const file = join(runs, name, 'eta.json');
+        const stat = statSync(file);
+        if (stat.isFile() && stat.size <= MAX_BYTES && nowMs - stat.mtimeMs <= MAX_AGE_MS) found.push({ file, mtime: stat.mtimeMs });
+      } catch {
+        // No eta.json in this run folder.
+      }
+    }
+    found.sort((a, b) => b.mtime - a.mtime);
+    for (const { file } of found) {
+      let eta;
+      try {
+        eta = JSON.parse(readFileSync(file, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!eta || typeof eta !== 'object' || Array.isArray(eta) || eta.done === true) continue;
+      if (typeof eta.task !== 'string' || eta.task.trim() === '') continue;
+      const task = clean(eta.task.trim().slice(0, 40));
+      if (eta.paused !== null && eta.paused !== undefined && eta.paused !== false && eta.paused !== '') return `${task} paused`;
+      const finish = typeof eta.finish === 'string' ? new Date(eta.finish) : null;
+      if (!finish || Number.isNaN(finish.getTime())) return `${task} ~?`;
+      const day = (d) => new Intl.DateTimeFormat('en-GB', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+      const hhmm = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(finish);
+      const dm = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit' }).format(finish);
+      return day(finish) === day(new Date(nowMs)) ? `${task} ~${hhmm}` : `${task} ~${hhmm} ${dm}`;
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
 
 async function main() {
@@ -67,7 +128,9 @@ async function main() {
   const { recordStatus, usageFile } = await import('./usage.mjs');
   const { line } = recordStatus(input, { file: usageFile(), nowS: Date.now() / 1000 });
   const where = place(input);
-  finish(where ? `${where} | ${line}` : line);
+  const dir = first(input?.workspace?.project_dir, input?.cwd);
+  const task = dir ? taskEta(dir, Date.now()) : '';
+  finish([where, task, line].filter(Boolean).join(' | '));
 }
 
 main().catch(() => finish(FALLBACK));
