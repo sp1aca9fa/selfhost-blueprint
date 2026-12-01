@@ -385,16 +385,17 @@ for (const [name, start, re] of BUSY) {
   });
 }
 
+// [case, setup, reason, a block in GRUB itself (G36: never a reboot into the kept kernel)]
 const BLOCKED = [
-  ['GRUB_DEFAULT is not saved', () => kernels([OLD, NEW], OLD, { def: '0' }), /does not boot saved_entry/],
-  ['GRUB_SAVEDEFAULT is true', () => kernels([OLD, NEW], OLD, { savedefault: true }), /saves every booted entry/],
-  ['/boot/grub is on btrfs', () => w(f('probe-fs'), 'btrfs\n'), /cannot write grubenv on btrfs/],
-  ['/boot/grub is on LVM', () => w(f('probe-abs'), 'lvm\n'), /cannot write grubenv on ext2 over lvm/],
-  ['the watchdog is not active', () => w(r('sys/class/watchdog/watchdog0/state'), 'inactive\n'), /no active hardware watchdog/],
-  ['the watchdog is softdog', () => w(r('sys/class/watchdog/watchdog0/identity'), 'Software Watchdog\n'), /no active hardware watchdog/],
-  ['saved_entry is unknown', () => w(env(), 'saved_entry=gnulinux-advanced-x>gone\n'), /saved_entry is not exactly one installed kernel/],
-  ['the entry has no panic=10', () => kernels([OLD, NEW], OLD, { panic: false }), /has no panic=10/],
-  ['Tailscale is not running', () => w(f('ts-status'), '{"BackendState": "Stopped"}\n'), /Tailscale is not running/],
+  ['GRUB_DEFAULT is not saved', () => kernels([OLD, NEW], OLD, { def: '0' }), /does not boot saved_entry/, true],
+  ['GRUB_SAVEDEFAULT is true', () => kernels([OLD, NEW], OLD, { savedefault: true }), /saves every booted entry/, true],
+  ['/boot/grub is on btrfs', () => w(f('probe-fs'), 'btrfs\n'), /cannot write grubenv on btrfs/, true],
+  ['/boot/grub is on LVM', () => w(f('probe-abs'), 'lvm\n'), /cannot write grubenv on ext2 over lvm/, true],
+  ['the watchdog is not active', () => w(r('sys/class/watchdog/watchdog0/state'), 'inactive\n'), /no active hardware watchdog/, false],
+  ['the watchdog is softdog', () => w(r('sys/class/watchdog/watchdog0/identity'), 'Software Watchdog\n'), /no active hardware watchdog/, false],
+  ['saved_entry is unknown', () => w(env(), 'saved_entry=gnulinux-advanced-x>gone\n'), /saved_entry is not exactly one installed kernel/, true],
+  ['the entry has no panic=10', () => kernels([OLD, NEW], OLD, { panic: false }), /has no panic=10/, true],
+  ['Tailscale is not running', () => w(f('ts-status'), '{"BackendState": "Stopped"}\n'), /Tailscale is not running/, false],
 ];
 for (const [name, setup, re] of BLOCKED) {
   test(`window: no trial and no reboot when ${name}; alerted once a day`, () => {
@@ -416,6 +417,160 @@ test('window: a blocked trial also names the services on old libraries', () => {
   nrDue();
   assert.equal(run('reboot-window').code, 1);
   assert.match(hc()[0], /cannot be tried: GRUB cannot write grubenv on btrfs\. No reboot; services also run old libraries: foo\.service bar\.service\.$/);
+});
+
+// G36 (owner, 2026-12-02): a trial that cannot run lets services on old libraries reboot into the kept
+// kernel (the running one, GRUB's saved default, no next_entry), at most once a day; never on a GRUB block.
+const NRS = 'foo.service bar.service', TS_DOWN = 'Tailscale is not running, so boot-check could not judge';
+const kept = () => r(`${ST}/kept-reboot`);
+const tsDown = () => w(f('ts-status'), '{"BackendState": "Stopped"}\n');
+const keptDone = (mark = '2026-12-01 boot-1') => { // through box-stop into OLD; GRUB untouched; the day marked
+  assert.ok(log().indexOf('systemctl stop myapp-app.service') < log().indexOf('systemctl reboot'));
+  assert.deepEqual([acts().at(-1), /grub-(reboot|set-default)/.test(log()), read(env()), fs.existsSync(trial()), read(kept())],
+    ['systemctl reboot', false, `saved_entry=${id(OLD)}\n`, false, `${mark}\n`]);
+};
+const keptAlert = (why, k = 'reboots') => `a reboot is needed (kernel ${NEW} is installed, ${OLD} runs) but kernel ${NEW} cannot be tried: ${why}. The window ${k} into the kept kernel ${OLD} instead, for the services on old libraries: ${NRS}.`;
+for (const [name, setup, re, grub] of BLOCKED) {
+  test(`window (G36): services on old libraries and ${name}: ${grub ? 'no reboot (a GRUB block)' : 'a reboot into the kept kernel, alerted'}`, () => {
+    kernels([OLD, NEW]);
+    setup();
+    nrDue();
+    const a = run('reboot-window');
+    if (grub) {
+      assert.deepEqual([a.code, acts(), fs.existsSync(kept())], [1, [], false], a.out);
+      assert.match(hc()[0], new RegExp(`cannot be tried: .* No reboot; services also run old libraries: ${NRS}\\.$`));
+      return;
+    }
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, new RegExp(`reboot needed \\(services run old libraries: ${NRS}; kernel ${NEW} waits: [^\\n]*\\): stopping the apps[\\s\\S]*rebooting \\(kept kernel ${OLD}\\)`));
+    keptDone();
+    assert.equal(hc().length, 1);
+    assert.match(hc()[0], re);
+    assert.equal(hc()[0], `${URL}/fail reboot-window: ${keptAlert(hc()[0].match(/cannot be tried: (.*)\. The window/)[1])}`);
+  });
+}
+
+test('window (G36): a GRUB block behind a Tailscale block still keeps the box from rebooting', () => {
+  kernels([OLD, NEW], OLD, { panic: false });
+  tsDown();
+  nrDue();
+  assert.deepEqual([run('reboot-window').code, acts()], [1, []]);
+  assert.match(hc()[0], new RegExp(`cannot be tried: the GRUB entry for kernel ${NEW} has no panic=10\\. No reboot; services also`));
+});
+
+test('window (G36): services on old libraries while the trial can run: the trial, not the kept kernel', () => {
+  kernels([OLD, NEW]);
+  nrDue();
+  assert.equal(run('reboot-window').code, 0);
+  assert.deepEqual([acts().slice(-2), fs.existsSync(kept()), hc()], [[`grub-reboot ${id(NEW)}`, 'systemctl reboot'], false, []]);
+});
+
+test('window (G36): too late for a trial, services on old libraries reboot into the kept kernel without an alert', () => {
+  kernels([OLD, NEW]);
+  nrDue();
+  at('05:45');
+  const a = run('reboot-window');
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, new RegExp(`reboot needed \\(services run old libraries: ${NRS}; kernel ${NEW} waits: too late for a trial today \\(after 05:30\\)\\): stopping`));
+  keptDone();
+  assert.deepEqual(hc(), []);
+});
+
+test('window (G36): no reboot when nothing needs it (no service listed; only the kernel package asked)', () => {
+  kernels([OLD, NEW]);
+  tsDown();
+  w(r('run/reboot-required'));
+  nrDue();
+  w(f('needrestart'), 'NEEDRESTART-VER: 3.6\nNEEDRESTART-KSTA: 3\n');
+  assert.deepEqual([run('reboot-window').code, acts(), fs.existsSync(kept())], [1, [], false]);
+  assert.deepEqual(hc(), [`${URL}/fail reboot-window: a reboot is needed (kernel ${NEW} is installed, ${OLD} runs) but kernel ${NEW} cannot be tried: ${TS_DOWN}. No reboot.`]);
+});
+
+// No kept kernel GRUB boots next, or one such reboot already today: [case, setup, need, reason].
+const A = '6.8.0-45-generic';
+const KEPTNOT = [
+  ['GRUB\'s default is another kernel', () => { kernels([A, OLD, NEW]); w(env(), `saved_entry=${id(A)}\n`); }, '', () => `GRUB's default is not the running kernel ${OLD}`],
+  ['a one-shot next_entry is left set', () => w(env(), `saved_entry=${id(OLD)}\nnext_entry=${id(NEW)}\n`), '', () => `GRUB's one-shot next_entry is set (${id(NEW)})`],
+  ['the running kernel is marked bad', () => w(bad(), `${OLD}\n`), `the running kernel ${OLD} is marked bad`, () => `the running kernel ${OLD} is marked bad`],
+  ['it rebooted into it earlier today', () => w(kept(), '2026-12-01 boot-0\n'), '', () => `the box already rebooted into the kept kernel today (or ${kept()} is unreadable)`],
+  ['its day mark is unreadable', () => w(kept(), 'garbage\n'), '', () => `the box already rebooted into the kept kernel today (or ${kept()} is unreadable)`],
+];
+for (const [name, setup, need, why] of KEPTNOT) {
+  test(`window (G36): no reboot into the kept kernel when ${name}; the alert says why`, () => {
+    kernels([OLD, NEW]);
+    tsDown();
+    setup();
+    nrDue();
+    assert.deepEqual([run('reboot-window').code, acts()], [1, []]);
+    assert.deepEqual(hc(), [`${URL}/fail reboot-window: a reboot is needed (${need || `kernel ${NEW} is installed, ${OLD} runs`}) but kernel ${NEW} cannot be tried: ${TS_DOWN}. No reboot (none into the kept kernel: ${why()}); services also run old libraries: ${NRS}.`]);
+  });
+}
+
+test('window (G36): at most one reboot into the kept kernel a day; a mark from this boot (no reboot came) does not count', () => {
+  kernels([OLD, NEW]);
+  tsDown();
+  nrDue();
+  w(kept(), '2026-12-01 boot-1\n');
+  assert.equal(run('reboot-window').code, 0);
+  keptDone();
+  fs.rmSync(f('log')); // back up on boot-2, and dpkg ran again since (btime 1500 < 2000)
+  w(r('proc/sys/kernel/random/boot_id'), 'boot-2\n');
+  w(r('proc/stat'), 'cpu 1 2 3\nbtime 1500\n');
+  at('04:45');
+  const b = run('reboot-window');
+  assert.deepEqual([b.code, acts()], [1, []], b.out);
+  assert.match(b.out, /No reboot \(none into the kept kernel: the box already rebooted into the kept kernel today .*\(alerted today\)/);
+  at('04:30', '2026-12-02');
+  assert.equal(run('reboot-window').code, 0);
+  keptDone('2026-12-02 boot-2');
+});
+
+test('window (G36): the hook checks the kept kernel again right before the reboot; no plain reboot with next_entry set', () => {
+  kernels([OLD, NEW]);
+  tsDown();
+  nrDue();
+  w(f('sd/myapp-daily.service.state'), 'activating\nactivating\ninactive\n'); // box-stop waits for the job...
+  exe(f('on-sleep'), `e="$BOX_ROOT/boot/grub/grubenv"; sed -i /^next_entry=/d "$e"; echo "next_entry=${id(NEW)}" >>"$e"`); // ...while a one-shot entry is set
+  const a = run('reboot-window');
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`reboot-window: FAIL: no reboot into the kept kernel: GRUB's one-shot next_entry is set \\(${esc(id(NEW))}\\)`));
+  assert.deepEqual([acts().includes('systemctl reboot'), fs.existsSync(kept()), acts().at(-1)],
+    [false, false, 'systemctl start myapp-daily.timer apt-daily.timer apt-daily-upgrade.timer myapp-app.service']);
+  assert.match(hc().at(-1), new RegExp(`reboot-window: the reboot \\(kept kernel ${OLD}\\) failed: box-stop: FAIL: the check before the reboot said no \\(exit 1\\)`));
+  fresh();
+  w(env(), `saved_entry=${id(A)}\n`);
+  assert.deepEqual(run('reboot-window', ['--hook', 'kept']), { code: 1, out: `reboot-window: FAIL: no reboot into the kept kernel: GRUB's default is not the running kernel ${OLD}\n` });
+  kernels([OLD, NEW], OLD, { def: '0' });
+  w(env(), `saved_entry=${id(OLD)}\n`);
+  assert.deepEqual(run('reboot-window', ['--hook', 'kept']), { code: 1, out: 'reboot-window: FAIL: no reboot into the kept kernel: grub.cfg does not boot saved_entry\n' });
+  kernels([OLD, NEW]);
+  for (const ne of [id(OLD), '']) {
+    w(env(), `saved_entry=${id(OLD)}\n${ne && `next_entry=${ne}\n`}`);
+    assert.deepEqual(run('reboot-window', ['--hook', 'default']), ne
+      ? { code: 1, out: `reboot-window: FAIL: GRUB's one-shot next_entry is set (${id(OLD)}): no reboot\n` } : { code: 0, out: 'reboot-window: rebooting (default kernel)\n' });
+  }
+  assert.deepEqual([acts(), fs.existsSync(kept())], [[], false]);
+});
+
+test('window (G36): observe mode and --dry-run only say they would reboot into the kept kernel; busy or outside the window, no reboot', () => {
+  const setup = () => { kernels([OLD, NEW]); tsDown(); nrDue(); };
+  setup();
+  const msg = `reboot-window: would reboot (kept kernel ${OLD}): services run old libraries: ${NRS}; kernel ${NEW} waits: ${TS_DOWN}\n`;
+  const al = keptAlert(TS_DOWN, 'would reboot (dry run)');
+  assert.deepEqual(run('reboot-window', ['--dry-run'], { FAKE_UID: '1000' }), { code: 0, out: `reboot-window: FAIL: ${al}\n${msg}` });
+  assert.deepEqual([hc(), acts(), fs.existsSync(kept()), fs.existsSync(r(`${ST}/due-since`))], [[], [], false, false]);
+  conf('BOX_WINDOW_DRY_RUN=1');
+  assert.deepEqual(run('reboot-window'), { code: 0, out: `reboot-window: FAIL: ${al}\n${msg}` });
+  assert.deepEqual([hc(), acts(), fs.existsSync(kept())], [[`${URL}/fail reboot-window: ${al}`], [], false]);
+  fresh();
+  setup();
+  w(f('sd/myapp-daily.service.state'), 'active\n'); // a job runs on: box-stop gives up
+  const b = run('reboot-window');
+  assert.deepEqual([b.code, acts().includes('systemctl reboot'), fs.existsSync(kept())], [75, false, false], b.out);
+  fresh();
+  setup();
+  at('06:15');
+  assert.deepEqual([run('reboot-window').out, log()], ['reboot-window: nothing to do (outside the window)\n', '']);
 });
 
 test('window: a trial is not armed after 05:30 unless --now', () => {

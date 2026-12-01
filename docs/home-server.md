@@ -139,9 +139,13 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   panics (`panic=10`), hangs (the hardware watchdog), lands in emergency or rescue mode or has no
   verdict 25 minutes after boot reboots; GRUB then boots the kept kernel.
 - A trial needs `GRUB_DEFAULT=saved` (the installed drop-in sets it), `/boot` on ext4 or FAT with no
-  LVM, RAID or encryption under it (GRUB must write `grubenv`), Tailscale running, an active
-  hardware watchdog (not softdog; driver `BOX_WATCHDOG_MODULE`, loaded early even if blacklisted)
-  and `panic=10`. Without them: no trial, no reboot, an alert each day.
+  LVM, RAID or encryption under it (GRUB must write `grubenv`), `panic=10`, Tailscale running and an
+  active hardware watchdog (not softdog; driver `BOX_WATCHDOG_MODULE`, loaded early even if
+  blacklisted), and it is armed by 05:30. Without them: no trial, an alert each day naming why (too
+  late in the day: none; the next morning tries again). The box still reboots only when services run
+  old libraries and the block is Tailscale, the watchdog or the hour, never GRUB: into the kept kernel
+  (the running one and GRUB's saved default, no one-shot entry set; checked again right before the
+  reboot), at most once a day (`/var/lib/selfhost-box/kept-reboot`); the alert names that kernel.
 - Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
   quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
   `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.

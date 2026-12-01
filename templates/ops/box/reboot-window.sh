@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The morning reboot window (docs/home-server.md section 7; reboot-window.timer, 04:30 to 06:00):
 # reboots only when needed and nothing is busy; a new kernel boots once on trial, judged by boot-check.
-# --now: no time gate, no missed-day count; --hook <kernel|default>: box-stop runs it right before
+# --now: no time gate, no missed-day count; --hook <kernel|default|kept>: box-stop runs it right before
 # the reboot. Exit 0: done or nothing to do; 75: busy; 1: alerted.
 set -euo pipefail
 NAME=reboot-window
 . "$(dirname "$(readlink -f "$0")")/box-common.sh"
 
 usage() { echo "usage: sudo reboot-window [--now] [--wait <min>] [--dry-run] | --check | --snapshot" >&2; exit 2; }
-NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN=""
+NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN="" late="" kb=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --now) NOW=1; shift ;;
@@ -27,7 +27,18 @@ disarm() { act grub-editenv "$GRUBDIR/grubenv" unset next_entry; act rm -f "$TRI
 if [ "$MODE" = hook ]; then
   why="$(busy)"
   [ -z "$why" ] || { echo "reboot-window: busy: $why"; exit 75; }
-  [ "$HOOK_K" != default ] || { echo "reboot-window: rebooting (default kernel)"; exit 0; }
+  if [ "$HOOK_K" = default ]; then # a plain reboot boots saved_entry only with no one-shot entry left (G36)
+    ne="$(next_entry)" && [ -z "$ne" ] || { echo "reboot-window: FAIL: GRUB's one-shot next_entry is set (${ne:-grubenv unreadable}): no reboot"; exit 1; }
+    echo "reboot-window: rebooting (default kernel)"; exit 0
+  fi
+  if [ "$HOOK_K" = kept ]; then # G36: checked again last; the mark makes it the one of the day
+    kernels || { echo "reboot-window: FAIL: $WHY"; exit 1; }
+    why="$(kept_blocker)"
+    [ -z "$why" ] || { echo "reboot-window: FAIL: no reboot into the kept kernel: $why"; exit 1; }
+    mkdir -p "$STATE" && echo "$(date +%F) $(boot_id)" >"$KEPT.new" && mv "$KEPT.new" "$KEPT" ||
+      { echo "reboot-window: FAIL: cannot write $KEPT: no reboot"; exit 1; }
+    echo "reboot-window: rebooting (kept kernel $RUNNING)"; exit 0
+  fi
   id="$(entry_id "$HOOK_K")" || { echo "reboot-window: FAIL: no single GRUB entry for kernel $HOOK_K"; exit 1; }
   mkdir -p "$STATE"
   echo "$HOOK_K $id $(boot_id) $(date +%s)" >"$TRIAL"
@@ -138,16 +149,27 @@ fi
 [ -z "$MID" ] || { echo "reboot-window: busy: $MID is restarting, no snapshot to judge by"; missed "$MID was restarting"; exit 75; }
 
 # Running a kernel marked bad, or newest already GRUB's default: a plain reboot (to the committed one).
-# Else a trial, only when safe (Q3: else no reboot, a daily alert), armed by 05:30 for the verdict (finding 4).
+# Else a trial, only when safe (Q3), armed by 05:30 for the verdict (finding 4). A trial that cannot
+# run (G36): services on old libraries reboot into the kept kernel (that need clears with the reboot,
+# so it cannot loop), never for a block in GRUB itself; else no reboot: a daily alert, or a later run.
 if { is_bad "$RUNNING" && [ -n "$COMMITTED" ] && [ "$COMMITTED" != "$RUNNING" ]; } ||
   { [ -n "$SAVED" ] && [ "$(entry_id "$NEWEST" || true)" = "$SAVED" ]; }; then
   target=default what="default kernel ${COMMITTED:-$NEWEST}"
   grep -qF 'set default="${saved_entry}"' "$GRUBDIR/grub.cfg" || { alert_once default "a reboot is needed ($need) but grub.cfg does not boot saved_entry (GRUB_DEFAULT is not saved): no reboot"; exit 1; }
 else
-  target="$NEWEST" what="trial kernel $NEWEST"
-  why="$(trial_blocker "$NEWEST")"
-  [ -z "$why" ] || { alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. No reboot${NR_SVC:+; services also run old libraries: $NR_SVC}."; exit 1; }
-  [ "$NOW" = 1 ] || [ "$hm" -le 0530 ] || { echo "reboot-window: busy: too late for a trial today (after 05:30)"; missed "too late for a trial"; exit 75; }
+  target="$NEWEST" what="trial kernel $NEWEST" gb="$(grub_blocker "$NEWEST")"
+  why="${gb:-$(box_blocker)}"
+  [ -n "$why" ] || [ "$NOW" = 1 ] || [ "$hm" -le 0530 ] || late="too late for a trial today (after 05:30)"
+  if [ -n "$why$late" ] && [ -n "$NR_SVC" ] && [ -z "$gb" ]; then kb="$(kept_blocker)"; [ -n "$kb" ] || target=kept; fi
+  if [ "$target" = kept ]; then
+    what="kept kernel $RUNNING" k="reboots"
+    [ "$OBS$DRY" = 00 ] || k="would reboot (dry run)"
+    [ -n "$late" ] || alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. The window $k into the kept kernel $RUNNING instead, for the services on old libraries: $NR_SVC."
+    need="services run old libraries: $NR_SVC; kernel $NEWEST waits: ${why:-$late}"
+  else
+    [ -z "$why" ] || { alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why. No reboot${kb:+ (none into the kept kernel: $kb)}${NR_SVC:+; services also run old libraries: $NR_SVC}."; exit 1; }
+    [ -z "$late" ] || { echo "reboot-window: busy: $late"; missed "too late for a trial"; exit 75; }
+  fi
 fi
 why="$(busy)"
 [ -z "$why" ] || { echo "reboot-window: busy: $why"; missed "$why"; exit 75; }
