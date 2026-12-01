@@ -401,13 +401,14 @@ first, `<r>` is resolved as above, and the fresh builder is told which files hol
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
-`date` (no guess), estimates the finish from the stages left (from earlier `eta:` log lines once
-measured), logs `eta: <now> <stage> <finish>` and rewrites the run folder's `eta.json`: `task`,
-`stage`, `finish` (`date -Iseconds -d '+<n> min'`), `paused` (null, or why: a usage or owner wait;
-null again at the first rewrite after it), `done` (true after its last commit, or when stopped or
-shelved), `updated`, `session` ($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per
-session, then whenever it is 15+ min from the last finish they gave, or when the expected costs of the
-agents left (usage rule) do not fit under the window's pct before the finish, with the reset time.
+`date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
+`.agent-runs/*/log.md` once there are some), logs `eta: <now> <stage> <finish>` (`<stage>`: the one
+starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish` (`date -Iseconds -d
+'+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the first rewrite after the
+wait ends), `done` (true after its last commit, or when stopped or shelved), `updated`, `session`
+($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session, then whenever it is 15+ min
+from the last finish they gave, or when a window's `pct` plus the expected costs of the agents left
+(usage rule) reaches 100 before the finish; then also that window's reset time.
 
 ## 6. Writing for the owner (the actions file)
 
