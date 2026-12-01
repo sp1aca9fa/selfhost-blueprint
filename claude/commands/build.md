@@ -238,9 +238,10 @@ Then:
 6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
    the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
    screenshot paths and one line per page on its purpose, nothing else. Each gets at most about 15
-   screenshots, split by page (all widths and themes of a page to one), then by language; more go to
-   more of them in that message. Every screenshot of a changed page goes to some `ux-reviewer`; any
-   not sent: `log.md` `ux: not sent <files>`. Doc hunks at doc level 1-3
+   screenshots, split by page (all widths and themes of a page to one), then by language, then by
+   state; more go to more of them in that message. Every screenshot of a changed page goes to some
+   `ux-reviewer`, and each of a page in trust territory to some `trust-reviewer`; any not sent:
+   `log.md` `ux:` (or `trust:`) `not sent <files>` and the not-tested list. Doc hunks at doc level 1-3
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
    and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
@@ -260,14 +261,14 @@ Then:
    one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
    and the report's open issues name each left and each `not listed:` (to add to the profile). A
    review stopped by a limit (below) counts only once its resumed or fresh run returns a full
-   report; triage waits for it.
+   report; triage waits for it. Screenshots a UX or trust reviewer named "not reviewed" or left off
+   its opened list (all of them when that list is longer than its tool-use count, summed over its
+   resumed runs) go once to fresh reviewers of that kind, at most about 15 each, split as above,
+   with their pages' purpose lines; any still left: `log.md` `ux: not reviewed <files>` (or
+   `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
-   wrong; owner choices to the actions file. Fixes in one batch. Before triage, screenshots a UX or
-   trust reviewer named "not reviewed" or left off its opened list (all of them when that list is
-   longer than its Agent result's tool-use count) go once to one fresh reviewer of that kind alone;
-   any still left: `log.md` `ux: not reviewed <files>` (or `trust:`) and the not-tested list.
-   Re-review only Tier 2 and 3 logic
+   wrong; owner choices to the actions file. Fixes in one batch. Re-review only Tier 2 and 3 logic
    fixes, by the reviewer that found them. At most 2 fix rounds. Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
