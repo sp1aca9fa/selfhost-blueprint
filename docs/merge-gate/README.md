@@ -20,7 +20,7 @@ the author's approval)? A no blocks both. `require_last_push_approval` is off (i
 
 Once the ruleset is on, `main` takes no direct push, the owner's included: work goes on branches and
 PRs merge on GitHub. The push step becomes `test ! -e .git/commondir && git pull --ff-only`, then
-`install.sh --advance <sha>` with the merge commit's full 40-hex sha copied from its GitHub page (the
+`"<main checkout>-base/claude/install.sh" --advance <sha>` with the merge commit's full 40-hex sha copied from its GitHub page (the
 URL holds it), never from a local ref or `FETCH_HEAD` (see `claude/README.md`).
 
 The apply step first passes these on a throwaway repo. The App: T3 cannot push a workflow change, T5

@@ -27,7 +27,9 @@ everything, and Claude Code building and reviewing changes through a fixed loop 
 
 ```bash
 git clone <<THIS_REPO_URL>> ~/code/selfhost-blueprint    # or wherever your projects live
-~/code/selfhost-blueprint/claude/install.sh             # links the shared agents into ~/.claude
+# links the shared agents into ~/.claude from a fresh clone at main's full commit id <sha> (claude/README.md)
+cd ~ && T=$(mktemp -d) && git clone --no-checkout <<THIS_REPO_URL>> "$T/bp" && git -C "$T/bp" checkout -q --detach <sha> &&
+  "$T/bp/claude/install.sh" --main="$HOME/code/selfhost-blueprint" <sha>
 ```
 
 Replace `<<THIS_REPO_URL>>` with this repo's clone address (GitHub > Code > SSH).

@@ -10,24 +10,30 @@ The links point into the base: `<main checkout>-base`, a read-only clone of its 
 is never live. `<sha>` is always `main`'s full 40-hex commit id, copied from the owner's own push
 output (`test ! -e .git/commondir && git -c core.abbrev=no push`) or, once PRs merge on GitHub, from
 the merge commit's page there; never from a ref or `FETCH_HEAD` in the main checkout, and never
-shortened: a session can grind a commit to match any short prefix. Every git command the owner runs
-in the main checkout starts with `test ! -e .git/commondir &&`: a session can write that file and
-point git at its own config and hooks (W69); `install.sh` refuses such a checkout.
+shortened: a session can grind a commit to match any short prefix. `install.sh` never runs from the
+main checkout and never runs git there: only from a clone the owner made, fetching from GitHub.
 
-First install, recommended: in the owner's shell, a fresh clone from GitHub into a temp folder runs
-its own copy, so no session-writable script runs outside the sandbox:
-`git clone <GitHub URL> "$T/bp" && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`, with
-`T=$(mktemp -d)` and `<sha>` `main`'s commit as GitHub shows it; the main checkout must hold it
-(pull first). Run from the main checkout instead (`claude/install.sh <sha>`), a script that differs
-from `main`'s prints the difference and waits for `--installer-read=<id>`. `install.sh --check` shows the links and the base's state against
-`origin/main` as last fetched. Only the owner moves the base, in their own shell, at the end of the
-push step: `"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an
-amend or rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the
-base first). Each move fetches that commit from the main checkout with every object checked, and
-refuses one whose agents or commands hold a link or a control byte in a name; one that changes
-`install.sh` prints the change and waits for `--installer-read=<id>`, the full blob id it printed.
-Undo: point `~/.claude/agents` and `commands` back here with `ln -sfn`, then
-`chmod -R u+w <base> && rm <base>/private && rm -rf <base>`.
+The `test ! -e .git/commondir &&` prefix on the owner's git commands in the main checkout catches a
+commondir planted beforehand (it points git at a session's config and hooks); it is no guard against a
+running session, which can plant it between the test and git. Until W69's fix lands, the owner runs
+git in the main checkout with no Claude session open.
+
+First install, in the owner's own shell, from a fresh clone of GitHub at `<sha>` (`main`'s commit as
+GitHub shows it); `cd ~` first, since a relative PATH entry such as `./bin` finds commands in the
+current folder:
+`cd ~ && T=$(mktemp -d) && git clone --no-checkout <GitHub URL> "$T/bp" && git -C "$T/bp" checkout -q --detach <sha> && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`.
+It refuses a clone at another commit, an edited copy, a clone made from the main checkout or under it,
+and a `--main=` that is not the folder holding a real `.git` folder. Every later run is the base's own
+copy, `"<main checkout>-base/claude/install.sh"`; the main checkout's copy, or any other, refuses every
+mode. `--check` shows the links and the base against GitHub's `main` now (unknown when unreachable).
+Only the owner moves the base, in their own shell, at the end of the push step:
+`"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend or
+rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
+first). Each move fetches that commit from GitHub with every object checked, and refuses one whose
+agents or commands hold a link or a control byte in a name; one that changes `install.sh` prints the
+change and waits for `--installer-read=<id>`, the full blob id it printed. Undo: point
+`~/.claude/agents` and `commands` back here with `ln -sfn`, then
+`chmod -R u+w <base> && rm <base>/private && rm -rf <base>`. The temp clone can go once installed.
 
 ## Why shared
 
