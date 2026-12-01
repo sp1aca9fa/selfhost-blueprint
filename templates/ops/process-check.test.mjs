@@ -952,6 +952,64 @@ describe('trailers', () => {
     assert.equal(r.status, 1);
     assert.ok(!r.out.includes('planted'), r.out);
   });
+
+  // W54: the reader and git's own cannot drift apart unseen. `--no-divider`, as git reads a commit
+  // (a `---` line is no patch start there). Empty values count as absent here, so git's are dropped.
+  // Left out on purpose: a paragraph mixing trailers with other lines, which git reads when it holds
+  // a Signed-off-by or cherry-pick line and this check never does (docs/ci.md). Git keeps a CRLF
+  // line's CR inside an unfolded value (`a,\r b`); the reader joins with a space, so `\r ` reads ` `.
+  test('the reader agrees with git interpret-trailers --parse on generated messages', () => {
+    const bodies = [[], ['A body line.'], ['Body', 'Ship-Task: in-body'], ['Key: value', '', 'More.']];
+    const blanks = [[''], ['   '], ['', '']];
+    const blocks = [
+      [],
+      ['Ship-Task: x', 'Ship-Tier: 2'],
+      ['Ship-Reviews: a,', '  b', '\tc', 'Other: y'],
+      ['Ship-Task:x', 'Ship-Tier:  2  ', 'K-9: v'],
+      ['Ship-Task : x', 'Ship-Tier\t: 2'],
+      ['Ship-Tier:', 'Ship-Task: x', 'Ship-Task: y'],
+      ['Ship-Task: x', 'A sentence.'],
+      ['  lead', 'Ship-Task: x'],
+      ['Ship-Task: x', '---'],
+      ['ship-task: x', 'Doc-Level: 1'],
+      // A whitespace-led line after the cherry-pick line continues that line, never the trailer
+      // before it (review round 1).
+      ['Ship-Reviews: a', `(cherry picked from commit ${'a'.repeat(40)})`, '  b', '\tc', 'Ship-Tier: 2', '  d'],
+      [`(cherry picked from commit ${'b'.repeat(40)})`, '  a', 'Ship-Task: x'],
+    ];
+    const ends = ['', '\n', '\n\n \n'];
+    const byGit = (text) => {
+      const r = spawnSync('git', ['interpret-trailers', '--parse', '--no-divider'], {
+        input: text,
+        env: BARE_ENV,
+        encoding: 'utf8',
+      });
+      assert.equal(r.status, 0, r.stderr);
+      const map = new Map();
+      for (const line of r.stdout.replaceAll('\r ', ' ').split('\n').filter(Boolean)) {
+        const [, key, value] = /^([^:]+): ?(.*)$/.exec(line);
+        if (value.trim() !== '') map.set(key, [...(map.get(key) ?? []), value.trim()]);
+      }
+      return map;
+    };
+    let compared = 0;
+    for (const body of bodies) {
+      for (const blank of blanks) {
+        for (const block of blocks) {
+          const paragraphs = [['Change'], body, block].filter((p) => p.length > 0);
+          const lines = paragraphs.flatMap((p, i) => (i === 0 ? p : [...blank, ...p]));
+          for (const end of ends) {
+            for (const eol of ['\n', '\r\n']) {
+              const text = `${lines.join(eol)}${end.replaceAll('\n', eol)}`;
+              assert.deepEqual(parseTrailers(text), byGit(text), JSON.stringify(text));
+              compared += 1;
+            }
+          }
+        }
+      }
+    }
+    assert.equal(compared, 864);
+  });
 });
 
 describe('Ship and Doc lines outside the trailer paragraph', () => {
@@ -1089,6 +1147,8 @@ describe('Ship and Doc lines outside the trailer paragraph', () => {
     const mixed = 'S\n\nDoc-Level: 1\nShip-Task: x\nDoc-Level: 2\n\nA sentence.';
     assert.deepEqual(strayTrailers(mixed), ['Doc-Level', 'Ship-Task']);
     assert.deepEqual(strayTrailers('S\n\nship-task: x\n\nOther: y'), []);
+    // A blank before the colon is still a trailer to git, so such a line here is one too (W54).
+    assert.deepEqual(strayTrailers('S\n\nShip-Task : x\n\nOther: y'), ['Ship-Task']);
     for (const sha of ['a'.repeat(40), 'b'.repeat(64)]) {
       const text = `S\n\nShip-Task: x\n(cherry picked from commit ${sha})`;
       assert.deepEqual(strayTrailers(text), []);
@@ -1619,6 +1679,20 @@ describe('a push that changes the config', () => {
       r.out,
       'notice this push changes the config: judged by both, a failure of either fails',
     );
+  });
+
+  test('in CI, the config before the push honors notFetched too', (t) => {
+    const repo = makeRepo(t);
+    const before = repo.git(['rev-parse', 'HEAD']);
+    repo.write('ops/process-check.json', edited({ tier2New: [] }));
+    repo.commit(closed('harmless'));
+    bump(repo, 'a'.repeat(40));
+    const sha = repo.commit('Bump');
+    const r = repo.ci(before, 'HEAD');
+    passes(r, 'not fetched 1');
+    hasLine(r.out, `notice ${short(sha)} private: submodule not fetched, files not counted`);
+    // By hand both configs fail it, so the line prints once, with no suffix.
+    fails(repo.run(before, 'HEAD'), `${short(sha)} submodule not fetched: private`);
   });
 
   test('an unchanged config is read once: no notice', (t) => {
