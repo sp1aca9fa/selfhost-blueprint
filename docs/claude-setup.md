@@ -311,7 +311,9 @@ which changes what a reviewer looks for:
   nothing about quality; only drills do that. Task rows start with tasks begun after 2026-11-07,
   when agent descriptions began carrying the slug.
 
-Any edit to the loop or to a shared agent's text is Tier 3 trigger b, and so is a tools edit that
+An edit to the loop or to a shared agent's text is Tier 3 trigger b when it changes reviewer inputs,
+gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
+criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
 Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
 and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
