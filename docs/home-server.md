@@ -147,7 +147,9 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   snapshot fails, an alert, no reboot), the watchdog or the hour, never GRUB: into the kept kernel
   (the running one and GRUB's saved default, no one-shot entry set; checked again right before the
   reboot), at most once a day (`/var/lib/selfhost-box/kept-reboot`). Each such reboot is alerted
-  after it, naming that kernel and why the new one waits (also when too late).
+  right before it, naming that kernel and why the new one waits (also when too late; healthchecks
+  not answering: sent after the boot; the reboot failing: dropped, the failure alerted instead).
+  Observe mode's alert names this plan.
 - Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
   quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
   `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.

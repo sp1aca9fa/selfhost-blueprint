@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The morning reboot window (docs/home-server.md section 7; reboot-window.timer, 04:30 to 06:00):
 # reboots only when needed and nothing is busy; a new kernel boots once on trial, judged by boot-check.
-# --now: no time gate, no missed-day count; --hook <kernel|default|kept>: box-stop runs it right before
-# the reboot. Exit 0: done or nothing to do; 75: busy; 1: alerted.
+# --now: no time gate, no missed-day count; --hook <kernel|default|kept:<pid>>: box-stop runs it right
+# before the reboot. Exit 0: done or nothing to do; 75: busy; 1: alerted.
 set -euo pipefail
 NAME=reboot-window
 . "$(dirname "$(readlink -f "$0")")/box-common.sh"
 
 usage() { echo "usage: sudo reboot-window [--now] [--wait <min>] [--dry-run] | --check | --snapshot" >&2; exit 2; }
-NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN="" late="" kb="" kmsg=""
+NOW=0 WAIT_MIN=10 MODE=run need="" MID="" OBS_BAD="" NR_SVC="" NR_UNKNOWN="" late="" kb="" kmsg="" obs=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --now) NOW=1; shift ;;
@@ -31,16 +31,19 @@ if [ "$MODE" = hook ]; then
     ne="$(next_entry)" && [ -z "$ne" ] || { echo "reboot-window: FAIL: GRUB's one-shot next_entry is set (${ne:-grubenv unreadable}): no reboot"; exit 1; }
     echo "reboot-window: rebooting (default kernel)"; exit 0
   fi
-  if [ "$HOOK_K" = kept ]; then # G36: checked again last; the mark makes it the one of the day
+  if [[ "$HOOK_K" =~ ^kept(:([0-9]+))?$ ]]; then # G36: checked again last; the mark makes it the one of the day
+    kp="${BASH_REMATCH[2]}" # the window run whose staged alert this is (re-review 3)
     kernels || { echo "reboot-window: FAIL: $WHY"; exit 1; }
     why="$(kept_blocker)"
     [ -z "$why" ] || { echo "reboot-window: FAIL: no reboot into the kept kernel: $why"; exit 1; }
     mkdir -p "$STATE" && echo "$(date +%F) $(boot_id)" >"$KEPT.new" && mv "$KEPT.new" "$KEPT" ||
       { echo "reboot-window: FAIL: cannot write $KEPT: no reboot"; exit 1; }
-    # The window's staged alert goes to the queue only now (sent after the boot by boot-check's flush,
-    # triage-1 fix 2): never a reboot that goes unsaid (a mark from this boot does not count).
-    mkdir -p "$OUTBOX" && mv "$KEPTMSG" "$OUTBOX/$(date +%s).kept" ||
-      { echo "reboot-window: FAIL: cannot queue its alert ($KEPTMSG): no reboot"; exit 1; }
+    # The window run's own staged alert is queued only now, named with this boot's id and that run's pid
+    # (a failed reboot drops it, no other run's), and sent at once, before the reboot; it stays queued if
+    # healthchecks does not answer (triage-1 fix 2, re-review 1-3). Never a reboot unsaid.
+    [ -n "$kp" ] && mkdir -p "$OUTBOX" && mv "$KEPTMSG/$kp" "$OUTBOX/$(date +%s).$(boot_id).$kp.kept" ||
+      { echo "reboot-window: FAIL: cannot queue its alert ($KEPTMSG/${kp:-none}): no reboot"; exit 1; }
+    { load_conf >/dev/null && flush; } || echo "reboot-window: its alert stays queued (healthchecks did not answer)"
     echo "reboot-window: rebooting (kept kernel $RUNNING)"; exit 0
   fi
   id="$(entry_id "$HOOK_K")" || { echo "reboot-window: FAIL: no single GRUB entry for kernel $HOOK_K"; exit 1; }
@@ -169,7 +172,8 @@ else
   if [ -n "$why$late" ] && [ -n "$NR_SVC" ] && [ -z "$gb" ]; then kb="$(kept_blocker)"; [ -n "$kb" ] || target=kept; fi
   if [ "$target" = kept ]; then # the reboot itself is alerted by the hook, once it is sure (triage-1 fix 2)
     what="kept kernel $RUNNING"
-    [ -n "$late" ] || alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why."
+    [ "$OBS" != 1 ] || obs="; would reboot into the kept kernel $RUNNING" # observe mode says its plan (re-review 4)
+    [ -n "$late" ] || alert_once trial "a reboot is needed ($need) but kernel $NEWEST cannot be tried: $why$obs."
     need="services run old libraries: $NR_SVC; kernel $NEWEST waits: ${why:-$late}"
     kmsg="rebooting into the kept kernel $RUNNING for the services on old libraries: $NR_SVC; kernel $NEWEST waits: ${why:-$late}"
   else
@@ -185,13 +189,14 @@ if [ "$DRY" = 1 ] || [ "$OBS" = 1 ]; then
   exit 0
 fi
 
-[ -z "$kmsg" ] || { mkdir -p "$STATE" && printf '%s: %s\n' "$NAME" "$kmsg" >"$KEPTMSG"; } ||
-  { alert_once kept "cannot write $KEPTMSG: no reboot into the kept kernel"; exit 1; }
+hk="$target" # a kept reboot's alert is staged per run ($KEPTMSG/<pid>; re-review 3), named to its hook
+[ -z "$kmsg" ] || { hk="kept:$$"; mkdir -p "$KEPTMSG" && printf '%s: %s\n' "$NAME" "$kmsg" >"$KEPTMSG/$$"; } ||
+  { alert_once kept "cannot write in $KEPTMSG: no reboot into the kept kernel"; exit 1; }
 echo "reboot-window: reboot needed ($need): stopping the apps"
 rc=0
-box-stop --reboot --wait "$WAIT_MIN" --before-reboot "reboot-window --hook $target" 2>&1 | tee "$STATE/last-stop.log" || rc="${PIPESTATUS[0]}"
+box-stop --reboot --wait "$WAIT_MIN" --before-reboot "reboot-window --hook $hk" 2>&1 | tee "$STATE/last-stop.log" || rc="${PIPESTATUS[0]}"
 [ "$rc" != 0 ] || exit 0
-rm -f "$KEPTMSG" # no reboot: its staged alert would be untrue
+rm -f "$KEPTMSG/$$" "$OUTBOX"/*."$(boot_id).$$".kept # no reboot: this run's staged or unsent kept alert would be untrue
 [ ! -f "$TRIAL" ] || [ "$(cut -d' ' -f3 "$TRIAL")" != "$(boot_id)" ] || disarm
 why="$(grep -F 'reboot-window: FAIL:' "$STATE/last-stop.log" | tail -1)" || # the hook's reason first, else box-stop's
   why="$(grep -F 'FAIL:' "$STATE/last-stop.log" | tail -1)" || why="box-stop exit $rc" # not the restart line after it
