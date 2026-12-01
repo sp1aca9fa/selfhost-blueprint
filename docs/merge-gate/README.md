@@ -19,8 +19,9 @@ the owner bypass-merge a PR that fails a check, and their own PR on an owned pat
 the author's approval)? A no blocks both. `require_last_push_approval` is off (it would fail T1).
 
 Once the ruleset is on, `main` takes no direct push, the owner's included: work goes on branches and
-PRs merge on GitHub. The push step becomes `git pull --ff-only`, then `install.sh --advance <sha>` with
-the merge commit's sha as GitHub shows it.
+PRs merge on GitHub. The push step becomes `test ! -e .git/commondir && git pull --ff-only`, then
+`install.sh --advance <sha>` with the merge commit's full 40-hex sha copied from its GitHub page (the
+URL holds it), never from a local ref or `FETCH_HEAD` (see `claude/README.md`).
 
 The apply step first passes these on a throwaway repo. The App: T3 cannot push a workflow change, T5
 cannot push or force-push `main`, T12 cannot merge a PR failing `settings-tighten` (actor 5 excludes

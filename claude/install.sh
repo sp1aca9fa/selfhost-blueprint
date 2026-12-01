@@ -6,18 +6,23 @@
 # edit in the main checkout is never live (W53, G33).
 #
 #   claude/install.sh <sha>                   first install: make the base at <sha>, then link
+#   install.sh --main=<main checkout> <sha>   the same, run from another clone (a fresh one from GitHub)
 #   claude/install.sh                         re-run: show the links, keep the base, link
 #   claude/install.sh --check                 show the links and the base's state, change nothing
 #   claude/install.sh --advance <sha>         move the base forward to <sha> (a descendant of it)
 #   claude/install.sh --reseat <sha>          move the base to <sha> after an amend or rebase
 #   claude/install.sh --reseat --repair <sha> the same for an edited or writable base; saves its
 #                                             changed files in <main checkout>-base-repair-<stamp>/
-#   add --installer-read=<id> to a move       after reading the change to install.sh printed with <id>
+#   add --installer-read=<id>                 after reading the install.sh change printed with <id>
 #
-# <sha> is main's commit as the owner's own push printed it (7 to 40 hex). A move fetches it from the
-# main checkout's .git with every object re-hashed, so an object planted there fails the move;
-# nothing goes to the network. --check compares with refs/remotes/origin/main as last fetched, which a
-# session can move: it is a status line, never a reason to move (known limit).
+# <sha> is main's full 40-hex commit id, from the owner's own `git -c core.abbrev=no push` output or
+# the merge commit's GitHub page, never from a ref or FETCH_HEAD in the main checkout: a session can
+# grind a planted commit to match any short prefix. A move fetches it from the main checkout's .git
+# with every object re-hashed, so an object planted there fails the move; nothing goes to the network.
+# A main checkout with a .git/commondir, or a git dir that is not its own, is refused: a session can
+# write that file and point git at a config of its choosing. --check compares with
+# refs/remotes/origin/main as last fetched, which a session can move: it is a status line, never a
+# reason to move (known limit).
 # Only the owner moves the base, in their own shell, at the end of the push step, with the base's own
 # copy: "<main checkout>-base/claude/install.sh" --advance <sha>. Sessions run sandboxed and cannot
 # write the base; never add it to any allowWrite. A real folder, or a link outside this blueprint, at
@@ -27,28 +32,41 @@ main() {
   export GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C GIT_PAGER=cat
   g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
   die() { echo "install.sh: $*" >&2; exit 1; }
-  local mode here top n d t old blob bad=0 pin='' seen=''
+  vis() { printf '%s' "$1" | cat -v; } # a name as text: control bytes shown, never sent to the terminal
+  local mode here top n d t old blob self bad=0 pin='' seen='' marg=''
+  case "${1-}" in --main=?*) marg=${1#*=}; shift ;; esac
   case "${*: -1}" in --installer-read=*) seen=${*: -1}; seen=${seen#*=}; set -- "${@:1:$#-1}" ;; esac
-  [[ ! "${*: -1}" =~ ^[0-9a-f]{7,40}$ ]] || { pin=${*: -1}; set -- "${@:1:$#-1}"; }
+  # The full id only: a 7-hex (or any short) prefix can be matched by a commit a session grinds.
+  if [[ "${*: -1}" =~ ^[0-9a-f]{40}$ ]]; then pin=${*: -1}; set -- "${@:1:$#-1}"
+  elif [[ "${*: -1}" =~ ^[0-9a-fA-F]{4,}$ ]]; then
+    die "<sha> is main's full 40-hex commit id, as \`git -c core.abbrev=no push\` prints it or the merge commit's GitHub page shows it (nothing changed)"; fi
   case "$*:${pin:+sha}:${seen:+read}" in
-    :: | :sha:) mode=install ;; --check::) mode=check ;; --advance:sha:*) mode=advance ;; --reseat:sha:*) mode=reseat ;;
+    :: | :sha:*) mode=install ;; --check::) mode=check ;; --advance:sha:*) mode=advance ;; --reseat:sha:*) mode=reseat ;;
     '--reseat --repair:sha:'*) mode=repair ;;
-    *) die 'usage: install.sh [<sha> | --check | --advance <sha> | --reseat [--repair] <sha>] [--installer-read=<id>]' ;;
+    *) mode=usage ;;
   esac
-  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+  [ $mode != usage ] && { [ -z "$marg" ] || { [ -n "$pin" ] && [ $mode = install ]; }; } ||
+    die 'usage: install.sh [[--main=<main checkout>] <sha> | --check | --advance <sha> | --reseat [--repair] <sha>] [--installer-read=<blob id>]; <sha> is 40 hex'
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) self="$here/${BASH_SOURCE[0]##*/}"
+  # Before any git command here reads this checkout's config: a .git/commondir would choose it.
+  [ ! -e "${here%/*}/.git/commondir" ] || die "${here%/*}/.git/commondir exists: git would read another folder's config and hooks there (nothing changed)"
   top=$(g -C "$here" rev-parse --show-toplevel 2>/dev/null) && [ "$(cd "$top" && pwd -P)/claude" = "$here" ] ||
     die "not the claude/ folder of a git checkout: $here (nothing changed)"
-  # Run from the base, its own config names the main checkout; else the first worktree of this repo.
-  if ! MAIN=$(g -C "$here" config --local --get claudebase.main); then
+  # --main names it; run from the base, its own config does; else the first worktree of this repo.
+  if [ -n "$marg" ]; then MAIN=$marg
+  elif ! MAIN=$(g -C "$here" config --local --get claudebase.main); then
     MAIN=$(g -C "$here" worktree list --porcelain); MAIN=${MAIN%%$'\n'*}; MAIN=${MAIN#worktree }; fi
-  MAIN=$(cd "$MAIN" && pwd -P) && BASE="$MAIN-base" CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" AT=$MAIN
-  URL="file://$(g -C "$MAIN" rev-parse --absolute-git-dir)"
-  if [ -n "$pin" ]; then # an object id only, never a ref of that name (refs are session-writable)
-    t=$(g -C "$MAIN" rev-parse --disambiguate="$pin" | while read -r d; do
-      [ "$(g -C "$MAIN" cat-file -t "$d")" != commit ] || echo "$d"; done) || t=''
-    [[ "$t" =~ ^[0-9a-f]{40}$ ]] || die "no single commit $pin in $MAIN (nothing changed)"; TIP=$t
+  MAIN=$(cd "$MAIN" && pwd -P) && BASE="$MAIN-base" CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" AT=$MAIN ||
+    die "no main checkout at $MAIN (nothing changed)"
+  [ ! -e "$MAIN/.git/commondir" ] && d=$(g -C "$MAIN" rev-parse --path-format=absolute --git-common-dir) &&
+    [ "$d" = "$(g -C "$MAIN" rev-parse --absolute-git-dir)" ] ||
+    die "$MAIN is not a main checkout with its own .git (a .git/commondir, or a linked worktree): nothing changed"
+  URL="file://$d"
+  if [ -n "$pin" ]; then # a full 40-hex id names the object even when a ref has that name
+    [ "$(g -C "$MAIN" cat-file -t "$pin" 2>/dev/null)" = commit ] ||
+      die "no commit $pin in $MAIN: pull it first (nothing changed)"; TIP=$pin
   elif [ $mode = install ] && [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then
-    die "no base yet: run install.sh <sha>, with main's commit from your push output (nothing changed)"
+    die "no base yet: run install.sh <sha>, with main's full commit id from your push output (nothing changed)"
   else TIP=$(g -C "$MAIN" rev-parse -q --verify 'refs/remotes/origin/main^{commit}') ||
     die 'no refs/remotes/origin/main here (git fetch first; nothing changed)'; fi
   nofilter() { local f; if f=$(g -C "$1" config --name-only --get-regexp '^filter\.'); then
@@ -61,14 +79,26 @@ main() {
     { echo "install.sh: the base is not read-only: run --check" >&2; r=1; }; exit $((r ? 1 : 0))' EXIT && trap 'exit 1' INT TERM
   guard() { RO=1; }
   # Into the repo $1, from the main checkout's .git: index-pack re-hashes every object it receives.
-  fetch() { g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head "$URL" "$TIP" ||
+  fetch() { g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head "$URL" "$TIP" &&
+    [ "$(g -C "$1" cat-file -t "$TIP")" = commit ] ||
     die "cannot fetch ${TIP:0:7} into the base: a damaged or planted object in $MAIN's .git, or the base is not writable here (nothing moved)"; }
-  # TIP's own checks, in the repo $1 that fetched it: agents and commands present; no git attribute on
-  # them or install.sh (eol, encoding, ident, -diff); install.sh an executable file of plain text.
-  tipok() { local l a
+  # TIP's own checks, in the repo $1 that fetched it, before any checkout: agents and commands present;
+  # every entry under them a file (100644 or 100755: never a link, which would serve whatever it points
+  # at, nor a submodule), its name free of control bytes (C0, DEL, C1 as UTF-8), since names reach the
+  # terminal; no git attribute on them or install.sh (eol, encoding, ident, -diff); install.sh an
+  # executable file of plain text.
+  tipok() { local l a e r
     l=$(g -C "$1" ls-tree --name-only "$TIP" -- claude/agents/ claude/commands/) &&
       grep -q '^claude/agents/[^/]*\.md$' <<<"$l" && grep -q '^claude/commands/[^/]*\.md$' <<<"$l" ||
       die "main (${TIP:0:7}) has no agents or commands: nothing changed"
+    # The default format: with -z its names are raw (git 2.43 quotes %(path) in --format even with -z).
+    mapfile -d '' -t e < <(g -C "$1" ls-tree -r -z "$TIP" -- claude/agents claude/commands; printf 'end %s' $?)
+    [ "${e[-1]}" = 'end 0' ] || die 'git ls-tree failed (nothing changed)'
+    for r in "${e[@]:0:${#e[@]}-1}"; do
+      [[ ${r#*$'\t'} != *[$'\001'-$'\037'$'\177']* && $r != *$'\302'[$'\200'-$'\237']* ]] ||
+        die "a name at ${TIP:0:7} holds control bytes: $(vis "${r#*$'\t'}") (nothing changed)"
+      case ${r%% *} in 100644 | 100755) ;; *) die "$(vis "${r#*$'\t'}") at ${TIP:0:7} is not a plain file (mode ${r%% *}): nothing changed" ;; esac
+    done
     a=$(g -C "$1" ls-tree -r -z --name-only "$TIP" -- claude/agents claude/commands claude/install.sh |
       g -C "$1" check-attr --source "$TIP" -a -z --stdin | tr '\0' ' ') || die 'git check-attr failed (nothing changed)'
     [ -z "$a" ] || die "git attributes apply to the live texts or install.sh (${a:0:100}): nothing changed"
@@ -147,6 +177,13 @@ main() {
       missing:?*) NEW=$(mktemp -d "$BASE-new-XXXX") && g init -q --template= "$NEW" && g -C "$NEW" config claudebase.main "$MAIN" ||
           die 'cannot make the base (nothing changed)'
         fetch "$NEW"; tipok "$NEW"; nofilter "$NEW"
+        # Every later move runs main's install.sh, outside the sandbox: one that differs from this
+        # running copy is read first, every byte shown (cat -v), and the rerun names the very file read.
+        blob=$(g -C "$NEW" rev-parse "$TIP:claude/install.sh")
+        if [ "$(g -C "$NEW" hash-object --no-filters -- "$self")" != "$blob" ] && [ "$seen" != "$blob" ]; then
+          { diff -au --label "running $self" --label "main ${TIP:0:7}: claude/install.sh, run at every move" "$self" \
+            <(g -C "$NEW" cat-file blob "$blob") || true; } | cat -v
+          die "main's claude/install.sh differs from the one running (above): read it, then rerun with --installer-read=$blob added (nothing changed)"; fi
         g -C "$NEW" checkout -q --detach "$TIP" && mv -T "$NEW" "$BASE" || die 'cannot make the base (nothing linked)'
         NEW=''; guard ;;
       current:* | behind:) guard ;;
@@ -177,11 +214,10 @@ main() {
   esac
   tipok "$BASE"; old=$(g -C "$BASE" rev-parse HEAD) blob=$(g -C "$BASE" rev-parse "$TIP:claude/install.sh")
   # The owner runs the base's copy at the next move, outside the sandbox: a change to it is read first,
-  # every byte shown (cat -v), and the rerun names the very file read.
-  if ! g -C "$BASE" diff --quiet --no-ext-diff --no-textconv "$old" "$TIP" -- claude/install.sh &&
-    { [ ${#seen} -lt 7 ] || [ "${blob#"$seen"}" = "$blob" ]; }; then
+  # every byte shown (cat -v), and the rerun names the very file read by its full blob id.
+  if ! g -C "$BASE" diff --quiet --no-ext-diff --no-textconv "$old" "$TIP" -- claude/install.sh && [ "$seen" != "$blob" ]; then
     g -C "$BASE" diff --text --no-color --no-ext-diff --no-textconv "$old" "$TIP" -- claude/install.sh | cat -v
-    die "claude/install.sh changes (above): read it, then rerun with --installer-read=${blob:0:7} added (nothing moved)"; fi
+    die "claude/install.sh changes (above): read it, then rerun with --installer-read=$blob added (nothing moved)"; fi
   guard
   if [ $mode = repair ]; then
     d=$(mktemp -d "$BASE-repair-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")

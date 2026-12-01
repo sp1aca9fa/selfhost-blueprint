@@ -7,14 +7,26 @@ what can go wrong, where its rules are, and which model and effort each role use
 
 The links point into the base: `<main checkout>-base`, a read-only clone of its own, detached at the
 `main` commit the owner names, so a branch, a local commit or an uncommitted edit in the main checkout
-is never live. A fresh install takes that sha: `claude/install.sh <sha>`. `install.sh --check` shows
-the links and the base's state against `origin/main` as last fetched. Only the owner moves the base,
-in their own shell, at the end of the push step, with the sha their push printed for `main`:
-`"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend or
-rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
-first). Each move fetches that commit from the main checkout with every object checked; one that
-changes `install.sh` prints the change and waits for `--installer-read=<id>`. Undo: point
-`~/.claude/agents` and `commands` back here with `ln -sfn`, then
+is never live. `<sha>` is always `main`'s full 40-hex commit id, copied from the owner's own push
+output (`test ! -e .git/commondir && git -c core.abbrev=no push`) or, once PRs merge on GitHub, from
+the merge commit's page there; never from a ref or `FETCH_HEAD` in the main checkout, and never
+shortened: a session can grind a commit to match any short prefix. Every git command the owner runs
+in the main checkout starts with `test ! -e .git/commondir &&`: a session can write that file and
+point git at its own config and hooks (W69); `install.sh` refuses such a checkout.
+
+First install, recommended: in the owner's shell, a fresh clone from GitHub into a temp folder runs
+its own copy, so no session-writable script runs outside the sandbox:
+`git clone <GitHub URL> "$T/bp" && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`, with
+`T=$(mktemp -d)` and `<sha>` `main`'s commit as GitHub shows it; the main checkout must hold it
+(pull first). Run from the main checkout instead (`claude/install.sh <sha>`), a script that differs
+from `main`'s prints the difference and waits for `--installer-read=<id>`. `install.sh --check` shows the links and the base's state against
+`origin/main` as last fetched. Only the owner moves the base, in their own shell, at the end of the
+push step: `"<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an
+amend or rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the
+base first). Each move fetches that commit from the main checkout with every object checked, and
+refuses one whose agents or commands hold a link or a control byte in a name; one that changes
+`install.sh` prints the change and waits for `--installer-read=<id>`, the full blob id it printed.
+Undo: point `~/.claude/agents` and `commands` back here with `ln -sfn`, then
 `chmod -R u+w <base> && rm <base>/private && rm -rf <base>`.
 
 ## Why shared
