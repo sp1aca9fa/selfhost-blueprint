@@ -92,12 +92,13 @@ The strongest automated layer, before anything reaches the owner.
    reviews check which kind it is:
    - A doc reviewer's text, while `drill.mjs` has no doc cases: the back-check of the third bullet
      instead of drills.
-   - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7),
-     a text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than
-     the last complete batch blocks landing unless a rerun at the n `drill.mjs compare` printed
-     shows the drop within noise; both counts are logged (section 4). A typo is never fixed alone: one in a shared agent's text goes to the global actions
-     file's "Waiting for the next edit", one in a checklist to that project's to-do list, each with
-     the file and line; the next real edit of that text takes it.
+   - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
+     text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
+     last complete batch blocks landing unless a rerun at the n `drill.mjs compare` printed is not
+     below the last complete batch's count; both counts are logged (section 4). A typo is never
+     fixed alone: one in a shared agent's text goes to the global actions file's "Waiting for the
+     next edit", one in a checklist to that project's to-do list, each with the file and line; the
+     next real edit of that text takes it.
    - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
      change goes into `REVIEWER_INPUTS` in `$B/tools/drill.mjs`, which builds both that sentence and
      the drill prompt; a test fails while the two differ. Then the drills for every project, each
@@ -106,21 +107,21 @@ The strongest automated layer, before anything reaches the owner.
      complete batch for the reviewer dated on or after the edit's commit; until then reports keep
      it under Open issues by name.
    - Any other edit, other prompts included (modes, UX and trust inputs, finding limits): no drills,
-     since reviewers never read this file and a batch cannot see it. One that could let more
-     through (fewer or lighter reviews, a lower finding limit, a narrower tier or trigger, findings
-     parked or dropped, a profile edit narrowing the project's doc review) gets a back-check: a
-     fresh `code-reviewer` at the Tier 3 row applies the new rule to every project's (for a profile
-     edit, that project's) past task logs, saved reports and ledger rows, and counts which findings
-     or reviews it would have changed and how serious they were (`severe`, accepted). It says how
-     many tasks it read in full; a task without saved reports is unknown, never none. Its prompt
-     asks for a count table, not findings, so the 12-finding limit does not apply. One agent-ledger
-     row, reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them
-     once accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe,
-     `fix_caused` 0. An edit that would have changed a finding once rated severe does not land;
-     else Claude decides, logged with the counts (section 4). A `claude/` edit then lands at the
-     owner's merge, a profile patch by the project session. The edit also adds its
-     rule to section 7's list (a profile edit: to the profile's "Setup changes") and says what a
-     task's `log.md` records each time it is used.
+     since reviewers never read this file and a batch cannot see it. One that could let more through
+     (fewer or lighter reviews, a lower finding limit, a narrower tier or trigger, findings parked
+     or dropped, a profile edit narrowing the project's doc review) gets a back-check: a fresh
+     `code-reviewer` at the Tier 3 row applies the new rule to every project's (for a profile edit,
+     that project's) past task logs, saved reports and ledger rows, and counts which findings or
+     reviews it would have changed and how serious they were (`severe`, accepted). It says how many
+     tasks it read in full; a task without saved reports is unknown, never none. Its prompt asks for
+     a count table, not findings, so the 12-finding limit does not apply. One agent-ledger row,
+     reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them once
+     accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe, `fix_caused` 0.
+     An edit that would have changed a finding once rated severe and accepted does not land (a
+     blocked edit is narrowed and back-checked again, or dropped, logged); else Claude decides,
+     logged with the counts (section 4). A `claude/` edit then lands at the owner's merge, a profile
+     patch by the project session. The edit also adds its rule to section 7's list (a profile edit:
+     to the profile's "Setup changes") and says what a task's `log.md` records each time it is used.
 
 **Recoverable route (class B only).** For a one-time change to stored data that meets all of these.
 A condition in doubt counts as false, and then the task stays Tier 3.
@@ -190,12 +191,14 @@ Every would-be question is one of four kinds; only the last stops anything.
    itself executes (not 2d, nor 1b's code that later trades); data leaving is private data reaching
    anyone outside what the owner owns or already uses, the owner's only as a change's purpose or a
    risk the reviews leave open; what the owner gets is which quantities, signals or features exist
-   (another value of an existing one is 5c, logged with the difference and the reference value). The
-   rest is Claude's. The categories win over any row. A Claude row's condition unmet: Claude skips
-   that option and logs it (1a: the deploy waits for rollback; 2a, 2b: another one, or its own code;
-   5c: the conservative reading); the owner's only when that condition is itself a category (2b, 2d,
-   4a) or no alternative exists (asked as a want: "feature X carries this risk"). Doubt on 1c, 3a,
-   4b or 5b goes to the owner.
+   and any target or limit the requirements set (another computed value of an existing quantity is
+   5c, logged with the difference and the reference value). The rest is Claude's. The categories win
+   over any row. A Claude row's condition in doubt counts as unmet. Unmet: Claude skips that option
+   and logs it (1a: the deploy waits for rollback; 2a: wait until the version is 7 days old, or
+   another library or its own code; 2b: another service or its own code; 5c: the conservative
+   reading); the owner's only when that condition is itself a category (2b's sending nothing
+   private, 2d's cap, 4a) or no alternative exists (asked as a want: "feature X carries this risk").
+   Doubt on 1c, 3a, 4b or 5b goes to the owner.
 
    | Row | Who | When |
    |---|---|---|
@@ -211,20 +214,23 @@ Every would-be question is one of four kinds; only the last stops anything.
    | 4a | Claude | an irreversible action on real data (still Tier 3) whose run block passed its rehearsal with the 4a checks below |
    | 4b | owner | any other irreversible action on real data; messages sent in the owner's name; money moved |
    | 5a | Claude | a conflict with the requirements where something names the current side (section 9, item 1) |
-   | 5b | owner | a change to what the owner gets (a money figure's currency or period included), or to the scope |
+   | 5b | owner | a change to what the owner gets (a money figure's currency or period included), or to a target or the scope |
    | 5c | Claude | a technical or statistical detail the requirements leave open, with a standard answer; how a page shows things (rounding, units but not a money figure's currency or period, decimals, formats) |
    | 6a | Claude | a Tier 3 change still open after its second approach (section 2) that a test settles |
-   | 6b | owner | one whose open point changes what the owner gets or hits a category, asked as a want with its worst case; else Claude takes the option whose failure is loud and reversible, logged |
+   | 6b | owner | one whose open point changes what the owner gets (a smaller scope or a shelved change counts) or hits a category, asked as a want with its worst case; else Claude takes the option whose failure is loud and reversible, logged |
 
    2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
-   and the pinned version and every version the lockfile change adds or bumps 7 or more days (the
-   package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`), stated in
-   the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release within 12
-   months; no open advisory in its tree; no install script (or one reviewed); pinned; its transitive
-   count stated; `security-reviewer` on the manifest and lockfile. The main session adds it.
+   and the pinned version and every version the lockfile change adds or bumps 7 or more days old
+   (the package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`),
+   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release
+   within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
+   transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
+   advisory skips the 7 days with a `security-reviewer` pass (pnpm `minimumReleaseAgeExclude`),
+   logged. Only the main session adds a dependency.
    4a checks, inside the owner's run block: a backup under a unique name, its listing or checksum
    checked; the restore-test date from the ops notes the project's rules name, aborting when none or
-   over 30 days old (or the rules' fewer); an undo losing nothing written after it; OK printed.
+   over 30 days old (or the rules' fewer); OK printed. 4a also needs a way back, rehearsed (section
+   2 step 3), that loses nothing written after the action.
    The profile's "Owner decides" only adds the project's own wants, private facts and identity or
    hands items. A wider entry makes no owner stop: Claude decides and logs it, and the setup review
    (section 7) flags it for removal. Doc reviews: section 9's list, within this rule.
@@ -808,7 +814,7 @@ owner lines, each checked against the new text (section 6).
    5c, logged and frozen once registered), or another want the project's rules have the owner
    approve; and any change to something the owner approved or that was registered.
 4. A difference left after the Fixes step that changes a number the user sees, is on the
-   profile's list, and changes what the owner gets (section 4; a value difference is 5c).
+   profile's list, and changes what the owner gets (section 4; another computed value is 5c).
 5. An external check only the owner can run (a golden value from a tool behind their account, a
    source the session could not read): an action step (section 6), not a decision.
 

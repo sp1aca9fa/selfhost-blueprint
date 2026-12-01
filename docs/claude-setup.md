@@ -435,10 +435,10 @@ the word `drill` is in the profile, the agent text, the spec, the prompt or the 
 **Comparing.** `compare` uses only cases scored in both batches, per case and per reviewer, never
 summed across reviewers, and says when fewer than 3 are common. It prints each side's model and
 effort, and labels a pair that differs in model, effort, `agent_text` or `context_text`; such a pair
-stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower count
-blocks landing unless a rerun at the n compared shows the drop within noise (`/build` section 2,
-step 7), and n matters: with no real change at 70% true recall, the second of two runs is
-lower 35% of the time at n=4 and 29% at n=2.
+stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower
+count blocks landing unless the rerun's count at the n compared is not below the last complete
+batch's (`/build` section 2, step 7), and n matters: with no real change at 70% true recall, the
+second of two runs is lower 35% of the time at n=4 and 29% at n=2.
 
 Limits:
 - Replayed bugs are ones a reviewer already caught, so recall reads high. Planted bugs are written
