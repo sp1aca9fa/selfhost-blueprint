@@ -23,9 +23,11 @@ If a request conflicts with the requirements, point out the conflict and ask bef
   ask, don't invent.
 - Don't implement unrequested features; put ideas in `docs/backlog.md` and mention them.
 - Small changes: one feature or fix per commit, with tests.
-- A dependency, an external service or a cost only as `/build` section 4 rows 2a-2d allow (licences:
-  MIT, Apache 2.0, BSD, ISC, plus GPL, LGPL or AGPL for a private tool only the owner uses, kept in
-  the private submodule or a private repo, never a dependency of a public repo).
+- A dependency, an external service or a cost only as `/build` section 4 rows 2a-2d allow
+  (licences: only MIT, Apache 2.0, BSD and ISC, plus GPL, LGPL or AGPL for a private tool only the
+  owner uses, kept in the private submodule or a private repo, never a dependency of a public repo,
+  direct or transitive). A session that cannot read `/build` (a cloud task) adds none of them and
+  names the need in its report.
 - Never commit API keys, `.env` files or real data to the public repo. Real recorded responses go
   only in the private submodule.
 - Requirement changes: edit the files in `docs/requirements/`, run `pnpm docs:build`, add a
@@ -33,12 +35,19 @@ If a request conflicts with the requirements, point out the conflict and ask bef
 - Unsure about a provider's limits or terms: check its current docs and record the findings.
 - Never `git add -A`; add files by name (so a commit holds only what was meant: never a stray
   `.env`, data file, scratch output or another session's edits). Commit when a piece of work is
-  done and tested; the owner pushes `main`, and a cloud task (Claude Code on the web) may push its
-  own `claude/*` branch and nothing else, with `git push --recurse-submodules=no`, to a public repo
-  only when the owner asks for that push; a local session never pushes (a plain `git push` pushes
-  the private submodule first: `push.recurseSubmodules=on-demand`). Who decides a push or a deploy:
-  `/build` section 4 (rows 1a and 3a). A `claude/*` branch is reviewed on GitHub or in a separate
-  worktree, never by checkout in the main checkout.
+  done and tested; the owner pushes `main` and a local session never pushes. Who decides a push or
+  a deploy: `/build` section 4 (rows 1a-1c, 3a and 3b). A cloud task (Claude Code on the web) may
+  push its own `claude/*` branch and nothing else, with `git push --recurse-submodules=no` (a plain
+  `git push` pushes the private submodule first: `push.recurseSubmodules=on-demand`); to a public
+  repo only when the owner's ask names that push (starting the task is not it) and after it has
+  read `private/ops/claude-rules.md` and checked its commits and their messages for private names,
+  `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
+  no pull request and writes no `Ship-Reviews:`. The branch is never merged on GitHub (the server
+  deploys `main`): it reaches `main` only through a local session that runs `/build` on it at its
+  tier and commits it, then the owner's push. It is read on GitHub, by
+  `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree in
+  which no Claude session starts while its `.claude/` or `CLAUDE.md` differs from `main` (a session
+  there runs that branch's settings, sandbox and hooks); never checked out in the main checkout.
 
 ## The owner's actions file
 `private/ops/actions.md` is the one place the owner looks for anything they need to do or decide:

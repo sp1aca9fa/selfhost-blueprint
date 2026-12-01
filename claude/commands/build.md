@@ -45,8 +45,11 @@ Tier 3 triggers (only these, never mere doubt):
   delivery, an edit to this file or a shared agent's text changing reviewer inputs (the text of a
   reviewer, `triage`, `summarizer`, `acceptance-tester` or the challenger; what a review or drill is
   given), gates (a tier, trigger, review, check, drill, rehearsal, fault injection, back-check or
-  owner gate; what triage (section 5, step 7) rejects, parks or drops; anything section 2 step 7's
-  last bullet lists as letting more through) or thresholds (a count or limit), a profile edit narrowing the
+  owner gate; any check the main session runs (a fact list, a trailer or usage check, a count or
+  limit); what triage (section 5, step 7) rejects, parks or drops; anything section 2 step 7's
+  last bullet lists as letting more through; a never, only or must rule on stored data, access,
+  secrets, commits, pushes, dependencies or public text, here or in a builder's text, or an
+  agent's or session's do-not rule) or thresholds (a count or limit), a profile edit narrowing the
   project's doc review (section 9, "Levels"; section 2, step 7).
 - c. An integrity format: hashed or append-only records, canonical serialization, the backup
   format, signatures; authentication or cryptography design (not a routine access check).
@@ -66,8 +69,9 @@ trigger b lists them. Any other is Tier 2, drafted in the run folder: its spec's
 quote trigger b's list and section 2 step 7's let-through list word for word and say the edit
 changes none of them, with each changed sentence and why, and `log.md` copies it; every fix-round
 edit to such a text adds its sentences to the spec's list and is re-reviewed against the criterion;
-any `code-reviewer` finding or ask about this criterion makes it Tier 3, and the main session
-records it and never rejects, merges or resolves it by editing. Trigger b also takes a tools edit
+any `code-reviewer` finding or ask about this criterion, or that the edit drops or loosens a rule,
+makes it Tier 3, and the main session records it and never rejects, merges or resolves it by
+editing. Trigger b also takes a tools edit
 that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
@@ -248,7 +252,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
    and the pinned version and every version the lockfile change adds or bumps 7 or more days old
    (the package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`),
-   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release
+   stated in the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0) for it and for
+   every package the lockfile change adds (`pnpm licenses list --json`, logged; a GPL, LGPL or AGPL
+   one in a public repo's lockfile blocks it); a release
    within 12 months; no open advisory in its tree; no install script (or one reviewed); pinned; its
    transitive count stated; `security-reviewer` on the manifest and lockfile. A bump fixing an open
    advisory: only that package, at the advisory's fixed-in version, skips the 7 days (pnpm
@@ -395,11 +401,19 @@ Then:
      cost days of wrong values, lasting harm or the profile's named worst failure, or that touches
      auth, access, leaks, backup, restore or undo, is fixed as usual, and no such code or its fault
      test is removed this way. Step 3's limits on dropping apply.
-8. Commit files by name (never `git add -A`); the owner pushes `main` (section 4, rows 1a and 3a),
-   and a local session never pushes (a cloud task, Claude Code on the web, pushes only its own
-   `claude/*` branch, to a public repo only when the owner asks for that push; such a branch is
-   read on GitHub or in a separate clone or worktree, never checked out in the main checkout (in the
-   blueprint that makes it live)). Each commit of a Tier 1-3 task ends
+8. Commit files by name (never `git add -A`); the owner pushes `main` and a local session never
+   pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). A cloud task (Claude
+   Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
+   ask names that push (starting the task is not it) and after it has read the project's private
+   rules file and checked its commits and their messages for private names, `.env` files, keys and
+   real data (unreadable or a hit: it pushes nothing and says why). It opens no pull request and
+   writes no `Ship-Reviews:`. Such a branch is never merged on GitHub (the server and `~/.claude`
+   follow `main`): it reaches `main` only through a local session that runs this loop on it at its
+   tier and commits it, then the owner's push. It is read on GitHub, by
+   `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
+   in which no Claude session starts while its `.claude/` or `CLAUDE.md` differs from `main` (a
+   session there runs that branch's settings, sandbox and hooks); never checked out in the main
+   checkout (in the blueprint that makes it live). Each commit of a Tier 1-3 task ends
    with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
    paragraph with the attribution. Each task's last commit before a planned push adds
    `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
@@ -606,8 +620,10 @@ owner stops are read from the run ledger directly. Triggers:
   now; doc questions settled without the owner (section 9's "never" list; `log.md` lists each with
   its basis): count doc-review owner stops and check a sample of those settled without the owner;
   `tracked:` and `blocking:` items still open in `doc-reviews.csv` (section 9): count each kind, with
-  the oldest's age; edits to this file or a shared agent's text taken as Tier 2 (section 1): count
-  them and read each such edit since the last review.
+  the oldest's age; edits to this file or a shared agent's text taken as Tier 2 (section 1;
+  commits with `Ship-Tier: 2` touching `claude/commands/build.md` or `claude/agents/`): count them
+  and read each since the last review; one that changed an item on trigger b's list is an escape
+  and gets section 2's steps now.
   Any `escape_of` pointing at one of them: propose removing that rule.
   - `Cut (W8)` (section 9): count; check one cut rule is in its pointed-to text.
   - `Level 0 kind with a value` (section 9): count; check each move.
