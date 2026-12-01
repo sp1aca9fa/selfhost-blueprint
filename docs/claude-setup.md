@@ -92,9 +92,8 @@ session loads it only when it does agent work. It holds:
   paths, floor and focus (an edit narrowing them is a Tier 3 setup edit with a back-check); the
   owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
-  view, the process audit, a batch of drills only if the setup changed; proposals with their numbers
-  to the owner, changes
-  recorded in the profile. The setup is fixed between reviews, never frozen.
+  view, the process audit, a batch of drills only if the setup changed; proposals are Claude's call,
+  logged with their numbers, changes recorded in the profile. The setup is fixed between reviews, never frozen.
 
 ### Usage
 
@@ -437,8 +436,8 @@ the word `drill` is in the profile, the agent text, the spec, the prompt or the 
 summed across reviewers, and says when fewer than 3 are common. It prints each side's model and
 effort, and labels a pair that differs in model, effort, `agent_text` or `context_text`; such a pair
 stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower count
-goes to the owner with
-the n compared, and n matters: with no real change at 70% true recall, the second of two runs is
+blocks landing unless a rerun at the n compared shows the drop within noise (`/build` section 2,
+step 7), and n matters: with no real change at 70% true recall, the second of two runs is
 lower 35% of the time at n=4 and 29% at n=2.
 
 Limits:

@@ -78,7 +78,7 @@ The strongest automated layer, before anything reaches the owner.
    (section 4, Steps), not a decision.
 4. Safety-net changes (trigger b): fault injection shows every fault caught before is still
    caught. For a profile edit narrowing the project's doc review, step 7's back-check stands in for
-   it, and the owner's merge is the landing gate (hands, section 4 Steps).
+   it: the project session commits the patch once the back-check call is logged.
 5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
    `triage` merges.
 6. Fixes: at most 2 rounds. Still open: one different approach or a smaller scope (a new plan,
@@ -86,7 +86,7 @@ The strongest automated layer, before anything reaches the owner.
 7. Setup edits (this file, a shared agent's text, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
-   and lands as one commit at the owner's merge, and its reviews get the patch's path as the change
+   and lands as one commit by the project session (step 4), and its reviews get the patch's path as the change
    (doc reviewers: the patch in place of the range). First run `build` on
    `$B/private/global-actions.md`, then read it (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
    reviews check which kind it is:
@@ -94,8 +94,8 @@ The strongest automated layer, before anything reaches the owner.
      instead of drills.
    - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7),
      a text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than
-     the last complete batch: Claude decides whether the edit lands, logged with the numbers
-     (section 4), quoting the n `drill.mjs compare` printed. A typo is never fixed alone: one in a shared agent's text goes to the global actions
+     the last complete batch blocks landing unless a rerun at the n `drill.mjs compare` printed
+     shows the drop within noise; both counts are logged (section 4). A typo is never fixed alone: one in a shared agent's text goes to the global actions
      file's "Waiting for the next edit", one in a checklist to that project's to-do list, each with
      the file and line; the next real edit of that text takes it.
    - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
@@ -116,8 +116,9 @@ The strongest automated layer, before anything reaches the owner.
      asks for a count table, not findings, so the 12-finding limit does not apply. One agent-ledger
      row, reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them
      once accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe,
-     `fix_caused` 0. Claude decides from the counts and logs the call with them (section 4; a
-     profile edit: that project's assumptions file); the edit then lands at the owner's merge. The edit also adds its
+     `fix_caused` 0. An edit that would have changed a finding once rated severe does not land;
+     else Claude decides, logged with the counts (section 4). A `claude/` edit then lands at the
+     owner's merge, a profile patch by the project session. The edit also adds its
      rule to section 7's list (a profile edit: to the profile's "Setup changes") and says what a
      task's `log.md` records each time it is used.
 
@@ -181,57 +182,66 @@ the profile's table names (for example auth work at `high`). Never below the tab
 Every would-be question is one of four kinds; only the last stops anything.
 1. A fact: look it up (code, docs, the provider's current docs). Never ask.
 2. A convention: take the usual default; list it under "Assumed" and log it (below).
-3. A reversible choice: take the recommended option, keep it easy to undo, say so in the report
-   and log it (below).
+3. A reversible choice: take the recommended option, keep it easy to undo, report and log it.
 4. An owner choice (the owner's G46): only what they want (features, targets, scope), facts only
-   they know, what needs their identity or hands, making something public, money moved or data
-   that cannot be restored, and anything whose worst case is someone's data leaving: private data
-   (the owner's or a user's) reaching a person or service outside what the owner owns or already
-   uses for it. Whether code could leak is Claude's to judge (`security-reviewer`); the owner
-   decides only when a change's purpose, or a known risk left after the reviews, is such a leak.
-   The rest is Claude's call. The rows below are Claude's unless marked owner; these categories
-   always win over a row, and a condition unmet or in doubt makes it the owner's.
-   - Push or deploy: 1a a reviewed change with automatic rollback, to a private repo or the box;
-     1b one changing money, live signals or production data, with a work-log line (tests and the
-     checker are the gate). Until G44's checker exists the push itself is a batched owner step
-     (Steps below); a push to a public repo is 3a until G44 settles it. 1c what deploys, or
-     where: owner.
-   - Dependency, service, cost: 2a an open-source library whose name is the one its official docs
-     give (no look-alike), first published 90 or more days ago, under a licence the project allows
-     (else MIT, BSD, ISC or Apache-2.0), with a release within 12 months, no open advisory in its
-     tree, no install script (or one reviewed), pinned, its transitive count stated; the manifest
-     and lockfile change gets a `security-reviewer` pass. 2b a public read-only service, no account
-     or cost, within its terms, sending nothing private (no holdings, keys, personal data, the
-     owner's identity). 2c an account, sign-in or payment: owner. 2d a cost keeping the month's
-     total of all costs (recurring ones at their monthly amount) under the profile's monthly cap,
-     with its currency (none set: 0); over: owner.
-   - Publishing: 3a making anything public (a repo, page, post or release, a push to a public
-     repo): owner; 3b private pages or repos, drafts.
-   - Irreversible action on real data (still Tier 3): 4a a backup taken just before it under a
-     name nothing overwrites, its listing or checksum checked; a restore of that backup kind tested
-     within 30 days (the project's rules may set fewer), its date recorded in the ops notes the
-     project's rules name (none recorded: 4b); an undo losing nothing written after the action.
-     4b anything else, messages sent in the owner's name, money moved: owner.
-   - Conflict with the requirements: 5a something names the current side (section 9, item 1); 5b
-     what a page shows (which numbers, signals, features, targets) or the scope: owner; 5c a
-     technical or statistical detail they leave open with a standard answer, and how a page shows
-     things (rounding, units, decimals, formats).
-   - Tier 3 still open after its second approach (section 2): 6a a test settles it; 6b otherwise
-     (a smaller scope or a shelved change included): owner, asked as a want with its worst case.
+   they know, their identity or hands, making something public, money moved or data that cannot be
+   restored, and anything whose worst case is someone's data leaving. Claude's reading of G46 (the
+   owner changes it at global actions D8): money moved is a payment, transfer or order the action
+   itself executes (not 2d, nor 1b's code that later trades); data leaving is private data reaching
+   anyone outside what the owner owns or already uses, the owner's only as a change's purpose or a
+   risk the reviews leave open; what the owner gets is which quantities, signals or features exist
+   (another value of an existing one is 5c, logged with the difference and the reference value). The
+   rest is Claude's. The categories win over any row. A Claude row's condition unmet: Claude skips
+   that option and logs it (1a: the deploy waits for rollback; 2a, 2b: another one, or its own code;
+   5c: the conservative reading); the owner's only when that condition is itself a category (2b, 2d,
+   4a) or no alternative exists (asked as a want: "feature X carries this risk"). Doubt on 1c, 3a,
+   4b or 5b goes to the owner.
+
+   | Row | Who | When |
+   |---|---|---|
+   | 1a | Claude | a reviewed deploy with automatic rollback, to a private repo or the box; the push stays a batched owner step until G44's checker exists |
+   | 1b | Claude | a deploy changing money, live signals or production data, with a work-log line; its data change also meets 4a, else 4b |
+   | 1c | owner | what deploys, or where |
+   | 2a | Claude | an open-source library, a version bump or a lockfile refresh meeting the 2a list below |
+   | 2b | Claude | a public read-only service, no account or cost, within its terms, sending nothing private (no holdings, keys, personal data, the owner's identity) |
+   | 2c | owner | opening or paying for an account; a sign-in |
+   | 2d | Claude | metered use of an account the owner already pays for, keeping this project's costs in the calendar month under the profile's monthly cap, with its currency (none set: 0); over: owner |
+   | 3a | owner | making anything public: a repo, page, post or release; a push to a public repo (until G44 settles it) |
+   | 3b | Claude | private pages or repos, drafts |
+   | 4a | Claude | an irreversible action on real data (still Tier 3) whose run block passed its rehearsal with the 4a checks below |
+   | 4b | owner | any other irreversible action on real data; messages sent in the owner's name; money moved |
+   | 5a | Claude | a conflict with the requirements where something names the current side (section 9, item 1) |
+   | 5b | owner | a change to what the owner gets (a money figure's currency or period included), or to the scope |
+   | 5c | Claude | a technical or statistical detail the requirements leave open, with a standard answer; how a page shows things (rounding, units but not a money figure's currency or period, decimals, formats) |
+   | 6a | Claude | a Tier 3 change still open after its second approach (section 2) that a test settles |
+   | 6b | owner | one whose open point changes what the owner gets or hits a category, asked as a want with its worst case; else Claude takes the option whose failure is loud and reversible, logged |
+
+   2a list: the name its official docs give (no look-alike); first published 90 or more days ago,
+   and the pinned version and every version the lockfile change adds or bumps 7 or more days (the
+   package manager's setting where it has one: pnpm `minimumReleaseAge`, npm `--before`), stated in
+   the log; a licence the project allows (else MIT, BSD, ISC, Apache-2.0); a release within 12
+   months; no open advisory in its tree; no install script (or one reviewed); pinned; its transitive
+   count stated; `security-reviewer` on the manifest and lockfile. The main session adds it.
+   4a checks, inside the owner's run block: a backup under a unique name, its listing or checksum
+   checked; the restore-test date from the ops notes the project's rules name, aborting when none or
+   over 30 days old (or the rules' fewer); an undo losing nothing written after it; OK printed.
    The profile's "Owner decides" only adds the project's own wants, private facts and identity or
-   hands items. An entry wider than that makes no owner stop: Claude decides and logs it, and the
-   setup review (section 7) flags it for removal. Doc reviews: section 9's list, within this rule.
+   hands items. A wider entry makes no owner stop: Claude decides and logs it, and the setup review
+   (section 7) flags it for removal. Doc reviews: section 9's list, within this rule.
    Steps: identity or hands (a sign-in, passkey, payment, physical machine, account-owner setting):
-   owner. Blocked only by the sandbox or permissions (a push, ssh, a server command, the real run
-   of section 2 step 3, landing a setup edit): automate, filed as one setup item per kind (shared
-   setup: the global actions file) and never built inside the task; until it lands, one batched
-   owner block. A look Claude could take itself (crawler, Playwright, logs, CI): Claude. Reading
-   for awareness only: no step.
+   owner. Blocked only by the sandbox or permissions (a push, ssh, a server command, section 2 step
+   3's real run): automate, one setup item per kind (shared setup: the global actions file) or the
+   open item covering it, adding the task's need (pushes: G44), never built inside the task; until
+   then one batched owner block. Landing a `claude/` edit: the owner's merge, kept on purpose (live
+   on save). A look Claude could take itself (crawler, Playwright, logs, CI): Claude. Reading for
+   awareness: no step.
 
 Then:
-- Every call of kinds 2-4 is logged with its reason in the assumptions file the project's rules
-  name (none: `private/ops/assumptions.md`), newest first; a call about the shared setup in
-  `$B/private/global-actions-done.md` as `- <date>: <item id or task slug> (decided): <call, reason>`.
+- Calls of kinds 3-4, and of kind 2 on data, calculations, money, statistics or tax, are logged
+  with their reason in the assumptions file the project's rules name (none: `assumptions.md` beside
+  its actions file, never in a public repo), newest first; other conventions in the task's build
+  record. Shared setup: under `## E. Decided` in `$B/private/global-actions-done.md`, as
+  `- <date>: <id or slug>: Claude's call: <call, reason>`.
 - The profile's "Standing rules" settle questions the owner already answered once; apply them,
   never ask again. When the owner settles a new kind of question, add it there.
 - Never block on the owner: an owner choice goes into the actions file (section C) with a
@@ -317,8 +327,9 @@ Then:
    `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
-   wrong; owner choices to the actions file (triage's `owner` mark is a hint: each is sorted by
-   section 4 first, and those re-sorted as Claude's are logged as decided). Fixes in one batch. Re-review only Tier 2 and 3 logic
+   wrong; owner choices to the actions file. Triage's `owner` marks and a builder's "Decisions for
+   the owner" are hints: each is sorted by section 4 first, those re-sorted as Claude's logged as
+   decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
    fixes, by the reviewer that found them. At most 2 fix rounds. Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
@@ -473,8 +484,8 @@ from the last finish they gave, or when a window's `pct` plus the expected costs
 ## 6. Writing for the owner (the actions file)
 
 The owner decides from the actions file alone, without asking and without opening other docs.
-An item asks only what section 4 gives the owner; a judgment call is decided and logged there,
-never filed as a question.
+An item asks only what section 4 gives the owner; a judgment call is decided and logged
+(section 4, Then), never filed as a question.
 Each item, 5-20 lines:
 - What it is about and why it came up, with the context the owner may not have.
 - Every term explained in plain words; numbers with their units.
@@ -569,8 +580,8 @@ Each proposal is Claude's call (section 4), logged with its numbers: one about a
 setup (its profile, models, paths) in that project's assumptions file, its work in that project's
 session; one about the shared setup (this loop, the agents, the tools, the class table) in
 `$B/private/global-actions-done.md`, its work an item in `$B/private/global-actions.md` (section 1),
-never in a project's file. Read that file at the start of each setup review. A setup change lands
-at the owner's merge (hands, section 4 Steps); the profile's "Setup changes" records the date and
+never in a project's file. Read that file at the start of each setup review. A `claude/` change lands
+at the owner's merge (section 4 Steps), a profile change by the project session; the profile's "Setup changes" records the date and
 the reason. A lesson
 that holds for every project goes to the blueprint. A proposal about a project's own setup may
 rest on evidence from other projects (acceptance only hints; drill scores are the basis for
@@ -782,21 +793,22 @@ shortening of a doc's text first lists its facts, numbers, reasons, conditions, 
 owner lines, each checked against the new text (section 6).
 
 **The owner decides only:**
-1. A finding that would change what a requirement asks for (a feature, a target, behavior users
-   see), or a doc that contradicts the requirements where no source decides which is right. A
+1. A finding that would change what the owner gets (section 4), or a doc that contradicts the
+   requirements on that where no source decides which is right (a technical one: the Fixes step). A
    correction that makes a requirement match its source, the reference tool, or another requirement
    that a dated decisions-log entry, the current stage file or an owner answer names as the current
    side, is a doc fix, with a decisions-log entry and one line per doc in the actions file's work
-   log (section F; information, no action). Two requirements with nothing naming the current side:
-   this item.
+   log (section F; information, no action). Two requirements differing on what the owner gets,
+   with nothing naming the current side: this item.
 2. A choice on the profile's "Owner decides" list (within section 4's rule) that nothing settles (a source, a standing rule
-   such as "as the reference tool does", an earlier answer). Where a list entry names what settles
-   it ("tax rules the owner's cases do not settle"), that entry wins over the "never" list below.
-3. An approval the project's rules require for a want or a commitment (targets, a
-   pre-registration), and any change to something the owner approved or that was registered. A
-   formula is a judgment call (section 4, row 5c): Claude decides it; a pre-registration freezes it.
+   such as "as the reference tool does", an earlier answer). Where an entry within section 4's
+   rule names what settles it ("the owner's tax cases"), it wins over the "never" list below; a
+   wider entry is flagged by the setup review.
+3. The targets a pre-registration commits to (its formulas and thresholds are Claude's, section 4
+   5c, logged and frozen once registered), or another want the project's rules have the owner
+   approve; and any change to something the owner approved or that was registered.
 4. A difference left after the Fixes step that changes a number the user sees, is on the
-   profile's list, and changes what the owner gets (section 4, row 5b).
+   profile's list, and changes what the owner gets (section 4; a value difference is 5c).
 5. An external check only the owner can run (a golden value from a tool behind their account, a
    source the session could not read): an action step (section 6), not a decision.
 
