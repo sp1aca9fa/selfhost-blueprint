@@ -685,7 +685,7 @@ the criterion that decided it.
   are followed only once the harm is done).
 - Level 1: other steps people or agents follow (setup, runbooks, troubleshooting); help text without
   definitions.
-- Level 0: notes, logs, ledgers, the backlog, run folders, work logs, build records, the
+- Level 0: notes, logs (not the decisions log), ledgers, the backlog, run folders, work logs, build records, the
   assumptions file (section 4), actions files (they keep
   `Mode: actions`, section 6); a wording-only hunk (no number, rule, step or meaning changed).
   These files stay level 0 whatever they state, unless "Doc levels" names that file or a section of
@@ -726,7 +726,8 @@ the doc paths with each hunk's level, the sections in scope, the untracked doc f
 path inside a task; `doc-reviewer-examples` and `doc-reviewer-clarity` get
 `git diff <range> -- <doc paths>` (run the same way) instead of the range, which may hold code.
 The scope is the changed hunks and the sections they touch; a doc without headings is in scope
-whole, or by its section unit (set in "Doc levels"; default for JSON under "Texts and time":
+whole, or by its section unit once a `doc-reviews.csv` row covers it whole (set in "Doc levels";
+default for JSON under "Texts and time":
 top-level keys, changed when the value differs between the two ends per language file, from
 `git show` of both, parsed, not hunk headers; `log.md`: `Section unit: <file> by <unit>`); in an
 append-only log (the decisions log), only its new entries,
