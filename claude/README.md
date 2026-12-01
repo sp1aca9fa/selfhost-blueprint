@@ -47,6 +47,14 @@ back here with `ln -sfn`, then `chmod -R u+w <base> && rm <base>/private && rm -
 first step alone, the base's copy with no arguments links back to the base. The temp clone can go
 once installed.
 
+Known limits (shipped with no further review, the owner's G43 B, 2026-12-02): the base trusts what
+GitHub holds and the `<sha>` the owner types. A session pushing with the owner's GitHub login could
+put a rule file the owner never approved on GitHub, `main` included; no session has held a write
+credential since A41 (that gh's token is read-only is still to check, A45), so this needs one to
+leak. A wrong commit id the owner copies (a branch's, or one inside a merged branch) is refused by
+the first-install line's head check and by the moves' first-parent check, but those round-6 fixes
+were not reviewed again: copy `<sha>` only from your own push output.
+
 ## Why shared
 
 The agents of the first two projects were 90% the same text; the rest was project context (the
