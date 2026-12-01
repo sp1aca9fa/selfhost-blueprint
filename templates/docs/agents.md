@@ -36,8 +36,8 @@ territory (`/build` section 1); list each path under Trust territory's Paths too
 check reads only that list.
 - Paths: <auth, access checks, tokens, setup and invite links, server-side handlers (API routes,
   server actions, loaders; not render-only pages), MCP or SQL tools, seed, demo and fixture data,
-  default config, migrations that create tables: `apps/web/src/routes/api/`, `packages/auth/`,
-  ...>.
+  default config, migrations that create tables, dependency manifests and lockfiles:
+  `apps/web/src/routes/api/`, `packages/auth/`, `package.json`, `pnpm-lock.yaml`, ...>.
 - Entry points, each with its file and who may reach it: <`POST /login`
   (`apps/web/src/routes/login.ts`): anyone; MCP tool `sql_query` (`packages/mcp/sql.ts`): the
   owner's local agent, read-only, no sign-in tables>.
@@ -56,10 +56,13 @@ Item 1 of the Tier 2 review and the builder-heavy's extra rules:
 
 ## Owner decides
 
-A closed list: anything not here (or in `/build` section 4's fixed items) the orchestrator decides
-and reports. <What changes the meaning of a number, signal or alert; how money or risk is shown;
-which data is trusted. Where something settles an entry (a source, the reference tool, the owner's
-cases), name it in the entry: doc review then follows it (`/build` section 9).>
+Only what `/build` section 4's rule leaves to the owner and this project adds: its own wants (which
+numbers, signals, features or targets a page offers), facts only the owner knows, what needs their
+identity or hands. Never a judgment call (a formula, a threshold, how a number is formatted):
+Claude decides and logs those (section 4). Monthly cost cap: <amount and currency; none: 0, every
+cost goes to the owner>. <For example: which markets the app covers; the tax cases the owner's
+taxes follow. Where something settles an entry (the owner's cases), name it in the entry: doc
+review then follows it (`/build` section 9).>
 
 ## Doc levels
 
@@ -143,6 +146,8 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Ledgers: `private/ops/agent-ledger.csv` (one row per reviewer run) and
   `private/ops/run-ledger.csv` (one row per task); reviewed docs in `private/ops/doc-reviews.csv`.
 - Owner's actions: `private/ops/actions.md` (done items in `actions-done.md`).
+- Assumptions: `private/ops/assumptions.md` (Claude's calls with their reasons, newest first;
+  `/build` section 4).
 - Build records: `private/builds/<date>-<slug>.md` (one per task; format: the blueprint's
   `docs/claude-setup.md`, "The owner's files").
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's

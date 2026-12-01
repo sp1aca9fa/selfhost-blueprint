@@ -54,8 +54,8 @@ private; otherwise it is public.
 
 Shared agents (this repo's `claude/`), one profile per project (`docs/agents.md`, template in
 `templates/docs/agents.md`). The profile says what the app is and its worst failure, the rules
-files, the trust territory, its Security paths and Assets, the domain checklist, what the owner
-decides, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
+files, the trust territory, its Security paths and Assets, the domain checklist, the owner's own
+wants, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
 command, the model and effort per role, which reviews are used, its doc levels and doc review focus,
 and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
@@ -76,8 +76,9 @@ session loads it only when it does agent work. It holds:
 - **Models and efforts** exactly from the profile's table (set once from the risk class,
   [claude/README.md](../claude/README.md)).
 - **Questions sorted before asking**: facts are looked up, conventions and reversible choices
-  are taken and reported; only the profile's closed owner list and a few fixed items stop work,
-  and even those never block other work. Settled answers become standing rules.
+  are taken, reported and logged; only `/build` section 4's owner rows (wants, private facts,
+  identity or hands, publishing, money or unrestorable data, data leaving) and the project's own
+  wants stop work, and even those never block other work. Settled answers become standing rules.
 - **The loop steps**: spec, build, gates, review (with the acceptance tester and the security
   reviewer where the profile sets them up), triage, commit by name with trailers, logs.
 - **Writing for the owner**: each actions item 5-20 lines, enough to decide on alone; command steps

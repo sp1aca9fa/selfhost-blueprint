@@ -47,7 +47,8 @@ the base"), and fills in the "Page crawler" line of `docs/agents.md` with the fi
 ## 3. The agent profile
 
 `docs/agents.md`: what the app is and its worst failure, the trust territory, the Security paths and
-Assets, the domain checklist, "Owner decides", texts and time zone, CHECKS, the models table, and
+Assets, the domain checklist, "Owner decides" (project wants only, `/build`
+section 4), texts and time zone, CHECKS, the models table, and
 the Acceptance line: `none yet` until the app has pages and a guarded seed (and while the template says Not ready), then
 `docs/acceptance.md` filled in from its template. Choose models with
 [claude/README.md](../claude/README.md), "Choosing per project": heavy where mistakes are silent and
