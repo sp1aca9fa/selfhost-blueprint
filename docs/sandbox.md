@@ -92,6 +92,9 @@ What it refuses, and the allowance where one exists:
   blueprint included; ignore them there too.
 - A `.env` is masked from the next command on: one that a command creates stays readable to that
   same command. A project moved out of `~/code` loses the `.env` rule (its own settings keep theirs).
+- So a script a session runs finds `.env` present but cannot open it (ENOENT). Each project's env
+  loader skips a `.env` it cannot open and goes on with its defaults (local data only, never a hosted
+  database); check it when a project adopts the deny list (G25; Tora's `loadRootEnv` was the case).
 
 ## Baseline (`templates/.claude/settings.json`, committed)
 
