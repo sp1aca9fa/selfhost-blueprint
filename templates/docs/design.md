@@ -16,15 +16,20 @@ compact sizing of the "Dense" one), chosen on 2026-11-29.
 
 ## Using the base
 
-| File | What it is |
-|---|---|
-| `design/scale.js` | zooms `<html>` by the monitor (2x on a 4K at 100%); sets `--app-w`, `--app-h`. Load it first in `<head>` |
-| `design/tokens.css` | the levels and the app accents, nothing else |
-| `design/levels.css` | every component; reads tokens only |
-| `design/levels.js` | `window.C`: shell, page tabs, tooltips, folds, tables, SVG charts. Load it last |
-| `design/shoot.mjs` | the fit check (below); `shoot.test.mjs` tests it |
+| File | Goes to | What it is |
+|---|---|---|
+| `design/scale.js` | static | zooms `<html>` by the monitor (2x on a 4K at 100%); sets `--app-w`, `--app-h`. Load it first in `<head>` |
+| `design/tokens.css` | static | the levels and the app accents, nothing else |
+| `design/levels.css` | static | every component; reads tokens only |
+| `design/levels.js` | static | `window.C`: shell, page tabs, tooltips, folds, tables, SVG charts. Load it last |
+| `design/shoot.mjs` | `scripts/` | the fit check (below); `shoot.test.mjs` tests it |
+| `design/base.test.mjs` | `scripts/` | tests the number helpers in `levels.js` and the tokens |
 
-- Put `design/` in the web app's static files and load it in that order. The page sets three
+- Only the four static files go in the web app's static files (they are served to every visitor),
+  loaded in that order. `shoot.mjs` and the two tests go in `scripts/`. CHECKS runs them with
+  `node --test scripts/shoot.test.mjs scripts/base.test.mjs`, with `DESIGN_DIR=<the static design
+  folder>` so `base.test.mjs` finds the files; a project on Vitest adds both to its `exclude` (they
+  use `node:test`, and Vitest collects `*.test.mjs`). The page sets three
   attributes on `<html>`: `data-level` (`pro`, `standard` or `friendly`), `data-theme` (`light` or
   `dark`; there are no colours without it; honour `?theme=` so the fit check can set it) and
   `data-app` (the accent).
@@ -32,12 +37,18 @@ compact sizing of the "Dense" one), chosen on 2026-11-29.
   and footer, the amounts eye's labels) read the sample's data. A project replaces them with its
   own nav; the components and charts stay. Fire `g7-level` after changing `data-level` and
   `g7-theme` after changing `data-theme` (the sample's event names) so pages rebuild and redraw.
-- Fit check: `node design/shoot.mjs <outdir> <page URL or file> [...]` (Playwright from the
+- Fit check: `node scripts/shoot.mjs <outdir> <page URL or file> [...]` (Playwright from the
   project) screenshots every page, light and dark, at the three layouts and one 4K check: phone;
   half (a portrait full HD screen, and a half window on the 4K); desktop at full HD (1920x940); a
-  full 4K window. It reports any page taller than the window at full HD and on the 4K ("scrolls N
-  px"), a page not enlarged on the 4K ("not enlarged": it lays out wider than full HD, so it would
-  be relaid), sideways page scroll, console errors and failed requests, and exits 1 on any.
+  full 4K window. It reports a desktop page taller than the window, at full HD and on the 4K
+  ("scrolls N layout px"); a page not laid out at its full HD width ("not enlarged": wider, so a
+  bigger monitor would relay it; "zoomed too far": narrower, zoomed where it should not be);
+  sideways page scroll, console errors and failed requests; and exits 1 on any. A failed font
+  request is only a warning (`WARN` line). Two pages with the same file name refuse; tabs in the
+  URL hash get their own names.
+- The fit check is the builder's gate, not the UX reviewer's (who gets screenshots only): whoever
+  changes a page runs it, saves its output in the run folder, and a `FAIL` counts as a CHECKS
+  failure. Its screenshots are the ones the UX reviewer gets.
 - Every changed page gets the looks check in `docs/ux-review.md`.
 - Each app keeps its own words and page tabs in its own docs (the sample's are in the owner's
   private design samples).
@@ -91,6 +102,13 @@ button, a "How to use this page" expander, a few head figures).
 Geist for everything, Noto Sans JP as the fallback for Japanese names. Tabular figures on every
 number. Sentence case, no all-caps labels. Nothing below 12 px; text keeps AA contrast.
 
+The base loads no web font: a font CDN sees every visitor's address, and the sandbox blocks it.
+Without the fonts, pages use the system fallbacks in `--font`. To use Geist and Noto Sans JP, a
+project self-hosts them: the woff2 files (both under the SIL Open Font License; keep its `OFL.txt`
+beside them; subset Noto Sans JP, it is several MB) in `design/fonts/`, and a `design/fonts.css`
+loaded before `tokens.css` with one `@font-face` per family, for example
+`@font-face { font-family: "Geist"; src: url("fonts/Geist-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }`.
+
 | Role | Token | Pro | Standard | Friendly |
 |---|---|---|---|---|
 | Page title | `--t-title` / `--lh-title` | 20 / 26, 600 | 20 / 26 | 20 / 28 |
@@ -121,9 +139,9 @@ Running text keeps a readable line length (`.measure`, 68 characters) inside its
 | `--nav-w` / `--rail-w` / `--day-h` | 208 / 56 / 32 | 212 / 56 / 32 | 216 / 60 / 34 | sidebar, rail, the Saku day banner |
 
 The steps between levels are small on purpose: type grows by half a pixel at most, and the room
-goes into rows, gaps and radius. Standard's step from Pro is meant to be seen (fix round 1): warm
-paper canvas, rows 36 against 32, panel radius 10 against 8, body 14 against 13.5. Friendly rows are taller so lists show fewer items, which is the
-point; its elements are not bigger.
+goes into rows, gaps and radius. Standard's step from Pro is meant to be seen: warm paper canvas,
+rows 36 against 32, panel radius 10 against 8, body 14 against 13.5. Friendly rows are taller so
+lists show fewer items, which is the point; its elements are not bigger.
 
 ## Colour
 
@@ -133,9 +151,11 @@ primary button, links, focus, the main chart line) and never a state: a card tha
 an ink edge and an "Action needed" ink label, nav counts are neutral badges, bars are neutral and a
 loss shows only in its red figure.
 
-Pro neutrals (cool):
+Light themes never use pure white surfaces: Pro and Standard use soft greys (the owner,
+2026-11-29: white strains the eyes); Friendly is warm sand. Selected rows blend the accent into the
+surface (12%).
 
-Light themes never use pure white surfaces: Pro and Standard use soft greys (the owner, 2026-11-29: white strains the eyes); Friendly is warm sand. Selected rows blend the accent into the surface (12%).
+Pro neutrals (cool):
 
 | Token | Light | Dark |
 |---|---|---|

@@ -12,9 +12,10 @@ user who does not know the math behind it">>.
 - Screenshots of each changed page, light and dark (and each install language), at the layouts of
   `docs/design.md`: phone; half (a portrait screen or half window); desktop at full HD (about
   1920x940); and one 4K shot to check the page is enlarged, not relaid. The fit check
-  (`design/shoot.mjs`) takes them.
+  (`scripts/shoot.mjs`) takes them.
 - One line per page: what it is for and who opens it.
-- `docs/design.md`, the look every page follows (for the looks check; it is not the page's spec).
+- Nothing else: the fit check's verdict is the builder's gate (`docs/design.md`), not the
+  reviewer's; a page that fails it is fixed before it reaches the reviewer.
 
 ## What to look for
 - Can a first-time user tell what the page is for and what to do next?
@@ -35,14 +36,16 @@ user who does not know the math behind it">>.
   wrongly by reading it wrong?>>
 
 ## Looks check
-Against `docs/design.md`, on the screenshots:
-- Same app, same look: the level's spacing, rows and radius; components from the base, not one-off.
-- Colour: the accent marks the app only (links, selection, primary button, main chart line), never a
-  state; status colours keep their meaning; no pure white surface in a light theme.
-- Numbers: tabular figures, units and currency on every amount, "No data" or "Unknown" where a
-  value is missing (never 0); nothing below 12 px; dark mode its own palette, every text readable.
-- The fit check (`design/shoot.mjs`) output: any "scrolls N px", "not enlarged" or sideways
-  scroll is a finding.
+The look every page follows (the project's `docs/design.md`, restated here so the screenshots are
+enough), judged on the screenshots:
+- Same app, same look: every page has the same spacing, row height and corner radius, and the same
+  panels, tables, tabs and buttons; a part styled unlike the rest is a finding.
+- Colour: the app's accent colour marks only links, the selected item, the primary button and the
+  main chart line, never a state; green means good, amber a warning, red bad, a loss or a data
+  problem, the same on every page; no pure white surface in a light theme.
+- Numbers: figures line up in columns; every amount has its unit or currency; a missing value says
+  "No data" or "Unknown", never 0; no text looks smaller than the table labels.
+- Dark mode is its own dark palette, not an inverted light one; every text readable.
 
 ## How to report
 At most 10 findings, most important first: `[fix|ask] <page> > <part>: what a user would get
