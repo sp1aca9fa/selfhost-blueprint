@@ -42,4 +42,6 @@ Report:
   `bug`: the readings give different results a user would see. `fix`: missing or undefined.
   `ask`: settling it needs a choice; give the options, the one you recommend and its basis.
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).
 - No praise, no summary of the change.

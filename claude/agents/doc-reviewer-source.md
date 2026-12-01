@@ -50,4 +50,10 @@ Report:
   included: `file:line <claim in a few words>: read: <url> "<quoted line>"` or
   `not read: <reason>`; a claim you did not reach: `not read: not reached`.
 - End with `Biggest win: <one change>`.
+- If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
+  the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (claims); never mark
+  a claim `not read` for it, `not reached` included. A 403 or 429 is the site's only when the tool
+  shows that host's own answer: `not read: blocked (<code>)`, retried once after the other claims,
+  then go on. A 429 that comes as an API error (`rate_limit_error`), or 429s from two different
+  hosts in a row, is your own limit: stop.
 - No praise, no summary of the change.
