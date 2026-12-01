@@ -83,7 +83,8 @@ describe('merge', () => {
     s.run('merge');
     const got = s.json();
     assert.deepEqual(got.permissions.deny, ['Bash(rm:*)', ...BLOCK.permissions.deny]);
-    assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com', '*.githubusercontent.com']);
+    assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com',
+      '*.githubusercontent.com', 'proxy.golang.org', 'sum.golang.org']);
     assert.deepEqual(got.sandbox.excludedCommands, ['docker']);
     assert.deepEqual(got.permissions.allow, ['Bash(ls:*)']);
   });

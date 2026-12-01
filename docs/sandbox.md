@@ -9,7 +9,11 @@ against instructions hidden in fetched content; it should not get in the way of 
 ## Every session (`~/.claude/settings.json`)
 
 The block in [user-settings-sandbox.json](user-settings-sandbox.json) holds the template's sandbox
-switches, network list and cache writes. It denies reads of the credential files: `~/.ssh`, git's
+switches, network list and cache writes, plus what a Go app needs: Go's module proxy and checksum
+database (`proxy.golang.org`, `sum.golang.org`) and its module cache (`~/go`; the build cache is
+under `~/.cache`). Go itself is installed by the owner at `~/.local/go`, not on PATH (the project's
+private rules say how a session runs it), so `go.dev` and `dl.google.com` stay unlisted. It denies
+reads of the credential files: `~/.ssh`, git's
 (`~/.git-credentials`, `~/.config/git/credentials`), `~/.netrc` and Claude Code's own sign-in
 (`~/.claude/.credentials.json`), both for shell commands (`filesystem.denyRead`) and for the Read
 tool (`permissions.deny`). It denies reads of `.env` and `.env.*` in every project under `~/code`,

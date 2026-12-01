@@ -21,11 +21,13 @@
         "registry.npmjs.org",
         "github.com",
         "*.github.com",
-        "*.githubusercontent.com"
+        "*.githubusercontent.com",
+        "proxy.golang.org",
+        "sum.golang.org"
       ]
     },
     "filesystem": {
-      "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm"],
+      "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm", "~/go"],
       "denyRead": [
         "~/.ssh",
         "~/.git-credentials",
