@@ -107,8 +107,8 @@ wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` starts an agent only while it can finish before a limit; when none fits it writes the
 hand-off and waits for that window's reset (section 5's usage rule). After rolling these tools back
-to an older commit, delete `~/.claude/usage.json` (a cache: the next status line run writes it
-again), since an older reader may take the newer file as unreadable and leave usage unknown.
+to an older commit, an older reader shows usage unknown until the next status line run; deleting
+`~/.claude/usage.json` is safe.
 
 ## The owner's files (private ops)
 
