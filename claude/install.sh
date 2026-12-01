@@ -5,35 +5,37 @@
 # at the main commit the owner names, and read-only, so a branch, a local commit or an uncommitted
 # edit in the main checkout is never live (W53, G33).
 #
-#   claude/install.sh <sha>                   first install: make the base at <sha>, then link
-#   install.sh --main=<main checkout> <sha>   the same, run from another clone (a fresh one from GitHub)
-#   claude/install.sh                         re-run: show the links, keep the base, link
-#   claude/install.sh --check                 show the links and the base's state, change nothing
-#   claude/install.sh --advance <sha>         move the base forward to <sha> (a descendant of it)
-#   claude/install.sh --reseat <sha>          move the base to <sha> after an amend or rebase
-#   claude/install.sh --reseat --repair <sha> the same for an edited or writable base; saves its
-#                                             changed files in <main checkout>-base-repair-<stamp>/
-#   add --installer-read=<id>                 after reading the install.sh change printed with <id>
+# A session can write the main checkout, its .git and its claude/install.sh, so this script never runs
+# git there and runs only from a clone the owner made, in the owner's own shell (claude/README.md):
+#   first install, from a fresh clone at <sha>:
+#     cd ~ && T=$(mktemp -d) && git clone --no-checkout <GitHub URL> "$T/bp" &&
+#       git -C "$T/bp" checkout -q --detach <sha> && "$T/bp/claude/install.sh" --main=<main checkout> <sha>
+#   every other mode, as "<main checkout>-base/claude/install.sh":
+#     (nothing)                 re-run: show the links, keep the base, link
+#     --check                   show the links and the base against origin's main now; change nothing
+#     --advance <sha>           move the base forward to <sha> (a descendant of it)
+#     --reseat <sha>            move the base to <sha> after an amend or rebase
+#     --reseat --repair <sha>   the same for an edited or writable base; saves its changed files in
+#                               <main checkout>-base-repair-<stamp>/
+#     a move plus --installer-read=<id>, after reading the install.sh change printed with <id>
 #
 # <sha> is main's full 40-hex commit id, from the owner's own `git -c core.abbrev=no push` output or
 # the merge commit's GitHub page, never from a ref or FETCH_HEAD in the main checkout: a session can
-# grind a planted commit to match any short prefix. A move fetches it from the main checkout's .git
-# with every object re-hashed, so an object planted there fails the move; nothing goes to the network.
-# A main checkout with a .git/commondir, or a git dir that is not its own, is refused: a session can
-# write that file and point git at a config of its choosing. --check compares with
-# refs/remotes/origin/main as last fetched, which a session can move: it is a status line, never a
-# reason to move (known limit).
-# Only the owner moves the base, in their own shell, at the end of the push step, with the base's own
-# copy: "<main checkout>-base/claude/install.sh" --advance <sha>. Sessions run sandboxed and cannot
-# write the base; never add it to any allowWrite. A real folder, or a link outside this blueprint, at
-# either place is refused and nothing changes. Undo: claude/README.md.
+# grind a planted commit to match any short prefix. The base fetches it from origin's URL (the fresh
+# clone's, kept in the base's own config) with every object re-hashed.
+# Only the owner moves the base. Sessions run sandboxed and cannot write the base; never add it to any
+# allowWrite. A real folder, or a link outside this blueprint, at either place is refused and nothing
+# changes. Undo: claude/README.md.
 set -euo pipefail
 main() {
-  export GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C GIT_PAGER=cat
+  # Absolute PATH entries only, before any command runs: a relative one (./bin) finds commands in the
+  # current folder, which may be the main checkout a session can write.
+  local p np=''; while IFS= read -r -d : p; do case $p in /*) np+=${np:+:}$p ;; esac; done <<<"$PATH:"
+  export PATH=$np GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C GIT_PAGER=cat
   g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
   die() { echo "install.sh: $*" >&2; exit 1; }
   vis() { printf '%s' "$1" | cat -v; } # a name as text: control bytes shown, never sent to the terminal
-  local mode here top n d t old blob self bad=0 pin='' seen='' marg=''
+  local mode here top n d t old blob self bad=0 pin='' seen='' marg='' route
   case "${1-}" in --main=?*) marg=${1#*=}; shift ;; esac
   case "${*: -1}" in --installer-read=*) seen=${*: -1}; seen=${seen#*=}; set -- "${@:1:$#-1}" ;; esac
   # The full id only: a 7-hex (or any short) prefix can be matched by a commit a session grinds.
@@ -41,34 +43,43 @@ main() {
   elif [[ "${*: -1}" =~ ^[0-9a-fA-F]{4,}$ ]]; then
     die "<sha> is main's full 40-hex commit id, as \`git -c core.abbrev=no push\` prints it or the merge commit's GitHub page shows it (nothing changed)"; fi
   case "$*:${pin:+sha}:${seen:+read}" in
-    :: | :sha:*) mode=install ;; --check::) mode=check ;; --advance:sha:*) mode=advance ;; --reseat:sha:*) mode=reseat ;;
+    :: | :sha:) mode=install ;; --check::) mode=check ;; --advance:sha:*) mode=advance ;; --reseat:sha:*) mode=reseat ;;
     '--reseat --repair:sha:'*) mode=repair ;;
     *) mode=usage ;;
   esac
-  [ $mode != usage ] && { [ -z "$marg" ] || { [ -n "$pin" ] && [ $mode = install ]; }; } ||
-    die 'usage: install.sh [[--main=<main checkout>] <sha> | --check | --advance <sha> | --reseat [--repair] <sha>] [--installer-read=<blob id>]; <sha> is 40 hex'
-  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) self="$here/${BASH_SOURCE[0]##*/}"
-  # Before any git command here reads this checkout's config: a .git/commondir would choose it.
-  [ ! -e "${here%/*}/.git/commondir" ] || die "${here%/*}/.git/commondir exists: git would read another folder's config and hooks there (nothing changed)"
-  top=$(g -C "$here" rev-parse --show-toplevel 2>/dev/null) && [ "$(cd "$top" && pwd -P)/claude" = "$here" ] ||
-    die "not the claude/ folder of a git checkout: $here (nothing changed)"
-  # --main names it; run from the base, its own config does; else the first worktree of this repo.
-  if [ -n "$marg" ]; then MAIN=$marg
-  elif ! MAIN=$(g -C "$here" config --local --get claudebase.main); then
-    MAIN=$(g -C "$here" worktree list --porcelain); MAIN=${MAIN%%$'\n'*}; MAIN=${MAIN#worktree }; fi
-  MAIN=$(cd "$MAIN" && pwd -P) && BASE="$MAIN-base" CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" AT=$MAIN ||
-    die "no main checkout at $MAIN (nothing changed)"
-  [ ! -e "$MAIN/.git/commondir" ] && d=$(g -C "$MAIN" rev-parse --path-format=absolute --git-common-dir) &&
-    [ "$d" = "$(g -C "$MAIN" rev-parse --absolute-git-dir)" ] ||
-    die "$MAIN is not a main checkout with its own .git (a .git/commondir, or a linked worktree): nothing changed"
-  URL="file://$d"
-  if [ -n "$pin" ]; then # a full 40-hex id names the object even when a ref has that name
-    [ "$(g -C "$MAIN" cat-file -t "$pin" 2>/dev/null)" = commit ] ||
-      die "no commit $pin in $MAIN: pull it first (nothing changed)"; TIP=$pin
-  elif [ $mode = install ] && [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then
-    die "no base yet: run install.sh <sha>, with main's full commit id from your push output (nothing changed)"
-  else TIP=$(g -C "$MAIN" rev-parse -q --verify 'refs/remotes/origin/main^{commit}') ||
-    die 'no refs/remotes/origin/main here (git fetch first; nothing changed)'; fi
+  # --main= goes with a first install (a pin, no mode), and a first install needs it.
+  [ $mode != usage ] && [ "${marg:+1}" = "$([ $mode = install ] && [ -n "$pin" ] && echo 1)" ] ||
+    die 'usage: install.sh --main=<main checkout> <sha> (first install, from a fresh clone at <sha>) | install.sh [--check | --advance <sha> | --reseat [--repair] <sha> [--installer-read=<blob id>]] (as <main checkout>-base/claude/install.sh); <sha> is 40 hex'
+  CFG=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; [[ $CFG = /* ]] || CFG=$PWD/$CFG
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) self="$here/${BASH_SOURCE[0]##*/}" top=${here%/*}
+  cd / # no git call finds a repository in the caller's folder (often the main checkout)
+  # The routes (A1, A2): the main checkout's copy, or any other, is refused before git runs anywhere.
+  route="install.sh runs only as \"<main checkout>-base/claude/install.sh\", or for a first install from a fresh clone at <sha> with --main= (claude/README.md); not $(vis "$self") (nothing changed)"
+  [ "${here##*/}" = claude ] && [ -d "$top/.git" ] && [ ! -L "$top/.git" ] && [ ! -e "$top/.git/commondir" ] || die "$route"
+  if [ -n "$marg" ]; then
+    # The main checkout (A3): the folder whose .git is a real folder, not a link or a gitfile, so not a
+    # subfolder or a linked worktree. A relative path resolves from / (the cd above).
+    MAIN=$(cd "$marg" 2>/dev/null && pwd -P) && [ -d "$MAIN/.git" ] && [ ! -L "$MAIN/.git" ] ||
+      die "--main=$(vis "$marg") is not the main checkout: give the absolute path of the folder holding its .git folder (nothing changed)"
+    case "$top/" in "$MAIN/"*) die "$route" ;; esac
+    # The fresh clone: HEAD at the pin, this script the pin's own copy, origin not the main checkout.
+    [ "$(g -C "$top" rev-parse HEAD)" = "$pin" ] &&
+      [ "$(g -C "$top" hash-object --no-filters -- "$self")" = "$(g -C "$top" rev-parse "$pin:claude/install.sh")" ] ||
+      die "$(vis "$top") is not a fresh clone at $pin with its install.sh unchanged: clone again with the first-install line in claude/README.md (nothing changed)"
+    URL=$(g -C "$top" config --get remote.origin.url) || die 'the fresh clone has no origin (nothing changed)'
+    case $URL in "$MAIN" | "$MAIN"/* | "file://$MAIN" | "file://$MAIN"/*)
+      die 'the fresh clone was cloned from the main checkout: clone from GitHub (nothing changed)' ;; esac
+  else
+    # The base's copy: <main checkout>-base, whose own config names that main checkout.
+    MAIN=${top%-base}
+    [ "$MAIN" != "$top" ] && [ "$(g config --file "$top/.git/config" --get claudebase.main)" = "$MAIN" ] || die "$route"
+    URL=$(g config --file "$top/.git/config" --get claudebase.url) || URL=''
+  fi
+  BASE="$MAIN-base"
+  if [ -n "$pin" ]; then TIP=$pin
+  # Without a pin (re-run, --check): origin's main now, for status lines only; unknown when unreachable.
+  elif ! { TIP=$(g -C "$BASE" ls-remote -q -- "$URL" refs/heads/main 2>/dev/null) && TIP=${TIP%%$'\t'*} &&
+    [[ $TIP =~ ^[0-9a-f]{40}$ ]]; }; then TIP=''; fi
   nofilter() { local f; if f=$(g -C "$1" config --name-only --get-regexp '^filter\.'); then
     die "a filter driver is configured (${f%%$'\n'*}): it could rewrite the live texts (nothing changed)"
     elif [ $? -ne 1 ]; then die "git config failed in $1"; fi; }
@@ -78,10 +89,10 @@ main() {
   RO='' NEW='' && trap 'r=$?; [ -z "$NEW" ] || rm -rf "$NEW"; [ -z "$RO" ] || [ ! -d "$BASE" ] || { perms a-w 2>/dev/null; p=$(rw) && [ -z "$p" ]; } ||
     { echo "install.sh: the base is not read-only: run --check" >&2; r=1; }; exit $((r ? 1 : 0))' EXIT && trap 'exit 1' INT TERM
   guard() { RO=1; }
-  # Into the repo $1, from the main checkout's .git: index-pack re-hashes every object it receives.
-  fetch() { g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head "$URL" "$TIP" &&
+  # Into the repo $1, from origin's URL as a plain argument: index-pack re-hashes every object it receives.
+  fetch() { g -C "$1" -c transfer.fsckObjects=true -c protocol.version=2 fetch -q --no-tags --no-auto-gc --no-write-fetch-head -- "$URL" "$TIP" &&
     [ "$(g -C "$1" cat-file -t "$TIP")" = commit ] ||
-    die "cannot fetch ${TIP:0:7} into the base: a damaged or planted object in $MAIN's .git, or the base is not writable here (nothing moved)"; }
+    die "cannot fetch commit ${TIP:0:7} from origin into the base: not pushed yet, not a commit, a damaged object, or the base is not writable here (nothing moved)"; }
   # TIP's own checks, in the repo $1 that fetched it, before any checkout: agents and commands present;
   # every entry under them a file (100644 or 100755: never a link, which would serve whatever it points
   # at, nor a submodule), its name free of control bytes (C0, DEL, C1 as UTF-8), since names reach the
@@ -129,8 +140,8 @@ main() {
       [ "$(readlink "$BASE/private")" = "$MAIN/private" ] || { echo 'private (not the link to the main checkout)'; return 0; }; fi
     s=$(content) || s='(content check failed)'; [ -z "$s" ] || { echo "$s"; return 0; }
     return 1; }
-  # Sets ST (and STX) to the first state that applies; changes nothing. Ancestry is read in $AT: the
-  # main checkout for a status line, the base itself once it holds TIP.
+  # Sets ST (and STX) to the first state that applies; changes nothing. Ancestry is read in the base:
+  # a TIP it does not hold yet is "stale", and no TIP (origin unreachable) is "unknown", never a guess.
   state() { local b p
     ST='' STX=''
     if [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then ST=missing; return 0; fi
@@ -144,13 +155,18 @@ main() {
     p=$(rw) || p='(find failed)'
     if [ -n "$p" ]; then ST=writable STX=${p#"$BASE"}; STX=${STX#/}; STX=${STX:-.}; return 0; fi
     p=$(g -C "$BASE" rev-parse HEAD)
-    if [ "$p" = "$TIP" ]; then ST=current STX=${p:0:7}
-    elif g -C "$AT" merge-base --is-ancestor "$p" "$TIP" 2>/dev/null; then ST=behind STX=$(g -C "$AT" rev-list --count "$p..$TIP")
+    if [ -z "$TIP" ]; then ST=unknown STX=${p:0:7}
+    elif [ "$p" = "$TIP" ]; then ST=current STX=${p:0:7}
+    elif ! g -C "$BASE" cat-file -e "$TIP^{commit}" 2>/dev/null; then ST=stale STX=${p:0:7}
+    elif g -C "$BASE" merge-base --is-ancestor "$p" "$TIP"; then ST=behind STX=$(g -C "$BASE" rev-list --count "$p..$TIP")
     else ST=offmain STX=${p:0:7}; fi; }
+  # A clean base: one a re-run links to as it is.
+  clean() { case $ST in current | behind | stale | unknown | offmain) ;; *) return 1 ;; esac; }
   baseline() { local s; case $ST in
     missing) s=missing ;; foreign) s='not the base clone of this checkout' ;;
     branch) s="on branch $STX" ;; changed) s="changed: $STX" ;; writable) s="writable: $STX" ;;
-    offmain) s="not on main ($STX)" ;; behind) s="behind main by $STX" ;; current) s="current at $STX" ;; esac
+    offmain) s="not on main ($STX)" ;; behind) s="behind main by $STX" ;; current) s="current at $STX" ;;
+    stale) s="at $STX, not at origin's main (${TIP:0:7})" ;; unknown) s="at $STX, origin's main unknown (not reachable)" ;; esac
     echo "base: $BASE: $s"; }
   # $1 agents or commands, $2 a prefix: prints the link; 0 when it resolves to the base's folder.
   link() { local d="$CFG/$1"
@@ -159,7 +175,8 @@ main() {
     elif [ -e "$d" ]; then echo "$1: ${2}real folder"; return 1
     else echo "$1: ${2}none"; return 1; fi; }
   checked() { link agents '' || bad=1; link commands '' || bad=1; state; baseline; [ "$ST" = current ] || bad=1
-    [ -n "$pin" ] || echo "main: ${TIP:0:7}, refs/remotes/origin/main as last fetched"; exit $bad; }
+    t=${TIP:0:7}; [ -n "$pin" ] || echo "main: ${t:-unknown}, origin's main now (a status line: move only to the sha your push printed)"
+    exit $bad; }
 
   if [ $mode = check ]; then checked; fi
   # The lock is the main checkout folder itself, opened read-only: no file is made or followed.
@@ -174,25 +191,18 @@ main() {
     [ $bad = 0 ] || die 'refused: nothing changed'
     state
     case $ST:$pin in
-      missing:?*) NEW=$(mktemp -d "$BASE-new-XXXX") && g init -q --template= "$NEW" && g -C "$NEW" config claudebase.main "$MAIN" ||
-          die 'cannot make the base (nothing changed)'
+      missing:?*) NEW=$(mktemp -d "$BASE-new-XXXX") && g init -q --template= "$NEW" && g -C "$NEW" config claudebase.main "$MAIN" &&
+          g -C "$NEW" config claudebase.url "$URL" || die 'cannot make the base (nothing changed)'
         fetch "$NEW"; tipok "$NEW"; nofilter "$NEW"
-        # Every later move runs main's install.sh, outside the sandbox: one that differs from this
-        # running copy is read first, every byte shown (cat -v), and the rerun names the very file read.
-        blob=$(g -C "$NEW" rev-parse "$TIP:claude/install.sh")
-        if [ "$(g -C "$NEW" hash-object --no-filters -- "$self")" != "$blob" ] && [ "$seen" != "$blob" ]; then
-          { diff -au --label "running $self" --label "main ${TIP:0:7}: claude/install.sh, run at every move" "$self" \
-            <(g -C "$NEW" cat-file blob "$blob") || true; } | cat -v
-          die "main's claude/install.sh differs from the one running (above): read it, then rerun with --installer-read=$blob added (nothing changed)"; fi
         g -C "$NEW" checkout -q --detach "$TIP" && mv -T "$NEW" "$BASE" || die 'cannot make the base (nothing linked)'
         NEW=''; guard ;;
-      current:* | behind:) guard ;;
-      *) baseline; die "links untouched${pin:+ (a base exists: move it with --advance <sha>)}" ;;
+      *:) clean || { baseline; die 'links untouched'; }; guard ;;
+      *) baseline; die 'links untouched (a base exists: move it with its own copy, --advance <sha>)' ;;
     esac
     privlink; perms a-w
     compgen -G "$BASE/claude/agents/*.md" >/dev/null && compgen -G "$BASE/claude/commands/*.md" >/dev/null ||
       die 'the base holds no agents or commands: links untouched'
-    state; [ $ST = current ] || [ $ST = behind ] || { baseline; die 'links untouched'; }
+    state; clean || { baseline; die 'links untouched'; }
     for n in agents commands; do
       d="$CFG/$n" t="$BASE/claude/$n"
       if [ -L "$d" ] && [ "$(readlink "$d")" = "$t" ]; then echo "$n: unchanged"
@@ -203,7 +213,7 @@ main() {
 
   state
   case $ST in missing | foreign | branch) baseline; die 'nothing moved' ;; esac
-  fetch "$BASE"; AT=$BASE; state
+  fetch "$BASE"; state
   case $mode:$ST in
     advance:current) baseline; echo 'already at main'; exit 0 ;;
     advance:offmain) baseline; die 'main was amended or rebased: run --reseat <sha> (nothing moved)' ;;
