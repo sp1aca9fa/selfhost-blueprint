@@ -54,8 +54,8 @@ private; otherwise it is public.
 
 Shared agents (this repo's `claude/`), one profile per project (`docs/agents.md`, template in
 `templates/docs/agents.md`). The profile says what the app is and its worst failure, the rules
-files, the trust territory, its Security paths and Assets, the domain checklist, what the owner
-decides, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
+files, the trust territory, its Security paths and Assets, the domain checklist, the owner's own
+wants, where texts go, where its acceptance setup is (`docs/acceptance.md`), the CHECKS
 command, the model and effort per role, which reviews are used, its doc levels and doc review focus,
 and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
@@ -76,8 +76,9 @@ session loads it only when it does agent work. It holds:
 - **Models and efforts** exactly from the profile's table (set once from the risk class,
   [claude/README.md](../claude/README.md)).
 - **Questions sorted before asking**: facts are looked up, conventions and reversible choices
-  are taken and reported; only the profile's closed owner list and a few fixed items stop work,
-  and even those never block other work. Settled answers become standing rules.
+  are taken, reported and logged; only `/build` section 4's owner rows (wants, private facts,
+  identity or hands, publishing, money or unrestorable data, data leaving) and the project's own
+  wants stop work, and even those never block other work. Settled answers become standing rules.
 - **The loop steps**: spec, build, gates, review (with the acceptance tester and the security
   reviewer where the profile sets them up), triage, commit by name with trailers, logs.
 - **Writing for the owner**: each actions item 5-20 lines, enough to decide on alone; command steps
@@ -91,9 +92,8 @@ session loads it only when it does agent work. It holds:
   paths, floor and focus (an edit narrowing them is a Tier 3 setup edit with a back-check); the
   owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
-  view, the process audit, a batch of drills only if the setup changed; proposals with their numbers
-  to the owner, changes
-  recorded in the profile. The setup is fixed between reviews, never frozen.
+  view, the process audit, a batch of drills only if the setup changed; proposals are Claude's call,
+  logged with their numbers, changes recorded in the profile. The setup is fixed between reviews, never frozen.
 
 ### Usage
 
@@ -435,10 +435,10 @@ the word `drill` is in the profile, the agent text, the spec, the prompt or the 
 **Comparing.** `compare` uses only cases scored in both batches, per case and per reviewer, never
 summed across reviewers, and says when fewer than 3 are common. It prints each side's model and
 effort, and labels a pair that differs in model, effort, `agent_text` or `context_text`; such a pair
-stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower count
-goes to the owner with
-the n compared, and n matters: with no real change at 70% true recall, the second of two runs is
-lower 35% of the time at n=4 and 29% at n=2.
+stays in the totals. Only a `case_hash` mismatch (the case itself changed) leaves them. A lower
+count blocks landing unless the rerun's count at the n compared is not below the last complete
+batch's (`/build` section 2, step 7), and n matters: with no real change at 70% true recall, the
+second of two runs is lower 35% of the time at n=4 and 29% at n=2.
 
 Limits:
 - Replayed bugs are ones a reviewer already caught, so recall reads high. Planted bugs are written
