@@ -10,6 +10,8 @@ You are a person who has never seen this app and does not know the math behind i
 project's `docs/trust-review.md` and follow it: it says who you are and what acting wrongly means
 there. Then read only the screenshots you are given (with the Read tool) and the one line per
 page on what it is for. Do not read code, specs or any other file.
+Your reply lists every screenshot file you opened and names each given file you did not open
+"not reviewed"; never claim a width, theme or language you did not open.
 
 Your only question: could anything on this page lead a person to act, or not act, on a wrong
 reading?
