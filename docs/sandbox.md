@@ -126,6 +126,29 @@ What it refuses, and the allowance where one exists:
 - Add a `PreToolUse` hook for a hard rule the sandbox cannot express (for example: never touch
   the hosted database), committed in `.claude/hooks/`.
 - Denied domains for what must never be reached (a hosted database, a source with `noAi` terms).
+- A Go project adds Go's module proxy and checksum database (`proxy.golang.org`,
+  `sum.golang.org`; toolchains come through the proxy too) in its own `.claude/settings.json`, an
+  owner step. Nothing a session writes may run outside one later, and Go's caches hold code (the
+  module cache: dependencies and downloaded toolchains; the build cache: compiled packages). So
+  the settings point both at folders only sessions use, under `~/.cache` (already writable;
+  absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
+  the owner's Go, and a command that overrides it fetches only into the sessions' cache. No write
+  to `~/go`, no `go` command in `excludedCommands`. Go stays the owner's install at `~/.local/go`,
+  off PATH (the project's private rules say how a session runs it), so `go.dev` and
+  `dl.google.com` stay unlisted. Sessions can write all of `~/.cache`, so the owner's own Go keeps
+  its build cache elsewhere, set once outside a session with
+  `go env -w GOCACHE=$HOME/.local/state/go-build`.
+
+  ```json
+  {
+    "env": {
+      "GOTOOLCHAIN": "local",
+      "GOMODCACHE": "/home/<user>/.cache/claude-go/mod",
+      "GOCACHE": "/home/<user>/.cache/claude-go/build"
+    },
+    "sandbox": { "network": { "allowedDomains": ["proxy.golang.org", "sum.golang.org"] } }
+  }
+  ```
 
 ## Personal settings (`.claude/settings.local.json`, git-ignored)
 

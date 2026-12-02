@@ -9,7 +9,7 @@ myapp/
   .claude/settings.json     sandbox baseline and hooks (committed)
   .claude/settings.local.json   personal permissions and domains (git-ignored)
   .github/workflows/ci.yml  checks and build on every push
-  .github/workflows/process.yml   commit trailers against changed files (no effect on the server)
+  .github/workflows/process.yml   commit trailers against changed files (red holds the server)
   README.md                 what it is, quick start with a demo seed, the guide table
   REQUIREMENTS.md           built from docs/requirements/ (never edited by hand)
   docs/

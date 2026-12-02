@@ -318,7 +318,8 @@ An instruction alone does not show that it was followed, or that it works. These
 which changes what a reviewer looks for:
 
 - **Process check** ([ci.md](ci.md), "Process check"): commit trailers against the changed files, in
-  CI. It catches a forgotten review, not a false claim, and it never holds back a server.
+  CI. It catches a forgotten review, not a false claim; a red run holds the server's update until
+  a newer push's run is green.
 - **Owner steps** (`/build` section 6): a command step is run on a throwaway copy before it is
   written, and `code-reviewer-light` in `Mode: actions` reads the actions file for contradictions,
   wrong order and stale values. It runs once per task, only when items with commands changed, and

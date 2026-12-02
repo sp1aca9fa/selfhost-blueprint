@@ -100,16 +100,23 @@ It updates only to a commit GitHub CI passed on (`ops/ci-status.sh <sha>` reads 
 runs; no token for a public repo), and to exactly that commit even when a later one arrived
 meanwhile. The main repo's `origin` must say `github.com`: clone a public repo from its https
 address, which needs no key. With an ssh host alias as origin, the script answers `unknown` for
-every commit and the server never updates (the private submodule's alias is fine). While CI runs, or when GitHub gives no usable answer (no network, an error, its rate
-limit), nothing changes and the next tick asks again, logging once per commit and status; after 24
-hours without an update (counted from the server's own commit, so newer pushes do not restart it; an update or a reported CI failure does)
-the admins are told once. A failed CI run is treated like a failed update, at once (not retried
-until a newer push, admins told with its own text, step `ci`; an alert no channel took is tried
-again at each check until sent). After a passing re-run of CI on that commit, run the script by hand
-or delete `~/.local/state/<<APP>>/update-failed`. A commit CI never runs on (`[skip ci]`,
-`paths-ignore`, a disabled workflow) is never installed automatically. The private submodule is not
-gated (CI does not check it out). By hand, the script prints the CI status as a warning and updates
-anyway. `<<APP>>_UPDATE_REQUIRE_CI=0` turns the gate off for a fork without CI. See `ci.md`.
+every commit and the server never updates (the private submodule's alias is fine). While CI
+runs, or when GitHub gives no usable answer (no network, an error, its rate limit), nothing
+changes and the next tick asks again, logging once per commit and status; after 24 hours without
+an update (counted from the server's own commit, so newer pushes do not restart it; an update or
+a reported failure does) the admins are told once, and once more when the wait moves from CI to
+a process check with no run (`missing`) or no answer. A failed CI run is treated like a failed
+update, at once (not retried until a newer push, admins told with its own text, step `ci`; an
+alert no channel took is tried again at each check until sent). After a passing re-run of CI, or
+of the process check, on that commit, run the script by hand or delete
+`~/.local/state/<<APP>>/update-failed`. A commit CI never runs
+on (`[skip ci]`, `paths-ignore`, a disabled workflow) is never installed automatically. The private
+submodule is not gated (CI does not check it out). Where the repo runs the process check (`ci.md`,
+"Process check"), the same answer must show that push's process run green too: a red one is
+handled like a failed CI run (step `process`), and none waits with the 24-hour alert
+(`--gate process`; what a project adopting the gate changes: `ci.md`, "Adding it to a project").
+By hand, the script prints both statuses as warnings and updates anyway.
+`<<APP>>_UPDATE_REQUIRE_CI=0` turns both gates off for a fork without CI. See `ci.md`.
 
 Push order matters (the main repo's commit names a submodule commit the server must be able to
 fetch), so each repo sets `git config push.recurseSubmodules on-demand`: a plain `git push` pushes
