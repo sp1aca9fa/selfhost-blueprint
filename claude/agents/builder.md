@@ -29,8 +29,10 @@ Rules:
 - Run CHECKS before finishing and fix what fails. After 2 failed attempts, stop and report the
   exact error.
 - Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`. A
-  dependency the chunk needs goes under Assumptions as a row 2a choice (section 4 of
-  `~/.claude/commands/build.md`); the main session adds it.
+  dependency the chunk needs: stop before code that needs it and report it under Assumptions as
+  `dependency: <name>@<version>, <why>; reaches: <account, service, data sent, or none>`; the main
+  session sorts it by section 4 of `~/.claude/commands/build.md` (row 2a and the categories), adds
+  it or picks another route, then resumes you.
 - If the spec is unclear, take the most conservative reading and list it under Assumptions. If
   the unclear part belongs to a later stage or phase, leave it out and say so.
 - If the chunk turns out to touch the profile's trust territory, stop and say "needs

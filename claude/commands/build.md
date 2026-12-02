@@ -374,9 +374,9 @@ Then:
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
    wrong; owner choices to the actions file. Triage's `owner` and `cosmetic` marks and a builder's
-   "Decisions for the owner" are hints: each is sorted by section 4 first, those re-sorted as
-   Claude's logged as decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as
-   section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
+   "Decisions for the owner" and `dependency:` lines are hints: each is sorted by section 4 first,
+   those re-sorted as Claude's logged as decided; every builder `Assumptions:` and triage `ASSUMED:`
+   line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
    fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
    Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
