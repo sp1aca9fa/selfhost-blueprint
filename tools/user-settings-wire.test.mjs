@@ -84,9 +84,15 @@ describe('merge', () => {
     const got = s.json();
     assert.deepEqual(got.permissions.deny, ['Bash(rm:*)', ...BLOCK.permissions.deny]);
     assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com',
-      '*.githubusercontent.com', 'proxy.golang.org', 'sum.golang.org']);
+      '*.githubusercontent.com']);
     assert.deepEqual(got.sandbox.excludedCommands, ['docker']);
     assert.deepEqual(got.permissions.allow, ['Bash(ls:*)']);
+  });
+
+  // Every session gets these: a language's own hosts and caches (Go's) belong in its project's
+  // settings (docs/sandbox.md, "Per project"), never in the block every session merges.
+  it('the block writes only the package caches beyond the project', () => {
+    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, ['~/.cache', '~/.local/share/pnpm', '~/.npm']);
   });
 
   it('adds no private/ write path when the folder has none', () => {

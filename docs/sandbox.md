@@ -9,11 +9,7 @@ against instructions hidden in fetched content; it should not get in the way of 
 ## Every session (`~/.claude/settings.json`)
 
 The block in [user-settings-sandbox.json](user-settings-sandbox.json) holds the template's sandbox
-switches, network list and cache writes, plus what a Go app needs: Go's module proxy and checksum
-database (`proxy.golang.org`, `sum.golang.org`) and its module cache (`~/go`; the build cache is
-under `~/.cache`). Go itself is installed by the owner at `~/.local/go`, not on PATH (the project's
-private rules say how a session runs it), so `go.dev` and `dl.google.com` stay unlisted. It denies
-reads of the credential files: `~/.ssh`, git's
+switches, network list and cache writes. It denies reads of the credential files: `~/.ssh`, git's
 (`~/.git-credentials`, `~/.config/git/credentials`), `~/.netrc` and Claude Code's own sign-in
 (`~/.claude/.credentials.json`), both for shell commands (`filesystem.denyRead`) and for the Read
 tool (`permissions.deny`). It denies reads of `.env` and `.env.*` in every project under `~/code`,
@@ -117,6 +113,13 @@ What it refuses, and the allowance where one exists:
 - Add a `PreToolUse` hook for a hard rule the sandbox cannot express (for example: never touch
   the hosted database), committed in `.claude/hooks/`.
 - Denied domains for what must never be reached (a hosted database, a source with `noAi` terms).
+- A Go project lists Go's module proxy and checksum database (`proxy.golang.org`,
+  `sum.golang.org`) in its own `.claude/settings.json` and writes only the module cache
+  `~/go/pkg`, never all of `~/go`: `~/go/bin` holds programs that run outside the sandbox later
+  (the build cache is under `~/.cache`). A settings change is an owner step. Its rules set
+  `GOTOOLCHAIN=local`, so no session downloads a Go toolchain: Go stays the owner's install at
+  `~/.local/go`, off PATH (the project's private rules say how a session runs it), and `go.dev`
+  and `dl.google.com` stay unlisted.
 
 ## Personal settings (`.claude/settings.local.json`, git-ignored)
 
