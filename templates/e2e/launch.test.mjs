@@ -1,8 +1,8 @@
 // Tests of the e2e launcher: node --test templates/e2e/launch.test.mjs. Each test copies launch.mjs
 // and verdict.mjs into a temp tree and runs them through a small harness that passes its own
 // sandbox check (so the result does not depend on where the tests run: a CI runner is no sandbox);
-// L11c tests that check with injected inputs, L11d through the real entry point. No network, no
-// browser.
+// L11c tests that check with injected inputs, L11d through the real entry point, L11e as run()'s
+// default. No network, no browser.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -91,6 +91,14 @@ function launch(root, args, extra = {}) {
   });
   return { status: r.status, out: r.stdout, err: r.stderr };
 }
+
+// A command under --expect may hold no flag such as node's -e: its code goes in a script file.
+let scripts = 0;
+const js = (root, body) => {
+  const file = join(root, `script-${++scripts}.cjs`);
+  writeFileSync(file, body);
+  return [NODE, file];
+};
 
 const DUMP = [NODE, '-e', 'process.stdout.write(JSON.stringify(process.env))'];
 const childEnv = (root, extra) => {
@@ -167,13 +175,31 @@ test('L4: non-local URLs, file: values and path names outside .e2e/ are refused'
   }
 });
 
-test('L4c: a secret-like name holds only a test value (empty, e2e-..., true, false, digits) or a checked path or URL', (t) => {
+test('L4c: a secret-like name holds only a test value (empty, e2e-..., true, false, digits) or a checked path or URL; a URL no real credential', (t) => {
   for (const [line, name] of [['APP_API_KEY=sk_live_abc', 'APP_API_KEY'], ['stripe_webhook_secret=whsec_x', 'stripe_webhook_secret'], ['APP_PASSWORD="hunter2"', 'APP_PASSWORD']]) {
     const r = launch(tree(t, { env: `${ENV}${line}\n` }), ['--', 'true']);
     assert.equal(r.err, `refused: ${name} holds a value that may be a real secret (use an e2e- test value)\n`, line);
     assert.equal(r.status, 3, line);
   }
   for (const ok of ['APP_API_KEY=e2e-key', 'AUTH_TRUST_HOST=true', 'APP_AUTH_OFF=false', 'APP_TOKEN_TTL=3600', 'NEXTAUTH_URL=http://localhost:3100', 'APP_KEY_PATH=.e2e/k', 'APP_SECRET_DB=file:.e2e/s.db', 'APP_TOKEN=']) {
+    const c = launch(tree(t, { env: `${ENV}${ok}\n` }), ['--check']);
+    assert.equal(c.status, 0, `${ok}: ${c.err}`);
+  }
+  // A local URL may still carry a credential: its user or password under a secret-like name, or a
+  // query parameter named like a secret under any name. Only nothing or an e2e- value passes.
+  for (const [line, name, part] of [
+    ['APP_WEBHOOK_URL=http://u:sk@localhost', 'APP_WEBHOOK_URL', 'user or password'],
+    ['APP_WEBHOOK_URL=http://e2e-u:sk_live_1@localhost:3100/hook', 'APP_WEBHOOK_URL', 'user or password'],
+    ['APP_AUTH_URL=https://ghp_abc@localhost', 'APP_AUTH_URL', 'user or password'],
+    ['APP_DB_AUTH=libsql://localhost:8080?authToken=x', 'APP_DB_AUTH', 'authToken parameter'],
+    ['REPLICA_URL=libsql://localhost:8080?authToken=x', 'REPLICA_URL', 'authToken parameter'],
+    ['APP_BASE_URL2=http://localhost:3100/?a=1&api_key=k', 'APP_BASE_URL2', 'api_key parameter'],
+  ]) {
+    const r = launch(tree(t, { env: `${ENV}${line}\n` }), ['--', 'true']);
+    assert.equal(r.err, `refused: ${name} is a URL whose ${part} may be a real secret (use an e2e- test value)\n`, line);
+    assert.equal(r.status, 3, line);
+  }
+  for (const ok of ['APP_WEBHOOK_URL=http://e2e-u:e2e-pw@localhost', 'APP_WEBHOOK_URL=http://localhost:3100/hook', 'APP_DB_AUTH=libsql://localhost:8080?authToken=e2e-x', 'REPLICA_URL=libsql://localhost:8080?authToken=', 'REPLICA_URL=postgres://user:pw@localhost/db']) {
     const c = launch(tree(t, { env: `${ENV}${ok}\n` }), ['--check']);
     assert.equal(c.status, 0, `${ok}: ${c.err}`);
   }
@@ -313,7 +339,7 @@ test('L9: the report path is fixed and absolute, the old report goes first, --ex
   writeFileSync(report, REPORT(root, ['expected']));
   const look = [NODE, '-e', 'const f = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE; process.stdout.write(f + " " + require("fs").existsSync(f))'];
   assert.equal(launch(root, ['--', ...look]).out, `${report} false`);
-  const writer = (body, code = 0) => [NODE, '-e', `require('fs').writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, ${JSON.stringify(body)}); process.exit(${code})`];
+  const writer = (body, code = 0) => js(root, `require('fs').writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, ${JSON.stringify(body)}); process.exit(${code})`);
   const ok = launch(root, ['--expect', 'a.spec.ts', '--', ...writer(REPORT(root, ['expected']))]);
   assert.equal(ok.out, 'e2e verdict: ok (1 files, 1 passed)\n');
   assert.equal(ok.status, 0);
@@ -324,7 +350,7 @@ test('L9: the report path is fixed and absolute, the old report goes first, --ex
   assert.equal(exit2.out, 'e2e verdict: FAIL runner exit 2\n');
   assert.equal(exit2.status, 1);
   writeFileSync(report, REPORT(root, ['expected']));
-  const died = launch(root, ['--expect', 'a.spec.ts', '--', NODE, '-e', 'process.exit(1)']);
+  const died = launch(root, ['--expect', 'a.spec.ts', '--', ...js(root, 'process.exit(1)')]);
   assert.equal(died.out, `e2e verdict: FAIL no report: ${report}\n`, 'an old ok report never counts');
   assert.equal(died.status, 1);
   assert.equal(launch(root, ['--', NODE, '-e', 'process.exit(5)']).status, 5, 'without --expect: the child\'s code');
@@ -333,7 +359,8 @@ test('L9: the report path is fixed and absolute, the old report goes first, --ex
 test('L9c: with --expect the verdict is judged while the lock is held', (t) => {
   const root = tree(t);
   const seen = join(root, 'second.json');
-  const r = launch(root, ['--expect', 'a.spec.ts', '--', NODE, '-e', `require('fs').writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, ${JSON.stringify(REPORT(root, ['expected']))})`], { HARNESS_SECOND: seen });
+  const write = js(root, `require('fs').writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, ${JSON.stringify(REPORT(root, ['expected']))})`);
+  const r = launch(root, ['--expect', 'a.spec.ts', '--', ...write], { HARNESS_SECOND: seen });
   assert.equal(r.status, 0, r.err);
   assert.deepEqual(JSON.parse(readFileSync(seen, 'utf8')), { status: 4, stderr: 'not run: e2e run in progress\n' });
 });
@@ -398,6 +425,31 @@ test('L11d: the real entry point without SANDBOX_RUNTIME is refused before anyth
   assert.ok(!existsSync(join(root, '.e2e')));
 });
 
+test('L11e: run() without a sandbox option checks the parent it is given, interfaces included', (t) => {
+  // A script calling run() with only `parent`: the default check, not a test's own.
+  const root = tree(t);
+  writeFileSync(join(root, 'default.mjs'), "import { run } from './e2e/launch.mjs';\nprocess.exitCode = await run(['--', 'true'], { parent: JSON.parse(process.env.PARENT) });\n");
+  const call = (parent, own = {}) =>
+    spawnSync(NODE, [join(root, 'default.mjs')], { cwd: root, env: baseEnv({ PARENT: JSON.stringify(parent), ...own }), encoding: 'utf8' });
+  // The parent given decides, not the process's own environment.
+  const unset = call(baseEnv(), { SANDBOX_RUNTIME: '1' });
+  assert.equal(unset.stderr, 'refused: not in the sandbox (SANDBOX_RUNTIME is not 1)\n');
+  assert.equal(unset.status, 3);
+  assert.ok(!existsSync(join(root, '.e2e')));
+  // Past the first check: an interface address that is not internal refuses. Inside the sandbox only
+  // loopback is listed, so this leg runs only outside it (a CI runner, a desktop).
+  const outer = Object.entries(networkInterfaces()).filter(([, a]) => (a ?? []).some((x) => x?.internal !== true)).map(([n]) => n);
+  if (outer.length === 0) {
+    t.diagnostic('L11e interface leg skipped: no address outside loopback is listed (inside the sandbox)');
+    return;
+  }
+  const r = call(baseEnv({ SANDBOX_RUNTIME: '1' }));
+  const m = /^refused: network interface (\S+) \(run inside the sandbox\)\n$/.exec(r.stderr);
+  assert.ok(m && outer.includes(m[1]), r.stderr);
+  assert.equal(r.status, 3);
+  assert.ok(!existsSync(join(root, '.e2e')));
+});
+
 test('L11b: networkReachable says yes for a listening port and no for a closed one', async () => {
   const { networkReachable } = await import('./launch.mjs');
   const server = createServer().listen(0, '127.0.0.1');
@@ -411,20 +463,41 @@ test('L11b: networkReachable says yes for a listening port and no for a closed o
   assert.ok(Date.now() - t0 < 2500);
 });
 
-test('L12: with --expect, a command holding a filter flag is not run (exit 4), nothing started or written', (t) => {
+test('L12: with --expect, only allowed flags and whole files: anything else is not run (exit 4), nothing started', (t) => {
   const root = tree(t);
   const started = join(root, 'started');
-  const child = [NODE, '-e', `require('fs').writeFileSync(${JSON.stringify(started)}, '')`, '--'];
-  const flags = ['-g', '-gx', '-g=x', '--grep', '--grep=x', '--grep-invert', '--grep-invert=x', '--last-failed', '--only-changed', '--only-changed=main', '--shard', '--shard=1/2'];
+  const child = js(root, `require('fs').writeFileSync(${JSON.stringify(started)}, '')`);
+  const why = (arg) =>
+    `not run: ${arg} may filter tests (with --expect only -c, --config, --reporter, -j, --workers, --trace, --output and whole files)\n`;
+  // Filters by title, project, list, history or shard; joined short flags; flags whose effect is not
+  // a filter (-u, --headed) are refused too: an allow list, so a flag a later Playwright adds is.
+  const flags = ['-g', '-gx', '-xg', '-g=x', '--grep', '--grep=x', '--grep-invert', '--grep-invert=x', '--project',
+    '--project=a', '--test-list', '--test-list=l.txt', '--test-list-invert', '--test-list-invert=l.txt', '--last-failed',
+    '--only-changed', '--only-changed=main', '--shard', '--shard=1/2', '--ignore-snapshots', '-u', '--update-snapshots',
+    '-x', '--headed', '-c=x', '-j4', '--', '-'];
   for (const flag of flags) {
-    const want = flag.startsWith('-g') ? '-g' : flag.split('=')[0];
-    const r = launch(root, ['--expect', 'a.spec.ts', '--', ...child, flag, 'x']);
-    assert.equal(r.err, `not run: ${want} filters tests (the verdict needs whole files)\n`, flag);
+    const r = launch(root, ['--expect', 'a.spec.ts', '--', ...child, 'test', flag, 'x']);
+    assert.equal(r.err, why(flag), flag);
     assert.equal(r.status, 4, flag);
+  }
+  // A file:line or file:line:column picks tests inside a file.
+  for (const arg of ['a.spec.ts:3', 'a.spec.ts:3:5', 'e2e/acceptance/a.spec.ts:12']) {
+    const r = launch(root, ['--expect', 'a.spec.ts', '--', ...child, 'test', arg]);
+    assert.equal(r.err, why(arg), arg);
+    assert.equal(r.status, 4, arg);
   }
   assert.ok(!existsSync(started), 'a filtered command started');
   assert.ok(!existsSync(join(root, '.e2e')), '.e2e was created');
-  assert.equal(launch(root, ['--', ...child, '--grep', 'x']).status, 0, 'without --expect the command runs as given');
+  // The allowed flags and their --name=value forms, with values and whole files, run.
+  const allowed = ['test', '-c', 'e2e/p.config.ts', '--config', 'e2e/p.config.ts', '--config=e2e/p.config.ts', '--reporter',
+    'line,json', '--reporter=line,json', '-j', '2', '--workers', '2', '--workers=2', '--trace', 'on', '--trace=on',
+    '--output', '.e2e/out', '--output=.e2e/out', 'a.spec.ts', 'e2e/acceptance/'];
+  const ok = launch(root, ['--expect', 'a.spec.ts', '--', ...child, ...allowed]);
+  assert.equal(ok.status, 1, ok.err);
+  assert.equal(ok.out, `e2e verdict: FAIL no report: ${join(root, '.e2e', 'report.json')}\n`);
+  assert.ok(existsSync(started), 'the allowed command did not start');
+  rmSync(started);
+  assert.equal(launch(root, ['--', ...child, '--grep', 'x', 'a.spec.ts:3']).status, 0, 'without --expect the command runs as given');
   assert.ok(existsSync(started));
 });
 

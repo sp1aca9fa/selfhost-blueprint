@@ -73,6 +73,18 @@ test('T1: each line form is written the same in every file that prints or checks
   for (const why of ["'not in the sandbox (SANDBOX_RUNTIME is not 1)'", '`network interface ${name} (run inside the sandbox)`', "'network reachable (run inside the sandbox)'"]) {
     assert.ok(f.launch.includes(why), `launch.mjs: sandbox reason ${why} changed`);
   }
+  // run()'s default check is the real one, fed only the caller's environment (B5): no injected
+  // interfaces or probe outside the tests.
+  assert.ok(f.launch.includes('sandbox = (env) => outsideSandbox({ env })'), "launch.mjs: run()'s default sandbox check changed");
+  // Every refusal form the acceptance file names starts with a prefix the tester matches (B2): a
+  // form outside them would pass under Playwright's prefixes unseen.
+  const prefixes = ['`refused: not the e2e`', '`refused: e2e seed database`'];
+  for (const p of prefixes) assert.ok(f.tester.includes(p), `tester lacks ${p}`);
+  const named = [...f.acceptance.matchAll(/`(refused: [^`]*)`/g)].map((m) => m[1]);
+  assert.ok(named.length >= 4, `acceptance.md names ${named.length} refusal forms`);
+  for (const form of named) {
+    assert.ok(form.startsWith('refused: not the e2e') || form.startsWith('refused: e2e seed database'), `acceptance.md: ${form}`);
+  }
   assert.ok(f.verdict.includes('e2e verdict: FAIL '), 'verdict.mjs: FAIL form changed');
   assert.ok(f.build.includes('`acceptance: seed not guarded`'), 'build.md: not-guarded log line changed');
 });
@@ -114,8 +126,14 @@ test('T5: step 6 no longer seeds, starts the dev command or checks ports; step 7
 
 test('T6: the tester refuses on the run output and the guard line, never skips, and counts only ok', () => {
   const tester = files().tester;
-  // Under Playwright a refusal follows terminal codes and `Error:` or `[WebServer]`: no line starts with it.
-  assert.match(tester, /2\. Not the seeded database: a run's output has a line containing `refused:`/);
+  // The launcher's refusal starts its line; under Playwright the app's follows terminal codes and
+  // `Error:` or `[WebServer]`, so those are matched inside a line, by the guard's own prefixes only
+  // (app text such as "Symbols refused: 2" must not read as a refusal).
+  assert.match(
+    tester,
+    /2\. Not the seeded database: a run's output has a line starting `refused:` \(the launcher's\), or a line containing `refused: not the e2e` or `refused: e2e seed database`/,
+  );
+  assert.doesNotMatch(tester, /a line containing `refused:`/);
   assert.match(tester, /3\. The seed is not guarded: the prompt has no `seed guard: passed <N> of <N>; exit 0` line/);
   assert.match(tester, /`done` only when that run's last line is `e2e verdict: ok`/);
   assert.match(tester, /mark a test `skip`, `fixme`, `fail` or `only`/);
@@ -147,12 +165,17 @@ test('T7: the crawler gate is a spec the E2E command runs, never a separate brow
   );
 });
 
-test('T8: step 6 compares the launcher copies with the blueprint before the guard test', () => {
+test('T8: steps 5-7 compare the launcher copies with the blueprint before each e2e run', () => {
   const f = files();
+  const cmp = "`cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to `$B/templates/e2e/`'s";
+  const s5 = step5(f.build);
+  assert.ok(s5.includes(`its E2E command (the crawler gate is one of its specs), run only once ${cmp}`), 'build.md step 5: the E2E command runs only after the cmp');
+  assert.ok(s5.includes('(a difference fails the gate: `e2e: launcher differs from the blueprint`)'), 'build.md step 5: a difference fails the gate');
   const s6 = step6(f.build);
-  const cmp = s6.indexOf("`cmp`s the project's `e2e/launch.mjs` and `e2e/verdict.mjs` against `$B/templates/e2e/`");
-  assert.ok(cmp >= 0, 'build.md step 6: the cmp of the launcher copies is missing');
+  const again = s6.indexOf("first repeats step 5's `cmp`");
+  assert.ok(again >= 0, 'build.md step 6: the cmp before the guard test is missing');
   assert.ok(s6.includes('`acceptance: not run (launcher differs from the blueprint)`'), 'build.md step 6: the drift log line');
-  assert.ok(cmp < s6.indexOf('seed guard test alone'), 'build.md step 6: cmp comes before the guard test');
-  assert.ok(f.acceptance.includes('copies kept identical (`/build` step 6 compares them)'), 'acceptance.md: copies kept identical');
+  assert.ok(again < s6.indexOf('seed guard test alone'), 'build.md step 6: cmp comes before the guard test');
+  assert.ok(step7(f.build).includes("after step 5's `cmp` again, the E2E command runs once"), 'build.md step 7: cmp before the E2E run');
+  assert.ok(f.acceptance.includes('copies kept identical (`/build` steps 5-7 compare them)'), 'acceptance.md: copies kept identical');
 });

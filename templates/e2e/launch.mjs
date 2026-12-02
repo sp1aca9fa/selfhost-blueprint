@@ -7,7 +7,8 @@
 //   node e2e/launch.mjs [--expect <files...> --] <command...>   run <command> (exit: its code, or
 //                                                              with --expect the verdict's: 0 = ok;
 //                                                              --expect takes whole files, so a
-//                                                              command filtering tests is not run)
+//                                                              command that may filter tests is
+//                                                              not run)
 //   node e2e/launch.mjs --check                                file checks only (exit 0 or 1)
 //
 // Refused (stderr `refused: <why>`, exit 3; with --check exit 1), before anything is written:
@@ -17,7 +18,9 @@
 // - e2e.env sets no `<APP>_E2E=1`, a `*_E2E` name to anything but 1 or one env.example does not
 //   name (a stale flag must not leave e2e mode off), sets NODE_ENV=production, or sets a name the
 //   launcher sets (HOME, PATH, E2E_BLANKED, E2E_SET, PLAYWRIGHT_JSON_OUTPUT_*);
-// - a URL value's host is not localhost, 127.0.0.1, ::1 or a name under .invalid or .test;
+// - a URL value's host is not localhost, 127.0.0.1, ::1 or a name under .invalid or .test; a URL
+//   holds a credential that is not empty or `e2e-...`: its user or password under a name like the
+//   pattern below, or a query parameter named like it (e2e.env is committed);
 // - a `file:` value, or a value of a name ending _DIR, _PATH, _DB or _HOME, is empty or resolves
 //   outside .e2e/ (also through a symlink already there);
 // - any other value of a name like KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|WEBHOOK (any case) is
@@ -27,10 +30,13 @@
 //   only); no public address accepts a direct TCP connect (no proxy applies to it) within 2 s. No
 //   variable or switch skips this; tests pass their own check through run()'s `sandbox` option.
 // Not run (stderr `not run: <why>`, exit 4): another run holds .e2e/run.lock (flock), or flock is
-// missing; with --expect, the command holds a filter flag (-g, --grep, --grep-invert,
-// --last-failed, --only-changed, --shard): the verdict needs whole files. The lock is on the open
-// lock file, held by the launcher and passed to its child, so the kernel frees it when both have
-// exited, by any route; no stale lock.
+// missing; with --expect (the verdict needs whole files), the command holds an argument starting
+// `-` other than -c, --config, --reporter, -j, --workers, --trace, --output and the `--name=value`
+// forms of those (an allow list: -g, --grep, --project, --test-list, --last-failed, --shard and any
+// flag a later Playwright adds may drop tests from the report), or an argument ending :<line> or
+// :<line>:<column> (it picks tests inside a file). The lock is on the open lock file, held by the
+// launcher and passed to its child, so the kernel frees it when both have exited, by any route; no
+// stale lock.
 //
 // The child's environment, nothing else from the caller (no exported, direnv or tunnel variables,
 // no proxy variables, no NODE_OPTIONS): PATH USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR CI as given;
@@ -85,8 +91,13 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // `file:` and URLs (those are path- or host-checked): test values only.
 const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|WEBHOOK/i;
 const TEST_VALUE = /^(e2e-.*|true|false|\d+)$/;
-// Playwright options that drop tests from the run (and so from the report the verdict reads).
-const FILTERS = new Set(['-g', '--grep', '--grep-invert', '--last-failed', '--only-changed', '--shard']);
+// With --expect, the only flags the command may hold (the runner's included): any other may drop
+// tests from the report the verdict reads, as may an argument ending :<line> or :<line>:<column>.
+const ALLOWED_FLAGS = new Set(['-c', '--config', '--reporter', '-j', '--workers', '--trace', '--output']);
+const ALLOWED_VALUE = /^--(config|reporter|workers|trace|output)=/;
+const LINE_ARG = /:\d+(:\d+)?$/;
+const mayFilter = (arg) =>
+  arg.startsWith('-') ? !ALLOWED_FLAGS.has(arg) && !ALLOWED_VALUE.test(arg) : LINE_ARG.test(arg);
 
 class Refusal extends Error {}
 const refuse = (why) => {
@@ -200,6 +211,28 @@ function filePath(name, value) {
 const localHost = (host) =>
   LOCAL_HOSTS.has(host) || host.endsWith('.invalid') || host.endsWith('.test');
 
+// A credential inside a URL may hold only nothing or an `e2e-` test value: its user and password
+// under a secret-like name, and any query parameter named like a secret (`?authToken=`) under any
+// name. Returns the part that may hold a real secret, or null.
+const credentialOk = (v) => v === '' || v.startsWith('e2e-');
+function urlCredential(name, url) {
+  if (SECRET_NAME.test(name)) {
+    for (const raw of [url.username, url.password]) {
+      let v = null;
+      try {
+        v = decodeURIComponent(raw);
+      } catch {
+        v = null;
+      }
+      if (v === null || !credentialOk(v)) return 'user or password';
+    }
+  }
+  for (const [key, value] of url.searchParams) {
+    if (SECRET_NAME.test(key) && !credentialOk(value)) return `${key} parameter`;
+  }
+  return null;
+}
+
 /** The file checks (also `--check`). Returns the e2e.env entries; throws a Refusal. */
 export function checkFiles(root = ROOT) {
   for (const p of ['.e2e', '.e2e/home']) {
@@ -228,13 +261,16 @@ export function checkFiles(root = ROOT) {
     if (/^file:/i.test(value)) {
       checkPath(root, name, filePath(name, value));
     } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-      let host;
+      let url;
       try {
-        host = new URL(value).hostname.toLowerCase();
+        url = new URL(value);
       } catch {
         refuse(`${name} is not a readable URL`);
       }
+      const host = url.hostname.toLowerCase();
       if (!localHost(host)) refuse(`${name} names a host that is not local: ${host}`);
+      const part = urlCredential(name, url);
+      if (part) refuse(`${name} is a URL whose ${part} may be a real secret (use an e2e- test value)`);
       if (PATH_NAME.test(name)) refuse(`${name} is a URL (a path under .e2e/ is needed)`);
     } else if (PATH_NAME.test(name)) {
       checkPath(root, name, value);
@@ -309,12 +345,12 @@ export async function run(argv, { root = ROOT, sandbox = (env) => outsideSandbox
     command = argv.slice(1);
   }
   if (command.length === 0) return usage();
-  if (expect !== null) {
-    const flag = command.map((a) => (/^-g./.test(a) ? '-g' : a.split('=')[0])).find((a) => FILTERS.has(a));
-    if (flag) {
-      process.stderr.write(`not run: ${flag} filters tests (the verdict needs whole files)\n`);
-      return 4;
-    }
+  const filter = expect === null ? undefined : command.find(mayFilter);
+  if (filter !== undefined) {
+    process.stderr.write(
+      `not run: ${filter} may filter tests (with --expect only -c, --config, --reporter, -j, --workers, --trace, --output and whole files)\n`,
+    );
+    return 4;
   }
   const e2e = join(root, '.e2e');
   const home = join(e2e, 'home');
