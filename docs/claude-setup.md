@@ -165,11 +165,16 @@ description alone still says to use it first.
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
 runs `build`, then reads it, at the start of every session (an answer in an item is marked only by a
 build) and updates it after every piece of work. The shared setup has its own file (below). A second
-session in the same repo works in its own git worktree (`git worktree add`), so the two never clash on
-git's own `index.lock`; the index commands that write (`build`, `new`, `done`, `split`) run one at a
-time through `actions/.lock` and wait up to a minute for it (`check` takes none). The lock is per
-folder, and a project keeps `private/` as a submodule, so each worktree has its own copy: `build`, `new`
-and `done` always run on the main checkout's actions file (its absolute path), never a worktree's copy.
+session in the same repo works in its own git worktree, one Claude Code made for that session
+(`claude --worktree <name>` at start, or its `EnterWorktree` tool when asked mid-session to work in a
+worktree) or for its agent (`isolation: worktree`), so the two never clash on git's own
+`index.lock`. The sandbox refuses a session's own `git worktree add` and keeps a worktree another
+session made read-only (`/build` section 5, Hand-off); whether a `claude --resume` in an older
+session's worktree may commit there is unverified. The index commands that write (`build`, `new`,
+`done`, `split`) run one at a time through `actions/.lock` and wait up to a minute for it (`check`
+takes none). The lock is per folder, and a project keeps `private/` as a submodule, so each
+worktree has its own copy: `build`, `new` and `done` always run on the main checkout's actions file
+(its absolute path), never a worktree's copy.
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
   app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item

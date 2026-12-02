@@ -119,8 +119,7 @@ By hand, the script prints both statuses as warnings and updates anyway.
 `<<APP>>_UPDATE_REQUIRE_CI=0` turns both gates off for a fork without CI. See `ci.md`.
 
 Push order matters (the main repo's commit names a submodule commit the server must be able to
-fetch), so each repo sets `git config push.recurseSubmodules on-demand`: a plain `git push` pushes
-the private submodule first.
+fetch), so the private submodule goes first ([repo-layout.md](repo-layout.md), Pushing).
 
 ### The box itself: the reboot window
 

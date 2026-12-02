@@ -28,7 +28,11 @@ Rules:
 - Add or update tests for behavior you change; no live network calls in tests.
 - Run CHECKS before finishing and fix what fails. After 2 failed attempts, stop and report the
   exact error.
-- Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`.
+- Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`. A
+  dependency the chunk needs: stop before code that needs it and report it under Assumptions as
+  `dependency: <name>@<version>, <why>; reaches: <account, service, data sent, or none>`; the main
+  session sorts it by section 4 of `~/.claude/commands/build.md` (row 2a and the categories), adds
+  it or picks another route, then resumes you.
 - If the spec is unclear, take the most conservative reading and list it under Assumptions. If
   the unclear part belongs to a later stage or phase, leave it out and say so.
 - If the chunk turns out to touch the profile's trust territory, stop and say "needs
@@ -42,7 +46,10 @@ Rules:
   as one command
   `sha256sum -c <r>/<file>.sha256 && command rm -f <r>/<file>.orig <r>/<file>.sha256`. Never keep
   the text only in memory, never redirect output onto the file, and never `git checkout`,
-  `git restore`, `git reset` or `git stash` any file. A failed check: stop and report it.
+  `git restore`, `git reset` or `git stash` any file, except this exact line as your first command
+  when your brief gives it (it resets only a clean linked worktree):
+  `test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`.
+  A failed check: stop and report it.
 
 Output (short, no narration):
 ```

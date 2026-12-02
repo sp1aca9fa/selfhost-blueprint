@@ -62,16 +62,11 @@ private/
 The submodule is named `private/` because it holds the owner's whole private operation, not only
 plug-ins.
 
-Pushing: each repo sets `git config push.recurseSubmodules on-demand`, so a plain `git push`
-pushes the private submodule's new commits first, then the main repo (the main repo's commit names
-a submodule commit the server must be able to fetch). If the submodule push fails, the main push
-stops too.
-
-A push naming a commit or another branch (`git push origin <hash>:main`) fails with `src refspec
-... must name a ref` when the submodule has new commits to send, because git passes the same name
-on to the submodule, and nothing is pushed. Push the submodule first, then the main repo with
-`git push --recurse-submodules=check origin <hash>:main`; `check` refuses if the submodule's commit
-is not on GitHub yet.
+Pushing: the private submodule's new commits first, then the main repo, on one line, each push
+`git push --recurse-submodules=no` (the main repo's commit names a submodule commit the server must
+be able to fetch), guarded as `/wrap` step 6 gives it. A repo does not set
+`push.recurseSubmodules on-demand`: a plain `git push` would then push the submodule past its guard.
+Nor is `--recurse-submodules=check` safe: it also runs git inside the submodule, past its guard.
 
 ## Names
 
