@@ -30,7 +30,7 @@ FIX/BUG (send to builder):
 OWNER DECISIONS:
 - <question> | recommend: <option> | why: <one line>
 COSMETIC ASSUMED:
-- <question> | chosen: <option>
+- <question> | chosen: <option> | why: <one line>
 REJECTED:
 - <finding> | <reason>
 IDEAS (max 3):
