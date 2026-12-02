@@ -7,15 +7,17 @@
 #   ops/update-server.sh          now, by hand: `ssh -t <server> code/myapp/ops/update-server.sh`
 #   ops/update-server.sh --auto   what the myapp-update timer runs every 5 minutes: nothing to do
 #                                 unless GitHub has new commits; then only once GitHub CI passed
-#                                 on that exact commit (ops/ci-status.sh), and to that commit even
-#                                 when a later one arrived meanwhile; never while a job runs (it
-#                                 holds the jobs lock, so no job starts during it either); a
-#                                 version that failed, here or in CI, is not tried again until a
+#                                 on that exact commit (ops/ci-status.sh), and its process check
+#                                 too where the repo runs one; to that commit even when a later
+#                                 one arrived meanwhile; never while a job runs (it holds the jobs
+#                                 lock, so no job starts during it either); a version that failed,
+#                                 here, in CI or in the process check, is not tried again until a
 #                                 newer push. Logs to ~/.local/state/myapp/update.log; the result
 #                                 goes to the activity log.
 #
-# By hand it prints the commit's CI status as a warning and updates anyway (the owner chose to).
-# MYAPP_UPDATE_REQUIRE_CI=0 (environment or .env) turns the CI gate off, for a fork without CI.
+# By hand it prints the commit's CI and process status as a warning and updates anyway (the owner
+# chose to). MYAPP_UPDATE_REQUIRE_CI=0 (environment or .env) turns both gates off, for a fork
+# without CI.
 # The private submodule is not gated (CI does not check it out); the main repo's commit is.
 #
 # The web app's build and restart join the steps when the app exists.
@@ -99,13 +101,35 @@ ci_required() {
   [ "${MYAPP_UPDATE_REQUIRE_CI-$(env_value MYAPP_UPDATE_REQUIRE_CI)}" != 0 ]
 }
 
-# GitHub CI's verdict on a commit: success, failure, pending or unknown (never empty).
+# GitHub's verdict on a commit, from one call, as two words: CI's (success, failure, pending or
+# unknown), then the process check's (success, failure, pending, missing or unknown). Anything
+# else, such as one word from an older ci-status.sh, is `unknown unknown`.
 ci_status() {
-  local word
-  word="$(bash ops/ci-status.sh "$1" 2>/dev/null)" || true
-  case "$word" in
-    success | failure | pending) echo "$word" ;;
-    *) echo unknown ;;
+  local words
+  words="$(bash ops/ci-status.sh --process "$1" 2>/dev/null)" || true
+  if [[ "$words" =~ ^(success|failure|pending|unknown)\ (success|failure|pending|missing|unknown)$ ]]; then
+    echo "$words"
+  else
+    echo unknown unknown
+  fi
+}
+
+# The process check (docs/ci.md, "Process check": the review trailers of the pushed commits) gates
+# the update too once the repo runs it: its workflow is in the server's commit or the new one, so a
+# push that deletes the workflow waits like a commit with no process run.
+PROCESS_WORKFLOW=.github/workflows/process.yml
+process_gated() {
+  git cat-file -e "HEAD:$PROCESS_WORKFLOW" 2>/dev/null ||
+    git cat-file -e "$target:$PROCESS_WORKFLOW" 2>/dev/null
+}
+
+# A gate's state word: CI's (failure, pending, unknown) or the process check's (process-failure,
+# process-pending, process-missing, process-unknown). Sets gate (who said it), word (what it said)
+# and step (the failed step's name in the alert and the activity log).
+gate_of() {
+  case "$1" in
+    process-*) gate="the process check" word="${1#process-}" step=process ;;
+    *) gate=CI word="$1" step=ci ;;
   esac
 }
 
@@ -114,8 +138,9 @@ ci_status() {
 # here: the server's commit; target: the new commit last asked about and its status; since (epoch
 # seconds): when the server, on `here`, first had a commit waiting. The 24 h clock runs from
 # there: a newer push does not restart it, an update (which moves HEAD) does. told: the admins'
-# alert for this state (the 24 h wait, or a CI failure): 0 not tried, 2 tried and not sent (tried
-# again each check), 1 sent. logged: the CI failure's activity-log entry written (1) or not (0).
+# alert for this state (the 24 h wait, or a failure): 0 not tried, 2 tried and not sent (tried
+# again each check), 1 sent. logged: the failure's activity-log entry written (1) or not (0).
+# status: as gate_of reads it; `failure` and `process-failure` are the failures.
 # Reads and sets ci_here ci_target ci_status ci_since ci_told ci_logged; uses main's target, short,
 # failed_file and ci_file.
 ci_read() {
@@ -146,26 +171,32 @@ ci_tell() {
   fi
 }
 
-# A CI failure's alert and activity entry not done yet (the alert's channels failed): tried again
-# at each check while the failed commit is the newest; then nothing more.
+# A failure (CI's or the process check's) whose alert and activity entry are not done yet (the
+# alert's channels failed): tried again at each check while the failed commit is the newest; then
+# nothing more.
 ci_failure_retry() {
-  local here
+  local here gate word step
   here="$(git rev-parse --short HEAD)"
   ci_read
-  [ "$ci_here" = "$here" ] && [ "$ci_target" = "$target" ] && [ "$ci_status" = failure ] || return 0
-  if [ "$ci_logged" != 1 ] && pnpm --silent update:log --from "$here" --to "$short" --failed ci; then
+  [ "$ci_here" = "$here" ] && [ "$ci_target" = "$target" ] || return 0
+  case "$ci_status" in
+    failure | process-failure) gate_of "$ci_status" ;;
+    *) return 0 ;;
+  esac
+  if [ "$ci_logged" != 1 ] && pnpm --silent update:log --from "$here" --to "$short" --failed "$step"; then
     ci_logged=1
   fi
   if [ "$ci_told" != 1 ]; then
-    ci_tell "CI failed on $short" pnpm --silent alert update-failed --from "$here" --to "$short" --step ci
+    ci_tell "$gate failed on $short" pnpm --silent alert update-failed --from "$here" --to "$short" --step "$step"
   fi
   ci_write
 }
 
-# A new commit whose CI has not passed (failure, pending or unknown), in --auto. Nothing changes in
-# the code, so it needs no jobs lock.
+# A new commit that has not passed a gate (CI's failure, pending or unknown, or the process
+# check's), in --auto. Nothing changes in the code, so it needs no jobs lock.
 ci_waits() {
-  local status="$1" here now last
+  local status="$1" here now last gate word step
+  gate_of "$status"
   here="$(git rev-parse --short HEAD)"
   now="$(date +%s)"
   ci_read
@@ -175,25 +206,27 @@ ci_waits() {
   # The last status logged for this commit (none for a newer one).
   last=""
   [ "$ci_target" = "$target" ] && last="$ci_status"
-  # A CI failure was already reported: the wait for the next commit is a new one, with its own
-  # 24 h clock and its own alert.
-  if [ "$ci_status" = failure ] && [ "$status" != failure ]; then ci_since="$now" ci_told=0; fi
+  # A failure was already reported: the wait for the next commit is a new one, with its own 24 h
+  # clock and its own alert.
+  case "$ci_status" in
+    failure | process-failure) [ "$word" = failure ] || ci_since="$now" ci_told=0 ;;
+  esac
   ci_target="$target" ci_status="$status"
-  if [ "$status" = failure ]; then
+  if [ "$word" = failure ]; then
     # Like a failed update: not tried again until a newer push (a later tick sees update-failed
     # and does not ask GitHub again; it only retries the alert while it was not sent).
-    echo "=== $(date -Iseconds) CI failed on $short: not updating; staying on $here until a newer push."
+    echo "=== $(date -Iseconds) $gate failed on $short: not updating; staying on $here until a newer push."
     echo "$target" >"$failed_file"
     ci_told=0 ci_logged=0
-    if pnpm --silent update:log --from "$here" --to "$short" --failed ci; then ci_logged=1; fi
-    ci_tell "CI failed on $short" pnpm --silent alert update-failed --from "$here" --to "$short" --step ci
+    if pnpm --silent update:log --from "$here" --to "$short" --failed "$step"; then ci_logged=1; fi
+    ci_tell "$gate failed on $short" pnpm --silent alert update-failed --from "$here" --to "$short" --step "$step"
     ci_write
     return 0
   fi
   ci_logged=1
-  [ "$last" = "$status" ] || echo "$(date -Iseconds) new commit $short, waiting: CI is $status"
+  [ "$last" = "$status" ] || echo "$(date -Iseconds) new commit $short, waiting: $gate is $word"
   if [ "$ci_told" != 1 ] && [ $((now - ci_since)) -ge "$CI_WAIT_ALERT_SECONDS" ]; then
-    ci_tell "no update for 24 h; $short waits for CI ($status)" \
+    ci_tell "no update for 24 h; $short waits for $gate ($word)" \
       pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$status"
   fi
   ci_write
@@ -225,7 +258,7 @@ main() {
   local ci_file="$STATE_DIR/update-ci"
   # The commit this run updates to: the upstream as fetched now, never a later one fetched after
   # its CI status was read.
-  local target short status
+  local target short status process
   if [ "$AUTO" = 1 ]; then
     exec >>"$STATE_DIR/update.log" 2>&1
     git fetch -q origin
@@ -243,9 +276,15 @@ main() {
     if ci_required; then
       # Only a green CI run updates: pending, unknown (no answer, an error, a rate limit) and
       # failure leave the server as it is. The API is called only while a commit waits here.
-      status="$(ci_status "$target")"
+      read -r status process <<<"$(ci_status "$target")"
       if [ "$status" != success ]; then
         ci_waits "$status"
+        return 0
+      fi
+      # Then, where the repo runs it, a green process run: the commits of this push carry the
+      # reviews their files require. Any other word waits, from the same answer.
+      if process_gated && [ "$process" != success ]; then
+        ci_waits "process-$process"
         return 0
       fi
     fi
@@ -265,11 +304,14 @@ main() {
     target="$(git rev-parse '@{u}')"
     short="$(git rev-parse --short "$target")"
     if [ "$(git rev-parse HEAD)" != "$target" ] && ci_required; then
-      status="$(ci_status "$target")"
+      read -r status process <<<"$(ci_status "$target")"
       if [ "$status" = success ]; then
         echo "CI passed on $short."
       else
         echo "Warning: CI on $short is $status (not passed); updating anyway, by hand."
+      fi
+      if process_gated && [ "$process" != success ]; then
+        echo "Warning: the process check on $short is $process (not passed); updating anyway, by hand."
       fi
     fi
   fi

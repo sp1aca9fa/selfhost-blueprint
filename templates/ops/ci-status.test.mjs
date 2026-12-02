@@ -28,10 +28,12 @@ const FAKE_GIT = `#!/usr/bin/env bash
 exit 1
 `;
 
-// Fake curl: records its arguments, writes the file "body" to -o and prints the file "code"
-// (default 200) for -w; exits with the file "curl-exit" when it exists, printing nothing.
+// Fake curl: records its arguments (and one line per call), writes the file "body" to -o and prints
+// the file "code" (default 200) for -w; exits with the file "curl-exit" when it exists, printing
+// nothing.
 const FAKE_CURL = `#!/usr/bin/env bash
 printf '%s\\n' "$@" >"$FAKE_DIR/curl-args"
+echo call >>"$FAKE_DIR/curl-calls"
 [ -e "$FAKE_DIR/curl-exit" ] && exit "$(cat "$FAKE_DIR/curl-exit")"
 out=""
 while [ $# -gt 0 ]; do
@@ -233,6 +235,123 @@ describe('ops/ci-status.sh', () => {
     expectWord('unknown');
     writeFileSync(join(dir, 'bin', 'node'), '#!/usr/bin/env bash\nexit 1\n');
     expectWord('unknown');
+  });
+});
+
+// --process: the update script's second gate (docs/ci.md, "Process check"). The first word is the
+// one-word verdict; the second judges only the runs named exactly like the process job.
+describe('ops/ci-status.sh --process', () => {
+  const GREEN = runOf('completed', 'success');
+  const PROCESS = ['--process', SHA];
+  const rows = [
+    ['check green, process green', [GREEN, processRun('completed', 'success')], 'success success'],
+    ['check green, process red', [GREEN, processRun('completed', 'failure')], 'success failure'],
+    ['process cancelled', [GREEN, processRun('completed', 'cancelled')], 'success failure'],
+    ['process timed out', [GREEN, processRun('completed', 'timed_out')], 'success failure'],
+    ['process completed with no conclusion', [GREEN, processRun('completed')], 'success failure'],
+    ['process running', [GREEN, processRun('in_progress')], 'success pending'],
+    ['process queued', [GREEN, processRun('queued')], 'success pending'],
+    ['no process run', [GREEN], 'success missing'],
+    // Skipped or neutral: no run judged the commit, unlike the rule for other runs.
+    ['process skipped', [GREEN, processRun('completed', 'skipped')], 'success missing'],
+    ['process neutral', [GREEN, processRun('completed', 'neutral')], 'success missing'],
+    [
+      'process green and process skipped',
+      [GREEN, processRun('completed', 'success'), processRun('completed', 'skipped')],
+      'success missing',
+    ],
+    [
+      'process green and process red',
+      [GREEN, processRun('completed', 'success'), processRun('completed', 'failure')],
+      'success failure',
+    ],
+    [
+      'process red while another process run still runs',
+      [GREEN, processRun('in_progress'), processRun('completed', 'failure')],
+      'success failure',
+    ],
+    // Only the exact name: a near name counts for CI, never as the process run.
+    [
+      'a near name failed',
+      [GREEN, runOf('completed', 'failure', 'process-check (push)')],
+      'failure missing',
+    ],
+    [
+      'a near name green',
+      [GREEN, runOf('completed', 'success', 'Process-check')],
+      'success missing',
+    ],
+    [
+      'a nameless run failed',
+      [GREEN, processRun('completed', 'success'), { id: 2, status: 'completed', conclusion: 'failure' }],
+      'failure success',
+    ],
+    ['check running, process red', [runOf('in_progress'), processRun('completed', 'failure')], 'pending failure'],
+    ['check red, process green', [runOf('completed', 'failure'), processRun('completed', 'success')], 'failure success'],
+    ['no runs', [], 'pending missing'],
+  ];
+  for (const [title, runs, words] of rows) {
+    it(`${title}: ${words}`, () => {
+      answer(runs);
+      expectWord(words, PROCESS);
+      // The first word is the one-word verdict on the same answer.
+      expectWord(words.split(' ')[0]);
+    });
+  }
+
+  it('more runs than the page shows: unknown, unless a visible run failed', () => {
+    answer(Array.from({ length: 100 }, () => GREEN), 101);
+    expectWord('unknown unknown', PROCESS);
+    answer([GREEN, processRun('completed', 'success')], 101);
+    expectWord('unknown unknown', PROCESS);
+    answer([runOf('completed', 'failure'), processRun('completed', 'success')], 101);
+    expectWord('failure unknown', PROCESS);
+    answer([runOf('completed', 'failure'), processRun('completed', 'failure')], 101);
+    expectWord('failure failure', PROCESS);
+    // CI's word unknown: nothing in the process word is trusted either.
+    answer([GREEN, processRun('completed', 'failure')], 101);
+    expectWord('unknown unknown', PROCESS);
+  });
+
+  it('unknown unknown on every answer it cannot use, never one word', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    writeFileSync(join(dir, 'curl-exit'), '28');
+    expectWord('unknown unknown', PROCESS);
+    rmSync(join(dir, 'curl-exit'));
+    writeFileSync(join(dir, 'code'), '403');
+    expectWord('unknown unknown', PROCESS);
+    rmSync(join(dir, 'code'));
+    writeFileSync(join(dir, 'body'), 'not json');
+    expectWord('unknown unknown', PROCESS);
+    answer([GREEN, { id: 2, name: 'process-check', conclusion: 'failure' }]);
+    expectWord('unknown unknown', PROCESS);
+    answer([GREEN, processRun('completed', 'success')]);
+    expectWord('unknown unknown', ['--process', 'abc1234']);
+    expectWord('unknown unknown', ['--process']);
+    writeFileSync(join(dir, 'remote'), '/srv/git/example-app.git\n');
+    expectWord('unknown unknown', PROCESS);
+  });
+
+  it('unknown unknown when node gives something other than two verdicts', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    for (const out of ['success', 'success success extra', 'success done', 'done success', '']) {
+      writeFileSync(join(dir, 'bin', 'node'), `#!/usr/bin/env bash\necho "${out}"\n`);
+      chmodSync(join(dir, 'bin', 'node'), 0o755);
+      expectWord('unknown unknown', PROCESS);
+      expectWord('unknown');
+    }
+  });
+
+  it('asks GitHub once, the same request as the one-word verdict', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    // The body's temporary file differs from run to run.
+    const args = () => curlArgs().map((arg) => (arg.startsWith(dir) ? '<tmp>' : arg));
+    run();
+    const one = args();
+    rmSync(join(dir, 'curl-calls'));
+    run(PROCESS);
+    assert.deepEqual(args(), one);
+    assert.equal(readFileSync(join(dir, 'curl-calls'), 'utf8'), 'call\n');
   });
 });
 

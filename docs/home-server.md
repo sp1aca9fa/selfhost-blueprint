@@ -108,8 +108,11 @@ until a newer push, admins told with its own text, step `ci`; an alert no channe
 again at each check until sent). After a passing re-run of CI on that commit, run the script by hand
 or delete `~/.local/state/<<APP>>/update-failed`. A commit CI never runs on (`[skip ci]`,
 `paths-ignore`, a disabled workflow) is never installed automatically. The private submodule is not
-gated (CI does not check it out). By hand, the script prints the CI status as a warning and updates
-anyway. `<<APP>>_UPDATE_REQUIRE_CI=0` turns the gate off for a fork without CI. See `ci.md`.
+gated (CI does not check it out). Where the repo runs the process check (`ci.md`, "Process
+check"), the same answer must show that push's process run green too: a red one is handled like a
+failed CI run (step `process`), and none waits with the 24-hour alert. By hand, the script prints
+both statuses as warnings and updates anyway. `<<APP>>_UPDATE_REQUIRE_CI=0` turns both gates off
+for a fork without CI. See `ci.md`.
 
 Push order matters (the main repo's commit names a submodule commit the server must be able to
 fetch), so each repo sets `git config push.recurseSubmodules on-demand`: a plain `git push` pushes

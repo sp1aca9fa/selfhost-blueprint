@@ -630,10 +630,10 @@ function runCheck(git, beforeArg, afterArg, { ci }) {
       ...problems,
       `fail: ${summary}`,
       ...UNREAD_HINT.slice(0, hints),
-      'This run does not hold back a server. To fix: run the missing review, then commit under the',
-      'same Ship-Task with Ship-Reviews. A commit with no Ship-Task has no task to close, and only a',
-      'history rewrite could add one: review it and log it; --audit lists it as unclaimed',
-      '(docs/ci.md, "Process check").',
+      'To fix: run the missing review, then commit under the same Ship-Task with Ship-Reviews.',
+      'A commit with no Ship-Task has no task to close, and only a history rewrite could add',
+      'one: review it and log it; --audit lists it as unclaimed (docs/ci.md, "Process check",',
+      'also for what a red run does to the server).',
     ],
   };
 }

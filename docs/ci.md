@@ -30,7 +30,8 @@ set, so nothing in CI reaches live sources.
   (`gh run list --workflow CI --branch main --limit 3`) and fixes a red run first, unasked: it holds back the
   server's update, and the owner never has to watch GitHub's emails.
 - Separately, a red run of the process workflow (`gh run list --workflow Process --limit 3`) means
-  review the open task. It has no effect on the server ("Process check" below).
+  review the open task, also first: the server's update waits until a newer push's process run is
+  green ("Process check" below).
 - A test never depends on today's date: data at a fixed day with code that reads the clock passes
   for weeks, then fails on every run. Pin the clock in the test. To check a project, run its tests
   with the clock shifted forward by a preload (`NODE_OPTIONS=--require <file>`).
@@ -63,6 +64,14 @@ set, so nothing in CI reaches live sources.
     `failure` records the commit like a failed update, at once (nothing changed, so no job lock
     is needed): not asked about again until a newer push, admins told with the step `ci` and its
     own text (the server never left its version).
+  - Where the repo runs the process check (`.github/workflows/process.yml` in the server's commit
+    or the new one, so a push deleting it is gated too), the same answer gives a second word
+    (`ci-status.sh --process <sha>`, one call): the runs named exactly `process-check`. After CI's
+    `success`, only a process `success` (every such run concluded success) updates. `failure` (any
+    other conclusion but skipped or neutral) is handled as a CI failure with the step `process`;
+    `pending`, `missing` (none, or only skipped or neutral) and `unknown` wait, with the 24-hour
+    alert (`--status process-<word>`). The project's alert command gives the step and these
+    statuses their own text. One word back (an older `ci-status.sh`) counts as `unknown`.
   - The state is one line, `<here> <target> <status> <since> <told>` (Saku-style templates add
     whether the failure's activity entry was written). An alert no admin channel took (the alert
     command exits 1 when every channel failed; only delivered alerts count for the daily
@@ -73,9 +82,9 @@ set, so nothing in CI reaches live sources.
   - The API is called only while a new, not-failed commit waits: at most 12 calls an hour per app
     at a 5-minute timer, against GitHub's 60 an hour per address unauthenticated (shared by the
     apps on one server).
-  - By hand the script prints the status as a warning and updates anyway (the owner chose to).
+  - By hand the script prints both statuses as warnings and updates anyway (the owner chose to).
   - `<APP>_UPDATE_REQUIRE_CI=0` (environment or `.env`, read as the app reads `.env`: quotes,
-    `#` comments) turns the gate off, for a fork without CI. The private submodule is not gated:
+    `#` comments) turns both gates off, for a fork without CI. The private submodule is not gated:
     CI does not check it out.
   - After a passing CI re-run on a commit that failed: run `ops/update-server.sh` by hand, or
     delete `~/.local/state/<app>/update-failed`. A commit CI never runs on (`[skip ci]`,
@@ -86,7 +95,8 @@ set, so nothing in CI reaches live sources.
 
 `templates/.github/workflows/process.yml` runs `ops/process-check.mjs` on every push to `main`: do
 the pushed commits carry the trailers their changed files require? It catches a forgotten review,
-not a false claim. A red run means "review the open task", and it never holds back a server.
+not a false claim. A red run means "review the open task", and the server's automatic update
+waits until a newer push's run is green ("How it reaches the server").
 
 Trailers go in the last paragraph of the commit message, before the attribution:
 
@@ -220,15 +230,19 @@ the template's placeholder bullets, so filling in the profile means updating the
 
 `tier2New` is for paths where only a new file is Tier 2, such as a new page. `tier0` names tests by
 their extensions (`**/*.test.ts`, not `**/*.test.*`), so a workflow or a config with `.test.` in its
-name stays on its trust path. A test that guards the check or the gate itself
-(`ops/process-check.test.mjs`, `ops/ci-status.test.mjs`) is a `tier2` entry of its own: an exact
-file beats `tier0`, so deleting it is never Tier 0.
+name stays on its trust path. A test that guards the check or the gates itself
+(`ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`) is a `tier2`
+entry of its own: an exact file beats `tier0`, so deleting it is never Tier 0.
 
-### Why it cannot hold back a server
+### How it reaches the server
 
-A separate workflow is not enough. `ops/ci-status.sh` reads every check run of the commit, from every
-workflow, so a red process run alone would give `failure`, and a fast green one with CI not created
-yet would have given `success` for a commit CI never tested. So the script does two things:
+The server reads the process run apart from CI, as a second gate (the update bullets in "Rules"
+above), and only through it: a red run holds the update until a newer push brings a green one,
+such as the fix (the missing review, committed under the same slug). It must never make CI's word
+red, nor stand in for CI. A separate workflow is not enough for that. `ops/ci-status.sh` reads
+every check run of the commit, from every workflow, so a red process run alone would give
+`failure`, and a fast green one with CI not created yet would have given `success` for a commit CI
+never tested. So the script does two things:
 
 - It drops the check run named exactly `process-check` before the verdict. A run with no name, or any
   other name, still counts, so the gate keeps failing safe. The page guard (more than 100 runs) uses
@@ -239,10 +253,10 @@ yet would have given `success` for a commit CI never tested. So the script does 
   `strategy:` (the last two rename the run), which a test asserts. Other runs keep the rule: skipped
   and neutral count as passed.
 
-The second way a check can hold back a server is the normal suite, which CI and the server's version
-check both run. So `ops/process-check.test.mjs` stays out of it: `ops/` is in no test project there,
-and the process job runs the file by exact path (a glob that matches nothing passes with 0 tests).
-The files still go through the project's linter and formatter, like any file.
+The normal suite is the other way in: CI and the server's version check both run it, and a red
+version check sends the server back. So `ops/process-check.test.mjs` stays out of it: `ops/` is in
+no test project there, and the process job runs the file by exact path (a glob that matches nothing
+passes with 0 tests). The files still go through the project's linter and formatter, like any file.
 
 What keeps this true: `ops/process-check.test.mjs` asserts the job id in `process.yml` equals the name
 in `ci-status.sh`, and that the job sets no `name:` (it would rename the check run). The gate's own
@@ -251,14 +265,18 @@ they run in the job the server waits on) read every workflow file: only `ci.yml`
 only `process.yml` a job `process-check`, no other job is named either, neither job sets a job-level
 `name:` or `strategy:`, `check` runs `pnpm check:all` and `pnpm build` with no step-level `if:` and
 no `continue-on-error`, and no workflow uses YAML anchors, aliases or merge keys (the tests read
-jobs by indent, so `<<: *base` could carry an `if:` past them). A step's `name:` is fine.
+jobs by indent, so `<<: *base` could carry an `if:` past them). A step's `name:` is fine. They also
+check the second word (only that exact name; skipped, neutral or none is `missing`), and
+`ops/update-server.test.mjs` runs the update script on a synthetic clone: a red process run holds
+it and alerts once, a deleted workflow waits, one word back is never green.
 
 ### Adding it to a project
 
 Two pushes, in this order. The server runs its installed `ci-status.sh` against the new commit, so the
 filter only takes effect after an update:
 
-1. Push the new `ops/ci-status.sh` and its tests. The condition for the second push, run on the server
+1. Push the new `ops/ci-status.sh`, `ops/update-server.sh` and their tests (no process workflow
+   yet, so the update reads no process run). The condition for the second push, run on the server
    from the repo, with `<state folder>` the folder holding `update.log`:
 
    ```bash
@@ -275,13 +293,17 @@ filter only takes effect after an update:
    the new config in a scratch clone: on a commit about 20 back, commit the config, cherry-pick the
    commits after it (`git rev-list --reverse --no-merges`), then run the new script from there on
    `<that config commit> HEAD`. What fails (an uppercase slug, trailers apart from the attribution)
-   is a habit to change before the first real runs go red on it; nothing is rewritten. The script's
-   failure message points at
+   is a habit to change before the first real runs go red on it, and from this push on a red run
+   holds the server's update; nothing is rewritten. The script's failure message points at
    `docs/ci.md`, so the project needs a short one with a "Process check" section. The script and its
    test stay byte-identical to the templates, so a project whose linter does not declare Node's
    `process` and `console` for `.mjs` files adds that for these two files.
 
-To undo, go the other way: remove the workflow, check the server, then revert the filter. With the
+A project already running the check takes `ci-status.sh` and `update-server.sh` together, with
+their tests: the update script asks for two words, and one back waits as `unknown`.
+
+To undo, go the other way: remove the workflow and update the server by hand once (the automatic
+update waits on a push that deletes it, as on a missing run), then revert the filter. With the
 filter gone and the job still running, a red process run holds the server back again, from the push
 after the revert: the revert itself goes in under the installed filter.
 
@@ -297,4 +319,9 @@ after the revert: the revert itself goes in under the installed filter.
 - Reviewers that depend on whether a change is visible (UX, trust) are not required: "visible" is not
   a path.
 - Deleting the workflow silences the check, and nothing inside it can detect that. The Paths list
-  makes the deletion Tier 2, and the setup review counts process runs.
+  makes the deletion Tier 2, the setup review counts process runs, and the server's automatic
+  update waits on that push.
+- The server reads only the run of the commit it would install, the newest push it fetched. A red
+  push followed by another push before its next check (5 minutes) is never seen red there; the
+  email and `--audit` still show it. A newer push's green run releases a hold without closing the
+  earlier task: each push is judged on its own.

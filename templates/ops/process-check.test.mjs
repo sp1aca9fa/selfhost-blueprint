@@ -1,6 +1,7 @@
 // Tests of the process check, run by the process job and by hand: node --test
-// ops/process-check.test.mjs. Kept out of the normal suite on purpose, so they can never hold back a
-// server (docs/ci.md). Synthetic git repos only, no network, no clock.
+// ops/process-check.test.mjs. Kept out of the normal suite on purpose, so neither CI nor the
+// server's own version check runs them (docs/ci.md). Synthetic git repos only, no network, no
+// clock.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -1757,7 +1758,9 @@ describe('the failure message', () => {
     const r = repo.run(before, 'HEAD');
     assert.equal(r.status, 1, r.out);
     const text = r.out.replace(/\s+/g, ' ');
-    assert.ok(text.includes('This run does not hold back a server.'), r.out);
+    // The server's side is the docs': whether a red run holds it depends on its update script.
+    assert.ok(text.includes('also for what a red run does to the server'), r.out);
+    assert.ok(!/hold back/.test(text), r.out);
     assert.ok(text.includes('A commit with no Ship-Task has no task to close'), r.out);
     assert.ok(text.includes('--audit lists it as unclaimed'), r.out);
   });
@@ -1997,9 +2000,11 @@ Some later paragraph.
       'ops/process-check.mjs',
       'ops/process-check.json',
       'ops/ci-status.sh',
-      // The tests that guard the check and the gate: changed or deleted, never Tier 0.
+      // The tests that guard the check and the gates: changed or deleted, never Tier 0.
       'ops/process-check.test.mjs',
       'ops/ci-status.test.mjs',
+      'ops/update-server.sh',
+      'ops/update-server.test.mjs',
     ]) {
       for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
     }
