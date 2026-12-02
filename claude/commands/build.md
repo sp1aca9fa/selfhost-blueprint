@@ -28,8 +28,10 @@ report format from the project's `CLAUDE.md` and nothing else.
 Decide by the changed files: the files the spec will touch, or the chunk's
 `git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
 `git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
-from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`. The highest
-tier wins; log the file or trigger that decided it.
+from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`, and the
+same in each nested repo that is not a submodule (Saku's and the blueprint's `private/`) with
+`git -C <repo>`, from its id at the task's start (logged), prefixed `<repo>/`. The highest tier
+wins; log the file or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
@@ -439,9 +441,10 @@ Then:
    no id above); else amend. When `ops/process-check.json` exists, run
    `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
    the blueprint's `docs/ci.md`).
-9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,
-   chunks, gate results, finding counts, decisions, and each agent started with its id and state:
-   running, done, stopped by limit, resumed or replaced). One row per reviewer run in the agent
+9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit (and each nested
+   repo's) the task started from, chunks, gate results, finding counts, decisions, and each agent
+   started with its id and state: running, done, stopped by limit, resumed or replaced). One row
+   per reviewer run in the agent
    ledger and one per task in the run ledger, by each file's header row. `model`, `effort`: what the
    agent was started with. `builder_model`, `builder_effort`: the builder that finished the task,
    blank if none ran. `severe`: accepted findings that would have cost days of wrong values or
