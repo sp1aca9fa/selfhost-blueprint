@@ -535,15 +535,24 @@ fresh one (above); for a builder, the files the spec lets it edit are checked fo
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 A task kept in a worktree goes on in one Claude Code made for this session or its agent
-(`isolation: worktree`), since the sandbox keeps a worktree another session made read-only. It is
-first reset to the task's newest branch only with
+(`isolation: worktree`), since the sandbox keeps a worktree another session made read-only. Before
+anything, the session saves the old worktree's uncommitted work from its own worktree's root, both
+logged:
+`git -C <old> diff-index -p --binary HEAD > .agent-runs/<run>/carry/tracked.patch` and
+`git -C <old> ls-files -z --others --exclude-standard | tar -C <old> --null -T - -cf .agent-runs/<run>/carry/untracked.tar`.
+It stops and logs, carrying nothing by hand, when
+`git -C <old> submodule --quiet foreach --recursive git status --porcelain` lists anything, when
+`tracked.patch` holds a `Subproject commit` line (`git apply` drops a moved submodule silently),
+when an untracked entry ends in `/` (a nested repo), or when an untracked symlink's target leaves
+the repo. Otherwise it resets a worktree that is not `<old>` to the task's newest branch, only with
 `test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`
 (a linked worktree, clean; plain `--git-dir` and `--git-common-dir` differ in form in the main
-checkout, so both say `--path-format=absolute`), an agent's brief giving that line as the agent's
-first command. The session then carries over the old worktree's uncommitted work
-(`git -C <old> diff --binary HEAD | git apply`, and a copy of each file
-`git -C <old> ls-files --others --exclude-standard` lists), logged. The hand-off names the task's
-newest branch and the worktree holding it.
+checkout, so both say `--path-format=absolute`), then applies the work from that worktree's root:
+`git apply --allow-empty .agent-runs/<run>/carry/tracked.patch` and
+`tar -xf .agent-runs/<run>/carry/untracked.tar`, logged; no plain `cp`. For an agent, the session
+first does this in its own worktree and commits the carried work there (its branch is then the
+task's newest), and the agent's brief gives that same line as the agent's first command. The
+hand-off names the task's newest branch and the worktree holding it.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
