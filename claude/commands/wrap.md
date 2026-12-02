@@ -25,7 +25,8 @@ Work through these in order, quietly; fix gaps instead of listing them.
    name another; git-ignored) in place, short, as current state: the owner's request and chat
    instructions the work still depends on; the plan with each step's state (done with its commit
    from step 4, in progress, next); decisions taken and why; agents from step 3; uncommitted
-   changes and what they are; what to check first on resume. Nothing in progress: write only
+   changes and what they are; what to check first on resume (while a task follows `/build`: "Read
+   `~/.claude/commands/build.md` again"). Nothing in progress: write only
    "No work in progress (<date>)". If the hand-off path is not git-ignored, say so in the report
    instead of creating it in a tracked place.
 6. Report, short: what was filed where (one line each), the hand-off state, and one push line per

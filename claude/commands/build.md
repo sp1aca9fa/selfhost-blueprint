@@ -5,6 +5,11 @@ argument-hint: <what to build or change>
 
 Task: $ARGUMENTS
 
+After a compaction this file comes back cut at about 5,000 tokens, or not at all (Claude Code keeps
+only the start of a command, within a budget shared by all of them): before the next step, Read
+`~/.claude/commands/build.md` again from the section the cut copy stops in to the end of the file
+(all of it if no copy came back).
+
 This file is the loop for every project built on the blueprint, used by `/build` and read by the
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
@@ -539,7 +544,8 @@ by it).
 
 Hand-off: the main session rewrites `.agent-runs/handoff.md` (or the path the project's rules name;
 git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents running with id,
-task, spec path and the files each may edit), after the spec (step 3), before each wave of agents,
+task, spec path and the files each may edit; while a task follows this file, the line "on resume:
+Read `~/.claude/commands/build.md` again"), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
 On resume after a compaction or in a new session it reads that file and compares it with
 `git status`, `git submodule foreach --recursive git status --porcelain` and, for each nested repo
