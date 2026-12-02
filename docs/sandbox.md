@@ -127,6 +127,9 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   outside the sandbox becomes a run-pushed entry ([below](#commands-that-must-run-outside-the-sandbox));
   the only exclusions are run-pushed's exact entries, which the owner's install writes into the user
   settings. A dev server, a page crawler's browser or a production build run sandboxed (Limits).
+  Never an e2e command (`docs/acceptance.md`; the e2e dev command included, never started by hand),
+  nor a run-pushed entry for one: its launcher refuses outside the sandbox, and the server and its
+  client run in one command (each command has its own network).
 
 ## Per project
 

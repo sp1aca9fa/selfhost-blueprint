@@ -162,8 +162,7 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Build records: `private/builds/<date>-<slug>.md` (one per task; format: the blueprint's
   `docs/claude-setup.md`, "The owner's files").
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
-  `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
-  while that template says Not ready).
+  `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed.
 - Owner's source copies: <`sources/` in the private repo (for example `collectors/sources/`;
   saved and committed only by the owner, `/build` section 9, Sources), or none>.
 
