@@ -400,6 +400,16 @@ fresh one (above); for a builder, the files the spec lets it edit are checked fo
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 
+ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
+`date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
+`.agent-runs/*/log.md` once there are some), logs `eta: <now> <stage> <finish>` (`<stage>`: the one
+starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish` (`date -Iseconds -d
+'+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the first rewrite after the
+wait ends), `done` (true after its last commit, or when stopped or shelved), `updated`, `session`
+($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session, then whenever it is 15+ min
+from the last finish they gave, or when a window's `pct` plus the expected costs of the agents left
+(usage rule) reaches 100 before the finish; then also that window's reset time.
+
 ## 6. Writing for the owner (the actions file)
 
 The owner decides from the actions file alone, without asking and without opening other docs.
