@@ -1,6 +1,7 @@
 // Tests of the process check, run by the process job and by hand: node --test
-// ops/process-check.test.mjs. Kept out of the normal suite on purpose, so they can never hold back a
-// server (docs/ci.md). Synthetic git repos only, no network, no clock.
+// ops/process-check.test.mjs. Kept out of the normal suite on purpose, so neither CI nor the
+// server's own version check runs them (docs/ci.md). Synthetic git repos only, no network, no
+// clock.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -17,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { describe, test } from 'node:test';
 import {
   agreementProblems,
+  floorOf,
   globToRegExp,
   parseConfig,
   parseTrailers,
@@ -420,6 +422,22 @@ describe('floor by path', () => {
     const repo = makeRepo(t);
     repo.change('packages/core/a.test.ts');
     passes(repo.run(repo.boundary, 'HEAD'), 'exempt 1 (tier 0)');
+  });
+
+  test('a tier2 entry naming one file beats tier0: deleting a guarding test is floor 2', (t) => {
+    const guard = 'ops/process-check.test.mjs';
+    const config = { ...CONFIG, tier2: [...CONFIG.tier2, guard, 'ops/*.mjs'] };
+    const repo = makeRepo(t, { config });
+    repo.write(guard);
+    repo.commit(closed('add-guard'));
+    repo.git(['rm', '--quiet', '--', guard]);
+    const deleted = repo.commit('Delete the guard');
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(deleted)} trust path: no Ship-Tier`);
+    // A pattern with a wildcard or a folder does not: a test under it stays Tier 0.
+    const other = makeRepo(t, { config });
+    other.change('ops/a.test.mjs');
+    other.change('packages/core/a.test.ts');
+    passes(other.run(other.boundary, 'HEAD'), 'exempt 2 (tier 0)');
   });
 
   test('a trust file next to docs is still floor 2', (t) => {
@@ -1182,7 +1200,7 @@ describe('Ship-From', () => {
 
   test('only an id passes, the value is never printed, an owner commit is checked too', (t) => {
     const good = ['W51', 'G32', 'B12', 'C79', 'C-79', 'AB12', 'request 2026-11-29'];
-    good.push('escape fix-alert-age');
+    good.push('escape fix-alert-age', 'global A39', 'global C-79', 'global BL12');
     const bad = [
       'Acme1',
       'Shopco1',
@@ -1197,6 +1215,16 @@ describe('Ship-From', () => {
       'escape Fix_Age',
       'escape ',
       'asked in chat',
+      'global',
+      'global ',
+      'global a39',
+      'Global A39',
+      'global  A39',
+      'globalA39',
+      'global A39 B2',
+      'global request 2026-11-29',
+      'global escape fix-alert-age',
+      'A39 global',
     ];
     const repo = makeRepo(t);
     const from = (slug, ...values) =>
@@ -1730,7 +1758,9 @@ describe('the failure message', () => {
     const r = repo.run(before, 'HEAD');
     assert.equal(r.status, 1, r.out);
     const text = r.out.replace(/\s+/g, ' ');
-    assert.ok(text.includes('This run does not hold back a server.'), r.out);
+    // The server's side is the docs': whether a red run holds it depends on its update script.
+    assert.ok(text.includes('also for what a red run does to the server'), r.out);
+    assert.ok(!/hold back/.test(text), r.out);
     assert.ok(text.includes('A commit with no Ship-Task has no task to close'), r.out);
     assert.ok(text.includes('--audit lists it as unclaimed'), r.out);
   });
@@ -1961,19 +1991,79 @@ Some later paragraph.
 
   test('this repo: the process files and the CI workflows are on trust paths', () => {
     const config = parseConfig(readFileSync(join(OPS, 'process-check.json'), 'utf8'));
+    const floor = (path, status) => floorOf([{ path, status }], config.matchers);
     for (const path of [
       '.github/workflows/process.yml',
       '.github/workflows/ci.yml',
+      // A workflow with `.test.` in its name is still a workflow: tier0 names test extensions only.
+      '.github/workflows/x.test.yml',
       'ops/process-check.mjs',
       'ops/process-check.json',
       'ops/ci-status.sh',
+      // The tests that guard the check and the gates: changed or deleted, never Tier 0.
+      'ops/process-check.test.mjs',
+      'ops/ci-status.test.mjs',
+      'ops/update-server.sh',
+      'ops/update-server.test.mjs',
     ]) {
-      assert.ok(
-        config.matchers.tier2.some((re) => re.test(path)),
-        path,
-      );
-      assert.ok(!config.matchers.tier0.some((re) => re.test(path)), path);
+      for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
     }
+    // Tests elsewhere stay Tier 0, on trust paths too.
+    for (const path of ['packages/core/a.test.ts', 'apps/web/a.test.tsx', 'ops/other.test.mjs']) {
+      assert.equal(floor(path, 'M'), 0, path);
+    }
+  });
+
+  // What limits a Claude session never floors below Tier 2 (W84): the sandbox switch and the deny
+  // list (settings), hook scripts, MCP servers, and the rules every session follows.
+  test('this repo: what limits a Claude session is on trust paths', () => {
+    const config = parseConfig(readFileSync(join(OPS, 'process-check.json'), 'utf8'));
+    const floor = (path, status) => floorOf([{ path, status }], config.matchers);
+    for (const path of [
+      '.claude/settings.json',
+      '.claude/settings.local.json',
+      '.claude/hooks/no-push.py',
+      '.claude/hooks/lib/guard.sh',
+      // A symlinked hooks folder is one file at the folder's own path.
+      '.claude/hooks',
+      '.mcp.json',
+      // Markdown all, so `**/*.md` matches them: an entry naming one file beats tier0 (W66).
+      'CLAUDE.md',
+      '.claude/CLAUDE.md',
+      // The rules file CLAUDE.md names, in the private submodule: judged where it is checked out.
+      'private/ops/claude-rules.md',
+    ]) {
+      for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
+    }
+    // A project's agent file of the same name replaces a shared reviewer: editing it changes the
+    // review itself. So each reviewer the config requires has its file named here.
+    const reviewers = new Set(Object.values(config.reviews).flat());
+    assert.ok(reviewers.size > 0, 'no reviewer in reviews');
+    for (const name of reviewers) {
+      for (const status of ['A', 'M', 'D']) {
+        assert.equal(floor(`.claude/agents/${name}.md`, status), 2, `${name} ${status}`);
+      }
+    }
+    // A doc elsewhere stays Tier 0, in the private submodule too.
+    const docs = ['README.md', 'docs/setup.md', 'private/ops/notes.md', 'ops/claude-rules.md'];
+    for (const path of docs) assert.equal(floor(path, 'M'), 0, path);
+    // The hooks folder's readme is a doc: a folder entry loses to `**/*.md`.
+    assert.equal(floor('.claude/hooks/README.md', 'M'), 0);
+  });
+
+  test("this repo's config, by hand: a rules edit, at the root or in the submodule, fails", (t) => {
+    const template = JSON.parse(readFileSync(join(OPS, 'process-check.json'), 'utf8'));
+    const repo = makeRepo(t, { config: template });
+    repo.write('CLAUDE.md');
+    repo.commit(closed('add-rules'));
+    const root = repo.change('CLAUDE.md');
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(root)} trust path: no Ship-Tier`);
+    const files = ['ops/claude-rules.md', 'ops/notes.md'];
+    const plugin = addSubmodule(repo, 'private', files, { name: 'private' });
+    const notes = plugin.change(({ put }) => put('ops/notes.md', 'changed\n'));
+    passes(repo.run(plugin.added, 'HEAD'), 'exempt 0 (gitlink), exempt 1 (tier 0)');
+    const rules = plugin.change(({ put }) => put('ops/claude-rules.md', 'changed\n'));
+    fails(repo.run(notes, 'HEAD'), `${short(rules)} trust path: no Ship-Tier`);
   });
 });
 

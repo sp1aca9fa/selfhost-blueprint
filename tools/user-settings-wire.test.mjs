@@ -1,6 +1,7 @@
 // Tests for the user-settings sandbox wiring in docs/sandbox.md ("Every session"): the owner's two
 // documented lines (sed extracts the fenced script from the doc, node runs it) on synthetic settings
-// files in a temp folder. SETTINGS and HOME point into the temp folder, so ~/.claude is never touched.
+// files in a temp folder, and docs/new-project.md's write-protect line the same way. SETTINGS and
+// HOME point into the temp folder, so ~/.claude is never touched.
 //   node --test tools/user-settings-wire.test.mjs
 
 import assert from 'node:assert/strict';
@@ -25,14 +26,15 @@ const line = (verb) => {
 };
 const LINES = { merge: line('merge'), undo: line('undo') };
 
-// A fake blueprint folder: the real doc and block, with or without a private/ folder.
+// A fake blueprint folder: the real doc and block, with or without a private/ and a tools/ folder.
 let n = 0;
-function setup(settingsText, { withPrivate = true } = {}) {
+function setup(settingsText, { withPrivate = true, withTools = false } = {}) {
   const bp = join(scratch, `bp${++n}`);
   mkdirSync(join(bp, 'docs'), { recursive: true });
   copyFileSync(join(REPO, 'docs/sandbox.md'), join(bp, 'docs/sandbox.md'));
   copyFileSync(join(REPO, 'docs/user-settings-sandbox.json'), join(bp, 'docs/user-settings-sandbox.json'));
   if (withPrivate) mkdirSync(join(bp, 'private'));
+  if (withTools) mkdirSync(join(bp, 'tools'));
   const home = join(bp, 'home');
   mkdirSync(join(home, '.claude'), { recursive: true });
   const f = join(home, '.claude/settings.json');
@@ -83,9 +85,34 @@ describe('merge', () => {
     s.run('merge');
     const got = s.json();
     assert.deepEqual(got.permissions.deny, ['Bash(rm:*)', ...BLOCK.permissions.deny]);
-    assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com', '*.githubusercontent.com']);
+    assert.deepEqual(got.sandbox.network.allowedDomains, ['example.org', 'github.com', 'registry.npmjs.org', '*.github.com',
+      '*.githubusercontent.com']);
     assert.deepEqual(got.sandbox.excludedCommands, ['docker']);
     assert.deepEqual(got.permissions.allow, ['Bash(ls:*)']);
+  });
+
+  it('denies sessions the tools/ folder (shell writes and the Edit tool), and undo removes it', () => {
+    const s = setup(REAL_LIKE, { withTools: true });
+    s.run('merge');
+    const t = realpathSync(join(s.bp, 'tools'));
+    const got = s.json();
+    assert.deepEqual(got.sandbox.filesystem.denyWrite, [t]);
+    assert.deepEqual(got.permissions.deny, [...BLOCK.permissions.deny, `Edit(/${t}/**)`]);
+    assert.equal(s.run('merge').out, 'already merged: nothing written');
+    assert.equal(s.run('undo').out, 'restored the backup byte for byte');
+    assert.equal(s.read(), REAL_LIKE);
+  });
+
+  it('adds no tools/ deny when the folder has none', () => {
+    const s = setup(REAL_LIKE);
+    s.run('merge');
+    assert.equal('denyWrite' in s.json().sandbox.filesystem, false);
+  });
+
+  // Every session gets these: a language's own hosts and caches (Go's) belong in its project's
+  // settings (docs/sandbox.md, "Per project"), never in the block every session merges.
+  it('the block writes only the package caches beyond the project', () => {
+    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, ['~/.cache', '~/.local/share/pnpm', '~/.npm']);
   });
 
   it('adds no private/ write path when the folder has none', () => {
@@ -143,5 +170,96 @@ describe('undo', () => {
     want.sandbox.excludedCommands.push('podman');
     assert.deepEqual(s.json(), want);
     assert.equal(existsSync(s.bak), false);
+  });
+});
+
+
+// docs/new-project.md, Repos: the owner's line that write-protects a new repo's two commondir files
+// and its submodule's .git file, taken from the doc with its placeholders filled in.
+describe('new-project write-protect line', () => {
+  const NP = readFileSync(join(REPO, 'docs/new-project.md'), 'utf8');
+  const found = NP.split('\n').filter((x) => x.startsWith("node -e '") && x.includes('write-protected: '));
+  const PATHS = ['.git/commondir', '.git/modules/private/commondir', 'private/.git'].map((x) => `~/code/grp/app/${x}`);
+  const protect = (settingsText) => {
+    const home = join(scratch, `np${++n}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const f = join(home, '.claude/settings.json');
+    if (settingsText !== null) writeFileSync(f, settingsText);
+    const run = () => {
+      const cmd = found[0].replaceAll('<<GROUP>>', 'grp').replaceAll('<<APP>>', 'app');
+      const r = spawnSync('sh', ['-c', cmd], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home } });
+      return { code: r.status, out: (r.stdout + r.stderr).trim() };
+    };
+    return { f, bak: `${f}.before-app`, run, json: () => JSON.parse(readFileSync(f, 'utf8')) };
+  };
+
+  it('is in the doc once', () => assert.equal(found.length, 1));
+
+  it('adds the three paths to denyWrite and as Edit(~/...) deny rules, with a backup', () => {
+    const s = protect('{}\n');
+    assert.deepEqual(s.run(), { code: 0, out: 'write-protected: 3 paths' });
+    assert.deepEqual(s.json(), { sandbox: { filesystem: { denyWrite: PATHS } }, permissions: { deny: PATHS.map((p) => `Edit(${p})`) } });
+    assert.equal(readFileSync(s.bak, 'utf8'), '{}\n');
+  });
+
+  it('keeps entries already there, doubles none, and keeps the first backup on a second run', () => {
+    const was = JSON.parse(REAL_LIKE);
+    was.sandbox = { enabled: true, filesystem: { denyWrite: ['~/.ssh', PATHS[0]] } };
+    was.permissions = { deny: [`Edit(${PATHS[0]})`, 'Bash(rm:*)'] };
+    const text = `${JSON.stringify(was, null, 2)}\n`;
+    const s = protect(text);
+    assert.equal(s.run().code, 0);
+    assert.equal(s.run().code, 0);
+    const got = s.json();
+    assert.deepEqual(got.sandbox.filesystem.denyWrite, ['~/.ssh', ...PATHS]);
+    assert.deepEqual(got.permissions.deny, [`Edit(${PATHS[0]})`, 'Bash(rm:*)', `Edit(${PATHS[1]})`, `Edit(${PATHS[2]})`]);
+    for (const k of ['model', 'autoMode', 'statusLine', 'cleanupPeriodDays']) assert.deepEqual(got[k], was[k], k);
+    assert.equal(got.sandbox.enabled, true);
+    assert.equal(readFileSync(s.bak, 'utf8'), text);
+  });
+
+  it('stops on a settings file that is not JSON or is missing, writing nothing', () => {
+    const s = protect('{ "model": ');
+    assert.notEqual(s.run().code, 0);
+    assert.equal(readFileSync(s.f, 'utf8'), '{ "model": ');
+    assert.equal(existsSync(s.bak), false);
+    const m = protect(null);
+    assert.notEqual(m.run().code, 0);
+    assert.equal(existsSync(m.f), false);
+    assert.equal(existsSync(m.bak), false);
+  });
+});
+
+// A Go project's own settings, as docs/sandbox.md ("Per project") gives them: nothing a session
+// writes may run outside one later, so Go's caches are the sessions' own and no toolchain is fetched.
+describe('a Go project\'s settings (docs/sandbox.md, "Per project")', () => {
+  const goSettings = () => {
+    const lines = DOC.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('- A Go project'));
+    const open = lines.findIndex((l, i) => at >= 0 && i > at && l.trim() === '```json');
+    const close = lines.findIndex((l, i) => open >= 0 && i > open && l.trim() === '```');
+    assert.ok(at >= 0 && open > at && close > open, 'the Go bullet has one JSON block');
+    return JSON.parse(lines.slice(open + 1, close).join('\n'));
+  };
+
+  it('sets GOTOOLCHAIN=local: a session builds with the owner\'s Go', () => {
+    assert.equal(goSettings().env.GOTOOLCHAIN, 'local');
+  });
+
+  it('puts the module and build caches in absolute folders of their own under ~/.cache', () => {
+    const { GOMODCACHE, GOCACHE } = goSettings().env;
+    for (const dir of [GOMODCACHE, GOCACHE]) {
+      assert.match(dir ?? '', /^\/[^~]*\/\.cache\/[^/]+\/[^/]+$/, String(dir));
+      // Not Go's defaults, which the owner's own Go uses outside a session.
+      assert.doesNotMatch(dir, /\/go\/|\/go-build$/, dir);
+    }
+    assert.notEqual(GOMODCACHE, GOCACHE);
+  });
+
+  it('adds only the module proxy and checksum database: no write, no excluded command', () => {
+    const go = goSettings();
+    assert.deepEqual(Object.keys(go).sort(), ['env', 'sandbox']);
+    assert.deepEqual(Object.keys(go.sandbox), ['network']);
+    assert.deepEqual(go.sandbox.network, { allowedDomains: ['proxy.golang.org', 'sum.golang.org'] });
   });
 });

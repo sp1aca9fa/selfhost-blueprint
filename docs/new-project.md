@@ -22,8 +22,18 @@ mkdir -p ~/code/<<GROUP>> && cd ~/code/<<GROUP>>
 git init -b main <<APP>> && cd <<APP>>
 # The private repo (create it empty on GitHub first, private):
 git submodule add git@github.com:<<USER>>/<<APP>>-private.git private
-git config push.recurseSubmodules on-demand    # a plain `git push` pushes private/ first
+for g in .git .git/modules/private; do printf '.\n' > "$g/commondir"; done   # why: sandbox.md
 ```
+
+Then the owner, with no Claude session open, write-protects both `commondir` files and the
+submodule's `.git` file for every session (expected `write-protected: 3 paths`):
+
+```bash
+node -e 'const fs=require("fs"),f=process.env.HOME+"/.claude/settings.json",b=f+".before-<<APP>>",r="~/code/<<GROUP>>/<<APP>>/",g=[".git/commondir",".git/modules/private/commondir","private/.git"].map(x=>r+x);const s=JSON.parse(fs.readFileSync(f,"utf8"));if(!fs.existsSync(b))fs.copyFileSync(f,b);s.sandbox??={};s.sandbox.filesystem??={};const w=s.sandbox.filesystem.denyWrite??=[];s.permissions??={};const d=s.permissions.deny??=[];for(const p of g){if(!w.includes(p))w.push(p);if(!d.includes("Edit("+p+")"))d.push("Edit("+p+")")}fs.writeFileSync(f,JSON.stringify(s,null,2)+"\n");console.log("write-protected: "+g.length+" paths")'
+```
+
+A new session then checks each path is refused both ways: `: >> <path>` (shell) and a Write of its
+current text (tools). A private repo or submodule added later gets the same.
 
 Copy the templates and rename:
 

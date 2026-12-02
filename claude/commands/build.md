@@ -25,14 +25,17 @@ report format from the project's `CLAUDE.md` and nothing else.
 
 ## 1. Tier
 
-Decide by the changed files: the files the spec will touch, or the chunk's `git diff --name-only
---no-renames <range>` (working tree: `HEAD`, plus `git ls-files --others --exclude-standard`) and
-the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
-pointer ids), prefixed `<sub>/`; a submodule with no id at one end (added or removed): every file
-`git ls-tree -r --name-only <the other id>` lists in its repo (removed, its folder gone:
+Decide by the changed files: the files the spec will touch, or the chunk's
+`git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
+`git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
+from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`; a submodule
+with no id at one end (added or removed): every file `git ls-tree -r --name-only <the other id>`
+lists in its repo (removed, its folder gone:
 `--git-dir="$(git rev-parse --git-dir)/modules/<name>" --work-tree=.`, `<name>` its `.gitmodules`
-name in the parent at the other id), prefixed `<sub>/`; a listing that fails: Tier 3. The highest
-tier wins; log the file or trigger that decided it.
+name in the parent at the other id), prefixed `<sub>/`; a listing that fails: Tier 3. The same in
+each nested repo that is not a submodule (the blueprint's `private/`) with `git -C <repo>`, from its
+id at the task's start (logged), prefixed `<repo>/`. The highest tier wins; log the file or trigger
+that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
@@ -376,9 +379,10 @@ Then:
    `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
-   wrong; owner choices to the actions file. Triage's `owner` marks and a builder's "Decisions for
-   the owner" are hints: each is sorted by section 4 first, those re-sorted as Claude's logged as
-   decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
+   wrong; owner choices to the actions file. Triage's `owner` and `cosmetic` marks and a builder's
+   "Decisions for the owner" and `dependency:` lines are hints: each is sorted by section 4 first,
+   those re-sorted as Claude's logged as decided; every builder `Assumptions:` and triage `ASSUMED:`
+   line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
    fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
    Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
@@ -419,36 +423,42 @@ Then:
    `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
    no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
    a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
-   only through a local session that runs this loop on the tip the cloud task's report names (`git
-   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   only through a local session that runs this loop on the tip the cloud task's report names
+   (`git rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
    remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
    `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
    in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
    `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
    hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
    live). Each commit of a Tier 1-3 task ends
-   with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
-   paragraph with the attribution. Each task's last commit before a planned push adds
-   `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
-   fix, an `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a
-   rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
+   with `Ship-Task: <slug>` (lowercase, digits and hyphens; public once pushed: no private names)
+   and `Ship-Tier: <n>`, in one paragraph with the attribution, every line of it a trailer. Each
+   task's last commit before a planned push adds `Ship-Reviews:` the reviewers that ran (Tier 3:
+   `code-reviewer, triage`); with nothing left to fix, an `--allow-empty` commit carries it. A
+   Tier 0 change on a code path (comment only, a rename) carries the first two plus
+   `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
    1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
    where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
-   the trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id
-   takes its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`,
-   and the record's Why says where it came from. After each commit of such a task
+   the trigger's item, to-do or backlog id (`C41`, `BL12`), `global <id>` for an item of the
+   blueprint's global index (`global A39`: the project's own `A39` is another item),
+   `request YYYY-MM-DD` or `escape <slug>`; the owner's words that answer or split an item take
+   its id; a row with no id: no `Ship-From`, and the record's Why says where it came from. After
+   each commit of such a task
    `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
    --format='%(trailers:only,unfold)' | grep -cE
    '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
-   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
+   count (a `Ship-` line in a paragraph apart from the attribution is not read),
+   `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug (matching `^[a-z0-9-]+$`),
+   and
    `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
-   `^([A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with
-   no id above); else amend. When `ops/process-check.json` exists, run
+   `^((global )?[A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing
+   only with no id above); else amend. When `ops/process-check.json` exists, run
    `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
    the blueprint's `docs/ci.md`).
-9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,
-   chunks, gate results, finding counts, decisions, and each agent started with its id and state:
-   running, done, stopped by limit, resumed or replaced). One row per reviewer run in the agent
+9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit (and each nested
+   repo's) the task started from, chunks, gate results, finding counts, decisions, and each agent
+   started with its id and state: running, done, stopped by limit, resumed or replaced). One row
+   per reviewer run in the agent
    ledger and one per task in the run ledger, by each file's header row. `model`, `effort`: what the
    agent was started with. `builder_model`, `builder_effort`: the builder that finished the task,
    blank if none ran. `severe`: accepted findings that would have cost days of wrong values or
@@ -538,6 +548,25 @@ that is not a submodule and that the spec or hand-off names (the blueprint's `pr
 fresh one (above); for a builder, the files the spec lets it edit are checked for partial edits
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
+A task kept in a worktree goes on in one Claude Code made for this session or its agent
+(`isolation: worktree`), since the sandbox keeps a worktree another session made read-only. Before
+anything, the session saves the old worktree's uncommitted work from its own worktree's root, both
+logged:
+`git -C <old> diff-index -p --binary HEAD > .agent-runs/<run>/carry/tracked.patch` and
+`git -C <old> ls-files -z --others --exclude-standard | tar -C <old> --null -T - -cf .agent-runs/<run>/carry/untracked.tar`.
+It stops and logs, carrying nothing by hand, when
+`git -C <old> submodule --quiet foreach --recursive git status --porcelain` lists anything, when
+`tracked.patch` holds a `Subproject commit` line (`git apply` drops a moved submodule silently),
+when an untracked entry ends in `/` (a nested repo), or when an untracked symlink's target leaves
+the repo. Otherwise it resets a worktree that is not `<old>` to the task's newest branch, only with
+`test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`
+(a linked worktree, clean; plain `--git-dir` and `--git-common-dir` differ in form in the main
+checkout, so both say `--path-format=absolute`), then applies the work from that worktree's root:
+`git apply --allow-empty .agent-runs/<run>/carry/tracked.patch` and
+`tar -xf .agent-runs/<run>/carry/untracked.tar`, logged; no plain `cp`. For an agent, the session
+first does this in its own worktree and commits the carried work there (its branch is then the
+task's newest), and the agent's brief gives that same line as the agent's first command. The
+hand-off names the task's newest branch and the worktree holding it.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in

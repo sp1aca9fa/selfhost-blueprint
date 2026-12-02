@@ -6,13 +6,28 @@
     "ops/ci-status.sh",
     "ops/process-check.mjs",
     "ops/process-check.json",
-    ".github/workflows/"
+    "ops/process-check.test.mjs",
+    "ops/ci-status.test.mjs",
+    "ops/update-server.test.mjs",
+    ".github/workflows/",
+    ".claude/settings*.json",
+    ".claude/hooks/",
+    ".claude/hooks",
+    ".mcp.json",
+    "CLAUDE.md",
+    ".claude/CLAUDE.md",
+    "private/ops/claude-rules.md",
+    ".claude/agents/code-reviewer-light.md",
+    ".claude/agents/code-reviewer.md",
+    ".claude/agents/triage.md"
   ],
   "tier2New": [],
   "tier0": [
     "docs/",
     "**/*.md",
-    "**/*.test.*",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.test.mjs",
     "private/ops/*.csv",
     "private/ops/process-reviewed.txt",
     "private/ops/actions/",
@@ -34,12 +49,29 @@
     "<single files: `ops/update-server.sh`, ...>": {
       "patterns": ["ops/update-server.sh"]
     },
-    "`ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`": {
+    "`ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`, `.github/workflows/`": {
       "patterns": [
         "ops/ci-status.sh",
         "ops/process-check.mjs",
         "ops/process-check.json",
+        "ops/process-check.test.mjs",
+        "ops/ci-status.test.mjs",
+        "ops/update-server.test.mjs",
         ".github/workflows/"
+      ]
+    },
+    "What limits a Claude session: `.claude/settings*.json`, `.claude/hooks/`, `.claude/hooks`, `.mcp.json`, `CLAUDE.md`, `.claude/CLAUDE.md`, the rules file they name, `private/ops/claude-rules.md`, and the agent file of each reviewer `reviews` names, `.claude/agents/code-reviewer-light.md`, `.claude/agents/code-reviewer.md`, `.claude/agents/triage.md`": {
+      "patterns": [
+        ".claude/settings*.json",
+        ".claude/hooks/",
+        ".claude/hooks",
+        ".mcp.json",
+        "CLAUDE.md",
+        ".claude/CLAUDE.md",
+        "private/ops/claude-rules.md",
+        ".claude/agents/code-reviewer-light.md",
+        ".claude/agents/code-reviewer.md",
+        ".claude/agents/triage.md"
       ]
     }
   }

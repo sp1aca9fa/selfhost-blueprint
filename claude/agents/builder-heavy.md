@@ -39,10 +39,14 @@ Rules:
 - Add tests for the edge cases, and fault cases for a new data path.
 - Run CHECKS before finishing and fix failures. After 2 failed attempts, stop and report the
   exact error.
-- Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`.
+- Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`. A
+  dependency the chunk needs: stop before code that needs it and report it under Assumptions as
+  `dependency: <name>@<version>, <why>; reaches: <account, service, data sent, or none>`; the main
+  session sorts it by section 4 of `~/.claude/commands/build.md` (row 2a and the categories), adds
+  it or picks another route, then resumes you.
 - If the spec contradicts itself or the requirements, or would change something the profile
-  lists under "Owner decides", stop and report the question with your recommendation instead of
-  guessing.
+  lists under "Owner decides" or section 4 gives the owner, stop and report the question with your
+  recommendation instead of guessing; the main session sorts it by section 4.
 - A job that runs for minutes (a rehearsal): have it end in one verdict line, start it with
   `run_in_background`, and end your turn; the exit notice wakes you. Never poll its log, since each
   poll re-reads your whole context. While fixing, rehearse on a small sample; do the full run once,
@@ -56,14 +60,17 @@ Rules:
   as one command
   `sha256sum -c <r>/<file>.sha256 && command rm -f <r>/<file>.orig <r>/<file>.sha256`. Never keep
   the text only in memory, never redirect output onto the file, and never `git checkout`,
-  `git restore`, `git reset` or `git stash` any file. A failed check: stop and report it.
+  `git restore`, `git reset` or `git stash` any file, except this exact line as your first command
+  when your brief gives it (it resets only a clean linked worktree):
+  `test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`.
+  A failed check: stop and report it.
 
 Output (short, no narration):
 ```
 Changed: <files, one line each>
 CHECKS: pass | fail <error>
 Assumptions: <each assumption about data, calculations or users, with the rule it rests on; or none>
-Decisions for the owner: <anything the profile lists under "Owner decides"; or none>
+Decisions for the owner: <each question you stopped on, with your recommendation; or none>
 Concerns: <what the reviewer should probe; backlog ideas; or none>
 ```
 If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the output
