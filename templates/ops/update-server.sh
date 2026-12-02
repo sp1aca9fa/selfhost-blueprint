@@ -92,8 +92,9 @@ env_value() {
   printf '%s\n' "$v"
 }
 
-# How long the server may go without updating while CI is not green (pending or unknown) before
-# the admins are told, once per wait (the clock in update-ci); it keeps waiting after that.
+# How long the server may go without updating while a gate is not green (pending, unknown, or no
+# process run) before the admins are told, once per wait and once more when the wait moves from CI
+# to the process check (the clock in update-ci); it keeps waiting after that.
 CI_WAIT_ALERT_SECONDS=86400
 
 # The CI gate is on unless MYAPP_UPDATE_REQUIRE_CI is 0 (the environment wins over .env).
@@ -101,26 +102,37 @@ ci_required() {
   [ "${MYAPP_UPDATE_REQUIRE_CI-$(env_value MYAPP_UPDATE_REQUIRE_CI)}" != 0 ]
 }
 
-# GitHub's verdict on a commit, from one call, as two words: CI's (success, failure, pending or
-# unknown), then the process check's (success, failure, pending, missing or unknown). Anything
-# else, such as one word from an older ci-status.sh, is `unknown unknown`.
-ci_status() {
-  local words
-  words="$(bash ops/ci-status.sh --process "$1" 2>/dev/null)" || true
-  if [[ "$words" =~ ^(success|failure|pending|unknown)\ (success|failure|pending|missing|unknown)$ ]]; then
-    echo "$words"
-  else
-    echo unknown unknown
-  fi
-}
-
 # The process check (docs/ci.md, "Process check": the review trailers of the pushed commits) gates
-# the update too once the repo runs it: its workflow is in the server's commit or the new one, so a
-# push that deletes the workflow waits like a commit with no process run.
+# the update too once the repo runs it: its workflow is in the server's commit or the new one ($1),
+# so a push that deletes the workflow waits like a commit with no process run.
 PROCESS_WORKFLOW=.github/workflows/process.yml
 process_gated() {
   git cat-file -e "HEAD:$PROCESS_WORKFLOW" 2>/dev/null ||
-    git cat-file -e "$target:$PROCESS_WORKFLOW" 2>/dev/null
+    git cat-file -e "$1:$PROCESS_WORKFLOW" 2>/dev/null
+}
+
+# GitHub's verdict on a commit, from one call, as two words: CI's (success, failure, pending or
+# unknown), then the process check's (success, failure, pending, missing or unknown). Anything
+# else, such as one word from an older ci-status.sh, is `unknown unknown`. A repo without the
+# process check asks for CI's word only, as an older ci-status.sh answers it, and gets `missing`
+# as the second word (never read there).
+ci_status() {
+  local words
+  if process_gated "$1"; then
+    words="$(bash ops/ci-status.sh --process "$1" 2>/dev/null)" || true
+    if [[ "$words" =~ ^(success|failure|pending|unknown)\ (success|failure|pending|missing|unknown)$ ]]; then
+      echo "$words"
+    else
+      echo unknown unknown
+    fi
+  else
+    words="$(bash ops/ci-status.sh "$1" 2>/dev/null)" || true
+    if [[ "$words" =~ ^(success|failure|pending|unknown)$ ]]; then
+      echo "$words missing"
+    else
+      echo unknown missing
+    fi
+  fi
 }
 
 # A gate's state word: CI's (failure, pending, unknown) or the process check's (process-failure,
@@ -203,6 +215,14 @@ ci_waits() {
   if [ "$ci_here" != "$here" ] || ! [[ "$ci_since" =~ ^[0-9]+$ ]]; then
     ci_here="$here" ci_target="" ci_status="" ci_since="$now" ci_told=0
   fi
+  # The wait moves from CI (pending or unknown, already told) to a process check that will not pass
+  # by itself (missing or unknown): told once more, naming the process check, on the same 24 h
+  # clock. A process run still going (pending) is not told again.
+  case "$ci_status $status" in
+    "pending process-missing" | "pending process-unknown" | "unknown process-missing" | "unknown process-unknown")
+      [ "$ci_told" = 1 ] && ci_told=0
+      ;;
+  esac
   # The last status logged for this commit (none for a newer one).
   last=""
   [ "$ci_target" = "$target" ] && last="$ci_status"
@@ -226,8 +246,18 @@ ci_waits() {
   ci_logged=1
   [ "$last" = "$status" ] || echo "$(date -Iseconds) new commit $short, waiting: $gate is $word"
   if [ "$ci_told" != 1 ] && [ $((now - ci_since)) -ge "$CI_WAIT_ALERT_SECONDS" ]; then
-    ci_tell "no update for 24 h; $short waits for $gate ($word)" \
-      pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$status"
+    # The alert command knows two statuses: pending (a run still going) and unknown (anything else:
+    # no usable answer, or no run that judged the commit); --gate process names the process check.
+    # The log and update-ci keep the exact word.
+    local told_status=unknown
+    [ "$word" = pending ] && told_status=pending
+    if [ "$step" = process ]; then
+      ci_tell "no update for 24 h; $short waits for $gate ($word)" \
+        pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$told_status" --gate process
+    else
+      ci_tell "no update for 24 h; $short waits for $gate ($word)" \
+        pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$told_status"
+    fi
   fi
   ci_write
 }
@@ -283,7 +313,7 @@ main() {
       fi
       # Then, where the repo runs it, a green process run: the commits of this push carry the
       # reviews their files require. Any other word waits, from the same answer.
-      if process_gated && [ "$process" != success ]; then
+      if process_gated "$target" && [ "$process" != success ]; then
         ci_waits "process-$process"
         return 0
       fi
@@ -310,7 +340,7 @@ main() {
       else
         echo "Warning: CI on $short is $status (not passed); updating anyway, by hand."
       fi
-      if process_gated && [ "$process" != success ]; then
+      if process_gated "$target" && [ "$process" != success ]; then
         echo "Warning: the process check on $short is $process (not passed); updating anyway, by hand."
       fi
     fi

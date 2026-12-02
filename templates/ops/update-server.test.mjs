@@ -43,11 +43,15 @@ printf 200
 `;
 
 // Fake pnpm: records each command; an alert exits with the file "alert-exit" when it exists (every
-// admin channel failed).
+// admin channel failed). Like the project's alert command, update-waiting knows the statuses
+// pending and unknown only: any other exits 1, as a failed alert.
 const FAKE_PNPM = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE_DIR/pnpm-calls"
 case "$*" in
   *"alert "*) [ -e "$FAKE_DIR/alert-exit" ] && exit "$(cat "$FAKE_DIR/alert-exit")" ;;
+esac
+case "$*" in
+  *"alert update-waiting "*) printf '%s\\n' "$*" | grep -qE -- '--status (pending|unknown)( |$)' || exit 1 ;;
 esac
 exit 0
 `;
@@ -236,7 +240,7 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     assert.equal(s.head(), target);
   });
 
-  test('24 hours without an update while the process check waits: told once, with its status', (t) => {
+  test('24 hours without an update while the process check waits: told once, with its gate', (t) => {
     const s = setup(t);
     const here = s.short(s.head());
     const target = s.push();
@@ -248,9 +252,70 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     s.tick();
     s.tick();
     assert.deepEqual(alerts(s), [
-      `--silent alert update-waiting --from ${here} --to ${short} --status process-missing`,
+      `--silent alert update-waiting --from ${here} --to ${short} --status unknown --gate process`,
     ]);
     assert.match(s.log(), new RegExp(`no update for 24 h; ${short} waits for the process check \\(missing\\)`));
+    assert.equal(s.ciState()[2], 'process-missing');
+  });
+
+  test('the 24 h alert on the process check sends only statuses the alert command knows', (t) => {
+    const s = setup(t, { ciStatus: '#!/usr/bin/env bash\ncat "$FAKE_DIR/ci-words"\n' });
+    const here = s.short(s.head());
+    const target = s.push();
+    const short = s.short(target);
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    for (const [word, told] of [
+      ['pending', 'pending'],
+      ['missing', 'unknown'],
+      ['unknown', 'unknown'],
+    ]) {
+      rmSync(join(s.dir, 'pnpm-calls'), { force: true });
+      rmSync(join(s.state, 'update.log'), { force: true });
+      writeFileSync(join(s.state, 'update-ci'), `${here} ${target} process-${word} ${since} 0 1\n`);
+      writeFileSync(join(s.dir, 'ci-words'), `success ${word}\n`);
+      s.tick();
+      s.tick();
+      assert.deepEqual(
+        alerts(s),
+        [`--silent alert update-waiting --from ${here} --to ${short} --status ${told} --gate process`],
+        word,
+      );
+      assert.doesNotMatch(s.log(), /could not tell/, word);
+      assert.equal(s.ciState()[2], `process-${word}`, word);
+    }
+  });
+
+  test('a wait that moves from CI to a process check that will not pass: told once more', (t) => {
+    const s = setup(t);
+    const here = s.short(s.head());
+    const target = s.push();
+    const short = s.short(target);
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    // Told 24 h ago that CI was pending; now CI is green and no process run judged the commit.
+    writeFileSync(join(s.state, 'update-ci'), `${here} ${target} pending ${since} 1 1\n`);
+    s.answer([CHECK_GREEN]);
+    s.tick();
+    s.tick();
+    assert.deepEqual(alerts(s), [
+      `--silent alert update-waiting --from ${here} --to ${short} --status unknown --gate process`,
+    ]);
+    assert.equal(Number(s.ciState()[3]), since);
+  });
+
+  test('a wait that moves from CI to a process run still going: not told again', (t) => {
+    const s = setup(t);
+    const here = s.short(s.head());
+    const target = s.push();
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    writeFileSync(join(s.state, 'update-ci'), `${here} ${target} pending ${since} 1 1\n`);
+    s.answer([CHECK_GREEN, PROCESS_RUNNING]);
+    s.tick();
+    s.tick();
+    assert.deepEqual(alerts(s), []);
+    assert.equal(s.ciState()[2], 'process-pending');
   });
 
   test('after a reported failure, the wait for a newer push starts its own 24 h clock', (t) => {
@@ -331,6 +396,30 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
       assert.equal(s.ciState()[2], 'unknown', words);
     }
     writeFileSync(join(s.dir, 'ci-words'), 'success success\n');
+    s.tick();
+    assert.equal(s.head(), target);
+  });
+
+  test('a repo without the process workflow asks for one word: an older ci-status.sh still works', (t) => {
+    // An older script reads its first argument as the sha: `--process` there answers unknown.
+    const older = '#!/usr/bin/env bash\n[[ "$1" =~ ^[0-9a-f]{40}$ ]] && echo success || echo unknown\n';
+    const s = setup(t, { workflow: false, ciStatus: older });
+    const target = s.push();
+    s.tick();
+    assert.equal(s.head(), target);
+  });
+
+  test('a repo without the process workflow: anything but one verdict word is never green', (t) => {
+    const s = setup(t, { workflow: false, ciStatus: '#!/usr/bin/env bash\ncat "$FAKE_DIR/ci-words"\n' });
+    const target = s.push();
+    for (const words of ['success success', 'success ', 'successful', '']) {
+      writeFileSync(join(s.dir, 'ci-words'), `${words}\n`);
+      rmSync(join(s.state, 'update-ci'), { force: true });
+      s.tick();
+      assert.notEqual(s.head(), target, words);
+      assert.equal(s.ciState()[2], 'unknown', words);
+    }
+    writeFileSync(join(s.dir, 'ci-words'), 'success\n');
     s.tick();
     assert.equal(s.head(), target);
   });

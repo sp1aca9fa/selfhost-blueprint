@@ -59,8 +59,9 @@ set, so nothing in CI reaches live sources.
     follows; a project with another CI job id changes the script to match.
   - Only `success` updates. `pending` and `unknown` change nothing (the next tick asks again; the
     log notes a status once per commit). When the server has gone 24 hours without updating
-    while CI is not green, admins are told once (its own text) and it keeps waiting; the clock
-    runs from the server's own commit, so daily pushes do not restart it; an update or a reported CI failure does.
+    while a gate is not green, admins are told once (its own text), and once more when the wait
+    moves from CI to the process check; it keeps waiting. The clock runs from the server's own
+    commit, so daily pushes do not restart it; an update or a reported failure does.
     `failure` records the commit like a failed update, at once (nothing changed, so no job lock
     is needed): not asked about again until a newer push, admins told with the step `ci` and its
     own text (the server never left its version).
@@ -69,9 +70,11 @@ set, so nothing in CI reaches live sources.
     (`ci-status.sh --process <sha>`, one call): the runs named exactly `process-check`. After CI's
     `success`, only a process `success` (every such run concluded success) updates. `failure` (any
     other conclusion but skipped or neutral) is handled as a CI failure with the step `process`;
-    `pending`, `missing` (none, or only skipped or neutral) and `unknown` wait, with the 24-hour
-    alert (`--status process-<word>`). The project's alert command gives the step and these
-    statuses their own text. One word back (an older `ci-status.sh`) counts as `unknown`.
+    `pending`, `missing` (none, or only skipped or neutral) and `unknown` wait. Their 24-hour alert
+    sends a status the alert command already knows (`pending` while the run goes on, else
+    `unknown`) with `--gate process`; the log and the state keep the exact word. One word back to
+    the two-word call (an older `ci-status.sh`) counts as `unknown`; a repo without the workflow
+    makes the one-word call, so an older script still works there.
   - The state is one line, `<here> <target> <status> <since> <told>` (Saku-style templates add
     whether the failure's activity entry was written). An alert no admin channel took (the alert
     command exits 1 when every channel failed; only delivered alerts count for the daily
@@ -86,7 +89,8 @@ set, so nothing in CI reaches live sources.
   - `<APP>_UPDATE_REQUIRE_CI=0` (environment or `.env`, read as the app reads `.env`: quotes,
     `#` comments) turns both gates off, for a fork without CI. The private submodule is not gated:
     CI does not check it out.
-  - After a passing CI re-run on a commit that failed: run `ops/update-server.sh` by hand, or
+  - After a passing CI or process-check re-run on a commit that failed (a cancelled or timed-out
+    run counts as failed): run `ops/update-server.sh` by hand, or
     delete `~/.local/state/<app>/update-failed`. A commit CI never runs on (`[skip ci]`,
     `paths-ignore`, a disabled workflow) is never installed by the automatic update; the 24-hour
     alert says so.
@@ -268,7 +272,9 @@ no `continue-on-error`, and no workflow uses YAML anchors, aliases or merge keys
 jobs by indent, so `<<: *base` could carry an `if:` past them). A step's `name:` is fine. They also
 check the second word (only that exact name; skipped, neutral or none is `missing`), and
 `ops/update-server.test.mjs` runs the update script on a synthetic clone: a red process run holds
-it and alerts once, a deleted workflow waits, one word back is never green.
+it and alerts once, a deleted workflow waits, one word back is never green, the 24-hour alert
+sends only `pending` or `unknown` with `--gate process`, and a repo without the workflow makes the
+one-word call.
 
 ### Adding it to a project
 
@@ -299,8 +305,16 @@ filter only takes effect after an update:
    test stay byte-identical to the templates, so a project whose linter does not declare Node's
    `process` and `console` for `.mjs` files adds that for these two files.
 
-A project already running the check takes `ci-status.sh` and `update-server.sh` together, with
-their tests: the update script asks for two words, and one back waits as `unknown`.
+A project already running the check, or adding the gate later, takes it whole:
+- `ci-status.sh` and `update-server.sh` together, with `ci-status.test.mjs` and
+  `update-server.test.mjs`: where the workflow is, the update script asks for two words, and one
+  back waits as `unknown`.
+- Its alert command gives `--step process` (a red process run) and `--gate process` (the 24-hour
+  wait on the process check) their own text, puts the gate in its de-duplication subject (so a
+  wait on CI and one on the process check are told apart), and has a test for each.
+- A project with its own update script ports `ci_status`, `process_gated`, `gate_of` and the
+  24-hour alert's mapping (`pending`, else `unknown`, plus `--gate process`), and adapts the
+  tests.
 
 To undo, go the other way: remove the workflow and update the server by hand once (the automatic
 update waits on a push that deletes it, as on a missing run), then revert the filter. With the
