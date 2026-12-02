@@ -122,8 +122,9 @@ fails. A project that takes this version finds its past such commits listed uncl
   --ignore-submodules=none`, so a move counts its old path as deleted and its new one as added. A
   submodule bump counts the submodule's own changed files, each prefixed with its path
   (`private/core/x.ts`); a new submodule's files are added, a removed one's deleted. Floor 2: a file
-  matches a `tier2` pattern and no `tier0` pattern, or is added and matches `tier2New`. Floor 0:
-  every file matches `tier0`. Otherwise floor 1.
+  is named exactly by a `tier2` entry (no `*`, `?` or trailing `/`), matches a `tier2` pattern and
+  no `tier0` pattern, or is added and matches `tier2New`. Floor 0: every file matches `tier0`.
+  Otherwise floor 1.
 - **A submodule whose files cannot be read fails**: `submodule not fetched: <path>` when no repo
   holds it or git refuses to open it (`safe.directory`), `submodule ids not found: <path>` when one
   does without the commits. By hand, check it out and run again. Only in CI does a path listed in
@@ -179,7 +180,10 @@ it. It prints shas, fixed texts, validated slugs and trailer keys, config names 
   <sha>`), and counts: `audit: tasks 12, open 1, unclaimed 2, unreviewed 1, why 3, owner 1, not
   fetched 0`. A task that closed in a later push is not open. An unclaimed commit stays listed, since
   it cannot be closed without a history rewrite. The setup review reads it, because a task closed in
-  no push, or a commit with no trailers, is otherwise flagged by nothing after its one red run.
+  no push, or a commit with no trailers, is otherwise flagged by nothing after its one red run. A
+  project whose `notFetched` submodule holds trust code (a prefixed `tier2` pattern) also runs it at
+  the start of every session, with the submodule checked out: CI passes every bump of it with the
+  notice, so only a run by hand judges those files.
 - `process-reviewed.txt` holds one sha per line, any length from 7. A session adds a sha only after
   looking at that commit. Only `unreviewed` above 0 is open. A missing file lists nothing, so every
   unclaimed commit counts; a line that is not a sha fails the audit. It is a list of shas rather than
@@ -214,7 +218,11 @@ backticks is covered and a reworded bullet forces a look. Each `tier2` and `tier
 belong to a bullet, and each pattern a bullet names must be enforced. The template's config matches
 the template's placeholder bullets, so filling in the profile means updating the config.
 
-`tier2New` is for paths where only a new file is Tier 2, such as a new page.
+`tier2New` is for paths where only a new file is Tier 2, such as a new page. `tier0` names tests by
+their extensions (`**/*.test.ts`, not `**/*.test.*`), so a workflow or a config with `.test.` in its
+name stays on its trust path. A test that guards the check or the gate itself
+(`ops/process-check.test.mjs`, `ops/ci-status.test.mjs`) is a `tier2` entry of its own: an exact
+file beats `tier0`, so deleting it is never Tier 0.
 
 ### Why it cannot hold back a server
 
@@ -263,7 +271,12 @@ filter only takes effect after an update:
    automatic update writes that log line, so an update by hand leaves `NOT YET` with the filter
    installed: push any later commit other than the next step's, let it install, and run this again.
 2. Only then push the workflow, script, tests and config, and add `.github/workflows/` and the
-   `ops/process-check` files to the profile's Paths. The script's failure message points at
+   `ops/process-check` files to the profile's Paths. Before this push, replay recent commits under
+   the new config in a scratch clone: on a commit about 20 back, commit the config, cherry-pick the
+   commits after it (`git rev-list --reverse --no-merges`), then run the new script from there on
+   `<that config commit> HEAD`. What fails (an uppercase slug, trailers apart from the attribution)
+   is a habit to change before the first real runs go red on it; nothing is rewritten. The script's
+   failure message points at
    `docs/ci.md`, so the project needs a short one with a "Process check" section. The script and its
    test stay byte-identical to the templates, so a project whose linter does not declare Node's
    `process` and `console` for `.mjs` files adds that for these two files.

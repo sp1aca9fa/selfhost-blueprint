@@ -73,6 +73,9 @@ export function globToRegExp(pattern) {
 }
 
 const isList = (value) => Array.isArray(value) && value.every((s) => typeof s === 'string');
+// A tier2 entry naming one file (no `*`, `?` or trailing `/`) beats tier0: deleting a test that
+// guards the check itself (ops/process-check.test.mjs) is never Tier 0 by its name.
+const isExactFile = (pattern) => !/[*?]/.test(pattern) && !pattern.endsWith('/');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** Reads ops/process-check.json. Throws on anything it cannot use: never a partial config. */
@@ -111,6 +114,7 @@ export function parseConfig(text) {
     notFetched,
     matchers: {
       tier2: config.tier2.map(globToRegExp),
+      tier2Exact: config.tier2.filter(isExactFile).map(globToRegExp),
       tier2New: config.tier2New.map(globToRegExp),
       tier0: config.tier0.map(globToRegExp),
     },
@@ -194,12 +198,14 @@ const matchesAny = (matchers, path) => matchers.some((re) => re.test(path));
 
 /**
  * The lowest tier the paths allow. Gitlinks are left out: `readCommit` has replaced each by its
- * submodule's files, or listed it as unseen. 2: a file matches tier2 and not tier0, or is added and
- * matches tier2New. 0: every file matches tier0 (an empty commit too). Otherwise 1.
+ * submodule's files, or listed it as unseen. 2: a file is named exactly by a tier2 entry, matches
+ * tier2 and not tier0, or is added and matches tier2New. 0: every file matches tier0 (an empty
+ * commit too). Otherwise 1.
  */
 export function floorOf(files, matchers) {
   const judged = files.filter((file) => !isGitlink(file));
   const isTrust = (file) =>
+    matchesAny(matchers.tier2Exact, file.path) ||
     (matchesAny(matchers.tier2, file.path) && !matchesAny(matchers.tier0, file.path)) ||
     (file.status === 'A' && matchesAny(matchers.tier2New, file.path));
   if (judged.some(isTrust)) return 2;

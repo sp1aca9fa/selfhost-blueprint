@@ -419,11 +419,12 @@ Then:
    `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
    hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
    live). Each commit of a Tier 1-3 task ends
-   with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
-   paragraph with the attribution. Each task's last commit before a planned push adds
-   `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
-   fix, an `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a
-   rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
+   with `Ship-Task: <slug>` (lowercase, digits and hyphens; public once pushed: no private names)
+   and `Ship-Tier: <n>`, in one paragraph with the attribution, every line of it a trailer. Each
+   task's last commit before a planned push adds `Ship-Reviews:` the reviewers that ran (Tier 3:
+   `code-reviewer, triage`); with nothing left to fix, an `--allow-empty` commit carries it. A
+   Tier 0 change on a code path (comment only, a rename) carries the first two plus
+   `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
    1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
    where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
    the trigger's item, to-do or backlog id (`C41`, `BL12`), `global <id>` for an item of the
@@ -434,7 +435,9 @@ Then:
    `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
    --format='%(trailers:only,unfold)' | grep -cE
    '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
-   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
+   count (a `Ship-` line in a paragraph apart from the attribution is not read),
+   `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug (matching `^[a-z0-9-]+$`),
+   and
    `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
    `^((global )?[A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing
    only with no id above); else amend. When `ops/process-check.json` exists, run

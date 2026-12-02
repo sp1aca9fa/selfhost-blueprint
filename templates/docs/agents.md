@@ -27,7 +27,8 @@ scripts>.
 Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/build`):
 - <`packages/core/`, `packages/db/`, ...>
 - <single files: `ops/update-server.sh`, ...>
-- `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`
+- `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`,
+  `ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `.github/workflows/`
 
 ## Security paths
 
