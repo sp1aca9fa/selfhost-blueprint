@@ -29,7 +29,11 @@ Work through these in order, quietly; fix gaps instead of listing them.
    "No work in progress (<date>)". If the hand-off path is not git-ignored, say so in the report
    instead of creating it in a tracked place.
 6. Report, short: what was filed where (one line each), the hand-off state, and the push commands
-   for each repo with unpushed commits (for the blueprint, both repos), each starting with
-   `test "$(cat "$(git rev-parse --git-dir)/commondir" 2>/dev/null || echo .)" = . &&` (a session can
-   plant that file to run code at the owner's push, W69; a protected one holds `.`: the blueprint's
-   `docs/sandbox.md`). End with the line the global rules require about new actions.
+   for each repo with unpushed commits (for the blueprint, both repos), one per repo:
+   `cd <repo> && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" && test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git push`;
+   a submodule first, as
+   `cd <repo>/<sub> && g="$(git rev-parse --absolute-git-dir)" && test "$g" = "$(cd .. && pwd -P)/.git/modules/<sub>" && test "$(cat "$g/commondir" 2>/dev/null || echo .)" = . && git push`,
+   then its parent's line ending `git push --recurse-submodules=no`. (A session can plant a
+   `commondir` or break a `.git` so git uses another repo, W69; a protected `commondir` holds `.`:
+   the blueprint's `docs/sandbox.md`.) End with the line the global rules require about new
+   actions.
