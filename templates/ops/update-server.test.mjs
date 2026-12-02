@@ -318,6 +318,57 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     assert.equal(s.ciState()[2], 'process-pending');
   });
 
+  test('GitHub blips between the CI wait and the process wait: still told once more, only once', (t) => {
+    const s = setup(t);
+    const here = s.short(s.head());
+    const target = s.push();
+    const short = s.short(target);
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    writeFileSync(join(s.state, 'update-ci'), `${here} ${target} unknown ${since} 1 1\n`);
+    // Four rounds: an unreadable answer (CI unknown), then CI green with no process run.
+    for (let round = 0; round < 4; round++) {
+      writeFileSync(join(s.dir, 'body'), 'not json');
+      s.tick();
+      s.answer([CHECK_GREEN]);
+      s.tick();
+    }
+    assert.deepEqual(alerts(s), [
+      `--silent alert update-waiting --from ${here} --to ${short} --status unknown --gate process`,
+    ]);
+  });
+
+  test('a process run still going, then a newer push with none: told once more', (t) => {
+    const s = setup(t);
+    const here = s.short(s.head());
+    const first = s.push();
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    writeFileSync(join(s.state, 'update-ci'), `${here} ${first} pending ${since} 1 1\n`);
+    s.answer([CHECK_GREEN, PROCESS_RUNNING]);
+    s.tick();
+    const short = s.short(s.push());
+    s.answer([CHECK_GREEN]);
+    for (let i = 0; i < 4; i++) s.tick();
+    assert.deepEqual(alerts(s), [
+      `--silent alert update-waiting --from ${here} --to ${short} --status unknown --gate process`,
+    ]);
+  });
+
+  test('24 hours without an update while CI runs: told once, with status pending and no gate', (t) => {
+    const s = setup(t);
+    const here = s.short(s.head());
+    const target = s.push();
+    const short = s.short(target);
+    const since = Math.floor(Date.now() / 1000) - 86400 - 60;
+    mkdirSync(s.state, { recursive: true });
+    writeFileSync(join(s.state, 'update-ci'), `${here} ${target} pending ${since} 0 1\n`);
+    s.answer([run('check', 'in_progress')]);
+    s.tick();
+    s.tick();
+    assert.deepEqual(alerts(s), [`--silent alert update-waiting --from ${here} --to ${short} --status pending`]);
+  });
+
   test('after a reported failure, the wait for a newer push starts its own 24 h clock', (t) => {
     for (const failure of ['process-failure', 'failure']) {
       const s = setup(t);

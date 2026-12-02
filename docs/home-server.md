@@ -105,10 +105,11 @@ runs, or when GitHub gives no usable answer (no network, an error, its rate limi
 changes and the next tick asks again, logging once per commit and status; after 24 hours without
 an update (counted from the server's own commit, so newer pushes do not restart it; an update or
 a reported failure does) the admins are told once, and once more when the wait moves from CI to
-the process check. A failed CI run is treated like a failed update, at once (not retried until a
-newer push, admins told with its own text, step `ci`; an alert no channel took is tried again at
-each check until sent). After a passing re-run of CI, or of the process check, on that commit,
-run the script by hand or delete `~/.local/state/<<APP>>/update-failed`. A commit CI never runs
+a process check with no run (`missing`) or no answer. A failed CI run is treated like a failed
+update, at once (not retried until a newer push, admins told with its own text, step `ci`; an
+alert no channel took is tried again at each check until sent). After a passing re-run of CI, or
+of the process check, on that commit, run the script by hand or delete
+`~/.local/state/<<APP>>/update-failed`. A commit CI never runs
 on (`[skip ci]`, `paths-ignore`, a disabled workflow) is never installed automatically. The private
 submodule is not gated (CI does not check it out). Where the repo runs the process check (`ci.md`,
 "Process check"), the same answer must show that push's process run green too: a red one is

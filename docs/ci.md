@@ -60,8 +60,9 @@ set, so nothing in CI reaches live sources.
   - Only `success` updates. `pending` and `unknown` change nothing (the next tick asks again; the
     log notes a status once per commit). When the server has gone 24 hours without updating
     while a gate is not green, admins are told once (its own text), and once more when the wait
-    moves from CI to the process check; it keeps waiting. The clock runs from the server's own
-    commit, so daily pushes do not restart it; an update or a reported failure does.
+    moves from CI to a process check with no run (`missing`) or no answer; it keeps waiting. The
+    clock runs from the server's own commit, so daily pushes do not restart it; an update or a
+    reported failure does.
     `failure` records the commit like a failed update, at once (nothing changed, so no job lock
     is needed): not asked about again until a newer push, admins told with the step `ci` and its
     own text (the server never left its version).

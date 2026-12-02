@@ -94,7 +94,7 @@ env_value() {
 
 # How long the server may go without updating while a gate is not green (pending, unknown, or no
 # process run) before the admins are told, once per wait and once more when the wait moves from CI
-# to the process check (the clock in update-ci); it keeps waiting after that.
+# to a process check with no run or no answer (the clock in update-ci); it keeps waiting after that.
 CI_WAIT_ALERT_SECONDS=86400
 
 # The CI gate is on unless MYAPP_UPDATE_REQUIRE_CI is 0 (the environment wins over .env).
@@ -151,7 +151,8 @@ gate_of() {
 # seconds): when the server, on `here`, first had a commit waiting. The 24 h clock runs from
 # there: a newer push does not restart it, an update (which moves HEAD) does. told: the admins'
 # alert for this state (the 24 h wait, or a failure): 0 not tried, 2 tried and not sent (tried
-# again each check), 1 sent. logged: the failure's activity-log entry written (1) or not (0).
+# again each check), 1 sent, 3 sent and it named the process check (its 24 h wait; 1 and 3 both
+# count as told). logged: the failure's activity-log entry written (1) or not (0).
 # status: as gate_of reads it; `failure` and `process-failure` are the failures.
 # Reads and sets ci_here ci_target ci_status ci_since ci_told ci_logged; uses main's target, short,
 # failed_file and ci_file.
@@ -160,7 +161,7 @@ ci_read() {
   if [ -f "$ci_file" ]; then
     read -r ci_here ci_target ci_status ci_since ci_told ci_logged <"$ci_file" || true
   fi
-  [[ "$ci_told" =~ ^[012]$ ]] || ci_told=0
+  [[ "$ci_told" =~ ^[0-3]$ ]] || ci_told=0
   [[ "$ci_logged" =~ ^[01]$ ]] || ci_logged=0
 }
 
@@ -198,7 +199,7 @@ ci_failure_retry() {
   if [ "$ci_logged" != 1 ] && pnpm --silent update:log --from "$here" --to "$short" --failed "$step"; then
     ci_logged=1
   fi
-  if [ "$ci_told" != 1 ]; then
+  if [ "$ci_told" != 1 ] && [ "$ci_told" != 3 ]; then
     ci_tell "$gate failed on $short" pnpm --silent alert update-failed --from "$here" --to "$short" --step "$step"
   fi
   ci_write
@@ -215,14 +216,6 @@ ci_waits() {
   if [ "$ci_here" != "$here" ] || ! [[ "$ci_since" =~ ^[0-9]+$ ]]; then
     ci_here="$here" ci_target="" ci_status="" ci_since="$now" ci_told=0
   fi
-  # The wait moves from CI (pending or unknown, already told) to a process check that will not pass
-  # by itself (missing or unknown): told once more, naming the process check, on the same 24 h
-  # clock. A process run still going (pending) is not told again.
-  case "$ci_status $status" in
-    "pending process-missing" | "pending process-unknown" | "unknown process-missing" | "unknown process-unknown")
-      [ "$ci_told" = 1 ] && ci_told=0
-      ;;
-  esac
   # The last status logged for this commit (none for a newer one).
   last=""
   [ "$ci_target" = "$target" ] && last="$ci_status"
@@ -230,6 +223,13 @@ ci_waits() {
   # clock and its own alert.
   case "$ci_status" in
     failure | process-failure) [ "$word" = failure ] || ci_since="$now" ci_told=0 ;;
+  esac
+  # The wait moves to a process check that will not pass by itself (no run, or no answer) after a
+  # 24 h alert that did not name it (told 1, CI's): told once more, naming the process check, on
+  # the same clock. Whatever came between (a blip, a process run still going) changes nothing;
+  # once that alert went out (told 3), the wait is told.
+  case "$status" in
+    process-missing | process-unknown) if [ "$ci_told" = 1 ]; then ci_told=0; fi ;;
   esac
   ci_target="$target" ci_status="$status"
   if [ "$word" = failure ]; then
@@ -245,7 +245,7 @@ ci_waits() {
   fi
   ci_logged=1
   [ "$last" = "$status" ] || echo "$(date -Iseconds) new commit $short, waiting: $gate is $word"
-  if [ "$ci_told" != 1 ] && [ $((now - ci_since)) -ge "$CI_WAIT_ALERT_SECONDS" ]; then
+  if [ "$ci_told" != 1 ] && [ "$ci_told" != 3 ] && [ $((now - ci_since)) -ge "$CI_WAIT_ALERT_SECONDS" ]; then
     # The alert command knows two statuses: pending (a run still going) and unknown (anything else:
     # no usable answer, or no run that judged the commit); --gate process names the process check.
     # The log and update-ci keep the exact word.
@@ -254,6 +254,7 @@ ci_waits() {
     if [ "$step" = process ]; then
       ci_tell "no update for 24 h; $short waits for $gate ($word)" \
         pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$told_status" --gate process
+      if [ "$ci_told" = 1 ]; then ci_told=3; fi
     else
       ci_tell "no update for 24 h; $short waits for $gate ($word)" \
         pnpm --silent alert update-waiting --from "$here" --to "$short" --status "$told_status"
