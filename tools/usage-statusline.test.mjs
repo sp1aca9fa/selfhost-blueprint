@@ -146,13 +146,18 @@ describe('the status line command', () => {
     assert.equal(run(input(1, reset), file).status, 0);
     const stop = `${file}.stop`;
     // A separate process, so its reads interleave with the writers' renames; its own deadline too.
+    // It prints `ready` after its first read and the writers start only then, so `reads > 0` never
+    // depends on how fast it starts under load (W72).
     const reader = spawn(process.execPath, [
       '-e',
       `const fs = require('fs'); let reads = 0, bad = 0; const end = Date.now() + 30000;
-       while (!fs.existsSync(process.argv[2]) && Date.now() < end) {
+       const read = () => {
          reads += 1;
          try { const d = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); if (!d.five_hour || !d.seven_day) bad += 1; } catch { bad += 1; }
-       }
+       };
+       read();
+       fs.writeSync(1, 'ready\\n');
+       while (!fs.existsSync(process.argv[2]) && Date.now() < end) read();
        console.log(JSON.stringify({ reads, bad }));`,
       file,
       stop,
@@ -161,7 +166,13 @@ describe('the status line command', () => {
     let counts = '';
     reader.stdout.on('data', (chunk) => (counts += chunk));
     const readerDone = new Promise((resolve) => reader.on('close', resolve));
+    const readerReady = new Promise((resolve) => {
+      reader.stdout.on('data', () => counts.startsWith('ready\n') && resolve());
+      reader.on('close', resolve);
+    });
     try {
+      await readerReady;
+      assert.ok(counts.startsWith('ready\n'), `the reader stopped before its first read: ${counts}`);
       for (let round = 0; round < 20; round += 1) {
         const results = await Promise.all([runAsync(input(30, reset, 'idle'), file), runAsync(input(40, reset, 'busy'), file)]);
         for (const result of results) assert.equal(result.code, 0);
@@ -172,12 +183,21 @@ describe('the status line command', () => {
       writeFileSync(stop, '');
       reader.kill('SIGKILL');
     }
-    const { reads, bad } = JSON.parse(counts);
+    const { reads, bad } = JSON.parse(counts.slice('ready\n'.length));
     assert.ok(reads > 0);
     assert.equal(bad, 0, `${bad} of ${reads} reads saw an empty or partial file`);
-    run(input(40, reset, 'busy'), file);
-    run(input(30, reset, 'idle'), file);
+    // No transcript, so neither reading is dated (`seen_at` absent): equal data times, and in one
+    // window the higher percent stays whatever the clock reads between the two runs. Code that
+    // dated an undated input by the clock's whole second (main at 48f8e3d) let the later 30 win
+    // whenever the two runs straddled a second (W72); the `seen_at` check makes that fail every time.
+    const line = /^5h 40% \(resets \d\d:\d\d\) \| 7d 41% \(resets [A-Z][a-z]{2} \d\d:\d\d\)\n$/;
+    for (const [pct, session] of [[40, 'busy'], [30, 'idle']]) {
+      const result = run(input(pct, reset, session), file);
+      assert.equal(result.status, 0, session);
+      assert.match(result.stdout, line, session);
+    }
     const last = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(last.five_hour.seen_at, undefined);
     assert.equal(last.five_hour.used_percentage, 40);
     assert.equal(last.session_id, 'idle');
   });

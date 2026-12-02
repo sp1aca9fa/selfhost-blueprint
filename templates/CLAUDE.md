@@ -38,9 +38,10 @@ If a request conflicts with the requirements, point out the conflict and ask bef
   `.env`, data file, scratch output or another session's edits). Commit when a piece of work is done
   and tested; the owner pushes `main` and a local session never pushes. Who decides a push or a
   deploy: `/build` section 4 (rows 1a-1c, 3a and 3b). A cloud task (Claude Code on the web) may push
-  its own `claude/*` branch and nothing else, with `git push --recurse-submodules=no` (a plain `git
-  push` pushes the private submodule first: `push.recurseSubmodules=on-demand`); to a public repo
-  only when the owner's ask names that push (starting the task is not it) and after it has read
+  its own `claude/*` branch and nothing else, with `git push --recurse-submodules=no` (where
+  `push.recurseSubmodules=on-demand` is set, a plain `git push` pushes the private submodule
+  first); to a public repo only when the owner's ask names that push (starting the task is not it)
+  and after it has read
   `private/ops/claude-rules.md` and checked its branch name, its commits and their messages for
   private names, `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says
   why). It opens no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its
