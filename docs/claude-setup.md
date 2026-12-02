@@ -27,7 +27,7 @@
   Every session); `gh`'s token file stays readable (`gh` reads it on every call, and the loop needs
   `gh run list`), so that token is read-only, and every session denies reads of the other credential
   files instead (`~/.ssh`, git's, `~/.netrc`, Claude Code's sign-in). Prefix rules are a speed bump (a flag before the verb, an alias, `command gh`,
-  `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes stays. The
+  `env gh` or `sh -c` slip past), so the `CLAUDE.md` rule that only the owner pushes `main`, and a local session never pushes, stays. The
   barrier is a `PreToolUse` hook on Bash, required in every project: `gh` runs only as
   `gh run list`, `view` or `watch`, and it blocks any command holding `git` and the word `push` (a false block, as on a commit
   message naming push, is loud and the owner runs it), in any segment or `sh -c` (exit 2 with a
@@ -311,7 +311,9 @@ which changes what a reviewer looks for:
   nothing about quality; only drills do that. Task rows start with tasks begun after 2026-11-07,
   when agent descriptions began carrying the slug.
 
-Any edit to the loop or to a shared agent's text is Tier 3 trigger b, and so is a tools edit that
+An edit to the loop or to a shared agent's text is Tier 3 trigger b when it changes reviewer inputs,
+gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
+criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
 Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
 and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
