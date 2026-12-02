@@ -6,10 +6,11 @@
 # than 3 backups (a new or wiped disk): then nothing is deleted.
 #
 #   ops/copy-backups.sh <ssh host> [folder]            copy now
-#   ops/copy-backups.sh install <ssh host> [folder]    Windows (from WSL): a task `myapp-backup-copy`
-#                                                 copying 10 minutes after logon and every 6 hours
-#                                                 while the PC is on, in a hidden console
-#                                                 (conhost --headless), so no window opens
+#
+# On the owner's PC it runs through run-pushed (docs/sandbox.md, "Commands that must run outside the
+# sandbox"): entry `copy-backups` in ops/run-pushed.conf, so only GitHub main's copy ever runs
+# unsandboxed. The Windows task (10 minutes after logon, then every 6 hours, no window) is set by
+# the blueprint's `tools/run-pushed-install.sh --task myapp`; this script registers nothing.
 #
 # Folder for the copies: the argument, else MYAPP_COPY_DIR, else ~/backups/myapp (never this
 # machine's own data folder, so local development backups do not mix with the server's).
@@ -18,6 +19,8 @@
 # myapp folder, as in the app). Log: <state folder>/copy-backups.log (MYAPP_STATE_DIR likewise).
 #
 # The ssh host must log in without a password (a key).
+# The analysis folder must be one no Claude session can write (docs/new-project.md, Hosting): the
+# link checks and the mktemp part file below are only a second layer.
 set -euo pipefail
 
 if [ -n "${CI:-}" ] || [ -n "${VERCEL:-}" ]; then
@@ -25,7 +28,6 @@ if [ -n "${CI:-}" ] || [ -n "${VERCEL:-}" ]; then
   exit 1
 fi
 
-SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/copy-backups.sh"
 DATA="${MYAPP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/myapp}"
 ANALYSIS="${MYAPP_ANALYSIS_DB:-$DATA/analysis/myapp.db}"
 REMOTE_DIR="${MYAPP_REMOTE_BACKUP_DIR:-.local/share/myapp/backups}"
@@ -33,32 +35,16 @@ STATE_DIR="${MYAPP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/myapp}"
 LOG="$STATE_DIR/copy-backups.log"
 
 if [ "${1:-}" = "install" ]; then
-  HOST="${2:?usage: copy-backups.sh install <ssh host> [folder]}"
-  FOLDER="${3:+ $(realpath -m "$3")}"
-  DISTRO="${WSL_DISTRO_NAME:?run this from inside WSL}"
-  # These are baked into a command line inside quotes: refuse anything that could break out.
-  for v in "$SELF" "$HOST" "${FOLDER# }" "$DISTRO"; do
-    case "$v" in
-      *[[:space:]]* | *\'* | *\"*)
-        echo "install refuses whitespace, ' or \" in the script path, host, folder or distro name: $v" >&2
-        exit 1
-        ;;
-    esac
-  done
-  powershell.exe -NoProfile -Command "
-\$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless wsl.exe -d $DISTRO -- bash -lc \"$SELF $HOST$FOLDER\"'
-\$logon = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
-\$logon.Delay = 'PT10M'
-\$every = New-ScheduledTaskTrigger -Once -At 00:30 -RepetitionInterval (New-TimeSpan -Hours 6)
-\$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-\$principal = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName 'myapp-backup-copy' -Description 'MyApp: copies the server backups to this PC (WSL)' -Action \$action -Trigger \$logon,\$every -Settings \$settings -Principal \$principal -Force | Out-Null
-Get-ScheduledTask -TaskName 'myapp-backup-copy' | Select-Object TaskName,State | Format-Table -HideTableHeaders
-"
-  exit 0
+  echo "copy-backups.sh registers no Windows task any more: the owner runs the blueprint's tools/run-pushed-install.sh --task myapp (docs/sandbox.md)" >&2
+  exit 2
 fi
-
 HOST="${1:?usage: copy-backups.sh <ssh host> [folder]}"
+# A host is a plain ssh alias or name: never an option such as -oProxyCommand=..., which ssh and
+# rsync would run.
+if ! [[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "the ssh host must be a name of letters, digits and . _ -, starting with a letter or digit: $HOST" >&2
+  exit 2
+fi
 case "$REMOTE_DIR" in
   '' | *[!A-Za-z0-9._/~-]*)
     echo "MYAPP_REMOTE_BACKUP_DIR may only contain letters, digits and . _ / ~ -" >&2
@@ -66,7 +52,16 @@ case "$REMOTE_DIR" in
     ;;
 esac
 LOCAL_DIR="${2:-${MYAPP_COPY_DIR:-$HOME/backups/myapp}}"
+# The log is opened by name: a link planted there would make this run write wherever it points.
+if [ -L "$STATE_DIR" ]; then
+  echo "the state folder is a link, refusing to write the log through it: $STATE_DIR" >&2
+  exit 1
+fi
 mkdir -p "$LOCAL_DIR" "$STATE_DIR"
+if [ -L "$LOG" ]; then
+  echo "the log is a link, refusing to write through it: $LOG" >&2
+  exit 1
+fi
 exec >>"$LOG" 2>&1
 echo "=== $(date -Iseconds) from $HOST"
 
@@ -94,10 +89,18 @@ rsync -a ${delete[@]+"${delete[@]}"} --include='myapp-*.db.gz' --exclude='*' -e 
 newest="$(ls "$LOCAL_DIR"/myapp-*.db.gz 2>/dev/null | sort | tail -1 || true)"
 echo "$(ls "$LOCAL_DIR"/myapp-*.db.gz 2>/dev/null | wc -l) backup(s) here, newest $(basename "${newest:-none}")"
 
-# The analysis copy follows the newest backup.
+# The analysis copy follows the newest backup. The part file gets a fresh name (mktemp, never an
+# existing file or link) and replaces the copy by a rename, which never follows a link.
+part=
+trap '[ -z "$part" ] || rm -f -- "$part"' EXIT
 if [ -n "$newest" ] && [ "$newest" -nt "$ANALYSIS" ]; then
-  mkdir -p "$(dirname "$ANALYSIS")"
-  part="$ANALYSIS.part"
+  ANALYSIS_DIR="$(dirname "$ANALYSIS")"
+  if [ -L "$ANALYSIS_DIR" ]; then
+    echo "the analysis folder is a link, refusing to write through it: $ANALYSIS_DIR"
+    exit 1
+  fi
+  mkdir -p "$ANALYSIS_DIR"
+  part="$(mktemp "$ANALYSIS.part.XXXXXX")"
   if ! gunzip -c "$newest" >"$part"; then
     rm -f "$part"
     echo "could not unpack $(basename "$newest"): analysis copy left as it was"
@@ -114,7 +117,8 @@ if [ -n "$newest" ] && [ "$newest" -nt "$ANALYSIS" ]; then
   fi
   # A leftover write-ahead log of the old copy must not be applied to the new file.
   rm -f "$ANALYSIS-wal" "$ANALYSIS-shm"
-  mv "$part" "$ANALYSIS"
+  mv -f -- "$part" "$ANALYSIS"
+  part=
   # Carry the backup's (server) mtime: a rewritten backup refreshes, clock skew does not matter.
   touch -r "$newest" "$ANALYSIS"
   echo "analysis copy refreshed"
