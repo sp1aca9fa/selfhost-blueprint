@@ -1,11 +1,14 @@
 # Spec: <slug>
 
-Trigger: <the owner's words with their date, an item id, or `escape <slug>`; its id (`request
-YYYY-MM-DD` for words) goes in each commit's `Ship-From:`>
+Trigger: <one line, which the build record copies: the owner's words with their date, an item or
+backlog id (`I3`, `BL12`; a global item's as `global A39`), or `escape <slug>`, naming the earlier
+task whose review let the bug through (as `escape_of`). Its id goes in each commit's `Ship-From:`:
+`request YYYY-MM-DD` for words, the item's id for words that answer or split one; none for a row
+with no id>
 
 ## Goal
 <one or two sentences: what the owner or a user can do or see after this change, and how and when
-that is checked (or `none: <why>`)>
+the owner or a run checks it after the change; `none: <why>` only for work with no visible result>
 
 ## Rests on
 <requirement sections and system-design sections, by file and heading; don't copy them>

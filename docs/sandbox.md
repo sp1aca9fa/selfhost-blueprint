@@ -36,6 +36,11 @@ The merge also lets every session's shell commands write the blueprint's `privat
 project files items in the blueprint's own actions files (`actions-index.mjs new`, `build`). The
 Read, Edit and Write tools still ask there, as anywhere outside the session's folder.
 
+It also denies every session writes to the blueprint's `tools/` (`sandbox.filesystem.denyWrite`
+and an `Edit` deny, same path rule): the owner runs scripts there outside the sandbox
+(`tools/land-all.sh`, the status line), so a session that could rewrite one would run its code
+with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails.
+
 Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
 copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
 that copy byte for byte, or removes only the block's entries if the file changed since. Then open a
@@ -54,6 +59,9 @@ const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf
 // Sessions in other projects file items in the blueprint's own actions files: its private folder
 // is writable to shell commands (not a working directory), found from the folder this runs in.
 if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
+// Its tools/ holds scripts the owner runs outside the sandbox: no session may rewrite them.
+if (fs.existsSync('tools')) { const t = path.resolve('tools'), fsb = block.sandbox.filesystem;
+  fsb.denyWrite = [...(fsb.denyWrite || []), t]; block.permissions.deny.push('Edit(/' + t + '/**)'); }
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const canon = (v) => JSON.stringify(v, (k, x) => isObj(x) ? Object.fromEntries(Object.entries(x).sort()) : x);
 const merge = (c, b) => { for (const [k, v] of Object.entries(b)) {
@@ -92,6 +100,9 @@ What it refuses, and the allowance where one exists:
   blueprint included; ignore them there too.
 - A `.env` is masked from the next command on: one that a command creates stays readable to that
   same command. A project moved out of `~/code` loses the `.env` rule (its own settings keep theirs).
+- So a script a session runs finds `.env` present but cannot open it (ENOENT). Each project's env
+  loader skips a `.env` it cannot open and goes on with its defaults (local data only, never a hosted
+  database); check it when a project adopts the deny list (G25; Tora's `loadRootEnv` was the case).
 
 Each repo's git folder (a submodule's too, `.git/modules/<name>`) holds a `commondir` with `.`: one a
 session planted could point git at its own config and hooks, run at the owner's next git command or
@@ -122,6 +133,29 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
 - Add a `PreToolUse` hook for a hard rule the sandbox cannot express (for example: never touch
   the hosted database), committed in `.claude/hooks/`.
 - Denied domains for what must never be reached (a hosted database, a source with `noAi` terms).
+- A Go project adds Go's module proxy and checksum database (`proxy.golang.org`,
+  `sum.golang.org`; toolchains come through the proxy too) in its own `.claude/settings.json`, an
+  owner step. Nothing a session writes may run outside one later, and Go's caches hold code (the
+  module cache: dependencies and downloaded toolchains; the build cache: compiled packages). So
+  the settings point both at folders only sessions use, under `~/.cache` (already writable;
+  absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
+  the owner's Go, and a command that overrides it fetches only into the sessions' cache. No write
+  to `~/go`, no `go` command in `excludedCommands`. Go stays the owner's install at `~/.local/go`,
+  off PATH (the project's private rules say how a session runs it), so `go.dev` and
+  `dl.google.com` stay unlisted. Sessions can write all of `~/.cache`, so the owner's own Go keeps
+  its build cache elsewhere, set once outside a session with
+  `go env -w GOCACHE=$HOME/.local/state/go-build`.
+
+  ```json
+  {
+    "env": {
+      "GOTOOLCHAIN": "local",
+      "GOMODCACHE": "/home/<user>/.cache/claude-go/mod",
+      "GOCACHE": "/home/<user>/.cache/claude-go/build"
+    },
+    "sandbox": { "network": { "allowedDomains": ["proxy.golang.org", "sum.golang.org"] } }
+  }
+  ```
 
 ## Personal settings (`.claude/settings.local.json`, git-ignored)
 

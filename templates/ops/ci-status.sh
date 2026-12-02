@@ -2,6 +2,7 @@
 # GitHub CI's verdict on one commit of this repo, as one word (docs/setup.md "Updates"):
 #
 #   ops/ci-status.sh <full 40-character commit sha>
+#   ops/ci-status.sh --process <sha>   two words: CI's, then the process job's (below)
 #
 #   success   the CI job's run (named exactly `check`) concluded success, and every counted run
 #             completed and concluded success, neutral or skipped
@@ -12,19 +13,32 @@
 #   unknown   no answer to trust: the remote is not github.com, the sha is not a full sha, curl
 #             failed, GitHub answered an error (a rate limit too) or something unreadable
 #
-# Counted: every check run except the process job, dropped by its exact name in the code below. It
-# reports on how the work was done and never holds back an update, whatever its result, and it can
-# never stand in for CI (docs/ci.md, "Process check"). The name stays on one line of this file: the
-# server check before that job lands counts the lines holding it.
+# Counted: every check run except the process job, dropped by its exact name in the code below, so
+# it can never stand in for CI nor turn CI's word red (docs/ci.md, "Process check"). The name stays
+# on one line of this file: the server check before that job lands counts the lines holding it.
 #
-# The update script (ops/update-server.sh --auto) installs a commit only on `success`; anything
-# else never counts as green. Check runs (GitHub Actions) are the signal; the older commit status
-# API is not read. No token: the repo is public (60 calls an hour per address unauthenticated).
-# It never prints GitHub's answer, only the word; it always exits 0.
+# With --process, a second word judges only the runs with that exact name, from the same answer:
+#   success   every such run concluded success
+#   failure   one concluded anything but success, skipped or neutral (failure, cancelled, ...)
+#   pending   one is not completed yet
+#   missing   none, or some skipped or neutral and none failed or running: no run judged it all
+#   unknown   CI's word is unknown, or more runs than the page shows and none of them failed
+#
+# The update script (ops/update-server.sh --auto) installs a commit only on `success` (and, where
+# the repo runs the process job, on `success success`); anything else never counts as green.
+# Check runs (GitHub Actions) are the signal; the older commit status API is not read. No token:
+# the repo is public (60 calls an hour per address unauthenticated). It never prints GitHub's
+# answer, only the words; it always exits 0.
 set -uo pipefail
 
+both=0
+if [ "${1:-}" = --process ]; then
+  both=1
+  shift
+fi
+
 say() {
-  echo "$1"
+  if [ "$both" = 1 ]; then echo "$1 ${2:-unknown}"; else echo "$1"; fi
   exit 0
 }
 
@@ -56,12 +70,13 @@ code="$(curl -s -m 20 -L --max-redirs 3 --proto-redir =https -o "$body" -w '%{ht
 # even while others still run; runs beyond the 100 on this page leave the verdict unknown unless
 # a visible one failed. The page checks use every run; only the verdict drops the process job, and
 # only on an exact match (a run with no name, or any other name, is counted).
-word="$(
+words="$(
   node -e '
     const fs = require("node:fs");
     const PROCESS_JOB = "process-check";
     const CI_JOB = "check";
     let out = "unknown";
+    let proc = "unknown";
     try {
       const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
       const runs = j && j.check_runs;
@@ -77,15 +92,26 @@ word="$(
           else if (total > runs.length) out = "unknown";
           else if (!tested) out = "pending";
           else out = "success";
+          // The process job alone, by the same exact name. Skipped or neutral is not a pass here.
+          const own = runs.filter((r) => r.name === PROCESS_JOB);
+          if (own.some((r) => r.status === "completed" && !ok.has(r.conclusion))) proc = "failure";
+          else if (own.some((r) => r.status !== "completed")) proc = "pending";
+          else if (total > runs.length) proc = "unknown";
+          else if (own.length > 0 && own.every((r) => r.conclusion === "success")) proc = "success";
+          else proc = "missing";
         }
       }
     } catch {
       out = "unknown";
+      proc = "unknown";
     }
-    console.log(out);
+    console.log(out + " " + proc);
   ' "$body" 2>/dev/null
 )"
-case "$word" in
-  success | failure | pending) say "$word" ;;
-  *) say unknown ;;
-esac
+re_words='^(success|failure|pending|unknown) (success|failure|pending|missing|unknown)$'
+[[ "$words" =~ $re_words ]] || say unknown unknown
+word="${BASH_REMATCH[1]}"
+proc="${BASH_REMATCH[2]}"
+# An unknown CI word leaves nothing to trust in the process word either.
+[ "$word" = unknown ] && say unknown unknown
+say "$word" "$proc"

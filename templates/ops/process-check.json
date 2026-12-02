@@ -6,13 +6,18 @@
     "ops/ci-status.sh",
     "ops/process-check.mjs",
     "ops/process-check.json",
+    "ops/process-check.test.mjs",
+    "ops/ci-status.test.mjs",
+    "ops/update-server.test.mjs",
     ".github/workflows/"
   ],
   "tier2New": [],
   "tier0": [
     "docs/",
     "**/*.md",
-    "**/*.test.*",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.test.mjs",
     "private/ops/*.csv",
     "private/ops/process-reviewed.txt",
     "private/ops/actions/",
@@ -34,11 +39,14 @@
     "<single files: `ops/update-server.sh`, ...>": {
       "patterns": ["ops/update-server.sh"]
     },
-    "`ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`": {
+    "`ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`, `.github/workflows/`": {
       "patterns": [
         "ops/ci-status.sh",
         "ops/process-check.mjs",
         "ops/process-check.json",
+        "ops/process-check.test.mjs",
+        "ops/ci-status.test.mjs",
+        "ops/update-server.test.mjs",
         ".github/workflows/"
       ]
     }

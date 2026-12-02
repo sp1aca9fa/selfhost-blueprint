@@ -1,7 +1,8 @@
 # The process check: do the pushed commits carry the review trailers their files require?
-# A red run here means "review the open task". It has no effect on the server: ops/ci-status.sh
-# drops the check run with exactly this job's id. Keep the job's id, and give it no `name:`, since
-# GitHub names the check run after it (docs/ci.md, "Process check").
+# A red run here means "review the open task", and the server's automatic update waits for a
+# newer push's green run (ops/update-server.sh). ops/ci-status.sh keeps this run out of CI's verdict
+# by this job's exact id. Keep the job's id, and give it no `name:`, since GitHub names the check
+# run after it (docs/ci.md, "Process check").
 name: Process
 
 on:
