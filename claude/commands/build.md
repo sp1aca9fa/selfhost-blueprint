@@ -5,6 +5,10 @@ argument-hint: <what to build or change>
 
 Task: $ARGUMENTS
 
+After a compaction this file comes back cut at about 5,000 tokens (Claude Code keeps only the start
+of a command): before the next step, Read `~/.claude/commands/build.md` again from section 4 to the
+end of section 6, plus any other section the hand-off names as in use.
+
 This file is the loop for every project built on the blueprint, used by `/build` and read by the
 main session before any Tier 1-3 work done without `/build`, and before any doc change at doc level
 1-3 (section 9). The project's `docs/agents.md` (its profile) gives what differs: risk class,
