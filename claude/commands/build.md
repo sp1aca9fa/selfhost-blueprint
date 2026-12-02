@@ -537,7 +537,10 @@ A session that resumes a task adds its session line to the build record (step 3)
 A task kept in a worktree goes on in one Claude Code made for this session or its agent
 (`isolation: worktree`), first reset to the task's newest branch (`git reset --hard <branch>`, an
 agent's brief giving it as the agent's first command), since the sandbox keeps a worktree another
-session made read-only. The hand-off names the task's newest branch.
+session made read-only. The session then carries over the old worktree's uncommitted work
+(`git -C <old> diff --binary HEAD | git apply`, and a copy of each file
+`git -C <old> ls-files --others --exclude-standard` lists), logged. The hand-off names the task's
+newest branch and the worktree holding it.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
