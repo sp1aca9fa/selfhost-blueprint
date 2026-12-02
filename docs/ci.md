@@ -174,7 +174,7 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 | No config at `after` | No workflow there either: pass. Workflow still there: fail. |
 | Merge commit | Not checked and counted; its parents are checked. Limit: conflict edits inside a merge are unseen. |
 | Submodule bump | Judged by the files it changed inside. In CI, listed in `notFetched` and not fetched: no trailers needed (`exempt (gitlink)`), any present are checked. A mixed commit is judged on its other files. |
-| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths, except a file a `tier2` entry names exactly (deleting a gate's own test is never Tier 0); a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails. |
+| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths, except a file a `tier2` entry names exactly (deleting a gate's own test, or editing `CLAUDE.md` or the rules file it names, is never Tier 0); a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails. |
 | Owner commit | No automatic exemption. `Ship-Owner: <why>` passes with a notice and joins no task (a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails). Otherwise a red run, and the next session reviews the change. An absent attribution line is not the signal: if the harness ever stopped adding it, every commit would pass silently. |
 | Revert | No exemption: it is a change like any other. |
 | `before` is zeros | Checks boundary..after: the first push of a repo. No earlier config. |
@@ -196,9 +196,10 @@ it. It prints shas, fixed texts, validated slugs and trailer keys, config names 
   fetched 0`. A task that closed in a later push is not open. An unclaimed commit stays listed, since
   it cannot be closed without a history rewrite. The setup review reads it, because a task closed in
   no push, or a commit with no trailers, is otherwise flagged by nothing after its one red run. A
-  project whose `notFetched` submodule holds trust code (a prefixed `tier2` pattern) also runs it at
-  the start of every session, with the submodule checked out: CI passes every bump of it with the
-  notice, so only a run by hand judges those files.
+  project whose `notFetched` submodule holds a trust path (a prefixed `tier2` pattern, such as the
+  template's `private/ops/claude-rules.md`) also runs it at the start of every session, with the
+  submodule checked out: CI passes every bump of it with the notice, so only a run by hand judges
+  those files.
 - `process-reviewed.txt` holds one sha per line, any length from 7. A session adds a sha only after
   looking at that commit. Only `unreviewed` above 0 is open. A missing file lists nothing, so every
   unclaimed commit counts; a line that is not a sha fails the audit. It is a list of shas rather than
@@ -238,6 +239,16 @@ their extensions (`**/*.test.ts`, not `**/*.test.*`), so a workflow or a config 
 name stays on its trust path. A test that guards the check or the gates itself
 (`ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`) is a `tier2`
 entry of its own: an exact file beats `tier0`, so deleting it is never Tier 0.
+
+What limits a Claude session is in `tier2` too, under one Paths bullet: `.claude/settings*.json`
+(the sandbox switch and the permission deny list; `settings.local.json` when it is committed),
+`.claude/hooks/` (the hook scripts), `.mcp.json` (the MCP servers a session starts), `CLAUDE.md` and
+the rules file it names (`private/ops/claude-rules.md`). The two rules files are exact entries, so
+they beat `**/*.md`; a `.md` or a test under `.claude/hooks/` stays Tier 0 by name. The rules file
+sits in the private submodule: CI passes its bump with the notice, and the run by hand at the start
+of every session judges it ("By hand"). Every rule edit is therefore Tier 2 by path, one review per
+edit, since each one changes what every later session may do; a do-not rule edit is still Tier 3
+by `/build` trigger b. A project keeps its rules file at its own submodule path.
 
 ### How it reaches the server
 
@@ -330,9 +341,9 @@ after the revert: the revert itself goes in under the installed filter.
 - A push that edits `process.yml` or the script runs its own edited version, and GitHub reads the
   workflow from the pushed commit. Only the config is also judged by its earlier version. Both files
   are on the Paths list, so such an edit is Tier 2 by path, and a person reads that diff.
-- CI does not fetch the private submodule, so its code is unverified there: a listed path passes
-  only in CI, as the notice and `not fetched 1`. Its files are judged by hand, where it is checked
-  out and one not read fails.
+- CI does not fetch the private submodule, so its code and its rules file are unverified there: a
+  listed path passes only in CI, as the notice and `not fetched 1`. Its files are judged by hand,
+  where it is checked out and one not read fails.
 - Reviewers that depend on whether a change is visible (UX, trust) are not required: "visible" is not
   a path.
 - Deleting the workflow silences the check, and nothing inside it can detect that. The Paths list

@@ -2013,6 +2013,46 @@ Some later paragraph.
       assert.equal(floor(path, 'M'), 0, path);
     }
   });
+
+  // What limits a Claude session never floors below Tier 2 (W84): the sandbox switch and the deny
+  // list (settings), hook scripts, MCP servers, and the rules every session follows.
+  test('this repo: what limits a Claude session is on trust paths', () => {
+    const config = parseConfig(readFileSync(join(OPS, 'process-check.json'), 'utf8'));
+    const floor = (path, status) => floorOf([{ path, status }], config.matchers);
+    for (const path of [
+      '.claude/settings.json',
+      '.claude/settings.local.json',
+      '.claude/hooks/no-push.py',
+      '.claude/hooks/lib/guard.sh',
+      '.mcp.json',
+      // Markdown both, so `**/*.md` matches them: an entry naming one file beats tier0 (W66).
+      'CLAUDE.md',
+      // The rules file CLAUDE.md names, in the private submodule: judged where it is checked out.
+      'private/ops/claude-rules.md',
+    ]) {
+      for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
+    }
+    // A doc elsewhere stays Tier 0, in the private submodule too.
+    const docs = ['README.md', 'docs/setup.md', 'private/ops/notes.md', 'ops/claude-rules.md'];
+    for (const path of docs) assert.equal(floor(path, 'M'), 0, path);
+    // The hooks folder's readme is a doc: a folder entry loses to `**/*.md`.
+    assert.equal(floor('.claude/hooks/README.md', 'M'), 0);
+  });
+
+  test("this repo's config, by hand: a rules edit, at the root or in the submodule, fails", (t) => {
+    const template = JSON.parse(readFileSync(join(OPS, 'process-check.json'), 'utf8'));
+    const repo = makeRepo(t, { config: template });
+    repo.write('CLAUDE.md');
+    repo.commit(closed('add-rules'));
+    const root = repo.change('CLAUDE.md');
+    fails(repo.run(repo.boundary, 'HEAD'), `${short(root)} trust path: no Ship-Tier`);
+    const files = ['ops/claude-rules.md', 'ops/notes.md'];
+    const plugin = addSubmodule(repo, 'private', files, { name: 'private' });
+    const notes = plugin.change(({ put }) => put('ops/notes.md', 'changed\n'));
+    passes(repo.run(plugin.added, 'HEAD'), 'exempt 0 (gitlink), exempt 1 (tier 0)');
+    const rules = plugin.change(({ put }) => put('ops/claude-rules.md', 'changed\n'));
+    fails(repo.run(notes, 'HEAD'), `${short(rules)} trust path: no Ship-Tier`);
+  });
 });
 
 describe('the workflow and the gate agree', () => {

@@ -30,6 +30,8 @@ Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/bui
 - `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`,
   `ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`,
   `.github/workflows/`
+- What limits a Claude session: `.claude/settings*.json`, `.claude/hooks/`, `.mcp.json`,
+  `CLAUDE.md` and the rules file it names, `private/ops/claude-rules.md`
 
 ## Security paths
 
