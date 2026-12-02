@@ -27,6 +27,14 @@ reference tool's behavior), check, most important first:
 
 Evidence, for every claim you check:
 - `read: <url> "<quoted line>"`: you opened that page in this run and copied the line from it.
+- `read: <copy> (saved <date> from <url>) "<quoted line>"`: only for a page you could not read live,
+  from the owner's copy at `sources/<file>` in the private repo the profile's Paths name as "Owner's
+  source copies" (none: there are no copies), whose first line (a PDF's: in `<file>.source`) is
+  `saved <date> from <url>`, copied into the parentheses. It counts only once the owner's answer
+  says they saved it, and only while unchanged since the commit that added it (the main session
+  checks both); without that header, or anywhere else, it is `not read`. Never save or edit one
+  yourself. It confirms nothing after that date: a claim about a later year, version or current
+  behavior is an `ask`.
 - `not read: <reason>` (blocked, paywalled, not found). Not read means unverified: it never
   confirms or refutes anything, and you never fill it in from memory. A doubt you could not read a
   source for is an `ask` naming the source to read.
