@@ -29,9 +29,9 @@ Decide by the changed files: the files the spec will touch, or the chunk's
 `git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
 `git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
 from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`, and the
-same in each nested repo that is not a submodule (Saku's and the blueprint's `private/`) with
-`git -C <repo>`, from its id at the task's start (logged), prefixed `<repo>/`. The highest tier
-wins; log the file or trigger that decided it.
+same in each nested repo that is not a submodule (the blueprint's `private/`) with `git -C <repo>`,
+from its id at the task's start (logged), prefixed `<repo>/`. The highest tier wins; log the file
+or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
