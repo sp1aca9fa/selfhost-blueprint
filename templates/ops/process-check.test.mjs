@@ -2024,13 +2024,25 @@ Some later paragraph.
       '.claude/settings.local.json',
       '.claude/hooks/no-push.py',
       '.claude/hooks/lib/guard.sh',
+      // A symlinked hooks folder is one file at the folder's own path.
+      '.claude/hooks',
       '.mcp.json',
-      // Markdown both, so `**/*.md` matches them: an entry naming one file beats tier0 (W66).
+      // Markdown all, so `**/*.md` matches them: an entry naming one file beats tier0 (W66).
       'CLAUDE.md',
+      '.claude/CLAUDE.md',
       // The rules file CLAUDE.md names, in the private submodule: judged where it is checked out.
       'private/ops/claude-rules.md',
     ]) {
       for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
+    }
+    // A project's agent file of the same name replaces a shared reviewer: editing it changes the
+    // review itself. So each reviewer the config requires has its file named here.
+    const reviewers = new Set(Object.values(config.reviews).flat());
+    assert.ok(reviewers.size > 0, 'no reviewer in reviews');
+    for (const name of reviewers) {
+      for (const status of ['A', 'M', 'D']) {
+        assert.equal(floor(`.claude/agents/${name}.md`, status), 2, `${name} ${status}`);
+      }
     }
     // A doc elsewhere stays Tier 0, in the private submodule too.
     const docs = ['README.md', 'docs/setup.md', 'private/ops/notes.md', 'ops/claude-rules.md'];
