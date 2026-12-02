@@ -173,7 +173,7 @@ commit of the push" would let a reviewed task cover an unreviewed one pushed wit
 | No config at `after` | No workflow there either: pass. Workflow still there: fail. |
 | Merge commit | Not checked and counted; its parents are checked. Limit: conflict edits inside a merge are unseen. |
 | Submodule bump | Judged by the files it changed inside. In CI, listed in `notFetched` and not fetched: no trailers needed (`exempt (gitlink)`), any present are checked. A mixed commit is judged on its other files. |
-| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths; a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails. |
+| Tier 0 by path | No trailers needed: docs and tests, including tests on trust paths, except a file a `tier2` entry names exactly (deleting a gate's own test is never Tier 0); a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails. |
 | Owner commit | No automatic exemption. `Ship-Owner: <why>` passes with a notice and joins no task (a `Ship-`/`Doc-` line outside the trailer paragraph or a bad `Ship-From` still fails). Otherwise a red run, and the next session reviews the change. An absent attribution line is not the signal: if the harness ever stopped adding it, every commit would pass silently. |
 | Revert | No exemption: it is a change like any other. |
 | `before` is zeros | Checks boundary..after: the first push of a repo. No earlier config. |
@@ -297,13 +297,15 @@ filter only takes effect after an update:
 2. Only then push the workflow, script, tests and config, and add `.github/workflows/` and the
    `ops/process-check` files to the profile's Paths. Before this push, replay recent commits under
    the new config in a scratch clone: on a commit about 20 back, commit the config, cherry-pick the
-   commits after it (`git rev-list --reverse --no-merges`), then run the new script from there on
-   `<that config commit> HEAD`. What fails (an uppercase slug, trailers apart from the attribution)
-   is a habit to change before the first real runs go red on it, and from this push on a red run
-   holds the server's update; nothing is rewritten. The script's failure message points at
-   `docs/ci.md`, so the project needs a short one with a "Process check" section. The script and its
-   test stay byte-identical to the templates, so a project whose linter does not declare Node's
-   `process` and `console` for `.mjs` files adds that for these two files.
+   commits after it (a task's closing commit is empty, hence `--allow-empty`):
+   `git cherry-pick --allow-empty $(git rev-list --reverse --no-merges <that commit>..origin/main)`,
+   then run the new script from there on `<that config commit> HEAD`. What fails (an uppercase
+   slug, trailers apart from the attribution) is a habit to change before the first real runs go
+   red on it, and from this push on a red run holds the server's update; nothing is rewritten.
+   The script's failure message points at `docs/ci.md`, so the project needs a short one with a
+   "Process check" section. The script and its test stay byte-identical to the templates, so a
+   project whose linter does not declare Node's `process` and `console` for `.mjs` files adds that
+   for these two files.
 
 A project already running the check, or adding the gate later, takes it whole:
 - `ci-status.sh` and `update-server.sh` together, with `ci-status.test.mjs` and
