@@ -152,3 +152,37 @@ describe('undo', () => {
     assert.equal(existsSync(s.bak), false);
   });
 });
+
+// A Go project's own settings, as docs/sandbox.md ("Per project") gives them: nothing a session
+// writes may run outside one later, so Go's caches are the sessions' own and no toolchain is fetched.
+describe('a Go project\'s settings (docs/sandbox.md, "Per project")', () => {
+  const goSettings = () => {
+    const lines = DOC.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('- A Go project'));
+    const open = lines.findIndex((l, i) => at >= 0 && i > at && l.trim() === '```json');
+    const close = lines.findIndex((l, i) => open >= 0 && i > open && l.trim() === '```');
+    assert.ok(at >= 0 && open > at && close > open, 'the Go bullet has one JSON block');
+    return JSON.parse(lines.slice(open + 1, close).join('\n'));
+  };
+
+  it('sets GOTOOLCHAIN=local: a session builds with the owner\'s Go', () => {
+    assert.equal(goSettings().env.GOTOOLCHAIN, 'local');
+  });
+
+  it('puts the module and build caches in absolute folders of their own under ~/.cache', () => {
+    const { GOMODCACHE, GOCACHE } = goSettings().env;
+    for (const dir of [GOMODCACHE, GOCACHE]) {
+      assert.match(dir ?? '', /^\/[^~]*\/\.cache\/[^/]+\/[^/]+$/, String(dir));
+      // Not Go's defaults, which the owner's own Go uses outside a session.
+      assert.doesNotMatch(dir, /\/go\/|\/go-build$/, dir);
+    }
+    assert.notEqual(GOMODCACHE, GOCACHE);
+  });
+
+  it('adds only the module proxy and checksum database: no write, no excluded command', () => {
+    const go = goSettings();
+    assert.deepEqual(Object.keys(go).sort(), ['env', 'sandbox']);
+    assert.deepEqual(Object.keys(go.sandbox), ['network']);
+    assert.deepEqual(go.sandbox.network, { allowedDomains: ['proxy.golang.org', 'sum.golang.org'] });
+  });
+});
