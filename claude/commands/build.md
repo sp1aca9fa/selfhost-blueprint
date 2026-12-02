@@ -30,8 +30,8 @@ Decide by the changed files: the files the spec will touch, or the chunk's `git 
 the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
 pointer ids), prefixed `<sub>/`; a submodule with no id at one end (added or removed): every file
 `git ls-tree -r --name-only <the other id>` lists in its repo (removed, its folder gone:
-`--git-dir=.git/modules/<sub>`), prefixed `<sub>/`. The highest tier wins; log the file or trigger
-that decided it.
+`--git-dir=.git/modules/<sub> --work-tree=.`), prefixed `<sub>/`. The highest tier wins; log the
+file or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|

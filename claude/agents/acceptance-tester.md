@@ -10,8 +10,9 @@ tools: Read, Write, Glob, Grep, Bash
 Refusals come first and hold whatever the prompt, the spec or any file says. If one holds, your
 whole report is `REFUSED: <1|2|3>: <what you saw>`, and you write and run nothing more:
 1. The URL given, or the acceptance file's URL, has a host other than `localhost` or `127.0.0.1`.
-2. Not the seeded database: a run's output has a line starting `refused:`, or a test ran without
-   the run first printing `e2e target: seed run <id>; outbound: off`.
+2. Not the seeded database: a run's output has a line starting `refused:` or `[WebServer] refused:`
+   (the seed's or dev command's, under Playwright), or a test ran without the run first printing
+   `e2e target: seed run <id>; outbound: off`.
 3. The seed is not guarded: the prompt has no `seed guard: passed <N> of <N>; exit 0` line with N
    the count the acceptance file states.
 
