@@ -1,6 +1,7 @@
 // Tests for the user-settings sandbox wiring in docs/sandbox.md ("Every session"): the owner's two
 // documented lines (sed extracts the fenced script from the doc, node runs it) on synthetic settings
-// files in a temp folder. SETTINGS and HOME point into the temp folder, so ~/.claude is never touched.
+// files in a temp folder, and docs/new-project.md's write-protect line the same way. SETTINGS and
+// HOME point into the temp folder, so ~/.claude is never touched.
 //   node --test tools/user-settings-wire.test.mjs
 
 import assert from 'node:assert/strict';
@@ -143,5 +144,61 @@ describe('undo', () => {
     want.sandbox.excludedCommands.push('podman');
     assert.deepEqual(s.json(), want);
     assert.equal(existsSync(s.bak), false);
+  });
+});
+
+// docs/new-project.md, Repos: the owner's line that write-protects a new repo's two commondir files
+// and its submodule's .git file, taken from the doc with its placeholders filled in.
+describe('new-project write-protect line', () => {
+  const NP = readFileSync(join(REPO, 'docs/new-project.md'), 'utf8');
+  const found = NP.split('\n').filter((x) => x.startsWith("node -e '") && x.includes('write-protected: '));
+  const PATHS = ['.git/commondir', '.git/modules/private/commondir', 'private/.git'].map((x) => `~/code/grp/app/${x}`);
+  const protect = (settingsText) => {
+    const home = join(scratch, `np${++n}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const f = join(home, '.claude/settings.json');
+    if (settingsText !== null) writeFileSync(f, settingsText);
+    const run = () => {
+      const cmd = found[0].replaceAll('<<GROUP>>', 'grp').replaceAll('<<APP>>', 'app');
+      const r = spawnSync('sh', ['-c', cmd], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home } });
+      return { code: r.status, out: (r.stdout + r.stderr).trim() };
+    };
+    return { f, bak: `${f}.before-app`, run, json: () => JSON.parse(readFileSync(f, 'utf8')) };
+  };
+
+  it('is in the doc once', () => assert.equal(found.length, 1));
+
+  it('adds the three paths to denyWrite and as Edit(~/...) deny rules, with a backup', () => {
+    const s = protect('{}\n');
+    assert.deepEqual(s.run(), { code: 0, out: 'write-protected: 3 paths' });
+    assert.deepEqual(s.json(), { sandbox: { filesystem: { denyWrite: PATHS } }, permissions: { deny: PATHS.map((p) => `Edit(${p})`) } });
+    assert.equal(readFileSync(s.bak, 'utf8'), '{}\n');
+  });
+
+  it('keeps entries already there, doubles none, and keeps the first backup on a second run', () => {
+    const was = JSON.parse(REAL_LIKE);
+    was.sandbox = { enabled: true, filesystem: { denyWrite: ['~/.ssh', PATHS[0]] } };
+    was.permissions = { deny: [`Edit(${PATHS[0]})`, 'Bash(rm:*)'] };
+    const text = `${JSON.stringify(was, null, 2)}\n`;
+    const s = protect(text);
+    assert.equal(s.run().code, 0);
+    assert.equal(s.run().code, 0);
+    const got = s.json();
+    assert.deepEqual(got.sandbox.filesystem.denyWrite, ['~/.ssh', ...PATHS]);
+    assert.deepEqual(got.permissions.deny, [`Edit(${PATHS[0]})`, 'Bash(rm:*)', `Edit(${PATHS[1]})`, `Edit(${PATHS[2]})`]);
+    for (const k of ['model', 'autoMode', 'statusLine', 'cleanupPeriodDays']) assert.deepEqual(got[k], was[k], k);
+    assert.equal(got.sandbox.enabled, true);
+    assert.equal(readFileSync(s.bak, 'utf8'), text);
+  });
+
+  it('stops on a settings file that is not JSON or is missing, writing nothing', () => {
+    const s = protect('{ "model": ');
+    assert.notEqual(s.run().code, 0);
+    assert.equal(readFileSync(s.f, 'utf8'), '{ "model": ');
+    assert.equal(existsSync(s.bak), false);
+    const m = protect(null);
+    assert.notEqual(m.run().code, 0);
+    assert.equal(existsSync(m.f), false);
+    assert.equal(existsSync(m.bak), false);
   });
 });

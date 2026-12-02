@@ -96,10 +96,11 @@ What it refuses, and the allowance where one exists:
 Each repo's git folder (a submodule's too, `.git/modules/<name>`) holds a `commondir` with `.`: one a
 session planted could point git at its own config and hooks, run at the owner's next git command or
 prompt there, outside the sandbox. Two entries in the owner's settings keep each file:
-`sandbox.filesystem.denyWrite` stops shell commands, `Edit(<path>)` in `permissions.deny` the Edit
-and Write tools (they follow permissions, not the sandbox). A submodule's `.git` file, which names
-its git folder, gets the same two entries. The paths differ per machine, so the shared block lacks
-them; a new repo adds its own ([new-project.md](new-project.md), Repos).
+`sandbox.filesystem.denyWrite` stops shell commands, `Edit(~/<path>)` in `permissions.deny` the
+Edit and Write tools (they follow permissions, not the sandbox; a rule's `/home/...` is read from
+the settings file's folder). A submodule's `.git` file, which names its git folder, gets the same
+two entries. The paths differ per machine, so the shared block lacks them; a new repo adds its own
+([new-project.md](new-project.md), Repos).
 
 ## Baseline (`templates/.claude/settings.json`, committed)
 
