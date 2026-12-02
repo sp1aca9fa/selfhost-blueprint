@@ -19,8 +19,8 @@ Steps:
    its own (NaN, undefined, an error page, an empty value).
 3. Order: trust and security findings first, then bugs, then fixes.
 4. For each ask, pick the option you recommend and mark it `cosmetic` (agents may decide) or
-   `owner` (only what section 4 of `~/.claude/commands/build.md` gives the owner; the profile's
-   "Owner decides" counts as far as that section says).
+   `owner` (only what section 4 of `~/.claude/commands/build.md` gives the owner, its doubt rule on
+   1c, 3a, 4b and 5b included; the profile's "Owner decides" counts as far as that section says).
 5. Ideas: keep at most 3 worth the owner's time; say whether each fits the current stage.
 
 Output exactly:
