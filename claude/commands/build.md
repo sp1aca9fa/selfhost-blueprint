@@ -56,8 +56,10 @@ The shared setup (the blueprint, `B=$(readlink -f ~/.claude/commands)/../..`): a
 or a shared agent's text is trigger b, and so is a tools edit that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
-project's row. CHECKS for any blueprint edit: `node --test` on
-`$B/tools/*.test.mjs`, with `SHIP_MD=<draft>` while this file is a draft, and again once it lands.
+project's row. CHECKS for any blueprint edit: `node --test` on `$B/tools/*.test.mjs`,
+`$B/templates/ops/*.test.mjs` and `$B/templates/design/*.test.mjs` (globs unquoted, so zsh fails on a
+missing folder; a run of 0 tests is a failure), with `SHIP_MD=<draft>` while this file is a draft,
+and again once it lands.
 Owner items about the shared setup go only to `$B/private/global-actions.md`, never to a project's
 actions file.
 
