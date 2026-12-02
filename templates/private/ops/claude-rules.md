@@ -10,7 +10,11 @@ file). The generic rules are in the public `CLAUDE.md`; this file keeps only wha
   (`gh run list --workflow CI --branch main --limit 3`): a red run on a pushed commit is fixed first, since it
   holds back the server's update.
 - Separately, `gh run list --workflow Process --limit 3`: a red process run means review the open
-  task, and it has no effect on the server. No workflow of that name: the check is not added yet.
+  task, also first: the server's update waits until a newer push's process run is green. No
+  workflow of that name: the check is not added yet.
+- When `ops/process-check.json` lists a `notFetched` submodule that a prefixed `tier2` pattern
+  names: with it checked out, `node ops/process-check.mjs --audit --reviewed
+  private/ops/process-reviewed.txt`, open tasks reviewed first (`docs/ci.md`, "By hand").
 - The owner's setup, sources' quirks and to-dos: `private/ops/notes.md`.
 - The owner's checklist and open decisions: `private/ops/actions.md`, holding only what still needs
   the owner. Done steps, settled decisions and the work log: `private/ops/actions-done.md`.

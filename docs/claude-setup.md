@@ -138,16 +138,46 @@ with no file change) stays with the rule. A project whose rules name another han
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
 `"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
 
+### Brief first (one-week trial, I38)
+
+`/brief` (`claude/commands/brief.md`) has Claude write a short brief before acting on any request
+that is not a quick lookup: the goal, what the owner is really after, what done looks like, the
+limits, the files that matter and the route, meaning the agent or command that already holds the
+instructions ("challenge this" goes to the challenger with a brief written for it, "wrap up" to
+`/wrap`, a question is answered directly). The reply starts with two lines, "I read this as: ...;
+route: ...", so a misreading shows at once, and Claude asks first only when the answer is needed
+now; a slash command the owner typed is its own route, with no brief. A `UserPromptSubmit` hook in
+`~/.claude/settings.json` (the owner's step; Claude may not edit it) adds one fixed line to each
+prompt of an interactive terminal session (`CLAUDE_CODE_ENTRYPOINT` is `cli`; the VS Code extension,
+the desktop app and remote sessions set other values and get nothing), so no file runs: `case
+"$CLAUDE_CODE_ENTRYPOINT" in cli) printf "Unless this is a quick lookup or a slash command: write
+the brief and pick the route first (command /brief).\n";; esac`. A `claude -p` run, such as a
+project's data import, gets nothing. `/sharpen <prompt>` is separate and on demand: it returns a
+rewritten prompt (what a top professional would also do, assumptions marked) and does not run it.
+After a week, measure: did replies start with the brief, which misreadings it caught or let through,
+and the tokens (the hook line and the two lines on each request; the `/brief` body, about 650
+tokens, each time it loads; the two descriptions, about 80, in every session), and agents started
+that the owner did not ask for. Then keep, change or drop it. Wiring: `"UserPromptSubmit":
+[{"hooks": [{"type": "command", "command": "<the line above as a JSON string, each \" escaped>",
+"timeout": 5}]}]` beside `Stop` in `"hooks"`; the owner's add and remove one-liners are in the
+shared setup's I38 step. Dropping it removes the hook and deletes `claude/commands/brief.md`, whose
+description alone still says to use it first.
+
 ## The owner's files (private ops)
 
 The owner's single place for anything to do or decide about a project is its `actions.md`; Claude
 runs `build`, then reads it, at the start of every session (an answer in an item is marked only by a
 build) and updates it after every piece of work. The shared setup has its own file (below). A second
-session in the same repo works in its own git worktree (`git worktree add`), so the two never clash on
-git's own `index.lock`; the index commands that write (`build`, `new`, `done`, `split`) run one at a
-time through `actions/.lock` and wait up to a minute for it (`check` takes none). The lock is per
-folder, and a project keeps `private/` as a submodule, so each worktree has its own copy: `build`, `new`
-and `done` always run on the main checkout's actions file (its absolute path), never a worktree's copy.
+session in the same repo works in its own git worktree, one Claude Code made for that session
+(`claude --worktree <name>` at start, or its `EnterWorktree` tool when asked mid-session to work in a
+worktree) or for its agent (`isolation: worktree`), so the two never clash on git's own
+`index.lock`. The sandbox refuses a session's own `git worktree add` and keeps a worktree another
+session made read-only (`/build` section 5, Hand-off); whether a `claude --resume` in an older
+session's worktree may commit there is unverified. The index commands that write (`build`, `new`,
+`done`, `split`) run one at a time through `actions/.lock` and wait up to a minute for it (`check`
+takes none). The lock is per folder, and a project keeps `private/` as a submodule, so each
+worktree has its own copy: `build`, `new` and `done` always run on the main checkout's actions file
+(its absolute path), never a worktree's copy.
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
   app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item
@@ -233,8 +263,9 @@ and `done` always run on the main checkout's actions file (its absolute path), n
   (`/build` section 9).
 - `escapes.csv`: one line per bug a review let through, appended (never edited) by the task that
   fixes it (`/build` section 5, step 9), made at the first escape,
-  `date,found_by,task,stage,what,severe,page` (`found_by`: owner, user, or the slug of the task
-  that found it; `task`: the task that let it through, the run ledger's `escape_of`; `stage`: the
+  `date,found_by,task,fixed_by,stage,what,severe,page` (`found_by`: owner, user, or the slug of the
+  task that found it; `task`: the task that let it through, the run ledger's `escape_of`;
+  `fixed_by`: the slug of the task appending the line, the run ledger's `slug`; `stage`: the
   first that should have caught it: spec, builder, tests, code-review, ux, trust, acceptance,
   security, doc-review or unknown; `what`: one line, always quoted; `severe`: 1 or 0, as in the
   agent ledger; `page`: the page it shows on, or `none`).
@@ -296,7 +327,8 @@ An instruction alone does not show that it was followed, or that it works. These
 which changes what a reviewer looks for:
 
 - **Process check** ([ci.md](ci.md), "Process check"): commit trailers against the changed files, in
-  CI. It catches a forgotten review, not a false claim, and it never holds back a server.
+  CI. It catches a forgotten review, not a false claim; a red run holds the server's update until
+  a newer push's run is green.
 - **Owner steps** (`/build` section 6): a command step is run on a throwaway copy before it is
   written, and `code-reviewer-light` in `Mode: actions` reads the actions file for contradictions,
   wrong order and stale values. It runs once per task, only when items with commands changed, and
@@ -318,9 +350,9 @@ An edit to the loop or to a shared agent's text is Tier 3 trigger b when it chan
 gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
 criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit that
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
-Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`
-and `templates/design/*.test.mjs` (unquoted; 0 tests is a failure), with `SHIP_MD=<draft>` while
-the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
+Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`,
+`templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` (unquoted; 0 tests is a failure), with
+`SHIP_MD=<draft>` while the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
 could let more through gets a back-check on past tasks instead (`/build` section 2, step 7). The

@@ -25,10 +25,17 @@ report format from the project's `CLAUDE.md` and nothing else.
 
 ## 1. Tier
 
-Decide by the changed files: the files the spec will touch, or the chunk's `git diff --name-only
---no-renames <range>` (working tree: `HEAD`, plus `git ls-files --others --exclude-standard`) and
-the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
-pointer ids), prefixed `<sub>/`. The highest tier wins; log the file or trigger that decided it.
+Decide by the changed files: the files the spec will touch, or the chunk's
+`git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
+`git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
+from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`; a submodule
+with no id at one end (added or removed): every file `git ls-tree -r --name-only <the other id>`
+lists in its repo (removed, its folder gone:
+`--git-dir="$(git rev-parse --git-dir)/modules/<name>" --work-tree=.`, `<name>` its `.gitmodules`
+name in the parent at the other id), prefixed `<sub>/`; a listing that fails: Tier 3. The same in
+each nested repo that is not a submodule (the blueprint's `private/`) with `git -C <repo>`, from its
+id at the task's start (logged), prefixed `<repo>/`. The highest tier wins; log the file or trigger
+that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
@@ -76,10 +83,10 @@ that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
 project's row. CHECKS for any blueprint edit: `node --test` on `tools/*.test.mjs`,
-`templates/ops/*.test.mjs` and `templates/design/*.test.mjs` in the checkout that holds the edit,
-never on `$B` (the live base, at `main`: it would test `main`'s code, a silent pass) (globs
-unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure), with `SHIP_MD=<draft>`
-while this file is a draft, and again once it lands.
+`templates/ops/*.test.mjs`, `templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` in the
+checkout that holds the edit, never on `$B` (the live base, at `main`: it would test `main`'s code,
+a silent pass) (globs unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure),
+with `SHIP_MD=<draft>` while this file is a draft, and again once it lands.
 Owner items about the shared setup go only to `$B/private/global-actions.md`, never to a project's
 actions file.
 
@@ -341,7 +348,9 @@ Then:
      builder with the spec, the log and the findings instead.
 5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
-   names one; with an acceptance file, its E2E command and crawler gate.
+   names one; with an acceptance file, its E2E command (the crawler gate is one of its specs), run
+   only once `cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to
+   `$B/templates/e2e/`'s (a difference fails the gate: `e2e: launcher differs from the blueprint`).
 6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
    the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
    screenshot paths and one line per page on its purpose, nothing else. Each gets at most about 15
@@ -351,20 +360,20 @@ Then:
    `log.md` `ux:` (or `trust:`) `not sent <files>` and the not-tested list. Doc hunks at doc level 1-3
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
-   and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
-   seed guard test alone (as many passed as it counts, none skipped, else `acceptance: seed not
-   guarded`) and seed (failing: `acceptance: not run (seed)`), then its dev command in the
-   background until step 8, on a free port: a listener (`ss -ltnp 'sport = :<port>'`) is stopped if
-   it is this repo's dev command (cwd in the repo), else `acceptance: not run (port taken)` and an
-   open issue. The tester gets the spec and file paths, the URL, the run folder and three lines
-   copied, never typed: the guard test's result, `seed run:` and `<URL>/__e2e/target`'s answer (same
-   id), the last two redone with the port check at each restart. `REFUSED`: `acceptance: refused
-   <n>: <what>`, fixed in the project, never by changing the inputs. `NOT RUN`: one restart and one
-   retry, then `acceptance: not run (<why>)`; refused, not run or not guarded: all user tasks on the
-   not-tested list. Tier 2 and 3 add `security-reviewer` when a file in the built change (section
-   1's git form) is under the profile's Security paths (none: `security: no Security paths`). It
-   gets the range, the spec path, the CHECKS output, the profile's Security paths, entry points
-   (all; touched: its file changed) and Assets, those files and new handler files there. A touched
+   and the spec has user tasks (else `acceptance: no user tasks`). The main session first repeats
+   step 5's `cmp` (a difference: `acceptance: not run (launcher differs from the blueprint)`), then
+   runs that file's seed guard test alone; only when it exits 0 and prints `seed guard: passed <N>
+   of <N>` with N the count that file states does it copy that line, `; exit 0` added, into the
+   tester's prompt, never
+   typed (else `acceptance: seed not guarded`). It never seeds or starts the dev command itself
+   (each "Run one script" does, through the launcher). The tester gets the spec and file paths, the
+   URL, the run folder and that line. `REFUSED`: `acceptance: refused <n>: <what>`, fixed in the
+   project, never by changing the inputs. `NOT RUN`: one retry, then `acceptance: not run (<why>)`.
+   Refused, not run or not guarded: all user tasks on the not-tested list and an open issue. Tier 2
+   and 3 add `security-reviewer` when a file in the built change (section 1's git form) is under
+   the profile's Security paths (none: `security: no Security paths`). It gets the range, the spec
+   path, the CHECKS output, the profile's Security paths, entry points (all; touched: its file
+   changed) and Assets, those files and new handler files there. A touched
    one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
    and the report's open issues name each left and each `not listed:` (to add to the profile). A
    review stopped by a limit (below) counts only once its resumed or fresh run returns a full
@@ -375,19 +384,22 @@ Then:
    `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
-   wrong; owner choices to the actions file. Triage's `owner` marks and a builder's "Decisions for
-   the owner" are hints: each is sorted by section 4 first, those re-sorted as Claude's logged as
-   decided; every builder `Assumptions:` and triage `ASSUMED:` line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
+   wrong; owner choices to the actions file. Triage's `owner` and `cosmetic` marks and a builder's
+   "Decisions for the owner" and `dependency:` lines are hints: each is sorted by section 4 first,
+   those re-sorted as Claude's logged as decided; every builder `Assumptions:` and triage `ASSUMED:`
+   line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
    fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
    Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
-   and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script",
-   after a fix with the dev command restarted); one that then passes goes to triage as intermittent
+   and the not-tested list. Each `failed` script is rerun once (every rerun by "Run one script");
+   one that then passes goes to triage as intermittent
    with both outputs (accepted if caused in the app, rejected if in the script), kept in the run
    folder until fixed. An expected value changes only once a wrong spec is fixed. Before step 8
-   passing scripts move to the E2E folder and the E2E command runs once (a failure: handled like a
-   failed script of this task); the moved scripts and any logic fix an acceptance finding led to go
+   passing scripts move to the E2E folder and, after step 5's `cmp` again, the E2E command runs once
+   (its `--expect` glob covers the moved files), counting only with `e2e verdict: ok` (else: handled
+   like a failed script of this task);
+   the moved scripts and any logic fix an acceptance finding led to go
    to a code reviewer (`code-reviewer` in a re-review, else `code-reviewer-light`): does each assert
    its task's values from the spec or fixture facts? In class B only:
    - No real impact: a finding the main session checked against the data, with no affected row and
@@ -423,36 +435,42 @@ Then:
    `.env` files, keys and real data (unreadable or a hit: it pushes nothing and says why). It opens
    no pull request, writes no `Ship-Reviews:` and names the commit id it pushed in its report. Such
    a branch is never merged on GitHub (the server and `~/.claude` follow `main`): it reaches `main`
-   only through a local session that runs this loop on the tip the cloud task's report names (`git
-   rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
+   only through a local session that runs this loop on the tip the cloud task's report names
+   (`git rev-parse origin/claude/<x>` must match it; else the owner fetches, an owner step while the
    remote is ssh) at its tier and commits it, then the owner's push. It is read on GitHub, by
    `git diff main...origin/claude/<x>` from the main checkout, or in a separate clone or worktree
    in which no Claude session starts while its `.claude/`, `.mcp.json`, or any `CLAUDE.md` or
    `CLAUDE.local.md` differs from `main` (a session there runs that branch's settings, sandbox,
    hooks and MCP servers); never checked out in the main checkout (in the blueprint that makes it
    live). Each commit of a Tier 1-3 task ends
-   with `Ship-Task: <slug>` (public once pushed: no private names) and `Ship-Tier: <n>`, in one
-   paragraph with the attribution. Each task's last commit before a planned push adds
-   `Ship-Reviews:` the reviewers that ran (Tier 3: `code-reviewer, triage`); with nothing left to
-   fix, an `--allow-empty` commit carries it. A Tier 0 change on a code path (comment only, a
-   rename) carries the first two plus `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
+   with `Ship-Task: <slug>` (lowercase, digits and hyphens; public once pushed: no private names)
+   and `Ship-Tier: <n>`, in one paragraph with the attribution, every line of it a trailer. Each
+   task's last commit before a planned push adds `Ship-Reviews:` the reviewers that ran (Tier 3:
+   `code-reviewer, triage`); with nothing left to fix, an `--allow-empty` commit carries it. A
+   Tier 0 change on a code path (comment only, a rename) carries the first two plus
+   `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
    1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
    where `Ship-Reviews:` goes. A Tier 1-3 or doc-only task's commits add `Ship-From:` there, public:
-   the trigger's item id (`C41`), `request YYYY-MM-DD` or `escape <slug>`; a trigger with no id
-   takes its parent's (the item it splits, the task that left the to-do); with none, no `Ship-From`,
-   and the record's Why says where it came from. After each commit of such a task
+   the trigger's item, to-do or backlog id (`C41`, `BL12`), `global <id>` for an item of the
+   blueprint's global index (`global A39`: the project's own `A39` is another item),
+   `request YYYY-MM-DD` or `escape <slug>`; the owner's words that answer or split an item take
+   its id; a row with no id: no `Ship-From`, and the record's Why says where it came from. After
+   each commit of such a task
    `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
    --format='%(trailers:only,unfold)' | grep -cE
    '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
-   count, `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug, and
+   count (a `Ship-` line in a paragraph apart from the attribution is not read),
+   `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug (matching `^[a-z0-9-]+$`),
+   and
    `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
-   `^([A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing only with
-   no id above); else amend. When `ops/process-check.json` exists, run
+   `^((global )?[A-Z]{1,2}-?[0-9]+|request [0-9]{4}-[0-9]{2}-[0-9]{2}|escape [a-z0-9-]+)$` (nothing
+   only with no id above); else amend. When `ops/process-check.json` exists, run
    `node ops/process-check.mjs origin/main` at the task's end, so CI is only the backstop (rules:
    the blueprint's `docs/ci.md`).
-9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit the task started from,
-   chunks, gate results, finding counts, decisions, and each agent started with its id and state:
-   running, done, stopped by limit, resumed or replaced). One row per reviewer run in the agent
+9. Log: `.agent-runs/<date>-<slug>/log.md` (tier and why, the parent commit (and each nested
+   repo's) the task started from, chunks, gate results, finding counts, decisions, and each agent
+   started with its id and state: running, done, stopped by limit, resumed or replaced). One row
+   per reviewer run in the agent
    ledger and one per task in the run ledger, by each file's header row. `model`, `effort`: what the
    agent was started with. `builder_model`, `builder_effort`: the builder that finished the task,
    blank if none ran. `severe`: accepted findings that would have cost days of wrong values or
@@ -460,8 +478,9 @@ Then:
    added. `escape_of`: when the task fixes a bug an earlier review let through, that task's slug,
    whoever found the bug, the owner included; such a task's spec first asks for a test reproducing
    the bug (E2E or a smoke check, else a unit test), run and seen failing before the fix (its output
-   in `log.md`), keeps it, and appends a line per bug to `escapes.csv` in the ledger folder
-   (append-only; columns and stages: the blueprint's `docs/claude-setup.md`). `acceptance-tester`
+   in `log.md`), keeps it, and appends a line per bug to `escapes.csv` in the ledger folder, its own
+   slug as `fixed_by`, skipping a bug whose `fixed_by` and `what` are already there (append-only;
+   columns and stages: the blueprint's `docs/claude-setup.md`). `acceptance-tester`
    rows: `findings` failed and unclear lines, `accepted` confirmed failures and real spec or app
    gaps, `rejected` the rest, `severe` also each accepted failure on a page with numbers, money or
    risk, `fix_caused` 0. `security-reviewer`: `severe` its accepted `critical` and `high` findings.
@@ -541,6 +560,25 @@ that is not a submodule and that the spec or hand-off names (the blueprint's `pr
 fresh one (above); for a builder, the files the spec lets it edit are checked for partial edits
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
+A task kept in a worktree goes on in one Claude Code made for this session or its agent
+(`isolation: worktree`), since the sandbox keeps a worktree another session made read-only. Before
+anything, the session saves the old worktree's uncommitted work from its own worktree's root, both
+logged:
+`git -C <old> diff-index -p --binary HEAD > .agent-runs/<run>/carry/tracked.patch` and
+`git -C <old> ls-files -z --others --exclude-standard | tar -C <old> --null -T - -cf .agent-runs/<run>/carry/untracked.tar`.
+It stops and logs, carrying nothing by hand, when
+`git -C <old> submodule --quiet foreach --recursive git status --porcelain` lists anything, when
+`tracked.patch` holds a `Subproject commit` line (`git apply` drops a moved submodule silently),
+when an untracked entry ends in `/` (a nested repo), or when an untracked symlink's target leaves
+the repo. Otherwise it resets a worktree that is not `<old>` to the task's newest branch, only with
+`test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`
+(a linked worktree, clean; plain `--git-dir` and `--git-common-dir` differ in form in the main
+checkout, so both say `--path-format=absolute`), then applies the work from that worktree's root:
+`git apply --allow-empty .agent-runs/<run>/carry/tracked.patch` and
+`tar -xf .agent-runs/<run>/carry/untracked.tar`, logged; no plain `cp`. For an agent, the session
+first does this in its own worktree and commits the carried work there (its branch is then the
+task's newest), and the agent's brief gives that same line as the agent's first command. The
+hand-off names the task's newest branch and the worktree holding it.
 
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
@@ -620,7 +658,10 @@ owner stops are read from the run ledger directly. Triggers:
   their own: Claude decides whether to keep it, logged (section 4); a proposal to drop `acceptance-tester` gives the E2E tests it added.
 - Any escape in trust territory: propose going heavier there (model, effort, or a checklist item).
 - `escapes.csv` since the last review: 2 or more in one `stage`: propose a change there; append any
-  run-ledger `escape_of` missing there. List projects with no Security paths or acceptance file.
+  run-ledger `escape_of` missing there (a row's `slug` and `escape_of` against a line's `fixed_by`
+  and `task`). List projects with no Security paths or acceptance file. Of a project's last 5 tasks
+  whose `log.md` has an `acceptance:` line other than `none` or `no user tasks`, 2 or more refused,
+  not run or not guarded: a fix task for its acceptance setup.
 - More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
   trust-territory paths.
 - Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.

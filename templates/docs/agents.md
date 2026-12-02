@@ -27,7 +27,14 @@ scripts>.
 Paths (a changed file here makes the change Tier 2; Tier 3 triggers are in `/build`):
 - <`packages/core/`, `packages/db/`, ...>
 - <single files: `ops/update-server.sh`, ...>
-- `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`, `.github/workflows/`
+- `ops/ci-status.sh`, `ops/process-check.mjs`, `ops/process-check.json`,
+  `ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`,
+  `.github/workflows/`
+- What limits a Claude session: `.claude/settings*.json`, `.claude/hooks/`, `.claude/hooks`,
+  `.mcp.json`, `CLAUDE.md`, `.claude/CLAUDE.md`, the rules file they name,
+  `private/ops/claude-rules.md`, and the agent file of each reviewer `reviews` names,
+  `.claude/agents/code-reviewer-light.md`, `.claude/agents/code-reviewer.md`,
+  `.claude/agents/triage.md`
 
 ## Security paths
 
@@ -155,8 +162,7 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 - Build records: `private/builds/<date>-<slug>.md` (one per task; format: the blueprint's
   `docs/claude-setup.md`, "The owner's files").
 - Acceptance: `docs/acceptance.md` (the acceptance tester's setup; template: the blueprint's
-  `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed (and
-  while that template says Not ready).
+  `templates/docs/acceptance.md`), or `none yet` until the app has pages and a guarded seed.
 - Owner's source copies: <`sources/` in the private repo (for example `collectors/sources/`;
   saved and committed only by the owner, `/build` section 9, Sources), or none>.
 

@@ -6,7 +6,7 @@ if [ -n "$R" ] && [ ! -e "$R/.box-test-root" ]; then
   exit 1
 fi
 CONF="$R/etc/selfhost-box/box.conf" STATE="$R/var/lib/selfhost-box" RUN="$R/run/selfhost-box" GRUBDIR="$R/boot/grub"
-TRIAL="$STATE/trial" BAD="$STATE/kernels-bad" OUTBOX="$STATE/alerts-pending"
+TRIAL="$STATE/trial" BAD="$STATE/kernels-bad" OUTBOX="$STATE/alerts-pending" KEPT="$STATE/kept-reboot" KEPTMSG="$STATE/kept-reboot-alert"
 LOCKS=("$R/var/lib/dpkg/lock-frontend" "$R/var/lib/dpkg/lock" "$R/var/lib/apt/lists/lock"
   "$R/var/cache/apt/archives/lock" "$RUN/backup-pull.lock")
 DRY=0 WHY=""
@@ -145,20 +145,48 @@ entry_id() {
 
 # A trial is armed only when GRUB falls back by itself (Q3; review findings 2 and 12): grub.cfg boots
 # saved_entry and no entry saves itself as default, GRUB can write grubenv (ext2/4 or FAT, no LVM,
-# RAID or crypto under it), the committed kernel is known, Tailscale runs (boot-check needs it), a
-# hardware watchdog is active and the entry has panic=10. Prints the first reason kernel $1 cannot be tried.
-trial_blocker() {
-  local cfg="$GRUBDIR/grub.cfg" wd="$R/sys/class/watchdog/watchdog0" fs abs line wid
+# RAID or crypto under it), the committed kernel is known and kernel $1 has one entry, with panic=10
+# (grub_blocker: GRUB's part, G36: a block here never reboots); Tailscale runs (boot-check needs it)
+# and a hardware watchdog is active (box_blocker). Each prints its first reason; trial_blocker both.
+grub_blocker() {
+  local cfg="$GRUBDIR/grub.cfg" fs abs line
   grep -qF 'set default="${saved_entry}"' "$cfg" || { echo "grub.cfg does not boot saved_entry (GRUB_DEFAULT is not saved)"; return 0; }
   ! grep -qE '^[[:space:]]*savedefault' "$cfg" || { echo "grub.cfg saves every booted entry (GRUB_SAVEDEFAULT=true)"; return 0; }
   fs="$(grub-probe --target=fs "$GRUBDIR")" && abs="$(grub-probe --target=abstraction "$GRUBDIR")" || { echo "grub-probe failed on $GRUBDIR"; return 0; }
   [[ "$fs" =~ ^(ext2|fat)$ ]] && [ -z "$abs" ] || { echo "GRUB cannot write grubenv on $fs${abs:+ over $abs}"; return 0; }
   [ -n "$COMMITTED" ] || { echo "GRUB's saved_entry is not exactly one installed kernel (on a good kernel: sudo boot-check --commit-running)"; return 0; }
-  grep -qE '"BackendState": *"Running"' <<<"$(tailscale status --json)" || { echo "Tailscale is not running, so boot-check could not judge"; return 0; }
-  wid="$(cat "$wd/identity" 2>/dev/null || true)"
-  [ "$(cat "$wd/state" 2>/dev/null)" = active ] && [ -n "$wid" ] && [[ "$wid" != *[Ss]oftware* ]] ||
-    { echo "no active hardware watchdog (watchdog0: ${wid:-none})"; return 0; }
   entry_id "$1" >/dev/null || { echo "no single GRUB entry for kernel $1"; return 0; }
   line="$(awk -v id="'gnulinux-$1-advanced-" '$1 == "menuentry" && index($0, id) { on = 1 } on && $1 == "linux" { print; exit }' "$cfg")"
   [[ "$line" =~ [[:space:]]panic=10([[:space:]]|$) ]] || echo "the GRUB entry for kernel $1 has no panic=10"
+}
+box_blocker() {
+  local wd="$R/sys/class/watchdog/watchdog0" wid
+  grep -qE '"BackendState": *"Running"' <<<"$(tailscale status --json)" || { echo "Tailscale is not running, so boot-check could not judge"; return 0; }
+  wid="$(cat "$wd/identity" 2>/dev/null || true)"
+  [ "$(cat "$wd/state" 2>/dev/null)" = active ] && [ -n "$wid" ] && [[ "$wid" != *[Ss]oftware* ]] ||
+    echo "no active hardware watchdog (watchdog0: ${wid:-none})"
+}
+trial_blocker() { local w; w="$(grub_blocker "$1")"; [ -n "$w" ] || w="$(box_blocker)"; [ -z "$w" ] || echo "$w"; }
+
+# G36 (Claude's call under G46, 2026-12-02): when a new kernel cannot be tried, a reboot into the kept
+# kernel lets library fixes in. The kept kernel is the one running now, not marked bad and GRUB's saved
+# default (COMMITTED); GRUB boots it next: grub.cfg boots saved_entry and no one-shot next_entry is set.
+# At most one such reboot a day: $KEPT holds "<date> <boot id>" from the hook (this boot's id: that
+# reboot never came). An unreadable mark counts as done on the day it was written (its file time; an
+# unknown time counts as today), never later (triage-1 fix 3). Prints the first reason there is none.
+kept_blocker() {
+  local ne d="" b="" m
+  ! is_bad "$RUNNING" || { echo "the running kernel $RUNNING is marked bad"; return 0; }
+  [ -n "$COMMITTED" ] && [ "$COMMITTED" = "$RUNNING" ] || { echo "GRUB's default is not the running kernel $RUNNING"; return 0; }
+  grep -qF 'set default="${saved_entry}"' "$GRUBDIR/grub.cfg" || { echo "grub.cfg does not boot saved_entry"; return 0; }
+  ne="$(next_entry)" || { echo "cannot read grubenv"; return 0; }
+  [ -z "$ne" ] || { echo "GRUB's one-shot next_entry is set ($ne)"; return 0; }
+  [ -e "$KEPT" ] || return 0
+  read -r d b <"$KEPT" 2>/dev/null || true
+  if [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    [ "$d" != "$(date +%F)" ] || [ "$b" = "$(boot_id)" ] || echo "the box already rebooted into the kept kernel today"
+  else
+    m="$(stat -c %Y "$KEPT" 2>/dev/null || true)"
+    [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -lt "$(date -d "$(date +%F)" +%s)" ] || echo "$KEPT is unreadable and was written today"
+  fi
 }
