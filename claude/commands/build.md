@@ -30,8 +30,9 @@ Decide by the changed files: the files the spec will touch, or the chunk's `git 
 the same in each submodule with `git -C <sub>`, from the id in the parent's `HEAD` (a range: its two
 pointer ids), prefixed `<sub>/`; a submodule with no id at one end (added or removed): every file
 `git ls-tree -r --name-only <the other id>` lists in its repo (removed, its folder gone:
-`--git-dir=.git/modules/<sub> --work-tree=.`), prefixed `<sub>/`. The highest tier wins; log the
-file or trigger that decided it.
+`--git-dir="$(git rev-parse --git-dir)/modules/<name>" --work-tree=.`, `<name>` its `.gitmodules`
+name in the parent at that end), prefixed `<sub>/`; a listing that fails: Tier 3. The highest tier
+wins; log the file or trigger that decided it.
 
 | Tier | What | Examples | Handling |
 |---|---|---|---|
@@ -339,7 +340,7 @@ Then:
      builder with the spec, the log and the findings instead.
 5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
-   names one; with an acceptance file, its E2E command and crawler gate.
+   names one; with an acceptance file, its E2E command (the crawler gate is one of its specs).
 6. Review: the tier's reviewers in one message (parallel). Code reviewers get the commit range (or
    the working tree), the spec path and the CHECKS output. UX and trust reviewers get only
    screenshot paths and one line per page on its purpose, nothing else. Each gets at most about 15
@@ -349,8 +350,10 @@ Then:
    `log.md` `ux:` (or `trust:`) `not sent <files>` and the not-tested list. Doc hunks at doc level 1-3
    add their doc reviewers to this message, with one triage for all (section 9). Visible changes add
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
-   and the spec has user tasks (else `acceptance: no user tasks`). The main session runs that file's
-   seed guard test alone; only when it exits 0 and prints `seed guard: passed <N> of <N>` with N the
+   and the spec has user tasks (else `acceptance: no user tasks`). The main session first `cmp`s
+   the project's `e2e/launch.mjs` and `e2e/verdict.mjs` against `$B/templates/e2e/` (a difference:
+   `acceptance: not run (launcher differs from the blueprint)`), then runs that file's seed guard
+   test alone; only when it exits 0 and prints `seed guard: passed <N> of <N>` with N the
    count that file states does it copy that line, `; exit 0` added, into the tester's prompt, never
    typed (else `acceptance: seed not guarded`). It never seeds or starts the dev command itself
    (each "Run one script" does, through the launcher). The tester gets the spec and file paths, the
@@ -382,8 +385,9 @@ Then:
    one that then passes goes to triage as intermittent
    with both outputs (accepted if caused in the app, rejected if in the script), kept in the run
    folder until fixed. An expected value changes only once a wrong spec is fixed. Before step 8
-   passing scripts move to the E2E folder and the E2E command runs once with `--expect` the moved
-   files, counting only with `e2e verdict: ok` (else: handled like a failed script of this task);
+   passing scripts move to the E2E folder and the E2E command runs once (its `--expect` glob covers
+   the moved files), counting only with `e2e verdict: ok` (else: handled like a failed script of
+   this task);
    the moved scripts and any logic fix an acceptance finding led to go
    to a code reviewer (`code-reviewer` in a re-review, else `code-reviewer-light`): does each assert
    its task's values from the spec or fixture facts? In class B only:

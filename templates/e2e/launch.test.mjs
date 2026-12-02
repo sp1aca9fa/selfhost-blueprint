@@ -1,6 +1,8 @@
 // Tests of the e2e launcher: node --test templates/e2e/launch.test.mjs. Each test copies launch.mjs
 // and verdict.mjs into a temp tree and runs them through a small harness that passes its own
-// network probe (so the result does not depend on where the tests run); no network, no browser.
+// sandbox check (so the result does not depend on where the tests run: a CI runner is no sandbox);
+// L11c tests that check with injected inputs, L11d through the real entry point. No network, no
+// browser.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -28,6 +30,7 @@ const EXAMPLE = [
   '# SMTP_URL=smtp://mail.example.com',
   'APP_STATE_DIR=',
   'APP_BASE_URL=http://localhost:3000',
+  'APP_E2E=',
   '',
 ].join('\n');
 const ENV = [
@@ -39,7 +42,7 @@ const ENV = [
   'APP_BASE_URL="http://localhost:3100"',
   '',
 ].join('\n');
-// The harness: the launcher's run() with a probe the test sets (HARNESS_NET=1: the network
+// The harness: the launcher's run() with a sandbox check the test sets (HARNESS_NET=1: the network
 // answers), and with HARNESS_SECOND set, a second launcher started while the verdict is judged.
 const HARNESS = `import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -54,7 +57,10 @@ const judge = (...args) => {
   }
   return verdict(...args);
 };
-process.exitCode = await run(process.argv.slice(2), { probe: async () => process.env.HARNESS_NET === '1', judge });
+process.exitCode = await run(process.argv.slice(2), {
+  sandbox: async () => (process.env.HARNESS_NET === '1' ? 'network reachable (run inside the sandbox)' : null),
+  judge,
+});
 `;
 
 function tree(t, { env = ENV, example = EXAMPLE } = {}) {
@@ -161,6 +167,18 @@ test('L4: non-local URLs, file: values and path names outside .e2e/ are refused'
   }
 });
 
+test('L4c: a secret-like name holds only a test value (empty, e2e-..., true, false, digits) or a checked path or URL', (t) => {
+  for (const [line, name] of [['APP_API_KEY=sk_live_abc', 'APP_API_KEY'], ['stripe_webhook_secret=whsec_x', 'stripe_webhook_secret'], ['APP_PASSWORD="hunter2"', 'APP_PASSWORD']]) {
+    const r = launch(tree(t, { env: `${ENV}${line}\n` }), ['--', 'true']);
+    assert.equal(r.err, `refused: ${name} holds a value that may be a real secret (use an e2e- test value)\n`, line);
+    assert.equal(r.status, 3, line);
+  }
+  for (const ok of ['APP_API_KEY=e2e-key', 'AUTH_TRUST_HOST=true', 'APP_AUTH_OFF=false', 'APP_TOKEN_TTL=3600', 'NEXTAUTH_URL=http://localhost:3100', 'APP_KEY_PATH=.e2e/k', 'APP_SECRET_DB=file:.e2e/s.db', 'APP_TOKEN=']) {
+    const c = launch(tree(t, { env: `${ENV}${ok}\n` }), ['--check']);
+    assert.equal(c.status, 0, `${ok}: ${c.err}`);
+  }
+});
+
 test('L4b: a path under .e2e/ through a link out of it, or a dangling link, is refused', (t) => {
   const out = outside(t);
   const root = tree(t);
@@ -182,7 +200,8 @@ test('L5: NODE_ENV=production, names the launcher sets, no <APP>_E2E=1, bad line
     [`${ENV}PATH=/x\n`, 'refused: e2e/e2e.env sets PATH, which the launcher sets'],
     [`${ENV}E2E_BLANKED=\n`, 'refused: e2e/e2e.env sets E2E_BLANKED, which the launcher sets'],
     [`${ENV}PLAYWRIGHT_JSON_OUTPUT_NAME=r.json\n`, 'refused: e2e/e2e.env sets PLAYWRIGHT_JSON_OUTPUT_NAME, which the launcher sets'],
-    [ENV.replace('APP_E2E=1', 'APP_E2E=0'), 'refused: e2e/e2e.env sets no <APP>_E2E=1'],
+    [ENV.replace('APP_E2E=1', 'APP_E2E=0'), 'refused: e2e/e2e.env sets APP_E2E=0 (every *_E2E name is 1)'],
+    [ENV.replace('APP_E2E=1\n', ''), 'refused: e2e/e2e.env lacks APP_E2E (named in env.example)'],
     [`${ENV}not a line\n`, 'refused: e2e/e2e.env line 7 is not NAME=value'],
     [`${ENV}SMTP_URL=\n`, 'refused: e2e/e2e.env sets SMTP_URL twice'],
   ];
@@ -193,6 +212,15 @@ test('L5: NODE_ENV=production, names the launcher sets, no <APP>_E2E=1, bad line
     assert.equal(r.status, 3, want);
   }
   assert.equal(launch(tree(t, { env: `${ENV}NODE_ENV=test\n` }), ['--check']).status, 0);
+  // Every *_E2E name is 1 and named in env.example: a stale or empty second flag is refused.
+  const stale = tree(t, { env: `${ENV}WEB_E2E=\n`, example: `${EXAMPLE}WEB_E2E=\n` });
+  assert.equal(launch(stale, ['--check']).err, 'refused: e2e/e2e.env sets WEB_E2E= (every *_E2E name is 1)\n');
+  const unnamed = tree(t, { example: EXAMPLE.replace('APP_E2E=\n', '') });
+  const u = launch(unnamed, ['--', 'true']);
+  assert.equal(u.err, 'refused: APP_E2E is not named in env.example\n');
+  assert.equal(u.status, 3);
+  const none = tree(t, { env: ENV.replace('APP_E2E=1\n', ''), example: EXAMPLE.replace('APP_E2E=\n', '') });
+  assert.equal(launch(none, ['--check']).err, 'refused: e2e/e2e.env sets no <APP>_E2E=1\n');
 });
 
 test('L6: empty values reach the child as empty strings; E2E_BLANKED and E2E_SET name them', (t) => {
@@ -270,7 +298,7 @@ test('L8: a held lock gives not run (exit 4); the lock lives while launcher or c
 
 const REPORT = (root, tests) =>
   JSON.stringify({
-    config: { rootDir: root },
+    config: { rootDir: root, forbidOnly: true },
     suites: [{ title: 'a.spec.ts', file: 'a.spec.ts', specs: tests.map((status, i) => ({
       title: `t${i}`, file: 'a.spec.ts',
       tests: [{ expectedStatus: status === 'skipped' ? 'skipped' : 'passed', status, annotations: [], results: [{ status: status === 'expected' ? 'passed' : 'skipped' }] }],
@@ -352,6 +380,24 @@ test('L11: the network answering is refused before anything is written or starte
   assert.equal(launch(root, ['--check'], { HARNESS_NET: '1' }).status, 0, '--check makes no network probe');
 });
 
+test('L11c: outsideSandbox: SANDBOX_RUNTIME=1, every interface address internal, the network silent', async () => {
+  const { outsideSandbox } = await import('./launch.mjs');
+  const good = { env: { SANDBOX_RUNTIME: '1' }, interfaces: { lo: [{ address: '127.0.0.1', internal: true }] }, probe: async () => false };
+  assert.equal(await outsideSandbox(good), null);
+  assert.equal(await outsideSandbox({ ...good, env: {} }), 'not in the sandbox (SANDBOX_RUNTIME is not 1)');
+  const eth0 = { ...good.interfaces, eth0: [{ address: '10.0.0.2', internal: false }] };
+  assert.equal(await outsideSandbox({ ...good, interfaces: eth0 }), 'network interface eth0 (run inside the sandbox)');
+  assert.equal(await outsideSandbox({ ...good, probe: async () => true }), 'network reachable (run inside the sandbox)');
+});
+
+test('L11d: the real entry point without SANDBOX_RUNTIME is refused before anything is written', (t) => {
+  const root = tree(t);
+  const r = spawnSync(NODE, [join(root, 'e2e', 'launch.mjs'), '--', 'true'], { cwd: root, env: baseEnv(), encoding: 'utf8' });
+  assert.equal(r.stderr, 'refused: not in the sandbox (SANDBOX_RUNTIME is not 1)\n');
+  assert.equal(r.status, 3);
+  assert.ok(!existsSync(join(root, '.e2e')));
+});
+
 test('L11b: networkReachable says yes for a listening port and no for a closed one', async () => {
   const { networkReachable } = await import('./launch.mjs');
   const server = createServer().listen(0, '127.0.0.1');
@@ -363,6 +409,23 @@ test('L11b: networkReachable says yes for a listening port and no for a closed o
   const t0 = Date.now();
   assert.equal(await networkReachable([['127.0.0.1', port]], 2000), false);
   assert.ok(Date.now() - t0 < 2500);
+});
+
+test('L12: with --expect, a command holding a filter flag is not run (exit 4), nothing started or written', (t) => {
+  const root = tree(t);
+  const started = join(root, 'started');
+  const child = [NODE, '-e', `require('fs').writeFileSync(${JSON.stringify(started)}, '')`, '--'];
+  const flags = ['-g', '-gx', '-g=x', '--grep', '--grep=x', '--grep-invert', '--grep-invert=x', '--last-failed', '--only-changed', '--only-changed=main', '--shard', '--shard=1/2'];
+  for (const flag of flags) {
+    const want = flag.startsWith('-g') ? '-g' : flag.split('=')[0];
+    const r = launch(root, ['--expect', 'a.spec.ts', '--', ...child, flag, 'x']);
+    assert.equal(r.err, `not run: ${want} filters tests (the verdict needs whole files)\n`, flag);
+    assert.equal(r.status, 4, flag);
+  }
+  assert.ok(!existsSync(started), 'a filtered command started');
+  assert.ok(!existsSync(join(root, '.e2e')), '.e2e was created');
+  assert.equal(launch(root, ['--', ...child, '--grep', 'x']).status, 0, 'without --expect the command runs as given');
+  assert.ok(existsSync(started));
 });
 
 test('--check: exit 0 with the names counted; usage errors and an unknown command', (t) => {

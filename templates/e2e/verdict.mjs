@@ -9,7 +9,8 @@
 // flaky. Anything else is `e2e verdict: FAIL <why>`, exit 1: no expected files; a missing, empty or
 // unreadable report; a shape this script does not know; top-level errors (global setup, webServer);
 // no tests; an expected file absent (`FAIL not run: <file>`); a runner exit other than 0 (from the
-// launcher). An unknown shape never reads as ok.
+// launcher); a config without `forbidOnly: true` (a `test.only` drops the other tests from the
+// report, so a failing test would leave no trace). An unknown shape never reads as ok.
 import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +64,7 @@ export function verdict(text, expected, { cwd = process.cwd(), runnerExit, repor
   }
   const rootDir = report?.config?.rootDir;
   if (typeof rootDir !== 'string' || !Array.isArray(report.suites)) return fail('unknown report shape');
+  if (report.config.forbidOnly !== true) return fail('forbidOnly not set in the config');
   if (report.errors !== undefined && !Array.isArray(report.errors)) return fail('unknown report shape');
   if (report.errors?.length) return fail(`run errors: ${oneLine(report.errors[0]?.message ?? report.errors[0])}`);
   const tests = [];

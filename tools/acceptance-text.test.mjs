@@ -2,7 +2,7 @@
 // by one file and checked by another: a form changed in one place only would make a guarded run
 // read as unguarded, or worse, an unguarded one as guarded. Drafts are tested before they land:
 // `SHIP_MD=<build.md> AGENTS_DIR=<agents> ACCEPTANCE_MD=<acceptance.md> SETUP_MD=<claude-setup.md>
-// node --test tools/acceptance-text.test.mjs`.
+// SANDBOX_MD=<sandbox.md> node --test tools/acceptance-text.test.mjs`.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +14,7 @@ const SHIP_MD = process.env.SHIP_MD ?? here('../claude/commands/build.md');
 const AGENTS_DIR = process.env.AGENTS_DIR ?? here('../claude/agents');
 const ACCEPTANCE_MD = process.env.ACCEPTANCE_MD ?? here('../templates/docs/acceptance.md');
 const SETUP_MD = process.env.SETUP_MD ?? here('../docs/claude-setup.md');
+const SANDBOX_MD = process.env.SANDBOX_MD ?? here('../docs/sandbox.md');
 const LAUNCH = here('../templates/e2e/launch.mjs');
 const VERDICT = here('../templates/e2e/verdict.mjs');
 
@@ -34,6 +35,7 @@ function between(text, start, end, what) {
   assert.ok(j > i, `${what}: "${end}" not found after "${start}"`);
   return text.slice(i, j);
 }
+const step5 = (build) => between(build, ' 5. Gates: ', ' 6. Review: ', 'build.md step 5');
 const step6 = (build) => between(build, ' 6. Review: ', ' 7. Triage: ', 'build.md step 6');
 const step7 = (build) => between(build, ' 7. Triage: ', ' 8. ', 'build.md step 7');
 const step9 = (build) => between(build, ' 9. Log: ', ' 10. ', 'build.md step 9');
@@ -50,6 +52,7 @@ test('T1: each line form is written the same in every file that prints or checks
     ['`e2e verdict: ok`', ['acceptance', 'tester', 'build']],
     ['e2e verdict: ok (', ['verdict']],
     ['`refused:', ['acceptance', 'tester']],
+    ['`refused: not the e2e target: <why>`', ['acceptance']],
     ['`not run:`', ['tester']],
     ['`refused: ', ['launch']],
     ['`not run: ', ['launch']],
@@ -66,7 +69,10 @@ test('T1: each line form is written the same in every file that prints or checks
   assert.match(f.acceptance, /valid only with exit 0/, 'acceptance.md: the guard line must count only with exit 0');
   // The launcher's verdict and refusal forms are the ones the texts name.
   assert.ok(f.launch.includes("'e2e run in progress'"), 'launch.mjs: busy line changed');
-  assert.ok(f.launch.includes("refuse('network reachable (run inside the sandbox)')"), 'launch.mjs: network refusal changed');
+  // The sandbox check's reasons (all three must hold before anything runs).
+  for (const why of ["'not in the sandbox (SANDBOX_RUNTIME is not 1)'", '`network interface ${name} (run inside the sandbox)`', "'network reachable (run inside the sandbox)'"]) {
+    assert.ok(f.launch.includes(why), `launch.mjs: sandbox reason ${why} changed`);
+  }
   assert.ok(f.verdict.includes('e2e verdict: FAIL '), 'verdict.mjs: FAIL form changed');
   assert.ok(f.build.includes('`acceptance: seed not guarded`'), 'build.md: not-guarded log line changed');
 });
@@ -103,12 +109,13 @@ test('T5: step 6 no longer seeds, starts the dev command or checks ports; step 7
   }
   assert.match(s6, /never seeds or starts the dev command itself/);
   assert.ok(!step7(build).includes('dev command restarted'), 'step 7 still restarts the dev command');
-  assert.match(step7(build), /E2E command runs once with `--expect` the moved files, counting only with `e2e verdict: ok`/);
+  assert.match(step7(build), /E2E command runs once \(its `--expect` glob covers the moved files\), counting only with `e2e verdict: ok`/);
 });
 
 test('T6: the tester refuses on the run output and the guard line, never skips, and counts only ok', () => {
   const tester = files().tester;
-  assert.match(tester, /2\. Not the seeded database: a run's output has a line starting `refused:`/);
+  // Under Playwright a refusal follows terminal codes and `Error:` or `[WebServer]`: no line starts with it.
+  assert.match(tester, /2\. Not the seeded database: a run's output has a line containing `refused:`/);
   assert.match(tester, /3\. The seed is not guarded: the prompt has no `seed guard: passed <N> of <N>; exit 0` line/);
   assert.match(tester, /`done` only when that run's last line is `e2e verdict: ok`/);
   assert.match(tester, /mark a test `skip`, `fixme`, `fail` or `only`/);
@@ -121,6 +128,31 @@ test('T6: the tester refuses on the run output and the guard line, never skips, 
   assert.match(acc, /refuses when `HOME` is unset/);
   assert.match(acc, /The driver's open call is only in the factory/);
   // Both CHECKS lists run the launcher's tests.
-  assert.ok(flat(SHIP_MD).includes('`$B/templates/e2e/*.test.mjs`'), 'build.md CHECKS');
+  assert.match(flat(SHIP_MD), /`(\$B\/)?templates\/e2e\/\*\.test\.mjs`/, 'build.md CHECKS');
   assert.ok(flat(SETUP_MD).includes('`templates/e2e/*.test.mjs`'), 'claude-setup.md CHECKS');
+});
+
+test('T7: the crawler gate is a spec the E2E command runs, never a separate browser outside the sandbox', () => {
+  const f = files();
+  assert.ok(
+    f.acceptance.includes('Crawler gate: <yes: <e2e/acceptance/crawl.spec.ts>, a spec in the E2E folder run by the E2E command:'),
+    'acceptance.md: the crawler line must name its spec in the E2E folder',
+  );
+  const s5 = step5(f.build);
+  assert.ok(s5.includes('its E2E command (the crawler gate is one of its specs)'), 'build.md step 5: crawler gate inside the E2E command');
+  assert.doesNotMatch(s5, /E2E command and crawler gate/, 'build.md step 5 runs a separate crawler gate');
+  assert.ok(
+    flat(SANDBOX_MD).includes('Never an e2e command (`docs/acceptance.md`; the e2e dev command included, never started by hand)'),
+    'sandbox.md: the e2e dev command is never excluded',
+  );
+});
+
+test('T8: step 6 compares the launcher copies with the blueprint before the guard test', () => {
+  const f = files();
+  const s6 = step6(f.build);
+  const cmp = s6.indexOf("`cmp`s the project's `e2e/launch.mjs` and `e2e/verdict.mjs` against `$B/templates/e2e/`");
+  assert.ok(cmp >= 0, 'build.md step 6: the cmp of the launcher copies is missing');
+  assert.ok(s6.includes('`acceptance: not run (launcher differs from the blueprint)`'), 'build.md step 6: the drift log line');
+  assert.ok(cmp < s6.indexOf('seed guard test alone'), 'build.md step 6: cmp comes before the guard test');
+  assert.ok(f.acceptance.includes('copies kept identical (`/build` step 6 compares them)'), 'acceptance.md: copies kept identical');
 });

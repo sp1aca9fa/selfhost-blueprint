@@ -105,8 +105,9 @@ What it refuses, and the allowance where one exists:
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: only commands that cannot run sandboxed and are safe (the dev server, the
   page crawler's browser, a production build that needs real sockets). Each one named exactly.
-  Never an e2e command (`docs/acceptance.md`): its launcher refuses outside the sandbox, and the
-  server and its client run in one command (each command has its own network).
+  Never an e2e command (`docs/acceptance.md`; the e2e dev command included, never started by
+  hand): its launcher refuses outside the sandbox, and the server and its client run in one command
+  (each command has its own network).
 
 ## Per project
 

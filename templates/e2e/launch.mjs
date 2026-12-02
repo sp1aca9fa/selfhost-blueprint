@@ -5,23 +5,32 @@
 // are the project's docs/acceptance.md (template: the blueprint's templates/docs/acceptance.md).
 //
 //   node e2e/launch.mjs [--expect <files...> --] <command...>   run <command> (exit: its code, or
-//                                                              with --expect the verdict's: 0 = ok)
+//                                                              with --expect the verdict's: 0 = ok;
+//                                                              --expect takes whole files, so a
+//                                                              command filtering tests is not run)
 //   node e2e/launch.mjs --check                                file checks only (exit 0 or 1)
 //
 // Refused (stderr `refused: <why>`, exit 3; with --check exit 1), before anything is written:
 // - `.e2e` or `.e2e/home` is a symlink, or `.e2e` is not a folder;
 // - e2e/e2e.env or env.example is missing; an e2e.env line is not NAME=value, or a name repeats;
 // - env.example names a variable e2e.env lacks (`NAME=` and commented `# NAME=` lines both count);
-// - e2e.env sets no `<APP>_E2E=1`, sets NODE_ENV=production, or sets a name the launcher sets
-//   (HOME, PATH, E2E_BLANKED, E2E_SET, PLAYWRIGHT_JSON_OUTPUT_*);
+// - e2e.env sets no `<APP>_E2E=1`, a `*_E2E` name to anything but 1 or one env.example does not
+//   name (a stale flag must not leave e2e mode off), sets NODE_ENV=production, or sets a name the
+//   launcher sets (HOME, PATH, E2E_BLANKED, E2E_SET, PLAYWRIGHT_JSON_OUTPUT_*);
 // - a URL value's host is not localhost, 127.0.0.1, ::1 or a name under .invalid or .test;
 // - a `file:` value, or a value of a name ending _DIR, _PATH, _DB or _HOME, is empty or resolves
 //   outside .e2e/ (also through a symlink already there);
-// - run only: the network answers. A direct TCP connect (no proxy applies to it) to a public address
-//   succeeding within 2 s means this is not the sandbox, where e2e runs belong.
+// - any other value of a name like KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|WEBHOOK (any case) is
+//   not empty, `e2e-...`, true, false or digits (it may be a real secret);
+// - run only: not the sandbox. All three must hold, else refused: SANDBOX_RUNTIME is 1 (the sandbox
+//   sets it); every network interface address is internal (the sandbox's network has loopback
+//   only); no public address accepts a direct TCP connect (no proxy applies to it) within 2 s. No
+//   variable or switch skips this; tests pass their own check through run()'s `sandbox` option.
 // Not run (stderr `not run: <why>`, exit 4): another run holds .e2e/run.lock (flock), or flock is
-// missing. The lock is on the open lock file, held by the launcher and passed to its child, so the
-// kernel frees it when both have exited, by any route; no stale lock.
+// missing; with --expect, the command holds a filter flag (-g, --grep, --grep-invert,
+// --last-failed, --only-changed, --shard): the verdict needs whole files. The lock is on the open
+// lock file, held by the launcher and passed to its child, so the kernel frees it when both have
+// exited, by any route; no stale lock.
 //
 // The child's environment, nothing else from the caller (no exported, direnv or tunnel variables,
 // no proxy variables, no NODE_OPTIONS): PATH USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR CI as given;
@@ -45,7 +54,7 @@ import {
   rmSync,
 } from 'node:fs';
 import net from 'node:net';
-import { homedir, constants as osConstants } from 'node:os';
+import { homedir, networkInterfaces, constants as osConstants } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verdict } from './verdict.mjs';
@@ -72,6 +81,12 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const PATH_NAME = /(_DIR|_PATH|_DB|_HOME)$/;
 const RESERVED = /^(HOME|PATH|E2E_BLANKED|E2E_SET|PLAYWRIGHT_JSON_OUTPUT_.*)$/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// A name that may hold a secret, and the values such a name may hold in e2e.env besides empty,
+// `file:` and URLs (those are path- or host-checked): test values only.
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|WEBHOOK/i;
+const TEST_VALUE = /^(e2e-.*|true|false|\d+)$/;
+// Playwright options that drop tests from the run (and so from the report the verdict reads).
+const FILTERS = new Set(['-g', '--grep', '--grep-invert', '--last-failed', '--only-changed', '--shard']);
 
 class Refusal extends Error {}
 const refuse = (why) => {
@@ -93,6 +108,19 @@ export function networkReachable(targets = PROBE_TARGETS, ms = 2000) {
       socket.once('error', () => finish(false));
     });
   return Promise.all(targets.map(one)).then((all) => all.some(Boolean));
+}
+
+/**
+ * Why this is not the sandbox, or null (see the header). An interface address not known to be
+ * internal counts as outside.
+ */
+export async function outsideSandbox({ env = process.env, interfaces = networkInterfaces(), probe = networkReachable } = {}) {
+  if (env.SANDBOX_RUNTIME !== '1') return 'not in the sandbox (SANDBOX_RUNTIME is not 1)';
+  for (const [name, addresses] of Object.entries(interfaces ?? {})) {
+    if ((addresses ?? []).some((a) => a?.internal !== true)) return `network interface ${name} (run inside the sandbox)`;
+  }
+  if (await probe()) return 'network reachable (run inside the sandbox)';
+  return null;
 }
 
 /** NAME=value lines; `#` comments and blank lines skipped; one pair of surrounding quotes removed. */
@@ -184,11 +212,15 @@ export function checkFiles(root = ROOT) {
   if (!existsSync(envFile)) refuse('e2e/e2e.env missing');
   if (!existsSync(exampleFile)) refuse('env.example missing');
   const env = parseEnvFile(readFileSync(envFile, 'utf8'), 'e2e/e2e.env');
-  for (const name of exampleNames(readFileSync(exampleFile, 'utf8'))) {
+  const names = exampleNames(readFileSync(exampleFile, 'utf8'));
+  for (const name of names) {
     if (!env.has(name)) refuse(`e2e/e2e.env lacks ${name} (named in env.example)`);
   }
-  if (![...env].some(([n, v]) => /_E2E$/.test(n) && v === '1')) {
-    refuse('e2e/e2e.env sets no <APP>_E2E=1');
+  const flags = [...env].filter(([n]) => /_E2E$/.test(n));
+  if (flags.length === 0) refuse('e2e/e2e.env sets no <APP>_E2E=1');
+  for (const [n, v] of flags) {
+    if (v !== '1') refuse(`e2e/e2e.env sets ${n}=${v} (every *_E2E name is 1)`);
+    if (!names.has(n)) refuse(`${n} is not named in env.example`);
   }
   for (const [name, value] of env) {
     if (RESERVED.test(name)) refuse(`e2e/e2e.env sets ${name}, which the launcher sets`);
@@ -206,6 +238,8 @@ export function checkFiles(root = ROOT) {
       if (PATH_NAME.test(name)) refuse(`${name} is a URL (a path under .e2e/ is needed)`);
     } else if (PATH_NAME.test(name)) {
       checkPath(root, name, value);
+    } else if (SECRET_NAME.test(name) && value !== '' && !TEST_VALUE.test(value)) {
+      refuse(`${name} holds a value that may be a real secret (use an e2e- test value)`);
     }
   }
   return env;
@@ -249,10 +283,10 @@ const usage = () => {
 };
 
 /**
- * Runs the launcher; returns the exit code. `probe`: the network check (tests pass their own);
- * `judge`: the verdict (tests wrap it); `parent`: the caller's environment.
+ * Runs the launcher; returns the exit code. `sandbox`: why this is not the sandbox, or null (tests
+ * pass their own); `judge`: the verdict (tests wrap it); `parent`: the caller's environment.
  */
-export async function run(argv, { root = ROOT, probe = networkReachable, judge = verdict, parent = process.env } = {}) {
+export async function run(argv, { root = ROOT, sandbox = (env) => outsideSandbox({ env }), judge = verdict, parent = process.env } = {}) {
   if (argv[0] === '--check') {
     try {
       const env = checkFiles(root);
@@ -275,6 +309,13 @@ export async function run(argv, { root = ROOT, probe = networkReachable, judge =
     command = argv.slice(1);
   }
   if (command.length === 0) return usage();
+  if (expect !== null) {
+    const flag = command.map((a) => (/^-g./.test(a) ? '-g' : a.split('=')[0])).find((a) => FILTERS.has(a));
+    if (flag) {
+      process.stderr.write(`not run: ${flag} filters tests (the verdict needs whole files)\n`);
+      return 4;
+    }
+  }
   const e2e = join(root, '.e2e');
   const home = join(e2e, 'home');
   const report = join(e2e, 'report.json');
@@ -282,7 +323,8 @@ export async function run(argv, { root = ROOT, probe = networkReachable, judge =
   let env;
   try {
     const entries = checkFiles(root);
-    if (await probe()) refuse('network reachable (run inside the sandbox)');
+    const why = await sandbox(parent);
+    if (why) refuse(why);
     mkdirSync(e2e, { recursive: true });
     lock = takeLock(root);
     if (lock.notRun) {

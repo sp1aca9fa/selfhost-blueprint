@@ -18,7 +18,7 @@ const passed = (title = 'works') => ({
   tests: [{ expectedStatus: 'passed', status: 'expected', annotations: [], results: [{ status: 'passed' }] }],
 });
 const fileSuite = (file, specs, suites) => ({ title: file, file, line: 0, column: 0, specs, ...(suites ? { suites } : {}) });
-const report = (suites, extra = {}) => JSON.stringify({ config: { rootDir: ROOT }, suites, errors: [], stats: {}, ...extra });
+const report = (suites, extra = {}) => JSON.stringify({ config: { rootDir: ROOT, forbidOnly: true }, suites, errors: [], stats: {}, ...extra });
 const judge = (text, files = ['e2e/acceptance/01-a.spec.ts'], opts = {}) => verdict(text, files, { cwd: CWD, ...opts });
 const A = 'acceptance/01-a.spec.ts';
 const B = 'acceptance/02-b.spec.ts';
@@ -56,8 +56,8 @@ test('V7: a missing, empty or unreadable report, or an unknown shape, fails', ()
   assert.equal(judge('  \n').ok, false);
   assert.equal(judge('{"config":').line, 'e2e verdict: FAIL unreadable report: the report');
   for (const shape of ['{}', '{"config":{"rootDir":"/r"}}', '{"config":{"rootDir":"/r"},"suites":{}}',
-    '{"config":{"rootDir":"/r"},"suites":[{"specs":[{"tests":[{"status":"expected"}]}]}]}',
-    '{"config":{"rootDir":"/r"},"suites":[],"errors":"x"}', '[]', 'null']) {
+    '{"config":{"rootDir":"/r","forbidOnly":true},"suites":[{"specs":[{"tests":[{"status":"expected"}]}]}]}',
+    '{"config":{"rootDir":"/r","forbidOnly":true},"suites":[],"errors":"x"}', '[]', 'null']) {
     assert.equal(judge(shape).line, 'e2e verdict: FAIL unknown report shape', shape);
   }
 });
@@ -89,11 +89,18 @@ test('V10: an expected file absent: FAIL not run; no expected files: FAIL; failu
     'e2e verdict: ok (1 files, 1 passed)', 'one file named twice counts once');
 });
 
+test('V11: a config without forbidOnly: true fails (a test.only would drop the other tests unseen)', () => {
+  const suites = [fileSuite(A, [passed()])];
+  for (const config of [{ rootDir: ROOT }, { rootDir: ROOT, forbidOnly: false }, { rootDir: ROOT, forbidOnly: 'true' }]) {
+    assert.deepEqual(judge(report(suites, { config })), { ok: false, line: 'e2e verdict: FAIL forbidOnly not set in the config' }, JSON.stringify(config));
+  }
+});
+
 test('the command line: prints the line, exit 0 only for ok', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'e2e-verdict-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'report.json');
-  writeFileSync(file, JSON.stringify({ config: { rootDir: dir }, suites: [fileSuite('a.spec.ts', [{ ...passed(), file: 'a.spec.ts' }])], errors: [] }));
+  writeFileSync(file, JSON.stringify({ config: { rootDir: dir, forbidOnly: true }, suites: [fileSuite('a.spec.ts', [{ ...passed(), file: 'a.spec.ts' }])], errors: [] }));
   const run = (...args) => spawnSync(process.execPath, [join(import.meta.dirname, 'verdict.mjs'), ...args], { cwd: dir, encoding: 'utf8' });
   const ok = run(file, 'a.spec.ts');
   assert.equal(ok.stdout, 'e2e verdict: ok (1 files, 1 passed)\n');
