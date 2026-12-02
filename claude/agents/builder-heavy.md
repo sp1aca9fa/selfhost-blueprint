@@ -60,8 +60,10 @@ Rules:
   as one command
   `sha256sum -c <r>/<file>.sha256 && command rm -f <r>/<file>.orig <r>/<file>.sha256`. Never keep
   the text only in memory, never redirect output onto the file, and never `git checkout`,
-  `git restore`, `git reset` or `git stash` any file (except a `git reset --hard <branch>` your
-  brief names as your first command in a fresh worktree). A failed check: stop and report it.
+  `git restore`, `git reset` or `git stash` any file, except this exact line as your first command
+  when your brief gives it (it resets only a clean linked worktree):
+  `test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`.
+  A failed check: stop and report it.
 
 Output (short, no narration):
 ```

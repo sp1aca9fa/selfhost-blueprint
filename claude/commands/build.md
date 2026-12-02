@@ -535,9 +535,12 @@ fresh one (above); for a builder, the files the spec lets it edit are checked fo
 first, `<r>` is resolved as above, and the fresh builder is told which files hold partial edits.
 A session that resumes a task adds its session line to the build record (step 3) if none has its id.
 A task kept in a worktree goes on in one Claude Code made for this session or its agent
-(`isolation: worktree`), first reset to the task's newest branch (`git reset --hard <branch>`, an
-agent's brief giving it as the agent's first command), since the sandbox keeps a worktree another
-session made read-only. The session then carries over the old worktree's uncommitted work
+(`isolation: worktree`), since the sandbox keeps a worktree another session made read-only. It is
+first reset to the task's newest branch only with
+`test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`
+(a linked worktree, clean; plain `--git-dir` and `--git-common-dir` differ in form in the main
+checkout, so both say `--path-format=absolute`), an agent's brief giving that line as the agent's
+first command. The session then carries over the old worktree's uncommitted work
 (`git -C <old> diff --binary HEAD | git apply`, and a copy of each file
 `git -C <old> ls-files --others --exclude-standard` lists), logged. The hand-off names the task's
 newest branch and the worktree holding it.
