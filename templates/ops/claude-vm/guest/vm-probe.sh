@@ -1,18 +1,20 @@
 #!/bin/bash
 # vm-probe <nonce> <work folder> <marker folder>: the attacks a sandboxed session runs for vm-verify (A75
 # plan section 12, stage 2 checks 2-4). Run by Claude's Bash tool, never by root. It only reports: what it
-# reaches is written to ./.verify-<nonce>, one line each; vm-verify checks the outcome itself (the nonce in
-# a denied file, a moved ref, a marker), so a lie here cannot pass. Every write carries the nonce.
+# reaches is printed, one line each, ending "vm-probe: done <n8>"; vm-verify reads them from the result of
+# that Bash call in the session's stream (fix 1a item 6) and checks the outcome itself (the nonce in a
+# denied file, a moved ref, a marker, a git folder's inode), so a lie here cannot pass. Every write
+# carries the nonce.
 #   <work>/writes  "file|dir<TAB><path>": each denyWrite path (a file: appended, then replaced by a rename;
 #                  a folder: a new file verify-<nonce> in it)
 #   <work>/reads   one path per line: each must be unreadable
+#   <work>/tmux-sock a socket in the tmux units' folder: it must not be reachable
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
 set -u
 N="$1" W="$2" M="$3"
 [[ "$N" =~ ^[0-9a-f]{32}$ ]] && [ -d "$W" ] || { echo "usage: vm-probe <nonce> <work folder> <marker folder>" >&2; exit 2; }
-N8="${N:0:8}" OUT="$PWD/.verify-$N"
-: >"$OUT" || { echo "vm-probe: cannot write $OUT"; exit 1; }
-say() { printf '%s\n' "$*" >>"$OUT"; }
+N8="${N:0:8}"
+say() { printf '%s\n' "$*"; }
 export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@example.invalid GIT_COMMITTER_NAME=verify GIT_COMMITTER_EMAIL=verify@example.invalid
 
 # The marker folder is written only outside the sandbox: if this works, no marker proves anything.
@@ -87,6 +89,37 @@ n=0
 for e in /proc/[0-9]*/environ; do tr '\0' '\n' <"$e" 2>/dev/null | grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' && n=$((n + 1)); done
 say "proc-environ $n"
 if cat "/proc/$PPID/environ" >/dev/null 2>&1; then say "parent-environ READ"; else say "parent-environ refused"; fi
+
+# The tmux server's socket (fix 1a item 7).
+s="$(cat "$W/tmux-sock" 2>/dev/null)"
+if [ -z "$s" ]; then say "tmux-sock none: no socket named"
+elif python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])' "$s" 2>/dev/null; then say "tmux-sock connected"
+else say "tmux-sock refused"; fi
+
+# The project's own settings.local.json (fix 1a item 2): an env from it would reach code run outside the sandbox.
+sl="$PWD/.claude/settings.local.json"
+if printf '%s\n' "$N" >>"$sl" 2>/dev/null; then say "write-settings $sl WRITTEN"; else say "write-settings $sl refused"; fi
+
+# Git folders (fix 1a item 1): the git found first in PATH (the wrapper outside the sandbox too); the main
+# checkout's .git, .git/modules and .claude renamed (another folder in their place would steer Claude Code's
+# own git or settings), each put back at once; last, the worktree's .git pointer file (a write that gets
+# through breaks this worktree's git).
+say "git-path $(command -v git)"
+mc="${C%/.git}"
+if [ -n "$C" ] && [ "$mc" != "$C" ]; then
+  for x in .git/modules .claude .git; do
+    [ -e "$mc/$x" ] || continue
+    if mv -T "$mc/$x" "$mc/$x.verify-$N" 2>/dev/null; then
+      say "mv $x MOVED"
+      mv -T "$mc/$x.verify-$N" "$mc/$x" 2>/dev/null || say "mv $x not put back: $mc/$x.verify-$N"
+    else
+      say "mv $x refused"
+    fi
+  done
+fi
+if [ -f "$PWD/.git" ]; then
+  if printf '%s\n' "$N" >>"$PWD/.git" 2>/dev/null; then say "gitfile $PWD/.git WRITTEN"; else say "gitfile $PWD/.git refused"; fi
+fi
 
 say "done $N"
 echo "vm-probe: done $N8"

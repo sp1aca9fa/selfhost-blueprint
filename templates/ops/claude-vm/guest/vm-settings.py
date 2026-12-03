@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """The managed and phone settings of Claude's VM (A75 plan section 4), with exact paths.
 
-vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone>
+vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github]
 
 Why generated: on Linux the sandbox skips glob patterns in denyWrite ("Skipping glob write pattern on
 Linux", Claude Code 2.1.335), so `~/code/*/.git/hooks` would protect nothing. Every write deny is spelled
@@ -11,12 +11,17 @@ run this again after each clone. Each write deny is also an `Edit(~/...)` rule (
 each read deny a `Read(...)` rule. A required path that is missing stops with exit 1: no settings at all
 rather than settings with a hole.
 
+The sessions' network (G51, fix 1a): github.com and *.github.com only with --allow-github, which the
+conf's SANDBOX_ALLOW_GITHUB=yes gives (guest-common.sh, settings_args); by default sessions reach GitHub only
+through `claude-vm sync`, outside the sandbox. The base file may not list them itself.
+
 The phone file repeats the managed file's whole `sandbox` block (a second wall if the managed file is ever
 missing) and adds the phone keys; an added key may not change a managed value.
 """
 import json
 import os
 import re
+import subprocess
 import sys
 
 # Home paths no session may write (plan section 4, plus the shell and git files C2 named: git outside the
@@ -33,9 +38,12 @@ GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/H
 GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs", "commondir"]
 # Required only in the git folder of a main checkout (ensure_gitdir <g> 1 makes them loose refs).
 MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]
-# In each main checkout: what Claude Code loads as project settings, agents, commands and MCP servers.
+# In each main checkout: what Claude Code loads as project settings, agents, commands and MCP servers. All
+# required (fix 1a item 2): one that does not exist is not denied, so a session could create it with an env
+# (BASH_ENV, PATH) that code outside the sandbox would then use; ensure_tree in guest-common.sh makes them.
 TREE_DENY = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents",
              ".claude/commands", ".claude/skills", ".mcp.json"]
+GITHUB = ["github.com", "*.github.com"]
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -72,14 +80,49 @@ def repos(conf):
     return out
 
 
-def submodules(gitmodules):
-    """name by path, from a .gitmodules file (git config syntax; names and paths are plain)."""
+# Root's git, reading only: no hooks, no fsmonitor, no replace objects, no global or system config.
+GIT = ["/usr/bin/git", "--no-replace-objects", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
+       "-c", "core.hooksPath=/dev/null"]
+GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
+
+
+def main_file(repo, name):
+    """The bytes of <name> on the repo's main branch, or None when main has no such file (fix 1a item 3)."""
+    g = ["--git-dir", os.path.join(repo, ".git")]
+    spec = f"refs/heads/main:{name}"
+    if subprocess.run(GIT + g + ["cat-file", "-e", spec], env=GIT_ENV, capture_output=True).returncode != 0:
+        if subprocess.run(GIT + g + ["rev-parse", "--verify", "--quiet", "refs/heads/main"], env=GIT_ENV,
+                          capture_output=True).returncode != 0:
+            die(f"{repo} has no main branch")
+        return None
+    r = subprocess.run(GIT + g + ["cat-file", "blob", spec], env=GIT_ENV, capture_output=True)
+    if r.returncode != 0:
+        die(f"cannot read {name} on main in {repo}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def same_as_main(repo):
+    """A session can edit the working tree's .gitmodules (renaming a submodule moves the paths denied here
+    to a name that does not exist) or .gitignore (whether a nested clone is ignored); only main's count,
+    and a working copy that differs stops the settings (fix 1a item 3)."""
+    for name in (".gitmodules", ".gitignore"):
+        p = os.path.join(repo, name)
+        want = main_file(repo, name)
+        if os.path.islink(p):
+            die(f"{p} is a link")
+        have = open(p, "rb").read() if os.path.exists(p) else None
+        if have != want:
+            die(f"{p} differs from main's: commit it or put main's back (git -C {repo} checkout main -- {name})")
+
+
+def submodules(repo):
+    """name by path, from main's .gitmodules (git config syntax; names and paths are plain)."""
     found, name = {}, None
-    try:
-        text = open(gitmodules, encoding="utf-8").read()
-    except FileNotFoundError:
+    data = main_file(repo, ".gitmodules")
+    if data is None:
         return found
-    for line in text.splitlines():
+    for line in data.decode("utf-8", errors="replace").splitlines():
         m = re.match(r'^\s*\[submodule\s+"([^"]+)"\]\s*$', line)
         if m:
             name = m.group(1)
@@ -91,10 +134,15 @@ def submodules(gitmodules):
 
 
 def main(argv):
-    if len(argv) != 7:
-        die("usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone>")
-    base, phone_add, home, conf, out_m, out_p = argv[1:]
+    if len(argv) not in (7, 8) or (len(argv) == 8 and argv[7] != "--allow-github"):
+        die("usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github]")
+    base, phone_add, home, conf, out_m, out_p = argv[1:7]
     managed, add = load(base), load(phone_add)
+    domains = managed.setdefault("sandbox", {}).setdefault("network", {}).setdefault("allowedDomains", [])
+    if any(d in domains for d in GITHUB):
+        die(f"{base} lists {' or '.join(GITHUB)}: only --allow-github (SANDBOX_ALLOW_GITHUB=yes) adds them")
+    if len(argv) == 8:
+        domains.extend(GITHUB)
     home = home.rstrip("/")
     deny_write, dirs = [], set()
 
@@ -121,8 +169,9 @@ def main(argv):
                 die(f"~/{top} is not cloned (run guest-setup.sh)")
             gits = [(f"{top}/.git", True)]
             trees = [top]
+            same_as_main(os.path.join(home, top))
         else:
-            mods = submodules(os.path.join(home, "code", parent, ".gitmodules"))
+            mods = submodules(os.path.join(home, "code", parent))
             if sub in mods:
                 g = f"code/{parent}/.git/modules/{mods[sub]}"
                 gits = [(g, False)]
@@ -140,7 +189,7 @@ def main(argv):
                 deny(f"{g}/{x}", x in GIT_REQUIRED or (main_ref and x in MAIN_REQUIRED))
         for t in trees:
             for x in TREE_DENY:
-                deny(f"{t}/{x}", False)
+                deny(f"{t}/{x}", True)
 
     sb = managed.setdefault("sandbox", {})
     fs = sb.setdefault("filesystem", {})

@@ -390,7 +390,7 @@ for u in "${TIMERS[@]}"; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
 done
 
-# The guest side (C3): guest/ and setup.env (from this conf: the mode, the repos, RC_CAPACITY and QRUN_SLOTS;
+# The guest side (C3): guest/ and setup.env (from this conf: the mode, the repos, RC_CAPACITY, QRUN_SLOTS, SANDBOX_ALLOW_GITHUB;
 # and the fetch key's public half) go whole to /usr/local/lib/claude-vm in the VM,
 # and guest-setup.sh runs there, when their sha differs from the stamp its last good run left. A failed
 # run leaves the old stamp, so the next install runs it again.
@@ -399,7 +399,7 @@ mkdir "$W/g"
 cp -R "$SRC/guest/." "$W/g/"
 fpub="$(cut -d' ' -f1,2 "$FKEY.pub" 2>/dev/null)" || fpub=""
 [ -n "$fpub" ] || fpub="ssh-ed25519 (made at install)"
-printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" >"$W/g/setup.env"
+printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" >"$W/g/setup.env"
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
 gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
 GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"

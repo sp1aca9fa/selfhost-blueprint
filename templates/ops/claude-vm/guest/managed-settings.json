@@ -8,12 +8,13 @@
       "envVars": [{ "name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny" }]
     },
     "network": {
-      "allowedDomains": ["registry.npmjs.org", "github.com", "*.github.com", "*.githubusercontent.com"],
+      "allowedDomains": ["registry.npmjs.org", "*.githubusercontent.com"],
       "allowManagedDomainsOnly": true,
       "strictAllowlist": true
     },
     "filesystem": {
       "denyRead": [
+        "~/.claude",
         "~/.claude/.credentials.json",
         "~/.claude.json",
         "~/.ssh",
@@ -21,7 +22,8 @@
         "~/.netrc",
         "~/code/**/.env",
         "~/code/**/.env.*",
-        "/etc/claude-vm/token.env"
+        "/etc/claude-vm/token.env",
+        "/run/claude-tmux"
       ],
       "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm"]
     }
@@ -46,7 +48,7 @@
     "PreToolUse": [
       {
         "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": "/etc/claude-code/hooks/dispatch tora-v2 no-turso.py" }]
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py" }]
       }
     ]
   }

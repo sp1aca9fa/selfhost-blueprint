@@ -19,12 +19,14 @@ SHA=""
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY=""
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" SANDBOX_ALLOW_GITHUB=no
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
+# G51: the sessions reach github.com only when the owner's conf says yes (no when the key is absent).
+[ "$SANDBOX_ALLOW_GITHUB" = no ] || [ "$SANDBOX_ALLOW_GITHUB" = yes ] || fail "setup.env: SANDBOX_ALLOW_GITHUB '$SANDBOX_ALLOW_GITHUB' is not no or yes"
 [[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
 [[ "$QRUN_SLOTS" =~ ^[1-9]$ ]] || fail "setup.env: QRUN_SLOTS '$QRUN_SLOTS' is not 1-9"
 read -ra RCR <<<"$RC_REPOS"
@@ -107,6 +109,8 @@ fi
 
 # --- root's files ---
 put "$GLIB/hook-dispatch.sh" "$CC/hooks/dispatch" 755
+# Claude Code's git, first in the units' PATH (fix 1a item 1); its list is written below, after the clones.
+put "$GLIB/git-wrapper.sh" "$OPT/bin/git" 755
 for d in "$GLIB"/hooks/*/; do
   for s in "$d"*; do [ ! -f "$s" ] || put "$s" "$CC/hooks/$(basename "$d")/$(basename "$s")" 644; done
 done
@@ -114,6 +118,8 @@ put "$GLIB/managed-CLAUDE.md" "$CC/CLAUDE.md" 644
 t="$(mktemp)"
 printf 'RC_CAPACITY=%s\n' "$RC_CAPACITY" >"$t"
 put "$t" "$ETC/rc.conf" 644
+printf 'SANDBOX_ALLOW_GITHUB=%s\n' "$SANDBOX_ALLOW_GITHUB" >"$t"
+put "$t" "$ETC/sandbox.conf" 644
 rm -f "$t"
 U=0
 for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done
@@ -179,9 +185,11 @@ for i in "${!REPO[@]}"; do
   if [ ! -d "$d/.git" ]; then
     CHANGED=1
     gitc clone --quiet "https://github.com/${SLUG[$i]}.git" "$d" || fail "cannot clone ${SLUG[$i]}"
+    FRESH+=("$d/.git")
   fi
   ensure_gitdir "$d/.git" 1
-  for x in hooks agents commands skills; do [ -e "$d/.claude/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$d/.claude/$x"; }; done
+  same_as_main "$d"
+  ensure_tree "$d"
   n="$(cat "$d/.nvmrc" 2>/dev/null)" || n=""
   [ -z "$n" ] || [ "${n#v}" = "$NODE_VERSION" ] || echo "$NAME: WARN: ${REPO[$i]} wants node $n (.nvmrc); the VM has $NODE_VERSION"
 done
@@ -223,7 +231,7 @@ Host gh-${REPO[$i]}
   m="$(submodule_name "$p" "${SUB[$i]}")"
   if [ -n "$m" ]; then
     [[ "$m" =~ ^[A-Za-z0-9._-]+$ ]] || fail "${PARENT[$i]}: submodule name '$m' is not plain"
-    u="$(gitc config -f "$p/.gitmodules" --get "submodule.$m.url")" || u=""
+    u="$(main_modules "$p" --get "submodule.$m.url")" || u=""
     [[ "$u" =~ ^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)${SLUG[$i]}(\.git)?/?$ ]] ||
       fail "${PARENT[$i]}'s submodule at ${SUB[$i]} is '$u', not ${SLUG[$i]} (repos.conf)"
     want="$(alias_url "$i")"
@@ -238,12 +246,12 @@ Host gh-${REPO[$i]}
 done
 # Every submodule of a parent must be in repos.conf (an empty one would fail setup-repos' check).
 for i in "${!REPO[@]}"; do
-  [ "${KIND[$i]}" = public ] && [ -f "$CODE/${REPO[$i]}/.gitmodules" ] || continue
+  [ "${KIND[$i]}" = public ] && main_has "$CODE/${REPO[$i]}" .gitmodules || continue
   while read -r _ path; do
     ok=0
     for j in "${!REPO[@]}"; do [ "${PARENT[$j]}" != "${REPO[$i]}" ] || [ "${SUB[$j]}" != "$path" ] || ok=1; done
     [ "$ok" = 1 ] || fail "${REPO[$i]} has a submodule at '$path' that repos.conf does not list"
-  done < <(gitc config -f "$CODE/${REPO[$i]}/.gitmodules" --get-regexp '^submodule\..*\.path$')
+  done < <(main_modules "$CODE/${REPO[$i]}" --get-regexp '^submodule\..*\.path$')
 done
 t="$(mktemp)"
 printf '%s' "$cfg" >"$t"
@@ -271,6 +279,7 @@ fi
 fix claude 600 "$TR"
 
 write_settings
+record_gitdirs
 
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = private ] || continue

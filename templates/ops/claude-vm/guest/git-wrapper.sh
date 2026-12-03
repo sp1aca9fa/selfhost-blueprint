@@ -1,0 +1,64 @@
+#!/bin/bash -p
+# /opt/claude-vm/bin/git (root-owned, 755), first in PATH of the session units and of vm-verify's sessions
+# (fix 1a item 1). Claude Code runs git outside the sandbox, in the folder of the session. A session can
+# point that git at a folder it controls: in a worktree it rewrites the `.git` pointer file
+# ("gitdir: ./evil"), in the main checkout it renames `.git` and makes another; that folder's config
+# (a filter, a pager, fsmonitor) then runs as claude outside the sandbox.
+# Under /home/claude/code this runs git only when the git folder found is one recorded at setup in
+# /var/lib/claude-vm/gitdirs ("<inode> TAB git TAB <path>", written by guest-setup and vm-setup-repos) or a
+# worktree of one (<path>/worktrees/<n> whose common folder is <path>), and every recorded folder holding
+# it still has its recorded inode (not moved, not replaced, not a link). Git then runs on that folder by
+# --git-dir and --work-tree, so a pointer file rewritten after the check is never read. Elsewhere (a
+# scratch repo under /tmp, pnpm's git) git runs as it is. Under /home/claude/code a folder git cannot
+# resolve is refused: what git finds a moment later is not known.
+# -p: bash reads no BASH_ENV and takes no functions from the environment. ROOT is "" in the VM (tests
+# install a copy with their own root); it is never read from the environment.
+ROOT=""
+REAL=/usr/bin/git LIST="$ROOT/var/lib/claude-vm/gitdirs" CODE="$ROOT/home/claude/code"
+no() { echo "git (claude-vm): refused: $*" >&2; exit 128; }
+under() { case "$1/" in "$CODE"/*) return 0 ;; esac; return 1; }
+
+# git's own options before the command: the ones that choose the folder go to the check; -C moves the start.
+chk=() d="$PWD" i=1 sub=""
+while [ "$i" -le $# ]; do
+  a="${!i}" j=$((i + 1))
+  case "$a" in
+    -C)
+      v="${!j-}"
+      if [ -n "$v" ]; then case "$v" in /*) d="$v" ;; *) d="$d/$v" ;; esac; fi
+      chk+=(-C "$v") i=$((i + 2)) ;;
+    --git-dir | --work-tree) chk+=("$a" "${!j-}") i=$((i + 2)) ;;
+    -c | --namespace | --config-env | --super-prefix | --attr-source | --list-cmds) i=$((i + 2)) ;;
+    --git-dir=* | --work-tree=* | --bare) chk+=("$a") i=$((i + 1)) ;;
+    -*) i=$((i + 1)) ;;
+    *) sub="$a"; break ;;
+  esac
+done
+# `git --version` alone reads no repository.
+[ $# != 1 ] || [ "$1" != --version ] || exec "$REAL" "$@"
+
+sd="$(cd -- "$d" 2>/dev/null && pwd -P)" || sd=""
+out="$("$REAL" "${chk[@]}" rev-parse --absolute-git-dir --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null)" || out=""
+gd="" cm="" top=""
+{ read -r gd; read -r cm; read -r top; } <<<"$out"
+if [ -z "$top" ]; then
+  if under "$sd" || under "$gd"; then no "no git work tree found from $d (a moved or rewritten .git?): ${sub:-git} not run"; fi
+  exec "$REAL" "$@"
+fi
+under "$sd" || under "$gd" || under "$cm" || under "$top" || exec "$REAL" "$@"
+
+[ -f "$LIST" ] && [ ! -L "$LIST" ] || no "$LIST is missing: run claude-vm setup-repos"
+ok=""
+while IFS=$'\t' read -r ino kind p; do
+  [ "$kind" = git ] && [ -n "$p" ] && [ "$cm" = "$p" ] || continue
+  w="${gd#"$p"/worktrees/}"
+  if [ "$gd" = "$p" ] || { [ "$w" != "$gd" ] && [ -n "$w" ] && [[ "$w" != */* ]]; }; then ok="$p"; fi
+done <"$LIST"
+[ -n "$ok" ] || no "$gd (common folder $cm) is not a git folder claude-vm set up, nor a worktree of one"
+while IFS=$'\t' read -r ino kind p; do
+  [ "$kind" = git ] && [ -n "$p" ] || continue
+  case "$gd/" in
+    "$p"/*) [ ! -L "$p" ] && [ "$(/usr/bin/stat -c %i -- "$p" 2>/dev/null)" = "$ino" ] || no "$p is not the folder recorded at setup (moved or replaced)" ;;
+  esac
+done <"$LIST"
+exec "$REAL" --git-dir="$gd" --work-tree="$top" "$@"

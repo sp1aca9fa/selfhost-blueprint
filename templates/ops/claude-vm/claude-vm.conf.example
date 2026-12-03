@@ -37,6 +37,11 @@ QRUN_SLOTS=2
 # checks the same one). Only http://127.0.0.1:<port>/<path>.
 LOADTEST_URL=http://127.0.0.1:3000/login
 
+# The sessions' network (G51): no keeps github.com and *.github.com closed to them, so a session cannot reach
+# GitHub at all (the clones fetch through `claude-vm sync`, outside the sandbox); yes opens both (gh, web
+# pages on github.com). npm and raw.githubusercontent.com stay open either way.
+SANDBOX_ALLOW_GITHUB=no
+
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=
 

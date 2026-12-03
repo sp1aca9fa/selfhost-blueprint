@@ -9,6 +9,7 @@ fi
 GLIB="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 CH=/home/claude H="$R/home/claude"
 CODE="$H/code" ETC="$R/etc/claude-vm" CC="$R/etc/claude-code" OPT="$R/opt/claude-vm" STAMP="$R/var/lib/claude-vm/setup.sha"
+GITDIRS="$R/var/lib/claude-vm/gitdirs" FRESH=()
 REPOS_CONF="$ETC/repos.conf"
 # The repos' .nvmrc and packageManager (tora-v2 and saku at GitHub main, 2026-12-03).
 NODE_VERSION=24.22.1 PNPM_VERSION=12.10.1
@@ -21,7 +22,8 @@ fail() { echo "$NAME: FAIL: $*"; exit 1; }
 AS=(sudo -u claude -H /usr/bin/env -i "HOME=$CH" "PATH=$CH/.local/bin:$NODEDIR/bin:/usr/bin:/bin" LANG=C.UTF-8
   COREPACK_HOME=/opt/claude-vm/corepack GIT_TERMINAL_PROMPT=0)
 asc() { "${AS[@]}" "$@"; }
-gitc() { asc /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+# gc and maintenance off: packing would empty the loose refs the sandbox denies (fix 1a item 12).
+gitc() { asc /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
 # put <file> <dest> <mode>: root's copy, installed when missing, different or of another mode.
 put() {
   cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = "$3" ] && return 0
@@ -60,10 +62,27 @@ read_repos() {
   [ "${#REPO[@]}" -gt 0 ] || fail "$REPOS_CONF lists no repo"
 }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
-# submodule_name <parent dir> <path>: the submodule's name in the parent's .gitmodules, or nothing.
+# Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).
+# main_has <repo dir> <file>: main holds that file.
+main_has() { gitc --git-dir="$1/.git" --no-replace-objects cat-file -e "refs/heads/main:$2" 2>/dev/null; }
+# main_modules <repo dir> <git config args...>: git config on main's .gitmodules.
+main_modules() { local d="$1"; shift; gitc --git-dir="$d/.git" --no-replace-objects config --blob refs/heads/main:.gitmodules "$@"; }
+# same_as_main <repo dir>: its working .gitmodules and .gitignore are main's (both absent counts), or it fails.
+same_as_main() {
+  local x
+  for x in .gitmodules .gitignore; do
+    if main_has "$1" "$x"; then
+      [ -f "$1/$x" ] && [ ! -L "$1/$x" ] &&
+        cmp -s <(gitc --git-dir="$1/.git" --no-replace-objects cat-file blob "refs/heads/main:$x") "$1/$x"
+    else
+      [ ! -e "$1/$x" ] && [ ! -L "$1/$x" ]
+    fi || fail "$1/$x differs from main's: commit it or put main's back (git -C $1 checkout main -- $x)"
+  done
+}
+# submodule_name <parent dir> <path>: the submodule's name in main's .gitmodules, or nothing.
 submodule_name() {
-  [ -f "$1/.gitmodules" ] || return 0
-  gitc config -f "$1/.gitmodules" --get-regexp '^submodule\..*\.path$' | awk -v p="$2" '$2 == p { sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1 }'
+  main_has "$1" .gitmodules || return 0
+  main_modules "$1" --get-regexp '^submodule\..*\.path$' | awk -v p="$2" '$2 == p { sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1 }'
 }
 alias_url() { echo "gh-${REPO[$1]}:${SLUG[$1]}.git"; }
 keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
@@ -73,26 +92,30 @@ keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
 # commondir naming the folder itself, packed-refs, hooks; in a main checkout's: main and origin/main as
 # loose refs, origin/HEAD naming origin/main (C5: Claude Code's worktrees may start from it).
 ensure_gitdir() {
-  local g="$1" h
-  [ -d "$g" ] || fail "$g is not a git folder"
-  if [ ! -f "$g/commondir" ]; then CHANGED=1; printf '.\n' >"$g/commondir"; fi
+  local g="$1" h l
+  [ -d "$g" ] && [ ! -L "$g" ] || fail "$g is not a git folder"
+  # No link anywhere near the paths written here (fix 1a item 4): root would write through one, and a
+  # session can plant one (a dangling refs/heads/main pointing at /etc/nologin). The writes run as claude too.
+  l="$(find "$g" -maxdepth 4 -type l -print -quit)"
+  [ -z "$l" ] || fail "$g holds a link ($l): someone planted it (remove that clone and run setup again)"
+  if [ ! -f "$g/commondir" ]; then CHANGED=1; asc /bin/sh -c 'printf ".\n" >"$1"' _ "$g/commondir"; fi
   [ "$(cat "$g/commondir")" = "." ] || fail "$g/commondir names '$(head -c 200 "$g/commondir")', not the folder itself: someone planted it (remove that clone and run setup again)"
-  [ -e "$g/packed-refs" ] || { CHANGED=1; : >"$g/packed-refs"; }
-  [ -d "$g/hooks" ] || { CHANGED=1; mkdir "$g/hooks"; }
+  [ -e "$g/packed-refs" ] || { CHANGED=1; asc /bin/sh -c ': >"$1"' _ "$g/packed-refs"; }
+  [ -d "$g/hooks" ] || { CHANGED=1; asc /bin/mkdir "$g/hooks"; }
   if [ "$2" = 1 ] && [ ! -f "$g/refs/heads/main" ]; then
     h="$(gitc --git-dir="$g" rev-parse --verify --quiet refs/heads/main)" || fail "$g has no main branch"
     CHANGED=1
-    mkdir -p "$g/refs/heads"
-    printf '%s\n' "$h" >"$g/refs/heads/main"
+    asc /bin/mkdir -p "$g/refs/heads"
+    asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/heads/main" "$h"
   fi
   if [ "$2" = 1 ]; then
     [ -d "$g/refs/remotes/origin" ] || { CHANGED=1; asc /bin/mkdir -p "$g/refs/remotes/origin"; }
     if [ ! -f "$g/refs/remotes/origin/main" ]; then
       h="$(gitc --git-dir="$g" rev-parse --verify --quiet refs/remotes/origin/main)" || fail "$g has no origin/main (run claude-vm sync)"
       CHANGED=1
-      printf '%s\n' "$h" >"$g/refs/remotes/origin/main"
+      asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/remotes/origin/main" "$h"
     fi
-    [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; printf 'ref: refs/remotes/origin/main\n' >"$g/refs/remotes/origin/HEAD"; }
+    [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; asc /bin/sh -c 'printf "ref: refs/remotes/origin/main\n" >"$1"' _ "$g/refs/remotes/origin/HEAD"; }
     [ "$(cat "$g/refs/remotes/origin/HEAD")" = "ref: refs/remotes/origin/main" ] ||
       fail "$g/refs/remotes/origin/HEAD names '$(head -c 200 "$g/refs/remotes/origin/HEAD")', not origin/main: someone planted it (remove that clone and run setup again)"
   fi
@@ -101,11 +124,70 @@ ensure_gitdir() {
   done
 }
 
+# ensure_tree <main checkout>: every project settings path vm-settings.py denies (TREE_DENY) exists, made by
+# claude (empty folders; {} in the files, which these repos do not track): one that is missing is not denied,
+# and a session could create it with an env that code outside the sandbox uses (fix 1a item 2).
+ensure_tree() {
+  local x
+  [ ! -L "$1/.claude" ] || fail "$1/.claude is a link"
+  for x in hooks agents commands skills; do
+    [ -e "$1/.claude/$x" ] || [ -L "$1/.claude/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$1/.claude/$x"; }
+  done
+  for x in .claude/settings.json .claude/settings.local.json .mcp.json; do
+    [ -e "$1/$x" ] || [ -L "$1/$x" ] || { CHANGED=1; asc /bin/sh -c 'printf "{}\n" >"$1"' _ "$1/$x"; }
+    # kept out of git status, so `git status` in the checkout stays clean (info/exclude hides no tracked file)
+    grep -qxF "/$x" "$1/.git/info/exclude" 2>/dev/null ||
+      { CHANGED=1; asc /bin/mkdir -p "$1/.git/info"; asc /bin/sh -c 'printf "%s\n" "$2" >>"$1"' _ "$1/.git/info/exclude" "/$x"; }
+  done
+}
+
+# record_gitdirs: the git wrapper's list (git-wrapper.sh, fix 1a item 1), "<inode> TAB git|tree TAB <path>":
+# the git folder of each repo cloned (a submodule's: <parent>/.git/modules/<name>) and each main checkout's
+# .claude (a top-level repo's: sessions start there). A path listed before keeps its inode: another one means the folder was moved or replaced since
+# (a session's `mv .git; mkdir .git`), and setup stops rather than trust it. A clone this run made
+# (FRESH, its git folder) gets its new inode.
+record_gitdirs() {
+  local i d g p k ino old t
+  t="$(mktemp)"
+  for i in "${!REPO[@]}"; do
+    d="$(repo_dir "$i")"
+    if [ -n "${PARENT[$i]}" ] && [ -f "$d/.git" ]; then g="$CODE/${PARENT[$i]}/.git/modules/$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
+    else g="$d/.git"; fi
+    for k in git tree; do
+      p="$g"
+      if [ "$k" = tree ]; then [ -z "${PARENT[$i]}" ] || continue; p="$d/.claude"; fi
+      [ -e "$p" ] || [ -L "$p" ] || continue
+      [ -d "$p" ] && [ ! -L "$p" ] || { rm -f "$t"; fail "$p is not a folder (a link?): someone planted it"; }
+      ino="$(stat -c %i -- "$p")"
+      old=""
+      [ ! -f "$GITDIRS" ] || old="$(awk -F '\t' -v p="$p" '$3 == p { print $1 }' "$GITDIRS" | tail -1)"
+      if [ -n "$old" ] && [ "$old" != "$ino" ] && ! printf '%s\n' "${FRESH[@]}" | grep -qxF -- "$g"; then
+        rm -f "$t"
+        fail "$p is not the folder recorded at setup (inode $old, now $ino): a session may have moved it and made another. Check it; if you replaced it yourself, remove its line from $GITDIRS and run again"
+      fi
+      printf '%s\t%s\t%s\n' "$ino" "$k" "$p" >>"$t"
+    done
+  done
+  cmp -s "$t" "$GITDIRS" || CHANGED=1
+  install -D -m 644 "$t" "$GITDIRS"
+  rm -f "$t"
+}
+
+# settings_args: vm-settings.py's options from $ETC/sandbox.conf (G51: SANDBOX_ALLOW_GITHUB, from setup.env).
+settings_args() {
+  case "$(cat "$ETC/sandbox.conf" 2>/dev/null)" in
+    SANDBOX_ALLOW_GITHUB=no) SARGS=() ;;
+    SANDBOX_ALLOW_GITHUB=yes) SARGS=(--allow-github) ;;
+    *) fail "$ETC/sandbox.conf is not SANDBOX_ALLOW_GITHUB=no or yes: run guest-setup.sh (claude-vm install)" ;;
+  esac
+}
+
 # The managed and phone settings, with the exact paths that exist now (vm-settings.py says why).
 write_settings() {
-  local t
+  local t SARGS
+  settings_args
   t="$(mktemp -d)"
-  python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" ||
+  python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" ||
     { rm -rf "$t"; fail "the settings were not generated (vm-settings.py): no session unit may start"; }
   put "$t/m.json" "$CC/managed-settings.json" 644
   put "$t/p.json" "$CC/phone-settings.json" 644

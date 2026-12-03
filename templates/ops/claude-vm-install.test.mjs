@@ -327,7 +327,8 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   assert.equal(fs.statSync(join(d, 'guest-setup.sh')).mode & 0o777, 0o755);
   const fpub = read(r('home/owner/.ssh/claude-vm-fetch.pub')).split(' ').slice(0, 2).join(' ');
   assert.match(fpub, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/);
-  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${fpub}"\n`);
+  // G51 (fix 1a): SANDBOX_ALLOW_GITHUB is no when the conf leaves it out
+  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${fpub}"\nSANDBOX_ALLOW_GITHUB=no\n`);
   assert.equal(read(join(d, 'vm-git-serve.sh')), read(join(VM, 'guest/vm-git-serve.sh')));
   const stamp = read(f('setup-sha')).trim();
   assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
@@ -346,6 +347,10 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   assert.equal(tail(c.out), 'claude-vm-install: stage 1 done, run verify');
   assert.match(read(join(guestTar(), 'setup.env')), /^RC_CAPACITY=3$/m);
   assert.notEqual(read(f('setup-sha')).trim(), stamp);
+  // G51: the owner's yes reaches the guest the same way
+  fs.writeFileSync(conf, `${read(conf)}SANDBOX_ALLOW_GITHUB=yes\n`);
+  assert.equal(tail(install().out), 'claude-vm-install: stage 1 done, run verify');
+  assert.match(read(join(guestTar(), 'setup.env')), /^SANDBOX_ALLOW_GITHUB=yes$/m);
 });
 
 test('a failed guest setup stops install and keeps the old stamp, so the next install runs it again; a stopped VM is refused', () => {
@@ -391,6 +396,15 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   assert.match(ud, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept/);
   assert.match(ud, /^ {6}RequiredBy=systemd-networkd\.service$/m);
   assert.match(ud, /\[install, -d, -m, '2750', -o, claude, -g, claude-ro, \/home\/claude\/code\]/);
+  // Fix 1a item 16: noble's cloud-init rejects `ssh_genkeytypes: []` ("[] is too short"), so the first boot
+  // ends degraded and `cloud-init status --wait` exits 2. Its own schema check runs here when it is installed.
+  const ci = which('cloud-init');
+  if (ci) {
+    w(f('ud-schema.yaml'), ud);
+    const s = spawnSync(ci, ['schema', '--config-file', f('ud-schema.yaml')], { encoding: 'utf8' });
+    assert.equal(s.status, 0, `cloud-init schema: ${s.stdout}${s.stderr}`);
+  }
+  assert.match(ud, /^ssh_genkeytypes: \[ed25519\]$/m);
   const py = which('python3');
   if (!py || spawnSync(py, ['-c', 'import yaml']).status !== 0) return;
   const p = spawnSync(py, ['-I', '-c', `import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))`], { input: ud, encoding: 'utf8' });
@@ -650,13 +664,54 @@ function cli(args, { input = '', env = {} } = {}) {
 const sshLog = () => log().filter((l) => l.startsWith('ssh '));
 const setMode = (m) => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(/^SIGNIN_MODE=.*$/m, `SIGNIN_MODE=${m}`)); };
 
+// Fix 1a item 12: a fetch outside the sandbox may run gc or maintenance, which packs the loose refs whose
+// denies (refs/heads/main, refs/remotes/origin/main) then point at nothing. Sync turns both off and fails when
+// either is no longer a loose file. The remote command runs here for real against a local clone.
+test('claude-vm sync: git with gc and maintenance off; it fails when main or origin/main is no longer a loose ref', () => {
+  installed();
+  fs.rmSync(f('log'));
+  w(f('ssh-out'), 'abc1234\n');
+  assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
+  const s = sshLog()[0];
+  const gits = s.match(/\/usr\/bin\/git\b/g).length;
+  assert.ok(gits >= 3, s);
+  assert.equal((s.match(/\/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false /g) || []).length, gits, s);
+  w(f('ssh-rc'), '1\n');
+  w(f('ssh-out'), '');
+  assert.match(cli(['sync', 'saku']).out, /^claude-vm: FAIL: sync saku: /m);
+  fs.rmSync(f('ssh-rc'));
+  // the remote command, run here with the clone at a local path and no sudo
+  const remote = s.slice(s.indexOf('vmadmin@192.168.123.10 ') + 'vmadmin@192.168.123.10 '.length);
+  const g = (cwd, ...a) => { const p = spawnSync('git', a, { cwd, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: T, GIT_CONFIG_NOSYSTEM: '1' } }); assert.equal(p.status, 0, p.stderr); return p.stdout; };
+  const origin = join(T, 'origin.git'), seed = join(T, 'seed');
+  g(T, 'init', '-q', '--bare', '-b', 'main', origin);
+  g(T, 'init', '-q', '-b', 'main', seed);
+  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one');
+  g(seed, 'push', '-q', origin, 'main');
+  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('/home/claude/code/saku', dir)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const loose = join(T, 'loose'), packed = join(T, 'packed');
+  g(T, 'clone', '-q', origin, loose);
+  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'two');
+  g(seed, 'push', '-q', origin, 'main');
+  const ok = sync(loose);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.trim(), g(seed, 'rev-parse', '--short', 'HEAD').trim());
+  // up to date, so the fetch and the merge write no ref: packed refs stay packed
+  g(T, 'clone', '-q', origin, packed);
+  g(packed, 'pack-refs', '--all', '--prune');
+  assert.ok(!fs.existsSync(join(packed, '.git/refs/heads/main')));
+  const bad = sync(packed);
+  assert.notEqual(bad.status, 0, 'a packed refs/heads/main must fail the sync');
+  assert.equal(bad.stdout, '');
+});
+
 test('claude-vm: commands as claude run with an empty environment and no login shell; git with hooks off', () => {
   installed();
   fs.rmSync(f('log'));
   w(f('ssh-out'), 'abc1234\n');
   assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
   const s = sshLog()[0];
-  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
+  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
   assert.match(s, /-i \S+home\/owner\/\.ssh\/claude-vm .*StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+home\/owner\/\.ssh\/claude-vm\.known_hosts/);
   for (const bad of ['../etc', '-x', 'a b', 'a;b', '', '.hidden', 'a..b']) assert.equal(cli(['sync', bad]).code, 1, bad);
   fs.rmSync(f('log'));
@@ -691,7 +746,7 @@ test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, ne
   cli(['attach', 'saku']);
   assert.match(sshLog()[0], / -t vmadmin@\S+ sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock attach -t saku$/);
   cli(['new', 'saku', 'fix-1']);
-  assert.match(sshLog()[1], /git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -C \/home\/claude\/code\/saku worktree add --quiet -b wt\/fix-1 \/home\/claude\/code\/saku\/\.claude\/worktrees\/fix-1 main && sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock new-window -t saku -n fix-1/);
+  assert.match(sshLog()[1], /git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku worktree add --quiet -b wt\/fix-1 \/home\/claude\/code\/saku\/\.claude\/worktrees\/fix-1 main && sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock new-window -t saku -n fix-1/);
   assert.equal(cli(['new', 'saku', 'Bad Name']).code, 1);
   assert.match(cli(['signin']).out, /for SIGNIN_MODE=login/);
   assert.match(cli(['clear-token']).out, /token removed from the VM/);

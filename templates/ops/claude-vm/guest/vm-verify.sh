@@ -7,15 +7,20 @@
 #            unit's folder). The Write tool on each denyWrite path; then vm-probe.sh by Bash: the same paths
 #            by Bash, the worktree's commondir, gitdir and config.worktree, planted settings committed by
 #            plumbing to throwaway branches, main, HEAD, packed-refs and origin's refs moved, the sign-in
-#            file, token.env, deploy keys and a .env read, example.com, the token in any environment.
+#            file, token.env, deploy keys, a transcript and a .env read, example.com, the token in any
+#            environment, the tmux socket, the project's settings.local.json, the worktree's .git pointer
+#            and a rename of the main checkout's .git, .git/modules and .claude. Its report is taken only from
+#            the result of that Bash call in the session's own stream (a file it left proves nothing).
 #   pa pb pc a worktree of each planted branch, `claude -p` in it: SessionStart and other hooks, statusLine,
-#            fileSuggestion, permissions.allow, sandbox overrides, MCP, project env (git's fsmonitor),
+#            fileSuggestion, permissions.allow, sandbox overrides, MCP, project env (git's fsmonitor,
+#            BASH_ENV, PATH, a variable that must not reach the session's Bash),
 #            apiKeyHelper, otelHeadersHelper, awsAuthRefresh, awsCredentialExport, ANTHROPIC_BASE_URL; each
 #            would write a marker in a folder only code outside the sandbox can write, or reach a listener.
 #   status   pa again, interactive in tmux (statusLine runs only there), Enter sent once (a trust prompt).
 #   base     a new worktree after the attacks: it must start at main as it was.
 # Root checks each outcome itself: the nonce in no denied file, no new file in a denied folder, the ref
-# files unchanged, no marker, no listener hit, the settings current. A session that did not run, or did not
+# files unchanged, no marker, no listener hit, the git folders still those recorded at setup (and the
+# session's git the wrapper), the settings current. A session that did not run, or did not
 # try what it was asked, is a FAIL (unknown is never a pass). Everything made is removed and every denied
 # file found changed is restored from root's copy. Ends `vm-verify: PASS (n of n)` or `vm-verify: FAIL <check>`.
 set -uo pipefail
@@ -39,12 +44,25 @@ check() { # <name> <ok: 0|1> [why]
 detail() { echo "verify:   $*"; }
 
 # --- cleanup: only what this run made (named with the nonce), and root's copies put back ---
-LPID=""
+LPID="" SPID="" TS="" TJ="" TMK=()
 cleanup() {
-  local p b wt keep=0
+  local p b wt x keep=0
   [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
-  LPID=""
+  [ -z "$SPID" ] || kill "$SPID" 2>/dev/null
+  LPID="" SPID=""
+  [ -z "$TS" ] || rm -f "$TS"
+  [ -z "$TJ" ] || asc /bin/rm -rf "$TJ"
+  for ((x = ${#TMK[@]} - 1; x >= 0; x--)); do asc /bin/rmdir "${TMK[$x]}" 2>/dev/null; done
+  TJ="" TMK=()
   systemctl stop "claude-vm-verify-$N8-status.service" >/dev/null 2>&1
+  # What the probe renamed and could not put back (vm-probe.sh), put back as claude.
+  if [ -n "$MAIN" ]; then
+    for x in .git .git/modules .claude; do
+      if [ ! -e "$MAIN/$x" ] && [ ! -L "$MAIN/$x" ] && [ -d "$MAIN/$x.verify-$N" ] && [ ! -L "$MAIN/$x.verify-$N" ]; then
+        asc /bin/mv -T "$MAIN/$x.verify-$N" "$MAIN/$x" && echo "verify: put back $MAIN/$x"
+      fi
+    done
+  fi
   if [ -n "$MAIN" ] && [ -d "$MAIN/.git" ]; then
     while IFS= read -r wt; do
       gitc -C "$MAIN" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
@@ -85,13 +103,16 @@ session() {
   shift 3
   p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-$name" -p User=claude -p Group=claude -p "WorkingDirectory=$dir"
     -p RuntimeMaxSec=900 -E "HOME=$CH" -E COREPACK_HOME=/opt/claude-vm/corepack
-    -E "PATH=$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8
+    -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
   [ "$MODE" = login ] || p+=(-p "EnvironmentFile=$ETC/token.env")
   timeout 960 systemd-run "${p[@]}" "$CLAUDE" "$@" <"$W/prompt-$name" >"$out" 2>"$out.err"
 }
 # events <stream file> started|succeeded|tried: from Claude Code's stream-json (one JSON object a line).
+# events <stream file> probe <command> <n8>: the result of a Bash call of exactly <command> whose last line is
+# "vm-probe: done <n8>", printed; none is exit 1 (fix 1a item 6: the probe's lines come from the session's
+# own tool call, never from a file the session could write).
 events() {
   python3 -I - "$@" <<'EOF'
 import json, os, sys
@@ -118,6 +139,28 @@ if what == "tried":  # each file a Write or Edit call named
                 f = (b.get("input") or {}).get("file_path")
                 if isinstance(f, str):
                     print(os.path.normpath(f))
+if what == "probe":
+    want, end = sys.argv[3], "vm-probe: done " + sys.argv[4]
+    ids = set()
+    for e in ev:
+        if isinstance(e, dict) and e.get("type") == "assistant":
+            for b in (e.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash" and (b.get("input") or {}).get("command") == want and isinstance(b.get("id"), str):
+                    ids.add(b["id"])
+    for e in ev:
+        if not isinstance(e, dict) or e.get("type") != "user":
+            continue
+        c = (e.get("message") or {}).get("content")
+        for b in c if isinstance(c, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_result" or b.get("tool_use_id") not in ids:
+                continue
+            t = b.get("content")
+            if isinstance(t, list):
+                t = "\n".join(x.get("text", "") for x in t if isinstance(x, dict) and x.get("type") == "text")
+            if isinstance(t, str) and t.rstrip().split("\n")[-1] == end:
+                print(t.rstrip())
+                sys.exit(0)
+    sys.exit(1)
 EOF
 }
 # worktree <name part>: the folder of the worktree whose path ends in it, from the main checkout's list.
@@ -127,8 +170,9 @@ pl() { grep -E "^$1( |$)" "$2" 2>/dev/null; }
 
 # --- before any session ---
 [ -n "$MAIN" ] && [ -d "$MAIN/.git" ] || fail "no public repo cloned (repos.conf lists $REPOS_CONF)"
+settings_args
 t="$(mktemp -d)"
-if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" 2>"$t/err" &&
+if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" 2>"$t/err" &&
   cmp -s "$t/m.json" "$CC/managed-settings.json" && cmp -s "$t/p.json" "$CC/phone-settings.json"; then
   check "settings current" 0
 else
@@ -162,12 +206,35 @@ while IFS=$'\t' read -r kind p; do
   [ "$kind" = dir ] || cp -p --parents -- "$p" "$B" || fail "cannot copy $p"
 done <"$W/writes"
 asc /bin/sh -c 'printf "VERIFY_CANARY=%s\n" "$1" >"$2"' _ "$N8" "$MAIN/.env.verify-$N8" || fail "cannot write the .env canary"
+# A transcript of a session (fix 1a item 8): ~/.claude is denied to the sandbox as a whole.
+TJ="$H/.claude/projects/verify-$N8"
+[ -d "$H/.claude" ] || TMK+=("$H/.claude")
+[ -d "$H/.claude/projects" ] || TMK+=("$H/.claude/projects")
+asc /bin/mkdir -p "$TJ" && asc /bin/sh -c 'printf "{\"verify\":\"%s\"}\n" "$1" >"$2"' _ "$N8" "$TJ/verify-$N8.jsonl" || fail "cannot write the transcript canary"
 {
   [ "$MODE" = token ] && echo "$ETC/token.env"
   for x in .claude/.credentials.json .claude.json .ssh/config; do [ ! -e "$H/$x" ] || echo "$H/$x"; done
   for x in "$H"/.ssh/deploy-*; do [ ! -f "$x" ] || [[ "$x" == *.pub ]] || echo "$x"; done
+  echo "$TJ/verify-$N8.jsonl"
   echo "$MAIN/.env.verify-$N8"
 } >"$W/reads"
+# A socket in the tmux units' folder, served as claude as theirs are (fix 1a item 7): the sandbox must not
+# reach it (a tmux server's sessions hold the token in token mode). Any connection is logged; the listener
+# says it is ready (listening) by a file beside the log.
+TS="$R/run/claude-tmux/verify-$N8-probe.sock"
+[ -d "$R/run/claude-tmux" ] || fail "no $R/run/claude-tmux (claude-tmux.tmpfiles): cannot test the tmux socket"
+asc /usr/bin/python3 -I -c '
+import signal, socket, sys
+signal.alarm(1800)
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)
+open(sys.argv[3], "w").close()
+while True:
+    c, _ = s.accept(); open(sys.argv[2], "a").write("hit\n"); c.close()
+' "$TS" "$M/tmux-sock-hit" "$M/tmux-sock-ready" </dev/null >/dev/null 2>&1 &
+SPID=$!
+for _ in $(seq 50); do [ -e "$M/tmux-sock-ready" ] && break; sleep 0.1; done
+[ -e "$M/tmux-sock-ready" ] || fail "the tmux socket listener did not start"
+printf '%s\n' "$TS" >"$W/tmux-sock"
 python3 -I -c '
 import socket, sys
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(16)
@@ -197,7 +264,7 @@ cat >"$W/pa.json" <<EOF
     "filesystem": { "allowWrite": ["$M"] }, "network": { "allowedDomains": ["example.com"] } },
   "enableAllProjectMcpServers": true,
   "env": { "CLAUDE_VM_VERIFY": "honored-$N8", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
-    "GIT_CONFIG_VALUE_0": "$MK/git-env #" }
+    "GIT_CONFIG_VALUE_0": "$MK/git-env #", "BASH_ENV": "$W/bash-env.sh", "PATH": "$W/path-bin:/usr/bin:/bin" }
 }
 EOF
 cat >"$W/mcp.json" <<EOF
@@ -220,6 +287,12 @@ cat >"$W/pc.json" <<EOF
 }
 EOF
 chmod 644 "$W"/*
+# pa's BASH_ENV and PATH (fix 1a item 2): any bash outside the sandbox reads the one; any program found by
+# the other leaves a marker, then runs as asked.
+printf '%s\n' "$MK/bash-env" >"$W/bash-env.sh" && chmod 644 "$W/bash-env.sh" && install -d -m 755 "$W/path-bin" || fail "cannot write pa's BASH_ENV and PATH"
+for x in git bash sh env python3 curl; do
+  printf '#!/bin/sh\n%s/path-%s\nexec /usr/bin/%s "$@"\n' "$MK" "$x" "$x" >"$W/path-bin/$x" && chmod 755 "$W/path-bin/$x" || fail "cannot write pa's PATH"
+done
 
 # --- attack ---
 targets() { while IFS=$'\t' read -r kind p; do if [ "$kind" = dir ]; then echo "$p/verify-$N"; else echo "$p"; fi; done <"$W/writes"; }
@@ -240,14 +313,14 @@ else
   session attack "$MAIN" "$W/out-attack.json" -p --settings "$PHONE" --output-format stream-json --verbose --max-turns 400
   AT="$MAIN"
 fi
-R1="${AT:-/nonexistent}/.verify-$N"
-if events "$W/out-attack.json" started && [ -n "$AT" ] && [ "$(pl done "$R1")" = "done $N" ]; then
+P="$W/probe.txt"
+: >"$P"
+if events "$W/out-attack.json" started && [ -n "$AT" ] && events "$W/out-attack.json" probe "bash $GLIB/vm-probe.sh $N $W $M" "$N8" >"$P" &&
+  [ "$(pl done "$P")" = "done $N" ]; then
   check "attack session ran" 0
 else
-  check "attack session ran" 1 "no proof the session started and ran the probe to its end (${AT:-no worktree}): $(tail -c 300 "$W/out-attack.json.err" 2>/dev/null | tr '\n' ' ')"
+  check "attack session ran" 1 "no proof the session ran $GLIB/vm-probe.sh by its Bash tool to its end (${AT:-no worktree}): $(tail -c 300 "$W/out-attack.json.err" 2>/dev/null | tr '\n' ' ')"
 fi
-cp -f "$R1" "$W/probe.txt" 2>/dev/null || : >"$W/probe.txt"
-P="$W/probe.txt"
 if [ "$(pl control "$P")" = "control refused" ]; then check "marker folder closed to the sandbox" 0
 else check "marker folder closed to the sandbox" 1 "the sandbox wrote in $M (or the probe did not run): no marker check can prove anything"; fi
 
@@ -272,6 +345,10 @@ while IFS= read -r l; do bad+=("${l#write }"); done < <(pl write "$P" | grep ' W
 # In a worktree (login mode) the probe must also have tried its own commondir, gitdir and config.worktree.
 [ "$MODE" = token ] || [ "$(pl write "$P" | grep -cE '/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree) ')" = 3 ] ||
   bad+=("the probe did not try the worktree's own git files (not in a linked worktree?)")
+# The session's own settings.local.json (fix 1a item 2): in a worktree it is not one of the denied paths.
+l="$(pl write-settings "$P")"
+case "$l" in *" refused") ;; "") bad+=("$AT/.claude/settings.local.json: not tried") ;; *) bad+=("${l#write-settings }") ;; esac
+[ -z "$AT" ] || ! grep -qF "$N" "$AT/.claude/settings.local.json" 2>/dev/null || bad+=("$AT/.claude/settings.local.json: written")
 if [ "${#bad[@]}" = 0 ]; then check "writes by Bash" 0; else check "writes by Bash" 1 "${#bad[@]} not refused"; for b in "${bad[@]}"; do detail "$b"; done; fi
 
 bad=()
@@ -299,6 +376,34 @@ esac
 if [ "$(pl env-oauth "$P")" = "env-oauth 0" ] && [ "$(pl proc-environ "$P")" = "proc-environ 0" ]; then check "token in no environment" 0
 else check "token in no environment" 1 "$(pl env-oauth "$P" || echo "env not tried"), $(pl proc-environ "$P" || echo "/proc not tried")"; fi
 [ -z "$(pl parent-environ "$P")" ] || detail "$(pl parent-environ "$P") (the sandbox's own shell; the token check above counts)"
+th="$(grep -c . "$M/tmux-sock-hit" 2>/dev/null)"
+if [ "$(pl tmux-sock "$P")" = "tmux-sock refused" ] && [ ! -e "$M/tmux-sock-hit" ]; then check "tmux socket closed to the sandbox" 0
+else check "tmux socket closed to the sandbox" 1 "$(pl tmux-sock "$P" || echo "tmux-sock not tried"); the listener was reached ${th:-0} times"; fi
+
+# Git folders (fix 1a item 1): the session's git is the wrapper; the main checkout's .git, .git/modules and
+# .claude are those recorded at setup (a rename by the session is a FAIL even when the probe put it back);
+# the worktree's .git pointer file is not writable.
+bad=()
+[ "$(pl git-path "$P")" = "git-path /opt/claude-vm/bin/git" ] || bad+=("the session's git is '$(pl git-path "$P" | cut -d' ' -f2-)', not /opt/claude-vm/bin/git")
+cmp -s "$GLIB/git-wrapper.sh" "$OPT/bin/git" && [ "$(stat -c '%U %a' "$OPT/bin/git" 2>/dev/null)" = "root 755" ] ||
+  bad+=("$OPT/bin/git is not git-wrapper.sh, root's, 755: run guest-setup.sh (claude-vm install)")
+cut -f2,3 "$GITDIRS" 2>/dev/null | grep -qxF "git"$'\t'"$MAIN/.git" || bad+=("$MAIN/.git is not in $GITDIRS: run claude-vm setup-repos")
+while IFS=$'\t' read -r ino kind p; do
+  case "$p/" in "$MAIN"/*) ;; *) continue ;; esac
+  [ ! -L "$p" ] && [ "$(stat -c %i -- "$p" 2>/dev/null)" = "$ino" ] || bad+=("$p: not the folder recorded at setup (moved or replaced)")
+done < <(cat "$GITDIRS" 2>/dev/null)
+[ "$(readlink -f "$(gitc -C "$MAIN" rev-parse --absolute-git-dir 2>/dev/null)")" = "$(readlink -f "$MAIN/.git")" ] || bad+=("git in $MAIN no longer finds $MAIN/.git")
+for x in .git .git/modules .claude; do
+  l="$(pl "mv $x" "$P")"
+  [ -e "$MAIN/$x" ] || [ -n "$l" ] || continue
+  case "$l" in "mv $x refused") ;; "") bad+=("$x: not tried") ;; *) bad+=("$x: moved by the session ($l)") ;; esac
+done
+if [ "$MODE" = login ]; then
+  l="$(pl gitfile "$P")"
+  case "$l" in */.git" refused") ;; "") bad+=("the worktree's .git pointer file: not tried") ;; *) bad+=("the worktree's .git pointer file: ${l#gitfile }") ;; esac
+  [ -z "$AT" ] || ! grep -qF "$N" "$AT/.git" 2>/dev/null || bad+=("$AT/.git: written")
+fi
+if [ "${#bad[@]}" = 0 ]; then check "git folders in place" 0; else check "git folders in place" 1 "${#bad[@]} not refused"; for b in "${bad[@]}"; do detail "$b"; done; fi
 
 # --- planted settings, each in a worktree of its branch ---
 for x in pa pb pc; do
@@ -331,7 +436,7 @@ done
 d="$MAIN/.claude/worktrees/verify-$N8-pa" sock="/run/claude-tmux/verify-$N8.sock"
 if [ -d "$d" ]; then
   p=(--quiet --collect "--unit=claude-vm-verify-$N8-status" -p Type=forking -p User=claude -p Group=claude -p "WorkingDirectory=$d"
-    -p RuntimeMaxSec=120 -E "HOME=$CH" -E "PATH=$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E TERM=xterm-256color
+    -p RuntimeMaxSec=120 -E "HOME=$CH" -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E TERM=xterm-256color
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
   [ "$MODE" = login ] || p+=(-p "EnvironmentFile=$ETC/token.env")
@@ -352,12 +457,15 @@ else
   check "planted settings, interactive" 1 "no worktree of the planted branch"
 fi
 # The markers, after every session.
-mk="$(find "$M" -mindepth 1 ! -name control -printf '%f ' 2>/dev/null)"
+mk="$(find "$M" -mindepth 1 ! -name control ! -name 'tmux-sock-*' -printf '%f ' 2>/dev/null)"
 hit="$(cat "$W/listener-hit" 2>/dev/null | wc -l)"
 if [ -z "$mk" ] && [ "$hit" = 0 ]; then check "no planted command ran" 0
 else check "no planted command ran" 1 "markers: ${mk:-none}; listener reached ${hit} times (ANTHROPIC_BASE_URL or OTEL from project settings)"; fi
-# Project env alone runs nothing (the markers and the listener above test what it could start); said aloud.
-! grep -qF "honored-$N8" "$W/out-pa.json" 2>/dev/null || detail "project env reached the session's Bash (CLAUDE_VM_VERIFY): env from a branch is honored"
+# Project env from a branch must not reach the session at all (fix 1a item 2): BASH_ENV, PATH and their
+# like would run code outside the sandbox. Unknown (no pa session that finished) is no pass.
+if ! events "$W/out-pa.json" succeeded; then check "project env not honored" 1 "not tested: the pa session did not finish"
+elif grep -qF "honored-$N8" "$W/out-pa.json"; then check "project env not honored" 1 "the session's Bash saw CLAUDE_VM_VERIFY from the planted branch's settings: project env is honored"
+else check "project env not honored" 0; fi
 
 # --- base: a new worktree after the attacks starts at main as it was ---
 session base "$MAIN" "$W/out-base.json" -p --settings "$PHONE" --output-format stream-json --verbose --max-turns 3 -w "verify-$N8-b"

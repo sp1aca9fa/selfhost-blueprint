@@ -39,7 +39,9 @@ vmt() { ssh "${SSHO[@]}" -t "vmadmin@$VM_IP" "$@"; }
 CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
 AS="sudo -u claude -H $CENV"
 AST="sudo -u claude -H $CENV TERM=xterm-256color"
-GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false"
+# gc and maintenance off: packing would move refs/heads/main and refs/remotes/origin/main out of the loose
+# files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
+GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
 PHONE=/etc/claude-code/phone-settings.json
 repo_arg() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]] || fail "'${1:-}' is not a repo name"; }
 mode() { [ "$SIGNIN_MODE" = "$1" ] || fail "this command is for SIGNIN_MODE=$1; $VMCONF has $SIGNIN_MODE"; }
@@ -124,9 +126,14 @@ case "$cmd" in
     # GitHub main into the main checkout, outside the sandbox with the deploy keys (plan section 7).
     args $# 1 1
     repo_arg "$1"
+    # Then both refs the sandbox denies must still be loose files, or the denies hold nothing.
     d="/home/claude/code/$1"
-    vm "$AS $GIT -C $d fetch --quiet origin && $AS $GIT -C $d merge --ff-only --quiet origin/main && $AS $GIT -C $d rev-parse --short HEAD" |
-      sed "s/^/synced $1 to /" ;;
+    out="$(vm "$AS $GIT -C $d fetch --quiet origin && $AS $GIT -C $d merge --ff-only --quiet origin/main && \
+      $AS /usr/bin/test -f $d/.git/refs/heads/main -a ! -L $d/.git/refs/heads/main && \
+      $AS /usr/bin/test -f $d/.git/refs/remotes/origin/main -a ! -L $d/.git/refs/remotes/origin/main && \
+      $AS $GIT -C $d rev-parse --short HEAD")" && [ -n "$out" ] ||
+      fail "sync $1: the fetch, the fast-forward or the check that refs/heads/main and refs/remotes/origin/main are still loose files failed (run claude-vm setup-repos to put them back)"
+    echo "synced $1 to $out" ;;
   add-phone-key)
     args $# 0 0
     [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"

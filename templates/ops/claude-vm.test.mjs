@@ -220,6 +220,7 @@ test('every value is checked before use: a bad one stops the script before nft r
   const cases = [
     [{ SIGNIN_MODE: 'both' }, /SIGNIN_MODE='both' .* is not valid/],
     [{ SIGNIN_MODE: '' }, /SIGNIN_MODE='' .* is not valid/],
+    [{ SANDBOX_ALLOW_GITHUB: 'true' }, /SANDBOX_ALLOW_GITHUB='true' .* is not valid/], // G51: no or yes, absent is no
     [{ VM_NAME: 'Claude VM' }, /VM_NAME='Claude VM'/],
     [{ VM_BRIDGE: '"virbr-claude" accept #' }, /VM_BRIDGE=/],
     [{ VM_BRIDGE: 'virbr-claudeclaude' }, /VM_BRIDGE='virbr-claudeclaude'/], // over the 15-byte interface name limit
@@ -302,6 +303,9 @@ test('the network, slice and guest wall templates render with the conf values an
   const g = render(join(VM, 'guest/guest-wall.nft'));
   assert.equal(g.code, 0, g.out);
   assert.match(g.out, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept\n\s*meta nfproto ipv6 drop\n\s*ip daddr @private4 drop/);
+  // Fix 1a item 14: DHCP (udp 67) goes only to the broadcast address and the host, never to any LAN host.
+  assert.match(g.out, /^\s*ip daddr \{ 255\.255\.255\.255, 192\.168\.123\.1 \} udp dport 67 accept$/m);
+  assert.doesNotMatch(g.out, /^\s*udp dport 67 accept$/m);
   for (const out of [net.out, slice.out, g.out]) assert.doesNotMatch(out, /@[A-Z0-9_]+@/);
   w(join(T, 'bad.tpl'), 'x=@NOT_A_KEY@\n');
   assert.match(render(join(T, 'bad.tpl')).out, /FAIL: @NOT_A_KEY@ left unfilled/);

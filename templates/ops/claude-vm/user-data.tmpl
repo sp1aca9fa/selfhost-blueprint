@@ -22,8 +22,9 @@ users:
     lock_passwd: true
     groups: [claude-ro]
 # The host made this key and pinned it in the owner's known_hosts, so the first ssh is already checked.
+# ssh_keys given: cloud-init installs them and generates none; [] fails its schema (it needs one or more).
 ssh_deletekeys: true
-ssh_genkeytypes: []
+ssh_genkeytypes: [ed25519]
 ssh_keys:
   ed25519_private: |
     @HOSTKEY_PRIV@
