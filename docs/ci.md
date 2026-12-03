@@ -353,8 +353,6 @@ after the revert: the revert itself goes in under the installed filter.
   where it is checked out and one not read fails.
 - Reviewers that depend on whether a change is visible (UX, trust) are not required: "visible" is not
   a path.
-- `.md` files under `.claude/` other than the exact entries, and a `CLAUDE.md` below the root, stay
-  Tier 0 (W87).
 - A symlink at a trust path, or an `@` import in a rules file, moves that content to its target's
   floor; a review of the link or import refuses a target off the Paths list.
 - Deleting the workflow silences the check, and nothing inside it can detect that. The Paths list

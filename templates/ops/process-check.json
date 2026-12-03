@@ -11,6 +11,7 @@
     "ops/update-server.test.mjs",
     ".github/workflows/",
     "**/.claude/",
+    "**/.claude",
     "**/.mcp.json",
     "**/CLAUDE.md",
     "**/CLAUDE.local.md",
@@ -58,6 +59,7 @@
     "What limits a Claude session: everything under every `.claude/` folder (settings, hooks, commands, skills, rules and agents, the reviewers' among them), every `.mcp.json`, every `CLAUDE.md` and `CLAUDE.local.md`, and the rules file they name, `private/ops/claude-rules.md`": {
       "patterns": [
         "**/.claude/",
+        "**/.claude",
         "**/.mcp.json",
         "**/CLAUDE.md",
         "**/CLAUDE.local.md",

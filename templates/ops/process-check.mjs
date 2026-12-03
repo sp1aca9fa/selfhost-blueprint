@@ -198,10 +198,11 @@ const matchesAny = (matchers, path) => matchers.some((re) => re.test(path));
 
 // What Claude Code loads into a session (W87): anything under a `.claude/` folder (settings, hooks,
 // commands, skills, rules, agents), every `.mcp.json` and every CLAUDE.md or CLAUDE.local.md, at any
-// depth (a session started in a subfolder of a monorepo loads that folder's own). tier0 never covers
+// depth (a session started in a subfolder of a monorepo loads that folder's own), and a `.claude`
+// that is itself one file (a symlinked folder). tier0 never covers
 // these, whatever the config says (`**/*.md` and the test globs would): such a file floors at 1 at
 // least, and at 2 where tier2 names it.
-const SESSION = /(?:^|\/)(?:\.claude\/|\.mcp\.json$|CLAUDE(?:\.local)?\.md$)/;
+const SESSION = /(?:^|\/)(?:\.claude(?:\/|$)|\.mcp\.json$|CLAUDE(?:\.local)?\.md$)/;
 
 /**
  * The lowest tier the paths allow. Gitlinks are left out: `readCommit` has replaced each by its

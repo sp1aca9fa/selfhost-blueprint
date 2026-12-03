@@ -2052,7 +2052,8 @@ Some later paragraph.
     for (const path of ['.claude/hooks/README.md', '.claude/commands/x.md', '.claude/skills/a/SKILL.md',
       '.claude/rules/r.md', '.claude/agents/other.md', '.claude/hooks/guard.test.mjs', 'apps/web/CLAUDE.md',
       'CLAUDE.local.md', 'packages/x/CLAUDE.local.md', '.mcp.json', 'apps/web/.claude/skills/x/SKILL.md',
-      'collectors/.claude/agents/a.md', 'apps/web/.claude/settings.json', 'apps/web/.mcp.json']) {
+      'collectors/.claude/agents/a.md', 'apps/web/.claude/settings.json', 'apps/web/.mcp.json', '.claude',
+      'apps/web/.claude']) {
       for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
     }
     // Names that only look alike stay docs or tests.
@@ -2066,7 +2067,7 @@ Some later paragraph.
     const config = parseConfig(JSON.stringify({ tier2: [], tier2New: [], tier0: ['**'], notFetched: {}, reviews: { 0: [], 1: [], 2: [], 3: [] }, profileBullets: {} }));
     const floor = (path) => floorOf([{ path, status: 'M' }], config.matchers);
     for (const path of ['.claude/x.md', '.claude/settings.json', 'CLAUDE.md', 'a/b/CLAUDE.local.md', '.mcp.json',
-      'apps/web/.claude/x.md', 'apps/web/.mcp.json']) assert.equal(floor(path), 1, path);
+      'apps/web/.claude/x.md', 'apps/web/.mcp.json', '.claude', 'docs/.claude']) assert.equal(floor(path), 1, path);
     for (const path of ['README.md', 'src/a.ts', 'a.mcp.json', 'x.claude/a.md', 'NOTCLAUDE.md']) assert.equal(floor(path), 0, path);
   });
 
