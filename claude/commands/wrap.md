@@ -14,8 +14,9 @@ Work through these in order, quietly; fix gaps instead of listing them.
    `~/code/sp1aca9fa/selfhost-blueprint/private/global-actions.md`). File any that are not, in full.
    An actions file that is an index (`/build` section 6) gets each item as its own file, then its
    `build` and `check`. Then `node ~/code/sp1aca9fa/selfhost-blueprint/tools/stand-ins.mjs`: exit 1
-   (sandbox stand-ins a session left behind) adds its last line, the `rm` line, as an owner step in
-   the global actions file, unless an open step there already holds that line.
+   (sandbox stand-ins a session left behind) needs the owner's step in the global actions file that
+   holds its last line (the same `--rm` command each time, which looks again when it runs): add it,
+   or, when one is open, update its count and date; never a second one.
 2. Lasting instructions. An instruction from the owner in chat that outlives the task goes into the
    project's rules or Claude's memory (check for an existing entry first; update, do not duplicate).
 3. Agents. List every agent still running (id, task, spec path, files it may edit). Do not wait for
