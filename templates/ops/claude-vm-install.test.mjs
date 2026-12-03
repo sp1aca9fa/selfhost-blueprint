@@ -22,7 +22,7 @@ const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
-const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
 
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
@@ -38,6 +38,9 @@ const FAKES = {
 case "$1" in
   show) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
   is-active) if grep -qx "$2" "$FAKE/active" 2>/dev/null; then echo active; else echo inactive; exit 3; fi ;;
+  is-enabled) if grep -qx "$2" "$FAKE/enabled" 2>/dev/null; then echo enabled; else echo disabled; exit 1; fi ;;
+  enable) echo "$3" >>"$FAKE/enabled" ;;
+  disable) grep -vx "$3" "$FAKE/enabled" >"$FAKE/enabled.new" || true; mv "$FAKE/enabled.new" "$FAKE/enabled" ;;
 esac`,
   'apt-get': 'echo "apt-get $*" >>"$FAKE/log"',
   chown: 'echo "chown $*" >>"$FAKE/log"',
@@ -253,7 +256,8 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.equal(read(r('etc/systemd/system/machine.slice.d/50-claude-vm.conf')), '[Slice]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n'.replace('[Slice]\n', read(join(VM, 'machine-slice.conf')).split('CPUWeight')[0]));
   assert.equal(read(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')), read(join(VM, 'qemu-hook')));
   assert.equal(fs.statSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')).mode & 0o777, 0o755);
-  for (const [l, t] of [['usr/local/sbin/claude-vm-wall', 'claude-vm-wall.sh'], ['usr/local/bin/claude-vm', 'claude-vm.sh'], ['usr/local/sbin/claude-vm-install', 'install.sh']]) {
+  for (const [l, t] of [['usr/local/sbin/claude-vm-wall', 'claude-vm-wall.sh'], ['usr/local/bin/claude-vm', 'claude-vm.sh'], ['usr/local/sbin/claude-vm-install', 'install.sh'],
+    ['usr/local/bin/box-push', 'box-push.sh'], ['usr/local/sbin/claude-vm-bundle', 'claude-vm-bundle.sh']]) {
     assert.equal(fs.readlinkSync(r(l)), r(`${LIB}/claude-vm/${t}`));
   }
   assert.equal(read(r(`${LIB}/claude-vm/guest/guest-wall.nft`)), read(join(VM, 'guest/guest-wall.nft')));
@@ -270,6 +274,15 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.equal(read(r('home/owner/.ssh/claude-vm.known_hosts')), `192.168.123.10 ${hostPub}\n`);
   assert.match(read(r('home/owner/.ssh/claude-vm.pub')), /^ssh-ed25519 /);
   assert.ok(L.includes(`chown owner: ${r('home/owner/.ssh/claude-vm')} ${r('home/owner/.ssh/claude-vm.pub')}`));
+  assert.ok(L.includes(`chown owner: ${r('home/owner/.ssh/claude-vm-fetch')} ${r('home/owner/.ssh/claude-vm-fetch.pub')}`));
+  // the daily bundles: owner-only folder, not-apps lines, the units with the owner, the timer enabled
+  assert.equal(fs.statSync(r(`${ST}/claude-vm-bundles`)).mode & 0o777, 0o700);
+  assert.ok(L.includes(`chown owner: ${r(`${ST}/claude-vm-bundles`)}`));
+  assert.equal(read(r('etc/selfhost-box/not-apps')), 'claude-vm-bundle.service\nclaude-vm-bundle.timer\n');
+  assert.equal(read(r('etc/systemd/system/claude-vm-bundle.service')), read(join(VM, 'claude-vm-bundle.service')).replace('@OWNER_USER@', 'owner'));
+  assert.match(read(r('etc/systemd/system/claude-vm-bundle.service')), /^User=owner$/m);
+  assert.equal(read(r('etc/systemd/system/claude-vm-bundle.timer')), read(join(VM, 'claude-vm-bundle.timer')));
+  assert.ok(at(/^systemctl enable --now claude-vm-bundle\.timer$/) > L.lastIndexOf('systemctl daemon-reload'));
   assert.match(L[at(/cloud-init status --wait/)], /-i \S+home\/owner\/\.ssh\/claude-vm .*-o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+claude-vm\.known_hosts vmadmin@192\.168\.123\.10/);
   assert.doesNotMatch(a.out, /FAIL/);
   // a re-run
@@ -298,7 +311,10 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
     assert.equal(read(join(d, n)), read(join(VM, 'guest', n)), n);
   }
   assert.equal(fs.statSync(join(d, 'guest-setup.sh')).mode & 0o777, 0o755);
-  assert.equal(read(join(d, 'setup.env')), 'SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\n');
+  const fpub = read(r('home/owner/.ssh/claude-vm-fetch.pub')).split(' ').slice(0, 2).join(' ');
+  assert.match(fpub, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/);
+  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${fpub}"\n`);
+  assert.equal(read(join(d, 'vm-git-serve.sh')), read(join(VM, 'guest/vm-git-serve.sh')));
   const stamp = read(f('setup-sha')).trim();
   assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
   // the same files: nothing runs; a dry run only reads the stamp
@@ -387,6 +403,8 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
 test('uninstall: the VM down then undefined, the wall unloaded after, .orig restored; conf, disk, bundles, keys kept', () => {
   installed();
   w(r(`${ST}/claude-vm-bundles/saku-2026-12-03.bundle`), 'bundle');
+  w(r('home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD'), 'ref: refs/heads/main\n');
+  fs.appendFileSync(r('etc/selfhost-box/not-apps'), 'other-tool.service\n');
   fs.rmSync(f('log'));
   const a = install(['--uninstall']);
   assert.equal(a.code, 0, a.out);
@@ -398,13 +416,19 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.ok(!fs.existsSync(f('dom/claude-vm')) && !fs.existsSync(f('net/claude-vm')) && !fs.existsSync(f('nft-table')));
   assert.equal(read(r('etc/default/libvirt-guests')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   for (const gone of ['etc/default/libvirt-guests.orig', 'etc/systemd/system/machine.slice.d/50-claude-vm.conf', 'etc/libvirt/hooks/qemu.d/50-claude-vm-wall',
-    'usr/local/sbin/claude-vm-wall', 'usr/local/bin/claude-vm', 'usr/local/sbin/claude-vm-install', `${LIB}/claude-vm`]) {
+    'usr/local/sbin/claude-vm-wall', 'usr/local/bin/claude-vm', 'usr/local/sbin/claude-vm-install', `${LIB}/claude-vm`,
+    'usr/local/bin/box-push', 'usr/local/sbin/claude-vm-bundle', 'etc/systemd/system/claude-vm-bundle.service', 'etc/systemd/system/claude-vm-bundle.timer']) {
     assert.ok(!fs.existsSync(r(gone)), gone);
   }
   for (const kept of ['etc/selfhost-box/claude-vm.conf', `${VD}/disk.qcow2`, `${ST}/claude-vm-bundles/saku-2026-12-03.bundle`, `${ST}/claude-vm-ssh-host-ed25519`,
-    'home/owner/.ssh/claude-vm', `${LIB}/box-common.sh`]) {
+    'home/owner/.ssh/claude-vm', 'home/owner/.ssh/claude-vm-fetch', 'home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD', `${LIB}/box-common.sh`]) {
     assert.ok(fs.existsSync(r(kept)), kept);
   }
+  assert.ok(L.includes('systemctl disable --now claude-vm-bundle.timer'), L.join('\n'));
+  assert.ok(i('systemctl disable --now claude-vm-bundle.timer') < L.lastIndexOf('systemctl daemon-reload'));
+  // only its own not-apps lines go
+  assert.equal(read(r('etc/selfhost-box/not-apps')), 'other-tool.service\n');
+  assert.match(a.out, /kept [^\n]*\S+\.ssh\/claude-vm-fetch, \S+home\/owner\/\.local\/share\/claude-vm \(the box-push mirrors\)/);
   assert.match(a.out, /kept \S+claude-vm\.conf, \S+claude-vm \(the VM's disk: it may hold unpushed work\)/);
   assert.match(a.out, /to remove those too: sudo rm -rf \S+images\/claude-vm /);
   assert.match(a.out, /and the packages: sudo apt remove qemu-kvm /);

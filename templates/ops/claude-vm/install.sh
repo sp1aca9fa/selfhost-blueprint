@@ -23,7 +23,10 @@ VMLIB="$LIB/claude-vm" SD="$R/etc/systemd/system"
 DROPIN="$SD/machine.slice.d/50-claude-vm.conf" HOOK="$R/etc/libvirt/hooks/qemu.d/50-claude-vm-wall"
 GUESTS="$R/etc/default/libvirt-guests" KEYRING="$R/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
 WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed25519"
-LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install")
+LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
+  "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle")
+# The daily bundles (C4): the units, their not-apps lines (box-stop), and the folder, owner-only.
+UNITS=(claude-vm-bundle.service claude-vm-bundle.timer) NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 PKGS=(qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
 TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
@@ -61,7 +64,7 @@ if [[ "${OWNER_USER:-}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$OWNER_USER" != roo
   OHOME="$(getent passwd "$OWNER_USER" | cut -d: -f6)" || OHOME=""
   [ -z "$OHOME" ] || OWNER_OK=1 OSSH="$R$OHOME/.ssh"
 fi
-[ "$OWNER_OK" = 0 ] || OKEY="$OSSH/claude-vm" OKH="$OSSH/claude-vm.known_hosts"
+[ "$OWNER_OK" = 0 ] || OKEY="$OSSH/claude-vm" OKH="$OSSH/claude-vm.known_hosts" FKEY="$OSSH/claude-vm-fetch"
 
 # --- uninstall: the reverse of stage 1. The table goes only once the VM is down. ---
 if [ "$UN" = 1 ]; then
@@ -82,12 +85,21 @@ if [ "$UN" = 1 ]; then
     change "${V[@]}" net-undefine "$VM_NET"
   fi
   [ ! -e "$DROPIN" ] || { change rm -f "$DROPIN"; change systemctl daemon-reload; }
+  if [ -e "$SD/claude-vm-bundle.timer" ] || [ -e "$SD/claude-vm-bundle.service" ]; then
+    [ "$(systemctl is-enabled claude-vm-bundle.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-bundle.timer
+    for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || change rm -f "$SD/$u"; done
+    change systemctl daemon-reload
+  fi
+  if grep -qxF -e "${UNITS[0]}" -e "${UNITS[1]}" "$NOTAPPS" 2>/dev/null; then
+    { grep -vxF -e "${UNITS[0]}" -e "${UNITS[1]}" "$NOTAPPS" || true; } >"$W/not-apps"
+    change install -m 644 "$W/not-apps" "$NOTAPPS"
+  fi
   [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key)${OKEY:+, $OKEY}"
-  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-*; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key)${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
   echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
   exit 0
@@ -244,6 +256,8 @@ grep -qE '^Active: +yes' <<<"$x" || change "${V[@]}" net-start "$VM_NET"
 # here and pinned, so the first ssh is already checked.
 [ -d "$OSSH" ] || { change mkdir -p "$OSSH"; change chmod 700 "$OSSH"; change chown "$OWNER_USER:" "$OSSH"; }
 [ -e "$OKEY" ] || { change ssh-keygen -q -t ed25519 -N "" -C claude-vm -f "$OKEY"; change chown "$OWNER_USER:" "$OKEY" "$OKEY.pub"; }
+# box-push's and the bundles' key: in the VM it can run only vm-git-serve, as vmfetch (plan section 8).
+[ -e "$FKEY" ] || { change ssh-keygen -q -t ed25519 -N "" -C claude-vm-fetch -f "$FKEY"; change chown "$OWNER_USER:" "$FKEY" "$FKEY.pub"; }
 [ -d "$STATE" ] || change mkdir -p "$STATE"
 [ -e "$HOSTKEY" ] || change ssh-keygen -q -t ed25519 -N "" -C "$VM_NAME" -f "$HOSTKEY"
 if [ -e "$HOSTKEY.pub" ]; then
@@ -336,13 +350,38 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
   change rm -f "$VD/seed.iso"
 fi
 
-# The guest side (C3): guest/ and setup.env (from this conf) go whole to /usr/local/lib/claude-vm in the VM,
+# The daily bundles: the folder (owner-only), not-apps lines before the units (box-stop refuses a unit it
+# cannot place), the units with the owner filled in, the timer enabled.
+if [ ! -d "$BD" ]; then
+  change mkdir -p "$BD"
+  change chmod 700 "$BD"
+  change chown "$OWNER_USER:" "$BD"
+elif [ "$(stat -c %a "$BD")" != 700 ]; then
+  change chmod 700 "$BD"
+fi
+for u in "${UNITS[@]}"; do
+  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
+  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
+  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
+done
+UP=0
+for u in "${UNITS[@]}"; do
+  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
+  put "$W/$u" "$SD/$u" 644
+  UP=$((UP | PUT))
+done
+[ "$UP" = 0 ] || change systemctl daemon-reload
+[ "$(systemctl is-enabled claude-vm-bundle.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-bundle.timer
+
+# The guest side (C3): guest/ and setup.env (from this conf, and the fetch key's public half) go whole to /usr/local/lib/claude-vm in the VM,
 # and guest-setup.sh runs there, when their sha differs from the stamp its last good run left. A failed
 # run leaves the old stamp, so the next install runs it again.
 GDIR=/usr/local/lib/claude-vm
 mkdir "$W/g"
 cp -R "$SRC/guest/." "$W/g/"
-printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "${RC_CAPACITY:-}" >"$W/g/setup.env"
+fpub="$(cut -d' ' -f1,2 "$FKEY.pub" 2>/dev/null)" || fpub=""
+[ -n "$fpub" ] || fpub="ssh-ed25519 (made at install)"
+printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nFETCH_PUBKEY="%s"\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "${RC_CAPACITY:-}" "$fpub" >"$W/g/setup.env"
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
 gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
 GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"

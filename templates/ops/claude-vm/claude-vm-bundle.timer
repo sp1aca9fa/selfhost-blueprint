@@ -1,0 +1,7 @@
+[Unit]
+Description=Claude's VM: daily git bundles at 02:30 (A75 plan section 8)
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target

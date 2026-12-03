@@ -109,6 +109,8 @@ function gitconfig(nokey = []) {
     (none ? `[url "file://${T}/no-such-remote/"]\n${none}` : ''));
 }
 
+// The host's restricted fetch key, as install.sh puts it in setup.env.
+const FETCH = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFetchKeyOfTheHostForVmGitServeOnly0123456789ab';
 function fresh() {
   if (T) fs.rmSync(T, { recursive: true, force: true });
   T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-guest-'));
@@ -122,7 +124,7 @@ function fresh() {
   // The folder install.sh copies to /usr/local/lib/claude-vm, with setup.env.
   LIBD = join(T, 'lib', 'claude-vm');
   fs.cpSync(GUEST, LIBD, { recursive: true });
-  w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\n');
+  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`);
   // cloud-init's part: claude's home and code folder. The tools as a first run would leave them.
   fs.mkdirSync(H('code'), { recursive: true });
   exe(r(`${NODEDIR}/bin/node`), 'echo v24.22.1');
@@ -241,6 +243,10 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(read(r('etc/tmpfiles.d/claude-tmux.conf')), read(join(GUEST, 'claude-tmux.tmpfiles')));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-setup-repos')), join(LIBD, 'vm-setup-repos.sh'));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-wall-check')), join(LIBD, 'vm-wall-check.sh'));
+  assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-git-serve')), join(LIBD, 'vm-git-serve.sh'));
+  // the host's fetch key runs vm-git-serve and nothing else
+  assert.equal(read(r('etc/ssh/authorized_keys/vmfetch')), `restrict,command="/usr/local/sbin/vm-git-serve" ${FETCH}\n`);
+  assert.equal(fs.statSync(r('etc/ssh/authorized_keys/vmfetch')).mode & 0o777, 0o644);
   assert.equal(read(r('opt/claude-vm/node')), read(r(`${NODEDIR}/bin/node`)));
   assert.ok(fs.existsSync(r('opt/claude-vm/corepack/v1/pnpm/12.10.1/pnpm.cjs')) && !fs.existsSync(r('opt/claude-vm/corepack.new')));
   assert.ok(fs.existsSync(r(`${NODEDIR}/bin/pnpm`)));
@@ -341,7 +347,9 @@ test('guest-setup refuses, writing no stamp: sudo for claude, another group, a c
     [() => w(H('.git-credentials'), 'x'), /FAIL: \/home\/claude\/\.git-credentials exists/],
     [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=both\nRC_REPOS=x\nRC_CAPACITY=2\n'), /FAIL: setup\.env: SIGNIN_MODE 'both' is not login or token/],
     [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="tora-v2"\nRC_CAPACITY=2\nEVIL=1\n'), /FAIL: setup\.env: unknown key 'EVIL'/],
-    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="collectors"\nRC_CAPACITY=2\n'), /FAIL: RC_REPOS names 'collectors', which repos\.conf does not list/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="collectors"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`), /FAIL: RC_REPOS names 'collectors', which repos\.conf does not list/],
+    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\n'), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}" command="sh"\n`), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
     [() => w(f('nvm-head'), `${'b'.repeat(40)}\n`), /FAIL: \/home\/claude\/\.nvm is at 'b{40}', not nvm v0\.41\.0/],
     [() => { w(f('userns-blocked')); w(f('apparmor-useless')); }, /FAIL: bwrap still cannot make a user namespace as claude/],
     [() => { fs.mkdirSync(H(''), { recursive: true }); fs.symlinkSync('/etc/passwd', H('.bashrc')); }, /FAIL: \/home\/claude\/\.bashrc is a link/],

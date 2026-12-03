@@ -47,5 +47,8 @@ WIFI_RESTART_MIN=7
 WIFI_REBOOT_MIN=17
 
 # box-push: a branch above this size is refused; so is a push leaving less free space than the floor.
+# The daily bundles use the same two limits (no bundle file over twice PUSH_MAX_MB).
 PUSH_MAX_MB=200
 PUSH_FREE_FLOOR_GB=5
+# Your GitHub push key, in your home, with a passphrase (box-push --help says how to make it).
+PUSH_KEY=.ssh/github-push

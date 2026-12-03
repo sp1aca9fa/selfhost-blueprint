@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
 # this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
-# host's conf) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
+# host's conf; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
 # Steps, each looking first: checks on claude; tools as claude (nvm Node, Claude Code), root copies of node
 # and pnpm; bwrap probe; root files (hooks, CLAUDE.md, units never enabled here, repos.conf, commands);
 # claude's home files root-owned; public clones; deploy keys and submodule addresses; trust; the settings.
@@ -19,15 +19,16 @@ SHA=""
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY=""
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" FETCH_PUBKEY=""
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
 [[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
 read -ra RCR <<<"$RC_REPOS"
 [ "${#RCR[@]}" -gt 0 ] || fail "setup.env: RC_REPOS is empty"
+[[ "$FETCH_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: FETCH_PUBKEY is not an ssh-ed25519 key"
 
 # --- claude: a plain user. No sudo, no other group, no credential store for git. ---
 id claude >/dev/null 2>&1 || fail "no user claude (cloud-init did not finish?)"
@@ -119,7 +120,12 @@ c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-tmux.tmpfiles" "$R/etc/tmpfiles.d/cl
 [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf
 CHANGED=$((c0 | CHANGED))
 [ "$U" = 0 ] || systemctl daemon-reload
-for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check; do
+# The host's fetch key (box-push, bundles): as vmfetch it runs vm-git-serve and nothing else (plan section 8).
+t="$(mktemp)"
+printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"$t"
+put "$t" "$R/etc/ssh/authorized_keys/vmfetch" 644
+rm -f "$t"
+for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
 done
 
