@@ -58,12 +58,54 @@ test('nestedRepos: repos below a top one (a .git folder or file), never in node_
   fs.writeFileSync(path.join(r, 'b/c/sub/.git'), 'gitdir: ../../../.git/modules/sub\n');
   fs.mkdirSync(path.join(r, 'node_modules/pkg/.git'));
   fs.mkdirSync(path.join(r, 'deep/1/2/3/4/x/.git'));
-  const elsewhere = repo().r;
-  fs.writeFileSync(path.join(elsewhere, '.git', 'x'), '');
-  fs.mkdirSync(path.join(r, '.git/worktrees/wt'), { recursive: true });
-  fs.writeFileSync(path.join(r, '.git/worktrees/wt/gitdir'), `${path.join(elsewhere, '.git')}\n`);
-  const got = nestedRepos(r).map((p) => path.relative(r, p)).sort();
-  assert.deepEqual(got, [path.relative(r, elsewhere), 'a/inner', 'b/c/sub'].sort());
+  // A linked worktree whose .git file names this entry back is taken.
+  const wt = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'stand-ins-wt-')));
+  made.push(wt);
+  const top = fs.realpathSync(r);
+  fs.mkdirSync(path.join(top, '.git/worktrees/wt'), { recursive: true });
+  fs.writeFileSync(path.join(top, '.git/worktrees/wt/gitdir'), `${path.join(wt, '.git')}\n`);
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(top, '.git/worktrees/wt')}\n`);
+  // A gitdir a session pointed at another repo (whose .git does not name the entry back) is not.
+  const elsewhere = fs.realpathSync(repo().r);
+  fs.mkdirSync(path.join(top, '.git/worktrees/evil'), { recursive: true });
+  fs.writeFileSync(path.join(top, '.git/worktrees/evil/gitdir'), `${path.join(elsewhere, '.git')}\n`);
+  const got = nestedRepos(top).map((p) => path.relative(top, p)).sort();
+  assert.deepEqual(got, [path.relative(top, wt), 'a/inner', 'b/c/sub'].sort());
+});
+
+test('removeAll: a folder swapped for a link after the listing is never followed', () => {
+  const { r, put } = repo();
+  const top = fs.realpathSync(r);
+  fs.mkdirSync(path.join(top, 'x/.git'), { recursive: true });
+  const victim = fs.realpathSync(repo().r);
+  fs.writeFileSync(path.join(victim, 'settings.json'), '');
+  fs.chmodSync(path.join(victim, 'settings.json'), 0o444);
+  const t = Date.now() / 1000 - 3 * DAY;
+  fs.utimesSync(path.join(victim, 'settings.json'), t, t);
+  // The walk saw a real folder x; by the time of the unlink x is a link to the victim folder.
+  fs.renameSync(path.join(top, 'x'), path.join(top, 'x-real'));
+  fs.symlinkSync(victim, path.join(top, 'x'));
+  const real = path.join(top, 'x', 'settings.json');
+  const res = removeAll([], { ageHours: 24, found: [{ path: real, mtime: new Date() }] });
+  assert.equal(res.failed, 1, res.lines.join('\n'));
+  assert.match(res.lines[0], /^NOT removed .*: ELOOP/);
+  assert.ok(fs.existsSync(path.join(victim, 'settings.json')));
+  void put;
+});
+
+test('removeAll: a stand-in a running command still has mounted is left', () => {
+  const { r, put } = repo();
+  const top = fs.realpathSync(r);
+  put('.bashrc');
+  put('.profile');
+  const proc = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'stand-ins-proc-'));
+  made.push(proc);
+  fs.mkdirSync(path.join(proc, '4242'));
+  fs.writeFileSync(path.join(proc, '4242/mountinfo'), `1 2 0:1 / ${path.join(top, '.bashrc')} ro - tmpfs x ro\n`);
+  const { lines, failed } = removeAll([top], { ageHours: 24, proc });
+  assert.equal(failed, 0);
+  assert.deepEqual(lines, [`in use, left ${path.join(top, '.bashrc')}`, `removed ${path.join(top, '.profile')}`, 'stand-ins: 1 removed']);
+  assert.ok(fs.existsSync(path.join(top, '.bashrc')));
 });
 
 test('removeAll: removes what is old now, keeps a fresh stand-in', () => {
@@ -71,10 +113,11 @@ test('removeAll: removes what is old now, keeps a fresh stand-in', () => {
   put('.bashrc');
   put('.zshrc', { ageDays: 0 });
   fs.chmodSync(r, 0o755);
-  const { lines, failed } = removeAll([r], { ageHours: 24 });
+  const top = fs.realpathSync(r);
+  const { lines, failed } = removeAll([top], { ageHours: 24 });
   assert.equal(failed, 0);
-  assert.deepEqual(lines, [`removed ${path.join(r, '.bashrc')}`, 'stand-ins: 1 removed']);
-  assert.ok(fs.existsSync(path.join(r, '.zshrc')));
+  assert.deepEqual(lines, [`removed ${path.join(top, '.bashrc')}`, 'stand-ins: 1 removed']);
+  assert.ok(fs.existsSync(path.join(top, '.zshrc')));
 });
 
 test('cli: exit 1 with the rm line when found, 0 when clean, 2 on a bad option', () => {
@@ -89,7 +132,8 @@ test('cli: exit 1 with the rm line when found, 0 when clean, 2 on a bad option',
   assert.equal(res.stdout.trim().split('\n').at(-1), RM_LINE);
   assert.equal(run('--age=1', r).status, 2);
   assert.equal(run(path.join(r, 'no-such-repo')).status, 2);
-  res = run('--rm', r);
+  assert.equal(run('--rm', '--age-hours=0', r).status, 2);
+  res = run('--rm', fs.realpathSync(r));
   assert.equal(res.status, 0);
   assert.match(res.stdout, /^removed .*\/\.bashrc$/m);
   assert.ok(!fs.existsSync(path.join(r, '.bashrc')));

@@ -14,12 +14,15 @@
 //   A repo argument that is not a folder: exit 2.
 // Last line: `stand-ins: none ...` (exit 0) or `stand-ins: <n> left over ...` (exit 1). The owner removes
 // them by running the same command with --rm outside the sandbox (inside, those paths cannot be
-// written): it looks again at that moment, so a stand-in of a command running then is never touched,
-// and prints `removed <path>` for each (exit 0, or 1 when one could not be removed).
+// written): it looks again at that moment, leaves any that a running command still has mounted
+// (`in use, left <path>`), unlinks the rest through folder handles that never follow a link, and prints
+// `removed <path>` for each (exit 0, or 1 when one could not be removed). --rm with --age-hours under 1:
+// exit 2.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 
 export function leftovers(repo, { now = Date.now(), ageHours = 24 } = {}) {
   const out = [];
@@ -71,11 +74,16 @@ export function nestedRepos(top, depth = 4) {
   let wts = [];
   try { wts = fs.readdirSync(path.join(top, '.git', 'worktrees')); } catch { /* none */ }
   for (const w of wts) {
+    // A session can write a worktree's gitdir file: take the worktree only when its own `.git` file
+    // names this entry back and its path holds no link.
     try {
-      const gitFile = fs.readFileSync(path.join(top, '.git', 'worktrees', w, 'gitdir'), 'utf8').trim();
-      const wt = path.dirname(gitFile);
-      if (!out.includes(wt) && fs.existsSync(wt)) out.push(wt);
-    } catch { /* a pruned worktree */ }
+      const entry = path.join(top, '.git', 'worktrees', w);
+      const wt = path.dirname(fs.readFileSync(path.join(entry, 'gitdir'), 'utf8').trim());
+      const st = fs.lstatSync(path.join(wt, '.git'));
+      const back = /^gitdir: (.*)$/m.exec(fs.readFileSync(path.join(wt, '.git'), 'utf8'))?.[1].trim();
+      const ok = st.isFile() && back && path.resolve(wt, back) === entry && fs.realpathSync(wt) === wt;
+      if (ok && !out.includes(wt)) out.push(wt);
+    } catch { /* a pruned or foreign worktree */ }
   }
   return out;
 }
@@ -87,14 +95,77 @@ export function defaultRepos(base = path.join(os.homedir(), 'code', 'sp1aca9fa')
   return [...new Set(tops.flatMap((t) => [t, ...nestedRepos(t)]))];
 }
 
-// Removes what leftovers finds now (looked up again, never a list from an earlier run).
-export function removeAll(repos, opts) {
-  let failed = 0;
-  const lines = [];
-  for (const f of repos.flatMap((r) => leftovers(r, opts))) {
-    try { fs.unlinkSync(f.path); lines.push(`removed ${f.path}`); } catch (e) { failed++; lines.push(`NOT removed ${f.path}: ${e.code || e.message}`); }
+// Mount points any readable process sees now (/proc/*/mountinfo field 5, octal escapes undone). A
+// stand-in still bind-mounted by a running sandboxed command is one: removing it would lift that
+// command's deny (the mount detaches), so --rm leaves it.
+export function mountPoints(proc = '/proc') {
+  const out = new Set();
+  let pids = [];
+  try { pids = fs.readdirSync(proc).filter((n) => /^\d+$/.test(n)); } catch { return out; }
+  for (const pid of pids) {
+    let text;
+    try { text = fs.readFileSync(path.join(proc, pid, 'mountinfo'), 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      const f = line.split(' ')[4];
+      if (f) out.add(f.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8))));
+    }
   }
-  lines.push(failed ? `stand-ins: ${failed} could not be removed` : `stand-ins: ${lines.length} removed`);
+  return out;
+}
+
+// Unlinks each path through folder handles opened one name at a time from / with O_NOFOLLOW, and
+// checks the file again through the last handle (still empty, a plain file, read-only or a .git lock,
+// old enough), so a folder swapped for a link at any moment makes it fail, never delete elsewhere.
+// Node has no unlinkat, so python3 does it. Returns one result per path: 'removed' or an error word.
+const UNLINK_PY = String.raw`
+import json, os, stat, sys
+req = json.load(sys.stdin)
+out = []
+for p in req["paths"]:
+    fds = []
+    try:
+        parts = [x for x in p.split("/") if x]
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY); fds.append(fd)
+        for name in parts[:-1]:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd); fds.append(fd)
+        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        lock = len(parts) > 1 and parts[-2] == ".git" and parts[-1].endswith(".lock")
+        if not stat.S_ISREG(st.st_mode) or st.st_size != 0 or st.st_mtime * 1000 > req["cutoff"]:
+            out.append("changed")
+        elif (st.st_mode & 0o222) and not lock:
+            out.append("changed")
+        else:
+            os.unlink(parts[-1], dir_fd=fd); out.append("removed")
+    except OSError as e:
+        out.append("ELOOP: a link in its path" if e.errno in (40, 20) else (os.strerror(e.errno) if e.errno else str(e)))
+    finally:
+        for f in fds: os.close(f)
+print(json.dumps(out))
+`;
+
+// Removes what leftovers finds now (looked up again, never a list from an earlier run), skipping any
+// that is a mount point of a running command.
+export function removeAll(repos, { now = Date.now(), ageHours = 24, proc = '/proc', found: given } = {}) {
+  const found = given || repos.flatMap((r) => leftovers(r, { now, ageHours })); // given: tests only
+  const mounts = mountPoints(proc);
+  const lines = [];
+  let failed = 0, removed = 0;
+  const todo = [];
+  for (const f of found) {
+    if (mounts.has(f.path)) { lines.push(`in use, left ${f.path}`); continue; }
+    todo.push(f.path);
+  }
+  let results = [];
+  if (todo.length) {
+    const r = spawnSync('/usr/bin/python3', ['-I', '-c', UNLINK_PY], {
+      input: JSON.stringify({ paths: todo, cutoff: now - ageHours * 3600 * 1000 }), encoding: 'utf8',
+    });
+    try { results = JSON.parse(r.stdout); } catch { results = todo.map(() => `python3 failed: ${r.stderr.trim().split('\n').at(-1)}`); }
+  }
+  todo.forEach((p, i) => {
+    if (results[i] === 'removed') { removed++; lines.push(`removed ${p}`); } else { failed++; lines.push(`NOT removed ${p}: ${results[i]}`); }
+  });
+  lines.push(failed ? `stand-ins: ${failed} could not be removed, ${removed} removed` : `stand-ins: ${removed} removed`);
   return { lines, failed };
 }
 
@@ -112,6 +183,7 @@ function main(argv) {
       repos.push(r);
     }
   }
+  if (rm && ageHours < 1) { console.error('--rm needs --age-hours of 1 or more (a running command\'s stand-ins are fresh)'); return 2; }
   const list = repos.length ? repos : defaultRepos();
   if (rm) {
     const { lines, failed } = removeAll(list, { ageHours });
