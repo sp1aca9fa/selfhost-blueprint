@@ -110,7 +110,8 @@ prompt there, outside the sandbox. Two entries in the owner's settings keep each
 `sandbox.filesystem.denyWrite` stops shell commands, `Edit(~/<path>)` in `permissions.deny` the
 Edit and Write tools (they follow permissions, not the sandbox; a rule's `/home/...` is read from
 the settings file's folder). A submodule's `.git` file, which names its git folder, gets the same
-two entries. The paths differ per machine, so the shared block lacks them; a new repo adds its own
+two entries, and so do that git folder's `config` and `hooks` (the Edit rule as `hooks/**`): the
+owner's push guard (`tools/git-guard.sh`) pushes only a repo whose files are on both lists. The paths differ per machine, so the shared block lacks them; a new repo adds its own
 ([new-project.md](new-project.md), Repos).
 
 ## Baseline (`templates/.claude/settings.json`, committed)

@@ -10,9 +10,11 @@
 # <parent> whose `.git` file leads to <parent>/.git/modules/<name>, <name> the one the parent's
 # `.gitmodules` gives for its path, the same in the working tree (a sandbox read-only file) and in HEAD.
 # The parent is checked as a top first. Refused besides: a link anywhere in <dir> or <parent>; a git
-# folder whose `commondir` is missing, not ".", or not on the user settings' sandbox denyWrite list (so
-# ok means "a repo whose git folder sessions cannot redirect", never a repo a session made); in two-folder
-# mode also the `.git` file, the module's `config` and `hooks` not on that list; any GIT_* variable set.
+# folder whose `commondir` is missing, not ".", or not on both of the user settings' deny lists (sandbox
+# denyWrite for commands, `Edit(...)` in permissions.deny for the Edit and Write tools; so ok means "a
+# repo whose git folder sessions cannot redirect", never a repo a session made); in two-folder mode also
+# the `.git` file, the module's `config` and `hooks` (Edit as `hooks/**`) not on both. GIT_* variables
+# are dropped (VS Code's terminal sets GIT_ASKPASS).
 # Prints `git-guard: ok <dir>` (exit 0; with --push then git's own output and its exit code) or
 # `git-guard: REFUSED <dir>: <why>` (exit 1); a usage error exits 2.
 # The push runs with a clean environment (HOME, USER, LANG, TERM and the ssh agent kept) and fixed PATH.
@@ -27,23 +29,31 @@ args=()
 for a in "$@"; do [ "$a" = --push ] && PUSH=1 || args+=("$a"); done
 [ ${#args[@]} -ge 1 ] && [ ${#args[@]} -le 2 ] || { echo "usage: git-guard.sh <dir> [<parent>] [--push]" >&2; exit 2; }
 DIR="${args[0]}"
-if env | grep -q '^GIT_'; then refuse "a GIT_* variable is set in this shell (unset it first)"; fi
+# GIT_* steers git to another repo or command: none reaches the checks (the push runs under env -i).
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 
-# The sandbox's denyWrite list from the user settings, ~ expanded, one path a line.
-DENY=$(/usr/bin/python3 -c '
+# The protected paths from the user settings, ~ expanded: `W <path>` for each sandbox denyWrite entry,
+# `E <path>` for each `Edit(<path>)` in permissions.deny (the Edit and Write tools follow permissions,
+# not the sandbox: docs/sandbox.md). python3 -I: never a module from the current folder.
+DENY=$(cd / && /usr/bin/python3 -I -c '
 import json, os, sys
 try:
     s = json.load(open(os.path.expanduser("~/.claude/settings.json")))
     for p in s.get("sandbox", {}).get("filesystem", {}).get("denyWrite", []):
-        print(os.path.normpath(os.path.expanduser(p)))
+        print("W " + os.path.normpath(os.path.expanduser(p)))
+    for r in s.get("permissions", {}).get("deny", []):
+        if r.startswith("Edit(") and r.endswith(")"):
+            print("E " + os.path.normpath(os.path.expanduser(r[5:-1])))
 except Exception:
     sys.exit(1)
-') || refuse "cannot read the sandbox denyWrite list in ~/.claude/settings.json"
-denied() { printf '%s\n' "$DENY" | grep -qxF -- "$1"; }
+') || refuse "cannot read the deny lists in ~/.claude/settings.json"
+# denied <path> [<edit form>]: on both lists (the Edit rule as <edit form>, default the path itself;
+# a folder's is <path>/**).
+denied() { printf '%s\n' "$DENY" | grep -qxF -- "W $1" && printf '%s\n' "$DENY" | grep -qxF -- "E ${2:-$1}"; }
 
 # A folder with no link in its path, resolved.
 real() { local r; r=$(realpath -e -- "$1" 2>/dev/null) && [ "$r" = "$(realpath -s -- "$1")" ] && [ -d "$r" ] && echo "$r"; }
-common_ok() { # <git folder>: commondir present, exactly ".", a plain file, on the deny list
+common_ok() { # <git folder>: commondir present, exactly ".", a plain file, on both deny lists
   [ -f "$1/commondir" ] && [ ! -L "$1/commondir" ] && [ "$(cat "$1/commondir")" = "." ] && denied "$1/commondir"
 }
 top_ok() { # <top>: prints its git folder when the top's checks pass
@@ -52,7 +62,7 @@ top_ok() { # <top>: prints its git folder when the top's checks pass
   [ "$(g -C "$t" rev-parse --show-toplevel 2>/dev/null)" = "$t" ] || { echo "not the top of a git checkout"; return 1; }
   d=$(g --git-dir="$t/.git" rev-parse --absolute-git-dir 2>/dev/null) || { echo "git cannot read it"; return 1; }
   [ "$d" = "$t/.git" ] || { echo "git uses $d, not $t/.git"; return 1; }
-  common_ok "$d" || { echo "$d/commondir is missing, not \".\" or not on the sandbox denyWrite list"; return 1; }
+  common_ok "$d" || { echo "$d/commondir is missing, not \".\" or not on both deny lists"; return 1; }
   echo "$d"
 }
 
@@ -74,8 +84,10 @@ else
   gd="$ptop/.git/modules/$hname"
   [ "$(g --git-dir="$gd" rev-parse --absolute-git-dir 2>/dev/null)" = "$gd" ] || refuse "no git folder at $gd"
   [ "$(cd "$top" && g rev-parse --absolute-git-dir 2>/dev/null)" = "$gd" ] || refuse "its .git file does not lead to $gd"
-  common_ok "$gd" || refuse "$gd/commondir is missing, not \".\" or not on the sandbox denyWrite list"
-  for p in "$top/.git" "$gd/config" "$gd/hooks"; do denied "$p" || refuse "$p is not on the sandbox denyWrite list"; done
+  common_ok "$gd" || refuse "$gd/commondir is missing, not \".\" or not on both deny lists"
+  denied "$top/.git" || refuse "$top/.git is not on both deny lists (sandbox denyWrite and Edit in permissions.deny)"
+  denied "$gd/config" || refuse "$gd/config is not on both deny lists"
+  denied "$gd/hooks" "$gd/hooks/**" || refuse "$gd/hooks is not on both deny lists (Edit as $gd/hooks/**)"
 fi
 echo "git-guard: ok $DIR"
 [ "$PUSH" = 1 ] || exit 0

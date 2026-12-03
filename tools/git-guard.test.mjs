@@ -13,7 +13,13 @@ const home = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR || os.t
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
 fs.writeFileSync(path.join(home, '.gitconfig'), '[user]\n\tname = t\n\temail = t@x\n[protocol "file"]\n\tallow = always\n[commit]\n\tgpgsign = false\n');
 const deny = new Set();
-const save = () => { fs.mkdirSync(path.join(home, '.claude'), { recursive: true }); fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify({ sandbox: { filesystem: { denyWrite: [...deny] } } })); };
+const save = () => {
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify({
+    sandbox: { filesystem: { denyWrite: [...deny] } },
+    permissions: { deny: [...deny].map((p) => `Edit(${p}${p.endsWith('/hooks') ? '/**' : ''})`) },
+  }));
+};
 save();
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), HOME: home };
 const git = (cwd, ...a) => { const r = spawnSync('git', a, { cwd, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -28,7 +34,7 @@ test('a protected checkout passes; unprotected, a planted commondir, a linked .g
   const t = tmp(), r = repo(path.join(t, 'r'));
   refused(guard(r), /commondir is missing/);
   fs.writeFileSync(path.join(r, '.git', 'commondir'), '.\n');
-  refused(guard(r), /not on the sandbox denyWrite list/);
+  refused(guard(r), /not on both deny lists/);
   protect(path.join(r, '.git'));
   ok(guard(r), r);
   const other = repo(path.join(t, 'other'));
@@ -44,7 +50,7 @@ test('a protected checkout passes; unprotected, a planted commondir, a linked .g
   refused(guard(path.join(t, 'missing')), /no such folder/);
   const link = path.join(t, 'link'); fs.symlinkSync(r, link);
   refused(guard(link), /a link in its path/);
-  refused(spawnSync('/bin/bash', [tool, r], { env: { ...env, GIT_DIR: path.join(other, '.git') }, encoding: 'utf8' }), /GIT_\*/);
+  ok(spawnSync('/bin/bash', [tool, r], { env: { ...env, GIT_DIR: path.join(other, '.git') }, encoding: 'utf8' }), r); // GIT_* dropped
 });
 
 test('a folder planted as a bare repo is not read as one', () => {

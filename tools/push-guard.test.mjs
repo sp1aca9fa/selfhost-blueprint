@@ -32,7 +32,12 @@ const lineEnv = { ...base, HOME: scratch, GITGUARD_ECHO: '1' }; // the owner's s
 const deny = new Set();
 const writeSettings = () => {
   mkdirSync(join(scratch, '.claude'), { recursive: true });
-  writeFileSync(join(scratch, '.claude/settings.json'), JSON.stringify({ sandbox: { filesystem: { denyWrite: [...deny] } } }));
+  // Both lists, as the live settings hold them: denyWrite in ~ form, the Edit twin (a folder's as /**).
+  const tilde = (p) => p.replace(scratch, '~');
+  writeFileSync(join(scratch, '.claude/settings.json'), JSON.stringify({
+    sandbox: { filesystem: { denyWrite: [...deny].map(tilde) } },
+    permissions: { deny: [...deny].map((p) => `Edit(${tilde(p)}${p.endsWith('/hooks') ? '/**' : ''})`) },
+  }));
 };
 writeSettings();
 
@@ -146,6 +151,14 @@ describe('push line passes', () => {
   });
 });
 
+describe('GIT_* in the shell', () => {
+  it('is dropped, not obeyed: a GIT_DIR naming another repo still pushes the checked one', () => {
+    const a = plain();
+    const other = plain();
+    passes(run(ONE, a, { extra: { GIT_DIR: join(other, '.git'), GIT_ASKPASS: '/bin/false' } }), a);
+  });
+});
+
 describe('push line stops', () => {
   it('a repo whose git folder is not protected: no commondir, or not on the deny list', () => {
     const a = repo(fresh());
@@ -161,9 +174,10 @@ describe('push line stops', () => {
     stops(run(ONE, link));
   });
 
-  it('a GIT_* variable in the shell', () => {
+  it('a planted json.py in the current folder is never imported', () => {
     const a = plain();
-    stops(run(ONE, a, { extra: { GIT_DIR: join(a, '.git') } }));
+    writeFileSync(join(scratch, 'json.py'), 'raise SystemExit("PLANTED")\n');
+    try { passes(run(ONE, a), a); } finally { rmSync(join(scratch, 'json.py')); }
   });
 
   it('(a) a nested repo whose .git lost its HEAD: git would walk up to the repo around it', () => {
@@ -190,6 +204,16 @@ describe('push line stops', () => {
     stops(run(PAIR_FILE, saku, { sub: 'private' }));
     const tora = withSub({ path: 'collectors', name: 'ops' });
     stops(run(PAIR_DIR, tora, { sub: 'collectors' }));
+  });
+
+  it('a protected path missing its Edit twin in permissions.deny', () => {
+    const a = plain();
+    const f = join(scratch, '.claude/settings.json');
+    const saved = readFileSync(f, 'utf8');
+    const t = JSON.parse(saved);
+    t.permissions.deny = t.permissions.deny.filter((r) => r !== `Edit(${join(a, '.git/commondir').replace(scratch, '~')})`);
+    writeFileSync(f, JSON.stringify(t));
+    try { stops(run(ONE, a)); } finally { writeFileSync(f, saved); }
   });
 
   it('a module whose .git file, config or hooks is not on the deny list', () => {
