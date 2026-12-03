@@ -1,0 +1,640 @@
+// Tests for templates/ops/claude-vm, chunk C2 of the A75 plan: install.sh stage 1 and its uninstall, the
+// user-data, the claude-vm command and the guest's wall probes (argument checks only: no network here).
+// Stubs: virsh (state under $FAKE/dom and $FAKE/net), virt-install (runs the installed qemu hook, as
+// libvirt would), qemu-img, cloud-localds, nft, ssh, curl, gpgv, dig, systemctl, ip, timedatectl, getent,
+// apt-get, chown, sleep, pgrep, id. Real: sha256sum, ssh-keygen, coreutils. BOX_ROOT prefixes every path.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock sha256sum readlink dirname grep cp awk stat cmp install ln ' +
+  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls').split(' ');
+const IMG = 'noble-server-cloudimg-amd64.img';
+const TBL = 'inet claude_vm_wall';
+const VD = 'var/lib/libvirt/images/claude-vm';
+const ST = 'var/lib/selfhost-box';
+const LIB = 'usr/local/lib/selfhost-box';
+const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+
+const FAKES = {
+  id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
+  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
+  timedatectl: '[ ! -f "$FAKE/tz-fail" ] || exit 1; cat "$FAKE/tz" 2>/dev/null || echo Europe/Lisbon',
+  ip: `case "$*" in
+  "-4 -o addr show") cat "$FAKE/ip-addr" ;;
+  "-4 route show table all") [ ! -f "$FAKE/ip-fail" ] || exit 1; cat "$FAKE/ip-route" ;;
+  "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev wlp1s0 src 192.168.1.20 uid 1000" ;;
+  *) exit 1 ;; esac`,
+  dig: 'cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
+  systemctl: `echo "systemctl $*" >>"$FAKE/log"
+case "$1" in
+  show) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
+  is-active) if grep -qx "$2" "$FAKE/active" 2>/dev/null; then echo active; else echo inactive; exit 3; fi ;;
+esac`,
+  'apt-get': 'echo "apt-get $*" >>"$FAKE/log"',
+  chown: 'echo "chown $*" >>"$FAKE/log"',
+  sleep: ':',
+  // the real pgrep would see other test files' fake backup pulls running in parallel
+  pgrep: '[ -f "$FAKE/rsync" ]',
+  curl: `echo "curl $*" >>"$FAKE/log"
+while [ $# -gt 1 ]; do [ "$1" = -o ] && o="$2"; shift; done
+cp "$FAKE/www/\${1##*/}" "$o" 2>/dev/null || exit 22`,
+  gpgv: 'echo "gpgv $*" >>"$FAKE/log"; [ ! -f "$FAKE/gpgv-fail" ]',
+  'qemu-img': 'echo "qemu-img $*" >>"$FAKE/log"; [ "$1" != convert ] || cp "$4" "$5"',
+  'cloud-localds': 'echo "cloud-localds $*" >>"$FAKE/log"; cp "$2" "$FAKE/user-data"; cp "$2" "$1"',
+  // As libvirt: the qemu hook runs on prepare; non-zero and the guest never starts.
+  'virt-install': `[ "$1" != --osinfo ] || { cat "$FAKE/osinfo" 2>/dev/null || echo "ubuntu24.04, ubuntunoble"; exit 0; }
+echo "virt-install $*" >>"$FAKE/log"
+while [ $# -gt 0 ]; do case "$1" in --name) n="$2" ;; --memory) m="$2" ;; --vcpus) c="$2" ;; --disk) d+=("$2") ;; --network) net="$2" ;; esac; shift; done
+D="$FAKE/dom/$n"; mkdir -p "$D"
+printf 'Name:           %s\\nCPU(s):         %s\\nMax memory:     %s KiB\\n' "$n" "$c" $((m * 1024)) >"$D/info"
+echo disable >"$D/autostart"
+: >"$D/blk"
+for x in "\${d[@]}"; do p="\${x#path=}"; p="\${p%%,*}"; case "$x" in *device=cdrom*) echo "file cdrom sda $p" ;; *) echo "file disk vda $p" ;; esac >>"$D/blk"; done
+IFS=, read -r a b mac <<<"$net"; echo "vnet0 network \${a#network=} \${b#model=} \${mac#mac=}" >"$D/ifl"
+[ -f "$FAKE/no-hook" ] || "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" "$n" prepare begin - </dev/null || { rm -r "$D"; exit 1; }
+echo running >"$D/state"`,
+  virsh: `while [ "\${1:-}" = -c ] || [ "\${1:-}" = -r ]; do [ "$1" = -r ] && shift || shift 2; done
+D="$FAKE/dom/\${2:-}" N="$FAKE/net/\${2:-}"
+case "$1" in list | dom* | net-info | net-dumpxml) ;; *) echo "virsh $*" >>"$FAKE/log" ;; esac
+case "$1" in
+  list) ls "$FAKE/dom" 2>/dev/null; echo ;;
+  dominfo) [ -d "$D" ] && cat "$D/info" && printf 'Autostart:      %s\\n' "$(cat "$D/autostart")" ;;
+  domblklist) [ -d "$D" ] && printf ' Type   Device   Target   Source\\n----\\n' && cat "$D/blk" ;;
+  domiflist) [ -d "$D" ] && printf ' Interface   Type   Source   Model   MAC\\n----\\n' && cat "$D/ifl" ;;
+  domstate) [ -d "$D" ] && cat "$D/state" ;;
+  autostart) echo enable >"$D/autostart" ;;
+  change-media) sed -i "s#^file cdrom $3 .*#file cdrom $3 -#" "$D/blk" ;;
+  shutdown | destroy) [ -f "$FAKE/no-shutdown" ] || echo "shut off" >"$D/state" ;;
+  undefine) rm -r "$D" ;;
+  net-info) [ -d "$FAKE/net/$2" ] && printf 'Name: %s\\nActive:         %s\\nAutostart:      %s\\n' "$2" "$(cat "$FAKE/net/$2/active")" "$(cat "$FAKE/net/$2/autostart")" ;;
+  net-dumpxml) N="$FAKE/net/$3"; [ -d "$N" ] && cat "$N/xml" ;;
+  net-define) n="$(sed -nE 's#.*<name>(.*)</name>.*#\\1#p' "$2")"; mkdir -p "$FAKE/net/$n"; cp "$2" "$FAKE/net/$n/xml"; echo no >"$FAKE/net/$n/active"; echo no >"$FAKE/net/$n/autostart" ;;
+  net-autostart) echo yes >"$N/autostart" ;;
+  net-start) echo yes >"$N/active" ;;
+  net-destroy) echo no >"$N/active" ;;
+  net-undefine) rm -r "$N" ;;
+  *) exit 1 ;;
+esac`,
+  ssh: `echo "ssh $*" >>"$FAKE/log"
+[ -t 0 ] || cat >>"$FAKE/ssh-stdin"
+c="$*"
+case "$c" in
+  *" true") [ ! -f "$FAKE/ssh-fail" ] ;;
+  *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....\\nstatus: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
+  *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
+esac`,
+  nft: `echo "nft $*" >>"$FAKE/log"
+t="$FAKE/nft-table"
+case "$*" in
+  "-f -") cat >"$t" ;;
+  "list table ${TBL}") [ -f "$t" ] ;;
+  "-j list table ${TBL}") [ -f "$t" ] && cat "$t" ;;
+  "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
+  "delete table ${TBL}") rm "$t" ;;
+  *) exit 1 ;;
+esac`,
+};
+
+let T, ROOT, FAKE, BIN, ALLOW;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const log = () => read(f('log')).split('\n').filter(Boolean);
+const changes = () => log().filter((l) => MUTATING.test(l));
+const sha = (s) => createHash('sha256').update(s).digest('hex');
+const IMGDATA = 'a fake cloud image\n';
+const ADDR = `1: lo    inet 127.0.0.1/8 scope host lo
+2: wlp1s0    inet 192.168.1.20/24 brd 192.168.1.255 scope global dynamic wlp1s0
+3: tailscale0    inet 100.101.102.103/32 scope global tailscale0
+5: virbr-claude    inet 192.168.123.1/24 brd 192.168.123.255 scope global virbr-claude
+`;
+const ROUTES = `default via 192.168.1.1 dev wlp1s0 proto dhcp src 192.168.1.20 metric 600
+192.168.1.0/24 dev wlp1s0 proto kernel scope link src 192.168.1.20 metric 600
+192.168.123.0/24 dev virbr-claude proto kernel scope link src 192.168.123.1 linkdown
+100.100.100.100 dev tailscale0 table 52
+local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1
+broadcast 192.168.1.255 dev wlp1s0 table local proto kernel scope link src 192.168.1.20
+`;
+
+function fresh() {
+  if (T) fs.rmSync(T, { recursive: true, force: true });
+  T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-install-'));
+  [ROOT, FAKE, BIN, ALLOW] = ['root', 'fake', 'bin', 'allow'].map((d) => join(T, d));
+  for (const [n, body] of Object.entries(FAKES)) exe(join(BIN, n), body);
+  fs.mkdirSync(ALLOW);
+  for (const c of ALLOWED) fs.symlinkSync(which(c), join(ALLOW, c));
+  w(r('.box-test-root'));
+  w(r(`${LIB}/.keep`));
+  fs.symlinkSync(join(OPS, 'box', 'box-common.sh'), r(`${LIB}/box-common.sh`));
+  w(r('dev/.keep'));
+  fs.symlinkSync('/dev/null', r('dev/kvm'));
+  w(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'), 'keyring');
+  w(r('etc/default/libvirt-guests'), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
+  w(r('home/owner/.keep'));
+  w(f('ip-addr'), ADDR);
+  w(f('ip-route'), ROUTES);
+  w(f(`www/${IMG}`), IMGDATA);
+  w(f('www/SHA256SUMS'), `${sha('other')} *noble-server-cloudimg-amd64-disk-kvm.img\n${sha(IMGDATA)} *${IMG}\n`);
+  w(f('www/SHA256SUMS.gpg'), 'sig');
+}
+beforeEach(fresh);
+afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
+
+const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, TZ: 'UTC', LC_ALL: 'C', SUDO_USER: 'owner', HOME: '/nonexistent', TMPDIR: T, ...extra });
+function install(args = [], { env = {}, input = '' } = {}) {
+  const p = spawnSync(join(ALLOW, 'bash'), [join(VM, 'install.sh'), ...args], { encoding: 'utf8', input, env: ENV(env), timeout: 120000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+// Every path under the root with its kind, mode and content: a dry run or a refusal must leave it equal.
+function snap() {
+  const out = {};
+  const walk = (d) => {
+    for (const n of fs.readdirSync(d)) {
+      const p = join(d, n), s = fs.lstatSync(p), k = p.slice(ROOT.length);
+      if (s.isSymbolicLink()) out[k] = `link ${fs.readlinkSync(p)}`;
+      else if (s.isDirectory()) { out[k] = `dir ${s.mode & 0o7777}`; walk(p); }
+      else out[k] = `file ${s.mode & 0o7777} ${sha(fs.readFileSync(p))}`;
+    }
+  };
+  walk(ROOT);
+  return out;
+}
+const tail = (out) => out.trimEnd().split('\n').at(-1);
+const installed = () => {
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify');
+  return a;
+};
+
+// --- dry runs ---
+test('a dry run on a fresh box changes nothing under the root and says what it would run', () => {
+  const s0 = snap();
+  const a = install(['--dry-run']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: dry run, nothing changed');
+  assert.deepEqual(snap(), s0);
+  assert.deepEqual(changes(), []);
+  for (const re of [/would run: install -D -m 644 \S+ \S+\/etc\/selfhost-box\/claude-vm\.conf/, /would run: install -D -m 644 \S+ \S+machine\.slice\.d\/50-claude-vm\.conf/,
+    /would run: install -D -m 755 \S+qemu-hook \S+\/etc\/libvirt\/hooks\/qemu\.d\/50-claude-vm-wall/, /would run: \S+claude-vm-wall set-wan 203\.0\.113\.7/,
+    /would run: systemctl restart libvirtd/, /would run: cp -p \S+libvirt-guests \S+libvirt-guests\.orig/, /would run: virsh -c qemu:\/\/\/system net-define /,
+    /would run: ssh-keygen -q -t ed25519 -N {2}-C claude-vm -f \S+home\/owner\/\.ssh\/claude-vm\n/, /would run: curl .* https:\/\/cloud-images\.ubuntu\.com\/noble\/current\/SHA256SUMS\.gpg/,
+    /would run: gpgv --keyring \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg/, /would run: qemu-img resize \S+disk\.qcow2\.part 40G/,
+    /would run: virt-install --connect qemu:\/\/\/system --import --name claude-vm --memory 6144 --vcpus 3 --cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04 --graphics none --noautoconsole/,
+    /would run: virsh -c qemu:\/\/\/system autostart claude-vm/, /would run: ssh .*vmadmin@192\.168\.123\.10 cloud-init status --wait/, /would run: rm -f \S+seed\.iso/]) {
+    assert.match(a.out, re);
+  }
+  assert.doesNotMatch(a.out, /apt-get/); // every tool and the keyring are there
+  fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
+  const b = install(['--dry-run']);
+  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
+  assert.equal(tail(b.out), 'claude-vm-install: dry run, nothing changed');
+});
+
+test('a dry run of the uninstall changes nothing and names what it would undo; on an installed box too', () => {
+  const s0 = snap();
+  const a = install(['--uninstall', '--dry-run']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /nothing to change\n/);
+  assert.equal(tail(a.out), 'claude-vm-install: dry run, nothing changed');
+  assert.deepEqual(snap(), s0);
+  installed();
+  fs.rmSync(f('log'));
+  const s1 = snap();
+  const b = install(['--dry-run', '--uninstall']);
+  assert.equal(b.code, 0, b.out);
+  assert.deepEqual(snap(), s1);
+  assert.deepEqual(changes(), []);
+  const order = ['virsh -c qemu:///system shutdown claude-vm', 'virsh -c qemu:///system undefine claude-vm', 'claude-vm-wall unload', 'rm -f \\S+50-claude-vm-wall',
+    'systemctl restart libvirtd', 'net-destroy claude-vm', 'net-undefine claude-vm', 'rm -f \\S+50-claude-vm\\.conf', 'mv -f \\S+libvirt-guests\\.orig'];
+  assert.match(b.out, new RegExp(order.map((x) => `would run: [^\\n]*${x}`).join('[\\s\\S]*')));
+  assert.doesNotMatch(b.out, /would run: rm[^\n]*(disk\.qcow2|selfhost-box\/claude-vm\.conf|images\/claude-vm\b|claude-vm-bundles)/);
+  assert.equal(tail(b.out), 'claude-vm-install: dry run, nothing changed');
+});
+
+// --- the real run and a re-run ---
+test('install: every stage 1 step in order, the VM defined as the plan says, then a re-run has nothing to change', () => {
+  const a = installed();
+  const L = log();
+  const at = (re) => { const i = L.findIndex((l) => re.test(l)); assert.ok(i >= 0, `${re} not in\n${L.join('\n')}`); return i; };
+  const steps = [/^systemctl daemon-reload/, /^nft -f -/, /^systemctl restart libvirtd/, /^virsh net-define/, /^virsh net-autostart claude-vm/, /^virsh net-start claude-vm/,
+    /^curl .*SHA256SUMS /, /^gpgv --keyring \S+ubuntu-cloudimage-keyring\.gpg \S+SHA256SUMS\.gpg \S+SHA256SUMS$/, /^qemu-img convert -O qcow2 \S+noble-server-cloudimg-amd64\.img \S+disk\.qcow2\.part$/,
+    /^qemu-img resize \S+disk\.qcow2\.part 40G$/, /^cloud-localds /, /^nft delete table/, /^virt-install /, /^virsh autostart claude-vm/, /^ssh .*cloud-init status --wait/, /^virsh change-media claude-vm sda --eject --config --live/];
+  let last = -1;
+  for (const re of steps) { const i = at(re); assert.ok(i > last, `${re} out of order`); last = i; }
+  assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04/);
+  // the hook loaded the wall as the VM started (the table was unloaded just before)
+  assert.ok(L.lastIndexOf('nft -f -') > at(/^virt-install /));
+  assert.equal(read(r(`${ST}/claude-vm-wan4`)), '203.0.113.7\n');
+  assert.match(read(f('nft-table')), /add element inet claude_vm_wall wan4 \{ 203\.0\.113\.7 \}/);
+  // files
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  assert.match(read(conf), /^OWNER_USER=owner$/m);
+  assert.equal(fs.statSync(conf).mode & 0o777, 0o644);
+  assert.equal(read(r('etc/systemd/system/machine.slice.d/50-claude-vm.conf')), '[Slice]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n'.replace('[Slice]\n', read(join(VM, 'machine-slice.conf')).split('CPUWeight')[0]));
+  assert.equal(read(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')), read(join(VM, 'qemu-hook')));
+  assert.equal(fs.statSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')).mode & 0o777, 0o755);
+  for (const [l, t] of [['usr/local/sbin/claude-vm-wall', 'claude-vm-wall.sh'], ['usr/local/bin/claude-vm', 'claude-vm.sh'], ['usr/local/sbin/claude-vm-install', 'install.sh']]) {
+    assert.equal(fs.readlinkSync(r(l)), r(`${LIB}/claude-vm/${t}`));
+  }
+  assert.equal(read(r(`${LIB}/claude-vm/guest/guest-wall.nft`)), read(join(VM, 'guest/guest-wall.nft')));
+  assert.equal(read(r('etc/default/libvirt-guests.orig')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
+  assert.equal(read(r('etc/default/libvirt-guests')), '# libvirt-guests settings\n#ON_BOOT=start\nPARALLEL_SHUTDOWN=0\nON_BOOT=ignore\nON_SHUTDOWN=shutdown\nSHUTDOWN_TIMEOUT=120\n');
+  assert.equal(read(r(`${VD}/disk.qcow2`)), IMGDATA);
+  assert.ok(!fs.existsSync(r(`${VD}/seed.iso`)) && !fs.existsSync(r(`${VD}/download`)) && !fs.existsSync(r(`${VD}/disk.qcow2.part`)));
+  assert.match(read(f('dom/claude-vm/blk')), /^file cdrom sda -$/m);
+  // keys: the owner's, and the VM's host key pinned before the first ssh
+  const hostPub = read(r(`${ST}/claude-vm-ssh-host-ed25519.pub`)).split(' ').slice(0, 2).join(' ');
+  assert.match(hostPub, /^ssh-ed25519 AAAA/);
+  assert.equal(read(r('home/owner/.ssh/claude-vm.known_hosts')), `192.168.123.10 ${hostPub}\n`);
+  assert.match(read(r('home/owner/.ssh/claude-vm.pub')), /^ssh-ed25519 /);
+  assert.ok(L.includes(`chown owner: ${r('home/owner/.ssh/claude-vm')} ${r('home/owner/.ssh/claude-vm.pub')}`));
+  assert.match(L[at(/cloud-init status --wait/)], /-i \S+home\/owner\/\.ssh\/claude-vm .*-o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+claude-vm\.known_hosts vmadmin@192\.168\.123\.10/);
+  assert.doesNotMatch(a.out, /FAIL/);
+  // a re-run
+  fs.rmSync(f('log'));
+  const s1 = snap();
+  const b = install();
+  assert.deepEqual(b, { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(changes(), []);
+  assert.deepEqual(snap(), s1);
+});
+
+test('the user-data carries the host time zone, the users, the pinned host key, the git and sshd settings and the guest wall', () => {
+  w(f('tz'), 'America/Sao_Paulo\n');
+  installed();
+  const ud = read(f('user-data'));
+  assert.match(ud, /^#cloud-config\n/);
+  assert.match(ud, /^timezone: America\/Sao_Paulo$/m);
+  assert.doesNotMatch(ud, /@[A-Z0-9_]+@/);
+  const priv = read(r(`${ST}/claude-vm-ssh-host-ed25519`)).trimEnd();
+  assert.ok(ud.includes(`  ed25519_private: |\n${priv.split('\n').map((l) => `    ${l}`).join('\n')}\n`));
+  assert.match(ud, /^ {6}AllowUsers vmadmin@192\.168\.123\.1 vmfetch@192\.168\.123\.1$/m);
+  assert.match(ud, /^ {6}PasswordAuthentication no$/m);
+  assert.match(ud, /^ {6}AuthorizedKeysFile \/etc\/ssh\/authorized_keys\/%u$/m);
+  assert.ok(ud.includes(`      ${read(r('home/owner/.ssh/claude-vm.pub')).trim()}\n`));
+  assert.match(ud, /^ {6}\thooksPath = \/etc\/claude-vm\/no-hooks$/m);
+  assert.match(ud, /^ {6}\tfsmonitor = false$/m);
+  assert.match(ud, /Automatic-Reboot "true";\n\s+Unattended-Upgrade::Automatic-Reboot-Time "05:00";/);
+  assert.match(ud, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept/);
+  assert.match(ud, /^ {6}RequiredBy=systemd-networkd\.service$/m);
+  assert.match(ud, /\[install, -d, -m, '2750', -o, claude, -g, claude-ro, \/home\/claude\/code\]/);
+  const py = which('python3');
+  if (!py || spawnSync(py, ['-c', 'import yaml']).status !== 0) return;
+  const p = spawnSync(py, ['-I', '-c', `import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))`], { input: ud, encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  const y = JSON.parse(p.stdout);
+  assert.equal(y.timezone, 'America/Sao_Paulo');
+  const u = Object.fromEntries(y.users.map((x) => [x.name, x]));
+  assert.deepEqual(Object.keys(u), ['claude', 'vmadmin', 'vmfetch']);
+  assert.equal(u.claude.sudo, undefined);
+  assert.equal(u.claude.groups, undefined);
+  assert.equal(u.vmfetch.sudo, undefined);
+  assert.equal(u.vmadmin.sudo, 'ALL=(ALL) NOPASSWD:ALL');
+  for (const x of Object.values(u)) assert.equal(x.lock_passwd, true);
+  assert.equal(y.disable_root, true);
+  assert.equal(y.ssh_pwauth, false);
+  assert.equal(y.ssh_keys.ed25519_private.trimEnd(), priv);
+  assert.deepEqual(y.packages, ['git', 'bubblewrap', 'socat', 'ripgrep', 'python3', 'tmux', 'unattended-upgrades', 'nftables']);
+  const wf = Object.fromEntries(y.write_files.map((x) => [x.path, x.content]));
+  assert.equal(wf['/etc/claude-vm/guest-wall.nft'].trimEnd(), read(join(VM, 'guest/guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.123.1').trimEnd());
+  assert.equal(wf['/etc/systemd/system/claude-guest-wall.service'].trimEnd(), read(join(VM, 'guest/claude-guest-wall.service')).trimEnd());
+  assert.equal(wf['/etc/gitconfig'], '[core]\n\thooksPath = /etc/claude-vm/no-hooks\n\tfsmonitor = false\n');
+});
+
+test('uninstall: the VM down then undefined, the wall unloaded after, .orig restored; conf, disk, bundles, keys kept', () => {
+  installed();
+  w(r(`${ST}/claude-vm-bundles/saku-2026-12-03.bundle`), 'bundle');
+  fs.rmSync(f('log'));
+  const a = install(['--uninstall']);
+  assert.equal(a.code, 0, a.out);
+  const L = log();
+  const i = (s) => L.findIndex((l) => l.startsWith(s));
+  assert.ok(i('virsh shutdown claude-vm') >= 0 && i('virsh shutdown claude-vm') < i('virsh undefine claude-vm'));
+  assert.ok(i('virsh undefine claude-vm') < i('nft delete table'));
+  assert.ok(!L.some((l) => /remove-all-storage|--storage/.test(l)));
+  assert.ok(!fs.existsSync(f('dom/claude-vm')) && !fs.existsSync(f('net/claude-vm')) && !fs.existsSync(f('nft-table')));
+  assert.equal(read(r('etc/default/libvirt-guests')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
+  for (const gone of ['etc/default/libvirt-guests.orig', 'etc/systemd/system/machine.slice.d/50-claude-vm.conf', 'etc/libvirt/hooks/qemu.d/50-claude-vm-wall',
+    'usr/local/sbin/claude-vm-wall', 'usr/local/bin/claude-vm', 'usr/local/sbin/claude-vm-install', `${LIB}/claude-vm`]) {
+    assert.ok(!fs.existsSync(r(gone)), gone);
+  }
+  for (const kept of ['etc/selfhost-box/claude-vm.conf', `${VD}/disk.qcow2`, `${ST}/claude-vm-bundles/saku-2026-12-03.bundle`, `${ST}/claude-vm-ssh-host-ed25519`,
+    'home/owner/.ssh/claude-vm', `${LIB}/box-common.sh`]) {
+    assert.ok(fs.existsSync(r(kept)), kept);
+  }
+  assert.match(a.out, /kept \S+claude-vm\.conf, \S+claude-vm \(the VM's disk: it may hold unpushed work\)/);
+  assert.match(a.out, /to remove those too: sudo rm -rf \S+images\/claude-vm /);
+  assert.match(a.out, /and the packages: sudo apt remove qemu-kvm /);
+  assert.equal(tail(a.out), 'claude-vm-install: OK: stage 1 uninstalled');
+  // the installed copy uninstalls too (sudo claude-vm-install --uninstall), and a second time has nothing to do
+  const b = install(['--uninstall']);
+  assert.match(b.out, /nothing to change/);
+  // a VM that will not stop: nothing more is removed
+  fresh();
+  installed();
+  w(f('no-shutdown'));
+  const c = install(['--uninstall']);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /did not shut down within 3 minutes: nothing more removed/);
+  assert.ok(fs.existsSync(f('dom/claude-vm')) && fs.existsSync(f('nft-table')) && fs.existsSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')));
+});
+
+// --- refusals: each before any change ---
+test('refusals change nothing: busy (75), trial kernel, no kvm, not root, unknown owner or time zone, bad conf', () => {
+  const cases = [
+    [() => w(f('active'), 'apt-daily.service\n'), 75, /FAIL: busy: apt-daily\.service is running/],
+    [() => w(f('rsync')), 75, /FAIL: busy: a backup pull \(rsync --server\) is running/],
+    [() => w(r(`${ST}/trial`), '6.8.0-99-generic\n'), 1, /a trial kernel waits for boot-check/],
+    [() => fs.rmSync(r('dev/kvm')), 1, /no \/dev\/kvm/],
+    [() => w(f('tz-fail')), 1, /the host's time zone is unknown/],
+    [() => w(f('tz'), 'Europe/../etc\n'), 1, /the host's time zone is unknown/],
+    [() => w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace('OWNER_USER=', 'OWNER_USER=nobody2')), 1, /OWNER_USER='nobody2' .* is not a user on this box/],
+    [() => w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace('VM_VCPUS=3', 'VM_VCPUS=12')), 1, /VM_VCPUS='12' .* is not valid/],
+  ];
+  for (const [setup, code, re] of cases) {
+    fresh();
+    setup();
+    const s0 = snap();
+    const a = install();
+    assert.equal(a.code, code, a.out);
+    assert.match(a.out, re);
+    assert.deepEqual(snap(), s0);
+    assert.deepEqual(changes(), []);
+  }
+  fresh();
+  const s0 = snap();
+  const b = install([], { env: { SUDO_USER: '' } }); // no owner to fill in
+  assert.equal(b.code, 1);
+  assert.match(b.out, /OWNER_USER='' .* is not a user on this box/);
+  assert.deepEqual(snap(), s0);
+  const c = install([], { env: { FAKE_UID: '1000' } });
+  assert.deepEqual(c, { code: 1, out: 'claude-vm-install: FAIL: run as root (sudo)\n' });
+  assert.equal(install(['--force']).code, 2);
+  fs.rmSync(r(`${LIB}/box-common.sh`));
+  assert.match(install().out, /the box tooling is missing/);
+});
+
+test('refuses a VM_SUBNET that overlaps a host network: an address, a wider route, Tailscale table, or unreadable routes', () => {
+  const cases = [
+    [ADDR + '6: eth0    inet 192.168.123.7/24 scope global eth0\n', ROUTES, /overlaps the host's network 192\.168\.123\.7\/24/],
+    [ADDR, ROUTES + '192.168.0.0/16 via 10.8.0.1 dev tun0\n', /overlaps the host's network 192\.168\.0\.0\/16/],
+    [ADDR, ROUTES + '192.168.123.0/24 dev tailscale0 table 52\n', /overlaps the host's network 192\.168\.123\.0\/24/],
+    [ADDR, ROUTES + 'unreachable 192.168.123.64/26 table 7\n', /overlaps the host's network 192\.168\.123\.64\/26/],
+    [ADDR, ROUTES + '192.168.123.200 dev wg0\n', /overlaps the host's network 192\.168\.123\.200/],
+    [ADDR, ROUTES + 'garbage line\n', /cannot read the host network 'garbage'/],
+    [ADDR, null, /cannot read the host's addresses and routes/],
+  ];
+  for (const [addr, routes, re] of cases) {
+    fresh();
+    w(f('ip-addr'), addr);
+    if (routes === null) w(f('ip-fail')); else w(f('ip-route'), routes);
+    const s0 = snap();
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, re);
+    assert.deepEqual(snap(), s0);
+    assert.deepEqual(changes(), []);
+  }
+  // the VM's own bridge, a neighbor /24 and Tailscale's own addresses are no overlap
+  fresh();
+  w(f('ip-route'), ROUTES + '192.168.122.0/24 dev virbr0\n192.168.124.0/24 dev eth1\n100.64.0.0/10 dev tailscale0 table 52\n');
+  assert.equal(install(['--dry-run']).code, 0);
+});
+
+test('refuses another libvirt domain, a claude-vm unlike the conf (prints the diff) and a network unlike the XML', () => {
+  installed();
+  const s0 = snap();
+  const dom = (n) => f(`dom/${n}`);
+  fs.cpSync(dom('claude-vm'), dom('win11'), { recursive: true });
+  let a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /another libvirt domain is defined \(win11\)/);
+  fs.rmSync(dom('win11'), { recursive: true });
+  const ifl = read(dom('claude-vm/ifl'));
+  w(dom('claude-vm/ifl'), ifl + 'vnet1 bridge br0 virtio 52:54:00:00:00:02\n'); // a second NIC on the LAN
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the domain claude-vm differs from the conf \(- conf, \+ domain\); nothing changed:\n\+ nic bridge br0 virtio 52:54:00:00:00:02\n$/);
+  w(dom('claude-vm/ifl'), ifl);
+  w(dom('claude-vm/info'), read(dom('claude-vm/info')).replace('CPU(s):         3', 'CPU(s):         4'));
+  a = install();
+  assert.match(a.out, /- vcpus 3\n\+ vcpus 4\n$/);
+  w(dom('claude-vm/info'), read(dom('claude-vm/info')).replace('CPU(s):         4', 'CPU(s):         3'));
+  assert.equal(install().code, 0);
+  const xml = read(f('net/claude-vm/xml'));
+  for (const bad of [xml.replace("<forwarder addr='9.9.9.9'/>", ''), xml.replace('<dhcp>', "<dhcp><range start='192.168.123.100' end='192.168.123.200'/>"),
+    xml.replace("<forward mode='nat'/>", "<forward mode='bridge'/>")]) {
+    w(f('net/claude-vm/xml'), bad);
+    a = install();
+    assert.equal(a.code, 1);
+    assert.match(a.out, /network claude-vm (lacks|hands out)[^\n]*\(not claude-vm-net\.xml\); nothing changed/);
+  }
+  w(f('net/claude-vm/xml'), xml);
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(Object.keys(snap()).sort(), Object.keys(s0).sort());
+});
+
+// --- image, first boot ---
+test('a bad signature, a bad sum or no sum stops before the disk; a later run with a good image makes it', () => {
+  const cases = [
+    [() => w(f('gpgv-fail')), /signature of \S+SHA256SUMS did not verify \(gpgv\): no disk made/],
+    [() => w(f(`www/${IMG}`), 'a tampered image\n'), /does not match its signed sha256: no disk made/],
+    [() => w(f('www/SHA256SUMS'), `${sha('other')} *noble-server-cloudimg-amd64-disk-kvm.img\n`), /does not hold exactly one sum for noble-server-cloudimg-amd64\.img/],
+    [() => w(f('www/SHA256SUMS'), `${sha(IMGDATA)} *${IMG}\n${sha('x')} *${IMG}\n`), /does not hold exactly one sum/],
+    [() => fs.rmSync(f(`www/${IMG}`)), /^/],
+  ];
+  for (const [setup, re] of cases) {
+    fresh();
+    setup();
+    const a = install();
+    assert.notEqual(a.code, 0, a.out);
+    assert.match(a.out, re);
+    assert.ok(!log().some((l) => /^(qemu-img|cloud-localds|virt-install)/.test(l)), log().join('\n'));
+    assert.ok(!fs.existsSync(r(`${VD}/disk.qcow2`)) && !fs.existsSync(r(`${VD}/disk.qcow2.part`)));
+  }
+  fs.rmSync(f('gpgv-fail'), { force: true });
+  w(f(`www/${IMG}`), IMGDATA);
+  installed();
+  assert.equal(read(r(`${VD}/disk.qcow2`)), IMGDATA);
+});
+
+test('an existing disk is never replaced: no download, no convert; the VM is defined on it', () => {
+  w(r(`${VD}/disk.qcow2`), 'work in progress');
+  installed();
+  assert.equal(read(r(`${VD}/disk.qcow2`)), 'work in progress');
+  assert.ok(!log().some((l) => /^(curl|gpgv|qemu-img)/.test(l)));
+  assert.ok(log().some((l) => l.startsWith('virt-install ')));
+});
+
+test('cloud-init not done stops with the seed kept; a re-run waits again, then ejects and deletes it', () => {
+  w(f('ci-out'), '....\nstatus: error\n');
+  w(f('ci-rc'), '1');
+  let a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /cloud-init in the VM ended 'status: error' \(exit 1\): the seed stays/);
+  assert.ok(fs.existsSync(r(`${VD}/seed.iso`)));
+  w(f('ci-out'), 'status: done\n');
+  w(f('ci-rc'), '2'); // done with recoverable errors: not done
+  assert.equal(install().code, 1);
+  fs.rmSync(f('ci-rc'));
+  fs.rmSync(f('log'));
+  a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!log().some((l) => l.startsWith('virt-install ')));
+  assert.ok(log().some((l) => l.startsWith('virsh change-media claude-vm sda --eject')));
+  assert.ok(!fs.existsSync(r(`${VD}/seed.iso`)));
+  // ssh never answers: stops after its 60 tries
+  fresh();
+  w(f('ssh-fail'));
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the VM did not take ssh at 192\.168\.123\.10 for 10 minutes/);
+  assert.equal(log().filter((l) => / true$/.test(l)).length, 60);
+});
+
+test('the VM is stopped when the hook did not load the wall; the slice is checked after the drop-in', () => {
+  w(f('no-hook'));
+  let a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the libvirt hook did not load the wall when claude-vm started: the VM is stopped/);
+  assert.equal(read(f('dom/claude-vm/state')), 'shut off\n');
+  fresh();
+  w(f('slice'), 'CPUWeight=100\nIOWeight=25\nMemoryHigh=7516192768\nMemoryMax=7864320000\n');
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /machine\.slice does not have CPUWeight=25 after the drop-in/);
+  assert.ok(!log().some((l) => l.startsWith('virt-install ')));
+  fresh();
+  w(f('osinfo'), 'ubuntu22.04, ubuntujammy\n');
+  a = installed();
+  assert.match(a.out, /does not know ubuntu24\.04: using linux2022/);
+  assert.ok(log().some((l) => / --os-variant linux2022 /.test(l)));
+  fresh();
+  w(f('dig'), ';; connection timed out\n');
+  a = installed();
+  assert.match(a.out, /the router's public address is unknown \(dig gave ';; connection timed out'\)/);
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-wan4`)));
+});
+
+// --- claude-vm ---
+function cli(args, { input = '', env = {} } = {}) {
+  const p = spawnSync(r('usr/local/bin/claude-vm'), args, { encoding: 'utf8', input, env: ENV(env), timeout: 60000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+const sshLog = () => log().filter((l) => l.startsWith('ssh '));
+const setMode = (m) => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(/^SIGNIN_MODE=.*$/m, `SIGNIN_MODE=${m}`)); };
+
+test('claude-vm: commands as claude run with an empty environment and no login shell; git with hooks off', () => {
+  installed();
+  fs.rmSync(f('log'));
+  w(f('ssh-out'), 'abc1234\n');
+  assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
+  const s = sshLog()[0];
+  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
+  assert.match(s, /-i \S+home\/owner\/\.ssh\/claude-vm .*StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+home\/owner\/\.ssh\/claude-vm\.known_hosts/);
+  for (const bad of ['../etc', '-x', 'a b', 'a;b', '', '.hidden', 'a..b']) assert.equal(cli(['sync', bad]).code, 1, bad);
+  fs.rmSync(f('log'));
+  cli(['signin']);
+  assert.match(sshLog()[0], / -t vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i .*TERM=xterm-256color claude auth login$/);
+  assert.ok(!sshLog().some((l) => /sudo -i|sudo -iu|bash -l/.test(l)));
+  cli(['rc-first']);
+  assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --settings \/etc\/claude-code\/phone-settings\.json$/);
+  assert.match(cli(['set-token'], { input: 'sk-ant-oat01-' + 'a'.repeat(40) + '\n' }).out, /for SIGNIN_MODE=token; \S+ has login/);
+  assert.equal(cli(['bogus']).code, 2);
+  assert.equal(cli([]).code, 2);
+  assert.equal(cli(['sync']).code, 2);
+  assert.match(cli(['status'], { env: { FAKE_USER: 'mallory' } }).out, /run as owner/);
+});
+
+test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, never in argv; a non-token is refused', () => {
+  installed();
+  setMode('token');
+  fs.rmSync(f('log'));
+  const tok = 'sk-ant-oat01-' + 'Ab_9-'.repeat(12);
+  assert.deepEqual(cli(['set-token'], { input: `${tok}\n` }), { code: 0, out: 'token stored (root 0600)\n' });
+  assert.ok(!log().some((l) => l.includes(tok)));
+  assert.equal(read(f('ssh-stdin')), `CLAUDE_CODE_OAUTH_TOKEN=${tok}\n`);
+  assert.match(sshLog()[0], / sudo install -D -m 600 -o root -g root \/dev\/stdin \/etc\/claude-vm\/token\.env$/);
+  fs.rmSync(f('log'));
+  for (const bad of ['', 'hello', 'sk-ant-oat01-short', `${tok} extra`, `${tok}\nX=1`.split('\n')[0] + '$(id)']) {
+    const a = cli(['set-token'], { input: `${bad}\n` });
+    assert.equal(a.code, 1, bad);
+    assert.match(a.out, /not a claude setup-token token/);
+  }
+  assert.deepEqual(sshLog(), []);
+  cli(['attach', 'saku']);
+  assert.match(sshLog()[0], / -t vmadmin@\S+ sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock attach -t saku$/);
+  cli(['new', 'saku', 'fix-1']);
+  assert.match(sshLog()[1], /git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -C \/home\/claude\/code\/saku worktree add --quiet -b wt\/fix-1 \/home\/claude\/code\/saku\/\.claude\/worktrees\/fix-1 main && sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock new-window -t saku -n fix-1/);
+  assert.equal(cli(['new', 'saku', 'Bad Name']).code, 1);
+  assert.match(cli(['signin']).out, /for SIGNIN_MODE=login/);
+  assert.match(cli(['clear-token']).out, /token removed from the VM/);
+});
+
+test('claude-vm add-phone-key: only a valid ed25519 line, added with the Tailscale-only options, once', () => {
+  installed();
+  const kg = spawnSync(which('ssh-keygen'), ['-q', '-t', 'ed25519', '-N', '', '-C', 'phone', '-f', join(T, 'k')]);
+  assert.equal(kg.status, 0);
+  const pub = read(join(T, 'k.pub')).trim(), b = pub.split(' ')[1];
+  const a = cli(['add-phone-key'], { input: `${pub}\n` });
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^paste the key line: added phone key SHA256:\S+ \(Tailscale only, no tunnels\)\n$/);
+  const ak = r('home/owner/.ssh/authorized_keys');
+  assert.equal(read(ak), `from="100.64.0.0/10",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 ${b} phone\n`);
+  assert.equal(fs.statSync(ak).mode & 0o777, 0o600);
+  assert.match(cli(['add-phone-key'], { input: `${pub}\n` }).out, /already there/);
+  for (const bad of [`command="sh" ${pub}`, pub.replace('ssh-ed25519', 'ssh-rsa'), `ssh-ed25519 ${b.slice(0, 30)}`, `ssh-ed25519 ${b}\tx`, `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(20)}`, '']) {
+    const c = cli(['add-phone-key'], { input: `${bad}\n` });
+    assert.equal(c.code, 1, bad);
+  }
+  assert.equal(read(ak).split('\n').filter(Boolean).length, 1);
+  assert.match(cli(['add-phone-key'], { input: `${pub}\n`, env: { FAKE_USER: 'root' } }).out, /without sudo/);
+});
+
+test('claude-vm status and wall-check: unknown stays unknown, never a pass', () => {
+  installed();
+  const vs = `${BIN}/virsh`;
+  fs.writeFileSync(vs, read(vs).replace('domstate) [ -d "$D" ] && cat "$D/state" ;;', 'domstate) [ -d "$D" ] && cat "$D/state" ;;'));
+  w(f('ssh-out'), '{ "loggedIn": true }\n');
+  let a = cli(['status']);
+  assert.match(a.out, /^vm: running\nsign-in: logged in\nclaude-rc@selfhost-blueprint: /);
+  w(f('ssh-out'), '{ "loggedIn": false }\n');
+  a = cli(['status']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /sign-in: not logged in/);
+  // wall-check: no tailscale here, so the tailnet address is unknown
+  a = cli(['wall-check']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the host's tailnet address is unknown \(''\): no wall-check/);
+  exe(join(BIN, 'tailscale'), `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") printf '{\\n  "Self": {\\n    "DNSName": "box.tail1234.ts.net.",\\n    "OS": "linux"\\n  }\\n}\\n' ;;
+  "serve status --json") printf '{ "Web": { "x": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3100" } } } } }\\n' ;; esac`);
+  fs.rmSync(f('log'));
+  a = cli(['wall-check']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(sshLog()[0], /sudo -u claude \/usr\/local\/sbin\/vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/);
+  fs.rmSync(r(`${ST}/claude-vm-wan4`));
+  assert.match(cli(['wall-check']).out, /the host's wan address is unknown/);
+  assert.equal(cli(['wall-check', '--all']).code, 2);
+});
+
+test('the guest wall probes refuse bad arguments before probing anything', () => {
+  const g = join(VM, 'guest/vm-wall-check.sh');
+  const ok = ['192.168.123.1', '192.168.1.20', '192.168.1.1', '203.0.113.7', '100.101.102.103', 'box.tail1234.ts.net', '3100'];
+  for (const bad of [[], ok.slice(0, 6), [...ok, '--private-only', 'x'], ok.map((x, i) => (i === 3 ? '203.0.113' : x)),
+    ok.map((x, i) => (i === 5 ? 'a;b' : x)), ok.map((x, i) => (i === 6 ? '3100;1' : x)), [...ok, '--all']]) {
+    const p = spawnSync(join(ALLOW, 'bash'), [g, ...bad], { encoding: 'utf8', env: { PATH: ALLOW } });
+    assert.equal(p.status, 2, bad.join(' '));
+  }
+});

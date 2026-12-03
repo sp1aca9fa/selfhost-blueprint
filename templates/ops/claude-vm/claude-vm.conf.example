@@ -1,5 +1,6 @@
-# /etc/selfhost-box/claude-vm.conf, root only; the claude-vm install writes it from this file once and
-# never overwrites it (docs/home-server.md section 10). Each value is checked; a bad one stops the scripts.
+# /etc/selfhost-box/claude-vm.conf, root-owned, readable (no secret: claude-vm reads it as your user). The
+# claude-vm install writes it from this file once and never overwrites it (docs/home-server.md section 10).
+# Each value is checked; a bad one stops the scripts.
 
 # How the VM's Claude signs in (G50): login = `claude-vm signin` (claude auth login) and Remote Control
 # units; token = `claude-vm set-token` (a `claude setup-token` token) and tmux units over ssh, no Remote Control.
@@ -33,7 +34,7 @@ RC_REPOS="selfhost-blueprint tora-v2 saku"
 RC_CAPACITY=2
 QRUN_SLOTS=2
 
-# Your user on the box: it keeps the push key and runs box-push and `claude-vm`.
+# Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=
 
 # The apps' local backups, checked daily (never read from the apps' .env).

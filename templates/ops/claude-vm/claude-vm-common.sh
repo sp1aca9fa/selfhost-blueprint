@@ -1,6 +1,7 @@
 # Sourced after box-common.sh by the claude-vm scripts (docs/home-server.md section 10; A75 plan).
-# Reads /etc/selfhost-box/claude-vm.conf (root only, never overwritten by install) and checks every value
-# a script puts into a file or a command: a value outside its pattern stops the script, never a guess.
+# Reads /etc/selfhost-box/claude-vm.conf (root-owned, readable: no secret in it; never overwritten by
+# install) and checks every value a script puts into a file or a command: a value outside its pattern
+# stops the script, never a guess.
 VMCONF="$R/etc/selfhost-box/claude-vm.conf"
 WAN4="$STATE/claude-vm-wan4" WALLHASH="$RUN/claude-vm-wall.sha256" WALLLOCK="$RUN/claude-vm-wall.lock"
 

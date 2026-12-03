@@ -1,0 +1,73 @@
+#cloud-config
+# The VM's first boot (A75 plan section 3), filled in by install.sh; the seed holding it is deleted after.
+# claude: sessions, no sudo, no ssh, password locked. vmadmin: the owner's maintenance, key-only ssh from
+# the host. vmfetch: box-push's restricted fetch (plan section 8). claude-ro reads claude's code.
+hostname: @VM_NAME@
+timezone: @TIMEZONE@
+ssh_pwauth: false
+disable_root: true
+groups:
+  - claude-ro
+users:
+  - name: claude
+    shell: /bin/bash
+    lock_passwd: true
+  - name: vmadmin
+    shell: /bin/bash
+    lock_passwd: true
+    groups: [claude-ro]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+  - name: vmfetch
+    shell: /bin/sh
+    lock_passwd: true
+    groups: [claude-ro]
+# The host made this key and pinned it in the owner's known_hosts, so the first ssh is already checked.
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+    @HOSTKEY_PRIV@
+  ed25519_public: @HOSTKEY_PUB@
+package_update: true
+packages: [git, bubblewrap, socat, ripgrep, python3, tmux, unattended-upgrades, nftables]
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-claude-vm.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      AllowUsers vmadmin@@HOST_IP@ vmfetch@@HOST_IP@
+      AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+  - path: /etc/ssh/authorized_keys/vmadmin
+    permissions: '0644'
+    content: |
+      @ADMIN_PUBKEY@
+  # Git as claude runs no repo hook and no fsmonitor (plan section 3: no push key, hooks are moot).
+  - path: /etc/gitconfig
+    permissions: '0644'
+    content: |
+      [core]
+      	hooksPath = /etc/claude-vm/no-hooks
+      	fsmonitor = false
+  - path: /etc/apt/apt.conf.d/52claude-vm-reboot
+    permissions: '0644'
+    content: |
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "05:00";
+  - path: /etc/claude-vm/guest-wall.nft
+    permissions: '0644'
+    content: |
+      @GUEST_WALL@
+  - path: /etc/systemd/system/claude-guest-wall.service
+    permissions: '0644'
+    content: |
+      @GUEST_WALL_UNIT@
+runcmd:
+  - [install, -d, -m, '0755', /etc/claude-vm/no-hooks]
+  - [chgrp, claude-ro, /home/claude]
+  - [chmod, '0710', /home/claude]
+  - [install, -d, -m, '2750', -o, claude, -g, claude-ro, /home/claude/code]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, claude-guest-wall.service]
+  - [systemctl, restart, ssh]
