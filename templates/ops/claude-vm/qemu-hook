@@ -1,0 +1,5 @@
+#!/bin/sh
+# /etc/libvirt/hooks/qemu.d/50-claude-vm-wall (A75 plan section 2): libvirt runs it for every guest
+# operation, the domain XML on stdin. The wall loads before the Claude VM starts and when libvirtd
+# reconnects to it; non-zero stops (prepare) or kills (reconnect) the guest. It never calls libvirt.
+exec "${BOX_ROOT:-}/usr/local/sbin/claude-vm-wall" hook "$@"

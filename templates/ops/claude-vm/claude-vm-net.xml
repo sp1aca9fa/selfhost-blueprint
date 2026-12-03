@@ -1,0 +1,17 @@
+<!-- The VM's own NAT network (A75 plan section 2; install fills in the values of claude-vm.conf).
+     IPv4 only (no IPv6 element), DHCP only for the VM's MAC, DNS forwarded to public resolvers so
+     home-network and tailnet names do not resolve. The host wall (claude-vm-wall.nft) does the rest. -->
+<network>
+  <name>@VM_NET@</name>
+  <forward mode='nat'/>
+  <bridge name='@VM_BRIDGE@' stp='on' delay='0'/>
+  <dns>
+    <forwarder addr='9.9.9.9'/>
+    <forwarder addr='1.1.1.1'/>
+  </dns>
+  <ip address='@HOST_IP@' netmask='255.255.255.0'>
+    <dhcp>
+      <host mac='@VM_MAC@' name='@VM_NAME@' ip='@VM_IP@'/>
+    </dhcp>
+  </ip>
+</network>

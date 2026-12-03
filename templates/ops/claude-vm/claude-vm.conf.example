@@ -1,0 +1,50 @@
+# /etc/selfhost-box/claude-vm.conf, root only; the claude-vm install writes it from this file once and
+# never overwrites it (docs/home-server.md section 10). Each value is checked; a bad one stops the scripts.
+
+# How the VM's Claude signs in (G50): login = `claude-vm signin` (claude auth login) and Remote Control
+# units; token = `claude-vm set-token` (a `claude setup-token` token) and tmux units over ssh, no Remote Control.
+SIGNIN_MODE=login
+
+# The VM. One core and about 9 GB stay with the box for the apps.
+VM_NAME=claude-vm
+VM_RAM_MB=6144
+VM_VCPUS=3
+VM_DISK_GB=40
+VM_DIR=/var/lib/libvirt/images/claude-vm
+
+# Its own NAT network: the host is <subnet>.1, the VM <subnet>.10 (DHCP for this MAC only). The subnet
+# must not be the home network's (install refuses an overlap).
+VM_NET=claude-vm
+VM_BRIDGE=virbr-claude
+VM_SUBNET=192.168.123
+VM_MAC=52:54:00:c1:a7:10
+
+# Caps on machine.slice (every VM; install allows only this one). The apps run in system.slice with
+# CPU and IO weight 100, so under load the VM gets a quarter of their share; idle, all its vCPUs.
+# Memory: the guest is slowed above HIGH and killed above MAX, never the apps.
+SLICE_CPU_WEIGHT=25
+SLICE_IO_WEIGHT=25
+SLICE_MEMORY_HIGH=7G
+SLICE_MEMORY_MAX=7500M
+
+# Remote Control (login mode): one server per repo, sessions per server; qrun: heavy checks at once.
+# The load test (`claude-vm loadtest`) prints the values to set.
+RC_REPOS="selfhost-blueprint tora-v2 saku"
+RC_CAPACITY=2
+QRUN_SLOTS=2
+
+# Your user on the box: it keeps the push key and runs box-push and `claude-vm`.
+OWNER_USER=
+
+# The apps' local backups, checked daily (never read from the apps' .env).
+TORA_BACKUP_DIR=
+SAKU_BACKUP_DIR=
+
+# Wi-Fi watchdog: restart the Wi-Fi after this many minutes without the router, reboot after the second.
+# Both clear the router's nightly 03:30-03:32 power cycle and its boot.
+WIFI_RESTART_MIN=7
+WIFI_REBOOT_MIN=17
+
+# box-push: a branch above this size is refused; so is a push leaving less free space than the floor.
+PUSH_MAX_MB=200
+PUSH_FREE_FLOOR_GB=5

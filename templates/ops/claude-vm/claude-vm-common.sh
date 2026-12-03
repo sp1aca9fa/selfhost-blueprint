@@ -1,0 +1,51 @@
+# Sourced after box-common.sh by the claude-vm scripts (docs/home-server.md section 10; A75 plan).
+# Reads /etc/selfhost-box/claude-vm.conf (root only, never overwritten by install) and checks every value
+# a script puts into a file or a command: a value outside its pattern stops the script, never a guess.
+VMCONF="$R/etc/selfhost-box/claude-vm.conf"
+WAN4="$STATE/claude-vm-wan4" WALLHASH="$RUN/claude-vm-wall.sha256" WALLLOCK="$RUN/claude-vm-wall.lock"
+
+# Bytes of a systemd size (plain number, K, M, G: powers of 1024 as systemd reads them).
+size_bytes() {
+  [[ "$1" =~ ^([0-9]{1,7})([KMG]?)$ ]] || return 1
+  local n=$((10#${BASH_REMATCH[1]}))
+  case "${BASH_REMATCH[2]}" in K) echo $((n << 10)) ;; M) echo $((n << 20)) ;; G) echo $((n << 30)) ;; *) echo "$n" ;; esac
+}
+octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+valid_ip4() { [[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]]; }
+
+# Fails with VMWHY set to the first bad value. Plan section 1: the slice caps hold the VM below the
+# apps, so MemoryHigh is under MemoryMax (the guest slows before qemu is killed) and at least the
+# guest's RAM plus 512 MiB for qemu itself (else the cap would throttle a guest that only uses its RAM).
+load_vm_conf() {
+  local v k b
+  VMWHY=""
+  [ -r "$VMCONF" ] || { VMWHY="cannot read $VMCONF"; return 1; }
+  . "$VMCONF"
+  local pats=("SIGNIN_MODE:^(login|token)$" "VM_NAME:^[a-z][a-z0-9-]{0,30}$" "VM_NET:^[a-z][a-z0-9-]{0,30}$"
+    "VM_BRIDGE:^virbr-[a-z0-9]{1,9}$" "VM_SUBNET:^$octet\.$octet\.$octet$" "VM_MAC:^52:54:00(:[0-9a-f]{2}){3}$"
+    "VM_RAM_MB:^[1-9][0-9]{3,5}$" "VM_VCPUS:^[1-9]$" "VM_DISK_GB:^[1-9][0-9]{1,3}$" "VM_DIR:^/[A-Za-z0-9._/-]+$"
+    "SLICE_CPU_WEIGHT:^[1-9][0-9]{0,3}$" "SLICE_IO_WEIGHT:^[1-9][0-9]{0,3}$"
+    "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$")
+  for v in "${pats[@]}"; do
+    k="${v%%:*}"
+    [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }
+  done
+  [[ "$VM_DIR" != *..* ]] || { VMWHY="VM_DIR='$VM_DIR' holds '..'"; return 1; }
+  # 10.x, 172.16-31.x or 192.168.x only, so the walls drop it beyond the bridge like every private range.
+  [[ "$VM_SUBNET" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] || { VMWHY="VM_SUBNET='$VM_SUBNET' is not a private range"; return 1; }
+  HOST_IP="$VM_SUBNET.1" VM_IP="$VM_SUBNET.10"
+  b="$(size_bytes "$SLICE_MEMORY_HIGH")" && [ "$b" -lt "$(size_bytes "$SLICE_MEMORY_MAX")" ] ||
+    { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) must be below SLICE_MEMORY_MAX ($SLICE_MEMORY_MAX)"; return 1; }
+  [ "$b" -ge $(((VM_RAM_MB + 512) << 20)) ] || { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) is under VM_RAM_MB plus 512M"; return 1; }
+}
+
+# Prints template $1 with each @KEY@ replaced by the checked value; fails if any @KEY@ is left.
+render() {
+  local out k
+  out="$(<"$1")" || return 1
+  for k in VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
+    out="${out//@$k@/${!k}}"
+  done
+  ! [[ "$out" =~ @[A-Z0-9_]+@ ]] || { echo "$NAME: FAIL: ${BASH_REMATCH[0]} left unfilled in $1" >&2; return 1; }
+  printf '%s\n' "$out"
+}
