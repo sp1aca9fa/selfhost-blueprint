@@ -788,7 +788,8 @@ Builders, tests and reference implementations are all written from the docs, so 
 doc passes every test. Doc review checks doc text by its content, apart from tiers: in any work,
 Tier 0 included, every changed doc hunk at doc level 1-3 is reviewed ("When"), from adoption (top
 of this file). A doc is a file the profile's doc paths ("Doc levels") select under
-`git --glob-pathspecs` (every command; `log.md` at first use:
+`git --glob-pathspecs` (every command, with `-c core.quotePath=false` as in section 1 wherever it
+lists or diffs paths, so a non-ASCII path is not quoted and missed; `log.md` at first use:
 `Doc paths: glob <n> files, default <m>`); a generated file it excludes is reviewed through its
 sources. The doc reviewers are generic; the profile's "Doc levels" and "Doc review focus" say what
 matters in the project.
