@@ -30,17 +30,20 @@ Work through these in order, quietly; fix gaps instead of listing them.
    "No work in progress (<date>)". If the hand-off path is not git-ignored, say so in the report
    instead of creating it in a tracked place.
 6. Report, short: what was filed where (one line each), the hand-off state, and one push line per
-   repo with unpushed commits (for the blueprint, both repos), paths absolute, each part in `( )` so
-   the owner's shell stays where it was, each guarded by the protected base copy's `git-guard.sh`
-   (one guard for every owner git line: the blueprint's `tools/git-guard.sh` says what it checks):
-   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
+   repo with unpushed commits (for the blueprint, both repos), paths absolute, each push made by the
+   protected base copy's `git-guard.sh` (one guard for every owner git line: it checks the repo, then
+   pushes it itself with the git folder it checked pinned and `--recurse-submodules=no`; the
+   blueprint's `tools/git-guard.sh` says what it checks):
+   `~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> --push || echo "NOT PUSHED from <repo>: tell Claude"`.
    A submodule with unpushed commits goes first on its parent's line. Its `.git` a folder (Saku's
    `private/`):
-   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> && cd <repo>/<sub> && git push --recurse-submodules=no) && (~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`;
-   a `.git` file (the guard takes the parent as its second folder and checks the module's git folder):
-   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> <repo> && cd <repo>/<sub> && git push --recurse-submodules=no) && (~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
-   Every push says `--recurse-submodules=no`: with `on-demand` set, a plain push runs git in the
-   submodule past its guard. (A session can plant a `commondir` or break a `.git` so git uses
-   another repo, W69; a protected `commondir` holds `.`: the blueprint's `docs/sandbox.md`.) A guard
-   not found (the base not yet advanced past it) prints NOT PUSHED: nothing is pushed unguarded. End
+   `~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> --push && ~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> --push || echo "NOT PUSHED from <repo>: tell Claude"`;
+   a `.git` file (the guard takes the parent as its second folder and checks the parent and the
+   module's git folder):
+   `~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> <repo> --push && ~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> --push || echo "NOT PUSHED from <repo>: tell Claude"`.
+   Never a separate `git push` after a guard: git would find the repo again, and a session can plant
+   a `commondir`, break a `.git` or flip `.git/HEAD` so it uses another repo (W69, W85; a protected
+   `commondir` holds `.` and is on the sandbox denyWrite list: the blueprint's `docs/sandbox.md`). A
+   guard not found (the base not yet advanced past it) or a repo it refuses prints NOT PUSHED:
+   nothing is pushed unguarded. End
    with the line the global rules require about new actions.
