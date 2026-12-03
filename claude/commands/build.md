@@ -802,8 +802,8 @@ set or made smaller, a doc reviewer dropped or its model or effort lowered, a fo
 weakened; in doubt, it narrows) is a level 3 hunk, on the doc paths or not, and a setup edit with a
 back-check (section 2, step 7); until it lands, hunks are leveled by the profile as it was. A path
 edit is judged by the files the old and new paths select
-(`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with and without the flag), on
-the working tree and on the base tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then
+(`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with and without
+`--glob-pathspecs`), on the working tree and on the base tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then
 the same `ls-files` with that `GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule
 the same with a second scratch index (absolute paths for both) and `git -C <sub> read-tree` of
 `<base>:<sub>`, pathspecs relative to `<sub>` and `<sub>/` put in front of its output): a file
