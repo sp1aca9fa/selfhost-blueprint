@@ -103,8 +103,9 @@ test('removeAll: a stand-in a running command still has mounted is left', () => 
   fs.mkdirSync(path.join(proc, '4242'));
   fs.writeFileSync(path.join(proc, '4242/mountinfo'), `1 2 0:1 / ${path.join(top, '.bashrc')} ro - tmpfs x ro\n`);
   const { lines, failed } = removeAll([top], { ageHours: 24, proc });
-  assert.equal(failed, 0);
-  assert.deepEqual(lines, [`in use, left ${path.join(top, '.bashrc')}`, `removed ${path.join(top, '.profile')}`, 'stand-ins: 1 removed']);
+  assert.equal(failed, 1); // left in use: exit 1, run again later
+  assert.deepEqual(lines, [`in use, left ${path.join(top, '.bashrc')}`, `removed ${path.join(top, '.profile')}`,
+    'stand-ins: 1 removed, 1 in use (left; run again later)']);
   assert.ok(fs.existsSync(path.join(top, '.bashrc')));
 });
 
@@ -137,4 +138,12 @@ test('cli: exit 1 with the rm line when found, 0 when clean, 2 on a bad option',
   assert.equal(res.status, 0);
   assert.match(res.stdout, /^removed .*\/\.bashrc$/m);
   assert.ok(!fs.existsSync(path.join(r, '.bashrc')));
+});
+
+test('removeAll: a stand-in gone already is no failure', () => {
+  const { r } = repo();
+  const top = fs.realpathSync(r);
+  const res = removeAll([], { ageHours: 24, found: [{ path: path.join(top, '.nothing'), mtime: new Date() }] });
+  assert.equal(res.failed, 0);
+  assert.deepEqual(res.lines, [`gone already ${path.join(top, '.nothing')}`, 'stand-ins: 0 removed']);
 });

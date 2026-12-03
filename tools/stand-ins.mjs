@@ -16,7 +16,7 @@
 // them by running the same command with --rm outside the sandbox (inside, those paths cannot be
 // written): it looks again at that moment, leaves any that a running command still has mounted
 // (`in use, left <path>`), unlinks the rest through folder handles that never follow a link, and prints
-// `removed <path>` for each (exit 0, or 1 when one could not be removed). --rm with --age-hours under 1:
+// `removed <path>` for each (exit 0; 1 when one could not be removed or was left in use). --rm with --age-hours under 1:
 // exit 2.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -137,7 +137,7 @@ for p in req["paths"]:
         else:
             os.unlink(parts[-1], dir_fd=fd); out.append("removed")
     except OSError as e:
-        out.append("ELOOP: a link in its path" if e.errno in (40, 20) else (os.strerror(e.errno) if e.errno else str(e)))
+        out.append("gone" if e.errno == 2 else "ELOOP: a link in its path" if e.errno in (40, 20) else (os.strerror(e.errno) if e.errno else str(e)))
     finally:
         for f in fds: os.close(f)
 print(json.dumps(out))
@@ -149,24 +149,32 @@ export function removeAll(repos, { now = Date.now(), ageHours = 24, proc = '/pro
   const found = given || repos.flatMap((r) => leftovers(r, { now, ageHours })); // given: tests only
   const mounts = mountPoints(proc);
   const lines = [];
-  let failed = 0, removed = 0;
+  let failed = 0, removed = 0, left = 0;
   const todo = [];
   for (const f of found) {
-    if (mounts.has(f.path)) { lines.push(`in use, left ${f.path}`); continue; }
+    if (mounts.has(f.path)) { left++; lines.push(`in use, left ${f.path}`); continue; }
     todo.push(f.path);
   }
   let results = [];
   if (todo.length) {
-    const r = spawnSync('/usr/bin/python3', ['-I', '-c', UNLINK_PY], {
+    const r = spawnSync('/usr/bin/python3', ['-I', '-c', UNLINK_PY], { cwd: '/',
       input: JSON.stringify({ paths: todo, cutoff: now - ageHours * 3600 * 1000 }), encoding: 'utf8',
     });
-    try { results = JSON.parse(r.stdout); } catch { results = todo.map(() => `python3 failed: ${r.stderr.trim().split('\n').at(-1)}`); }
+    try { results = JSON.parse(r.stdout); } catch { results = null; }
+    if (r.error || !Array.isArray(results) || results.length !== todo.length) {
+      const why = r.error?.message || String(r.stderr || '').trim().split('\n').at(-1) || 'no output';
+      results = todo.map(() => `python3 failed: ${why}`);
+    }
   }
   todo.forEach((p, i) => {
-    if (results[i] === 'removed') { removed++; lines.push(`removed ${p}`); } else { failed++; lines.push(`NOT removed ${p}: ${results[i]}`); }
+    if (results[i] === 'removed') { removed++; lines.push(`removed ${p}`); } else if (results[i] === 'gone') lines.push(`gone already ${p}`);
+    else { failed++; lines.push(`NOT removed ${p}: ${results[i]}`); }
   });
-  lines.push(failed ? `stand-ins: ${failed} could not be removed, ${removed} removed` : `stand-ins: ${removed} removed`);
-  return { lines, failed };
+  const parts = [`${removed} removed`];
+  if (left) parts.push(`${left} in use (left; run again later)`);
+  if (failed) parts.push(`${failed} could not be removed`);
+  lines.push(`stand-ins: ${parts.join(', ')}`);
+  return { lines, failed: failed + left };
 }
 
 function main(argv) {
