@@ -479,7 +479,7 @@
       }
       if (!d) return;
       if (s.area) {
-        var base = s.areaBase != null ? Y(s.areaBase) : H - B;
+        var base = s.areaBase != null && pk(s.areaBase) ? Y(+s.areaBase) : H - B; /* a base at or below 0 on a log scale: the axis */
         g += '<path d="' + d + "L" + X(last).toFixed(1) + " " + base + "L" + X(first).toFixed(1) + " " + base + 'Z" style="fill:' + s.color + ";opacity:" + (s.areaOpacity || "var(--fill-alpha)") + '"/>';
       }
       g += '<path d="' + d + '" style="fill:none;stroke:' + s.color + ";stroke-width:" + (s.width || 1.75) + ";stroke-dasharray:" + (s.dash || "none") + (s.opacity != null ? ";opacity:" + s.opacity : "") + ';stroke-linejoin:round;stroke-linecap:round"/>';

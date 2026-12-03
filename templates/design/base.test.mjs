@@ -172,6 +172,9 @@ test("levels.js C.line: on a log scale, values, lines and bands at or below 0 ar
   const { el: el2 } = chartEl();
   C.line(el2, { x: ["a", "b"], log: true, series: [{ name: "B", values: [0, -1], color: "#000" }] });
   assert.doesNotMatch(el2.html, /NaN|Infinity/, "no positive value at all");
+  const { el: el3 } = chartEl();
+  C.line(el3, { x: ["a", "b"], log: true, series: [{ name: "C", values: [1, 10], color: "#000", area: true, areaBase: 0 }] });
+  assert.doesNotMatch(el3.html, /NaN|Infinity/, "an area based at 0 on a log scale");
 });
 
 test("levels.js C.line: a missing value's legend says No data (not No trade)", () => {
