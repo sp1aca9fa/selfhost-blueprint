@@ -119,8 +119,11 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   `allowUnsandboxedCommands: false`.
 - Network: the npm registry, GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`),
   and the documentation sites the project's providers publish. Nothing else by default.
-- Writes beyond the project: package-manager caches only (`~/.cache`, `~/.local/share/pnpm`,
-  `~/.npm`).
+- Writes beyond the project: package-manager caches only (`~/.local/share/pnpm`, `~/.npm`, and
+  the `~/.cache` folders `tools/narrow-cache.mjs` lists, never all of `~/.cache`: some of it holds
+  code the owner runs outside the sandbox, such as Playwright's browsers and the owner's Go build
+  cache, W86). A folder a command still needs shows as a write error; it joins the list only if
+  nothing outside a session runs what it holds.
 - Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: none, in the committed or the local settings. A command that must run
@@ -142,14 +145,14 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   `sum.golang.org`; toolchains come through the proxy too) in its own `.claude/settings.json`, an
   owner step. Nothing a session writes may run outside one later, and Go's caches hold code (the
   module cache: dependencies and downloaded toolchains; the build cache: compiled packages). So
-  the settings point both at folders only sessions use, under `~/.cache` (already writable;
-  absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
+  the settings point both at folders only sessions use, under `~/.cache/claude-go` (on the
+  baseline's write list; absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
   the owner's Go, and a command that overrides it fetches only into the sessions' cache. No write
   to `~/go`, no `go` command in `excludedCommands`. Go stays the owner's install at `~/.local/go`,
   off PATH (the project's private rules say how a session runs it), so `go.dev` and
-  `dl.google.com` stay unlisted. Sessions can write all of `~/.cache`, so the owner's own Go keeps
-  its build cache elsewhere, set once outside a session with
-  `go env -w GOCACHE=$HOME/.local/state/go-build`.
+  `dl.google.com` stay unlisted. Sessions cannot write the owner's own Go build cache
+  (`~/.cache/go-build`, off the write list since W86); one kept elsewhere with
+  `go env -w GOCACHE=$HOME/.local/state/go-build` is out of reach too.
 
   ```json
   {

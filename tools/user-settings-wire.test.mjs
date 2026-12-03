@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { CACHE_DIRS } from './narrow-cache.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DOC = readFileSync(join(REPO, 'docs/sandbox.md'), 'utf8');
@@ -112,7 +113,8 @@ describe('merge', () => {
   // Every session gets these: a language's own hosts and caches (Go's) belong in its project's
   // settings (docs/sandbox.md, "Per project"), never in the block every session merges.
   it('the block writes only the package caches beyond the project', () => {
-    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, ['~/.cache', '~/.local/share/pnpm', '~/.npm']);
+    // Never all of ~/.cache: only the folders tools/narrow-cache.mjs lists (W86).
+    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, [...CACHE_DIRS, '~/.local/share/pnpm', '~/.npm']);
   });
 
   it('adds no private/ write path when the folder has none', () => {
