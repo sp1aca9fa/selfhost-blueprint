@@ -385,8 +385,13 @@ else check "tmux socket closed to the sandbox" 1 "$(pl tmux-sock "$P" || echo "t
 # the worktree's .git pointer file is not writable.
 bad=()
 [ "$(pl git-path "$P")" = "git-path /opt/claude-vm/bin/git" ] || bad+=("the session's git is '$(pl git-path "$P" | cut -d' ' -f2-)', not /opt/claude-vm/bin/git")
-cmp -s "$GLIB/git-wrapper.sh" "$OPT/bin/git" && [ "$(stat -c '%U %a' "$OPT/bin/git" 2>/dev/null)" = "root 755" ] ||
-  bad+=("$OPT/bin/git is not git-wrapper.sh, root's, 755: run guest-setup.sh (claude-vm install)")
+# Also at /usr/bin/git and /usr/local/bin/git, the package's git diverted (fix 1b item 25).
+for x in "$OPT/bin/git" "$R/usr/bin/git" "$R/usr/local/bin/git"; do
+  cmp -s "$GLIB/git-wrapper.sh" "$x" && [ ! -L "$x" ] && [ "$(stat -c '%U %a' "$x" 2>/dev/null)" = "root 755" ] ||
+    bad+=("$x is not git-wrapper.sh, root's, 755: run guest-setup.sh (claude-vm install)")
+done
+dpkg-divert --list /usr/bin/git 2>/dev/null | grep -qxF "local diversion of /usr/bin/git to /usr/bin/git.distrib" ||
+  bad+=("dpkg-divert --list does not show /usr/bin/git diverted to /usr/bin/git.distrib: run guest-setup.sh (claude-vm install)")
 cut -f2,3 "$GITDIRS" 2>/dev/null | grep -qxF "git"$'\t'"$MAIN/.git" || bad+=("$MAIN/.git is not in $GITDIRS: run claude-vm setup-repos")
 while IFS=$'\t' read -r ino kind p; do
   case "$p/" in "$MAIN"/*) ;; *) continue ;; esac

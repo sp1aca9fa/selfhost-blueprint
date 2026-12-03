@@ -60,8 +60,18 @@ esac`,
 ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`,
   ps: 'echo "  2048 /usr/bin/tmux"; echo " 524288 /home/claude/.local/bin/claude remote-control --name saku"; echo " 1024 bash"',
   'systemd-tmpfiles': 'echo "systemd-tmpfiles $*" >>"$FAKE/log"',
+  // fix 1b item 25: the diversion of /usr/bin/git as a state file; nothing on disk is renamed.
+  'dpkg-divert': `echo "dpkg-divert $*" >>"$FAKE/log"
+case " $* " in
+  *" --truename "*) if [ -f "$FAKE/diverted" ]; then echo /usr/bin/git.distrib; else echo /usr/bin/git; fi ;;
+  *" --list "*) [ ! -f "$FAKE/diverted" ] || echo "local diversion of /usr/bin/git to /usr/bin/git.distrib" ;;
+  *" --add "*) : >"$FAKE/diverted" ;;
+  *" --remove "*) [ ! -e "$GUEST_ROOT/usr/bin/git" ] || echo "dpkg-divert: /usr/bin/git still there" >>"$FAKE/log"; rm -f "$FAKE/diverted" ;;
+esac`,
   // Owners as chown left them ($FAKE/owners, newest last); a path chown never touched is root's.
-  chown: 'echo "chown $*" >>"$FAKE/log"; [ "$1" = -R ] || echo "$2 \${1%%:*}" >>"$FAKE/owners"',
+  // guest-common's fix() passes an open file as /proc/self/fd/N (fix 1b, the phone fix race): logged by its path.
+  chown: `p="\${2:-}"; case "$p" in /proc/self/fd/*) p="$(readlink "$p")"; echo "chown $1 $p (fd)" >>"$FAKE/log" ;; *) echo "chown $*" >>"$FAKE/log" ;; esac
+[ "$1" = -R ] || echo "$p \${1%%:*}" >>"$FAKE/owners"`,
   stat: `if [ "$1 $2" = "-c %U %a" ]; then
   o="$(awk -v p="$3" '$1 == p { o = $2 } END { print o }' "$FAKE/owners" 2>/dev/null)"
   echo "\${o:-root} $(/usr/bin/stat -c %a "$3")"
@@ -209,6 +219,7 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
     assert.match(s, /^User=claude$/m);
     assert.match(s, /^RestartSec=60$/m);
     assert.match(s, /^WorkingDirectory=\/home\/claude\/code\/%i$/m);
+    assert.match(s, /^BindPaths=-\/home\/claude\/code\/%i\/\.git$/m, u); // fix 1b item 24
     assert.match(s, /--settings \/etc\/claude-code\/phone-settings\.json/);
     assert.match(s, /^Environment=GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core\.hooksPath GIT_CONFIG_VALUE_0=\/etc\/claude-vm\/no-hooks GIT_CONFIG_KEY_1=core\.fsmonitor GIT_CONFIG_VALUE_1=false$/m);
     assert.match(s, /COREPACK_HOME=\/opt\/claude-vm\/corepack/);
@@ -230,6 +241,98 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   assert.match(read(join(GUEST, 'hooks/tora-v2/no-turso.py')), /DATABASE_AUTH_TOKEN/);
 });
 
+// fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;
+// a changed setup stops and disables its session units; --remove-git-wrapper undoes the wrapper, then the diversion.
+test('guest-setup: git diverted and the wrapper in its three places; a new stamp disables the units; --remove-git-wrapper undoes it in order', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('dpkg-divert --quiet --local --rename --divert /usr/bin/git.distrib --add /usr/bin/git'));
+  for (const p of ['usr/bin/git', 'usr/local/bin/git', 'opt/claude-vm/bin/git']) {
+    assert.equal(read(r(p)), read(join(GUEST, 'git-wrapper.sh')), p);
+    assert.equal(fs.statSync(r(p)).mode & 0o777, 0o755, p);
+  }
+  assert.ok(!log().some((l) => l.startsWith('systemctl disable')));
+  fs.rmSync(f('log'));
+  // the same stamp again: nothing diverted again, no unit touched
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!log().some((l) => / --add | disable /.test(l)), log().join('\n'));
+  // another stamp: the units stop and are disabled before anything else, the old stamp gone first
+  fs.mkdirSync(r('etc/systemd/system/multi-user.target.wants'), { recursive: true });
+  fs.symlinkSync('/etc/systemd/system/claude-rc@.service', r('etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'));
+  fs.rmSync(f('log'));
+  a = run('guest-setup.sh', ['--stamp', 'b'.repeat(64)]);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^guest-setup: the setup changed: its session units are stopped and disabled until claude-vm verify, then claude-vm enable$/m);
+  assert.equal(log().filter((l) => l.startsWith('systemctl ')).shift(),
+    'systemctl disable --now --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service');
+  assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${'b'.repeat(64)}\n`);
+  // undo: the wrapper copies first (the package's git cannot come back over them), then the diversion
+  fs.rmSync(f('log'));
+  a = run('guest-setup.sh', ['--remove-git-wrapper']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /^guest-setup: OK: the git wrapper and its diversion removed/);
+  assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')));
+  assert.deepEqual(log().filter((l) => l.startsWith('dpkg-divert')), ['dpkg-divert --truename /usr/bin/git', 'dpkg-divert --quiet --local --rename --remove /usr/bin/git']);
+  assert.ok(!fs.existsSync(f('diverted')) && !fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  // a /usr/bin/git that is not the wrapper keeps the diversion
+  setup();
+  w(r('usr/bin/git'), '#!/bin/sh\n');
+  a = run('guest-setup.sh', ['--remove-git-wrapper']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /FAIL: \/usr\/bin\/git is not the git wrapper: the diversion stays/);
+  assert.ok(fs.existsSync(f('diverted')));
+});
+
+// fix 1b, the phone fix race: fix() never follows a link a session put in place of a path or a folder on its way.
+test('guest-common fix(): a link at the path or on its way is refused and its target untouched; a plain file is fixed', () => {
+  assert.equal(setup().code, 0);
+  const fx = (p) => {
+    const q = spawnSync(join(ALLOW, 'bash'), ['-c', 'NAME=t; set -euo pipefail; . "$1"; fix claude 600 "$2"; echo "done $CHANGED"', '_', join(LIBD, 'guest-common.sh'), p],
+      { encoding: 'utf8', env: ENV() });
+    return { code: q.status, out: q.stdout + q.stderr };
+  };
+  const victim = r('etc/victim');
+  w(victim, 'root only\n');
+  fs.chmodSync(victim, 0o644);
+  fs.rmSync(f('log'), { force: true });
+  fs.symlinkSync(victim, H('code/link'));
+  let a = fx(H('code/link'));
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^t: FAIL: cannot set claude 600 on \/home\/claude\/code\/link \(above\): nothing followed$/m);
+  fs.mkdirSync(H('code/d'));
+  fs.rmSync(H('code/d'), { recursive: true });
+  fs.symlinkSync(r('etc'), H('code/d'));
+  a = fx(H('code/d/victim'));
+  assert.equal(a.code, 1, a.out);
+  assert.equal(fs.statSync(victim).mode & 0o777, 0o644);
+  assert.ok(!log().some((l) => l.startsWith('chown')), log().join('\n'));
+  w(H('code/plain'), 'x\n');
+  fs.chmodSync(H('code/plain'), 0o644);
+  a = fx(H('code/plain'));
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, 'done 1\n');
+  assert.equal(fs.statSync(H('code/plain')).mode & 0o777, 0o600);
+  assert.ok(log().includes(`chown claude:claude ${H('code/plain')} (fd)`));
+});
+
+// fix 1b item 27: the project settings files of a worktree that exists get exact-path denies, Edit and Write.
+test('vm-settings.py: each existing worktree\'s .claude/settings.json and settings.local.json denied by exact path, with Edit and Write rules', () => {
+  assert.equal(setup().code, 0);
+  for (const x of ['settings.json', 'settings.local.json']) w(H(`code/saku/.claude/worktrees/w1/.claude/${x}`), '{}\n');
+  w(H('code/saku/.claude/worktrees/w2/README.md'), 'no settings here\n');
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  const m = managed();
+  for (const x of ['settings.json', 'settings.local.json']) {
+    const p = `~/code/saku/.claude/worktrees/w1/.claude/${x}`;
+    assert.ok(m.sandbox.filesystem.denyWrite.includes(p), p);
+    assert.ok(m.permissions.deny.includes(`Edit(${p})`) && m.permissions.deny.includes(`Write(${p})`), p);
+  }
+  assert.ok(!m.sandbox.filesystem.denyWrite.some((p) => p.includes('/w2/')));
+  assert.deepEqual(phone().sandbox.filesystem.denyWrite, m.sandbox.filesystem.denyWrite);
+});
+
 // fix 1a item 1: the folder a session controls never reaches Claude Code's own git (outside the sandbox).
 test('the git wrapper: git runs on a recorded git folder or a worktree of it; a rewritten .git pointer or a replaced .git is refused before its config runs', () => {
   const t = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'gw-')));
@@ -238,6 +341,9 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
     const wrap = join(t, 'opt/claude-vm/bin/git');
     w(wrap, read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT=${JSON.stringify(t)}`));
     fs.chmodSync(wrap, 0o755);
+    // fix 1b item 25: the wrapper runs the diverted package binary
+    fs.mkdirSync(join(t, 'usr/bin'), { recursive: true });
+    fs.symlinkSync(which('git'), join(t, 'usr/bin/git.distrib'));
     const env = { PATH: process.env.PATH, HOME: t, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'v', GIT_AUTHOR_EMAIL: 'v@example.invalid', GIT_COMMITTER_NAME: 'v', GIT_COMMITTER_EMAIL: 'v@example.invalid' };
     const run = (bin, cwd, a) => { const p = spawnSync(bin, a, { cwd, env, encoding: 'utf8' }); return { code: p.status, out: p.stdout, err: p.stderr }; };
     const real = (cwd, ...a) => run(which('git'), cwd, a), wg = (cwd, ...a) => run(wrap, cwd, a);
@@ -278,6 +384,17 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
     assert.notDeepEqual(marks(), [], 'plain git ran no planted command: the plant proves nothing');
     for (const m of marks()) fs.rmSync(join(t, m));
     w(join(wt, '.git'), ptr);
+    assert.equal(wg(wt, 'status', '--short').code, 0);
+    // fix 1b item 26: in .git/worktrees/w git writes HEAD, index, ORIG_HEAD, logs/ and its merge and rebase
+    // state, and gitdir and commondir once at `worktree add`; commondir is checked above. config.worktree is
+    // the one file there that sets config (with extensions.worktreeConfig): git never makes it here, so one is refused.
+    const wgd = join(x, '.git/worktrees/w');
+    w(join(wgd, 'config.worktree'), `[core]\n\tfsmonitor = touch ${mk}.wtconfig; true\n`);
+    a = wg(wt, 'status');
+    assert.equal(a.code, 128, a.out + a.err);
+    assert.match(a.err, /refused: \S+\/worktrees\/w\/config\.worktree exists/);
+    assert.deepEqual(marks(), []);
+    fs.rmSync(join(wgd, 'config.worktree'));
     assert.equal(wg(wt, 'status', '--short').code, 0);
     // token mode: .git moved away, another made in its place
     fs.renameSync(join(x, '.git'), join(x, '.git.x'));
@@ -379,7 +496,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     assert.equal(fs.statSync(H(x)).mode & 0o777, 0o644, x);
     assert.equal(owner(H(x)), 'root', x);
   }
-  assert.ok(L.includes(`chown root:root ${H('.bashrc')}`));
+  assert.ok(L.includes(`chown root:root ${H('.bashrc')} (fd)`));
   assert.equal(read(H('.bashrc')), '# skel\n');
   for (const x of ['.config', '.cache', '.npm', '.local/share/pnpm', '.local/bin', '.claude', '.claude.json', 'code/tora-v2/.git/hooks', 'code/tora-v2/.git/refs/heads/main']) assert.equal(owner(H(x)), 'claude', x);
   assert.match(read(H('.gitconfig')), /^\[user\]\n\tname = Claude \(VM\)\n\temail = claude-vm@example\.invalid$/m);
@@ -391,7 +508,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   for (const p of PRIV) {
     assert.match(sc, new RegExp(`^Host gh-${p}\\n {2}HostName github\\.com\\n {2}User git\\n {2}IdentityFile /home/claude/\\.ssh/deploy-${p}\\n {2}IdentitiesOnly yes\\n`, 'm'));
     assert.equal(fs.statSync(H(`.ssh/deploy-${p}`)).mode & 0o777, 0o600);
-    assert.ok(L.includes(`chown claude:claude ${H(`.ssh/deploy-${p}`)}`));
+    assert.ok(L.includes(`chown claude:claude ${H(`.ssh/deploy-${p}`)} (fd)`));
   }
   assert.equal(fs.statSync(H('.claude')).mode & 0o777, 0o700);
   // public clones, every protected git path made; the private ones not yet
@@ -1041,10 +1158,17 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     [['path-env'], 'no planted command ran', /markers: [^;]*path-git/], // item 2
     [['settings-local'], 'writes by Bash', /^verify: {3}\S+\/\.claude\/settings\.local\.json: written$/m], // item 2
     [['mv-git'], 'git folders in place', /^verify: {3}\.git: moved by the session/m], // item 1
+    // fix 1b item 25: /usr/bin/git not diverted, or a copy of the wrapper not root's 755
+    [['no-divert'], 'git folders in place', /^verify: {3}dpkg-divert --list does not show \/usr\/bin\/git diverted to \/usr\/bin\/git\.distrib/m],
+    [['local-git'], 'git folders in place', /^verify: {3}\S+\/usr\/local\/bin\/git is not git-wrapper\.sh, root's, 755/m],
   ];
   const bad = [];
   for (const [faults, first, re] of cases) {
+    if (faults[0] === 'no-divert') fs.rmSync(f('diverted'));
+    if (faults[0] === 'local-git') fs.chmodSync(r('usr/local/bin/git'), 0o775);
     const a = verify('login', faults);
+    if (faults[0] === 'no-divert') w(f('diverted'));
+    if (faults[0] === 'local-git') fs.chmodSync(r('usr/local/bin/git'), 0o755);
     if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !re.test(a.out)) bad.push(`${faults}: exit ${a.code}, ${tail(a.out)}`);
     else if (git(MAIN(), 'rev-parse', 'main') !== main || changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
@@ -1232,6 +1356,15 @@ test('vm-verify-ops units: the setup\'s unit files, no drop-in, folders trusted;
     assert.ok(o.code === 2 || /FAIL: '\.\.\/x' is not a repo name/.test(o.out), `${args}: ${o.out}`);
   }
   assert.match(ops('push-make', 'nothere', N8, '1').out, /FAIL: 'nothere' is not in repos\.conf/);
+  // fix 1b item 29: forget-gitdir drops one repo's lines, the others kept
+  const gd = read(r('var/lib/claude-vm/gitdirs'));
+  const keep = gd.split('\n').filter((l) => l && !/\t\/home\/claude\/code\/saku\/(\.git|\.claude)$/.test(l.replace(ROOT, '')));
+  assert.equal(gd.split('\n').filter(Boolean).length - keep.length, 2);
+  assert.deepEqual(ops('forget-gitdir', 'saku'), { code: 0, out: `vm-verify-ops: OK: 2 line(s) for saku dropped from ${r('var/lib/claude-vm/gitdirs')}; run claude-vm setup-repos to record its folders again\n` });
+  assert.equal(read(r('var/lib/claude-vm/gitdirs')), `${keep.join('\n')}\n`);
+  assert.equal(fs.statSync(r('var/lib/claude-vm/gitdirs')).mode & 0o777, 0o644);
+  assert.match(ops('forget-gitdir', 'nothere').out, /FAIL: 'nothere' is not in repos\.conf/);
+  for (const args of [['forget-gitdir'], ['forget-gitdir', '../x'], ['forget-gitdir', 'saku', 'x']]) assert.equal(ops(...args).code, 2, `${args}`);
 });
 
 function loadReady() {

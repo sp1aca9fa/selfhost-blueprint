@@ -43,6 +43,11 @@ MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/or
 # (BASH_ENV, PATH) that code outside the sandbox would then use; ensure_tree in guest-common.sh makes them.
 TREE_DENY = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents",
              ".claude/commands", ".claude/skills", ".mcp.json"]
+# In each worktree that exists when this runs (login mode: Remote Control's --spawn worktree, under the main
+# checkout's .claude/worktrees): its project settings files, exact paths, with Edit and Write rules (fix 1b
+# item 27). A worktree made after this run is not listed (the sandbox skips globs on Linux): vm-verify's
+# "writes by Bash" and "project env not honored" still fail for one, never skipped.
+WT_DENY = [".claude/settings.json", ".claude/settings.local.json"]
 GITHUB = ["github.com", "*.github.com"]
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -80,8 +85,9 @@ def repos(conf):
     return out
 
 
-# Root's git, reading only: no hooks, no fsmonitor, no replace objects, no global or system config.
-GIT = ["/usr/bin/git", "--no-replace-objects", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
+# Root's git, reading only: no hooks, no fsmonitor, no replace objects, no global or system config. The
+# package's binary: /usr/bin/git.distrib once guest-setup diverted /usr/bin/git to the wrapper (fix 1b item 25).
+GIT = ["/usr/bin/git.distrib" if os.access("/usr/bin/git.distrib", os.X_OK) else "/usr/bin/git", "--no-replace-objects", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
        "-c", "core.hooksPath=/dev/null"]
 GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
@@ -144,7 +150,7 @@ def main(argv):
     if len(argv) == 8:
         domains.extend(GITHUB)
     home = home.rstrip("/")
-    deny_write, dirs = [], set()
+    deny_write, dirs, write_rules = [], set(), []
 
     def deny(rel, required):
         p = os.path.join(home, rel)
@@ -190,6 +196,16 @@ def main(argv):
         for t in trees:
             for x in TREE_DENY:
                 deny(f"{t}/{x}", True)
+            wts = os.path.join(home, t, ".claude", "worktrees")
+            if os.path.isdir(wts) and not os.path.islink(wts):
+                for n in sorted(os.listdir(wts)):
+                    if not NAME.match(n) or os.path.islink(os.path.join(wts, n)) or not os.path.isdir(os.path.join(wts, n)):
+                        continue
+                    for x in WT_DENY:
+                        before = len(deny_write)
+                        deny(f"{t}/.claude/worktrees/{n}/{x}", False)
+                        if len(deny_write) > before:
+                            write_rules.append(deny_write[-1])
 
     sb = managed.setdefault("sandbox", {})
     fs = sb.setdefault("filesystem", {})
@@ -202,6 +218,8 @@ def main(argv):
         rules.append(f"Edit({p})")
         if p in dirs:
             rules.append(f"Edit({p}/**)")
+        if p in write_rules:
+            rules.append(f"Write({p})")
     for p in fs.get("denyRead", []):
         r = p if p.startswith("~/") else "/" + p  # an absolute path is //path in a rule
         rules.append(f"Read({r})")

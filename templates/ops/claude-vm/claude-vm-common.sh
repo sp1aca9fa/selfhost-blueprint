@@ -8,6 +8,13 @@ WAN4="$STATE/claude-vm-wan4" WALLHASH="$RUN/claude-vm-wall.sha256" WALLLOCK="$RU
 # while it tests the guest wall alone (5 min at most), and the mark claude-vm enable leaves (verify removes it):
 # the hourly sign-in and unit checks run only once the units are meant to run.
 CHECKRELOADED="$STATE/claude-vm-check.wall-reloaded" CHECKPAUSE="$RUN/claude-vm-check.pause" VMENABLED="$STATE/claude-vm-enabled"
+# Verify's 90 s drill (fix 1b item 15): while this mark is under 120 s old, claude-vm-check's reload alert
+# goes under its own key, so the drill does not use up the day's real wall-reloaded alert.
+CHECKDRILL="$RUN/claude-vm-check.drill"
+
+# Text from the VM shown on the owner's terminal: printable ASCII, tabs and newlines only (no escapes such
+# as OSC 52, which would write the owner's clipboard; fix 1b item 13).
+clean() { LC_ALL=C tr -c '\11\12\40-\176' '?'; }
 
 # Bytes of a systemd size (plain number, K, M, G: powers of 1024 as systemd reads them).
 size_bytes() {
@@ -28,12 +35,16 @@ load_vm_conf() {
   . "$VMCONF"
   # G51: the sandboxed sessions reach github.com only when the owner sets yes; absent is no.
   SANDBOX_ALLOW_GITHUB="${SANDBOX_ALLOW_GITHUB:-no}"
+  # Fix 1b item 19: VM_HC_URL, a healthchecks check of its own for the VM's alerts; empty uses the box's.
+  # Item 21: the VM disk's libvirt iotune caps; absent (a conf from before them) takes the example's values.
+  VM_HC_URL="${VM_HC_URL:-}" VM_IO_BYTES_SEC="${VM_IO_BYTES_SEC:-157286400}" VM_IO_IOPS="${VM_IO_IOPS:-3000}"
   local pats=("SIGNIN_MODE:^(login|token)$" "VM_NAME:^[a-z][a-z0-9-]{0,30}$" "VM_NET:^[a-z][a-z0-9-]{0,30}$"
     "VM_BRIDGE:^virbr-[a-z0-9]{1,9}$" "VM_SUBNET:^$octet\.$octet\.$octet$" "VM_MAC:^52:54:00(:[0-9a-f]{2}){3}$"
     "VM_RAM_MB:^[1-9][0-9]{3,5}$" "VM_VCPUS:^[1-9]$" "VM_DISK_GB:^[1-9][0-9]{1,3}$" "VM_DIR:^/[A-Za-z0-9._/-]+$"
     "SLICE_CPU_WEIGHT:^[1-9][0-9]{0,3}$" "SLICE_IO_WEIGHT:^[1-9][0-9]{0,3}$"
     "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$"
-    "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$")
+    "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$"
+    "VM_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$" "VM_IO_BYTES_SEC:^[1-9][0-9]{6,10}$" "VM_IO_IOPS:^[1-9][0-9]{2,6}$")
   for v in "${pats[@]}"; do
     k="${v%%:*}"
     [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }

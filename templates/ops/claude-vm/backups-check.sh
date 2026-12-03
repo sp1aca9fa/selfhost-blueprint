@@ -55,11 +55,21 @@ check_app() { # <app> <folder>: fills MISS, prints its line
     [ "$(date -d "$x" +%F 2>/dev/null)" = "$x" ] || continue
     dates+=("$x")
   done
-  # Private: others may neither list the folder nor open a copy through it (names are guessable).
-  m="$(stat -c %a "$d")"
-  [ $((8#$m & 4)) = 0 ] || MISS+=("others can list $d (mode $m)")
-  if [ $((8#$m & 1)) != 0 ]; then
-    for x in "${dates[@]}"; do [ $((8#$(stat -c %a "$d/$app-$x.db.gz") & 4)) = 0 ] || { MISS+=("others can read the copies in $d (folder mode $m, $app-$x.db.gz readable)"); break; }; done
+  # Private: others may neither list the folder nor open a copy through it (names are guessable). A folder
+  # above it, up to /, that others cannot pass (no o+x) makes it private whatever its own mode (fix 1b
+  # item 22); else an alert names the command that closes it.
+  m="$(stat -c %a "$d")" priv=0 x="$d"
+  while [ "$x" != "$R" ] && [ "$x" != / ] && [ -n "$x" ]; do
+    x="$(dirname "$x")"
+    [ "$x" != "$R" ] || x="$R/"
+    [ $((8#$(stat -c %a "$x") & 1)) != 0 ] || { priv=1; break; }
+    [ "$x" != "$R/" ] || break
+  done
+  if [ "$priv" = 0 ]; then
+    [ $((8#$m & 4)) = 0 ] || MISS+=("others can list $d (mode $m): run chmod 700 ${d#"$R"}")
+    if [ $((8#$m & 1)) != 0 ]; then
+      for x in "${dates[@]}"; do [ $((8#$(stat -c %a "$d/$app-$x.db.gz") & 4)) = 0 ] || { MISS+=("others can read the copies in $d (folder mode $m, $app-$x.db.gz readable): run chmod 700 ${d#"$R"}"); break; }; done
+    fi
   fi
   # Kept: the names the last run saw, dated within 30 days (Tora keeps date > today-30), must still be here.
   old="$(day -29)"

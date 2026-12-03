@@ -12,6 +12,7 @@
 #     per 24 h and an alert; a second within 24 h only alerts. An unreadable counter alerts and never starts
 #     anything. Down 3 min otherwise (after the first 5 min of a boot): an alert.
 #  4. Hourly, from 10 min after a boot (so the first is the quick check after a boot, plan section 12):
+#     with the VM running, its own wall listed (`claude-vm guest-wall`);
 #     once `claude-vm enable` ran, `claude-vm status` (sign-in or token, each unit active) and each unit's
 #     NRestarts (up 3 or more since the last hourly sample alerts); the bundles (newest over 36 h old, or
 #     the last run's FAIL); the other timers' last runs (wifi-watchdog 5 min, backups-check 26 h).
@@ -41,6 +42,9 @@ mkdir -p "$RUN" "$STATE"
 exec 9>"$P.lock"
 flock -n 9 || exit 0
 load_vm_conf || { alert_once vm-conf "$VMWHY: the VM is unchecked"; exit 1; }
+# VM_HC_URL (optional, fix 1b item 19): the VM's alerts go to a check of their own, so one stuck VM alert
+# does not hold the box's check down; their queue apart from the box's, so each goes where it was meant.
+[ -z "$VM_HC_URL" ] || BOX_HC_UPDATES_URL="$VM_HC_URL" OUTBOX="$STATE/claude-vm-alerts-pending"
 NOW="$(date +%s)"
 read -r UP _ 2>/dev/null <"$R/proc/uptime" || UP=0
 UP="${UP%%.*}"
@@ -55,7 +59,12 @@ if [ "$ST" != "shut off" ] && [ "$ST" != crashed ] && ! out="$(timeout 60 claude
     echo "$NAME: the host wall differs while verify tests the guest wall alone: left to verify"
   elif o2="$(timeout 60 claude-vm-wall load 2>&1)" && timeout 60 claude-vm-wall verify >/dev/null 2>&1; then
     put "$CHECKRELOADED" "$(date +%s)"
-    alert_once wall-reloaded "the host wall was not as loaded ($(last_line "$out" | sed 's/^claude-vm-wall: FAIL: //')): reloaded"
+    # During verify's drill (its mark under 120 s old) the reload is expected: its own key, so the day's
+    # alert for a real reload is not used up (fix 1b item 15). A mark from the future counts as no drill.
+    k=wall-reloaded
+    d="$(stat -c %Y "$CHECKDRILL" 2>/dev/null)" || d=""
+    if num "$d" && [ "$NOW" -ge "$d" ] && [ $((NOW - d)) -le 120 ]; then k=wall-reloaded-drill; fi
+    alert_once "$k" "the host wall was not as loaded ($(last_line "$out" | sed 's/^claude-vm-wall: FAIL: //')): reloaded"
   else
     timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
     alert_once wall-down "the host wall did not load again ($(last_line "${o2:-$out}")): $VM_NAME stopped (virsh destroy)"
@@ -125,6 +134,11 @@ fi
 x="$(val "$P.hourly")" || x=""
 if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -lt "$x" ]; }; then
   put "$P.hourly" "$NOW"
+  # The VM's own wall, whenever it runs (fix 1b item 9): an interrupted verify, or anything else, may leave
+  # it unloaded, and then the host wall alone stands between the VM and the LAN.
+  if [ "$ST" = running ] && ! o="$(timeout 120 claude-vm guest-wall 2>&1)"; then
+    alert_once guest-wall "the VM's own wall is not loaded ($(last_line "$o")): claude-vm wall-check shows what the VM reaches; a guest reboot loads it"
+  fi
   if [ -e "$VMENABLED" ] && [ "$ST" = running ]; then
     o="$(timeout 300 claude-vm status 2>&1)" && rc=0 || rc=$?
     [ "$rc" = 0 ] || alert_once vm-status "claude-vm status (exit $rc): $(grep -v '^vm: running$' <<<"$o" | head -c 600 | paste -sd ';' | sed 's/;/; /g')"

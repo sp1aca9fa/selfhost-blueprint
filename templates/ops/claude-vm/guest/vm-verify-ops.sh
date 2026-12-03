@@ -9,17 +9,21 @@
 #                                  from no ref after); nothing else
 #   units <login|token> <repo>...  the mode's unit files are the guest setup's copies, each repo's unit runs
 #                                  from them with no drop-in, and each repo's folder is trusted
+#   forget-gitdir <repo>           drops <repo>'s lines (its git folder, its .claude) from the git wrapper's
+#                                  list, after the owner checked a folder setup found replaced; the next
+#                                  `claude-vm setup-repos` records them again (fix 1b item 29)
 # Ends "vm-verify-ops: OK: ..." or "vm-verify-ops: FAIL: ...".
 set -euo pipefail
 export LC_ALL=C
 NAME=vm-verify-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | units <login|token> <repo>..." >&2; exit 2; }
+usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo>" >&2; exit 2; }
 name='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
 case "${1:-}" in
   push-make) [ $# = 4 ] && [[ "$4" =~ ^[1-9][0-9]{0,5}$ ]] || usage ;;
   push-clean) [ $# = 3 ] || usage ;;
   units) [ $# -ge 3 ] && [[ "$2" =~ ^(login|token)$ ]] || usage ;;
+  forget-gitdir) [ $# = 2 ] && [[ "$2" =~ $name ]] && [[ "$2" != *..* ]] || usage ;;
   *) usage ;;
 esac
 [ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
@@ -44,6 +48,26 @@ if [ "$OP" = units ]; then
   python3 -I "$GLIB/vm-trust.py" --check "$H/.claude.json" "${dirs[@]}" || rc=$?
   [ "$rc" = 0 ] || fail "folder trust is not intact for ${*} (vm-trust.py exit $rc)"
   echo "$NAME: OK: units ${T}{$(IFS=,; echo "$*")} from the setup's files, folders trusted"
+  exit 0
+fi
+
+if [ "$OP" = forget-gitdir ]; then
+  read_repos
+  i=""
+  for j in "${!REPO[@]}"; do [ "${REPO[$j]}" != "$2" ] || i="$j"; done
+  [ -n "$i" ] || fail "'$2' is not in repos.conf"
+  d="$(repo_dir "$i")" g="$(repo_dir "$i")/.git"
+  if [ -n "${PARENT[$i]}" ]; then
+    m="$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
+    [ -z "$m" ] || g="$CODE/${PARENT[$i]}/.git/modules/$m"
+  fi
+  [ -f "$GITDIRS" ] && [ ! -L "$GITDIRS" ] || fail "$GITDIRS is missing: nothing to forget"
+  t="$(mktemp)"
+  awk -F '\t' -v g="$g" -v c="$d/.claude" '$3 != g && $3 != c' "$GITDIRS" >"$t"
+  n=$(($(wc -l <"$GITDIRS") - $(wc -l <"$t")))
+  install -m 644 "$t" "$GITDIRS"
+  rm -f "$t"
+  echo "$NAME: OK: $n line(s) for $2 dropped from $GITDIRS; run claude-vm setup-repos to record its folders again"
   exit 0
 fi
 

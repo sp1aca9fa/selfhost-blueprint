@@ -1,6 +1,7 @@
 #!/bin/bash -p
 # /opt/claude-vm/bin/git (root-owned, 755), first in PATH of the session units and of vm-verify's sessions
-# (fix 1a item 1). Claude Code runs git outside the sandbox, in the folder of the session. A session can
+# (fix 1a item 1), and /usr/bin/git and /usr/local/bin/git (fix 1b item 25): the package's git is diverted
+# (dpkg-divert) to /usr/bin/git.distrib, so a call by absolute path meets this check too. Claude Code runs git outside the sandbox, in the folder of the session. A session can
 # point that git at a folder it controls: in a worktree it rewrites the `.git` pointer file
 # ("gitdir: ./evil"), in the main checkout it renames `.git` and makes another; that folder's config
 # (a filter, a pager, fsmonitor) then runs as claude outside the sandbox.
@@ -14,7 +15,7 @@
 # -p: bash reads no BASH_ENV and takes no functions from the environment. ROOT is "" in the VM (tests
 # install a copy with their own root); it is never read from the environment.
 ROOT=""
-REAL=/usr/bin/git LIST="$ROOT/var/lib/claude-vm/gitdirs" CODE="$ROOT/home/claude/code"
+REAL="$ROOT/usr/bin/git.distrib" LIST="$ROOT/var/lib/claude-vm/gitdirs" CODE="$ROOT/home/claude/code"
 no() { echo "git (claude-vm): refused: $*" >&2; exit 128; }
 under() { case "$1/" in "$CODE"/*) return 0 ;; esac; return 1; }
 
@@ -55,6 +56,14 @@ while IFS=$'\t' read -r ino kind p; do
   if [ "$gd" = "$p" ] || { [ "$w" != "$gd" ] && [ -n "$w" ] && [[ "$w" != */* ]]; }; then ok="$p"; fi
 done <"$LIST"
 [ -n "$ok" ] || no "$gd (common folder $cm) is not a git folder claude-vm set up, nor a worktree of one"
+# A linked worktree's own folder (<common>/worktrees/<n>, fix 1b item 26) is written by git: HEAD, index,
+# ORIG_HEAD, logs/, the rebase and merge state, and gitdir and commondir at `worktree add`. None of that runs
+# code except config.worktree (read only when the common config sets extensions.worktreeConfig) and
+# commondir (checked above: it must name the recorded folder). git never makes config.worktree by itself
+# here, so one there is refused.
+if [ "$gd" != "$ok" ] && { [ -e "$gd/config.worktree" ] || [ -L "$gd/config.worktree" ]; }; then
+  no "$gd/config.worktree exists: claude-vm never makes one (a session's plant?)"
+fi
 while IFS=$'\t' read -r ino kind p; do
   [ "$kind" = git ] && [ -n "$p" ] || continue
   case "$gd/" in

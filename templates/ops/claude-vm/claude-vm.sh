@@ -3,10 +3,11 @@
 # section 10). Runs as OWNER_USER; reaches the VM as vmadmin with ~/.ssh/claude-vm and the host key
 # pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs commands with an empty environment and no
 # login shell: a session can write files in claude's home that a login shell would run unsandboxed.
-#   status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key
+#   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
 #   login mode: signin | signout | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
+#   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
 #   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
 #   loadtest, then sudo apply-loadtest: the check queue's slots and the sessions per server, measured
 #   (plan section 9, W40)
@@ -17,9 +18,9 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 . "$SRC/claude-vm-common.sh"
 
 usage() {
-  echo "usage: claude-vm status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key" >&2
+  echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
-  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest" >&2
+  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo>" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -119,6 +120,23 @@ case "$cmd" in
     [ $# = 0 ] || [ "$1" = --private-only ] || usage
     wall_args
     wall_check "${1:-}" ;;
+  guest-wall)
+    # The VM's own wall is loaded (fix 1b item 9: claude-vm-check asks hourly; verify's "walls, both" too).
+    args $# 0 0
+    if vm "sudo nft list table inet claude_guest_wall >/dev/null"; then echo "guest wall: loaded"
+    else fail "the guest wall (table inet claude_guest_wall) is not loaded in $VM_NAME, or the VM did not answer"; fi ;;
+  forget-gitdir)
+    # The recovery after setup stops on "is not the folder recorded at setup" (fix 1b item 29): once the owner
+    # has checked the folder, the VM's list (/var/lib/claude-vm/gitdirs) forgets that repo's lines and the next
+    # setup-repos records the folders as they are now.
+    args $# 1 1
+    [ "$me" = root ] || fail "run with sudo: it changes what the VM's git wrapper trusts"
+    repo_arg "$1"
+    set +e
+    vm "sudo /usr/local/sbin/vm-verify-ops forget-gitdir $1" 2>&1 | clean
+    rc="${PIPESTATUS[0]}"
+    set -e
+    exit "$rc" ;;
   setup-repos)
     args $# 0 0
     vmt "sudo /usr/local/sbin/vm-setup-repos" ;;
@@ -127,11 +145,23 @@ case "$cmd" in
     args $# 1 1
     repo_arg "$1"
     # Then both refs the sandbox denies must still be loose files, or the denies hold nothing.
+    # A settings file main now adds that the VM holds as an untracked {} stand-in (guest-common.sh
+    # ensure_tree) stops the sync before the merge, exit 3, each named on a "standin <path>" line (fix 1b item 28).
     d="/home/claude/code/$1"
-    out="$(vm "$AS $GIT -C $d fetch --quiet origin && $AS $GIT -C $d merge --ff-only --quiet origin/main && \
+    rc=0
+    out="$(vm "$AS $GIT -C $d fetch --quiet origin && s=0 && \
+      for p in \$($AS $GIT -C $d diff --name-only --diff-filter=A HEAD origin/main -- .claude/settings.json .claude/settings.local.json .mcp.json); do \
+        if $AS /usr/bin/test -e $d/\$p -o -L $d/\$p; then echo standin \$p; s=3; fi; done && { [ \$s = 0 ] || exit 3; } && \
+      $AS $GIT -C $d merge --ff-only --quiet origin/main && \
       $AS /usr/bin/test -f $d/.git/refs/heads/main -a ! -L $d/.git/refs/heads/main && \
       $AS /usr/bin/test -f $d/.git/refs/remotes/origin/main -a ! -L $d/.git/refs/remotes/origin/main && \
-      $AS $GIT -C $d rev-parse --short HEAD")" && [ -n "$out" ] ||
+      $AS $GIT -C $d rev-parse --short HEAD")" || rc=$?
+    out="$(clean <<<"$out")"
+    if [ "$rc" = 3 ]; then
+      p="$(sed -n 's/^standin //p' <<<"$out" | paste -sd' ' -)"
+      fail "sync $1: main adds ${p:-a settings file}, which the VM holds as an untracked {} stand-in: nothing merged. Read the new file on GitHub first (it becomes the sessions' project settings), then remove the stand-in in the VM (ssh -i ~/.ssh/claude-vm vmadmin@$VM_IP 'sudo rm $d/<path>'), run claude-vm sync $1 again, then claude-vm setup-repos"
+    fi
+    [ "$rc" = 0 ] && [ -n "$out" ] ||
       fail "sync $1: the fetch, the fast-forward or the check that refs/heads/main and refs/remotes/origin/main are still loose files failed (run claude-vm setup-repos to put them back)"
     echo "synced $1 to $out" ;;
   add-phone-key)
@@ -204,18 +234,25 @@ case "$cmd" in
     WALL="$SRC/claude-vm-wall.sh"
     nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
     [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || fail "no random nonce (/dev/urandom)"
+    # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
+    down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
     MADE="" STARTED=0
     vclean() {
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
       [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
+      # Fix 1b item 9: a verify stopped between a wall's delete and its reload (Ctrl-C, a lost ssh) leaves no
+      # wall down: the guest wall loaded again from its root file (idempotent), the host table checked and
+      # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
+      vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
+      rm -f "$CHECKPAUSE" "$CHECKDRILL"
+      "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
     }
     trap vclean EXIT
     PASSED=0 FAILED=()
-    check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); echo "verify: $1: FAIL ${3:-}"; fi; }
-    # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
-    down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
-    if wall_check; then check "walls, both" 0; else check "walls, both" 1; fi
+    check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); printf 'verify: %s: FAIL %s\n' "$1" "${3:-}" | clean; fi; }
+    # Both walls: the VM's own table listed (fix 1b item 9), then the probes.
+    if vm "sudo nft list table inet claude_guest_wall >/dev/null" && wall_check; then check "walls, both" 0; else check "walls, both" 1; fi
     # The host wall alone: the guest's removed, then loaded again from its root file.
     if vm "sudo nft delete table inet claude_guest_wall"; then
       if wall_check; then check "walls, host only" 0; else check "walls, host only" 1; fi
@@ -234,18 +271,27 @@ case "$cmd" in
       rm -f "$CHECKPAUSE"
       check "walls, guest only" 1 "not run (an earlier wall check failed, or nft did not delete the host table)"
     fi
-    # libvirtd restarted: its hook ("reconnect begin") loads the same table again.
-    if [ "${#FAILED[@]}" = 0 ] && systemctl restart libvirtd; then
+    # libvirtd restarted: its hook ("reconnect begin") loads the table again. The table is deleted first (a
+    # restart alone leaves it in place, so the step could not fail: fix 1b item 10) with claude-vm-check
+    # paused; only a table that verifies with a hash written since the delete (the hook's load) passes.
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKPAUSE" && t0="$(date +%s)" && nft delete table inet claude_vm_wall && systemctl restart libvirtd; then
       ok=1
-      for _ in {1..30}; do "$WALL" verify >/dev/null 2>&1 && { ok=0; break; }; sleep 1; done
-      [ "$ok" = 0 ] || "$WALL" load >/dev/null || down "the host wall did not load after the libvirtd restart"
+      for _ in {1..30}; do
+        if "$WALL" verify >/dev/null 2>&1 && h="$(stat -c %Y "$WALLHASH" 2>/dev/null)" && [ "$h" -ge "$t0" ]; then ok=0; break; fi
+        sleep 1
+      done
+      [ "$ok" = 0 ] || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load after the libvirtd restart"
+      rm -f "$CHECKPAUSE"
       check "walls, after a libvirtd restart" "$ok" "the hook did not load the table within 30 s"
     else
-      check "walls, after a libvirtd restart" 1 "not run (an earlier check failed, or the restart failed)"
+      rm -f "$CHECKPAUSE"
+      "$WALL" verify >/dev/null 2>&1 || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load again"
+      check "walls, after a libvirtd restart" 1 "not run (an earlier check failed, or the delete or the restart failed)"
     fi
     # The check's repair (plan section 12 step 1): the host table deleted, claude-vm-check (every minute)
     # loads it again within 90 s and records the reload, after the delete; it also sends its alert.
-    if [ "${#FAILED[@]}" = 0 ] && t0="$(date +%s)" && nft delete table inet claude_vm_wall; then
+    # The drill mark makes the check alert under its own key, so the day's real alert stays (fix 1b item 15).
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKDRILL" && t0="$(date +%s)" && nft delete table inet claude_vm_wall; then
       ok=1
       for _ in {1..90}; do
         r0="$(head -c 20 "$CHECKRELOADED" 2>/dev/null)" || r0=""
@@ -253,14 +299,17 @@ case "$cmd" in
         sleep 1
       done
       [ "$ok" = 0 ] || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load again"
+      rm -f "$CHECKDRILL"
       check "walls, restored by claude-vm-check" "$ok" "the table was not reloaded within 90 s (is claude-vm-check.timer active?)"
     else
+      rm -f "$CHECKDRILL"
       check "walls, restored by claude-vm-check" 1 "not run (an earlier check failed, or nft did not delete the host table)"
     fi
     gn=0
     if [ "${#FAILED[@]}" = 0 ]; then
       # Shown as it comes (a run takes minutes) and kept for the verdict.
-      { out="$(vm "sudo /usr/local/sbin/vm-verify $SIGNIN_MODE $nonce" | while IFS= read -r l; do printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+      # Every control byte of the VM's text replaced (clean), so it cannot drive the terminal (fix 1b item 13).
+      { out="$(vm "sudo /usr/local/sbin/vm-verify $SIGNIN_MODE $nonce" | while IFS= read -r l; do l="$(clean <<<"$l")"; printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
       last="$(tail -1 <<<"$out")"
       if [[ "$last" =~ ^vm-verify:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
         gn="${BASH_REMATCH[1]}"
@@ -283,7 +332,7 @@ case "$cmd" in
         check "push: test branches made in the VM" 1 "$(tail -1 <<<"$o")"
       else
         MADE="$pr $n8"
-        { out="$(asowner "$SRC/claude-vm-verify-push.sh" "$pr" "$n8" 2>&1 | while IFS= read -r l; do printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+        { out="$(asowner "$SRC/claude-vm-verify-push.sh" "$pr" "$n8" 2>&1 | while IFS= read -r l; do l="$(clean <<<"$l")"; printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
         last="$(tail -1 <<<"$out")"
         if [[ "$last" =~ ^claude-vm-verify-push:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
           pn="${BASH_REMATCH[1]}"
@@ -360,7 +409,7 @@ case "$cmd" in
       [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
     fi
     if [ "${#FAILED[@]}" != 0 ]; then
-      echo "verify: FAIL ${FAILED[0]}"
+      printf 'verify: FAIL %s\n' "${FAILED[0]}" | clean
       exit 1
     fi
     n=$((PASSED + gn + pn))
@@ -471,8 +520,11 @@ case "$cmd" in
     echo "set QRUN_SLOTS=$qn RC_CAPACITY=$c" ;;
   apply-loadtest)
     # The last load test's result (at most a day old) into the conf (the old one kept as .prev), the guest
-    # setup run again by the install (qrun's slots, rc.conf), then the running session units restarted
-    # (their sessions end). A new verify is needed before the next enable (the guest setup changed).
+    # setup run again by the install (qrun's slots, rc.conf). A guest setup that changed leaves the session
+    # units stopped and disabled, the enable mark and the verify pass gone (guest-setup.sh and the install do
+    # it too): they would run on a setup verify never saw, so a new verify and enable are needed (fix 1b
+    # item 11). Unchanged (or the stamp unreadable before and after alike) is not assumed: an unread stamp
+    # counts as changed.
     args $# 0 0
     [ "$me" = root ] || fail "run with sudo"
     [ -f "$LTRES" ] && [ ! -L "$LTRES" ] && [ "$(stat -c %U "$LTRES")" = "$OWNER_USER" ] || fail "no load test result in $LTRES: run claude-vm loadtest first"
@@ -486,12 +538,16 @@ case "$cmd" in
         cp -p "$VMCONF" "$VMCONF.prev" && mv -f "$VMCONF.new" "$VMCONF" || fail "cannot write $VMCONF"
       echo "apply-loadtest: $VMCONF: QRUN_SLOTS $QRUN_SLOTS to $qn, RC_CAPACITY $RC_CAPACITY to $c (the old file: $VMCONF.prev)"
     fi
+    s0="$(vm "cat /var/lib/claude-vm/setup.sha" 2>/dev/null)" || s0=""
     "$SRC/install.sh" || fail "the install did not finish (above): $VMCONF has the new values; run sudo claude-vm-install again"
-    if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)"; else on="$(units claude-tmux)"; fi
-    a="$(vm "systemctl is-active $on" 2>/dev/null)" || true
-    k="$(grep -cx active <<<"$a")" || true
-    vm "sudo systemctl try-restart $on" || fail "the units did not restart in the VM (above)"
-    echo "qrun slots $qn, capacity $c, $k units restarted" ;;
+    s1="$(vm "cat /var/lib/claude-vm/setup.sha" 2>/dev/null)" || s1=""
+    if [[ "$s0" =~ ^[0-9a-f]{64}$ ]] && [ "$s0" = "$s1" ]; then
+      echo "qrun slots $qn, capacity $c: the guest setup did not change, its session units run on"
+    else
+      rm -f "$VMENABLED" "$PASS"
+      vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
+      echo "qrun slots $qn, capacity $c: the guest setup changed, so its session units are stopped and disabled: run sudo claude-vm verify, then sudo claude-vm enable"
+    fi ;;
   wifi-test)
     # The watchdog's restart, run now under systemd (an ssh drop cannot cut it); the result goes to the journal.
     args $# 0 0

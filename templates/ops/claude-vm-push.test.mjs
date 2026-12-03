@@ -450,12 +450,19 @@ test('vm-git-serve: only upload-pack, size and bundle, on a listed and cloned re
   const bu = serve('bundle app');
   assert.equal(bu.code, 0, bu.err);
   assert.match(bu.out, /^# v[23] git bundle\n/);
+  // fix 1b item 19: the branch names, and one branch's bundle
+  assert.deepEqual(serve('branches app').out.split('\n').filter(Boolean).sort(), ['fix', 'main']);
+  const b1 = serve('bundle app fix');
+  assert.equal(b1.code, 0, b1.err);
+  assert.match(b1.out, /^# v[23] git bundle\n(-[^\n]*\n)*[0-9a-f]{40} refs\/heads\/fix\n\n/);
   for (const [cmd, re] of [
     [`git-receive-pack 'app'`, /refused: 'git-receive-pack 'app''/], [`git-upload-archive 'app'`, /refused/], [`git-upload-pack 'other'`, /refused: 'other' is not in repos\.conf/],
     [`git-upload-pack '../app'`, /refused/], [`git-upload-pack 'app'; touch ${T}/pwned`, /refused/], ['git-upload-pack app', /refused/],
     [`git-upload-pack 'app'\nid`, /refused: 'git-upload-pack 'app'\?id'/], ['bundle app --all', /refused/], ['bundle tool', /tool is not cloned in the VM/],
     ['sh', /refused/], ['', /refused: ''/], [`size app ../x ${c2}`, /refused/], [`size app a..b ${c2}`, /'a\.\.b' is not a branch name/],
     [`size app nope ${c2}`, /no branch 'nope' in the VM's app/], [`size app fix ${c2} --all`, /refused/],
+    ['bundle app nope', /no branch 'nope' in the VM's app/], ['bundle app a..b', /'a\.\.b' is not a branch name/], ['bundle app --all', /refused/],
+    ['branches app x', /refused/], ['branches other', /'other' is not in repos\.conf/],
   ]) {
     const a = serve(cmd);
     assert.equal(a.code, 1, `${cmd}: ${a.err}`);
@@ -493,14 +500,16 @@ test('claude-vm-bundle: every branch of each repo bundled and checked; folders o
   assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
 });
 
-test('claude-vm-bundle FAIL: a repo not cloned, low space, a folder not 700, root; nothing pruned', () => {
+test('claude-vm-bundle FAIL: a repo not cloned, low space, a folder not 700, root; only the old bundles of a repo that bundled pruned', () => {
   const D = r('var/lib/selfhost-box/claude-vm-bundles');
   w(join(D, day(45), 'app.bundle'), 'old');
   fs.rmSync(vmdir('tool'), { recursive: true });
   const a = bundle();
   assert.equal(a.code, 1);
-  assert.match(tail(a.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; tool: vm-git-serve: FAIL: tool is not cloned in the VM$/);
-  assert.ok(fs.existsSync(join(D, day(45))));
+  assert.match(tail(a.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 1$/);
+  // fix 1b item 19: app bundled, so its old bundle went by date (the folder with it, left empty)
+  assert.ok(!fs.existsSync(join(D, day(45))));
+  w(join(D, day(45), 'app.bundle'), 'old');
   assert.match(read(join(D, 'last-run')), /FAIL: 1 of 2 bundled/);
   assert.ok(!fs.readdirSync(join(D, day(0))).some((x) => x.endsWith('.part')));
   const conf = r('etc/selfhost-box/claude-vm.conf');
@@ -514,6 +523,46 @@ test('claude-vm-bundle FAIL: a repo not cloned, low space, a folder not 700, roo
   w(f('uid'), '0');
   assert.match(tail(bundle().out), /FAIL: run as owner, not root or sudo/);
   assert.ok(fs.existsSync(join(D, day(45))));
+});
+
+// fix 1b item 19: one branch over twice PUSH_MAX_MB is skipped and listed, never the whole repo; a FAIL still
+// prunes, by date, the old bundles of the repos that bundled.
+test('claude-vm-bundle: a branch over the limit is skipped and listed, the others bundled; a FAIL still prunes the repos that bundled', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'big');
+  commit(app, 'a big file', { 'big.bin': randomBytes(3 << 20) });
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  const out = join(D, day(0));
+  assert.match(a.out, /^claude-vm-bundle: WARN: app: branch big skipped: over twice PUSH_MAX_MB \(2 MB\)/m);
+  assert.match(tail(a.out), /^claude-vm-bundle: OK: 2 repos bundled in \S+ \(\S+\); 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big; 2 old day\(s\) removed, 30 days kept$/);
+  assert.match(read(join(D, 'last-run')), /skipped \(over twice PUSH_MAX_MB\): app big;/);
+  const heads = g(T, 'bundle', 'list-heads', join(out, 'app.bundle'));
+  assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'fix')} refs/heads/fix$`, 'm'));
+  assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'main')} refs/heads/main$`, 'm'));
+  assert.doesNotMatch(heads, /refs\/heads\/big/);
+  assert.ok(fs.statSync(join(out, 'app.bundle')).size < 2 << 20);
+  g(T, 'init', '-q', '--bare', join(T, 'chk'));
+  g(join(T, 'chk'), 'bundle', 'verify', '-q', join(out, 'app.bundle'));
+  assert.deepEqual(fs.readdirSync(D).sort(), [day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
+  // tool gone: the run FAILs; app's old bundles still go by date, tool's stay
+  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big; tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 2$/);
+  assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
+  assert.ok(!fs.existsSync(join(D, day(31))));
+  assert.equal(pwned(), '');
 });
 
 // --- verify's step 5 (C7): box-push against a test remote, driven by claude-vm-verify-push ---

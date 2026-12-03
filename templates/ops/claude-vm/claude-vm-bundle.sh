@@ -7,6 +7,10 @@
 # fetched anywhere by itself. When every repo succeeded, dated folders older than 30 days go (never the
 # newest). Ends with one line, "claude-vm-bundle: OK: ..." or "claude-vm-bundle: FAIL: ...", also kept in
 # the folder's last-run file; it exits 1 on FAIL.
+# Fix 1b item 19: a repo whose whole bundle reaches the limit is taken branch by branch; a branch over the
+# limit alone is skipped, named in a WARN line and in the verdict (OK still), and the others are bundled
+# together again from the checked scratch repo. A FAIL still prunes, by date, the old bundles of each repo
+# that bundled today (never a whole folder, never another repo's file).
 set -euo pipefail
 export LC_ALL=C
 NAME=claude-vm-bundle
@@ -35,37 +39,85 @@ OUT="$D/$DAY"
 mkdir -p "$OUT"
 chmod 700 "$OUT"
 rm -f "$OUT"/*.part
-OK=() BAD=()
+LIMB=$((2 * MAXB / 1024 * 1024))
+# take <ssh command> <file>: the VM's answer into <file>, at most LIMB bytes. 0 ok, 2 over the limit, 1 else
+# (the error in $T/err).
+take() {
+  if (ulimit -f $((LIMB / 1024)) && vm_cmd "$1" </dev/null >"$2" 2>"$T/err"); then return 0; fi
+  [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -ge "$LIMB" ] && return 2
+  return 1
+}
+# check <bundle>: into the scratch repo $T/s, the header (verify), then every object unpacked and hashed (unbundle).
+check() { hgit "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgit "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err"; }
+newscratch() { rm -rf "$T/s" && hgit "" init -q --bare --template= "$T/s"; }
+OK=() BAD=() SKIP=()
 for r in "${ALLREPOS[@]}"; do
   f="$OUT/$r.bundle"
   free="$(free_bytes "$D")" || { BAD+=("$r: free space unknown (df)"); continue; }
   [ "$free" -ge $((FLOORB + 2 * MAXB)) ] || { BAD+=("$r: $(mb "$free") free, under PUSH_FREE_FLOOR_GB plus twice PUSH_MAX_MB"); continue; }
-  if ! (ulimit -f $((2 * MAXB / 1024)) && vm_cmd "bundle $r" </dev/null >"$f.part" 2>"$T/err"); then
+  newscratch || { BAD+=("$r: no scratch repo in $T"); continue; }
+  rc=0 && take "bundle $r" "$f.part" || rc=$?
+  if [ "$rc" = 1 ]; then
     rm -f "$f.part"
     BAD+=("$r: $(tail -1 "$T/err" | head -c 200 | clean)")
     continue
+  elif [ "$rc" = 0 ]; then
+    if check "$f.part"; then mv -f "$f.part" "$f"; OK+=("$r"); else rm -f "$f.part"; BAD+=("$r: the bundle did not check ($(tail -1 "$T/err" | head -c 200 | clean))"); fi
+    continue
   fi
-  # Checked in a scratch repo: the header (verify), then every object unpacked and hashed (unbundle).
-  rm -rf "$T/s"
-  if hgit "" init -q --bare --template= "$T/s" && hgit "" --git-dir="$T/s" bundle verify -q "$f.part" 2>"$T/err" &&
-    hgit "" --git-dir="$T/s" bundle unbundle "$f.part" >/dev/null 2>>"$T/err"; then
-    mv -f "$f.part" "$f"
-    OK+=("$r")
-  else
-    rm -f "$f.part"
-    BAD+=("$r: the bundle did not check ($(tail -1 "$T/err" | head -c 200 | clean))")
+  # Over the limit: branch by branch into the scratch repo, then one bundle of those that fit.
+  rm -f "$f.part"
+  why="" n=0
+  bl="$(vm_cmd "branches $r" </dev/null 2>"$T/err" | head -c 1048576)" || why="its branches not listed ($(tail -1 "$T/err" | head -c 200 | clean))"
+  while [ -z "$why" ] && IFS= read -r b; do
+    [ -n "$b" ] || continue
+    [[ "$b" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]] || { why="a branch name from the VM is not plain ('$(head -c 80 <<<"$b" | clean)')"; break; }
+    rc=0 && take "bundle $r $b" "$T/b.part" || rc=$?
+    if [ "$rc" = 2 ]; then
+      SKIP+=("$r $b")
+      echo "$NAME: WARN: $r: branch $b skipped: over twice PUSH_MAX_MB ($(mb "$LIMB")); push it or delete it in the VM"
+    elif [ "$rc" = 1 ]; then why="branch $b: $(tail -1 "$T/err" | head -c 200 | clean)"
+    elif ! check "$T/b.part"; then why="branch $b: the bundle did not check ($(tail -1 "$T/err" | head -c 200 | clean))"
+    else
+      h="$(hgit "" --git-dir="$T/s" bundle list-heads "$T/b.part" 2>/dev/null)" || h=""
+      [[ "$h" =~ ^([0-9a-f]{40})\ refs/heads/(.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$b" ] &&
+        hgit "" --git-dir="$T/s" update-ref "refs/heads/$b" "${BASH_REMATCH[1]}" 2>"$T/err" || { why="branch $b: its bundle does not hold that one branch"; break; }
+      n=$((n + 1))
+    fi
+    rm -f "$T/b.part"
+  done <<<"$bl"
+  rm -f "$T/b.part"
+  [ -n "$why" ] || [ "$n" -gt 0 ] || why="every branch is over twice PUSH_MAX_MB"
+  if [ -z "$why" ] && ! (ulimit -f $((LIMB / 1024)) && hgit "" --git-dir="$T/s" bundle create -q "$f.part" --branches 2>"$T/err"); then
+    why="its branches together are over twice PUSH_MAX_MB or did not bundle ($(tail -1 "$T/err" | head -c 200 | clean))"
   fi
+  if [ -n "$why" ]; then rm -f "$f.part"; BAD+=("$r: $why"); continue; fi
+  mv -f "$f.part" "$f"
+  OK+=("$r")
 done
 rm -rf "$T/s"
-[ "${#BAD[@]}" = 0 ] || fail "${#OK[@]} of ${#ALLREPOS[@]} bundled in $OUT; $(printf '%s; ' "${BAD[@]}" | sed 's/; $//')"
+skipped=""
+[ "${#SKIP[@]}" = 0 ] || skipped="; ${#SKIP[@]} branch(es) skipped (over twice PUSH_MAX_MB): $(printf '%s, ' "${SKIP[@]}" | sed 's/, $//')"
 
-# Prune: only date-named folders, older than KEEP_DAYS by name, never today's (the newest complete set).
+# Prune: only date-named folders, older than KEEP_DAYS by name, never today's. Every repo bundled: whole
+# folders. Else only each bundled repo's own old file (today's is its newer copy), a folder left empty then.
 cut="$(date -d "-$KEEP_DAYS days" +%F)" n=0
 for d in "$D"/????-??-??; do
   [ -d "$d" ] && [ ! -L "$d" ] || continue
   x="${d##*/}"
   [[ "$x" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$x" < "$cut" ]] && [ "$x" != "$DAY" ] || continue
-  rm -rf "${d:?}"
-  n=$((n + 1))
+  if [ "${#BAD[@]}" = 0 ]; then
+    rm -rf "${d:?}"
+    n=$((n + 1))
+  else
+    for r in "${OK[@]}"; do
+      [ -f "$d/$r.bundle" ] && [ ! -L "$d/$r.bundle" ] || continue
+      rm -f "$d/$r.bundle"
+      n=$((n + 1))
+    done
+    rmdir "$d" 2>/dev/null || true
+  fi
 done
-verdict "OK: ${#OK[@]} repos bundled in $OUT ($(du -sh "$OUT" | cut -f1)); $n old day(s) removed, $KEEP_DAYS days kept"
+[ "${#BAD[@]}" = 0 ] ||
+  fail "${#OK[@]} of ${#ALLREPOS[@]} bundled in $OUT$skipped; $(printf '%s; ' "${BAD[@]}" | sed 's/; $//'); old bundles of the repos that bundled removed: $n"
+verdict "OK: ${#OK[@]} repos bundled in $OUT ($(du -sh "$OUT" | cut -f1))$skipped; $n old day(s) removed, $KEEP_DAYS days kept"

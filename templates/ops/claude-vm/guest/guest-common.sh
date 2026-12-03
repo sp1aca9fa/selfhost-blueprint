@@ -23,19 +23,49 @@ AS=(sudo -u claude -H /usr/bin/env -i "HOME=$CH" "PATH=$CH/.local/bin:$NODEDIR/b
   COREPACK_HOME=/opt/claude-vm/corepack GIT_TERMINAL_PROMPT=0)
 asc() { "${AS[@]}" "$@"; }
 # gc and maintenance off: packing would empty the loose refs the sandbox denies (fix 1a item 12).
-gitc() { asc /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
+# Root's scripts run the package's git: /usr/bin/git.distrib once guest-setup diverted it for the wrapper (fix
+# 1b item 25), /usr/bin/git before. A path only root can write: no session can plant it.
+realgit() { GITREAL=/usr/bin/git; [ ! -x /usr/bin/git.distrib ] || GITREAL=/usr/bin/git.distrib; }
+realgit
+gitc() { asc "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
 # put <file> <dest> <mode>: root's copy, installed when missing, different or of another mode.
 put() {
   cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = "$3" ] && return 0
   CHANGED=1
   install -D -m "$3" "$1" "$2"
 }
-# fix <root|claude> <mode> <path>: owner and mode, changed only where they differ.
+# fix <root|claude> <mode> <path>: owner and mode, changed only where they differ. Many paths are in folders
+# claude owns, so a session could swap one for a link between the check and the change, and root's chown or
+# chmod would follow it (the phone fix race, closed in fix 1b): the path is opened component by component
+# from $R with O_NOFOLLOW (a link anywhere below $R is refused), only a plain file or a folder is taken, and
+# chown and chmod act on that open file through /proc/self/fd, never on the name again.
 fix() {
-  [ "$(stat -c '%U %a' "$3")" = "$1 $2" ] && return 0
+  [ ! -L "$3" ] && [ "$(stat -c '%U %a' "$3")" = "$1 $2" ] && return 0
   CHANGED=1
-  chown "$1:$1" "$3"
-  chmod "$2" "$3"
+  python3 -I -c '
+import os, stat, subprocess, sys
+top, path, who, mode = sys.argv[1:]
+rel = os.path.relpath(path, top)
+if rel.startswith("..") or os.path.isabs(rel) or rel == ".":
+    sys.exit(f"{path} is not under {top}")
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+parts = rel.split("/")
+try:
+    for c in parts[:-1]:
+        n = os.open(c, flags | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = n
+    f = os.open(parts[-1], flags, dir_fd=fd)
+except OSError as e:
+    sys.exit(f"{path}: {e.strerror} (a link on the way?)")
+m = os.fstat(f).st_mode
+if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+    sys.exit(f"{path} is not a plain file or a folder")
+if subprocess.run(["chown", f"{who}:{who}", f"/proc/self/fd/{f}"], pass_fds=[f]).returncode != 0:
+    sys.exit(f"chown {who} {path} failed")
+os.fchmod(f, int(mode, 8))
+' "${R:-/}" "$3" "$1" "$2" || fail "cannot set $1 $2 on ${3#"$R"} (above): nothing followed"
 }
 
 # repos.conf: "<owner/repo> public|private [<parent> <path>]". Fills SLUG REPO KIND PARENT SUB (one index

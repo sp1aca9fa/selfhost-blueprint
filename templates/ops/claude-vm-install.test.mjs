@@ -22,7 +22,7 @@ const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
-const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+const MUTATING = /^(apt-get|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
 
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
@@ -41,12 +41,19 @@ const FAKES = {
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
   show) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
-  is-active) if grep -qx "$2" "$FAKE/active" 2>/dev/null; then echo active; else echo inactive; exit 3; fi ;;
+  is-active) if grep -qx -- "\${@: -1}" "$FAKE/active" 2>/dev/null; then [ "$2" = --quiet ] || echo active; else [ "$2" = --quiet ] || echo inactive; exit 3; fi ;;
   is-enabled) if grep -qx "$2" "$FAKE/enabled" 2>/dev/null; then echo enabled; else echo disabled; exit 1; fi ;;
   enable) echo "$3" >>"$FAKE/enabled" ;;
   disable) grep -vx "$3" "$FAKE/enabled" >"$FAKE/enabled.new" || true; mv "$FAKE/enabled.new" "$FAKE/enabled" ;;
+  # as libvirtd: its restart runs the hook's "reconnect begin" for a running guest ($FAKE/restart-no-hook: not)
+  restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
+    "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
 esac`,
-  'apt-get': 'echo "apt-get $*" >>"$FAKE/log"',
+  'apt-get': 'echo "apt-get $* NEEDRESTART_SUSPEND=${NEEDRESTART_SUSPEND:-}" >>"$FAKE/log"',
+  // fix 1b item 23: what dpkg --audit reports ($FAKE/dpkg-audit); item 21: the free bytes df reports ($FAKE/df)
+  dpkg: 'echo "dpkg $*" >>"$FAKE/log"; [ "$1" != --audit ] || cat "$FAKE/dpkg-audit" 2>/dev/null; true',
+  df: 'printf \' Avail\\n%s\\n\' "$(cat "$FAKE/df" 2>/dev/null || echo 1099511627776)"',
+  apparmor_parser: 'echo "apparmor_parser $*" >>"$FAKE/log"',
   chown: 'echo "chown $*" >>"$FAKE/log"',
   // claude-vm verify's 90 s drill waits on claude-vm-check: on-sleep plays its part
   sleep: '[ ! -x "$FAKE/on-sleep" ] || "$FAKE/on-sleep"',
@@ -57,10 +64,11 @@ while [ $# -gt 1 ]; do [ "$1" = -o ] && o="$2"; shift; done
 cp "$FAKE/www/\${1##*/}" "$o" 2>/dev/null || exit 22`,
   gpgv: 'echo "gpgv $*" >>"$FAKE/log"; [ ! -f "$FAKE/gpgv-fail" ]',
   'qemu-img': 'echo "qemu-img $*" >>"$FAKE/log"; [ "$1" != convert ] || cp "$4" "$5"',
-  'cloud-localds': 'echo "cloud-localds $*" >>"$FAKE/log"; cp "$2" "$FAKE/user-data"; cp "$2" "$1"',
+  'cloud-localds': 'echo "cloud-localds $*" >>"$FAKE/log"; cp "$2" "$FAKE/user-data"; cp "$3" "$FAKE/meta-data"; cp "$2" "$1"',
   // As libvirt: the qemu hook runs on prepare; non-zero and the guest never starts.
   'virt-install': `[ "$1" != --osinfo ] || { cat "$FAKE/osinfo" 2>/dev/null || echo "ubuntu24.04, ubuntunoble"; exit 0; }
 echo "virt-install $*" >>"$FAKE/log"
+[ ! -f "$FAKE/vi-fail" ] || { echo "ERROR    internal error: Hook script execution failed: exit status 126" >&2; exit 1; }
 while [ $# -gt 0 ]; do case "$1" in --name) n="$2" ;; --memory) m="$2" ;; --vcpus) c="$2" ;; --disk) d+=("$2") ;; --network) net="$2" ;; esac; shift; done
 D="$FAKE/dom/$n"; mkdir -p "$D"
 printf 'Name:           %s\\nCPU(s):         %s\\nMax memory:     %s KiB\\n' "$n" "$c" $((m * 1024)) >"$D/info"
@@ -156,6 +164,9 @@ function fresh() {
   w(r('dev/.keep'));
   fs.symlinkSync('/dev/null', r('dev/kvm'));
   w(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'), 'keyring');
+  // Ubuntu's libvirtd AppArmor profile and its local include (fix 1b item 18)
+  w(r('etc/apparmor.d/usr.sbin.libvirtd'), 'profile libvirtd /usr/sbin/libvirtd {\n  #include <local/usr.sbin.libvirtd>\n}\n');
+  w(r('etc/apparmor.d/local/usr.sbin.libvirtd'), '# Site-specific additions and overrides for usr.sbin.libvirtd\n');
   w(r('etc/default/libvirt-guests'), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   w(r('home/owner/.keep'));
   w(f('ip-addr'), ADDR);
@@ -211,14 +222,16 @@ test('a dry run on a fresh box changes nothing under the root and says what it w
     /would run: systemctl restart libvirtd/, /would run: cp -p \S+libvirt-guests \S+libvirt-guests\.orig/, /would run: virsh -c qemu:\/\/\/system net-define /,
     /would run: ssh-keygen -q -t ed25519 -N {2}-C claude-vm -f \S+home\/owner\/\.ssh\/claude-vm\n/, /would run: curl .* https:\/\/cloud-images\.ubuntu\.com\/noble\/current\/SHA256SUMS\.gpg/,
     /would run: gpgv --keyring \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg/, /would run: qemu-img resize \S+disk\.qcow2\.part 40G/,
-    /would run: virt-install --connect qemu:\/\/\/system --import --name claude-vm --memory 6144 --vcpus 3 --cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04 --graphics none --noautoconsole/,
+    /would run: virt-install --connect qemu:\/\/\/system --import --name claude-vm --memory 6144 --vcpus 3 --cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04 --graphics none --noautoconsole/,
+    // fix 1b item 18: the wall script may run from libvirtd's AppArmor profile
+    /would run: install -D -m 644 \S+ \S+\/etc\/apparmor\.d\/local\/usr\.sbin\.libvirtd\nwould run: apparmor_parser -r \S+\/etc\/apparmor\.d\/usr\.sbin\.libvirtd\n/,
     /would run: virsh -c qemu:\/\/\/system autostart claude-vm/, /would run: ssh .*vmadmin@192\.168\.123\.10 cloud-init status --wait/, /would run: rm -f \S+seed\.iso/]) {
     assert.match(a.out, re);
   }
   assert.doesNotMatch(a.out, /apt-get/); // every tool and the keyring are there
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   const b = install(['--dry-run']);
-  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
+  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
   assert.equal(tail(b.out), 'claude-vm-install: dry run, nothing changed');
 });
 
@@ -236,7 +249,9 @@ test('a dry run of the uninstall changes nothing and names what it would undo; o
   assert.equal(b.code, 0, b.out);
   assert.deepEqual(snap(), s1);
   assert.deepEqual(changes(), []);
-  const order = ['virsh -c qemu:///system shutdown claude-vm', 'virsh -c qemu:///system undefine claude-vm', 'claude-vm-wall unload', 'rm -f \\S+50-claude-vm-wall',
+  // fix 1b item 20: the timers stop first (claude-vm-check would load the table again, or stop the VM)
+  const order = ['systemctl disable --now claude-vm-check\\.timer', 'virsh -c qemu:///system shutdown claude-vm', 'virsh -c qemu:///system undefine claude-vm', 'claude-vm-wall unload', 'rm -f \\S+50-claude-vm-wall',
+    'install -m 644 \\S+ \\S+/etc/apparmor\\.d/local/usr\\.sbin\\.libvirtd', 'apparmor_parser -r \\S+/etc/apparmor\\.d/usr\\.sbin\\.libvirtd',
     'systemctl restart libvirtd', 'net-destroy claude-vm', 'net-undefine claude-vm', 'rm -f \\S+50-claude-vm\\.conf', 'mv -f \\S+libvirt-guests\\.orig'];
   assert.match(b.out, new RegExp(order.map((x) => `would run: [^\\n]*${x}`).join('[\\s\\S]*')));
   assert.doesNotMatch(b.out, /would run: rm[^\n]*(disk\.qcow2|selfhost-box\/claude-vm\.conf|images\/claude-vm\b|claude-vm-bundles)/);
@@ -255,7 +270,7 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
     /^ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64}$/];
   let last = -1;
   for (const re of steps) { const i = at(re); assert.ok(i > last, `${re} out of order`); last = i; }
-  assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04/);
+  assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04/);
   // the hook loaded the wall as the VM started (the table was unloaded just before)
   assert.ok(L.lastIndexOf('nft -f -') > at(/^virt-install /));
   assert.equal(read(r(`${ST}/claude-vm-wan4`)), '203.0.113.7\n');
@@ -321,10 +336,11 @@ function guestTar() {
 test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs with their sha; a conf change runs it again', () => {
   installed();
   const d = guestTar();
-  for (const n of ['guest-setup.sh', 'guest-common.sh', 'vm-setup-repos.sh', 'vm-wall-check.sh', 'vm-settings.py', 'hooks/tora-v2/no-turso.py']) {
+  for (const n of ['guest-setup.sh', 'guest-common.sh', 'vm-setup-repos.sh', 'vm-wall-check.sh', 'vm-settings.py', 'hooks/tora-v2/no-turso.py', 'git-wrapper.sh', 'vm-verify.sh', 'vm-verify-ops.sh']) {
     assert.equal(read(join(d, n)), read(join(VM, 'guest', n)), n);
   }
   assert.equal(fs.statSync(join(d, 'guest-setup.sh')).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(join(d, 'git-wrapper.sh')).mode & 0o777, 0o755); // fix 1b item 30
   const fpub = read(r('home/owner/.ssh/claude-vm-fetch.pub')).split(' ').slice(0, 2).join(' ');
   assert.match(fpub, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/);
   // G51 (fix 1a): SANDBOX_ALLOW_GITHUB is no when the conf leaves it out
@@ -342,6 +358,7 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
   const b = install(['--dry-run']);
   assert.match(b.out, /would run: ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64} \(after copying/);
+  assert.match(b.out, /; it diverts \/usr\/bin\/git to \/usr\/bin\/git\.distrib with dpkg-divert --local and puts the git wrapper at \/usr\/bin\/git and \/usr\/local\/bin\/git\)$/m); // fix 1b item 25
   assert.deepEqual(changes(), []);
   const c = install();
   assert.equal(tail(c.out), 'claude-vm-install: stage 1 done, run verify');
@@ -606,17 +623,32 @@ test('an existing disk is never replaced: no download, no convert; the VM is def
   assert.ok(log().some((l) => l.startsWith('virt-install ')));
 });
 
-test('cloud-init not done stops with the seed kept; a re-run waits again, then ejects and deletes it', () => {
+// Fix 1b item 17: a first boot that ended in error stays in error (cloud-init does not run again on the same
+// instance-id), so the stub keeps its answer across runs; each run prints the whole-line way back.
+test('cloud-init not done stops with the seed kept and the way back printed; a wait cut short is waited again, then the seed goes', () => {
   w(f('ci-out'), '....\nstatus: error\n');
   w(f('ci-rc'), '1');
+  const back = /^ {2}sudo virsh destroy claude-vm\n {2}sudo claude-vm-install --uninstall\n {2}sudo rm -f \/var\/lib\/libvirt\/images\/claude-vm\/disk\.qcow2\n {2}sudo claude-vm-install\n/m;
   let a = install();
   assert.equal(a.code, 1);
   assert.match(a.out, /cloud-init in the VM ended 'status: error' \(exit 1\): the seed stays/);
+  assert.match(a.out, back);
   assert.ok(fs.existsSync(r(`${VD}/seed.iso`)));
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, back);
+  // done with recoverable errors: not done
+  fresh();
   w(f('ci-out'), 'status: done\n');
-  w(f('ci-rc'), '2'); // done with recoverable errors: not done
+  w(f('ci-rc'), '2');
+  assert.match(install().out, back);
+  // the wait cut short while cloud-init still ran: the next run waits again
+  fresh();
+  w(f('ci-out'), 'status: running\n');
+  w(f('ci-rc'), '124');
   assert.equal(install().code, 1);
   fs.rmSync(f('ci-rc'));
+  fs.rmSync(f('ci-out'));
   fs.rmSync(f('log'));
   a = install();
   assert.equal(a.code, 0, a.out);
@@ -638,6 +670,13 @@ test('the VM is stopped when the hook did not load the wall; the slice is checke
   assert.equal(a.code, 1);
   assert.match(a.out, /the libvirt hook did not load the wall when claude-vm started: the VM is stopped/);
   assert.equal(read(f('dom/claude-vm/state')), 'shut off\n');
+  // fix 1b item 18: virt-install itself fails (libvirt refused the hook, e.g. AppArmor): the same message
+  fresh();
+  w(f('vi-fail'));
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the libvirt hook did not load the wall/);
+  assert.match(a.out, /apparmor\.d\/local\/usr\.sbin\.libvirtd/);
   fresh();
   w(f('slice'), 'CPUWeight=100\nIOWeight=25\nMemoryHigh=7516192768\nMemoryMax=7864320000\n');
   a = install();
@@ -654,6 +693,97 @@ test('the VM is stopped when the hook did not load the wall; the slice is checke
   a = installed();
   assert.match(a.out, /the router's public address is unknown \(dig gave ';; connection timed out'\)/);
   assert.ok(!fs.existsSync(r(`${ST}/claude-vm-wan4`)));
+});
+
+// Fix 1b item 17: the seed's instance-id follows its user-data, so a new seed is a new first boot.
+test('the instance-id is a sha of the user-data: two installs with other keys get two ids', () => {
+  installed();
+  const ud1 = read(f('user-data')), md1 = read(f('meta-data'));
+  assert.equal(md1, `instance-id: claude-vm-${sha(ud1).slice(0, 16)}\nlocal-hostname: claude-vm\n`);
+  fresh();
+  installed();
+  const ud2 = read(f('user-data')), md2 = read(f('meta-data'));
+  assert.notEqual(ud1, ud2);
+  assert.equal(md2, `instance-id: claude-vm-${sha(ud2).slice(0, 16)}\nlocal-hostname: claude-vm\n`);
+  assert.notEqual(md1, md2);
+});
+
+// Fix 1b item 18: Ubuntu confines libvirtd; its hook's exec of the wall script needs a local profile line.
+test('install adds the wall script to libvirtd\'s AppArmor local profile once and reloads it; uninstall takes only that line out', () => {
+  const AAL = r('etc/apparmor.d/local/usr.sbin.libvirtd');
+  w(AAL, '# Site-specific additions and overrides for usr.sbin.libvirtd\n/srv/owner-rule r,\n');
+  installed();
+  assert.equal(read(AAL), '# Site-specific additions and overrides for usr.sbin.libvirtd\n/srv/owner-rule r,\n/usr/local/lib/selfhost-box/claude-vm/claude-vm-wall.sh PUx,\n');
+  const L = log();
+  const i = L.findIndex((l) => l === `apparmor_parser -r ${r('etc/apparmor.d/usr.sbin.libvirtd')}`);
+  assert.ok(i >= 0 && i < L.findIndex((l) => l.startsWith('virt-install ')), L.join('\n'));
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  const u = install(['--uninstall']);
+  assert.equal(u.code, 0, u.out);
+  assert.equal(read(AAL), '# Site-specific additions and overrides for usr.sbin.libvirtd\n/srv/owner-rule r,\n');
+  assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/usr.sbin.libvirtd')}`));
+  // no AppArmor profile for libvirtd: nothing written
+  fresh();
+  fs.rmSync(r('etc/apparmor.d'), { recursive: true });
+  installed();
+  assert.ok(!fs.existsSync(r('etc/apparmor.d')));
+  assert.ok(!log().some((l) => l.startsWith('apparmor_parser')));
+});
+
+// Fix 1b item 21: the thin disk may grow to VM_DISK_GB; that plus the push floor must be free first.
+test('install refuses, changing nothing, unless VM_DISK_GB plus PUSH_FREE_FLOOR_GB is free where the disk goes', () => {
+  const s0 = snap();
+  w(f('df'), String(45 * 2 ** 30 - 1));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-vm-install: FAIL: \S+ has 44 GB free; the VM's disk may grow to 40 GB and 5 GB must stay free \(PUSH_FREE_FLOOR_GB\): 45 GB needed/);
+  assert.deepEqual(snap(), s0);
+  assert.deepEqual(changes(), []);
+  w(f('df'), 'unknown');
+  assert.match(install().out, /the free space at \S+ is unknown \(df\)/);
+  w(f('df'), String(45 * 2 ** 30));
+  installed();
+});
+
+// Fix 1b item 23: the host's apt-get must not let needrestart restart the apps, nor fail on a held lock.
+test('apt-get runs with needrestart suspended and a lock timeout; a half-configured package refuses the install', () => {
+  fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
+  let a = install();
+  assert.equal(a.code, 1);
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables NEEDRESTART_SUSPEND=1'), log().join('\n'));
+  fresh();
+  fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
+  w(f('dpkg-audit'), 'The following packages are only half configured:\n libfoo1 a library\n');
+  const s0 = snap();
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /dpkg --audit reports a package half installed or configured \(The following packages are only half configured: libfoo1 a library\): run sudo dpkg --configure -a first/);
+  assert.deepEqual(changes(), []);
+  assert.deepEqual(snap(), s0);
+});
+
+// Fix 1b item 20: the checks stop before the VM and the table go, and the uninstall waits for a running one.
+test('uninstall stops the timers first and waits for a running claude-vm-check before the VM and the table go', () => {
+  installed();
+  fs.rmSync(f('log'));
+  w(f('active'), 'NetworkManager\nclaude-vm-check.service\n');
+  exe(f('on-sleep'), 'echo NetworkManager >"$FAKE/active"');
+  const u = install(['--uninstall']);
+  assert.equal(u.code, 0, u.out);
+  const L = log(), at = (re) => L.findIndex((l) => re.test(l));
+  const t = at(/^systemctl disable --now claude-vm-check\.timer$/), q = at(/^systemctl is-active --quiet claude-vm-check\.service$/);
+  assert.ok(t >= 0 && q > t, L.join('\n'));
+  assert.ok(q < at(/^virsh shutdown claude-vm$/) && q < at(/^nft delete table/), L.join('\n'));
+  // it never stops: nothing more removed
+  installed();
+  fs.rmSync(f('log'));
+  w(f('active'), 'NetworkManager\nclaude-vm-check.service\n');
+  fs.rmSync(f('on-sleep'));
+  const v = install(['--uninstall']);
+  assert.equal(v.code, 1, v.out);
+  assert.match(v.out, /claude-vm-check\.service still runs after 2 minutes: nothing more removed/);
+  assert.ok(!log().some((l) => /virsh (shutdown|undefine)|nft delete/.test(l)));
 });
 
 // --- claude-vm ---
@@ -703,6 +833,45 @@ test('claude-vm sync: git with gc and maintenance off; it fails when main or ori
   const bad = sync(packed);
   assert.notEqual(bad.status, 0, 'a packed refs/heads/main must fail the sync');
   assert.equal(bad.stdout, '');
+  // fix 1b item 28: main adds .claude/settings.json, which the VM holds as an untracked {} stand-in: exit 3,
+  // the file named, nothing merged
+  const sb = join(T, 'standin');
+  g(T, 'clone', '-q', origin, sb);
+  w(join(sb, '.claude/settings.json'), '{}\n');
+  w(join(seed, '.claude/settings.json'), '{"permissions":{}}\n');
+  g(seed, 'add', '.claude/settings.json');
+  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'three');
+  g(seed, 'push', '-q', origin, 'main');
+  const head = g(sb, 'rev-parse', 'HEAD');
+  const st = sync(sb);
+  assert.equal(st.status, 3, st.stderr);
+  assert.equal(st.stdout, 'standin .claude/settings.json\n');
+  assert.equal(g(sb, 'rev-parse', 'HEAD'), head);
+  assert.equal(read(join(sb, '.claude/settings.json')), '{}\n');
+  // the host's line
+  w(f('ssh-out'), 'standin .claude/settings.json\n');
+  w(f('ssh-rc'), '3\n');
+  const h = cli(['sync', 'saku']);
+  assert.equal(h.code, 1);
+  assert.match(h.out, /^claude-vm: FAIL: sync saku: main adds \.claude\/settings\.json, which the VM holds as an untracked \{\} stand-in: nothing merged/m);
+  fs.rmSync(f('ssh-rc'));
+});
+
+// Fix 1b item 29: the inode-mismatch recovery without editing the VM's gitdirs list by hand.
+test('claude-vm forget-gitdir: root only, a repo name only, the VM\'s answer shown cleaned', () => {
+  installed();
+  fs.rmSync(f('log'));
+  w(f('ssh-out'), 'vm-verify-ops: removed 2\tgit\t/home/claude/code/saku/.git\x1b[1m\nvm-verify-ops: OK: 1 line of saku forgotten\n');
+  assert.match(cli(['forget-gitdir', 'saku']).out, /run with sudo/);
+  assert.equal(sshLog().length, 0);
+  const a = cli(['forget-gitdir', 'saku'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.match(sshLog()[0], / -o BatchMode=yes vmadmin@192\.168\.123\.10 sudo \/usr\/local\/sbin\/vm-verify-ops forget-gitdir saku$/);
+  assert.equal(a.out, 'vm-verify-ops: removed 2\tgit\t/home/claude/code/saku/.git?[1m\nvm-verify-ops: OK: 1 line of saku forgotten\n');
+  for (const bad of ['../etc', '-x', 'a b', '']) assert.notEqual(cli(['forget-gitdir', bad], root).code, 0, bad);
+  w(f('ssh-out'), 'vm-verify-ops: FAIL: \'nope\' is not in repos.conf\n');
+  w(f('ssh-rc'), '1\n');
+  assert.equal(cli(['forget-gitdir', 'nope'], root).code, 1);
 });
 
 test('claude-vm: commands as claude run with an empty environment and no login shell; git with hooks off', () => {
@@ -853,7 +1022,12 @@ const VMSSH = `echo "ssh $*" >>"$FAKE/log"
 c="\${*: -1}"
 case "$c" in
   *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
-  *vm-wall-check*) case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
+  *vm-wall-check*)
+    # $FAKE/kill-at-<n>: the n-th wall check kills verify (fix 1b item 9), as a Ctrl-C or a lost ssh would
+    n=$(($(cat "$FAKE/wall-checks" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/wall-checks"
+    [ ! -f "$FAKE/kill-at-$n" ] || kill -TERM "$PPID"
+    case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
+  "sudo nft list table inet claude_guest_wall >/dev/null") [ ! -f "$FAKE/no-guest-wall" ] ;;
   *"/usr/local/sbin/vm-verify "*) cat "$FAKE/vm-verify-out"; exit "$(cat "$FAKE/vm-verify-rc" 2>/dev/null || echo 0)" ;;
   # verify's steps 5 and 6 (C7): $FAKE/<op>-fail makes that op fail; after the reboot $FAKE/units-fail-rebooted does
   *"/usr/local/sbin/vm-verify-ops push-make "*) [ ! -f "$FAKE/push-make-fail" ] || { echo "vm-verify-ops: FAIL: x has 10 MB free"; exit 1; }; echo "vm-verify-ops: OK: 5 branches" ;;
@@ -912,10 +1086,12 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
   const steps = [/^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
-    /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
+    /^ssh .* sudo nft list table inet claude_guest_wall >\/dev\/null$/, /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
     /^ssh .* sudo nft delete table inet claude_guest_wall$/, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft && sudo nft list table inet claude_guest_wall >\/dev\/null$/,
-    /^nft delete table inet claude_vm_wall$/, /^ssh .*vm-wall-check .* 3100 --private-only$/, /^nft -f -$/, /^systemctl restart libvirtd$/,
+    /^nft delete table inet claude_vm_wall$/, /^ssh .*vm-wall-check .* 3100 --private-only$/, /^nft -f -$/,
+    // fix 1b item 10: the table deleted, libvirtd restarted, its hook loads it again
+    /^nft delete table inet claude_vm_wall$/, /^systemctl restart libvirtd$/, /^nft -f -$/,
     /^nft delete table inet claude_vm_wall$/, /^check reload$/, /^nft -f -$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify login [0-9a-f]{32}$/,
     // step 5: branches in the first repo's clone, 100 MB over PUSH_MAX_MB; box-push as the owner; removed; a bundle
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-make selfhost-blueprint [0-9a-f]{8} 300$/,
@@ -967,6 +1143,10 @@ test('claude-vm verify: any failure ends staged, with no stamp and no unit enabl
     [() => w(f('vm-verify-out'), 'vm-verify: PASS (16 of 17)\n'), "the VM's attack checks gave no verdict (vm-verify: PASS (16 of 17))", true],
     // claude-vm-check does not run: verify loads the table itself, the VM stays up
     [() => w(f('check-off')), 'walls, restored by claude-vm-check', false],
+    // fix 1b item 10: libvirtd restarts without running the hook: the table stays deleted until verify loads it
+    [() => w(f('restart-no-hook')), 'walls, after a libvirtd restart', false],
+    // fix 1b item 9: the guest wall is not loaded in the VM
+    [() => w(f('no-guest-wall')), 'walls, both', false],
   ];
   for (const [arrange, first, ran] of cases) {
     fresh();
@@ -1003,6 +1183,36 @@ test('claude-vm verify: any failure ends staged, with no stamp and no unit enabl
   w(f('dom/claude-vm/state'), 'shut off\n');
   assert.match(cli(['verify'], root).out, /claude-vm is not running/);
   assert.equal(cli(['verify', 'x'], root).code, 2);
+});
+
+// Fix 1b item 9: whatever stops verify, its exit puts back what it took down: the guest wall, the host table and
+// the pause that keeps claude-vm-check off it.
+test('claude-vm verify killed with a wall down: its exit loads the guest wall and the host table again and removes the pause', () => {
+  for (const [n, what] of [[2, 'walls, host only'], [3, 'walls, guest only']]) {
+    fresh();
+    verifyReady();
+    w(f(`kill-at-${n}`));
+    const a = cli(['verify'], root);
+    assert.notEqual(a.code, 0, `${what}\n${a.out}`); // 143, or the signal itself
+    const L = log();
+    const k = L.findLastIndex((l) => /vm-wall-check/.test(l));
+    assert.ok(L.slice(k + 1).some((l) => /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft$/.test(l)), `${what}\n${L.join('\n')}`);
+    assert.ok(fs.existsSync(f('nft-table')), what);
+    assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-check.pause')), what);
+    assert.ok(!fs.existsSync(PASSF()), what);
+  }
+});
+
+// Fix 1b item 13: the VM's text reaches the owner's terminal with no escape sequence (OSC 52 sets the clipboard).
+test('claude-vm verify: the VM\'s lines are shown with every control byte replaced', () => {
+  verifyReady();
+  w(f('vm-verify-out'), 'verify: settings current: ok\x1b]52;c;aGVsbG8=\x07\nvm-verify: FAIL settings\x1b[2J\n');
+  w(f('vm-verify-rc'), '1');
+  const a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!a.out.includes('\x1b') && !a.out.includes('\x07'), JSON.stringify(a.out));
+  assert.match(a.out, /^verify: settings current: ok\?\]52;c;aGVsbG8=\?$/m);
+  assert.equal(tail(a.out), 'verify: FAIL settings?[2J');
 });
 
 test('claude-vm enable: refuses a stamp over an hour old, from the future, of other repos or another VM state', () => {
@@ -1064,7 +1274,9 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     // branches made are removed whatever failed after (the clean is tried even when push-make failed half way)
     assert.equal(L.some((l) => / push-clean selfhost-blueprint [0-9a-f]{8}$/.test(l)), true, first);
     assert.equal(L.some((l) => / sudo systemctl enable --now /.test(l)), started, first);
-    if (started) assert.match(L.filter((l) => l.startsWith('ssh ')).at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/, first);
+    // the last systemctl in the VM is the disable (on the way out the guest wall is loaded again: fix 1b item 9)
+    if (started) assert.match(L.filter((l) => /^ssh .* sudo systemctl /.test(l)).at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/, first);
+    assert.match(L.filter((l) => l.startsWith('ssh ')).at(-1), / sudo nft -f \/etc\/claude-vm\/guest-wall\.nft$/, first);
     assert.ok(!L.some((l) => /virsh .*destroy/.test(l)), first);
   }
 });
@@ -1152,8 +1364,12 @@ test('claude-vm loadtest: a slower page, a slice OOM kill or a failed run is not
   assert.ok(!sshLog().length);
 });
 
-test('claude-vm apply-loadtest: a result from the last day into the conf (the old kept), the install run again, the running units restarted', () => {
+// Fix 1b item 11: a guest setup that changed leaves the units on a print verify never saw: they are stopped and
+// disabled, the enable mark and the verify pass removed, so a new verify and enable are needed.
+test('claude-vm apply-loadtest: a result from the last day into the conf (the old kept), the install run again, the units disabled until verify', () => {
   installed();
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  w(r(`${ST}/claude-vm-verify.pass`), 'time=1 mode=login print=x repos=x\n');
   exe(join(BIN, 'stat'), `[ "$1 $2" = "-c %U" ] && { cat "$FAKE/owner" 2>/dev/null || echo owner; exit; }; exec ${which('stat')} "$@"`);
   const conf = r('etc/selfhost-box/claude-vm.conf'), old = read(conf);
   const now = () => Math.floor(Date.now() / 1000);
@@ -1163,17 +1379,25 @@ test('claude-vm apply-loadtest: a result from the last day into the conf (the ol
   const a = cli(['apply-loadtest'], root);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /QRUN_SLOTS 2 to 3, RC_CAPACITY 2 to 4 \(the old file: \S+claude-vm\.conf\.prev\)/);
-  assert.equal(tail(a.out), 'qrun slots 3, capacity 4, 2 units restarted');
+  assert.equal(tail(a.out), 'qrun slots 3, capacity 4: the guest setup changed, so its session units are stopped and disabled: run sudo claude-vm verify, then sudo claude-vm enable');
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-enabled`)) && !fs.existsSync(r(`${ST}/claude-vm-verify.pass`)));
+  assert.ok(!sshLog().some((l) => /try-restart|systemctl (enable|start|restart)/.test(l)), sshLog().join('\n'));
   assert.equal(read(conf), old.replace('QRUN_SLOTS=2', 'QRUN_SLOTS=3').replace('RC_CAPACITY=2', 'RC_CAPACITY=4'));
   assert.equal(read(`${conf}.prev`), old);
   assert.equal(fs.statSync(conf).mode & 0o777, 0o644);
   const env = read(join(guestTar(), 'setup.env'));
   assert.match(env, /^QRUN_SLOTS=3$/m);
   assert.match(env, /^RC_CAPACITY=4$/m);
-  assert.match(sshLog().at(-1), / sudo systemctl try-restart claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service$/);
-  // the same values again: the conf and its .prev untouched, the install still run
+  assert.match(sshLog().at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/);
+  // the same values again: the conf and its .prev untouched, the install still run; the VM unchanged, the units run on
   fs.rmSync(`${conf}.prev`);
-  assert.equal(cli(['apply-loadtest'], root).code, 0);
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  fs.rmSync(f('log'));
+  const b = cli(['apply-loadtest'], root);
+  assert.equal(b.code, 0, b.out);
+  assert.equal(tail(b.out), 'qrun slots 3, capacity 4: the guest setup did not change, its session units run on');
+  assert.ok(fs.existsSync(r(`${ST}/claude-vm-enabled`)));
+  assert.ok(!sshLog().some((l) => /systemctl/.test(l)));
   assert.ok(!fs.existsSync(`${conf}.prev`));
   // refusals: nothing written, nothing restarted
   const cases = [

@@ -54,5 +54,4 @@ hgit() {
 # free_bytes <dir>: bytes free on its filesystem, or nothing (unknown).
 free_bytes() { local b; b="$(df -B1 --output=avail "$1" 2>/dev/null | tail -1 | tr -d ' ')" || b=""; [[ "$b" =~ ^[0-9]+$ ]] && echo "$b"; }
 mb() { echo "$((($1 + (1 << 20) - 1) >> 20)) MB"; }
-# Text from the VM shown on the owner's terminal: printable ASCII, tabs and newlines only (no escapes).
-clean() { LC_ALL=C tr -c '\11\12\40-\176' '?'; }
+# clean (text from the VM for the owner's terminal) is in claude-vm-common.sh (fix 1b item 13).

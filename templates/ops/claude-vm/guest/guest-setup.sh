@@ -2,6 +2,8 @@
 # Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
 # this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
 # host's conf; QRUN_SLOTS, qrun's slots; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
+# `guest-setup.sh --remove-git-wrapper` (install.sh --uninstall) takes the git wrapper out of /usr/bin and
+# /usr/local/bin and then the diversion, so the package's git is /usr/bin/git again (fix 1b item 25).
 # Steps, each looking first: checks on claude; tools as claude (nvm Node, Claude Code), root copies of node
 # and pnpm; bwrap probe; root files (hooks, CLAUDE.md, units never enabled here, repos.conf, commands);
 # claude's home files root-owned; public clones; deploy keys and submodule addresses; trust; the settings.
@@ -15,7 +17,18 @@ NVM_TAG=v0.41.0 NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
 # GitHub's ssh host key (https://api.github.com/meta, checked 2026-12-03): no first-use trust.
 GH_HOSTKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 SHA=""
-[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256>" >&2; exit 2; }
+if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
+  [ "$(id -u)" = 0 ] || fail "run as root"
+  for p in "$R/usr/bin/git" "$R/usr/local/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
+  if [ "$(dpkg-divert --truename /usr/bin/git)" = /usr/bin/git.distrib ]; then
+    [ ! -e "$R/usr/bin/git" ] && [ ! -L "$R/usr/bin/git" ] || fail "/usr/bin/git is not the git wrapper: the diversion stays (dpkg-divert --list /usr/bin/git)"
+    dpkg-divert --quiet --local --rename --remove /usr/bin/git || fail "dpkg-divert did not remove the diversion of /usr/bin/git"
+  fi
+  rm -f "$STAMP"
+  echo "$NAME: OK: the git wrapper and its diversion removed; /usr/bin/git is the package's"
+  exit 0
+fi
+[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256> | --remove-git-wrapper" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
@@ -32,6 +45,27 @@ done <"$GLIB/setup.env"
 read -ra RCR <<<"$RC_REPOS"
 [ "${#RCR[@]}" -gt 0 ] || fail "setup.env: RC_REPOS is empty"
 [[ "$FETCH_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: FETCH_PUBKEY is not an ssh-ed25519 key"
+
+# A setup that changes (another stamp) is one verify never saw (fix 1b item 11): its session units stop and
+# are disabled first; `claude-vm verify`, then `claude-vm enable`, start them again. The old stamp goes too,
+# so a run cut short here does the same next time.
+old="$(cat "$STAMP" 2>/dev/null)" || old=""
+if [ -n "$old" ] && [ "$old" != "$SHA" ]; then
+  units=()
+  for r in "${RCR[@]}"; do
+    for t in claude-rc@ claude-tmux@; do [ ! -e "$R/etc/systemd/system/$t.service" ] || units+=("$t$r.service"); done
+  done
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+    [ -e "$x" ] || [ -L "$x" ] || continue
+    printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
+  done
+  if [ "${#units[@]}" -gt 0 ]; then
+    systemctl disable --now --quiet "${units[@]}" || fail "could not stop and disable ${units[*]}: the old setup stays"
+  fi
+  rm -f "$STAMP"
+  CHANGED=1
+  echo "$NAME: the setup changed: its session units are stopped and disabled until claude-vm verify, then claude-vm enable"
+fi
 
 # --- claude: a plain user. No sudo, no other group, no credential store for git. ---
 id claude >/dev/null 2>&1 || fail "no user claude (cloud-init did not finish?)"
@@ -110,7 +144,17 @@ fi
 # --- root's files ---
 put "$GLIB/hook-dispatch.sh" "$CC/hooks/dispatch" 755
 # Claude Code's git, first in the units' PATH (fix 1a item 1); its list is written below, after the clones.
+# Also at /usr/bin/git and /usr/local/bin/git (fix 1b item 25): the package's git diverted to
+# /usr/bin/git.distrib (an upgrade of git writes there, never over the wrapper), which the wrapper and
+# root's scripts run.
 put "$GLIB/git-wrapper.sh" "$OPT/bin/git" 755
+if [ "$(dpkg-divert --truename /usr/bin/git)" != /usr/bin/git.distrib ]; then
+  CHANGED=1
+  dpkg-divert --quiet --local --rename --divert /usr/bin/git.distrib --add /usr/bin/git || fail "dpkg-divert could not divert /usr/bin/git"
+fi
+put "$GLIB/git-wrapper.sh" "$R/usr/bin/git" 755
+put "$GLIB/git-wrapper.sh" "$R/usr/local/bin/git" 755
+realgit
 for d in "$GLIB"/hooks/*/; do
   for s in "$d"*; do [ ! -f "$s" ] || put "$s" "$CC/hooks/$(basename "$d")/$(basename "$s")" 644; done
 done

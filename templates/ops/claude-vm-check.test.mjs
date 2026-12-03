@@ -70,6 +70,7 @@ esac`,
 case "$1" in
   status) cat "$FAKE/status" 2>/dev/null; exit "$(cat "$FAKE/status-rc" 2>/dev/null || echo 0)" ;;
   wall-check) echo "wall-check: PASS"; exit "$(cat "$FAKE/wc-rc" 2>/dev/null || echo 0)" ;;
+  guest-wall) [ ! -f "$FAKE/gw-fail" ] || { echo "claude-vm: FAIL: the guest wall (table inet claude_guest_wall) is not loaded in claude-vm"; exit 1; }; echo "guest wall: loaded" ;;
 esac`,
 };
 
@@ -422,6 +423,54 @@ test("claude-vm-check: verify's pause leaves the wall to verify for 5 min at mos
   assert.ok(log().includes('claude-vm-wall load'));
 });
 
+// Fix 1b item 15: verify's 90 s drill reloads the wall through this check; under its own key it does not use
+// up the day's real alert.
+test("claude-vm-check: a reload during verify's drill alerts under its own key; a real reload after it still alerts", () => {
+  const D = r(`${RN}/claude-vm-check.drill`);
+  w(D, `${now()}\n`);
+  fileTime(D, now() - 30);
+  w(f('wall-bad'));
+  check();
+  assert.ok(log().includes('claude-vm-wall load'));
+  assert.equal(sent().split('\n').filter(Boolean).length, 1);
+  // the drill is over (its mark over 120 s old): a real reload the same day alerts
+  fileTime(D, now() - 121);
+  tick(60);
+  w(f('wall-bad'));
+  check();
+  assert.equal(sent().split('\n').filter(Boolean).length, 2, sent());
+  assert.match(sent().split('\n').filter(Boolean)[1], /^claude-vm-check: the host wall was not as loaded/);
+});
+
+// Fix 1b item 9: an interrupted verify, or anything else, can leave the VM without its own wall.
+test('claude-vm-check hourly: the guest wall is listed in the VM while it runs; missing alerts', () => {
+  check();
+  assert.ok(log().includes('claude-vm guest-wall'));
+  assert.equal(sent(), '');
+  w(f('gw-fail'));
+  tick(3600);
+  check();
+  assert.match(sent(), /the VM's own wall is not loaded \(claude-vm: FAIL: the guest wall \(table inet claude_guest_wall\) is not loaded in claude-vm\)/);
+  fs.rmSync(f('log'));
+  w(f('vmstate'), 'shut off\n');
+  tick(3600);
+  check();
+  assert.ok(!log().includes('claude-vm guest-wall'));
+});
+
+// Fix 1b item 19: VM_HC_URL sends the VM's alerts to a check of their own.
+test('claude-vm-check: with VM_HC_URL its alerts go there, not to the box\'s check', () => {
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  w(f('wall-bad'));
+  check();
+  assert.match(sent(), /the host wall was not as loaded/);
+  assert.ok(log().some((l) => /^curl .*https:\/\/hc\.example\/ping\/vm\/fail$/.test(l)), log().join('\n'));
+  assert.ok(!log().some((l) => /ping\/x/.test(l)));
+  conf('VM_HC_URL', 'http://hc.example/x');
+  tick(60);
+  assert.notEqual(check().code, 0);
+});
+
 test("claude-vm-check: the router's new public address goes to the wall, checked every 10 min; unknown for an hour alerts and keeps the last", () => {
   check();
   assert.equal(log().filter((l) => l.startsWith('dig ')).length, 1);
@@ -700,7 +749,8 @@ test('backups-check: fresh, whole, private copies pass and stamp the run; an emp
     [() => backup('tora', 0, { body: '' }), /tora: tora-2026-12-04\.db\.gz is empty/],
     [() => backup('saku', 0, { body: gzipSync('x').subarray(0, 12) }), /saku: saku-2026-12-04\.db\.gz fails gzip -t/],
     [() => { for (let d = -3; d <= 0; d++) fs.rmSync(backup('saku', d)); }, /saku: the newest copy is dated 2026-11-30 \(over 3 days before today\)/],
-    [() => fs.chmodSync(r(`${HOME}/tora/backups`), 0o755), /tora: others can list \S+ \(mode 755\)/],
+    // fix 1b item 22: with every folder above it open to others, the alert names the command
+    [() => fs.chmodSync(r(`${HOME}/tora/backups`), 0o755), /tora: others can list \S+ \(mode 755\): run chmod 700 \/home\/owner\/\.local\/share\/tora\/backups$/m],
     [() => { fs.chmodSync(r(`${HOME}/tora/backups`), 0o711); fs.chmodSync(backup('tora', -5), 0o644); }, /others can read the copies in \S+ \(folder mode 711, tora-2026-11-29\.db\.gz readable\)/],
     [() => fs.rmSync(r(`${HOME}/saku/backups`), { recursive: true }), /saku: \S+saku\/backups is missing/],
     [() => { for (const n of fs.readdirSync(r(`${HOME}/saku/backups`))) fs.rmSync(r(`${HOME}/saku/backups/${n}`)); }, /saku: no saku-<date>\.db\.gz in \S+/],
@@ -725,6 +775,16 @@ test('backups-check: fresh, whole, private copies pass and stamp the run; an emp
   a = backups();
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /tora: newest 2026-12-04, 33 copies/);
+  // fix 1b item 22: a 755 folder under a parent others cannot pass (750) is private
+  fresh();
+  backupsReady();
+  fs.chmodSync(r(`${HOME}/tora/backups`), 0o755);
+  fs.chmodSync(backup('tora', -5), 0o644);
+  fs.chmodSync(r(`${HOME}/tora`), 0o750);
+  a = backups();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(sent(), '');
+  fs.chmodSync(r(`${HOME}/tora`), 0o755);
 });
 
 test('backups-check: a copy dated within 30 days that the last run saw is gone: an alert; an older one going is the apps own pruning', () => {
