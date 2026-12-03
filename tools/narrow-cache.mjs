@@ -13,7 +13,6 @@
 //   npm_config_cache        claude-session/npm (npm, npx)
 //   pnpm_config_cache_dir   claude-session/pnpm-cache (pnpm metadata, pnpm dlx)
 //   pnpm_config_store_dir   claude-session/pnpm-store (the pnpm store)
-//   npm_config_devdir       claude-session/node-gyp (node-gyp's headers)
 //   PLAYWRIGHT_BROWSERS_PATH ~/.cache/ms-playwright, the owner's browsers, read-only (never writable)
 // pnpm 11 and up read `pnpm_config_*`, not `npm_config_*` (pnpm 12.10.1 checked 2026-12-04: it
 // ignores npm_config_store_dir), hence the two pnpm names.
@@ -44,7 +43,6 @@ export const sessionEnv = (home) => ({
   npm_config_cache: `${home}/.cache/claude-session/npm`,
   pnpm_config_cache_dir: `${home}/.cache/claude-session/pnpm-cache`,
   pnpm_config_store_dir: `${home}/.cache/claude-session/pnpm-store`,
-  npm_config_devdir: `${home}/.cache/claude-session/node-gyp`,
   PLAYWRIGHT_BROWSERS_PATH: `${home}/.cache/ms-playwright`,
 });
 

@@ -139,8 +139,8 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   and the documentation sites the project's providers publish. Nothing else by default.
 - Writes beyond the project: two folders only sessions use, `~/.cache/claude-session` and
   `~/.cache/claude-go` (W86). The settings `env` points the tools' caches into the first
-  (`XDG_CACHE_HOME`, npm's cache, pnpm's cache and store, node-gyp's headers; absolute paths, since
-  `env` expands no `~`), and `PLAYWRIGHT_BROWSERS_PATH` at the owner's browsers in
+  (`XDG_CACHE_HOME`, which also holds node-gyp's headers, npm's cache, pnpm's cache and store;
+  absolute paths, since `env` expands no `~`), and `PLAYWRIGHT_BROWSERS_PATH` at the owner's browsers in
   `~/.cache/ms-playwright`, read-only. `~/.cache`, `~/.npm` and `~/.local/share/pnpm` stay
   read-only: they hold code the owner runs outside the sandbox (browsers, corepack's pnpm, npx and
   dlx installs, the pnpm store every `node_modules` links to, the owner's Go build cache). A tool

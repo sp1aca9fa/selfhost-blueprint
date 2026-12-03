@@ -18,7 +18,6 @@ test('the roots are the two session-only folders; the browsers stay off the list
     npm_config_cache: '/home/u/.cache/claude-session/npm',
     pnpm_config_cache_dir: '/home/u/.cache/claude-session/pnpm-cache',
     pnpm_config_store_dir: '/home/u/.cache/claude-session/pnpm-store',
-    npm_config_devdir: '/home/u/.cache/claude-session/node-gyp',
     PLAYWRIGHT_BROWSERS_PATH: '/home/u/.cache/ms-playwright',
   });
 });

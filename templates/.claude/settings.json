@@ -4,7 +4,6 @@
     "npm_config_cache": "/home/<user>/.cache/claude-session/npm",
     "pnpm_config_cache_dir": "/home/<user>/.cache/claude-session/pnpm-cache",
     "pnpm_config_store_dir": "/home/<user>/.cache/claude-session/pnpm-store",
-    "npm_config_devdir": "/home/<user>/.cache/claude-session/node-gyp",
     "PLAYWRIGHT_BROWSERS_PATH": "/home/<user>/.cache/ms-playwright"
   },
   "permissions": {
