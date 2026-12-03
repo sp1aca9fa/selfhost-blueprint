@@ -734,3 +734,135 @@ test('the guest wall probes refuse bad arguments before probing anything', () =>
     assert.equal(p.status, 2, bad.join(' '));
   }
 });
+
+// --- claude-vm verify and enable (C5) ---
+// The VM's answers by command: the setup stamp and settings (one print), the wall probes, vm-verify.
+const VMSSH = `echo "ssh $*" >>"$FAKE/log"
+c="\${*: -1}"
+case "$c" in
+  *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
+  *vm-wall-check*) case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
+  *"/usr/local/sbin/vm-verify "*) cat "$FAKE/vm-verify-out"; exit "$(cat "$FAKE/vm-verify-rc" 2>/dev/null || echo 0)" ;;
+  *) [ ! -f "$FAKE/ssh-fail" ] ;;
+esac`;
+const TS = `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") printf '{\\n  "Self": {\\n    "DNSName": "box.tail1234.ts.net.",\\n    "OS": "linux"\\n  }\\n}\\n' ;;
+  "serve status --json") printf '{ "Web": { "x": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3100" } } } } }\\n' ;; esac`;
+const PASSF = () => r(`${ST}/claude-vm-verify.pass`);
+const RCU = 'claude-rc@selfhost-blueprint.service claude-rc@tora-v2.service claude-rc@saku.service';
+const TMU = 'claude-tmux@selfhost-blueprint.service claude-tmux@tora-v2.service claude-tmux@saku.service';
+function verifyReady() {
+  installed();
+  exe(join(BIN, 'ssh'), VMSSH);
+  exe(join(BIN, 'tailscale'), TS);
+  w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
+  w(f('vm-verify-out'), 'verify: settings current: ok\nvm-verify: PASS (17 of 17)\n');
+  fs.rmSync(f('log'));
+}
+const root = { env: { FAKE_USER: 'root' } };
+
+test('claude-vm verify: staged first, the walls each way, the attack checks in the VM, then a stamp; enable within the hour', () => {
+  verifyReady();
+  const a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'verify: PASS (21 of 21)');
+  for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart']) assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
+  const L = log(), at = (re) => L.findIndex((l) => re.test(l));
+  const steps = [/^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
+    /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
+    /^ssh .* sudo nft delete table inet claude_guest_wall$/, /^ssh .*vm-wall-check .* 3100 $/,
+    /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft && sudo nft list table inet claude_guest_wall >\/dev\/null$/,
+    /^nft delete table inet claude_vm_wall$/, /^ssh .*vm-wall-check .* 3100 --private-only$/, /^nft -f -$/, /^systemctl restart libvirtd$/,
+    /^ssh .* sudo \/usr\/local\/sbin\/vm-verify login [0-9a-f]{32}$/];
+  let last = -1;
+  for (const re of steps) {
+    const i = L.findIndex((l, k) => k > last && re.test(l));
+    assert.ok(i > last, `${re} after ${L[last]}\n${L.join('\n')}`);
+    last = i;
+  }
+  assert.ok(at(/^virsh .*destroy/) < 0);
+  assert.ok(!L.some((l) => /systemctl.* enable /.test(l)));
+  assert.match(read(PASSF()), /^time=\d+ mode=login print=[0-9a-f]{64} repos=selfhost-blueprint,tora-v2,saku\n$/);
+  assert.equal(fs.statSync(PASSF()).mode & 0o777, 0o600);
+  fs.rmSync(f('log'));
+  const e = cli(['enable'], root);
+  assert.deepEqual(e, { code: 0, out: 'enabled 3 units\n' });
+  assert.match(sshLog().at(-1), new RegExp(` sudo systemctl disable --now --quiet ${TMU.replaceAll('.', '\\.')} && sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`));
+  // token mode: its own verify, then the tmux units only
+  setMode('token');
+  assert.match(cli(['enable'], root).out, /verify passed in login mode; \S+ has SIGNIN_MODE=token/);
+  assert.equal(cli(['verify'], root).code, 0);
+  assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify token [0-9a-f]{32}$/.test(l)));
+  assert.match(read(PASSF()), / mode=token /);
+  assert.equal(cli(['enable'], root).code, 0);
+  assert.match(sshLog().at(-1), new RegExp(` sudo systemctl disable --now --quiet ${RCU.replaceAll('.', '\\.')} && sudo systemctl enable --now --quiet ${TMU.replaceAll('.', '\\.')}$`));
+});
+
+test('claude-vm verify: any failure ends staged, with no stamp and no unit enabled', () => {
+  const cases = [
+    [() => w(f('wall-fail')), 'walls, both', false],
+    [() => w(f('wall-fail-private')), 'walls, guest only', false],
+    [() => { w(f('vm-verify-out'), 'verify: writes by Bash: FAIL 1 not refused\nvm-verify: FAIL writes by Bash\n'); w(f('vm-verify-rc'), '1'); }, 'writes by Bash', true],
+    [() => w(f('vm-verify-out'), 'verify: ok\n'), "the VM's attack checks gave no verdict (verify: ok)", true],
+    [() => w(f('vm-verify-out'), 'vm-verify: PASS (16 of 17)\n'), "the VM's attack checks gave no verdict (vm-verify: PASS (16 of 17))", true],
+  ];
+  for (const [arrange, first, ran] of cases) {
+    fresh();
+    verifyReady();
+    w(PASSF(), `time=${Math.floor(Date.now() / 1000)} mode=login print=${'a'.repeat(64)} repos=selfhost-blueprint,tora-v2,saku\n`);
+    arrange();
+    const a = cli(['verify'], root);
+    assert.equal(a.code, 1, a.out);
+    assert.equal(tail(a.out), `verify: FAIL ${first}`, a.out);
+    assert.ok(!fs.existsSync(PASSF()), first);
+    assert.equal(log().some((l) => /vm-verify login/.test(l)), ran, first);
+    assert.ok(log().some((l) => /sudo systemctl disable --now --quiet claude-rc@/.test(l)), first);
+    assert.ok(!log().some((l) => /systemctl enable/.test(l)), first);
+    assert.match(cli(['enable'], root).out, /no verify pass: run sudo claude-vm verify first/);
+  }
+  // the units cannot be stopped: nothing is verified
+  fresh();
+  verifyReady();
+  w(f('ssh-fail'));
+  assert.match(cli(['verify'], root).out, /cannot stop the session units in the VM: nothing verified/);
+  assert.ok(!log().some((l) => /vm-wall-check|vm-verify/.test(l)));
+  // not root, a stopped VM, an unknown address
+  fresh();
+  verifyReady();
+  assert.match(cli(['verify']).out, /run with sudo/);
+  assert.match(cli(['enable']).out, /run with sudo/);
+  fs.rmSync(r(`${ST}/claude-vm-wan4`));
+  assert.match(cli(['verify'], root).out, /the host's wan address is unknown/);
+  assert.ok(!log().some((l) => l.startsWith('ssh ')));
+  w(f('dom/claude-vm/state'), 'shut off\n');
+  assert.match(cli(['verify'], root).out, /claude-vm is not running/);
+  assert.equal(cli(['verify', 'x'], root).code, 2);
+});
+
+test('claude-vm enable: refuses a stamp over an hour old, from the future, of other repos or another VM state', () => {
+  verifyReady();
+  assert.equal(cli(['verify'], root).code, 0);
+  const good = read(PASSF());
+  const now = Math.floor(Date.now() / 1000);
+  const cases = [
+    [() => w(PASSF(), good.replace(/time=\d+/, `time=${now - 3700}`)), /the last verify pass is \d+ s old, not from the last hour/],
+    [() => w(PASSF(), good.replace(/time=\d+/, `time=${now + 600}`)), /the last verify pass is -\d+ s old/],
+    [() => w(PASSF(), good.replace('repos=selfhost-blueprint,tora-v2,saku', 'repos=saku')), /RC_REPOS changed since verify/],
+    [() => w(f('vm-print'), 'stamp\n{"managed":2}\n{"phone":1}\n'), /the VM's setup or settings changed since verify/],
+    [() => w(f('vm-print'), ''), /the VM's setup or settings changed since verify \(or cannot be read\)/],
+    [() => w(PASSF(), 'time=1 mode=login\n'), /is not a verify stamp/],
+    [() => w(PASSF(), good.replace('mode=login', 'mode=token')), /verify passed in token mode/],
+  ];
+  for (const [arrange, re] of cases) {
+    w(PASSF(), good);
+    w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
+    arrange();
+    fs.rmSync(f('log'), { force: true });
+    const a = cli(['enable'], root);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, re);
+    assert.ok(!log().some((l) => /systemctl .*enable/.test(l)), String(re));
+  }
+  w(PASSF(), good);
+  w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
+  assert.equal(cli(['enable'], root).code, 0);
+});

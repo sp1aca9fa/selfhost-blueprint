@@ -164,6 +164,10 @@ trust_why() {
     .gitmodules | .gitattributes | .lfsconfig | .mcp.json | claude.md | claude.local.md | agents.md | codeowners | .npmrc | .pnpmfile.cjs | \
       .yarnrc | .yarnrc.yml | .envrc | mise.toml | .mise.toml | .pre-commit-config.yaml | lefthook.yml | lefthook.yaml | .lefthook.yml | \
       .lefthook.yaml | lefthook-local.yml | *settings*.json | *.code-workspace) echo "a trust file"; return ;;
+    # A dependency change runs install scripts as the owner at the box's next self-update (main session's
+    # call after C4): it lands from the PC.
+    package.json | pnpm-lock.yaml | package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-workspace.yaml | .nvmrc | .node-version)
+      echo "a dependency file"; return ;;
   esac
 }
 # changes <diff-tree args>: each changed path as "<path><TAB><why, or ->": a trust path, a submodule

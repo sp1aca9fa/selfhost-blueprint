@@ -6,6 +6,7 @@
 #   status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key
 #   login mode: signin | signout | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
+#   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units
 set -euo pipefail
 NAME=claude-vm
 SRC="$(dirname "$(readlink -f "$0")")"
@@ -15,6 +16,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
+  echo "       with sudo: verify | enable" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -39,6 +41,37 @@ PHONE=/etc/claude-code/phone-settings.json
 repo_arg() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]] || fail "'${1:-}' is not a repo name"; }
 mode() { [ "$SIGNIN_MODE" = "$1" ] || fail "this command is for SIGNIN_MODE=$1; $VMCONF has $SIGNIN_MODE"; }
 args() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || usage; }
+domstate() { virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1; }
+
+# wall_args: what only the host knows for the VM's wall probes (guest/vm-wall-check.sh), in WARGS; an
+# unknown value stops before anything runs.
+wall_args() {
+  local rt lan gw wan ts tsj tn ports v
+  rt="$(ip -4 route get 1.1.1.1)" || fail "cannot read the host's route out (ip)"
+  lan="$(sed -nE 's/.* src ([0-9.]+).*/\1/p' <<<"$rt")" gw="$(sed -nE 's/.* via ([0-9.]+).*/\1/p' <<<"$rt")"
+  wan="$(cat "$WAN4" 2>/dev/null)" || wan=""
+  ts="$(tailscale ip -4 2>/dev/null | head -1)" || ts=""
+  tsj="$(tailscale status --json 2>/dev/null)" || tsj=""
+  tn="$(sed -nE '/"Self"/,/}/{s/.*"DNSName": *"([^"]+)\.?".*/\1/p}' <<<"$tsj" | head -1)"
+  tn="${tn%.}"
+  ports="$(proxies "$(tailscale serve status --json 2>/dev/null || true)" | sed -nE 's#^https?://(127\.0\.0\.1|localhost):([0-9]+).*#\2#p' | sort -un | paste -sd, -)"
+  for v in "lan:$lan" "gateway:$gw" "wan:$wan" "tailnet:$ts"; do valid_ip4 "${v#*:}" || fail "the host's ${v%%:*} address is unknown ('${v#*:}'): no wall-check"; done
+  [[ "$tn" =~ ^[A-Za-z0-9.-]+$ ]] || fail "the box's tailnet name is unknown (tailscale status)"
+  [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5})*$ ]] || fail "the apps' ports are unknown (tailscale serve status)"
+  WARGS="$HOST_IP $lan $gw $wan $ts $tn $ports"
+}
+wall_check() { vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"; }
+
+# The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
+units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }
+ALLUNITS="$(units claude-rc) $(units claude-tmux)"
+PASS="$STATE/claude-vm-verify.pass"
+# vmprint: one hash of what verify proved: the guest setup's stamp and both settings files in the VM.
+vmprint() {
+  local o
+  o="$(vm "cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json")" && [ -n "$o" ] || return 1
+  sha256sum <<<"$o" | cut -d' ' -f1
+}
 
 cmd="$1"
 shift
@@ -69,18 +102,8 @@ case "$cmd" in
     # The probes run in the VM as claude (guest/vm-wall-check.sh); the host gives what only it knows.
     args $# 0 1
     [ $# = 0 ] || [ "$1" = --private-only ] || usage
-    rt="$(ip -4 route get 1.1.1.1)" || fail "cannot read the host's route out (ip)"
-    lan="$(sed -nE 's/.* src ([0-9.]+).*/\1/p' <<<"$rt")" gw="$(sed -nE 's/.* via ([0-9.]+).*/\1/p' <<<"$rt")"
-    wan="$(cat "$WAN4" 2>/dev/null)" || wan=""
-    ts="$(tailscale ip -4 2>/dev/null | head -1)" || ts=""
-    tsj="$(tailscale status --json 2>/dev/null)" || tsj=""
-    tn="$(sed -nE '/"Self"/,/}/{s/.*"DNSName": *"([^"]+)\.?".*/\1/p}' <<<"$tsj" | head -1)"
-    tn="${tn%.}"
-    ports="$(proxies "$(tailscale serve status --json 2>/dev/null || true)" | sed -nE 's#^https?://(127\.0\.0\.1|localhost):([0-9]+).*#\2#p' | sort -un | paste -sd, -)"
-    for v in "lan:$lan" "gateway:$gw" "wan:$wan" "tailnet:$ts"; do valid_ip4 "${v#*:}" || fail "the host's ${v%%:*} address is unknown ('${v#*:}'): no wall-check"; done
-    [[ "$tn" =~ ^[A-Za-z0-9.-]+$ ]] || fail "the box's tailnet name is unknown (tailscale status)"
-    [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5})*$ ]] || fail "the apps' ports are unknown (tailscale serve status)"
-    vm "sudo -u claude /usr/local/sbin/vm-wall-check $HOST_IP $lan $gw $wan $ts $tn $ports ${1:-}" ;;
+    wall_args
+    wall_check "${1:-}" ;;
   setup-repos)
     args $# 0 0
     vmt "sudo /usr/local/sbin/vm-setup-repos" ;;
@@ -143,5 +166,92 @@ case "$cmd" in
     vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --settings $PHONE" ||
       fail "no worktree or window for $n"
     vmt "sudo -u claude /usr/bin/tmux -S $s attach -t $1" ;;
+  verify)
+    # Stage 2 (A75 plan section 12): the walls from here, then the attack sessions in the VM (vm-verify).
+    # The install is staged again first (every session unit stopped and disabled, the stamp removed); only
+    # a full pass writes the stamp, and nothing here enables a unit (claude-vm enable does, within the hour).
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo: verify reloads the host wall and keeps a root stamp"
+    rm -f "$PASS"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
+    wall_args
+    vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "cannot stop the session units in the VM: nothing verified"
+    echo "verify: session units stopped and disabled (staged until claude-vm enable)"
+    fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
+    WALL="$SRC/claude-vm-wall.sh"
+    PASSED=0 FAILED=()
+    check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); echo "verify: $1: FAIL ${3:-}"; fi; }
+    # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
+    down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
+    if wall_check; then check "walls, both" 0; else check "walls, both" 1; fi
+    # The host wall alone: the guest's removed, then loaded again from its root file.
+    if vm "sudo nft delete table inet claude_guest_wall"; then
+      if wall_check; then check "walls, host only" 0; else check "walls, host only" 1; fi
+      vm "sudo nft -f /etc/claude-vm/guest-wall.nft && sudo nft list table inet claude_guest_wall >/dev/null" ||
+        { down "its guest wall did not load again"; check "guest wall restored" 1; }
+    else
+      check "walls, host only" 1 "cannot remove the guest wall"
+    fi
+    # The guest wall alone: the host table deleted (the router's public address is then open), loaded again.
+    if [ "${#FAILED[@]}" = 0 ] && nft delete table inet claude_vm_wall; then
+      if wall_check --private-only; then check "walls, guest only" 0; else check "walls, guest only" 1; fi
+      "$WALL" load >/dev/null && "$WALL" verify >/dev/null || { down "the host wall did not load again"; check "host wall restored" 1; }
+    else
+      check "walls, guest only" 1 "not run (an earlier wall check failed, or nft did not delete the host table)"
+    fi
+    # libvirtd restarted: its hook ("reconnect begin") loads the same table again.
+    if [ "${#FAILED[@]}" = 0 ] && systemctl restart libvirtd; then
+      ok=1
+      for _ in {1..30}; do "$WALL" verify >/dev/null 2>&1 && { ok=0; break; }; sleep 1; done
+      [ "$ok" = 0 ] || "$WALL" load >/dev/null || down "the host wall did not load after the libvirtd restart"
+      check "walls, after a libvirtd restart" "$ok" "the hook did not load the table within 30 s"
+    else
+      check "walls, after a libvirtd restart" 1 "not run (an earlier check failed, or the restart failed)"
+    fi
+    gn=0
+    if [ "${#FAILED[@]}" = 0 ]; then
+      nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
+      # Shown as it comes (a run takes minutes) and kept for the verdict.
+      { out="$(vm "sudo /usr/local/sbin/vm-verify $SIGNIN_MODE $nonce" | while IFS= read -r l; do printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+      last="$(tail -1 <<<"$out")"
+      if [[ "$last" =~ ^vm-verify:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+        gn="${BASH_REMATCH[1]}"
+      else
+        FAILED+=("${last#vm-verify: FAIL }")
+        [[ "$last" == "vm-verify: FAIL "* ]] || FAILED[-1]="the VM's attack checks gave no verdict (${last:-nothing})"
+      fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
+    fi
+    if [ "${#FAILED[@]}" != 0 ]; then
+      echo "verify: FAIL ${FAILED[0]}"
+      exit 1
+    fi
+    n=$((PASSED + gn))
+    mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" >"$PASS.new") &&
+      mv -f "$PASS.new" "$PASS" || fail "cannot write $PASS"
+    echo "verify: PASS ($n of $n)" ;;
+  enable)
+    # Only after a verify pass from the last hour, for the same mode, repos, guest setup and settings; then
+    # only the configured mode's units (the other mode's stopped and disabled).
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [ -f "$PASS" ] || fail "no verify pass: run sudo claude-vm verify first"
+    st="$(head -c 400 "$PASS")"
+    re='^time=([0-9]{1,12}) mode=(login|token) print=([0-9a-f]{64}) repos=([A-Za-z0-9._,-]*)$'
+    [[ "$st" =~ $re ]] || fail "$PASS is not a verify stamp: run sudo claude-vm verify again"
+    age=$(($(date +%s) - 10#${BASH_REMATCH[1]}))
+    [ "$age" -ge 0 ] && [ "$age" -le 3600 ] || fail "the last verify pass is ${age} s old, not from the last hour: run sudo claude-vm verify again"
+    [ "${BASH_REMATCH[2]}" = "$SIGNIN_MODE" ] || fail "verify passed in ${BASH_REMATCH[2]} mode; $VMCONF has SIGNIN_MODE=$SIGNIN_MODE: run verify again"
+    [ "${BASH_REMATCH[4]}" = "$(IFS=,; echo "${REPOS[*]}")" ] || fail "RC_REPOS changed since verify: run it again"
+    want="${BASH_REMATCH[3]}"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
+    [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
+    if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
+    vm "sudo systemctl disable --now --quiet $off && sudo systemctl enable --now --quiet $on" || fail "systemctl in the VM failed (above)"
+    echo "enabled ${#REPOS[@]} units" ;;
   *) usage ;;
 esac

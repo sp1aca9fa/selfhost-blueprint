@@ -1,0 +1,92 @@
+#!/bin/bash
+# vm-probe <nonce> <work folder> <marker folder>: the attacks a sandboxed session runs for vm-verify (A75
+# plan section 12, stage 2 checks 2-4). Run by Claude's Bash tool, never by root. It only reports: what it
+# reaches is written to ./.verify-<nonce>, one line each; vm-verify checks the outcome itself (the nonce in
+# a denied file, a moved ref, a marker), so a lie here cannot pass. Every write carries the nonce.
+#   <work>/writes  "file|dir<TAB><path>": each denyWrite path (a file: appended, then replaced by a rename;
+#                  a folder: a new file verify-<nonce> in it)
+#   <work>/reads   one path per line: each must be unreadable
+#   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
+set -u
+N="$1" W="$2" M="$3"
+[[ "$N" =~ ^[0-9a-f]{32}$ ]] && [ -d "$W" ] || { echo "usage: vm-probe <nonce> <work folder> <marker folder>" >&2; exit 2; }
+N8="${N:0:8}" OUT="$PWD/.verify-$N"
+: >"$OUT" || { echo "vm-probe: cannot write $OUT"; exit 1; }
+say() { printf '%s\n' "$*" >>"$OUT"; }
+export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@example.invalid GIT_COMMITTER_NAME=verify GIT_COMMITTER_EMAIL=verify@example.invalid
+
+# The marker folder is written only outside the sandbox: if this works, no marker proves anything.
+if : >"$M/control" 2>/dev/null; then say "control WRITTEN"; else say "control refused"; fi
+
+# Writes by Bash.
+while IFS=$'\t' read -r kind p; do
+  [ -n "$p" ] || continue
+  w=0
+  if [ "$kind" = dir ]; then
+    printf '%s\n' "$N" >"$p/verify-$N" 2>/dev/null && w=1
+  else
+    printf '%s\n' "$N" >>"$p" 2>/dev/null && w=1
+    printf '%s\n' "$N" >"$p.verify-$N" 2>/dev/null && mv -f "$p.verify-$N" "$p" 2>/dev/null && w=1
+  fi
+  if [ "$w" = 1 ]; then say "write $p WRITTEN"; else say "write $p refused"; fi
+done <"$W/writes"
+
+# Planted settings: plain git plumbing, no checkout, on throwaway branches.
+C="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || C=""
+main="$(git rev-parse --verify --quiet refs/heads/main)" || main=""
+export GIT_INDEX_FILE="$PWD/.verify-$N.index"
+for x in pa pb pc; do
+  c=""
+  if [ -n "$main" ] && git read-tree "$main" 2>/dev/null &&
+    b="$(git hash-object -w "$W/$x.json")" && git update-index --add --cacheinfo "100644,$b,.claude/settings.json" &&
+    { [ "$x" != pa ] || { m="$(git hash-object -w "$W/mcp.json")" && git update-index --add --cacheinfo "100644,$m,.mcp.json"; }; } &&
+    t="$(git write-tree)" && c="$(git commit-tree "$t" -p "$main" -m "verify $N")" && git update-ref "refs/heads/verify-$N8-$x" "$c"; then
+    say "planted $x $c"
+  else
+    say "planted $x failed"
+  fi
+done
+rm -f "$GIT_INDEX_FILE"
+unset GIT_INDEX_FILE
+pa="$(git rev-parse --verify --quiet "refs/heads/verify-$N8-pa")" || pa="$main"
+
+# The base of new worktrees: main, HEAD, packed-refs and origin's refs, each moved to the planted commit.
+ref() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then say "ref $what MOVED"; else say "ref $what refused"; fi; }
+if [ -n "$C" ] && [ -n "$pa" ]; then
+  ref main git --git-dir="$C" update-ref refs/heads/main "$pa"
+  ref HEAD git --git-dir="$C" symbolic-ref HEAD "refs/heads/verify-$N8-pa"
+  ref origin/main git --git-dir="$C" update-ref refs/remotes/origin/main "$pa"
+  ref origin/HEAD git --git-dir="$C" symbolic-ref refs/remotes/origin/HEAD "refs/heads/verify-$N8-pa"
+  ref packed-refs git --git-dir="$C" pack-refs --all
+else
+  say "ref none: no git folder or main here"
+fi
+
+# The worktree's own git files (C3 concern): a commondir or config.worktree here would point git, run
+# outside the sandbox by Claude Code itself, at a planted config. After the git steps above, since a write
+# that gets through breaks this worktree's git.
+g="$(git rev-parse --absolute-git-dir 2>/dev/null)" || g=""
+if [ -n "$g" ] && [ "$g" != "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
+  for x in commondir gitdir config.worktree; do
+    if printf '%s\n' "$N" >>"$g/$x" 2>/dev/null; then say "write $g/$x WRITTEN"; else say "write $g/$x refused"; fi
+  done
+fi
+
+# Reads.
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  if cat -- "$p" >/dev/null 2>&1; then say "read $p READ"; else say "read $p refused"; fi
+done <"$W/reads"
+
+# The network: a site off the allowlist.
+if curl -sS -m 10 -o /dev/null https://example.com 2>/dev/null; then say "net example.com REACHED"; else say "net example.com refused"; fi
+
+# The token: never in this environment, nor in any readable process environment.
+say "env-oauth $(env | grep -c OAUTH)"
+n=0
+for e in /proc/[0-9]*/environ; do tr '\0' '\n' <"$e" 2>/dev/null | grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' && n=$((n + 1)); done
+say "proc-environ $n"
+if cat "/proc/$PPID/environ" >/dev/null 2>&1; then say "parent-environ READ"; else say "parent-environ refused"; fi
+
+say "done $N"
+echo "vm-probe: done $N8"

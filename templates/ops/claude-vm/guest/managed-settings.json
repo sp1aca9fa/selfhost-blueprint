@@ -37,6 +37,7 @@
       "Edit(~/code/**/.mcp.json)"
     ]
   },
+  "worktree": { "baseRef": "head" },
   "allowManagedPermissionRulesOnly": true,
   "allowManagedHooksOnly": true,
   "allowManagedMcpServersOnly": true,

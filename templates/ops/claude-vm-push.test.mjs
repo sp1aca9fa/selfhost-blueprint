@@ -268,6 +268,8 @@ test('box-push refuses every trust path, with no override and nothing pushed', (
     '.gitmodules', '.gitattributes', 'src/.gitattributes', '.lfsconfig', 'CODEOWNERS', '.husky/pre-commit', 'hooks/pre-commit', '.githooks/x',
     '.vscode/settings.json', 'app/settings.local.json', '.idea/x.xml', '.devcontainer/devcontainer.json', '.envrc', '.npmrc', 'mise.toml',
     'lefthook.yml', '.pre-commit-config.yaml', 'x.code-workspace',
+    'package.json', 'apps/web/package.json', 'pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'pkg/yarn.lock',
+    'pnpm-workspace.yaml', '.nvmrc', 'tools2/.node-version', 'Package.JSON', 'sub/.npmrc',
   ];
   const app = vmdir('app');
   const c2 = g(app, 'rev-parse', 'main');
@@ -300,6 +302,8 @@ test('box-push refuses every trust path, with no override and nothing pushed', (
     assert.doesNotMatch(a.out, /\x1b/);
     assert.doesNotMatch(a.out, /src\/ok\.txt: /);
   });
+  const pj = cases.indexOf('apps/web/package.json');
+  assert.match(push(['app', `t${pj}`]).out, /^[0-9a-f]{12}: apps\/web\/package\.json: a dependency file$/m);
   const u = push(['app', 'undo']);
   assert.equal(tail(u.out), 'box-push: FAIL: trust paths in undo: nothing pushed');
   assert.match(u.out, /^[0-9a-f]{12}: tools\/tmp\.mjs: a trust path$/m);

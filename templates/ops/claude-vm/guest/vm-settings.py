@@ -24,9 +24,15 @@ import sys
 HOME_DENY_WRITE = [".ssh", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".bashrc", ".gitconfig",
                    ".config", ".config/git", ".local/bin", ".local/share/claude", ".nvm", ".claude", ".claude.json"]
 # In each git folder: hooks and config run code outside the sandbox; HEAD, main and packed-refs keep the base
-# of new worktrees at what `claude-vm sync` fetched; commondir would point git at a foreign config.
-GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "packed-refs", "commondir"]
+# of new worktrees at what `claude-vm sync` fetched; commondir would point git at a foreign config. The
+# origin refs (C5): Claude Code's worktrees start from origin/<default branch> unless worktree.baseRef is
+# "head" (2.1.335); the managed file sets "head", and these stay denied in case a path (Remote Control's
+# --spawn worktree) does not follow it.
+GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
+            "packed-refs", "commondir"]
 GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs", "commondir"]
+# Required only in the git folder of a main checkout (ensure_gitdir <g> 1 makes them loose refs).
+MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]
 # In each main checkout: what Claude Code loads as project settings, agents, commands and MCP servers.
 TREE_DENY = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents",
              ".claude/commands", ".claude/skills", ".mcp.json"]
@@ -131,7 +137,7 @@ def main(argv):
             trees = []
         for g, main_ref in gits:
             for x in GIT_DENY:
-                deny(f"{g}/{x}", x in GIT_REQUIRED or (main_ref and x == "refs/heads/main"))
+                deny(f"{g}/{x}", x in GIT_REQUIRED or (main_ref and x in MAIN_REQUIRED))
         for t in trees:
             for x in TREE_DENY:
                 deny(f"{t}/{x}", False)

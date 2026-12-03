@@ -70,7 +70,8 @@ keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
 
 # ensure_gitdir <git dir> <main: 1|0>: every path the settings deny exists before a session starts (a
 # missing one is not protected, and the sandbox may leave a read-only mask file in its place):
-# commondir naming the folder itself, packed-refs, hooks, and main as a loose ref.
+# commondir naming the folder itself, packed-refs, hooks; in a main checkout's: main and origin/main as
+# loose refs, origin/HEAD naming origin/main (C5: Claude Code's worktrees may start from it).
 ensure_gitdir() {
   local g="$1" h
   [ -d "$g" ] || fail "$g is not a git folder"
@@ -84,7 +85,20 @@ ensure_gitdir() {
     mkdir -p "$g/refs/heads"
     printf '%s\n' "$h" >"$g/refs/heads/main"
   fi
-  for h in commondir packed-refs hooks refs/heads/main; do [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"; done
+  if [ "$2" = 1 ]; then
+    [ -d "$g/refs/remotes/origin" ] || { CHANGED=1; asc /bin/mkdir -p "$g/refs/remotes/origin"; }
+    if [ ! -f "$g/refs/remotes/origin/main" ]; then
+      h="$(gitc --git-dir="$g" rev-parse --verify --quiet refs/remotes/origin/main)" || fail "$g has no origin/main (run claude-vm sync)"
+      CHANGED=1
+      printf '%s\n' "$h" >"$g/refs/remotes/origin/main"
+    fi
+    [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; printf 'ref: refs/remotes/origin/main\n' >"$g/refs/remotes/origin/HEAD"; }
+    [ "$(cat "$g/refs/remotes/origin/HEAD")" = "ref: refs/remotes/origin/main" ] ||
+      fail "$g/refs/remotes/origin/HEAD names '$(head -c 200 "$g/refs/remotes/origin/HEAD")', not origin/main: someone planted it (remove that clone and run setup again)"
+  fi
+  for h in commondir packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
+    [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
+  done
 }
 
 # The managed and phone settings, with the exact paths that exist now (vm-settings.py says why).
