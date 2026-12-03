@@ -1,0 +1,2 @@
+# /etc/tmpfiles.d/claude-tmux.conf: the tmux sockets of claude-tmux@<repo> (A75 plan section 6).
+d /run/claude-tmux 0700 claude claude -

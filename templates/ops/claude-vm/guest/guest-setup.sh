@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
+# this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
+# host's conf) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
+# Steps, each looking first: checks on claude; tools as claude (nvm Node, Claude Code), root copies of node
+# and pnpm; bwrap probe; root files (hooks, CLAUDE.md, units never enabled here, repos.conf, commands);
+# claude's home files root-owned; public clones; deploy keys and submodule addresses; trust; the settings.
+# Prints "deploy key for <repo>: <key>  add at <URL>" per private repo, then "guest-setup: OK" and writes
+# the stamp, or stops at the first failure with "guest-setup: FAIL: <why>" and no stamp.
+set -euo pipefail
+NAME=guest-setup
+. "$(dirname "$(readlink -f "$0")")/guest-common.sh"
+# nvm v0.41.0 (2026-12-03): the tag's commit, checked after the clone.
+NVM_TAG=v0.41.0 NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
+# GitHub's ssh host key (https://api.github.com/meta, checked 2026-12-03): no first-use trust.
+GH_HOSTKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+SHA=""
+[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256>" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || fail "run as root"
+
+# setup.env: read, never sourced; each value checked.
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY=""
+while IFS='=' read -r k v; do
+  v="${v%\"}" v="${v#\"}"
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+done <"$GLIB/setup.env"
+[ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
+[[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
+read -ra RCR <<<"$RC_REPOS"
+[ "${#RCR[@]}" -gt 0 ] || fail "setup.env: RC_REPOS is empty"
+
+# --- claude: a plain user. No sudo, no other group, no credential store for git. ---
+id claude >/dev/null 2>&1 || fail "no user claude (cloud-init did not finish?)"
+[ "$(id -nG claude)" = claude ] || fail "claude is in groups '$(id -nG claude)', not only claude"
+s="$(sudo -l -U claude 2>&1)" || true
+grep -q "is not allowed to run sudo" <<<"$s" || fail "sudo -l -U claude does not say 'not allowed': $(head -1 <<<"$s")"
+for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] || fail "$CH/$x exists: no git credential may be in the VM"; done
+[ -z "$(gitc config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
+
+install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$(dirname "$STAMP")"
+put "$GLIB/repos.conf" "$REPOS_CONF" 644
+read_repos
+for r in "${RCR[@]}"; do
+  ok=0
+  for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$r" ] || [ -n "${PARENT[$i]}" ] || ok=1; done
+  [ "$ok" = 1 ] || fail "RC_REPOS names '$r', which repos.conf does not list as a top-level repo"
+done
+
+# --- tools as claude (before claude's shell files turn root-owned). ---
+if [ ! -d "$H/.nvm" ]; then
+  CHANGED=1
+  gitc clone --quiet --depth 1 --branch "$NVM_TAG" https://github.com/nvm-sh/nvm.git "$H/.nvm" || fail "cannot clone nvm $NVM_TAG"
+fi
+c="$(gitc -C "$H/.nvm" rev-parse HEAD 2>/dev/null)" || c=""
+[ "$c" = "$NVM_COMMIT" ] || fail "$CH/.nvm is at '$c', not nvm $NVM_TAG ($NVM_COMMIT): remove it and run setup again"
+NODE="$R$NODEDIR/bin/node"
+if [ ! -x "$NODE" ]; then
+  CHANGED=1
+  # PROFILE=/dev/null: nvm edits no shell file.
+  asc /bin/bash -c 'export NVM_DIR="$1" PROFILE=/dev/null; . "$1/nvm.sh" --no-use && nvm install "$2" >/dev/null' _ "$H/.nvm" "$NODE_VERSION" ||
+    fail "nvm install $NODE_VERSION failed"
+fi
+v="$(asc "$NODE" --version 2>/dev/null)" || v=""
+[ "$v" = "v$NODE_VERSION" ] || fail "node in $NODEDIR says '$v', not v$NODE_VERSION"
+# Root's copy of node runs the managed hooks: no session can swap it.
+put "$NODE" "$OPT/node" 755
+# pnpm through corepack, fetched as claude into a new folder, then made root's (no root ever runs code
+# from claude's files): sessions use it read-only through COREPACK_HOME.
+if [ ! -d "$OPT/corepack/v1/pnpm/$PNPM_VERSION" ]; then
+  CHANGED=1
+  rm -rf "$OPT/corepack.new"
+  install -d -m 755 "$OPT"
+  install -d -m 700 "$OPT/corepack.new"
+  chown claude:claude "$OPT/corepack.new"
+  asc /usr/bin/env COREPACK_HOME="$OPT/corepack.new" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$R$NODEDIR/bin/corepack" install -g "pnpm@$PNPM_VERSION" ||
+    fail "corepack could not fetch pnpm@$PNPM_VERSION"
+  [ -d "$OPT/corepack.new/v1/pnpm/$PNPM_VERSION" ] || fail "corepack left no pnpm $PNPM_VERSION in $OPT/corepack.new"
+  chown -R root:root "$OPT/corepack.new"
+  chmod -R go-w,a+rX "$OPT/corepack.new"
+  chmod 755 "$OPT/corepack.new"
+  rm -rf "$OPT/corepack"
+  mv "$OPT/corepack.new" "$OPT/corepack"
+fi
+[ -e "$R$NODEDIR/bin/pnpm" ] || { CHANGED=1; asc "$R$NODEDIR/bin/corepack" enable pnpm || fail "corepack enable pnpm failed"; }
+# Claude Code by the native installer (it updates itself), downloaded whole before it runs.
+if [ ! -x "$H/.local/bin/claude" ]; then
+  CHANGED=1
+  asc /usr/bin/curl -fsSL --proto '=https' -o "$H/.claude-install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
+  asc /bin/bash "$H/.claude-install.sh" || { rm -f "$H/.claude-install.sh"; fail "the Claude Code installer failed"; }
+  rm -f "$H/.claude-install.sh"
+fi
+v="$(asc "$H/.local/bin/claude" --version 2>/dev/null)" || v=""
+[ -n "$v" ] || fail "claude --version gives nothing"
+echo "$NAME: Claude Code $v, node v$NODE_VERSION, pnpm $PNPM_VERSION"
+
+# --- the sandbox needs bwrap to make a user namespace as claude (Ubuntu 24.04 restricts them). ---
+probe() { asc /usr/bin/bwrap --unshare-user --unshare-net --dev-bind / / /bin/true >/dev/null 2>&1; }
+if ! probe; then
+  CHANGED=1
+  put "$GLIB/apparmor-bwrap" "$R/etc/apparmor.d/bwrap" 644
+  apparmor_parser -r "$R/etc/apparmor.d/bwrap" || fail "apparmor_parser did not load /etc/apparmor.d/bwrap"
+  probe || fail "bwrap still cannot make a user namespace as claude: the sandbox would not start"
+  echo "$NAME: added the AppArmor profile for bwrap"
+fi
+
+# --- root's files ---
+put "$GLIB/hook-dispatch.sh" "$CC/hooks/dispatch" 755
+for d in "$GLIB"/hooks/*/; do
+  for s in "$d"*; do [ ! -f "$s" ] || put "$s" "$CC/hooks/$(basename "$d")/$(basename "$s")" 644; done
+done
+put "$GLIB/managed-CLAUDE.md" "$CC/CLAUDE.md" 644
+t="$(mktemp)"
+printf 'RC_CAPACITY=%s\n' "$RC_CAPACITY" >"$t"
+put "$t" "$ETC/rc.conf" 644
+rm -f "$t"
+U=0
+for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done
+c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-tmux.tmpfiles" "$R/etc/tmpfiles.d/claude-tmux.conf" 644
+[ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf
+CHANGED=$((c0 | CHANGED))
+[ "$U" = 0 ] || systemctl daemon-reload
+for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check; do
+  [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
+done
+
+# --- claude's home: what code outside the sandbox reads (git in `claude-vm sync`, ssh, a shell) is root's;
+# what claude's own process writes stays claude's but is denied to sessions. All exist before a session. ---
+for x in .bash_profile .bash_login .bash_logout .profile .bashrc .gitconfig; do
+  [ ! -L "$H/$x" ] || fail "$CH/$x is a link"
+  [ -e "$H/$x" ] || { CHANGED=1; : >"$H/$x"; }
+  [ -f "$H/$x" ] || fail "$CH/$x is not a plain file"
+  fix root 644 "$H/$x"
+done
+# Git's identity for the sessions' commits: neutral (it reaches GitHub through box-push), root's file.
+t="$(mktemp)"
+printf '%s\n' '# ~claude/.gitconfig, written by guest-setup.sh (root-owned).' '[user]' '	name = Claude (VM)' '	email = claude-vm@example.invalid' >"$t"
+put "$t" "$H/.gitconfig" 644
+rm -f "$t"
+# claude's own folders, made by claude (its programs write there; sessions only the allowWrite ones).
+for x in .config .claude .cache .npm .local/share/pnpm .local/bin .local/share/claude code; do
+  [ ! -L "$H/$x" ] || fail "$CH/$x is a link"
+  [ -d "$H/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$H/$x"; }
+done
+for x in .config .cache .npm .local .local/share .local/share/pnpm .local/bin .local/share/claude; do fix claude 755 "$H/$x"; done
+fix claude 700 "$H/.claude"
+for x in .config/git .ssh; do
+  [ -d "$H/$x" ] && [ ! -L "$H/$x" ] || { CHANGED=1; rm -f "$H/$x"; mkdir "$H/$x"; }
+  fix root 755 "$H/$x"
+done
+# git reads ~/.config/git/config: nothing there may be claude's.
+o="$(find "$H/.config/git" -mindepth 1 ! -user root -print -quit)"
+[ -z "$o" ] || fail "${o#"$R"} is not root's: remove it and run setup again"
+printf 'github.com %s\n' "$GH_HOSTKEY" >"$H/.ssh/known_hosts.new"
+put "$H/.ssh/known_hosts.new" "$H/.ssh/known_hosts" 644
+rm -f "$H/.ssh/known_hosts.new"
+
+# --- public clones over https; every protected path made ---
+for i in "${!REPO[@]}"; do
+  [ "${KIND[$i]}" = public ] || continue
+  d="$(repo_dir "$i")"
+  if [ ! -d "$d/.git" ]; then
+    CHANGED=1
+    gitc clone --quiet "https://github.com/${SLUG[$i]}.git" "$d" || fail "cannot clone ${SLUG[$i]}"
+  fi
+  ensure_gitdir "$d/.git" 1
+  for x in hooks agents commands skills; do [ -e "$d/.claude/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$d/.claude/$x"; }; done
+  n="$(cat "$d/.nvmrc" 2>/dev/null)" || n=""
+  [ -z "$n" ] || [ "${n#v}" = "$NODE_VERSION" ] || echo "$NAME: WARN: ${REPO[$i]} wants node $n (.nvmrc); the VM has $NODE_VERSION"
+done
+
+# --- private repos: a deploy key each, an ssh name, and in a parent the submodule's address ---
+cfg="# ~claude/.ssh/config, written by guest-setup.sh (root-owned): one read-only deploy key per repo.
+Host *
+  StrictHostKeyChecking yes
+  UserKnownHostsFile $CH/.ssh/known_hosts
+  GlobalKnownHostsFile /dev/null
+  UpdateHostKeys no
+  ForwardAgent no
+  PasswordAuthentication no
+  KbdInteractiveAuthentication no
+  BatchMode yes
+"
+NPRIV=0
+for i in "${!REPO[@]}"; do
+  [ "${KIND[$i]}" = private ] || continue
+  NPRIV=$((NPRIV + 1))
+  k="$H/.ssh/deploy-${REPO[$i]}"
+  if [ ! -f "$k" ]; then
+    CHANGED=1
+    ssh-keygen -q -t ed25519 -N '' -C "claude-vm ${REPO[$i]}" -f "$k"
+  fi
+  fix claude 600 "$k"
+  fix claude 644 "$k.pub"
+  cfg+="
+Host gh-${REPO[$i]}
+  HostName github.com
+  User git
+  IdentityFile $CH/.ssh/deploy-${REPO[$i]}
+  IdentitiesOnly yes
+  HostKeyAlias github.com
+  HostKeyAlgorithms ssh-ed25519
+"
+  [ -n "${PARENT[$i]}" ] || continue
+  p="$CODE/${PARENT[$i]}"
+  m="$(submodule_name "$p" "${SUB[$i]}")"
+  if [ -n "$m" ]; then
+    [[ "$m" =~ ^[A-Za-z0-9._-]+$ ]] || fail "${PARENT[$i]}: submodule name '$m' is not plain"
+    u="$(gitc config -f "$p/.gitmodules" --get "submodule.$m.url")" || u=""
+    [[ "$u" =~ ^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)${SLUG[$i]}(\.git)?/?$ ]] ||
+      fail "${PARENT[$i]}'s submodule at ${SUB[$i]} is '$u', not ${SLUG[$i]} (repos.conf)"
+    want="$(alias_url "$i")"
+    if [ "$(gitc -C "$p" config --get "submodule.$m.url" 2>/dev/null)" != "$want" ]; then
+      CHANGED=1
+      gitc -C "$p" submodule init --quiet -- "${SUB[$i]}"
+      gitc -C "$p" config "submodule.$m.url" "$want"
+    fi
+  else
+    gitc -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} neither has a submodule at ${SUB[$i]} nor ignores it: a clone there would show as new files"
+  fi
+done
+# Every submodule of a parent must be in repos.conf (an empty one would fail setup-repos' check).
+for i in "${!REPO[@]}"; do
+  [ "${KIND[$i]}" = public ] && [ -f "$CODE/${REPO[$i]}/.gitmodules" ] || continue
+  while read -r _ path; do
+    ok=0
+    for j in "${!REPO[@]}"; do [ "${PARENT[$j]}" != "${REPO[$i]}" ] || [ "${SUB[$j]}" != "$path" ] || ok=1; done
+    [ "$ok" = 1 ] || fail "${REPO[$i]} has a submodule at '$path' that repos.conf does not list"
+  done < <(gitc config -f "$CODE/${REPO[$i]}/.gitmodules" --get-regexp '^submodule\..*\.path$')
+done
+t="$(mktemp)"
+printf '%s' "$cfg" >"$t"
+put "$t" "$H/.ssh/config" 644
+rm -f "$t"
+
+# --- trust: each Remote Control repo, while its units are stopped ---
+dirs=()
+for r in "${RCR[@]}"; do dirs+=("$CH/code/$r"); done
+TR="$H/.claude.json"
+rc=0
+python3 -I "$GLIB/vm-trust.py" --check "$TR" "${dirs[@]}" || rc=$?
+if [ "$rc" = 3 ]; then
+  CHANGED=1
+  up=()
+  for r in "${RCR[@]}"; do for u in "claude-rc@$r" "claude-tmux@$r"; do ! systemctl is-active --quiet "$u" || up+=("$u"); done; done
+  [ "${#up[@]}" = 0 ] || systemctl stop "${up[@]}"
+  new=0 && [ -e "$TR" ] || new=1
+  python3 -I "$GLIB/vm-trust.py" "$TR" "${dirs[@]}" || fail "the trust edit failed: $CH/.claude.json unchanged"
+  [ "$new" = 0 ] || chown claude:claude "$TR"
+  [ "${#up[@]}" = 0 ] || systemctl start "${up[@]}"
+elif [ "$rc" != 0 ]; then
+  fail "$CH/.claude.json cannot be read for trust (vm-trust.py)"
+fi
+fix claude 600 "$TR"
+
+write_settings
+
+for i in "${!REPO[@]}"; do
+  [ "${KIND[$i]}" = private ] || continue
+  echo "deploy key for ${REPO[$i]}: $(cut -d' ' -f1,2 "$H/.ssh/deploy-${REPO[$i]}.pub")  add at $(keys_url "$i")"
+done
+printf '%s\n' "$SHA" >"$STAMP.new" && mv -f "$STAMP.new" "$STAMP"
+if [ "$CHANGED" = 0 ]; then echo "$NAME: nothing to change"; else echo "$NAME: OK"; fi

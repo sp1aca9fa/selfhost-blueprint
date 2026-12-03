@@ -185,7 +185,7 @@ if [ -n "$missing" ]; then
 fi
 
 # This folder, the commands and the hook.
-for s in "$SRC"/* "$SRC"/guest/*; do
+for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/*; do
   [ -f "$s" ] || continue
   m=644 && [ ! -x "$s" ] || m=755
   put "$s" "$VMLIB/${s#"$SRC"/}" "$m"
@@ -334,6 +334,33 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
   live=() && [ "$(domstate)" != running ] || live=(--live)
   [ "$DRY" = 0 ] && [ -z "$t" ] || change "${V[@]}" change-media "$VM_NAME" "${t:-<cdrom>}" --eject --config "${live[@]}"
   change rm -f "$VD/seed.iso"
+fi
+
+# The guest side (C3): guest/ and setup.env (from this conf) go whole to /usr/local/lib/claude-vm in the VM,
+# and guest-setup.sh runs there, when their sha differs from the stamp its last good run left. A failed
+# run leaves the old stamp, so the next install runs it again.
+GDIR=/usr/local/lib/claude-vm
+mkdir "$W/g"
+cp -R "$SRC/guest/." "$W/g/"
+printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "${RC_CAPACITY:-}" >"$W/g/setup.env"
+gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
+gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
+GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"
+if [ "$DRY" = 1 ] && [ "$(domstate)" != running ]; then
+  echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR)"
+else
+  [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME), so its guest side cannot be checked"
+  cur="$("${SSHVM[@]}" cat /var/lib/claude-vm/setup.sha </dev/null 2>/dev/null)" || cur=""
+  if [ "$cur" = "$gsha" ]; then :
+  elif [ "$DRY" = 1 ]; then
+    echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR)"
+  else
+    CHANGED=1
+    gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
+      { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
+      fail "cannot copy the guest files to $GDIR in $VM_NAME"
+    "${SSHVM[@]}" "$GRUN" </dev/null || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+  fi
 fi
 
 if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"

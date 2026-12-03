@@ -16,13 +16,13 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock sha256sum readlink dirname grep cp awk stat cmp install ln ' +
-  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls').split(' ');
+  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar').split(' ');
 const IMG = 'noble-server-cloudimg-amd64.img';
 const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
-const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+const MUTATING = /^(apt-get|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
 
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
@@ -84,11 +84,18 @@ case "$1" in
   net-undefine) rm -r "$N" ;;
   *) exit 1 ;;
 esac`,
+  // The guest step: its files arrive as a tar on the copy's stdin (kept apart from ssh-stdin); the stamp
+  // is what the last good guest-setup.sh run wrote.
   ssh: `echo "ssh $*" >>"$FAKE/log"
-[ -t 0 ] || cat >>"$FAKE/ssh-stdin"
 c="$*"
+case "$c" in *claude-vm.new*) cat >"$FAKE/guest.tar" ;; *) [ -t 0 ] || cat >>"$FAKE/ssh-stdin" ;; esac
 case "$c" in
   *" true") [ ! -f "$FAKE/ssh-fail" ] ;;
+  *"cat /var/lib/claude-vm/setup.sha") cat "$FAKE/setup-sha" 2>/dev/null ;;
+  *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] ;;
+  *"/usr/local/lib/claude-vm/guest-setup.sh --stamp "*)
+    [ ! -f "$FAKE/gs-fail" ] || { echo "guest-setup: FAIL: bwrap still cannot make a user namespace as claude"; exit 1; }
+    echo "\${c##* }" >"$FAKE/setup-sha"; echo "deploy key for kanri: ssh-ed25519 AAAAtest  add at https://github.com/o/kanri/settings/keys/new"; echo "guest-setup: OK" ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....\\nstatus: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
@@ -229,7 +236,9 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   const at = (re) => { const i = L.findIndex((l) => re.test(l)); assert.ok(i >= 0, `${re} not in\n${L.join('\n')}`); return i; };
   const steps = [/^systemctl daemon-reload/, /^nft -f -/, /^systemctl restart libvirtd/, /^virsh net-define/, /^virsh net-autostart claude-vm/, /^virsh net-start claude-vm/,
     /^curl .*SHA256SUMS /, /^gpgv --keyring \S+ubuntu-cloudimage-keyring\.gpg \S+SHA256SUMS\.gpg \S+SHA256SUMS$/, /^qemu-img convert -O qcow2 \S+noble-server-cloudimg-amd64\.img \S+disk\.qcow2\.part$/,
-    /^qemu-img resize \S+disk\.qcow2\.part 40G$/, /^cloud-localds /, /^nft delete table/, /^virt-install /, /^virsh autostart claude-vm/, /^ssh .*cloud-init status --wait/, /^virsh change-media claude-vm sda --eject --config --live/];
+    /^qemu-img resize \S+disk\.qcow2\.part 40G$/, /^cloud-localds /, /^nft delete table/, /^virt-install /, /^virsh autostart claude-vm/, /^ssh .*cloud-init status --wait/, /^virsh change-media claude-vm sda --eject --config --live/,
+    /^ssh .*vmadmin@192\.168\.123\.10 cat \/var\/lib\/claude-vm\/setup\.sha$/, /^ssh .*vmadmin@192\.168\.123\.10 sudo rm -rf \/usr\/local\/lib\/claude-vm\.new /,
+    /^ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64}$/];
   let last = -1;
   for (const re of steps) { const i = at(re); assert.ok(i > last, `${re} out of order`); last = i; }
   assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04/);
@@ -248,6 +257,8 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
     assert.equal(fs.readlinkSync(r(l)), r(`${LIB}/claude-vm/${t}`));
   }
   assert.equal(read(r(`${LIB}/claude-vm/guest/guest-wall.nft`)), read(join(VM, 'guest/guest-wall.nft')));
+  assert.equal(read(r(`${LIB}/claude-vm/guest/hooks/tora-v2/no-turso.py`)), read(join(VM, 'guest/hooks/tora-v2/no-turso.py')));
+  assert.match(a.out, /deploy key for kanri: ssh-ed25519 AAAAtest {2}add at https:\/\/github\.com\/o\/kanri\/settings\/keys\/new\nguest-setup: OK\n/);
   assert.equal(read(r('etc/default/libvirt-guests.orig')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   assert.equal(read(r('etc/default/libvirt-guests')), '# libvirt-guests settings\n#ON_BOOT=start\nPARALLEL_SHUTDOWN=0\nON_BOOT=ignore\nON_SHUTDOWN=shutdown\nSHUTDOWN_TIMEOUT=120\n');
   assert.equal(read(r(`${VD}/disk.qcow2`)), IMGDATA);
@@ -268,6 +279,67 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.deepEqual(b, { code: 0, out: 'claude-vm-install: nothing to change\n' });
   assert.deepEqual(changes(), []);
   assert.deepEqual(snap(), s1);
+});
+
+// The guest files as the VM gets them: guest/ whole, its hooks folder, and setup.env from the conf.
+function guestTar() {
+  const d = join(T, 'untar');
+  fs.rmSync(d, { recursive: true, force: true });
+  fs.mkdirSync(d);
+  const p = spawnSync('tar', ['-xf', f('guest.tar'), '-C', d], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  return d;
+}
+
+test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs with their sha; a conf change runs it again', () => {
+  installed();
+  const d = guestTar();
+  for (const n of ['guest-setup.sh', 'guest-common.sh', 'vm-setup-repos.sh', 'vm-wall-check.sh', 'vm-settings.py', 'hooks/tora-v2/no-turso.py']) {
+    assert.equal(read(join(d, n)), read(join(VM, 'guest', n)), n);
+  }
+  assert.equal(fs.statSync(join(d, 'guest-setup.sh')).mode & 0o777, 0o755);
+  assert.equal(read(join(d, 'setup.env')), 'SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\n');
+  const stamp = read(f('setup-sha')).trim();
+  assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
+  // the same files: nothing runs; a dry run only reads the stamp
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.equal(install(['--dry-run']).out, 'claude-vm-install: dry run, nothing changed\n');
+  assert.deepEqual(changes(), []);
+  // RC_CAPACITY changes: setup.env differs, so it runs again with the new sha
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
+  const b = install(['--dry-run']);
+  assert.match(b.out, /would run: ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64} \(after copying/);
+  assert.deepEqual(changes(), []);
+  const c = install();
+  assert.equal(tail(c.out), 'claude-vm-install: stage 1 done, run verify');
+  assert.match(read(join(guestTar(), 'setup.env')), /^RC_CAPACITY=3$/m);
+  assert.notEqual(read(f('setup-sha')).trim(), stamp);
+});
+
+test('a failed guest setup stops install and keeps the old stamp, so the next install runs it again; a stopped VM is refused', () => {
+  w(f('gs-fail'));
+  const a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /guest-setup: FAIL: bwrap still cannot[^\n]*\nclaude-vm-install: FAIL: the guest setup in claude-vm failed \(above\): fix it and run install again\n$/);
+  assert.equal(read(f('setup-sha')), '');
+  fs.rmSync(f('gs-fail'));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(tail(b.out), 'claude-vm-install: stage 1 done, run verify');
+  assert.ok(log().some((l) => /guest-setup\.sh --stamp/.test(l)));
+  // the copy fails: guest-setup.sh never runs
+  fs.rmSync(f('setup-sha'));
+  w(f('copy-fail'));
+  fs.rmSync(f('log'));
+  const c = install();
+  assert.match(c.out, /FAIL: cannot copy the guest files to \/usr\/local\/lib\/claude-vm in claude-vm\n$/);
+  assert.ok(!log().some((l) => /guest-setup\.sh --stamp/.test(l)));
+  fs.rmSync(f('copy-fail'));
+  w(f('dom/claude-vm/state'), 'shut off\n');
+  const d = install();
+  assert.match(d.out, /FAIL: claude-vm is not running \(sudo virsh start claude-vm\), so its guest side cannot be checked\n$/);
 });
 
 test('the user-data carries the host time zone, the users, the pinned host key, the git and sshd settings and the guest wall', () => {

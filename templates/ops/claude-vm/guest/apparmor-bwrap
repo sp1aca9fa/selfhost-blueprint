@@ -1,0 +1,10 @@
+# /etc/apparmor.d/bwrap, added by guest-setup.sh only when bwrap cannot make a user namespace as claude
+# (Ubuntu 24.04 restricts unprivileged user namespaces; the A75 plan section 3, after sandboxing.md).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
