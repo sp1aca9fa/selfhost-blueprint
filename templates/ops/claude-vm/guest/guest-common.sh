@@ -193,14 +193,118 @@ record_gitdirs() {
       [ ! -f "$GITDIRS" ] || old="$(awk -F '\t' -v p="$p" '$3 == p { print $1 }' "$GITDIRS" | tail -1)"
       if [ -n "$old" ] && [ "$old" != "$ino" ] && ! printf '%s\n' "${FRESH[@]}" | grep -qxF -- "$g"; then
         rm -f "$t"
-        fail "$p is not the folder recorded at setup (inode $old, now $ino): a session may have moved it and made another. Check it; if you replaced it yourself, remove its line from $GITDIRS and run again"
+        fail "$p is not the folder recorded at setup (inode $old, now $ino): a session may have moved it and made another. Check it; if you did it yourself, run sudo claude-vm forget-gitdir ${REPO[$i]}, then claude-vm setup-repos"
       fi
       printf '%s\t%s\t%s\n' "$ino" "$k" "$p" >>"$t"
     done
   done
-  cmp -s "$t" "$GITDIRS" || CHANGED=1
+  cmp -s "$t" "$GITDIRS" || CHANGED=1 GD_CHANGED=1
   install -D -m 644 "$t" "$GITDIRS"
   rm -f "$t"
+}
+
+# gitdir_repo <path>: the repo in repos.conf whose recorded folder <path> is (its git folder, a submodule's
+# under its parent's .git/modules, or a top-level repo's .claude), or nothing. A submodule's name comes from its
+# parent's main (git, so the caller checks the parent's .git first).
+gitdir_repo() {
+  local i d
+  for i in "${!REPO[@]}"; do
+    d="$(repo_dir "$i")"
+    if [ "$1" = "$d/.git" ] || { [ -z "${PARENT[$i]}" ] && [ "$1" = "$d/.claude" ]; }; then echo "${REPO[$i]}"; return 0; fi
+    if [ -n "${PARENT[$i]}" ] && [ "${1%/*}" = "$CODE/${PARENT[$i]}/.git/modules" ] &&
+      [ "$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")" = "${1##*/}" ]; then echo "${REPO[$i]}"; return 0; fi
+  done
+}
+# check_gitdirs (fix 2 item 3): before any git runs in a repo, every folder the list records for a repo in
+# repos.conf is still there, a folder (not a link), with its recorded inode. Read-only, no git: a git folder
+# moved and replaced after the last setup (a submodule's under .git/modules, a nested clone's .git) would
+# otherwise have its config (core.sshCommand at the push check, fsmonitor) run as claude before
+# record_gitdirs compares. A missing one is refused too: a submodule whose folder is gone is checked out again
+# through its pointer file, which a session may have rewritten. Lines of a repo no longer in repos.conf are
+# skipped (no setup git runs there; record_gitdirs drops them). Needs read_repos.
+check_gitdirs() {
+  local ino kind p bad=() why=() x j r
+  [ -f "$GITDIRS" ] || return 0
+  [ ! -L "$GITDIRS" ] || fail "$GITDIRS is a link"
+  while IFS=$'\t' read -r ino kind p; do
+    [ -n "$p" ] || continue
+    case "$p" in "$CODE"/*) ;; *) continue ;; esac
+    x=""
+    for j in "${!REPO[@]}"; do
+      case "$p" in "$CODE/${REPO[$j]}/"* | "$CODE/${PARENT[$j]:-/}/"*) x=1 ;; esac
+    done
+    [ -n "$x" ] || continue
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then bad+=("$p") why+=("$p, recorded at setup, is missing: a session may have moved it")
+    elif [ -L "$p" ] || [ ! -d "$p" ]; then bad+=("$p") why+=("$p is not a folder (a link?): someone planted it")
+    elif [ "$(stat -c %i -- "$p")" != "$ino" ]; then bad+=("$p") why+=("$p is not the folder recorded at setup (inode $ino, now $(stat -c %i -- "$p")): a session may have moved it and made another")
+    fi
+  done <"$GITDIRS"
+  [ "${#bad[@]}" -gt 0 ] || return 0
+  # A folder named directly first; a submodule's only when every other recorded folder (its parent's .git
+  # with them) is as recorded, so gitdir_repo's git reads a checked folder.
+  j=0
+  for x in "${!bad[@]}"; do case "${bad[$x]}" in */.git/modules/*) ;; *) j="$x"; break ;; esac; done
+  r="$(gitdir_repo "${bad[$j]}")"
+  if [ -n "$r" ]; then
+    fail "${why[$j]}. Check it; if you did it yourself, run sudo claude-vm forget-gitdir $r, then claude-vm setup-repos"
+  fi
+  fail "${why[$j]}. Check it; if you did it yourself, remove its line from $GITDIRS and run again"
+}
+
+# bind_paths (fix 2 item 2): the folders the session units bind on themselves, from the git wrapper's list:
+# each recorded folder under $CODE (a git folder, a submodule's under .git/modules, a nested clone's .git, a
+# .claude) and each folder between its checkout and it. A mount point cannot be renamed (EBUSY) but its parent
+# can (tora-v2/.git/modules moved takes collectors along), hence the folders between. The checkout itself is
+# not bound: renaming it needs a write in $CODE, which the sandbox does not allow. Guest paths, sorted, one a
+# line. Run bind_check first (bind_paths runs in a pipe: a fail there would not stop the caller).
+bind_paths() {
+  local ino kind p rest q c parts
+  [ -f "$GITDIRS" ] || return 0
+  while IFS=$'\t' read -r ino kind p; do
+    case "$p" in "$CODE"/*/*) ;; *) continue ;; esac
+    rest="${p#"$CODE"/}"
+    q="$CODE/${rest%%/*}"
+    IFS=/ read -ra parts <<<"${rest#*/}"
+    for c in "${parts[@]}"; do q="$q/$c"; echo "${q#"$R"}"; done
+  done <"$GITDIRS" | sort -u
+}
+# bind_check: every recorded path under $CODE has only A-Za-z0-9._/- (systemd would split or unquote others).
+bind_check() {
+  local ino kind p
+  [ -f "$GITDIRS" ] || return 0
+  while IFS=$'\t' read -r ino kind p; do
+    case "$p" in "$CODE"/*) [[ "$p" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "$p cannot be bound by systemd (a character outside A-Za-z0-9._/-)" ;; esac
+  done <"$GITDIRS"
+}
+# binds_conf: the drop-in both session templates get (claude-rc@ and claude-tmux@, every instance: a session
+# in one repo cannot rename another's folders either). "-": no error for a folder not there.
+binds_conf() {
+  local p l
+  l="$(bind_paths)"
+  echo "# Written by guest setup and claude-vm setup-repos from /var/lib/claude-vm/gitdirs (fix 2 item 2): do not edit."
+  echo "[Service]"
+  while read -r p; do [ -z "$p" ] || echo "BindPaths=-$p"; done <<<"$l"
+}
+BINDS_DROPIN=claude-vm-binds.conf
+# write_binds: binds_conf installed for both templates, after record_gitdirs. A bind is made when a unit
+# starts: when the drop-in or the list changed (a folder recorded anew), systemd reloads and the running
+# session units restart (a phone session in progress ends).
+write_binds() {
+  local t u c0 ch=0
+  bind_check
+  t="$(mktemp)"
+  binds_conf >"$t"
+  for u in claude-rc@ claude-tmux@; do
+    c0="$CHANGED"; CHANGED=0
+    put "$t" "$R/etc/systemd/system/$u.service.d/$BINDS_DROPIN" 644
+    [ "$CHANGED" = 0 ] || ch=1
+    CHANGED=$((c0 | CHANGED))
+  done
+  rm -f "$t"
+  [ "$ch" = 1 ] || [ "${GD_CHANGED:-0}" = 1 ] || return 0
+  systemctl daemon-reload
+  systemctl try-restart 'claude-rc@*.service' 'claude-tmux@*.service'
+  echo "the session units' bound folders changed: systemd reloaded, running claude-rc@ and claude-tmux@ units restarted"
 }
 
 # settings_args: vm-settings.py's options from $ETC/sandbox.conf (G51: SANDBOX_ALLOW_GITHUB, from setup.env).

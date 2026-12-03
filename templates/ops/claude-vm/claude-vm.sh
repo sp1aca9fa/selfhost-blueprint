@@ -245,10 +245,11 @@ case "$cmd" in
       # wall down: the guest wall loaded again from its root file (idempotent), the host table checked and
       # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
       vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
-      rm -f "$CHECKPAUSE" "$CHECKDRILL"
+      rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
     }
     trap vclean EXIT
+    mkdir -p "$RUN" && touch "$CHECKVERIFY" || fail "cannot write $CHECKVERIFY"
     PASSED=0 FAILED=()
     check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); printf 'verify: %s: FAIL %s\n' "$1" "${3:-}" | clean; fi; }
     # Both walls: the VM's own table listed (fix 1b item 9), then the probes.

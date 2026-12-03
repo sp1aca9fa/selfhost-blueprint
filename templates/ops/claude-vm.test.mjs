@@ -186,6 +186,10 @@ test('the qemu hook loads the wall for the VM on prepare and reconnect, and pass
     const a = hook(['claude-vm', ...op, '-'], big);
     assert.deepEqual(a, { code: 0, out: 'claude-vm-wall: the router\'s public address is unknown: wan4 stays empty until the check learns it\nclaude-vm-wall: OK: loaded (wan4 unknown)\n' });
     assert.notEqual(hash(), '');
+    // fix 2 item 7: a start (prepare) leaves its time for claude-vm-check; a reconnect is no start
+    const st = read(r('run/selfhost-box/claude-vm.started'));
+    if (op[0] === 'prepare') assert.ok(/^\d+\n$/.test(st) && Math.abs(Number(st) - Date.now() / 1000) < 60, st);
+    else assert.equal(st, '');
   }
   fresh();
   for (const args of [['claude-vm', 'start', 'begin', '-'], ['claude-vm', 'stopped', 'end', '-'], ['claude-vm', 'release', 'end', '-'],

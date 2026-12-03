@@ -8,7 +8,8 @@
 #   push-clean <repo> <8 hex>      removes those branches and the big file's object (made here, reachable
 #                                  from no ref after); nothing else
 #   units <login|token> <repo>...  the mode's unit files are the guest setup's copies, each repo's unit runs
-#                                  from them with no drop-in, and each repo's folder is trusted
+#                                  from them with one drop-in, the binds of the folders recorded now (fix 2
+#                                  item 2), and each repo's folder is trusted
 #   forget-gitdir <repo>           drops <repo>'s lines (its git folder, its .claude) from the git wrapper's
 #                                  list, after the owner checked a folder setup found replaced; the next
 #                                  `claude-vm setup-repos` records them again (fix 1b item 29)
@@ -36,12 +37,17 @@ if [ "$OP" = units ]; then
   for u in claude-rc@.service claude-tmux@.service; do
     cmp -s "$GLIB/$u" "$R/etc/systemd/system/$u" || fail "/etc/systemd/system/$u is not the guest setup's copy"
   done
+  bind_check
+  binds_conf | cmp -s - "$R/etc/systemd/system/$T.service.d/$BINDS_DROPIN" ||
+    fail "/etc/systemd/system/$T.service.d/$BINDS_DROPIN is not the binds of the folders recorded now: run claude-vm setup-repos"
   dirs=()
   for r in "$@"; do
     [[ "$r" =~ $name ]] && [[ "$r" != *..* ]] || fail "'$r' is not a repo name"
     o="$(systemctl show -p FragmentPath -p DropInPaths "$T$r.service")" || fail "systemctl show $T$r.service failed"
     grep -qx "FragmentPath=/etc/systemd/system/$T.service" <<<"$o" || fail "$T$r.service runs from '$(sed -n 's/^FragmentPath=//p' <<<"$o")', not /etc/systemd/system/$T.service"
-    grep -qx "DropInPaths=" <<<"$o" || fail "$T$r.service has drop-ins: $(sed -n 's/^DropInPaths=//p' <<<"$o")"
+    # one drop-in only: the binds setup wrote (fix 2 item 2), as the list makes them now
+    grep -qx "DropInPaths=/etc/systemd/system/$T.service.d/$BINDS_DROPIN" <<<"$o" ||
+      fail "$T$r.service has drop-ins other than /etc/systemd/system/$T.service.d/$BINDS_DROPIN: '$(sed -n 's/^DropInPaths=//p' <<<"$o")'"
     dirs+=("$CH/code/$r")
   done
   rc=0

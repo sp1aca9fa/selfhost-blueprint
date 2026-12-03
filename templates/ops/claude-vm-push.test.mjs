@@ -542,8 +542,8 @@ test('claude-vm-bundle: a branch over the limit is skipped and listed, the other
   assert.equal(a.code, 0, a.out);
   const out = join(D, day(0));
   assert.match(a.out, /^claude-vm-bundle: WARN: app: branch big skipped: over twice PUSH_MAX_MB \(2 MB\)/m);
-  assert.match(tail(a.out), /^claude-vm-bundle: OK: 2 repos bundled in \S+ \(\S+\); 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big; 2 old day\(s\) removed, 30 days kept$/);
-  assert.match(read(join(D, 'last-run')), /skipped \(over twice PUSH_MAX_MB\): app big;/);
+  assert.match(tail(a.out), /^claude-vm-bundle: OK: 2 repos bundled in \S+ \(\S+\); 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\); 2 old day\(s\) removed, 30 days kept$/);
+  assert.match(read(join(D, 'last-run')), /skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\);/);
   const heads = g(T, 'bundle', 'list-heads', join(out, 'app.bundle'));
   assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'fix')} refs/heads/fix$`, 'm'));
   assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'main')} refs/heads/main$`, 'm'));
@@ -559,9 +559,43 @@ test('claude-vm-bundle: a branch over the limit is skipped and listed, the other
   fs.rmSync(vmdir('tool'), { recursive: true });
   const b = bundle();
   assert.equal(b.code, 1);
-  assert.match(tail(b.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big; tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 2$/);
+  assert.match(tail(b.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\); tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 2$/);
   assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
   assert.ok(!fs.existsSync(join(D, day(31))));
+  assert.equal(pwned(), '');
+});
+
+// fix 2 item 6: the newest older bundle that still holds a skipped branch is kept through the prune.
+test('claude-vm-bundle: a skipped branch keeps the newest older bundle that holds it, past 30 days, with or without a FAIL', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'big');
+  commit(app, 'a big file', { 'big.bin': randomBytes(3 << 20) });
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  // older bundles: day 45 holds big, day 40 holds big too (the newest that does), day 31 only main
+  const mk = (d, ...refs) => { fs.mkdirSync(join(D, d), { recursive: true }); g(app, 'bundle', 'create', '-q', join(D, d, 'app.bundle'), ...refs); };
+  mk(day(45), 'big', 'main');
+  mk(day(40), 'big', 'main');
+  mk(day(31), 'main');
+  w(join(D, day(40), 'tool.bundle'), 'old');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), new RegExp(`; 1 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): app big \\(kept: ${day(40)}/app\\.bundle\\); 2 old day\\(s\\) removed, 30 days kept$`));
+  assert.deepEqual(fs.readdirSync(D).sort(), [day(40), day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
+  assert.match(g(T, 'bundle', 'list-heads', join(D, day(40), 'app.bundle')), /refs\/heads\/big$/m);
+  // a FAIL (tool gone): the kept file still stays; another repo's old file is never touched
+  w(join(D, day(45), 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), new RegExp(`app big \\(kept: ${day(40)}/app\\.bundle\\); tool: .*; old bundles of the repos that bundled removed: 1$`));
+  assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
+  assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
   assert.equal(pwned(), '');
 });
 

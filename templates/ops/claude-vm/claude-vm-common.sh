@@ -11,6 +11,11 @@ CHECKRELOADED="$STATE/claude-vm-check.wall-reloaded" CHECKPAUSE="$RUN/claude-vm-
 # Verify's 90 s drill (fix 1b item 15): while this mark is under 120 s old, claude-vm-check's reload alert
 # goes under its own key, so the drill does not use up the day's real wall-reloaded alert.
 CHECKDRILL="$RUN/claude-vm-check.drill"
+# Fix 2 item 7: the mark claude-vm verify keeps while it runs (its exit removes it; one under 30 min old holds
+# claude-vm-check's guest-wall check, since verify removes that wall for a step), and the time of the VM's
+# last start, written by the qemu hook as it loads the wall (the check waits 5 min after it: the guest wall
+# loads as the VM boots). Both in /run, so a host reboot clears them.
+CHECKVERIFY="$RUN/claude-vm-check.verify" VMSTARTED="$RUN/claude-vm.started"
 
 # Text from the VM shown on the owner's terminal: printable ASCII, tabs and newlines only (no escapes such
 # as OSC 52, which would write the owner's clipboard; fix 1b item 13).

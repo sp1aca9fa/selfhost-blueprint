@@ -75,12 +75,13 @@ printf 'Name:           %s\\nCPU(s):         %s\\nMax memory:     %s KiB\\n' "$n
 echo disable >"$D/autostart"
 : >"$D/blk"
 for x in "\${d[@]}"; do p="\${x#path=}"; p="\${p%%,*}"; case "$x" in *device=cdrom*) echo "file cdrom sda $p" ;; *) echo "file disk vda $p" ;; esac >>"$D/blk"; done
+for x in "\${d[@]}"; do case "$x" in *iotune.*) b="\${x#*iotune.total_bytes_sec=}"; i="\${x#*iotune.total_iops_sec=}"; printf 'total_bytes_sec: %s\\nread_bytes_sec : 0\\ntotal_iops_sec : %s\\n' "\${b%%,*}" "\${i%%,*}" >"$D/iotune" ;; esac; done
 IFS=, read -r a b mac <<<"$net"; echo "vnet0 network \${a#network=} \${b#model=} \${mac#mac=}" >"$D/ifl"
 [ -f "$FAKE/no-hook" ] || "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" "$n" prepare begin - </dev/null || { rm -r "$D"; exit 1; }
 echo running >"$D/state"`,
   virsh: `while [ "\${1:-}" = -c ] || [ "\${1:-}" = -r ]; do [ "$1" = -r ] && shift || shift 2; done
 D="$FAKE/dom/\${2:-}" N="$FAKE/net/\${2:-}"
-case "$1" in list | dom* | net-info | net-dumpxml) ;; *) echo "virsh $*" >>"$FAKE/log" ;; esac
+case "$1" in list | dom* | net-info | net-dumpxml) ;; blkdeviotune) [ $# = 4 ] || echo "virsh $*" >>"$FAKE/log" ;; *) echo "virsh $*" >>"$FAKE/log" ;; esac
 case "$1" in
   list) ls "$FAKE/dom" 2>/dev/null; echo ;;
   dominfo) [ -d "$D" ] && cat "$D/info" && printf 'Autostart:      %s\\n' "$(cat "$D/autostart")" ;;
@@ -91,6 +92,12 @@ case "$1" in
   change-media) sed -i "s#^file cdrom $3 .*#file cdrom $3 -#" "$D/blk" ;;
   shutdown | destroy) [ -f "$FAKE/no-shutdown" ] || echo "shut off" >"$D/state" ;;
   undefine) rm -r "$D" ;;
+  # $3 the target, then --config alone (read), or the caps to set (--live only on a running domain)
+  blkdeviotune) [ -d "$D" ] && [ "$3" = vda ] || exit 1
+    if [ $# = 4 ]; then cat "$D/iotune"; exit; fi
+    [ -f "$FAKE/iotune-ignored" ] && exit 0
+    case " $* " in *" --live "*) [ "$(cat "$D/state")" = running ] || exit 1 ;; esac
+    printf 'total_bytes_sec: %s\\nread_bytes_sec : 0\\ntotal_iops_sec : %s\\n' "$5" "$7" >"$D/iotune" ;;
   net-info) [ -d "$FAKE/net/$2" ] && printf 'Name: %s\\nActive:         %s\\nAutostart:      %s\\n' "$2" "$(cat "$FAKE/net/$2/active")" "$(cat "$FAKE/net/$2/autostart")" ;;
   net-dumpxml) N="$FAKE/net/$3"; [ -d "$N" ] && cat "$N/xml" ;;
   net-define) n="$(sed -nE 's#.*<name>(.*)</name>.*#\\1#p' "$2")"; mkdir -p "$FAKE/net/$n"; cp "$2" "$FAKE/net/$n/xml"; echo no >"$FAKE/net/$n/active"; echo no >"$FAKE/net/$n/autostart" ;;
@@ -557,6 +564,47 @@ test('refuses a VM_SUBNET that overlaps a host network: an address, a wider rout
   assert.equal(install(['--dry-run']).code, 0);
 });
 
+// fix 2 item 11: a changed VM_IO_* was compared nowhere, so it never reached the VM.
+test('the disk caps: a conf change is set on the domain (saved config, and live while it runs); a dry run only says it; caps that do not take FAIL', () => {
+  installed();
+  const conf = r('etc/selfhost-box/claude-vm.conf'), io = f('dom/claude-vm/iotune');
+  assert.equal(read(io), 'total_bytes_sec: 157286400\nread_bytes_sec : 0\ntotal_iops_sec : 3000\n');
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  w(conf, read(conf).replace(/^VM_IO_IOPS=.*$/m, 'VM_IO_IOPS=1500'));
+  const d = install(['--dry-run']);
+  assert.equal(d.code, 0, d.out);
+  assert.match(d.out, /the disk caps of claude-vm are 'total_bytes_sec 157286400 total_iops_sec 3000', the conf's VM_IO_BYTES_SEC=157286400 VM_IO_IOPS=1500: set below/);
+  assert.match(d.out, /^would run: virsh -c qemu:\/\/\/system blkdeviotune claude-vm vda --total-bytes-sec 157286400 --total-iops-sec 1500 --config --live$/m);
+  assert.match(read(io), /total_iops_sec : 3000/);
+  let a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('virsh blkdeviotune claude-vm vda --total-bytes-sec 157286400 --total-iops-sec 1500 --config --live'), log().join('\n'));
+  assert.equal(read(io), 'total_bytes_sec: 157286400\nread_bytes_sec : 0\ntotal_iops_sec : 1500\n');
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  // the VM shut off: the saved config only
+  w(f('dom/claude-vm/state'), 'shut off\n');
+  w(conf, read(conf).replace(/^VM_IO_BYTES_SEC=.*$/m, 'VM_IO_BYTES_SEC=104857600'));
+  fs.rmSync(f('log'));
+  install();
+  assert.ok(log().includes('virsh blkdeviotune claude-vm vda --total-bytes-sec 104857600 --total-iops-sec 1500 --config'), log().join('\n'));
+  assert.match(read(io), /^total_bytes_sec: 104857600$/m);
+  // libvirt takes the call but the caps stay: FAIL
+  w(f('dom/claude-vm/state'), 'running\n');
+  w(f('iotune-ignored'));
+  w(conf, read(conf).replace(/^VM_IO_IOPS=.*$/m, 'VM_IO_IOPS=2000'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /^claude-vm-install: FAIL: the disk caps of claude-vm did not take \(virsh blkdeviotune: 'total_bytes_sec 104857600 total_iops_sec 1500'\)$/);
+  // unreadable caps stop it before any change
+  fs.rmSync(io);
+  const s0 = snap();
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^claude-vm-install: FAIL: cannot read the disk caps of the domain claude-vm \(virsh blkdeviotune claude-vm vda --config\)$/m);
+  assert.deepEqual(snap(), s0);
+});
+
 test('refuses another libvirt domain, a claude-vm unlike the conf (prints the diff) and a network unlike the XML', () => {
   installed();
   const s0 = snap();
@@ -628,7 +676,7 @@ test('an existing disk is never replaced: no download, no convert; the VM is def
 test('cloud-init not done stops with the seed kept and the way back printed; a wait cut short is waited again, then the seed goes', () => {
   w(f('ci-out'), '....\nstatus: error\n');
   w(f('ci-rc'), '1');
-  const back = /^ {2}sudo virsh destroy claude-vm\n {2}sudo claude-vm-install --uninstall\n {2}sudo rm -f \/var\/lib\/libvirt\/images\/claude-vm\/disk\.qcow2\n {2}sudo claude-vm-install\n/m;
+  const back = /^ {2}sudo virsh destroy claude-vm\n {2}sudo virsh undefine claude-vm\n {2}sudo rm -f \/var\/lib\/libvirt\/images\/claude-vm\/disk\.qcow2\n {2}sudo claude-vm-install\n/m;
   let a = install();
   assert.equal(a.code, 1);
   assert.match(a.out, /cloud-init in the VM ended 'status: error' \(exit 1\): the seed stays/);
@@ -662,6 +710,35 @@ test('cloud-init not done stops with the seed kept and the way back printed; a w
   assert.equal(a.code, 1);
   assert.match(a.out, /the VM did not take ssh at 192\.168\.123\.10 for 10 minutes/);
   assert.equal(log().filter((l) => / true$/.test(l)).length, 60);
+});
+
+// fix 2 item 4: the way back, its lines run as printed and in order, ends in a fresh VM.
+test('cloud-init not done: the four printed lines, run in order, end in a new VM on a new disk', () => {
+  w(f('ci-out'), 'status: error\n');
+  w(f('ci-rc'), '1');
+  const a = install();
+  assert.equal(a.code, 1);
+  const lines = a.out.split('\n').filter((l) => l.startsWith('  sudo ')).map((l) => l.slice(7).split(' '));
+  assert.equal(lines.length, 4, a.out);
+  fs.rmSync(f('ci-rc'));
+  w(f('ci-out'), 'status: done\n');
+  fs.rmSync(f('log'));
+  const ran = [];
+  for (const [cmd, ...args] of lines) {
+    let p;
+    if (cmd === 'virsh') p = spawnSync(join(BIN, 'virsh'), args, { encoding: 'utf8', env: ENV() });
+    else if (cmd === 'rm' && args[0] === '-f') { fs.rmSync(r(args[1].slice(1)), { force: true }); p = { status: 0, stdout: '', stderr: '' }; }
+    else {
+      const x = r(`usr/local/sbin/${cmd}`); // as sudo finds it (secure_path)
+      p = fs.existsSync(x) ? spawnSync(join(ALLOW, 'bash'), [x, ...args], { encoding: 'utf8', env: ENV(), timeout: 120000 })
+        : { status: 127, stdout: '', stderr: `sudo: ${cmd}: command not found` };
+    }
+    ran.push(`${cmd} ${args.join(' ')}: exit ${p.status}${p.status ? ` ${p.stdout}${p.stderr}` : ''}`);
+  }
+  assert.deepEqual(ran.map((l) => l.replace(/: exit 0$/, '')), lines.map(([c, ...x]) => `${c} ${x.join(' ')}`), ran.join('\n'));
+  const L = log();
+  assert.ok(L.some((l) => l.startsWith('qemu-img convert ')) && L.some((l) => l.startsWith('virt-install ')), L.join('\n'));
+  assert.ok(!fs.existsSync(r(`${VD}/seed.iso`)));
 });
 
 test('the VM is stopped when the hook did not load the wall; the slice is checked after the drop-in', () => {
@@ -729,6 +806,18 @@ test('install adds the wall script to libvirtd\'s AppArmor local profile once an
   installed();
   assert.ok(!fs.existsSync(r('etc/apparmor.d')));
   assert.ok(!log().some((l) => l.startsWith('apparmor_parser')));
+  // fix 2 item 8: an uninstall stopped after the hook went still takes the line out on its next run
+  fresh();
+  const AAL2 = r('etc/apparmor.d/local/usr.sbin.libvirtd'); // fresh() made a new root
+  w(AAL2, '/srv/owner-rule r,\n');
+  installed();
+  assert.equal(read(AAL2), '/srv/owner-rule r,\n/usr/local/lib/selfhost-box/claude-vm/claude-vm-wall.sh PUx,\n');
+  fs.rmSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall'));
+  fs.rmSync(f('log'));
+  const v = install(['--uninstall']);
+  assert.equal(v.code, 0, v.out);
+  assert.equal(read(AAL2), '/srv/owner-rule r,\n');
+  assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/usr.sbin.libvirtd')}`) && log().includes('systemctl restart libvirtd'), log().join('\n'));
 });
 
 // Fix 1b item 21: the thin disk may grow to VM_DISK_GB; that plus the push floor must be free first.
@@ -774,6 +863,8 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
   const t = at(/^systemctl disable --now claude-vm-check\.timer$/), q = at(/^systemctl is-active --quiet claude-vm-check\.service$/);
   assert.ok(t >= 0 && q > t, L.join('\n'));
+  // fix 2 item 9: the other timers only after the wait
+  for (const x of ['claude-vm-bundle', 'wifi-watchdog', 'backups-check']) assert.ok(at(new RegExp(`^systemctl disable --now ${x}\\.timer$`)) > q, `${x}\n${L.join('\n')}`);
   assert.ok(q < at(/^virsh shutdown claude-vm$/) && q < at(/^nft delete table/), L.join('\n'));
   // it never stops: nothing more removed
   installed();
@@ -782,8 +873,10 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
   fs.rmSync(f('on-sleep'));
   const v = install(['--uninstall']);
   assert.equal(v.code, 1, v.out);
-  assert.match(v.out, /claude-vm-check\.service still runs after 2 minutes: nothing more removed/);
+  assert.match(v.out, /claude-vm-check\.service still runs after 2 minutes: nothing more removed \(its timer is off until this runs again; sudo systemctl enable --now claude-vm-check\.timer turns it back on\); run this again/);
   assert.ok(!log().some((l) => /virsh (shutdown|undefine)|nft delete/.test(l)));
+  // fix 2 item 9: the Wi-Fi watchdog, the backups check and the bundles keep running
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl disable')), ['systemctl disable --now claude-vm-check.timer']);
 });
 
 // --- claude-vm ---
@@ -1025,6 +1118,7 @@ case "$c" in
   *vm-wall-check*)
     # $FAKE/kill-at-<n>: the n-th wall check kills verify (fix 1b item 9), as a Ctrl-C or a lost ssh would
     n=$(($(cat "$FAKE/wall-checks" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/wall-checks"
+    [ ! -e "$BOX_ROOT/run/selfhost-box/claude-vm-check.verify" ] || echo "$n" >>"$FAKE/verify-mark"
     [ ! -f "$FAKE/kill-at-$n" ] || kill -TERM "$PPID"
     case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
   "sudo nft list table inet claude_guest_wall >/dev/null") [ ! -f "$FAKE/no-guest-wall" ] ;;
@@ -1199,6 +1293,9 @@ test('claude-vm verify killed with a wall down: its exit loads the guest wall an
     assert.ok(L.slice(k + 1).some((l) => /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft$/.test(l)), `${what}\n${L.join('\n')}`);
     assert.ok(fs.existsSync(f('nft-table')), what);
     assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-check.pause')), what);
+    // fix 2 item 7: verify's mark held claude-vm-check's guest-wall check while it ran; its exit removes it
+    assert.equal(read(f('verify-mark')).split('\n')[0], '1', what);
+    assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-check.verify')), what);
     assert.ok(!fs.existsSync(PASSF()), what);
   }
 });

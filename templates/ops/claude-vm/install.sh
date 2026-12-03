@@ -85,15 +85,18 @@ if [ "$UN" = 1 ]; then
   # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
   hasunits=0
   for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
+  # Only the check's timer before the wait (fix 2 item 9): a wait that fails then leaves the Wi-Fi watchdog
+  # and the backups check running; the others go after it.
   if [ "$hasunits" = 1 ]; then
-    for u in "${TIMERS[@]}"; do
-      [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] || change systemctl disable --now "$u"
-    done
+    [ "$(systemctl is-enabled claude-vm-check.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-check.timer
     if [ "$DRY" = 0 ]; then
       for ((i = 0; i < 60; i++)); do systemctl is-active --quiet claude-vm-check.service || break; sleep 2; done
       ! systemctl is-active --quiet claude-vm-check.service ||
-        fail "claude-vm-check.service still runs after 2 minutes: nothing more removed; run this again"
+        fail "claude-vm-check.service still runs after 2 minutes: nothing more removed (its timer is off until this runs again; sudo systemctl enable --now claude-vm-check.timer turns it back on); run this again"
     fi
+    for u in "${TIMERS[@]}"; do
+      [ "$u" = claude-vm-check.timer ] || [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] || change systemctl disable --now "$u"
+    done
   fi
   if has_virsh && "${V[@]}" dominfo "$VM_NAME" >/dev/null 2>&1; then
     # The guest's git diversion (fix 1b item 25) is undone in the VM first: the kept disk then holds a plain git.
@@ -111,15 +114,17 @@ if [ "$UN" = 1 ]; then
     change "${V[@]}" undefine "$VM_NAME" # its disk stays: it may hold unpushed work
   fi
   [ ! -x "$WALL" ] || change "$WALL" unload
-  if [ -e "$HOOK" ]; then
-    change rm -f "$HOOK"
-    if grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
-      { grep -vxF "$AALINE" "$AAL" || true; } >"$W/aa-local"
-      change install -m 644 "$W/aa-local" "$AAL"
-      [ ! -e "$AAP" ] || change apparmor_parser -r "$AAP"
-    fi
-    change systemctl restart libvirtd
+  # The AppArmor line goes whether or not the hook is still there (fix 2 item 8): a run stopped between the
+  # two would otherwise keep the PUx line for good.
+  x=0
+  if [ -e "$HOOK" ]; then change rm -f "$HOOK"; x=1; fi
+  if grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
+    { grep -vxF "$AALINE" "$AAL" || true; } >"$W/aa-local"
+    change install -m 644 "$W/aa-local" "$AAL"
+    [ ! -e "$AAP" ] || change apparmor_parser -r "$AAP"
+    x=1
   fi
+  [ "$x" = 0 ] || change systemctl restart libvirtd
   if has_virsh && x="$("${V[@]}" net-info "$VM_NET" 2>/dev/null)"; then
     ! grep -qE '^Active: +yes' <<<"$x" || change "${V[@]}" net-destroy "$VM_NET"
     change "${V[@]}" net-undefine "$VM_NET"
@@ -221,6 +226,15 @@ dom_facts() {
     awk 'NR > 2 && $2 == "disk" { print "disk", $1, $4 }' <<<"$b"
     awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"; } | sort
 }
+# The disk's caps (fix 2 item 11): libvirt's iotune of the domain's disk, in its saved config, as
+# "total_bytes_sec <n> total_iops_sec <n>" (virsh prints "name : value", spaced unevenly). Fails when unread.
+IOT_SET=0 IODEV=""
+iot_got() {
+  local x
+  x="$("${V[@]}" blkdeviotune "$VM_NAME" "$IODEV" --config)" || return 1
+  awk -F: '{ k = $1; v = $2; gsub(/[ \t]/, "", k); gsub(/[ \t]/, "", v) } k == "total_bytes_sec" || k == "total_iops_sec" { a[k] = v }
+    END { if (!("total_bytes_sec" in a) || !("total_iops_sec" in a)) exit 1; print "total_bytes_sec", a["total_bytes_sec"], "total_iops_sec", a["total_iops_sec"] }' <<<"$x"
+}
 net_bad() {
   local x p
   x="$("${V[@]}" net-dumpxml --inactive "$VM_NET")" || { echo "cannot read network $VM_NET"; return 0; }
@@ -242,6 +256,14 @@ if has_virsh; then
     got="$(dom_facts)" || fail "cannot read the domain $VM_NAME (virsh)"
     diff <(want_facts) <(printf '%s\n' "$got") >"$W/dom.diff" ||
       { echo "$NAME: FAIL: the domain $VM_NAME differs from the conf (- conf, + domain); nothing changed:"; grep '^[<>]' "$W/dom.diff" | sed 's/^</-/; s/^>/+/'; exit 1; }
+    # The caps are set in place below (virsh blkdeviotune), so a changed VM_IO_* takes without a new VM.
+    IODEV="$("${V[@]}" domblklist "$VM_NAME" --details | awk -v s="$VD/disk.qcow2" '$2 == "disk" && $4 == s { print $3 }')"
+    [[ "$IODEV" =~ ^[a-z]{2,4}[a-z0-9]{0,4}$ ]] || fail "cannot find the target of $VD/disk.qcow2 in the domain $VM_NAME (virsh domblklist)"
+    iot="$(iot_got)" || fail "cannot read the disk caps of the domain $VM_NAME (virsh blkdeviotune $VM_NAME $IODEV --config)"
+    if [ "$iot" != "total_bytes_sec $VM_IO_BYTES_SEC total_iops_sec $VM_IO_IOPS" ]; then
+      IOT_SET=1
+      echo "$NAME: the disk caps of $VM_NAME are '$iot', the conf's VM_IO_BYTES_SEC=$VM_IO_BYTES_SEC VM_IO_IOPS=$VM_IO_IOPS: set below"
+    fi
   fi
   if "${V[@]}" net-info "$VM_NET" >/dev/null 2>&1; then
     why="$(net_bad)"
@@ -406,6 +428,15 @@ if [ "$HAVE_DOM" = 0 ]; then
 fi
 x="$(has_virsh && "${V[@]}" dominfo "$VM_NAME" 2>/dev/null)" || x=""
 grep -qE '^Autostart: +enable' <<<"$x" || change "${V[@]}" autostart "$VM_NAME"
+# The disk caps changed in the conf (fix 2 item 11): in the saved config, and in the running VM too.
+if [ "$IOT_SET" = 1 ]; then
+  live=() && [ "$(domstate)" != running ] || live=(--live)
+  change "${V[@]}" blkdeviotune "$VM_NAME" "$IODEV" --total-bytes-sec "$VM_IO_BYTES_SEC" --total-iops-sec "$VM_IO_IOPS" --config "${live[@]}"
+  if [ "$DRY" = 0 ]; then
+    iot="$(iot_got)" && [ "$iot" = "total_bytes_sec $VM_IO_BYTES_SEC total_iops_sec $VM_IO_IOPS" ] ||
+      fail "the disk caps of $VM_NAME did not take (virsh blkdeviotune: '${iot:-unread}')"
+  fi
+fi
 
 # cloud-init: done, or stop with its own account. While the seed exists, the first boot is unconfirmed.
 if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
@@ -424,7 +455,8 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
       # and the disk go, so the next install makes a fresh disk and a new seed. The disk holds no work yet.
       if ! grep -qx 'status: running' <<<"$out"; then
         echo "$NAME: to start the VM over (its disk is erased: nothing has run in it yet), run these one at a time:"
-        printf '  %s\n' "sudo virsh destroy $VM_NAME" "sudo claude-vm-install --uninstall" "sudo rm -f ${VD#"$R"}/disk.qcow2" "sudo claude-vm-install"
+        # undefine, not --uninstall (fix 2 item 4): that removes claude-vm-install itself, so the last line failed.
+        printf '  %s\n' "sudo virsh destroy $VM_NAME" "sudo virsh undefine $VM_NAME" "sudo rm -f ${VD#"$R"}/disk.qcow2" "sudo claude-vm-install"
       fi
       fail "cloud-init in the VM ended '${out##*$'\n'}' (exit $rc): the seed stays for a re-run"
     fi

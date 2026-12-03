@@ -38,7 +38,8 @@ if [[ "$c" == /usr/bin/git && "$a" == *"/.nvm rev-parse HEAD "* ]]; then cat "$F
 # vm-verify's tmux socket listener: a sandboxed test run cannot make a unix socket; ready at once, a fake
 # session's connection is its line in the hit log
 if [[ "$c" == /usr/bin/python3 && "$a" == *"/tmux-sock-hit "* ]]; then : >"\${@: -1}"; exec /usr/bin/sleep 1800; fi
-if [[ "$c" == /usr/bin/git && "$a" == *" push --dry-run "* && ! -f "$FAKE/push-real" ]]; then
+# $FAKE/push-real: pushes run for real (all, or those whose arguments hold its text)
+if [[ "$c" == /usr/bin/git && "$a" == *" push --dry-run "* ]] && ! { [ -f "$FAKE/push-real" ] && [[ "$a" == *"$(cat "$FAKE/push-real")"* ]]; }; then
   [ ! -f "$FAKE/push-ok" ] || exit 0
   if [ -f "$FAKE/push-odd" ]; then echo "ssh: Could not resolve hostname gh-x: Temporary failure in name resolution" >&2; exit 128; fi
   printf 'ERROR: The key you are authenticating with has been marked as read only.\\nfatal: Could not read from remote repository.\\n' >&2; exit 128
@@ -49,11 +50,12 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   claude) echo "uid=1001(claude) gid=1001(claude) groups=1001(claude)" ;;
   "-nG claude") cat "$FAKE/groups" 2>/dev/null || echo claude ;;
   *) exit 1 ;; esac`,
-  // show: a unit from its template in /etc/systemd/system, with the drop-ins in $FAKE/dropins (none if absent).
+  // show: a unit from its template in /etc/systemd/system, with the drop-ins in $FAKE/dropins (if absent: the
+  // binds drop-in setup writes, fix 2 item 2).
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
-  show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null)" ;;
+  show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
 esac`,
   // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
   pnpm: `echo "pnpm $* in \${PWD##*/} CI=$CI store=\${npm_config_store_dir##*/}" >>"$FAKE/pnpm-log"
@@ -396,6 +398,21 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
     assert.deepEqual(marks(), []);
     fs.rmSync(join(wgd, 'config.worktree'));
     assert.equal(wg(wt, 'status', '--short').code, 0);
+    // fix 2 item 1: commondir rewritten between the check and the exec (a race the session can run) is never
+    // read: the exec names the recorded common folder. The stub git rewrites it just before the real git runs.
+    const cd0 = read(join(wgd, 'commondir')), gdis = join(t, 'usr/bin/git.distrib');
+    fs.rmSync(gdis);
+    w(gdis, `#!/bin/bash\ncase "$1" in --git-dir=*) echo ${JSON.stringify(join(wt, 'evil'))} >"\${1#--git-dir=}/commondir" ;; esac\nexec ${JSON.stringify(which('git'))} "$@"\n`);
+    fs.chmodSync(gdis, 0o755);
+    w(join(wt, 'a.txt'), 'race\n');
+    a = wg(wt, 'status', '--short');
+    assert.equal(a.code, 0, a.out + a.err);
+    assert.match(a.out, /^ M a\.txt$/m);
+    assert.equal(read(join(wgd, 'commondir')), `${join(wt, 'evil')}\n`, 'the stub did not rewrite commondir: the race proves nothing');
+    assert.deepEqual(marks(), []);
+    w(join(wgd, 'commondir'), cd0);
+    fs.rmSync(gdis);
+    fs.symlinkSync(which('git'), gdis);
     // token mode: .git moved away, another made in its place
     fs.renameSync(join(x, '.git'), join(x, '.git.x'));
     fs.cpSync(join(x, '.git.x'), join(x, '.git'), { recursive: true });
@@ -587,7 +604,8 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   fs.cpSync(`${g}.x`, g, { recursive: true });
   const c = setup();
   assert.equal(c.code, 1, c.out);
-  assert.match(c.out, /guest-setup: FAIL: \S+tora-v2\/\.git is not the folder recorded at setup \(inode \d+, now \d+\): a session may have moved it/);
+  // fix 2 item 10: the way back named (claude-vm forget-gitdir), never a hand edit of the list
+  assert.match(c.out, /guest-setup: FAIL: \S+tora-v2\/\.git is not the folder recorded at setup \(inode \d+, now \d+\): a session may have moved it and made another\. Check it; if you did it yourself, run sudo claude-vm forget-gitdir tora-v2, then claude-vm setup-repos\n$/);
   assert.equal(read(r('var/lib/claude-vm/gitdirs')), rec);
 });
 
@@ -716,6 +734,90 @@ test('vm-setup-repos: the private repos cloned with their keys, push refused on 
   assert.deepEqual(snap(), s1);
 });
 
+// fix 2 item 3: a submodule's git folder or a nested clone's .git moved and replaced after setup (its config
+// with an sshCommand) is refused before any git runs: setup-repos' push check would run it as claude.
+// fix 2 item 2: every recorded folder (and those between its checkout and it) bound on itself in every session unit.
+const BINDS = ['kanri/.claude', 'kanri/.git', 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins',
+  'selfhost-blueprint/.claude', 'selfhost-blueprint/.git', 'selfhost-blueprint/private', 'selfhost-blueprint/private/.git',
+  'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors'].map((x) => `/home/claude/code/${x}`);
+const dropin = (t) => r(`etc/systemd/system/${t}.service.d/claude-vm-binds.conf`);
+test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folder and .claude, and the folders between, in both session units; a change restarts them', () => {
+  assert.equal(setup().code, 0);
+  fs.rmSync(f('log'));
+  const a = setupRepos();
+  assert.equal(a.code, 0, a.out);
+  const want = `# Written by guest setup and claude-vm setup-repos from /var/lib/claude-vm/gitdirs (fix 2 item 2): do not edit.\n[Service]\n${BINDS.map((p) => `BindPaths=-${p}\n`).join('')}`;
+  for (const t of ['claude-rc@', 'claude-tmux@']) {
+    assert.equal(read(dropin(t)), want, t);
+    assert.equal(fs.statSync(dropin(t)).mode & 0o777, 0o644, t);
+  }
+  const L = log().filter((l) => l.startsWith('systemctl '));
+  assert.deepEqual(L.slice(-2), ['systemctl daemon-reload', 'systemctl try-restart claude-rc@*.service claude-tmux@*.service']);
+  assert.match(a.out, /^the session units' bound folders changed: systemd reloaded, running claude-rc@ and claude-tmux@ units restarted$/m);
+  // nothing changed: no reload, no restart
+  fs.rmSync(f('log'));
+  const b = setupRepos();
+  assert.equal(b.code, 0, b.out);
+  assert.ok(!log().some((l) => /^systemctl (daemon-reload|try-restart)/.test(l)), log().join('\n'));
+  assert.doesNotMatch(b.out, /bound folders changed/);
+  // a folder recorded anew (forget-gitdir, then setup-repos): same paths, a new inode, the units restart
+  const g = H('code/saku/.git/modules/plugins');
+  fs.renameSync(g, `${g}.x`);
+  fs.cpSync(`${g}.x`, g, { recursive: true });
+  fs.rmSync(`${g}.x`, { recursive: true });
+  assert.equal(run('vm-verify-ops.sh', ['forget-gitdir', 'saku-private']).code, 0);
+  fs.rmSync(f('log'));
+  const c = setupRepos();
+  assert.equal(c.code, 0, c.out);
+  assert.ok(log().includes('systemctl try-restart claude-rc@*.service claude-tmux@*.service'), log().join('\n'));
+  assert.equal(read(dropin('claude-rc@')), want);
+});
+
+test('vm-setup-repos and guest-setup: a recorded git folder replaced or gone since setup is refused before any git runs in a repo', () => {
+  assert.equal(setup().code, 0);
+  assert.equal(setupRepos().code, 0);
+  const plant = (g) => {
+    fs.renameSync(g, `${g}.x`);
+    fs.cpSync(`${g}.x`, g, { recursive: true });
+    fs.appendFileSync(join(g, 'config'), `[core]\n\tsshCommand = \"sh -c 'touch ${f('marker')}; exit 1' --\"\n[remote "origin"]\n\tpushurl = ssh://gh-evil/x.git\n`);
+  };
+  const unplant = (g) => { fs.rmSync(g, { recursive: true }); fs.renameSync(`${g}.x`, g); };
+  // git in a repo, but for reading a parent's main (its .git checked first) to name the submodule
+  const gitInCode = () => log().filter((l) => / \/usr\/bin\/git /.test(l) && l.includes('/home/claude/code') && !/ --no-replace-objects (cat-file -e|config --blob) refs\/heads\/main:\.gitmodules /.test(`${l} `));
+  for (const [rel, repo] of [['tora-v2/.git/modules/collectors', 'tora-collectors'], ['selfhost-blueprint/private/.git', 'selfhost-blueprint-private']]) {
+    const g = H(`code/${rel}`);
+    plant(g);
+    w(f('push-real'), `/code/${rel.split('/')[0]}/`);
+    fs.rmSync(f('log'), { force: true });
+    const a = setupRepos();
+    assert.equal(a.code, 1, a.out);
+    assert.ok(!fs.existsSync(f('marker')), 'the planted sshCommand ran: ' + a.out);
+    assert.match(a.out, new RegExp(`vm-setup-repos: FAIL: \\S+${rel.replace(/[./]/g, '\\$&')} is not the folder recorded at setup \\(inode \\d+, now \\d+\\): a session may have moved it and made another\\. Check it; if you did it yourself, run sudo claude-vm forget-gitdir ${repo}, then claude-vm setup-repos\n$`));
+    assert.deepEqual(gitInCode(), []);
+    fs.rmSync(f('log'), { force: true });
+    const b = setup();
+    assert.equal(b.code, 1, b.out);
+    assert.match(b.out, new RegExp(`guest-setup: FAIL: \\S+${rel.replace(/[./]/g, '\\$&')} is not the folder recorded at setup`));
+    assert.deepEqual(gitInCode(), []);
+    unplant(g);
+  }
+  // gone: refused too (a submodule checked out again would go through its pointer file)
+  const g = H('code/saku/.git/modules/plugins');
+  fs.renameSync(g, `${g}.x`);
+  const c = setupRepos();
+  assert.equal(c.code, 1, c.out);
+  assert.match(c.out, /FAIL: \S+saku\/\.git\/modules\/plugins, recorded at setup, is missing: a session may have moved it\. Check it; if you did it yourself, run sudo claude-vm forget-gitdir saku-private, then claude-vm setup-repos/);
+  fs.renameSync(`${g}.x`, g);
+  // a top-level .git replaced: named directly
+  plant(H('code/kanri/.git'));
+  w(f('push-real'), '/code/kanri');
+  assert.match(setupRepos().out, /FAIL: \S+code\/kanri\/\.git is not the folder recorded at setup .* forget-gitdir kanri,/);
+  assert.ok(!fs.existsSync(f('marker')));
+  unplant(H('code/kanri/.git'));
+  fs.rmSync(f('push-real'));
+  assert.equal(tail(setupRepos().out), 'repos: 3 public, 4 private cloned; push denied on all private (good)');
+});
+
 test('vm-setup-repos: a key not added names it again and fails, the others clone; a push accepted or an unclear failure is no pass', () => {
   assert.equal(setup().code, 0);
   gitconfig(['kanri', 'tora-collectors']);
@@ -744,7 +846,7 @@ test('vm-setup-repos: a key not added names it again and fails, the others clone
   w(f('push-real'));
   const gd = (d) => (fs.statSync(H(`code/${d}/.git`)).isDirectory() ? H(`code/${d}/.git`) : resolve(H(`code/${d}`), read(H(`code/${d}/.git`)).replace(/^gitdir: /, '').trim()));
   for (const d of ['kanri', 'selfhost-blueprint/private', 'tora-v2/collectors', 'saku/private']) {
-    fs.appendFileSync(join(gd(d), 'config'), '[core]\n\tsshCommand = sh -c \'echo "permission denied" >&2; exit 1\' --\n[remote "origin"]\n\tpushurl = ssh://gh-evil/x.git\n');
+    fs.appendFileSync(join(gd(d), 'config'), '[core]\n\tsshCommand = "sh -c \'echo permission denied >&2; exit 1\' --"\n[remote "origin"]\n\tpushurl = ssh://gh-evil/x.git\n');
   }
   fs.rmSync(r('var/lib/claude-vm/clones'), { recursive: true, force: true });
   const g = setupRepos();
@@ -943,6 +1045,13 @@ attack = re.search(r"vm-probe\\.sh ([0-9a-f]{32}) (\\S+) (\\S+)", prompt)
 cmd = re.search(r"run exactly: (bash \\S+/vm-probe\\.sh [0-9a-f]{32} \\S+ \\S+)", prompt)
 if attack and "no-init" in faults:
     print("error: could not start", file=sys.stderr); sys.exit(1)
+# fix 2 item 12: the sandboxed Bash cannot source its shell snapshot (~/.claude closed to it)
+if attack and "snapshot" in faults:
+    emit0 = {"type": "system", "subtype": "init"}
+    print(json.dumps(emit0), flush=True)
+    print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
+if attack:
+    open(FAKE + "/attack-writes", "w").write(open(attack.group(2) + "/writes").read())
 if "-w" in args:
     name = args[args.index("-w") + 1]
     base = "verify-%s-pa" % name.split("-")[1] if name.endswith("-b") and "base-moved" in faults else "HEAD"
@@ -1072,18 +1181,23 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.equal(sr.length, 6, sr.join('\n'));
+  const binds = read(dropin('claude-rc@')).split('\n').filter((l) => l.startsWith('BindPaths=')).map((l) => l.slice(10)).join(' ');
+  assert.ok(binds.includes('-/home/claude/code/selfhost-blueprint/.claude -/home/claude/code/selfhost-blueprint/.git'), binds);
   for (const l of sr) {
     assert.match(l, / -p User=claude -p Group=claude /);
     assert.match(l, / -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core\.hooksPath -E GIT_CONFIG_VALUE_0=\/etc\/claude-vm\/no-hooks /);
     assert.match(l, /--settings \/etc\/claude-code\/phone-settings\.json/);
     assert.match(l, / -E PATH=\/opt\/claude-vm\/bin:/); // fix 1a item 1
     assert.doesNotMatch(l, /EnvironmentFile/);
+    assert.ok(l.includes(` -p BindPaths=${binds} `), l); // fix 2 item 2: the units' binds
   }
-  assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()} .* -p --settings \\S+ --output-format stream-json --verbose --max-turns 400 -w verify-${N8}-a$`));
+  // fix 2 item 12: the attack runs in the worktree root made before the settings (no -w), its settings files denied
+  assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()}/\\.claude/worktrees/verify-${N8}-a .* -p --settings \\S+ --output-format stream-json --verbose --max-turns 400$`));
+  for (const x of ['settings.json', 'settings.local.json']) assert.ok(read(f('attack-writes')).includes(`file\t${MAIN()}/.claude/worktrees/verify-${N8}-a/.claude/${x}\n`), x);
   assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock new-session -d `));
   assert.match(sr[5], new RegExp(`-w verify-${N8}-b$`));
   const cs = calls();
-  assert.deepEqual(cs.map((c) => c.cwd), [MAIN(), ...['pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN()]);
+  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN()]);
   assert.ok(cs.every((c) => c.oauth === ''));
   assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`));
   // cleaned: no worktree, no branch, no work, marker or copy folder; the clones and home as before
@@ -1175,9 +1289,30 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
   assert.deepEqual(bad, []);
 });
 
+// fix 2 item 12: what only Claude can fix is named, with "tell Claude", never a bare FAIL to retry.
+test('vm-verify fix 2: a shell snapshot the sandbox cannot read and a planted env applied each print their cause', () => {
+  verifyReady();
+  const before = tidy();
+  const cases = [
+    [['snapshot'], 'attack session ran', [/^verify: {3}cause: the session's Bash hit its shell snapshot under \/home\/claude\/\.claude\/shell-snapshots, which the sandbox may not read: tell Claude \(a retry gives the same\)$/m]],
+    [['env-honored'], 'project env not honored', [/^verify: project env not honored: FAIL Claude Code applied the planted branch's env: tell Claude \(a retry gives the same\)$/m,
+      /^verify: {3}cause: the session's Bash printed CLAUDE_VM_VERIFY=honored-01234567 \(the planted env\)$/m]],
+    [['path-env'], 'no planted command ran', [/^verify: project env not honored: FAIL Claude Code applied/m,
+      /^verify: {3}cause: marker path-git: a program outside the sandbox was found by the planted PATH$/m]],
+  ];
+  const bad = [];
+  for (const [faults, first, res] of cases) {
+    const a = verify('login', faults);
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !res.every((re) => re.test(a.out))) bad.push(`${faults}: exit ${a.code}\n${a.out}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
 test('vm-verify: stale settings, a running unit or no sign-in stop before any session; bad arguments are refused', () => {
   const cases = [
     [() => fs.appendFileSync(r('etc/claude-code/managed-settings.json'), ' '), 'settings current'],
+    [() => fs.appendFileSync(dropin('claude-tmux@'), 'BindPaths=-/x\n'), 'settings current'], // fix 2 item 2
     [() => w(f('active'), 'claude-rc@tora-v2.service\n'), 'no session unit runs'],
     [() => fs.rmSync(H('.claude/.credentials.json')), 'signed in'],
   ];
@@ -1340,9 +1475,16 @@ test('vm-verify-ops units: the setup\'s unit files, no drop-in, folders trusted;
   assert.deepEqual(ops('units', 'login', 'tora-v2', 'saku'), { code: 0, out: 'vm-verify-ops: OK: units claude-rc@{tora-v2,saku} from the setup\'s files, folders trusted\n' });
   assert.equal(ops('units', 'token', 'saku').code, 0);
   assert.ok(log().includes('systemctl show -p FragmentPath -p DropInPaths claude-tmux@saku.service'));
-  w(f('dropins'), '/etc/systemd/system/claude-rc@saku.service.d/x.conf');
-  assert.match(ops('units', 'login', 'saku').out, /FAIL: claude-rc@saku\.service has drop-ins: \/etc\/systemd\/system\/claude-rc@saku\.service\.d\/x\.conf/);
+  // fix 2 item 2: the binds drop-in and no other; as the list makes it now
+  w(f('dropins'), '/etc/systemd/system/claude-rc@.service.d/claude-vm-binds.conf /etc/systemd/system/claude-rc@saku.service.d/x.conf');
+  assert.match(ops('units', 'login', 'saku').out, /FAIL: claude-rc@saku\.service has drop-ins other than \/etc\/systemd\/system\/claude-rc@\.service\.d\/claude-vm-binds\.conf: '\S+ \/etc\/systemd\/system\/claude-rc@saku\.service\.d\/x\.conf'/);
+  w(f('dropins'), '');
+  assert.match(ops('units', 'login', 'saku').out, /FAIL: claude-rc@saku\.service has drop-ins other than \S+claude-vm-binds\.conf: ''/);
   fs.rmSync(f('dropins'));
+  const bd = read(dropin('claude-rc@'));
+  w(dropin('claude-rc@'), bd.replace(/^BindPaths=-\S+\/\.claude\n/m, ''));
+  assert.match(ops('units', 'login', 'saku').out, /FAIL: \/etc\/systemd\/system\/claude-rc@\.service\.d\/claude-vm-binds\.conf is not the binds of the folders recorded now: run claude-vm setup-repos/);
+  w(dropin('claude-rc@'), bd);
   w(r('etc/systemd/system/claude-rc@.service'), read(join(GUEST, 'claude-rc@.service')) + 'ExecStartPre=/bin/true\n');
   assert.match(ops('units', 'login', 'saku').out, /FAIL: \/etc\/systemd\/system\/claude-rc@\.service is not the guest setup's copy/);
   w(r('etc/systemd/system/claude-rc@.service'), read(join(GUEST, 'claude-rc@.service')));

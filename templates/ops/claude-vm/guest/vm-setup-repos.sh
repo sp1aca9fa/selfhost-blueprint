@@ -14,6 +14,8 @@ NAME=vm-setup-repos
 [ $# = 0 ] || { echo "usage: vm-setup-repos" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || fail "run as root"
 read_repos
+# Every folder recorded at the last setup is as recorded, before any git runs (fix 2 item 3).
+check_gitdirs
 for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] || fail "$CH/$x exists: no git credential may be in the VM"; done
 [ -z "$(gitc config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
 
@@ -81,8 +83,9 @@ for i in "${!REPO[@]}"; do
       ensure_tree "$d"
     fi
   fi
-  # A read-only key: GitHub refuses the push when it opens. --dry-run sends nothing.
-  out="$(gitc -C "$d" push --dry-run --porcelain origin HEAD:refs/heads/claude-vm-push-probe 2>&1)" &&
+  # A read-only key: GitHub refuses the push when it opens. --dry-run sends nothing. On the checked git folder
+  # by --git-dir (fix 2 item 3), never through a submodule's pointer file, which a session can rewrite.
+  out="$(gitc --git-dir="$g" push --dry-run --porcelain origin HEAD:refs/heads/claude-vm-push-probe 2>&1)" &&
     fail "a push from ${REPO[$i]} was accepted: its deploy key has write access (untick 'Allow write access' on GitHub)"
   grep -qxF "$RO" <<<"$out" ||
     fail "the push check of ${REPO[$i]} failed without a refusal, so nothing is proven: $(tail -1 <<<"$out")"
@@ -101,4 +104,5 @@ for i in "${!REPO[@]}"; do
 done
 write_settings
 record_gitdirs
+write_binds
 echo "repos: $NPUB public, $NPRIV private cloned; push denied on all private (good)"

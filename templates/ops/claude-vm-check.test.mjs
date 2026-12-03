@@ -458,6 +458,120 @@ test('claude-vm-check hourly: the guest wall is listed in the VM while it runs; 
   assert.ok(!log().includes('claude-vm guest-wall'));
 });
 
+// Fix 2 item 7: verify removes the guest wall for a step, and a booting VM loads it late: neither alerts; the
+// check waits, due, and runs on the first minute after.
+test('claude-vm-check: the guest wall waits while verify runs (30 min at most) and in the VM\'s first 5 min, then is checked', () => {
+  const V = () => r(`${RN}/claude-vm-check.verify`), S = () => r(`${RN}/claude-vm.started`); // fresh() makes a new root
+  const gw = () => log().filter((l) => l === 'claude-vm guest-wall').length;
+  w(f('gw-fail'));
+  w(V());
+  fileTime(V(), now() - 600);
+  let a = check();
+  assert.match(a.out, /the VM's own wall is checked once claude-vm verify ends/);
+  assert.deepEqual([gw(), sent()], [0, '']);
+  tick(60);
+  check();
+  assert.deepEqual([gw(), sent()], [0, '']);
+  // verify ended (its exit removes the mark): the next minute checks it, once
+  fs.rmSync(V());
+  tick(60);
+  check();
+  assert.equal(gw(), 1);
+  assert.match(sent(), /the VM's own wall is not loaded/);
+  tick(60);
+  check();
+  assert.equal(gw(), 1);
+  // a mark 30 min old is a verify that died: no wait
+  fresh();
+  w(f('gw-fail'));
+  w(V());
+  fileTime(V(), now() - 1800);
+  check();
+  assert.equal(gw(), 1);
+  assert.match(sent(), /the VM's own wall is not loaded/);
+  // the VM started 2 min ago: waits until it is up 5 min
+  fresh();
+  w(f('gw-fail'));
+  w(S(), `${now() - 120}\n`);
+  a = check();
+  assert.match(a.out, /the VM's own wall is checked once the VM is up 5 min/);
+  assert.deepEqual([gw(), sent()], [0, '']);
+  tick(120);
+  check();
+  assert.equal(gw(), 0);
+  tick(60);
+  check();
+  assert.equal(gw(), 1);
+  assert.match(sent(), /the VM's own wall is not loaded/);
+  // a start or a mark from the future holds nothing; the VM stopped clears the due check
+  fresh();
+  w(f('gw-fail'));
+  w(S(), `${now() + 600}\n`);
+  w(V());
+  fileTime(V(), now() + 600);
+  check();
+  assert.equal(gw(), 1);
+  fresh();
+  w(V());
+  fileTime(V(), now() - 60);
+  check();
+  w(f('vmstate'), 'shut off\n');
+  fs.rmSync(V());
+  tick(60);
+  check();
+  assert.equal(gw(), 0);
+  assert.ok(!fs.existsSync(r(`${RN}/claude-vm-check.guest-wall-due`)));
+});
+
+// Fix 2 item 5: a VM check of its own goes up again once the VM is fine: an hourly success ping.
+test('claude-vm-check: with VM_HC_URL an hourly run with nothing to alert pings success; an alert, sent or sent today, or a queued one holds it', () => {
+  const pings = () => log().filter((l) => /^curl .* https:\/\/hc\.example\/ping\/vm$/.test(l)).length;
+  check();
+  assert.ok(!log().some((l) => /^curl /.test(l)), log().join('\n')); // the box's check never gets one
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  tick(3600);
+  check();
+  assert.equal(pings(), 1);
+  assert.ok(log().some((l) => /--data-raw claude-vm-check: OK: nothing to alert in the hourly run https:\/\/hc\.example\/ping\/vm$/.test(l)), log().join('\n'));
+  tick(60);
+  check();
+  assert.equal(pings(), 1); // hourly only
+  // the VM down: its alert, then the same alert already sent today, each hold the ping
+  w(f('vmstate'), 'shut off\n');
+  for (let i = 0; i < 4; i++) { tick(60); check(); }
+  assert.match(sent(), /claude-vm is shut off for 3 min/);
+  tick(3600);
+  const a = check();
+  assert.match(a.out, /claude-vm is shut off .*\(alerted today\)/);
+  assert.equal(pings(), 1);
+  // up again: the next hourly run pings
+  w(f('vmstate'), 'running\n');
+  tick(3600);
+  check();
+  assert.equal(pings(), 2);
+  // an alert queued (healthchecks down): no ping while it waits
+  w(f('hc-down'));
+  w(f('wall-bad'));
+  tick(3600);
+  check();
+  assert.equal(pings(), 2);
+  assert.ok(fs.readdirSync(r(`${ST}/claude-vm-alerts-pending`)).length > 0);
+  // still down an hour later, nothing new: the queue holds the ping
+  tick(3600);
+  check();
+  assert.equal(pings(), 2);
+  // healthchecks back: the next run sends the queued alert first, and that run does not ping
+  fs.rmSync(f('hc-down'));
+  tick(3600);
+  check();
+  assert.equal(pings(), 2);
+  assert.deepEqual(fs.readdirSync(r(`${ST}/claude-vm-alerts-pending`)), []);
+  assert.match(sent(), /the host wall was not as loaded/);
+  tick(3600);
+  check();
+  assert.equal(pings(), 3);
+});
+
 // Fix 1b item 19: VM_HC_URL sends the VM's alerts to a check of their own.
 test('claude-vm-check: with VM_HC_URL its alerts go there, not to the box\'s check', () => {
   conf('VM_HC_URL', 'https://hc.example/ping/vm');
@@ -661,6 +775,12 @@ test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h
   check();
   assert.match(sent(), /the newest bundle in \S+ is 38 h old \(over 36 h\)/);
   assert.match(sent(), /the last bundle run failed: tora-v2: ssh failed/);
+  // fix 2 item 6: an OK run that skipped a branch alerts, naming it and the copy kept
+  fileTime(join(B(), '2026-12-02/saku.bundle'), now() - 3600);
+  w(join(B(), 'last-run'), '2026-12-03T03:00:00Z claude-vm-bundle: OK: 2 repos bundled in /x (1M); 1 branch(es) skipped (over twice PUSH_MAX_MB): saku big (kept: 2026-11-01/saku.bundle); 0 old day(s) removed, 30 days kept\n');
+  tick(3600);
+  check();
+  assert.match(sent(), /^claude-vm-check: the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles \(push or delete them in the VM\): saku big \(kept: 2026-11-01\/saku\.bundle\)$/m);
   // the timers: each once enabled, from its own stamp
   fresh();
   unit('wifi-watchdog.timer', { enabled: 'enabled' });

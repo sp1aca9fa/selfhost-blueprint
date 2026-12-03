@@ -11,6 +11,9 @@
 # limit alone is skipped, named in a WARN line and in the verdict (OK still), and the others are bundled
 # together again from the checked scratch repo. A FAIL still prunes, by date, the old bundles of each repo
 # that bundled today (never a whole folder, never another repo's file).
+# Fix 2 item 6: a skipped branch is in none of today's bundles, so the newest older bundle of its repo that
+# still holds it (read from its header) is kept through the prune, and named in the verdict ("no older
+# bundle holds it" when none does); claude-vm-check alerts on a skipped branch (bundles-skipped).
 set -euo pipefail
 export LC_ALL=C
 NAME=claude-vm-bundle
@@ -95,23 +98,46 @@ for r in "${ALLREPOS[@]}"; do
   mv -f "$f.part" "$f"
   OK+=("$r")
 done
+declare -A KEEPF=()
+SK=()
+if [ "${#SKIP[@]}" -gt 0 ]; then
+  DS=("$D"/????-??-??)
+  newscratch || true
+  for s in "${SKIP[@]}"; do
+    r="${s%% *}" b="${s#* }" k=""
+    for ((i = ${#DS[@]} - 1; i >= 0; i--)); do
+      x="${DS[i]}"
+      [ "${x##*/}" != "$DAY" ] && [ -d "$x" ] && [ ! -L "$x" ] && [ -f "$x/$r.bundle" ] && [ ! -L "$x/$r.bundle" ] || continue
+      if hgit "" --git-dir="$T/s" bundle list-heads "$x/$r.bundle" 2>/dev/null | awk -v h="refs/heads/$b" '$2 == h { f = 1 } END { exit !f }'; then
+        KEEPF["$x/$r.bundle"]=1 k="${x##*/}/$r.bundle"
+        break
+      fi
+    done
+    if [ -n "$k" ]; then SK+=("$s (kept: $k)"); else SK+=("$s (no older bundle holds it)"); fi
+  done
+fi
 rm -rf "$T/s"
 skipped=""
-[ "${#SKIP[@]}" = 0 ] || skipped="; ${#SKIP[@]} branch(es) skipped (over twice PUSH_MAX_MB): $(printf '%s, ' "${SKIP[@]}" | sed 's/, $//')"
+[ "${#SK[@]}" = 0 ] || skipped="; ${#SK[@]} branch(es) skipped (over twice PUSH_MAX_MB): $(printf '%s, ' "${SK[@]}" | sed 's/, $//')"
 
 # Prune: only date-named folders, older than KEEP_DAYS by name, never today's. Every repo bundled: whole
 # folders. Else only each bundled repo's own old file (today's is its newer copy), a folder left empty then.
+# A file kept for a skipped branch (KEEPF) stays, with its folder; that folder is not counted as removed.
 cut="$(date -d "-$KEEP_DAYS days" +%F)" n=0
 for d in "$D"/????-??-??; do
   [ -d "$d" ] && [ ! -L "$d" ] || continue
   x="${d##*/}"
   [[ "$x" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$x" < "$cut" ]] && [ "$x" != "$DAY" ] || continue
-  if [ "${#BAD[@]}" = 0 ]; then
+  held=0
+  for e in "${!KEEPF[@]}"; do [ "${e%/*}" != "$d" ] || held=1; done
+  if [ "${#BAD[@]}" = 0 ] && [ "$held" = 0 ]; then
     rm -rf "${d:?}"
     n=$((n + 1))
+  elif [ "${#BAD[@]}" = 0 ]; then
+    for e in "$d"/*; do [ ! -e "$e" ] && [ ! -L "$e" ] || [ -n "${KEEPF[$e]:-}" ] || rm -rf "${e:?}"; done
   else
     for r in "${OK[@]}"; do
-      [ -f "$d/$r.bundle" ] && [ ! -L "$d/$r.bundle" ] || continue
+      [ -f "$d/$r.bundle" ] && [ ! -L "$d/$r.bundle" ] && [ -z "${KEEPF[$d/$r.bundle]:-}" ] || continue
       rm -f "$d/$r.bundle"
       n=$((n + 1))
     done

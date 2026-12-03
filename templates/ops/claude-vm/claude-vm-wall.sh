@@ -64,7 +64,9 @@ case "$1" in
     case "$3 $4" in "prepare begin" | "reconnect begin") ;; *) exit 0 ;; esac
     need_root; conf
     [ "$2" = "$VM_NAME" ] || exit 0
-    lock; load ;;
+    lock; load
+    # Fix 2 item 7: the start's time for claude-vm-check (never a reason to stop the VM).
+    [ "$3" != prepare ] || { mkdir -p "$RUN" && printf '%(%s)T\n' -1 >"$VMSTARTED.new" && mv -f "$VMSTARTED.new" "$VMSTARTED"; } 2>/dev/null || true ;;
   load | verify) [ $# = 1 ] || usage; need_root; conf; lock; "$1" ;;
   set-wan)
     [ $# = 2 ] || usage

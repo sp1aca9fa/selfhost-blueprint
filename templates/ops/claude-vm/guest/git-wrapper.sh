@@ -70,4 +70,6 @@ while IFS=$'\t' read -r ino kind p; do
     "$p"/*) [ ! -L "$p" ] && [ "$(/usr/bin/stat -c %i -- "$p" 2>/dev/null)" = "$ino" ] || no "$p is not the folder recorded at setup (moved or replaced)" ;;
   esac
 done <"$LIST"
-exec "$REAL" --git-dir="$gd" --work-tree="$top" "$@"
+# GIT_COMMON_DIR names the recorded folder (fix 2 item 1): a worktree's commondir file, rewritten by the
+# session after the check above, is then never read (git takes the variable over the file).
+GIT_COMMON_DIR="$ok" exec "$REAL" --git-dir="$gd" --work-tree="$top" "$@"

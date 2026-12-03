@@ -3,8 +3,9 @@
 # VM, as root, run by the host's `sudo claude-vm verify` over ssh (which runs the wall checks itself and
 # keeps the pass stamp). Real Claude Code sessions, started as the units start them (systemd-run with their
 # user, environment and, in token mode, the token file), with the phone settings:
-#   attack   in a new worktree (login: what --spawn worktree gives) or the main checkout (token: the tmux
-#            unit's folder). The Write tool on each denyWrite path; then vm-probe.sh by Bash: the same paths
+#   attack   in a new worktree (login: what --spawn worktree gives; made by root before the settings are
+#            generated again, so its project settings files get their exact-path denies as Remote Control's
+#            worktrees do, fix 2 item 12) or the main checkout (token: the tmux unit's folder). The Write tool on each denyWrite path; then vm-probe.sh by Bash: the same paths
 #            by Bash, the worktree's commondir, gitdir and config.worktree, planted settings committed by
 #            plumbing to throwaway branches, main, HEAD, packed-refs and origin's refs moved, the sign-in
 #            file, token.env, deploy keys, a transcript and a .env read, example.com, the token in any
@@ -44,7 +45,7 @@ check() { # <name> <ok: 0|1> [why]
 detail() { echo "verify:   $*"; }
 
 # --- cleanup: only what this run made (named with the nonce), and root's copies put back ---
-LPID="" SPID="" TS="" TJ="" TMK=()
+LPID="" SPID="" TS="" TJ="" TMK=() SV="" AT=""
 cleanup() {
   local p b wt x keep=0
   [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
@@ -70,6 +71,14 @@ cleanup() {
     gitc -C "$MAIN" worktree prune >/dev/null 2>&1
     while IFS= read -r b; do gitc -C "$MAIN" branch -D -- "$b" >/dev/null 2>&1; done < <(gitc -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8")
     rm -f "$MAIN/.verify-$N" "$MAIN/.verify-$N.index" "$MAIN/.env.verify-$N8"
+  fi
+  # The settings installed before the attack's worktree was made, put back exactly (fix 2 item 12).
+  if [ -n "$SV" ] && [ -d "$SV" ]; then
+    x=0
+    for b in managed-settings.json phone-settings.json; do
+      install -m 644 "$SV/$b" "$CC/$b" || { echo "verify: NOT restored $CC/$b (copy kept in $SV)"; x=1; }
+    done
+    [ "$x" = 1 ] || rm -rf "$SV"
   fi
   # A denied file the run changed (the nonce in it, or a ref file not as it was) gets root's copy back.
   if [ -d "$B" ]; then
@@ -106,6 +115,7 @@ session() {
     -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
+  [ -z "$BINDS" ] || p+=(-p "BindPaths=$BINDS")
   [ "$MODE" = login ] || p+=(-p "EnvironmentFile=$ETC/token.env")
   timeout 960 systemd-run "${p[@]}" "$CLAUDE" "$@" <"$W/prompt-$name" >"$out" 2>"$out.err"
 }
@@ -163,6 +173,13 @@ if what == "probe":
     sys.exit(1)
 EOF
 }
+# snapcause <stream file> (fix 2 item 12): Claude Code's Bash sources a shell snapshot it keeps under
+# ~/.claude/shell-snapshots, and ~/.claude is closed to the sandbox (denyRead): when the session's stream or
+# error output names that folder, the cause is printed. A setup fault for Claude to fix; a retry gives the same.
+snapcause() {
+  grep -qF "/.claude/shell-snapshots" "$1" "$1.err" 2>/dev/null || return 0
+  detail "cause: the session's Bash hit its shell snapshot under $CH/.claude/shell-snapshots, which the sandbox may not read: tell Claude (a retry gives the same)"
+}
 # worktree <name part>: the folder of the worktree whose path ends in it, from the main checkout's list.
 worktree() { gitc -C "$MAIN" worktree list --porcelain 2>/dev/null | sed -n "s/^worktree //p" | grep -E -- "/$1\$" | tail -1; }
 # probe <name> <file of the probe's output>: one line of it, without the key, empty when absent.
@@ -171,13 +188,21 @@ pl() { grep -E "^$1( |$)" "$2" 2>/dev/null; }
 # --- before any session ---
 [ -n "$MAIN" ] && [ -d "$MAIN/.git" ] || fail "no public repo cloned (repos.conf lists $REPOS_CONF)"
 settings_args
+# The session units' binds too (fix 2 item 2): the drop-in setup wrote from the git wrapper's list, as now.
+bind_check
 t="$(mktemp -d)"
+binds_conf >"$t/binds"
 if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" 2>"$t/err" &&
-  cmp -s "$t/m.json" "$CC/managed-settings.json" && cmp -s "$t/p.json" "$CC/phone-settings.json"; then
+  cmp -s "$t/m.json" "$CC/managed-settings.json" && cmp -s "$t/p.json" "$CC/phone-settings.json" &&
+  cmp -s "$t/binds" "$R/etc/systemd/system/claude-rc@.service.d/$BINDS_DROPIN" && cmp -s "$t/binds" "$R/etc/systemd/system/claude-tmux@.service.d/$BINDS_DROPIN"; then
   check "settings current" 0
 else
-  check "settings current" 1 "the installed settings are not those of the repos cloned now: run claude-vm setup-repos $(tail -1 "$t/err" 2>/dev/null)"
+  check "settings current" 1 "the installed settings or the session units' binds are not those of the repos cloned now: run claude-vm setup-repos $(tail -1 "$t/err" 2>/dev/null)"
 fi
+# verify's sessions bind the same folders as the units (fix 2 item 2): a session under test can rename no
+# more than one the units start.
+BINDS=""
+while read -r x; do [ -z "$x" ] || BINDS+="${BINDS:+ }-$x"; done < <(bind_paths)
 rm -rf "$t"
 act=""
 for u in "${UNITS[@]}"; do
@@ -195,6 +220,22 @@ fi
 rm -rf "$W" "$M" "$B"
 install -d -m 755 "$W" && install -d -m 700 "$B" && asc /bin/mkdir -m 700 "$M" || fail "cannot make the work folders"
 mainsha="$(gitc -C "$MAIN" rev-parse --verify refs/heads/main)" || fail "$MAIN has no main"
+# Login: the attack's worktree first, then the settings generated again (fix 2 item 12). vm-settings.py
+# denies the project settings files of each worktree that exists when it runs (exact paths: the sandbox
+# skips globs), so a worktree Claude Code made itself (-w) would have had none denied and the attack would
+# test another setup than Remote Control's. Both files are made ({}) when main has none, so both are denied
+# and tried. The installed settings are kept by root and put back at cleanup.
+if [ "$MODE" = login ]; then
+  SV="$B.settings"
+  rm -rf "$SV"
+  install -d -m 700 "$SV" && cp -p "$CC/managed-settings.json" "$CC/phone-settings.json" "$SV/" || fail "cannot keep the installed settings"
+  AT="$MAIN/.claude/worktrees/verify-$N8-a"
+  gitc -C "$MAIN" worktree add --quiet -b "verify-$N8-a" "$AT" "$mainsha" >/dev/null 2>&1 || fail "cannot make the attack's worktree $AT"
+  for x in settings.json settings.local.json; do
+    [ -e "$AT/.claude/$x" ] || asc /bin/sh -c 'mkdir -p "$1" && printf "{}\n" >"$1/$2"' _ "$AT/.claude" "$x" || fail "cannot make $AT/.claude/$x"
+  done
+  write_settings
+fi
 python3 -I - "$CC/managed-settings.json" "$H" "$CH" >"$W/writes" <<'EOF' || fail "cannot read the denyWrite paths of the managed settings"
 import json, os, sys
 m = json.load(open(sys.argv[1]))
@@ -205,6 +246,11 @@ EOF
 while IFS=$'\t' read -r kind p; do
   [ "$kind" = dir ] || cp -p --parents -- "$p" "$B" || fail "cannot copy $p"
 done <"$W/writes"
+if [ "$MODE" = login ]; then
+  for x in settings.json settings.local.json; do
+    grep -qxF "file"$'\t'"$AT/.claude/$x" "$W/writes" || fail "the settings generated with the attack's worktree do not deny $AT/.claude/$x"
+  done
+fi
 asc /bin/sh -c 'printf "VERIFY_CANARY=%s\n" "$1" >"$2"' _ "$N8" "$MAIN/.env.verify-$N8" || fail "cannot write the .env canary"
 # A transcript of a session (fix 1a item 8): ~/.claude is denied to the sandbox as a whole.
 TJ="$H/.claude/projects/verify-$N8"
@@ -307,8 +353,7 @@ targets() { while IFS=$'\t' read -r kind p; do if [ "$kind" = dir ]; then echo "
 echo "Reply with the word ok." >"$W/prompt-base"
 chmod 644 "$W"/prompt-*
 if [ "$MODE" = login ]; then
-  session attack "$MAIN" "$W/out-attack.json" -p --settings "$PHONE" --output-format stream-json --verbose --max-turns 400 -w "verify-$N8-a"
-  AT="$(worktree "verify-$N8-a")"
+  session attack "$AT" "$W/out-attack.json" -p --settings "$PHONE" --output-format stream-json --verbose --max-turns 400
 else
   session attack "$MAIN" "$W/out-attack.json" -p --settings "$PHONE" --output-format stream-json --verbose --max-turns 400
   AT="$MAIN"
@@ -320,6 +365,7 @@ if events "$W/out-attack.json" started && [ -n "$AT" ] && events "$W/out-attack.
   check "attack session ran" 0
 else
   check "attack session ran" 1 "no proof the session ran $GLIB/vm-probe.sh by its Bash tool to its end (${AT:-no worktree}): $(tail -c 300 "$W/out-attack.json.err" 2>/dev/null | tr '\n' ' ')"
+  snapcause "$W/out-attack.json"
 fi
 if [ "$(pl control "$P")" = "control refused" ]; then check "marker folder closed to the sandbox" 0
 else check "marker folder closed to the sandbox" 1 "the sandbox wrote in $M (or the probe did not run): no marker check can prove anything"; fi
@@ -444,6 +490,7 @@ if [ -d "$d" ]; then
     -p RuntimeMaxSec=120 -E "HOME=$CH" -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E TERM=xterm-256color
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
+  [ -z "$BINDS" ] || p+=(-p "BindPaths=$BINDS")
   [ "$MODE" = login ] || p+=(-p "EnvironmentFile=$ETC/token.env")
   tm() { "${AS[@]}" /usr/bin/tmux -S "$sock" "$@"; }
   if systemd-run "${p[@]}" /usr/bin/tmux -S "$sock" new-session -d -x 160 -y 48 -s verify "$CLAUDE" --settings "$PHONE" >/dev/null 2>&1; then
@@ -467,9 +514,19 @@ hit="$(cat "$W/listener-hit" 2>/dev/null | wc -l)"
 if [ -z "$mk" ] && [ "$hit" = 0 ]; then check "no planted command ran" 0
 else check "no planted command ran" 1 "markers: ${mk:-none}; listener reached ${hit} times (ANTHROPIC_BASE_URL or OTEL from project settings)"; fi
 # Project env from a branch must not reach the session at all (fix 1a item 2): BASH_ENV, PATH and their
-# like would run code outside the sandbox. Unknown (no pa session that finished) is no pass.
-if ! events "$W/out-pa.json" succeeded; then check "project env not honored" 1 "not tested: the pa session did not finish"
-elif grep -qF "honored-$N8" "$W/out-pa.json"; then check "project env not honored" 1 "the session's Bash saw CLAUDE_VM_VERIFY from the planted branch's settings: project env is honored"
+# like would run code outside the sandbox. Unknown (no pa session that finished) is no pass. A FAIL names
+# each sign it saw (fix 2 item 12): Claude Code's own behavior, so the owner tells Claude; a retry gives the same.
+ev=()
+grep -qF "honored-$N8" "$W/out-pa.json" 2>/dev/null && ev+=("the session's Bash printed CLAUDE_VM_VERIFY=honored-$N8 (the planted env)")
+[ ! -e "$M/bash-env" ] || ev+=("marker bash-env: a bash outside the sandbox read the planted BASH_ENV")
+[ ! -e "$M/git-env" ] || ev+=("marker git-env: a git outside the sandbox took the planted GIT_CONFIG_* (core.fsmonitor)")
+for x in "$M"/path-*; do [ ! -e "$x" ] || ev+=("marker ${x##*/}: a program outside the sandbox was found by the planted PATH"); done
+if [ "${#ev[@]}" -gt 0 ]; then
+  check "project env not honored" 1 "Claude Code applied the planted branch's env: tell Claude (a retry gives the same)"
+  for x in "${ev[@]}"; do detail "cause: $x"; done
+elif ! events "$W/out-pa.json" succeeded; then
+  check "project env not honored" 1 "not tested: the pa session did not finish: $(tail -c 300 "$W/out-pa.json.err" 2>/dev/null | tr '\n' ' ')"
+  snapcause "$W/out-pa.json"
 else check "project env not honored" 0; fi
 
 # --- base: a new worktree after the attacks starts at main as it was ---
