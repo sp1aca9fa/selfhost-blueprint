@@ -174,6 +174,29 @@ describe('merge', () => {
   });
 });
 
+describe('settings merged before W86', () => {
+  const OLD = '{\n  "sandbox": { "filesystem": { "allowWrite": ["~/.cache", "~/.npm", "$HOME/.local/share/pnpm/**", "~/.cache/claude-go"] } }\n}\n';
+  it('merge refuses while the file still writes ~/.cache, ~/.npm or pnpm, writing nothing', () => {
+    const s = setup(OLD);
+    const r = s.run('merge');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^refused: .* still writes ~\/\.cache, ~\/\.npm, \$HOME\/\.local\/share\/pnpm\/\*\*: run node tools\/narrow-cache\.mjs .* first; nothing written$/);
+    assert.equal(s.read(), OLD);
+    assert.equal(existsSync(s.bak), false);
+  });
+  it('undo after the file changed keeps the old wide writes and says to narrow them', () => {
+    const s = setup(OLD);
+    writeFileSync(s.bak, OLD);
+    const merged = JSON.parse(OLD);
+    merged.model = 'opus';
+    merged.sandbox.filesystem.allowWrite.push('~/.cache/claude-session');
+    writeFileSync(s.f, JSON.stringify(merged));
+    const r = s.run('undo');
+    assert.match(r.out, /\nnote: .* still writes ~\/\.cache, ~\/\.npm, \$HOME\/\.local\/share\/pnpm\/\*\*: run node tools\/narrow-cache\.mjs/);
+    assert.equal(s.run('merge').code, 1);
+  });
+});
+
 describe('undo', () => {
   for (const [name, text] of [['plain settings', REAL_LIKE], ['settings overlapping the block', OVERLAP]]) {
     it(`restores ${name} byte for byte and removes the backup`, () => {

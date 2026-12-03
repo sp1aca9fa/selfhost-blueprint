@@ -17,7 +17,6 @@ test('the roots are the two session-only folders; the browsers stay off the list
     XDG_CACHE_HOME: '/home/u/.cache/claude-session/xdg',
     npm_config_cache: '/home/u/.cache/claude-session/npm',
     pnpm_config_cache_dir: '/home/u/.cache/claude-session/pnpm-cache',
-    pnpm_config_store_dir: '/home/u/.cache/claude-session/pnpm-store',
     PLAYWRIGHT_BROWSERS_PATH: '/home/u/.cache/ms-playwright',
     COREPACK_HOME: '/home/u/.cache/node/corepack',
   });
@@ -65,6 +64,12 @@ test('narrowed: refuses the home folder, an ancestor of ~/.cache, a glob reachin
     assert.throws(() => narrowed([e], H), /a folder under ~\/\.cache, ~\/\.npm or ~\/\.local\/share\/pnpm other than/, e);
   }
   assert.throws(() => narrowed(['~/.npm/*'], H), /a glob reaching/);
+  for (const e of ['../../../.cache', './../../.npm', 'a/../../x', '~other/.cache']) {
+    assert.throws(() => narrowed([e], H), /a relative path that climbs out/, e);
+  }
+  for (const e of ['$XDG_CACHE_HOME', '${XDG_CACHE_HOME}/x', '/srv/$USER']) {
+    assert.throws(() => narrowed([e], H), /a variable other than HOME/, e);
+  }
 });
 
 const SETTINGS = { permissions: { deny: ['Read(~/.ssh/**)'] }, env: { FOO: '1' },
@@ -102,6 +107,22 @@ test('narrowFile: narrows, adds the env, keeps a backup, creates the roots owner
   fs.writeFileSync(file, '{ "a": 1, }');
   assert.equal(narrowFile(file, { home }), 'REFUSED not JSON');
   assert.equal(narrowFile(path.join(dir, 'none.json'), { home }), 'REFUSED no such file');
+});
+
+test('narrowFile: permissions.additionalDirectories holding a cache folder is refused, untouched', () => {
+  const dir = tmp(), home = path.join(dir, 'home');
+  const { file, text } = placeUser(home, { permissions: { additionalDirectories: ['~/work', '~/.cache'] }, sandbox: { filesystem: { allowWrite: ['~/.npm'] } } });
+  assert.match(narrowFile(file, { home }), /^REFUSED permissions\.additionalDirectories holds ~\/work, ~\/\.cache/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  const two = placeUser(path.join(dir, 'h2'), { permissions: { additionalDirectories: ['$HOME'] } });
+  assert.match(narrowFile(two.file, { home: path.join(dir, 'h2') }), /^REFUSED \$HOME: the home folder/);
+});
+
+test('the template gives each project its own pnpm store, git-ignored', () => {
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  assert.match(fs.readFileSync(path.join(root, 'templates/.npmrc'), 'utf8'), /^store-dir=\.pnpm-store$/m);
+  assert.match(fs.readFileSync(path.join(root, 'templates/.gitignore'), 'utf8'), /^\.pnpm-store\/$/m);
+  assert.equal('pnpm_config_store_dir' in sessionEnv(H), false);
 });
 
 test('narrowFile: a project file gets the allowWrite change alone, never the env (no account name in a repo)', () => {

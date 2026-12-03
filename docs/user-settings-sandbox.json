@@ -3,7 +3,6 @@
     "XDG_CACHE_HOME": "/home/<user>/.cache/claude-session/xdg",
     "npm_config_cache": "/home/<user>/.cache/claude-session/npm",
     "pnpm_config_cache_dir": "/home/<user>/.cache/claude-session/pnpm-cache",
-    "pnpm_config_store_dir": "/home/<user>/.cache/claude-session/pnpm-store",
     "PLAYWRIGHT_BROWSERS_PATH": "/home/<user>/.cache/ms-playwright",
     "COREPACK_HOME": "/home/<user>/.cache/node/corepack"
   },

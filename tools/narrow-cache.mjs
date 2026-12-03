@@ -12,14 +12,16 @@
 //   XDG_CACHE_HOME          claude-session/xdg (typescript, fontconfig, mesa, gh, corepack, node-gyp)
 //   npm_config_cache        claude-session/npm (npm, npx)
 //   pnpm_config_cache_dir   claude-session/pnpm-cache (pnpm metadata, pnpm dlx)
-//   pnpm_config_store_dir   claude-session/pnpm-store (the pnpm store)
 //   PLAYWRIGHT_BROWSERS_PATH ~/.cache/ms-playwright, the owner's browsers, read-only (never writable)
 //   COREPACK_HOME           ~/.cache/node/corepack, the owner's pnpm, read-only (else XDG_CACHE_HOME would
 //                           move it where sessions write, and excluded commands would run their copy)
 // The env goes only into the user settings (~/.claude/settings.json), which every session merges: a
 // committed project file gets the allowWrite change alone, so no account name lands in a repo.
 // pnpm 11 and up read `pnpm_config_*`, not `npm_config_*` (pnpm 12.10.1 checked 2026-12-04: it
-// ignores npm_config_store_dir), hence the two pnpm names.
+// ignores npm_config_store_dir), hence the pnpm name. The pnpm store is per project, never shared:
+// each project's `.npmrc` sets `store-dir=.pnpm-store` (git-ignored; the template has both), since
+// pnpm hardlinks the store into node_modules and one store shared by every project's sessions would
+// let a session in one project rewrite files another project runs outside the sandbox.
 //
 // Run by the owner, outside the sandbox (sessions cannot write settings files):
 //   node tools/narrow-cache.mjs [--dry-run] <settings.json> [...]
@@ -47,7 +49,6 @@ export const sessionEnv = (home) => ({
   XDG_CACHE_HOME: `${home}/.cache/claude-session/xdg`,
   npm_config_cache: `${home}/.cache/claude-session/npm`,
   pnpm_config_cache_dir: `${home}/.cache/claude-session/pnpm-cache`,
-  pnpm_config_store_dir: `${home}/.cache/claude-session/pnpm-store`,
   PLAYWRIGHT_BROWSERS_PATH: `${home}/.cache/ms-playwright`,
   COREPACK_HOME: `${home}/.cache/node/corepack`,
 });
@@ -80,6 +81,10 @@ export function narrowed(list, home = os.homedir()) {
   const add = (x) => { if (!out.includes(x)) out.push(x); };
   for (const e of list) {
     const n = normalise(e, H);
+    // Relative entries resolve against each project; one with `..` can climb to ~/.cache. A variable
+    // other than HOME is unknown here. Refuse both rather than guess.
+    if (!n.startsWith('/') && (/(^|\/)\.\.(\/|$)/.test(n) || n.startsWith('~'))) throw new Refusal(`${e}: a relative path that climbs out of the project`);
+    if (/\$/.test(n)) throw new Refusal(`${e}: a variable other than HOME`);
     const g = n.search(/[*?[\]{}]/);
     if (g >= 0) {
       const lit = n.slice(0, g), cut = lit.lastIndexOf('/');
@@ -140,7 +145,12 @@ export function narrowFile(file, { dryRun = false, home = os.homedir() } = {}) {
   try { s = JSON.parse(text); } catch { return 'REFUSED not JSON'; }
   const list = s?.sandbox?.filesystem?.allowWrite;
   let next;
-  try { next = narrowed(list, home); } catch (e) { if (e instanceof Refusal) return `REFUSED ${e.message}`; throw e; }
+  try {
+    // permissions.additionalDirectories are write roots too: they may hold no wide entry either.
+    const extra = s?.permissions?.additionalDirectories;
+    if (Array.isArray(extra) && narrowed(extra, home)) return `REFUSED permissions.additionalDirectories holds ${extra.join(', ')}: remove the cache folders there by hand`;
+    next = narrowed(list, home);
+  } catch (e) { if (e instanceof Refusal) return `REFUSED ${e.message}`; throw e; }
   if (!next) return 'nothing to change';
   const user = isUserSettings(file, home);
   const want = user ? sessionEnv(path.resolve(home)) : {};

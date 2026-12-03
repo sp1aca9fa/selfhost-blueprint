@@ -47,9 +47,10 @@ copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothin
 that copy byte for byte, or removes only the block's entries if the file changed since. `merge` fills
 the home folder into the `env` paths, creates each `~/` folder of the write list (700), and refuses,
 writing nothing, when one is a link, not a folder or not the owner's, or when `env` already holds a
-different value for one of its keys. Then open a new session: `/status` shows the sandbox, and
-`cat ~/.ssh/known_hosts` fails. Settings merged before W86 keep their wide cache writes: run
-`tools/narrow-cache.mjs` on them (Baseline, below).
+different value for one of its keys, or when the file still writes `~/.cache`, `~/.npm` or
+`~/.local/share/pnpm` (settings merged before W86: run `node tools/narrow-cache.mjs <file>` first,
+Baseline below; `undo` says so too when the file it leaves still writes them). Then open a new
+session: `/status` shows the sandbox, and `cat ~/.ssh/known_hosts` fails.
 
 ```bash
 cd ~/code/<<GROUP>>/selfhost-blueprint
@@ -88,9 +89,21 @@ const unmerge = (c, o, b) => { for (const [k, v] of Object.entries(b)) { if (!(k
   else if (isObj(v) && isObj(c[k])) { unmerge(c[k], isObj(o[k]) ? o[k] : {}, v); if (!(k in o) && !Object.keys(c[k]).length) delete c[k]; }
   else if (k in o) c[k] = o[k]; else delete c[k]; } return c; };
 const write = (text) => { fs.writeFileSync(f + '.tmp', text); fs.renameSync(f + '.tmp', f); };
+// Writes to ~/.cache, ~/.npm or ~/.local/share/pnpm (or above them, or inside other than the two
+// session roots): settings merged before W86, which a merge would keep (narrow-cache moves them).
+const under = (x, t) => x === t || x.startsWith(t === '/' ? '/' : t + '/');
+const wide = (l) => (Array.isArray(l) ? l : []).filter((e) => {
+  const p = path.posix.normalize(String(e).replace(/^~(?=\/|$)/, home).replace(/^\$\{?HOME\}?(?=\/|$)/, home))
+    .replace(/\/\*\*$/, '').replace(/(.)\/$/, '$1');
+  const at = (t) => home + '/' + t;
+  return !['.cache/claude-session', '.cache/claude-go'].some((r) => under(p, at(r)))
+    && ['.cache', '.npm', '.local/share/pnpm'].some((t) => under(at(t), p) || under(p, at(t))); });
+const narrowFirst = (s) => { const w = wide(s.sandbox?.filesystem?.allowWrite);
+  return w.length ? f + ' still writes ' + w.join(', ') + ': run node tools/narrow-cache.mjs ' + f + ' first' : ''; };
 const text = fs.readFileSync(f, 'utf8'), cur = JSON.parse(text);
 if (process.argv[2] === 'merge') {
   const out = merge(JSON.parse(text), block);
+  if (narrowFirst(cur)) { console.log('refused: ' + narrowFirst(cur) + '; nothing written'); process.exitCode = 1; process.exit(); }
   const clash = Object.keys(block.env || {}).find((k) => isObj(cur.env) && k in cur.env && cur.env[k] !== block.env[k]);
   if (clash) { console.log('refused: env ' + clash + ' is already ' + JSON.stringify(cur.env[clash]) + '; nothing written'); process.exitCode = 1; }
   else if (!dirsOk()) {}
@@ -103,6 +116,7 @@ if (process.argv[2] === 'merge') {
   if (canon(out) === canon(old)) { fs.copyFileSync(bak, f); console.log('restored the backup byte for byte'); }
   else { write(JSON.stringify(out, null, 2) + '\n'); console.log('removed the block; later edits kept'); }
   fs.unlinkSync(bak);
+  if (narrowFirst(out)) console.log('note: ' + narrowFirst(out));
 } else { console.log('usage: node - merge|undo'); process.exitCode = 2; }
 ```
 
@@ -139,7 +153,7 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   and the documentation sites the project's providers publish. Nothing else by default.
 - Writes beyond the project: two folders only sessions use, `~/.cache/claude-session` and
   `~/.cache/claude-go` (W86). The user settings' `env` points the tools' caches into the first
-  (`XDG_CACHE_HOME`, which also holds node-gyp's headers, npm's cache, pnpm's cache and store;
+  (`XDG_CACHE_HOME`, which also holds node-gyp's headers, npm's cache and pnpm's cache;
   absolute paths, since `env` expands no `~`), and two variables at the owner's read-only copies:
   `PLAYWRIGHT_BROWSERS_PATH` (the browsers in `~/.cache/ms-playwright`) and `COREPACK_HOME` (corepack's
   pnpm in `~/.cache/node/corepack`; without it `XDG_CACHE_HOME` would move pnpm where sessions write,
@@ -149,6 +163,11 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   that ignores its variable fails closed, with a write error; so does corepack fetching a new pnpm:
   after a project's `packageManager` changes, the owner runs `corepack install` in it outside the
   sandbox. Excluded commands inherit the same `env`, so their caches go to the session root too. The
+  pnpm store is each project's own (`store-dir=.pnpm-store` in its `.npmrc`, git-ignored; the
+  template has both), never one shared root: pnpm hardlinks the store into `node_modules`, so a shared
+  store would let a session in one project rewrite what another project runs outside the sandbox. The
+  same sharing remains for the session root's node-gyp headers and pnpm's metadata cache (known limit,
+  W96). The
   `env` lives only in the user settings, which every session merges: a project's committed settings
   carry the write list alone, so no account name lands in a repo. `tools/narrow-cache.mjs` moves an
   older settings file to these roots (its header says how; the owner runs it outside the sandbox,
