@@ -2051,11 +2051,13 @@ Some later paragraph.
     // or CLAUDE.local.md at any depth, though `**/*.md` and the test globs match them.
     for (const path of ['.claude/hooks/README.md', '.claude/commands/x.md', '.claude/skills/a/SKILL.md',
       '.claude/rules/r.md', '.claude/agents/other.md', '.claude/hooks/guard.test.mjs', 'apps/web/CLAUDE.md',
-      'CLAUDE.local.md', 'packages/x/CLAUDE.local.md']) {
+      'CLAUDE.local.md', 'packages/x/CLAUDE.local.md', '.mcp.json', 'apps/web/.claude/skills/x/SKILL.md',
+      'collectors/.claude/agents/a.md', 'apps/web/.claude/settings.json', 'apps/web/.mcp.json']) {
       for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
     }
     // Names that only look alike stay docs or tests.
-    for (const path of ['README.md', 'docs/x.md', 'a.test.ts', 'docs/CLAUDE.md.bak.md', 'x.claude/a.md', 'NOTCLAUDE.md']) {
+    for (const path of ['README.md', 'docs/x.md', 'a.test.ts', 'docs/CLAUDE.md.bak.md', 'x.claude/a.md', 'NOTCLAUDE.md',
+      'apps/x.claude/a.md', 'docs/mcp.json.md']) {
       assert.equal(floor(path, 'M'), 0, path);
     }
   });
@@ -2063,8 +2065,9 @@ Some later paragraph.
   test('a file Claude Code loads is never Tier 0, whatever the config says (W87)', () => {
     const config = parseConfig(JSON.stringify({ tier2: [], tier2New: [], tier0: ['**'], notFetched: {}, reviews: { 0: [], 1: [], 2: [], 3: [] }, profileBullets: {} }));
     const floor = (path) => floorOf([{ path, status: 'M' }], config.matchers);
-    for (const path of ['.claude/x.md', '.claude/settings.json', 'CLAUDE.md', 'a/b/CLAUDE.local.md']) assert.equal(floor(path), 1, path);
-    for (const path of ['README.md', 'src/a.ts']) assert.equal(floor(path), 0, path);
+    for (const path of ['.claude/x.md', '.claude/settings.json', 'CLAUDE.md', 'a/b/CLAUDE.local.md', '.mcp.json',
+      'apps/web/.claude/x.md', 'apps/web/.mcp.json']) assert.equal(floor(path), 1, path);
+    for (const path of ['README.md', 'src/a.ts', 'a.mcp.json', 'x.claude/a.md', 'NOTCLAUDE.md']) assert.equal(floor(path), 0, path);
   });
 
   test("this repo's config, by hand: a rules edit, at the root or in the submodule, fails", (t) => {
