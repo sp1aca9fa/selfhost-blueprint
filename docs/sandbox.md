@@ -9,7 +9,8 @@ against instructions hidden in fetched content; it should not get in the way of 
 ## Every session (`~/.claude/settings.json`)
 
 The block in [user-settings-sandbox.json](user-settings-sandbox.json) holds the template's sandbox
-switches, network list and cache writes. It denies reads of the credential files: `~/.ssh`, git's
+switches, network list, cache writes and the `env` that points every tool's cache at them (Baseline,
+below). It denies reads of the credential files: `~/.ssh`, git's
 (`~/.git-credentials`, `~/.config/git/credentials`), `~/.netrc` and Claude Code's own sign-in
 (`~/.claude/.credentials.json`), both for shell commands (`filesystem.denyRead`) and for the Read
 tool (`permissions.deny`). It denies reads of `.env` and `.env.*` in every project under `~/code`,
@@ -43,8 +44,12 @@ with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails
 
 Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
 copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
-that copy byte for byte, or removes only the block's entries if the file changed since. Then open a
-new session: `/status` shows the sandbox, and `cat ~/.ssh/known_hosts` fails.
+that copy byte for byte, or removes only the block's entries if the file changed since. `merge` fills
+the home folder into the `env` paths, creates each `~/` folder of the write list (700), and refuses,
+writing nothing, when one is a link, not a folder or not the owner's, or when `env` already holds a
+different value for one of its keys. Then open a new session: `/status` shows the sandbox, and
+`cat ~/.ssh/known_hosts` fails. Settings merged before W86 keep their wide cache writes: run
+`tools/narrow-cache.mjs` on them (Baseline, below).
 
 ```bash
 cd ~/code/<<GROUP>>/selfhost-blueprint
@@ -55,7 +60,17 @@ sed -n '/^```js wire-user-settings$/,/^```$/p' docs/sandbox.md | sed '1d;$d' | n
 ```js wire-user-settings
 const fs = require('fs'), os = require('os'), path = require('path');
 const f = process.env.SETTINGS || os.homedir() + '/.claude/settings.json', bak = f + '.before-sandbox';
-const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf8'));
+const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf8')), home = os.homedir();
+// The env's /home/<user> becomes this home folder (env expands no ~; W86).
+for (const k of Object.keys(block.env || {})) block.env[k] = block.env[k].replace(/^\/home\/<user>(?=\/)/, home);
+// Each ~/ folder of the write list exists (the sandbox binds only existing paths), owner-only, and is
+// a real folder of this user: a link planted there would hand sessions its target (as narrow-cache).
+const dirsOk = () => { for (const d of block.sandbox.filesystem.allowWrite.filter((x) => x.startsWith('~/'))) {
+  const p = home + d.slice(1); try { fs.mkdirSync(p, { recursive: true, mode: 0o700 }); } catch {}
+  let st = null; try { st = fs.lstatSync(p); } catch {}
+  const why = !st ? 'missing' : st.isSymbolicLink() ? 'a link' : !st.isDirectory() ? 'not a folder' : st.uid !== process.getuid() ? 'not yours' : '';
+  if (why) { console.log('refused: ' + p + ' is ' + why + '; nothing written'); process.exitCode = 1; return false; }
+  fs.chmodSync(p, 0o700); } return true; };
 // Sessions in other projects file items in the blueprint's own actions files: its private folder
 // is writable to shell commands (not a working directory), found from the folder this runs in.
 if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
@@ -76,7 +91,10 @@ const write = (text) => { fs.writeFileSync(f + '.tmp', text); fs.renameSync(f + 
 const text = fs.readFileSync(f, 'utf8'), cur = JSON.parse(text);
 if (process.argv[2] === 'merge') {
   const out = merge(JSON.parse(text), block);
-  if (canon(out) === canon(cur)) console.log('already merged: nothing written');
+  const clash = Object.keys(block.env || {}).find((k) => isObj(cur.env) && k in cur.env && cur.env[k] !== block.env[k]);
+  if (clash) { console.log('refused: env ' + clash + ' is already ' + JSON.stringify(cur.env[clash]) + '; nothing written'); process.exitCode = 1; }
+  else if (!dirsOk()) {}
+  else if (canon(out) === canon(cur)) console.log('already merged: nothing written');
   else if (fs.existsSync(bak)) { console.log('refused: ' + bak + ' exists from an earlier merge; undo first'); process.exitCode = 1; }
   else { fs.copyFileSync(f, bak); write(JSON.stringify(out, null, 2) + '\n'); console.log('merged; backup ' + bak); }
 } else if (process.argv[2] === 'undo') {
@@ -119,11 +137,17 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   `allowUnsandboxedCommands: false`.
 - Network: the npm registry, GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`),
   and the documentation sites the project's providers publish. Nothing else by default.
-- Writes beyond the project: package-manager caches only (`~/.local/share/pnpm`, `~/.npm`, and
-  the `~/.cache` folders `tools/narrow-cache.mjs` lists, never all of `~/.cache`: some of it holds
-  code the owner runs outside the sandbox, such as Playwright's browsers and the owner's Go build
-  cache, W86). A folder a command still needs shows as a write error; it joins the list only if
-  nothing outside a session runs what it holds.
+- Writes beyond the project: two folders only sessions use, `~/.cache/claude-session` and
+  `~/.cache/claude-go` (W86). The settings `env` points the tools' caches into the first
+  (`XDG_CACHE_HOME`, npm's cache, pnpm's cache and store, node-gyp's headers; absolute paths, since
+  `env` expands no `~`), and `PLAYWRIGHT_BROWSERS_PATH` at the owner's browsers in
+  `~/.cache/ms-playwright`, read-only. `~/.cache`, `~/.npm` and `~/.local/share/pnpm` stay
+  read-only: they hold code the owner runs outside the sandbox (browsers, corepack's pnpm, npx and
+  dlx installs, the pnpm store every `node_modules` links to, the owner's Go build cache). A tool
+  that ignores its variable fails closed, with a write error. The template holds `/home/<user>`,
+  filled in when a project is made ([new-project.md](new-project.md)); `tools/narrow-cache.mjs`
+  moves an older settings file to these roots (its header says how; the owner runs it outside the
+  sandbox, then commits a tracked file in its repo).
 - Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: none, in the committed or the local settings. A command that must run
@@ -146,7 +170,9 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
   owner step. Nothing a session writes may run outside one later, and Go's caches hold code (the
   module cache: dependencies and downloaded toolchains; the build cache: compiled packages). So
   the settings point both at folders only sessions use, under `~/.cache/claude-go` (on the
-  baseline's write list; absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
+  baseline's write list; absolute paths, since `env` expands no `~`; the user-settings `merge` and
+  `tools/narrow-cache.mjs` create it owner-only and refuse a link there), and set
+  `GOTOOLCHAIN=local`: a session builds with
   the owner's Go, and a command that overrides it fetches only into the sessions' cache. No write
   to `~/go`, no `go` command in `excludedCommands`. Go stays the owner's install at `~/.local/go`,
   off PATH (the project's private rules say how a session runs it), so `go.dev` and

@@ -42,6 +42,7 @@ B=~/code/<<GROUP>>/selfhost-blueprint/templates
 cp -r $B/. .
 grep -rl 'myapp\|MyApp\|MYAPP' . --exclude-dir=.git | xargs sed -i 's/myapp/<<APP>>/g; s/MyApp/<<DISPLAY_NAME>>/g; s/MYAPP/<<PREFIX>>/g'
 for f in ops/systemd/myapp-*; do mv "$f" "${f/myapp/<<APP>>}"; done
+sed -i "s|/home/<user>/|$HOME/|g" .claude/settings.json   # the cache env (sandbox.md, Baseline)
 ```
 
 The template's `private/ops/` lands inside the private submodule; commit it there. Add a test

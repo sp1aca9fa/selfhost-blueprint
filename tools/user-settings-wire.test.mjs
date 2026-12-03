@@ -6,12 +6,12 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { CACHE_DIRS } from './narrow-cache.mjs';
+import { CACHE_DIRS, sessionEnv } from './narrow-cache.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DOC = readFileSync(join(REPO, 'docs/sandbox.md'), 'utf8');
@@ -44,7 +44,7 @@ function setup(settingsText, { withPrivate = true, withTools = false } = {}) {
     const r = spawnSync('sh', ['-c', LINES[verb]], { cwd: bp, encoding: 'utf8', env: { ...process.env, HOME: home, SETTINGS: f } });
     return { code: r.status, out: (r.stdout + r.stderr).trim() };
   };
-  return { bp, f, bak: `${f}.before-sandbox`, run, read: () => readFileSync(f, 'utf8'), json: () => JSON.parse(readFileSync(f, 'utf8')) };
+  return { bp, home, f, bak: `${f}.before-sandbox`, run, read: () => readFileSync(f, 'utf8'), json: () => JSON.parse(readFileSync(f, 'utf8')) };
 }
 
 // Escaped unicode, nested objects and arrays the block does not name: all must survive as values.
@@ -69,6 +69,39 @@ describe('merge', () => {
     assert.deepEqual(got.permissions.deny, BLOCK.permissions.deny);
     assert.deepEqual(got.sandbox.filesystem.allowWrite, [...BLOCK.sandbox.filesystem.allowWrite, realpathSync(join(s.bp, 'private'))]);
     assert.equal('additionalDirectories' in got.permissions, false);
+    // The env's /home/<user> becomes the home folder; each ~/ write root exists, owner-only (W86).
+    assert.deepEqual(got.env, sessionEnv(s.home));
+    for (const d of CACHE_DIRS) {
+      const st = lstatSync(s.home + d.slice(1));
+      assert.ok(st.isDirectory() && !st.isSymbolicLink(), d);
+      assert.equal(st.mode & 0o777, 0o700, d);
+    }
+  });
+
+  it('refuses a write root planted as a link or a file, writing nothing', () => {
+    for (const plant of ['link', 'file']) {
+      const s = setup(REAL_LIKE);
+      const target = join(s.bp, 'target'), root = join(s.home, '.cache/claude-session');
+      mkdirSync(target);
+      mkdirSync(join(s.home, '.cache'));
+      if (plant === 'link') symlinkSync(target, root); else writeFileSync(root, 'x');
+      const r = s.run('merge');
+      assert.equal(r.code, 1);
+      assert.equal(r.out, `refused: ${root} is ${plant === 'link' ? 'a link' : 'not a folder'}; nothing written`);
+      assert.equal(s.read(), REAL_LIKE);
+      assert.equal(existsSync(s.bak), false);
+      assert.deepEqual(readdirSync(target), []);
+    }
+  });
+
+  it('refuses an env key already holding another value, writing nothing', () => {
+    const text = '{\n  "env": { "XDG_CACHE_HOME": "/elsewhere" }\n}\n';
+    const s = setup(text);
+    const r = s.run('merge');
+    assert.equal(r.code, 1);
+    assert.equal(r.out, 'refused: env XDG_CACHE_HOME is already "/elsewhere"; nothing written');
+    assert.equal(s.read(), text);
+    assert.equal(existsSync(s.bak), false);
   });
 
   it('is idempotent: a second merge writes nothing', () => {
@@ -110,11 +143,11 @@ describe('merge', () => {
     assert.equal('denyWrite' in s.json().sandbox.filesystem, false);
   });
 
-  // Every session gets these: a language's own hosts and caches (Go's) belong in its project's
-  // settings (docs/sandbox.md, "Per project"), never in the block every session merges.
-  it('the block writes only the package caches beyond the project', () => {
-    // Never all of ~/.cache: only the folders tools/narrow-cache.mjs lists (W86).
-    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, [...CACHE_DIRS, '~/.local/share/pnpm', '~/.npm']);
+  // Every session gets these: a language's own hosts and env (Go's) belong in its project's
+  // settings (docs/sandbox.md, "Per project"); the block holds only the write root Go's caches
+  // use, ~/.cache/claude-go, so the merge creates it owner-only (W86).
+  it('the block writes only the two session roots beyond the project', () => {
+    assert.deepEqual(BLOCK.sandbox.filesystem.allowWrite, CACHE_DIRS);
   });
 
   it('adds no private/ write path when the folder has none', () => {

@@ -20,6 +20,7 @@ const P = (s) => s.permissions, S = (s) => s.sandbox, N = (s) => s.sandbox.netwo
 const ASK = mod((s) => { P(s).ask = ['Bash(rm:*)']; P(s).allow = ['Bash(npm test)', 'Read(./x)']; P(s).defaultMode = 'acceptEdits'; });
 const LOOSE = mod((s) => Object.assign(S(s), { enabled: false, failIfUnavailable: false, allowUnsandboxedCommands: true, excludedCommands: ['docker'] }));
 const MORE = mod((s) => { N(s).deniedDomains = ['evil.example.com']; s.hooks = { Stop: [] }; s.model = 'opus'; });
+const NOENV = mod((s) => { delete s.env; });
 
 // [name, change, exit code, a line the output holds, the old file (default: the template)]
 const CASES = [
@@ -56,12 +57,15 @@ const CASES = [
   ['deniedDomains added', (s) => N(s).deniedDomains.push('*.evil.example.com'), 0, 'tightens sandbox.network.deniedDomains added "*.evil.example.com"'],
   ['deniedDomains malformed', (s) => N(s).deniedDomains.push('http://evil.example.com'), 1, 'unknown sandbox.network.deniedDomains added "http://evil.example.com"'],
   ['deniedDomains removed', (s) => { N(s).deniedDomains = []; }, 1, 'loosens sandbox.network.deniedDomains removed "evil.example.com"', MORE],
-  ['allowWrite removed', (s) => S(s).filesystem.allowWrite.pop(), 0, 'tightens sandbox.filesystem.allowWrite removed "~/.npm"'],
+  ['allowWrite removed', (s) => S(s).filesystem.allowWrite.pop(), 0, 'tightens sandbox.filesystem.allowWrite removed "~/.cache/claude-go"'],
   ['allowWrite added', (s) => S(s).filesystem.allowWrite.push('~'), 1, 'loosens sandbox.filesystem.allowWrite added "~"'],
   ['hooks added', (s) => { s.hooks = { Stop: [] }; }, 1, 'unknown hooks added {"Stop":[]}'],
   ['hooks changed', (s) => { s.hooks.Stop.push({ hooks: [] }); }, 1, 'unknown hooks changed', MORE],
   ['hooks removed', (s) => delete s.hooks, 1, 'unknown hooks removed', MORE],
-  ['L4 unknown key added', (s) => { s.env = { HTTPS_PROXY: 'x' }; }, 1, 'unknown env added {"HTTPS_PROXY":"x"}'],
+  ['L4 unknown key added', (s) => { s.env = { HTTPS_PROXY: 'x' }; }, 1, 'unknown env added {"HTTPS_PROXY":"x"}', NOENV],
+  // The template's cache env (W86): a value moved back to a cache the owner runs is never tighten-only.
+  ['env key added', (s) => { s.env.HTTPS_PROXY = 'x'; }, 1, 'unknown env.HTTPS_PROXY added "x"'],
+  ['env cache moved', (s) => { s.env.pnpm_config_store_dir = '/home/<user>/.local/share/pnpm/store'; }, 1, 'unknown env.pnpm_config_store_dir changed'],
   ['L4 unknown nested key', (s) => { S(s).autoAllowBashIfSandboxed = false; }, 1, 'unknown sandbox.autoAllowBashIfSandboxed added false'],
   ['L4 misspelt key', (s) => { P(s).denny = ['Bash(curl:*)']; }, 1, 'unknown permissions.denny added ["Bash(curl:*)"]'],
   ['unchanged unknown key ignored', (s) => P(s).deny.push('Bash(curl:*)'), 0, 'settings-tighten: only tightens, 1 changes', MORE],
