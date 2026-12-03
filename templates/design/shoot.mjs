@@ -110,6 +110,18 @@ export function classifyEvent(ev) {
   }
 }
 
+// Collects one page's events: note(ev, line) classifies each; errs and warns keep one line per failed URL
+// (Chromium fires both a 404 response and requestfailed for one font: two events, one problem) and
+// one per distinct text otherwise.
+export function eventLog() {
+  const errs = new Map(), warns = new Map();
+  const note = (ev, line) => {
+    const c = classifyEvent(ev), key = ev.url || line;
+    if (c === "err" && !errs.has(key)) errs.set(key, line); else if (c === "warn" && !warns.has(key)) warns.set(key, line);
+  };
+  return { note, errs, warns };
+}
+
 // The layout width a size must get: its window width scaled as on a full HD monitor (1920 on the 4K,
 // 960 for the half window there), so a bigger monitor enlarges the page and never relays it.
 export function layoutWidth(label) {
@@ -158,8 +170,7 @@ async function main() {
         const ctx = await browser.newContext({ viewport: { width: w, height: h }, screen: { width: sw, height: sh },
           deviceScaleFactor: 1, colorScheme: theme, reducedMotion: "reduce" });
         const page = await ctx.newPage();
-        const errs = [], warns = [];
-        const note = (ev, line) => { const c = classifyEvent(ev); if (c === "err") errs.push(line); else if (c === "warn") warns.push(line); };
+        const { note, errs, warns } = eventLog();
         page.on("console", (m) => note({ kind: "console", type: m.type(), text: m.text() }, m.text()));
         page.on("pageerror", (e) => note({ kind: "pageerror" }, String(e)));
         page.on("requestfailed", (r) => note({ kind: "requestfailed", url: r.url(), resourceType: r.resourceType() },
@@ -173,9 +184,9 @@ async function main() {
         const m = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth,
           sh: document.documentElement.scrollHeight, ih: window.innerHeight,
           z: parseFloat(getComputedStyle(document.documentElement).zoom) }));
-        const all = [...new Set(errs), ...problemsOf(label, m)];
+        const all = [...errs.values(), ...problemsOf(label, m)];
         shots++;
-        if (warns.length) { warned++; console.log(`WARN ${name}: ${[...new Set(warns)].join(" | ")}`); }
+        if (warns.size) { warned++; console.log(`WARN ${name}: ${[...warns.values()].join(" | ")}`); }
         if (all.length) { bad++; console.log(`${name}: ${all.join(" | ")}`); }
         await ctx.close();
       }
