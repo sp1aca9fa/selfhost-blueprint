@@ -1058,5 +1058,14 @@ test('done writes in place when the sandbox refuses the rename (EBUSY, W90), and
     build(second.index);
     refuse('EACCES');
     assert.throws(() => doneItem(second.index, 'C3', 'read', { today: '2026-11-28' }), /EACCES/);
+    const tmps = (d) => readdirSync(d, { recursive: true }).filter((n) => String(n).includes('.tmp-'));
+    assert.deepEqual(tmps(join(second.dir, '..')), [], 'no temporary file after a refused rename');
+    const third = setup({ 'C4.md': item('C4', 'comment') });
+    writeFileSync(join(third.dir, '..', 'actions-done.md'), '# Done\n\n## Comments read\n');
+    build(third.index);
+    refuse('EXDEV');
+    doneItem(third.index, 'C4', 'read', { today: '2026-11-28' });
+    assert.match(readFileSync(join(third.dir, '..', 'actions-done.md'), 'utf8'), /: C4 \(/);
+    assert.deepEqual(tmps(join(third.dir, '..')), []);
   } finally { fs.renameSync = real; syncBuiltinESMExports(); }
 });
