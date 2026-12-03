@@ -24,9 +24,15 @@ DROPIN="$SD/machine.slice.d/50-claude-vm.conf" HOOK="$R/etc/libvirt/hooks/qemu.d
 GUESTS="$R/etc/default/libvirt-guests" KEYRING="$R/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
 WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed25519"
 LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
-  "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle")
-# The daily bundles (C4): the units, their not-apps lines (box-stop), and the folder, owner-only.
-UNITS=(claude-vm-bundle.service claude-vm-bundle.timer) NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
+  "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
+  "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
+  "backups-check.sh:$R/usr/local/sbin/backups-check")
+# The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
+# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only.
+UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service claude-vm-check.timer
+  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer)
+TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
+NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 PKGS=(qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
 TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
@@ -85,21 +91,27 @@ if [ "$UN" = 1 ]; then
     change "${V[@]}" net-undefine "$VM_NET"
   fi
   [ ! -e "$DROPIN" ] || { change rm -f "$DROPIN"; change systemctl daemon-reload; }
-  if [ -e "$SD/claude-vm-bundle.timer" ] || [ -e "$SD/claude-vm-bundle.service" ]; then
-    [ "$(systemctl is-enabled claude-vm-bundle.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-bundle.timer
+  x=0
+  for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || x=1; done
+  if [ "$x" = 1 ]; then
+    for u in "${TIMERS[@]}"; do
+      [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] || change systemctl disable --now "$u"
+    done
     for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || change rm -f "$SD/$u"; done
     change systemctl daemon-reload
   fi
-  if grep -qxF -e "${UNITS[0]}" -e "${UNITS[1]}" "$NOTAPPS" 2>/dev/null; then
-    { grep -vxF -e "${UNITS[0]}" -e "${UNITS[1]}" "$NOTAPPS" || true; } >"$W/not-apps"
+  x=()
+  for u in "${UNITS[@]}"; do x+=(-e "$u"); done
+  if grep -qxF "${x[@]}" "$NOTAPPS" 2>/dev/null; then
+    { grep -vxF "${x[@]}" "$NOTAPPS" || true; } >"$W/not-apps"
     change install -m 644 "$W/not-apps" "$NOTAPPS"
   fi
   [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key)${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
-  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
   echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
   exit 0
@@ -141,6 +153,9 @@ subnet_clash() {
 }
 why="$(subnet_clash)"
 [ -z "$why" ] || fail "$why"
+# The Wi-Fi watchdog (plan section 10): its thresholds, one Wi-Fi interface with exactly one manager, and
+# the router answering. Without them it could never bring the box back, so nothing is installed.
+x="$("$SRC/wifi-watchdog.sh" --check "$VMCONF" 2>&1)" || fail "the Wi-Fi watchdog cannot work here: $(tail -1 <<<"$x" | sed 's/^wifi-watchdog: FAIL: //')"
 
 # libvirt: one guest only, and an existing claude-vm or network must be the conf's.
 HAVE_DOM=0
@@ -350,8 +365,8 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
   change rm -f "$VD/seed.iso"
 fi
 
-# The daily bundles: the folder (owner-only), not-apps lines before the units (box-stop refuses a unit it
-# cannot place), the units with the owner filled in, the timer enabled.
+# The daily bundles' folder (owner-only); then all the units: not-apps lines first (box-stop refuses a unit
+# it cannot place), the units with the owner filled in, the timers enabled.
 if [ ! -d "$BD" ]; then
   change mkdir -p "$BD"
   change chmod 700 "$BD"
@@ -371,7 +386,9 @@ for u in "${UNITS[@]}"; do
   UP=$((UP | PUT))
 done
 [ "$UP" = 0 ] || change systemctl daemon-reload
-[ "$(systemctl is-enabled claude-vm-bundle.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-bundle.timer
+for u in "${TIMERS[@]}"; do
+  [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
+done
 
 # The guest side (C3): guest/ and setup.env (from this conf, and the fetch key's public half) go whole to /usr/local/lib/claude-vm in the VM,
 # and guest-setup.sh runs there, when their sha differs from the stamp its last good run left. A failed

@@ -1,0 +1,10 @@
+[Unit]
+Description=Wi-Fi watchdog: restart the Wi-Fi, then reboot, when the router stops answering (A75 plan section 10)
+# Not an app (listed in /etc/selfhost-box/not-apps). It calls box-stop only when nothing is busy.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wifi-watchdog
+# A FAIL exits 1, reported by its alert and journal, not as a failed unit: boot-check reads a unit failing
+# after a reboot as the kernel's fault. The long limit covers box-stop waiting for the shutdown.
+SuccessExitStatus=1
+TimeoutStartSec=20min

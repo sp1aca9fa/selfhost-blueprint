@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude's VM: host checks every minute (A75 plan section 12)
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

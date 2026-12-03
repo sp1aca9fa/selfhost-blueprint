@@ -4,6 +4,10 @@
 # stops the script, never a guess.
 VMCONF="$R/etc/selfhost-box/claude-vm.conf"
 WAN4="$STATE/claude-vm-wan4" WALLHASH="$RUN/claude-vm-wall.sha256" WALLLOCK="$RUN/claude-vm-wall.lock"
+# claude-vm-check (C6): the time of its last wall reload (verify's 90 s drill reads it), the pause verify sets
+# while it tests the guest wall alone (5 min at most), and the mark claude-vm enable leaves (verify removes it):
+# the hourly sign-in and unit checks run only once the units are meant to run.
+CHECKRELOADED="$STATE/claude-vm-check.wall-reloaded" CHECKPAUSE="$RUN/claude-vm-check.pause" VMENABLED="$STATE/claude-vm-enabled"
 
 # Bytes of a systemd size (plain number, K, M, G: powers of 1024 as systemd reads them).
 size_bytes() {

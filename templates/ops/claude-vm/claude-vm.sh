@@ -6,7 +6,8 @@
 #   status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key
 #   login mode: signin | signout | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
-#   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units
+#   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
+#   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
 set -euo pipefail
 NAME=claude-vm
 SRC="$(dirname "$(readlink -f "$0")")"
@@ -16,7 +17,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
-  echo "       with sudo: verify | enable" >&2
+  echo "       with sudo: verify | enable | wifi-test" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -91,10 +92,13 @@ case "$cmd" in
       case "$a" in "600:root") echo "token: present (root 0600)" ;; "") echo "token: missing (claude-vm set-token)"; ok=1 ;; *) echo "token: $a, not root 0600"; ok=1 ;; esac
       unit=claude-tmux
     fi
+    # Each unit's state and NRestarts (claude-vm-check alerts on a rise of 3 in an hour); unknown is a fail.
     for x in "${REPOS[@]}"; do
-      s="$(vm "systemctl is-active $unit@$x" 2>/dev/null)" || true
-      [ "$SIGNIN_MODE" = login ] || ! vm "sudo -u claude /usr/bin/tmux -S /run/claude-tmux/$x.sock has-session -t $x" 2>/dev/null || s+=", tmux session"
-      echo "$unit@$x: ${s:-unknown}"
+      o="$(vm "systemctl show -p ActiveState -p NRestarts $unit@$x" 2>/dev/null)" || o=""
+      s="$(sed -n 's/^ActiveState=//p' <<<"$o" | head -1)" n="$(sed -n 's/^NRestarts=//p' <<<"$o" | head -1)"
+      [[ "$n" =~ ^[0-9]{1,9}$ ]] || { n=unknown; ok=1; }
+      [ "$SIGNIN_MODE" = login ] || ! vm "sudo -u claude /usr/bin/tmux -S /run/claude-tmux/$x.sock has-session -t $x" 2>/dev/null || s+=" (tmux session)"
+      echo "$unit@$x: ${s:-unknown}, restarts $n"
       [[ "$s" == active* ]] || ok=1
     done
     exit "$ok" ;;
@@ -172,7 +176,7 @@ case "$cmd" in
     # a full pass writes the stamp, and nothing here enables a unit (claude-vm enable does, within the hour).
     args $# 0 0
     [ "$me" = root ] || fail "run with sudo: verify reloads the host wall and keeps a root stamp"
-    rm -f "$PASS"
+    rm -f "$PASS" "$VMENABLED"
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
     wall_args
@@ -194,10 +198,13 @@ case "$cmd" in
       check "walls, host only" 1 "cannot remove the guest wall"
     fi
     # The guest wall alone: the host table deleted (the router's public address is then open), loaded again.
-    if [ "${#FAILED[@]}" = 0 ] && nft delete table inet claude_vm_wall; then
+    # claude-vm-check leaves the table to this step while the pause file is there (5 min at most).
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKPAUSE" && nft delete table inet claude_vm_wall; then
       if wall_check --private-only; then check "walls, guest only" 0; else check "walls, guest only" 1; fi
       "$WALL" load >/dev/null && "$WALL" verify >/dev/null || { down "the host wall did not load again"; check "host wall restored" 1; }
+      rm -f "$CHECKPAUSE"
     else
+      rm -f "$CHECKPAUSE"
       check "walls, guest only" 1 "not run (an earlier wall check failed, or nft did not delete the host table)"
     fi
     # libvirtd restarted: its hook ("reconnect begin") loads the same table again.
@@ -208,6 +215,20 @@ case "$cmd" in
       check "walls, after a libvirtd restart" "$ok" "the hook did not load the table within 30 s"
     else
       check "walls, after a libvirtd restart" 1 "not run (an earlier check failed, or the restart failed)"
+    fi
+    # The check's repair (plan section 12 step 1): the host table deleted, claude-vm-check (every minute)
+    # loads it again within 90 s and records the reload, after the delete; it also sends its alert.
+    if [ "${#FAILED[@]}" = 0 ] && t0="$(date +%s)" && nft delete table inet claude_vm_wall; then
+      ok=1
+      for _ in {1..90}; do
+        r0="$(head -c 20 "$CHECKRELOADED" 2>/dev/null)" || r0=""
+        if [[ "$r0" =~ ^[0-9]{1,12}$ ]] && [ "$r0" -ge "$t0" ] && "$WALL" verify >/dev/null 2>&1; then ok=0; break; fi
+        sleep 1
+      done
+      [ "$ok" = 0 ] || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load again"
+      check "walls, restored by claude-vm-check" "$ok" "the table was not reloaded within 90 s (is claude-vm-check.timer active?)"
+    else
+      check "walls, restored by claude-vm-check" 1 "not run (an earlier check failed, or nft did not delete the host table)"
     fi
     gn=0
     if [ "${#FAILED[@]}" = 0 ]; then
@@ -252,6 +273,14 @@ case "$cmd" in
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
     if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
     vm "sudo systemctl disable --now --quiet $off && sudo systemctl enable --now --quiet $on" || fail "systemctl in the VM failed (above)"
+    # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
+    mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
+  wifi-test)
+    # The watchdog's restart, run now under systemd (an ssh drop cannot cut it); the result goes to the journal.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    systemd-run --quiet --collect --unit "wifi-test-$(date +%s)" /usr/local/sbin/wifi-watchdog --test || fail "systemd-run did not start the test"
+    echo "wifi-test started: the Wi-Fi drops for a few seconds. In 2 minutes: journalctl -t wifi-watchdog -n 5 -o cat" ;;
   *) usage ;;
 esac

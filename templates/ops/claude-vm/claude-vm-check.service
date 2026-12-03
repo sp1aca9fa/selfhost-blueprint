@@ -1,0 +1,11 @@
+[Unit]
+Description=Claude's VM: host checks (wall, WAN address, VM, sign-in, units, bundles; A75 plan section 12)
+After=libvirtd.service
+# Not an app (listed in /etc/selfhost-box/not-apps).
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/claude-vm-check
+# A FAIL exits 1, reported by its alert, not as a failed unit: boot-check reads a unit failing after a
+# reboot as the kernel's fault.
+SuccessExitStatus=1
+TimeoutStartSec=10min

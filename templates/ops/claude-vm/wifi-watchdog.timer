@@ -1,0 +1,8 @@
+[Unit]
+Description=Wi-Fi watchdog every 30 s (A75 plan section 10)
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

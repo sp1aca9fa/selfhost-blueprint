@@ -1,0 +1,16 @@
+[Unit]
+Description=The apps' local backups: fresh, whole, kept 30 days, private (A75 plan section 11)
+# Not an app (listed in /etc/selfhost-box/not-apps). Reads only; never changes a backup.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/backups-check
+# A FAIL exits 1, reported by its alert, not as a failed unit (boot-check).
+SuccessExitStatus=1
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/selfhost-box

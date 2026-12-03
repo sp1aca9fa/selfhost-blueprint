@@ -37,7 +37,8 @@ QRUN_SLOTS=2
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=
 
-# The apps' local backups, checked daily (never read from the apps' .env).
+# The apps' local backups, checked daily by backups-check (never read from the apps' .env). Empty: the app's
+# default, ~/.local/share/tora/backups and ~/.local/share/saku/backups in OWNER_USER's home.
 TORA_BACKUP_DIR=
 SAKU_BACKUP_DIR=
 

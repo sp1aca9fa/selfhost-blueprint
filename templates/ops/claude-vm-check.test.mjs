@@ -1,0 +1,770 @@
+// Tests for templates/ops/claude-vm, chunk C6 of the A75 plan: the host checks. wifi-watchdog (plan section
+// 10), claude-vm-check (sections 1, 2, 6, 8, 12) and backups-check (section 11), run on a fake root with a
+// fake clock and uptime. Stubs: systemctl ($FAKE/sd/<unit>.<prop>), ip, ping, nmcli, networkctl, box-stop
+// (runs its hook, then ends its caller as the shutdown would), reboot-window, virsh, dig, claude-vm-wall,
+// claude-vm, curl (healthchecks: what it sends), logger, pgrep, id, getent, date, sleep. Real: gzip, flock,
+// stat, timeout, coreutils. BOX_ROOT prefixes every path.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock readlink dirname grep cp awk stat head tail sort tr paste ls ' +
+  'timeout gzip wc mktemp touch basename').split(' ');
+const ST = 'var/lib/selfhost-box', RN = 'run/selfhost-box';
+const DAY = 86400;
+
+const FAKES = {
+  id: 'case "${1:-}" in -un) echo root ;; *) echo "${FAKE_UID:-0}" ;; esac',
+  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
+  date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
+  sleep: 'echo $(($(cat "$FAKE/clock") + ${1%%[!0-9]*})) >"$FAKE/clock"',
+  pgrep: '[ -f "$FAKE/rsync" ]',
+  logger: 'shift 2; [ "$1" != -- ] || shift; echo "$*" >>"$FAKE/journal"',
+  curl: `echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7
+for a; do case "$a" in @*) cat "\${a#@}" >>"$FAKE/sent" ;; esac; done`,
+  systemctl: `sd="$FAKE/sd"
+case "$1" in
+  show) if [ -f "$sd/$5.$3" ]; then cat "$sd/$5.$3"; elif [ "$3" = LoadState ]; then echo not-found; else echo; fi ;;
+  is-active) s="$(cat "$sd/$2.state" 2>/dev/null || echo inactive)"; echo "$s"; [ "$s" = active ] ;;
+  is-enabled) s="$(cat "$sd/$2.enabled" 2>/dev/null || echo disabled)"; echo "$s"; [ "$s" = enabled ] ;;
+  *) echo "systemctl $*" >>"$FAKE/log"; [ ! -f "$FAKE/systemctl-fail" ] ;;
+esac`,
+  ip: 'case "$*" in "-4 route show default") cat "$FAKE/route" 2>/dev/null ;; *) exit 1 ;; esac',
+  ping: 'echo "ping $*" >>"$FAKE/log"; [ ! -f "$FAKE/router-down" ]',
+  nmcli: 'echo "nmcli $*" >>"$FAKE/log"; [ "$1" != -t ] || echo "wlp1s0:$(cat "$FAKE/nm-state" 2>/dev/null || echo connected)"; [ "$1" != radio ] || [ ! -f "$FAKE/restart-fail" ]',
+  networkctl: 'echo "networkctl $*" >>"$FAKE/log"; [ "$1" != list ] || echo "3 wlp1s0 wlan routable configured"; [ "$1" != reconfigure ] || [ ! -f "$FAKE/restart-fail" ]',
+  // As box-stop: its own refusal (exit 75 or 1) from $FAKE/box-stop-rc; else the hook, then the shutdown
+  // ends the caller (box-stop never returns from a reboot under way).
+  'box-stop': `echo "box-stop $*" >>"$FAKE/log"
+if [ -f "$FAKE/box-stop-rc" ]; then echo "box-stop: FAIL: $(cat "$FAKE/box-stop-out" 2>/dev/null || echo busy)"; exit "$(cat "$FAKE/box-stop-rc")"; fi
+while [ $# -gt 0 ]; do [ "$1" = --before-reboot ] && read -ra H <<<"$2"; shift; done
+rc=0; "\${H[@]}" || rc=$?
+[ "$rc" = 0 ] || { echo "box-stop: FAIL: the check before the reboot said no (exit $rc): nothing was shut down"; [ "$rc" = 75 ] && exit 75; exit 1; }
+echo reboot >>"$FAKE/log"
+# the shutdown's TERM reaches the watchdog (the caller of the $(...) that ran this) and that subshell
+kill -TERM "$(awk '{ print $4 }' /proc/$PPID/stat)" $PPID; exit 0`,
+  'reboot-window': 'echo "reboot-window $*" >>"$FAKE/log"; exit "$(cat "$FAKE/window-rc" 2>/dev/null || echo 0)"',
+  virsh: `[ "$1" != -c ] || shift 2
+case "$1" in
+  domstate) [ ! -f "$FAKE/virsh-fail" ] && cat "$FAKE/vmstate" ;;
+  start) echo "virsh $*" >>"$FAKE/log"; [ ! -f "$FAKE/start-fail" ] || { echo "error: no memory"; exit 1; }; echo running >"$FAKE/vmstate" ;;
+  destroy) echo "virsh $*" >>"$FAKE/log"; echo "shut off" >"$FAKE/vmstate" ;;
+  *) exit 1 ;;
+esac`,
+  dig: 'echo "dig $*" >>"$FAKE/log"; cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
+  'claude-vm-wall': `echo "claude-vm-wall $*" >>"$FAKE/log"
+case "$1" in
+  verify) [ ! -f "$FAKE/wall-bad" ] || { echo "claude-vm-wall: FAIL: the table differs from its hash"; exit 1; } ;;
+  load) [ ! -f "$FAKE/load-fail" ] || { echo "claude-vm-wall: FAIL: nft -f failed"; exit 1; }; rm -f "$FAKE/wall-bad" ;;
+  set-wan) echo "$2" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-wan4"; echo "claude-vm-wall: wan4 $2" ;;
+esac`,
+  'claude-vm': `echo "claude-vm $*" >>"$FAKE/log"
+case "$1" in
+  status) cat "$FAKE/status" 2>/dev/null; exit "$(cat "$FAKE/status-rc" 2>/dev/null || echo 0)" ;;
+  wall-check) echo "wall-check: PASS"; exit "$(cat "$FAKE/wc-rc" 2>/dev/null || echo 0)" ;;
+esac`,
+};
+
+let T, ROOT, FAKE, BIN, ALLOW;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const log = () => read(f('log')).split('\n').filter(Boolean);
+const sent = () => read(f('sent'));
+const journal = () => read(f('journal'));
+const now = () => Number(read(f('clock')).trim());
+const T0 = Date.parse('2026-12-04T12:30:00Z') / 1000;
+let UP = 0;
+const setUp = (s) => { UP = s; w(r('proc/uptime'), `${s}.42 1000.00\n`); };
+const tick = (s) => { w(f('clock'), `${now() + s}\n`); setUp(UP + s); };
+const unit = (u, props) => { for (const [k, v] of Object.entries(props)) w(f(`sd/${u}.${k}`), `${v}\n`); };
+const conf = (k, v) => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(new RegExp(`^${k}=.*$`, 'm'), `${k}=${v}`)); };
+// A fake reboot: /run is emptied, the uptime starts again, a new boot id.
+const reboot = (s = 60) => { fs.rmSync(r('run'), { recursive: true, force: true }); setUp(s); w(r('proc/sys/kernel/random/boot_id'), `boot-${now()}\n`); };
+
+function fresh() {
+  if (T) fs.rmSync(T, { recursive: true, force: true });
+  T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-check-'));
+  [ROOT, FAKE, BIN, ALLOW] = ['root', 'fake', 'bin', 'allow'].map((d) => join(T, d));
+  for (const [n, body] of Object.entries(FAKES)) exe(join(BIN, n), body);
+  fs.symlinkSync(join(VM, 'wifi-watchdog.sh'), join(BIN, 'wifi-watchdog')); // box-stop's hook, by PATH
+  fs.mkdirSync(ALLOW);
+  for (const c of ALLOWED) fs.symlinkSync(which(c), join(ALLOW, c));
+  w(r('.box-test-root'));
+  w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
+  w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=.*$/m, 'OWNER_USER=owner'));
+  w(f('clock'), `${T0}\n`);
+  setUp(3600);
+  w(r('proc/sys/kernel/random/boot_id'), 'boot-1\n');
+  // the Wi-Fi: wlp1s0 under NetworkManager; the router 192.168.1.1
+  w(r('sys/class/net/wlp1s0/phy80211'));
+  w(r('sys/class/net/lo/.keep'));
+  unit('NetworkManager', { state: 'active' });
+  w(f('route'), 'default via 192.168.1.1 dev wlp1s0 proto dhcp src 192.168.1.20 metric 600\n');
+  // the apps: one service and one timer's job
+  unit('selfhost-apps.target', { LoadState: 'loaded', Wants: 'myapp.service myapp-daily.timer' });
+  unit('myapp.service', { LoadState: 'loaded', Type: 'simple', RemainAfterExit: 'no', state: 'active' });
+  unit('myapp-daily.timer', { LoadState: 'loaded', Unit: 'myapp-daily.service' });
+  // the VM, its wall and the router's public address
+  w(f('vmstate'), 'running\n');
+  w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  w(r('sys/fs/cgroup/machine.slice/memory.events'), 'low 0\nhigh 4\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n');
+}
+beforeEach(fresh);
+afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
+
+const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, TZ: 'UTC', LC_ALL: 'C', HOME: '/nonexistent', TMPDIR: T, ...extra });
+function run(script, args = [], env = {}) {
+  const p = spawnSync(join(ALLOW, 'bash'), [join(VM, script), ...args], { encoding: 'utf8', env: ENV(env), timeout: 60000 });
+  return { code: p.status, signal: p.signal, out: p.stdout + p.stderr };
+}
+const wd = (args, env) => run('wifi-watchdog.sh', args, env);
+const check = (env) => run('claude-vm-check.sh', [], env);
+const backups = (env) => run('backups-check.sh', [], env);
+const COUNT = () => read(r(`${ST}/wifi-watchdog.state`));
+
+// --- wifi-watchdog ---
+test('wifi-watchdog: the router answering changes nothing; down 6.9 min nothing, 7 min one restart (alerted), 17 min a reboot through box-stop', () => {
+  let a = wd();
+  assert.deepEqual([a.code, sent()], [0, ''], a.out);
+  assert.ok(Math.abs(Number(read(r(`${RN}/wifi-watchdog.last`))) - now()) <= 1);
+  assert.ok(!log().some((l) => /nmcli radio|box-stop/.test(l)));
+  w(f('router-down'));
+  assert.equal(wd().code, 0);
+  assert.equal(read(r(`${RN}/wifi-watchdog.down`)), '3600\n');
+  assert.match(journal(), /the router \(192\.168\.1\.1\) does not answer/);
+  tick(414); // 6.9 min
+  wd();
+  assert.ok(!log().some((l) => /nmcli radio/.test(l)));
+  tick(6); // 7 min
+  a = wd();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(log().filter((l) => /nmcli radio/.test(l)), ['nmcli radio wifi off', 'nmcli radio wifi on']);
+  assert.match(sent(), /^wifi-watchdog: the router has not answered for 7 min: Wi-Fi restarted \(NetworkManager, wlp1s0; restart 1 of this outage\)\n$/);
+  // within 10 min of the last restart: none; then the second, logged only
+  tick(300);
+  wd();
+  assert.equal(log().filter((l) => l === 'nmcli radio wifi off').length, 1);
+  tick(299); // 16.98 min
+  wd();
+  assert.equal(log().filter((l) => l === 'nmcli radio wifi off').length, 1);
+  tick(1); // 17 min: a reboot, not a restart
+  a = wd();
+  assert.equal(a.signal, 'SIGTERM', a.out);
+  assert.ok(log().includes('box-stop --reboot --wait 0 --before-reboot wifi-watchdog --hook'), log().join('\n'));
+  assert.ok(log().includes('reboot-window --hook default'));
+  assert.ok(log().indexOf('reboot-window --hook default') < log().indexOf('reboot'));
+  assert.equal(COUNT(), `count=1 last=${now()}\n`);
+  assert.match(sent(), /wifi-watchdog: the router has not answered for 17 min: watchdog reboot 1 in a row \(the next waits 1 h\)\n$/);
+  assert.equal(log().filter((l) => l === 'nmcli radio wifi off').length, 1);
+});
+
+test('wifi-watchdog: the backoff on disk survives reboots: the second reboot 1 h after the first, then one a day', () => {
+  w(f('router-down'));
+  w(r(`${ST}/wifi-watchdog.state`), `count=1 last=${now()}\n`);
+  reboot(60);
+  wd();
+  tick(17 * 60);
+  let a = wd(); // 17 min down, but 18 min since reboot 1: held, the Wi-Fi restarted instead
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!log().some((l) => l.startsWith('box-stop')));
+  assert.match(journal(), /no reboot yet: reboot 2 in a row waits until 2026-12-04 13:30:00/);
+  assert.ok(log().includes('nmcli radio wifi off'));
+  const n = journal().split('\n').filter((l) => /no reboot yet/.test(l)).length;
+  tick(30);
+  wd();
+  assert.equal(journal().split('\n').filter((l) => /no reboot yet/.test(l)).length, n, 'the same hold is logged once');
+  w(f('clock'), `${T0 + 3600}\n`);
+  a = wd();
+  assert.equal(a.signal, 'SIGTERM', a.out);
+  assert.equal(COUNT(), `count=2 last=${T0 + 3600}\n`);
+  assert.match(sent(), /watchdog reboot 2 in a row \(the next waits 24 h\)/);
+  // reboot 3: a day after reboot 2, not before
+  reboot(60);
+  fs.rmSync(f('log'));
+  wd();
+  tick(17 * 60);
+  wd();
+  assert.ok(!log().some((l) => l.startsWith('box-stop')));
+  w(f('clock'), `${T0 + 3600 + DAY - 1}\n`);
+  wd();
+  assert.ok(!log().some((l) => l.startsWith('box-stop')));
+  w(f('clock'), `${T0 + 3600 + DAY}\n`);
+  assert.equal(wd().signal, 'SIGTERM');
+  assert.equal(COUNT(), `count=3 last=${T0 + 3600 + DAY}\n`);
+  // the router answers: the count goes, with an alert naming what happened
+  reboot(60);
+  fs.rmSync(f('router-down'));
+  fs.rmSync(f('sent'));
+  assert.equal(wd().code, 0);
+  assert.equal(COUNT(), '');
+  assert.match(sent(), /^wifi-watchdog: the router 192\.168\.1\.1 answers again \(Wi-Fi restarts: 0; watchdog reboots in a row: 3, count reset\)\n$/);
+});
+
+test('wifi-watchdog: no reboot while a job runs, apt or a backup pull is busy, a trial kernel waits, or box-stop refuses', () => {
+  const cases = [
+    [() => unit('myapp-daily.service', { state: 'active' }), 'myapp-daily.service is running'],
+    [() => unit('apt-daily-upgrade.service', { state: 'activating' }), 'apt-daily-upgrade.service is running'],
+    [() => w(f('rsync')), 'a backup pull (rsync --server) is running'],
+    [() => w(r(`${ST}/trial`), '6.8.0-50-generic\n'), 'a trial kernel waits for boot-check'],
+    [() => unit('reboot-window.service', { state: 'active' }), 'reboot-window.service is running'],
+    [() => unit('selfhost-apps.target', { LoadState: 'not-found' }), 'the apps are unknown: selfhost-apps.target is not-found (run install.sh)'],
+    [() => { w(f('box-stop-rc'), '75'); w(f('box-stop-out'), 'another box-stop is running'); }, 'box-stop: another box-stop is running'],
+    [() => w(f('window-rc'), '75'), 'box-stop: the check before the reboot said no (exit 75): nothing was shut down'],
+  ];
+  for (const [arrange, why] of cases) {
+    fresh();
+    w(f('router-down'));
+    wd();
+    tick(17 * 60);
+    arrange();
+    const a = wd();
+    assert.equal(a.code, 0, `${why}\n${a.out}`);
+    assert.equal(read(r(`${RN}/wifi-watchdog.hold`)), `${why}\n`, a.out);
+    assert.match(journal(), new RegExp(`no reboot yet: ${why.replace(/[().]/g, '\\$&')}`));
+    assert.equal(COUNT(), '', why);
+    assert.ok(!log().includes('reboot'), why);
+    assert.ok(!sent().includes('wifi-watchdog: FAIL'), why);
+  }
+  // box-stop fails another way: an alert, once a day
+  fresh();
+  w(f('router-down'));
+  wd();
+  tick(17 * 60);
+  w(f('box-stop-rc'), '1');
+  w(f('box-stop-out'), 'cannot stop myapp.service');
+  wd();
+  tick(30);
+  wd();
+  assert.equal(sent().split('\n').filter((l) => /box-stop did not reboot \(exit 1\): box-stop: FAIL: cannot stop myapp\.service/.test(l)).length, 1, sent());
+});
+
+test('wifi-watchdog: a short outage is only logged; the restart method is found at run time (networkd), and refused when neither or both', () => {
+  w(f('router-down'));
+  wd();
+  tick(180);
+  wd();
+  fs.rmSync(f('router-down'));
+  tick(30);
+  wd();
+  assert.equal(sent(), '');
+  assert.match(journal(), /the router 192\.168\.1\.1 answers again after 4 min/);
+  assert.ok(!fs.existsSync(r(`${RN}/wifi-watchdog.down`)));
+  // networkd only (netplan's wpa unit): its own restart
+  fresh();
+  unit('NetworkManager', { state: 'inactive' });
+  unit('systemd-networkd', { state: 'active' });
+  unit('netplan-wpa-wlp1s0.service', { LoadState: 'loaded' });
+  assert.match(wd(['--check']).out, /^wifi-watchdog: OK: wlp1s0 by networkd; the router 192\.168\.1\.1 answers\n$/);
+  w(f('router-down'));
+  wd();
+  tick(7 * 60);
+  wd();
+  assert.ok(log().includes('systemctl restart netplan-wpa-wlp1s0.service'), log().join('\n'));
+  assert.ok(log().includes('networkctl reconfigure wlp1s0'));
+  assert.ok(!log().some((l) => /nmcli radio/.test(l)));
+  // both: refused, never guessed; an alert, and no restart
+  fresh();
+  unit('systemd-networkd', { state: 'active' });
+  unit('netplan-wpa-wlp1s0.service', { LoadState: 'loaded' });
+  w(f('router-down'));
+  wd();
+  tick(7 * 60);
+  wd();
+  assert.ok(!log().some((l) => /nmcli radio|systemctl restart|reconfigure/.test(l)));
+  assert.match(sent(), /no Wi-Fi restart: both NetworkManager and networkd manage wlp1s0/);
+  // neither (NetworkManager leaves it unmanaged)
+  fresh();
+  w(f('nm-state'), 'unmanaged');
+  const c = wd(['--check']);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /FAIL: neither NetworkManager nor networkd \(netplan-wpa-wlp1s0\.service\) manages wlp1s0/);
+  // two Wi-Fi interfaces, or none
+  w(r('sys/class/net/wlp2s0/wireless/.keep'));
+  assert.match(wd(['--check']).out, /2 Wi-Fi interfaces found/);
+  // a restart command that fails: an alert
+  fresh();
+  w(f('restart-fail'));
+  w(f('router-down'));
+  wd();
+  tick(7 * 60);
+  wd();
+  assert.match(sent(), /the router has not answered for 7 min: the Wi-Fi restart failed \(NetworkManager, wlp1s0\)/);
+});
+
+test('wifi-watchdog: thresholds under 7 min or a reboot under restart plus 5 are refused; an unreadable count or a clock before it holds the reboot', () => {
+  for (const [k, v, re] of [['WIFI_RESTART_MIN', '6', /WIFI_RESTART_MIN=6: 7 to 60/], ['WIFI_REBOOT_MIN', '11', /WIFI_REBOOT_MIN=11: from WIFI_RESTART_MIN plus 5/],
+    ['WIFI_RESTART_MIN', 'x', /must be numbers/], ['WIFI_REBOOT_MIN', '241', /WIFI_REBOOT_MIN=241/]]) {
+    fresh();
+    conf(k, v);
+    const a = wd();
+    assert.equal(a.code, 1, k);
+    assert.match(a.out, re);
+    assert.match(sent(), re);
+    assert.equal(wd(['--check']).code, 1);
+  }
+  // unreadable count: the longest wait (a day) from its file time
+  fresh();
+  w(f('router-down'));
+  w(r(`${ST}/wifi-watchdog.state`), 'garbage');
+  fs.utimesSync(r(`${ST}/wifi-watchdog.state`), now() - 3700, now() - 3700);
+  wd();
+  tick(17 * 60);
+  wd();
+  assert.ok(!log().some((l) => l.startsWith('box-stop')));
+  assert.match(journal(), /no reboot yet: reboot 3 in a row waits until 2026-12-05 11:28:20/);
+  // the clock before the last reboot: held, with an alert
+  fresh();
+  w(f('router-down'));
+  w(r(`${ST}/wifi-watchdog.state`), `count=1 last=${now() + 7200}\n`);
+  wd();
+  tick(17 * 60);
+  wd();
+  assert.ok(!log().some((l) => l.startsWith('box-stop')));
+  assert.match(sent(), /no reboot: the clock is before the last watchdog reboot/);
+  // the hook cannot write the count: no reboot
+  fresh();
+  fs.mkdirSync(r(`${ST}/wifi-watchdog.state.new`), { recursive: true });
+  w(r(`${ST}/wifi-watchdog.state.new/x`));
+  const h = wd(['--hook']);
+  assert.equal(h.code, 1);
+  assert.match(h.out, /cannot write \S+wifi-watchdog\.state: no reboot/);
+  assert.equal(wd(['--bogus']).code, 2);
+  assert.equal(wd(['--check', '/nonexistent']).code, 2);
+  assert.match(wd([], { FAKE_UID: '1000' }).out, /run as root/);
+});
+
+test('wifi-watchdog: hourly while up, the method is checked and claude-vm-check must have run in the last 5 min', () => {
+  unit('claude-vm-check.timer', { enabled: 'enabled' });
+  wd();
+  assert.match(sent(), /claude-vm-check has not finished a run in 5 min \(last: never since boot\)/);
+  fs.rmSync(f('sent'));
+  fs.rmSync(r(`${ST}/alerted`));
+  w(r(`${RN}/claude-vm-check.last`), `${now()}\n`);
+  tick(3600);
+  wd();
+  assert.match(sent(), /claude-vm-check has not finished a run in 5 min \(last: 2026-12-04 12:30:00\)/);
+  fs.rmSync(f('sent'));
+  fs.rmSync(r(`${ST}/alerted`));
+  tick(3600);
+  w(r(`${RN}/claude-vm-check.last`), `${now() - 60}\n`);
+  wd();
+  assert.equal(sent(), '');
+  // early in a boot: not yet
+  reboot(120);
+  wd();
+  assert.equal(sent(), '');
+});
+
+test('wifi-watchdog --test: one restart, timed, in the journal', () => {
+  const a = wd(['--test']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(journal(), /wifi restart: testing \(NetworkManager, wlp1s0\)\nwifi restart: back after 2 s\n/);
+  w(f('router-down'));
+  assert.equal(wd(['--test']).code, 1);
+  assert.match(journal(), /wifi restart: FAIL: the router did not answer within 120 s/);
+});
+
+// --- claude-vm-check ---
+const fileTime = (p, t) => fs.utimesSync(p, t, t);
+
+test('claude-vm-check: all well sends nothing and stamps its run; a wall off its hash is reloaded and alerted; a wall that will not load stops the VM', () => {
+  let a = check();
+  assert.deepEqual([a.code, sent()], [0, ''], a.out);
+  assert.equal(read(r(`${RN}/claude-vm-check.last`)), `${now()}\n`);
+  assert.ok(log().includes('claude-vm-wall verify'));
+  w(f('wall-bad'));
+  tick(60);
+  a = check();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('claude-vm-wall load'));
+  assert.equal(read(r(`${ST}/claude-vm-check.wall-reloaded`)), `${now()}\n`);
+  assert.match(sent(), /^claude-vm-check: the host wall was not as loaded \(the table differs from its hash\): reloaded\n$/);
+  // again the same day: reloaded, alerted once
+  w(f('wall-bad'));
+  tick(60);
+  check();
+  assert.equal(read(r(`${ST}/claude-vm-check.wall-reloaded`)), `${now()}\n`);
+  assert.equal(sent().split('\n').filter(Boolean).length, 1);
+  // a reload that fails: fail closed
+  w(f('wall-bad'));
+  w(f('load-fail'));
+  tick(60);
+  check();
+  assert.ok(log().includes('virsh destroy claude-vm'), log().join('\n'));
+  assert.equal(read(f('vmstate')), 'shut off\n');
+  assert.match(sent(), /the host wall did not load again \(claude-vm-wall: FAIL: nft -f failed\): claude-vm stopped \(virsh destroy\)/);
+  // the VM stopped: the wall is not checked (the hook loads it as the VM starts)
+  fs.rmSync(f('log'));
+  tick(60);
+  check();
+  assert.ok(!log().some((l) => l.startsWith('claude-vm-wall')));
+});
+
+test("claude-vm-check: verify's pause leaves the wall to verify for 5 min at most", () => {
+  w(f('wall-bad'));
+  w(r(`${RN}/claude-vm-check.pause`));
+  fileTime(r(`${RN}/claude-vm-check.pause`), now() - 100);
+  const a = check();
+  assert.match(a.out, /left to verify/);
+  assert.ok(!log().includes('claude-vm-wall load'));
+  fileTime(r(`${RN}/claude-vm-check.pause`), now() - 301);
+  check();
+  assert.ok(log().includes('claude-vm-wall load'));
+});
+
+test("claude-vm-check: the router's new public address goes to the wall, checked every 10 min; unknown for an hour alerts and keeps the last", () => {
+  check();
+  assert.equal(log().filter((l) => l.startsWith('dig ')).length, 1);
+  assert.ok(!log().some((l) => l.startsWith('claude-vm-wall set-wan')));
+  w(f('dig'), '198.51.100.9\n');
+  tick(540);
+  check();
+  assert.equal(log().filter((l) => l.startsWith('dig ')).length, 1);
+  tick(60);
+  check();
+  assert.ok(log().includes('claude-vm-wall set-wan 198.51.100.9'));
+  assert.equal(read(r(`${ST}/claude-vm-wan4`)), '198.51.100.9\n');
+  for (const bad of ['', ';; connection timed out\n', '256.1.1.1\n', '198.51.100.9; rm -rf /\n']) {
+    w(f('dig'), bad);
+    tick(600);
+    check();
+  }
+  assert.equal(log().filter((l) => l.startsWith('claude-vm-wall set-wan')).length, 1);
+  assert.equal(sent(), '');
+  tick(600);
+  check();
+  tick(600);
+  check(); // 50 min unknown
+  assert.equal(sent(), '');
+  tick(600);
+  check();
+  assert.match(sent(), /the router's public address has been unknown for 60 min .*: the wall keeps 198\.51\.100\.9/);
+  assert.equal(read(r(`${ST}/claude-vm-wan4`)), '198.51.100.9\n');
+  // set-wan refused: an alert
+  fresh();
+  exe(join(BIN, 'claude-vm-wall'), 'echo "claude-vm-wall $*" >>"$FAKE/log"; [ "$1" != set-wan ] || { echo "claude-vm-wall: FAIL: nft failed"; exit 1; }');
+  w(f('dig'), '198.51.100.9\n');
+  check();
+  assert.match(sent(), /the router's public address is now 198\.51\.100\.9, but the wall did not take it: claude-vm-wall: FAIL: nft failed/);
+});
+
+test('claude-vm-check: qemu OOM-killed is started once in 24 h with an alert; a second kill within 24 h leaves it stopped', () => {
+  const ev = () => r('sys/fs/cgroup/machine.slice/memory.events');
+  const kill = (n) => w(ev(), read(ev()).replace(/^oom_kill \d+$/m, `oom_kill ${n}`));
+  check();
+  kill(1);
+  w(f('vmstate'), 'shut off\n');
+  tick(60);
+  let a = check();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('virsh start claude-vm'));
+  assert.match(sent(), /^claude-vm-check: qemu was OOM-killed \(oom_kill 0 -> 1\): claude-vm started again \(once per 24 h/);
+  // a second kill 2 h later: no start
+  kill(2);
+  w(f('vmstate'), 'shut off\n');
+  tick(7200);
+  fs.rmSync(f('log'));
+  check();
+  assert.ok(!log().some((l) => / start /.test(l)));
+  assert.match(sent(), /qemu was OOM-killed again within 24 h \(oom_kill 1 -> 2\): claude-vm stays stopped/);
+  // it stays down: the down alert follows, the kill is not acted on again
+  tick(60);
+  check();
+  tick(180);
+  check();
+  assert.ok(!log().some((l) => / start /.test(l)));
+  assert.match(sent(), /claude-vm is shut off for 4 min: sudo virsh start claude-vm/);
+  // a day after the first start: the next kill starts it again
+  w(f('vmstate'), 'running\n');
+  w(f('clock'), `${T0 + 60 + DAY}\n`);
+  check();
+  kill(3);
+  w(f('vmstate'), 'crashed\n');
+  tick(60);
+  check();
+  assert.ok(log().some((l) => / start claude-vm$/.test(l)));
+});
+
+test('claude-vm-check: a kill seen while libvirt still says running is acted on when it says shut off; a failed start alerts', () => {
+  const ev = () => r('sys/fs/cgroup/machine.slice/memory.events');
+  check();
+  w(ev(), read(ev()).replace(/^oom_kill 0$/m, 'oom_kill 1'));
+  tick(60);
+  check();
+  assert.match(sent(), /an OOM kill in machine\.slice \(oom_kill 0 -> 1\) while claude-vm is running/);
+  w(f('vmstate'), 'shut off\n');
+  w(f('start-fail'));
+  tick(60);
+  check();
+  assert.match(sent(), /qemu was OOM-killed \(oom_kill 0 -> 1\) and claude-vm did not start again: error: no memory/);
+  // over 10 min later: the kill is no longer acted on
+  fresh();
+  check();
+  w(ev(), read(ev()).replace(/^oom_kill 0$/m, 'oom_kill 1'));
+  tick(60);
+  check();
+  w(f('vmstate'), 'shut off\n');
+  tick(601);
+  fs.rmSync(f('log'));
+  check();
+  assert.ok(!log().some((l) => / start /.test(l)));
+});
+
+test('claude-vm-check: an unreadable OOM counter alerts and starts nothing; no slice yet with the VM never started is quiet; an unknown VM state is not "down" quiet', () => {
+  const ev = () => r('sys/fs/cgroup/machine.slice/memory.events');
+  w(ev(), 'oom_kill many\n');
+  w(f('vmstate'), 'shut off\n');
+  check();
+  assert.match(sent(), /cannot read oom_kill in \S+memory\.events: an OOM kill of the VM would go unseen \(no restart\)/);
+  assert.ok(!log().some((l) => / start /.test(l)));
+  fresh();
+  fs.rmSync(ev());
+  w(f('vmstate'), 'running\n');
+  check();
+  assert.match(sent(), /cannot read oom_kill/);
+  fresh();
+  fs.rmSync(ev());
+  w(f('vmstate'), 'shut off\n');
+  setUp(100);
+  check();
+  assert.equal(sent(), '');
+  // virsh fails: the wall is still checked, and 3 min later the state alerts as unknown
+  fresh();
+  w(f('virsh-fail'));
+  check();
+  assert.ok(log().includes('claude-vm-wall verify'));
+  tick(180);
+  check();
+  assert.match(sent(), /claude-vm is unknown \(virsh\) for 3 min/);
+});
+
+test('claude-vm-check hourly: status and NRestarts only once enabled; a rise of 3 in an hour alerts, 2 does not', () => {
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 1\nclaude-rc@kanri: active, restarts 0\n');
+  check();
+  assert.ok(!log().some((l) => l.startsWith('claude-vm status')));
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  fs.rmSync(r(`${RN}/claude-vm-check.hourly`));
+  check();
+  assert.ok(log().includes('claude-vm status'));
+  assert.equal(read(r(`${ST}/claude-vm-check.nrestarts`)), `time=${now()}\nclaude-rc@saku 1\nclaude-rc@kanri 0\n`);
+  tick(1800);
+  fs.rmSync(f('log'));
+  check();
+  assert.ok(!log().some((l) => l.startsWith('claude-vm status')), 'hourly');
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 3\nclaude-rc@kanri: active, restarts 0\n');
+  tick(1800);
+  check();
+  assert.ok(log().includes('claude-vm status'));
+  assert.equal(sent(), '');
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 6\nclaude-rc@kanri: active, restarts 0\n');
+  tick(3600);
+  check();
+  assert.match(sent(), /session units restarting \(NRestarts up 3 or more in an hour\): claude-rc@saku 3 -> 6/);
+  // a sample over 2 h old is a new base, not a rise
+  fs.rmSync(f('sent'));
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 20\nclaude-rc@kanri: active, restarts 0\n');
+  w(f('clock'), `${now() + 3 * 3600 + DAY}\n`);
+  check();
+  assert.equal(sent(), '');
+  // status failing: an alert with its lines
+  w(f('status'), 'vm: running\nsign-in: not logged in\nclaude-rc@saku: failed, restarts 20\n');
+  w(f('status-rc'), '1');
+  tick(3600);
+  check();
+  assert.match(sent(), /claude-vm status \(exit 1\): sign-in: not logged in; claude-rc@saku: failed, restarts 20/);
+  // the VM not running: no status
+  fs.rmSync(f('log'));
+  w(f('vmstate'), 'shut off\n');
+  tick(3600);
+  check();
+  assert.ok(!log().some((l) => l.startsWith('claude-vm status')));
+});
+
+test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h old, a FAIL) and the other timers last runs', () => {
+  const B = () => r(`${ST}/claude-vm-bundles`);
+  check();
+  assert.equal(sent(), '');
+  w(r(`${ST}/claude-vm-check.first`), `${now() - 37 * 3600}\n`);
+  tick(3600);
+  check();
+  assert.match(sent(), /no bundle in \S+claude-vm-bundles after 36 h/);
+  fresh();
+  w(join(B(), '2026-12-02/saku.bundle'), 'b');
+  fileTime(join(B(), '2026-12-02/saku.bundle'), now() - 35 * 3600);
+  w(join(B(), '2026-12-01/saku.bundle'), 'b');
+  fileTime(join(B(), '2026-12-01/saku.bundle'), now() - 60 * 3600);
+  w(join(B(), 'last-run'), '2026-12-03T03:00:00Z claude-vm-bundle: OK: 3 bundles\n');
+  check();
+  assert.equal(sent(), '');
+  fileTime(join(B(), '2026-12-02/saku.bundle'), now() - 37 * 3600);
+  w(join(B(), 'last-run'), '2026-12-02T03:00:00Z claude-vm-bundle: OK: 3 bundles\n2026-12-03T03:00:00Z claude-vm-bundle: FAIL: tora-v2: ssh failed\n');
+  tick(3600);
+  check();
+  assert.match(sent(), /the newest bundle in \S+ is 38 h old \(over 36 h\)/);
+  assert.match(sent(), /the last bundle run failed: tora-v2: ssh failed/);
+  // the timers: each once enabled, from its own stamp
+  fresh();
+  unit('wifi-watchdog.timer', { enabled: 'enabled' });
+  unit('backups-check.timer', { enabled: 'enabled' });
+  w(r(`${RN}/wifi-watchdog.last`), `${now() - 30}\n`);
+  w(r(`${ST}/backups-check.last`), `${now() - 25 * 3600}\n`);
+  check();
+  assert.equal(sent(), '');
+  w(r(`${RN}/wifi-watchdog.last`), `${now() - 301}\n`);
+  w(r(`${ST}/backups-check.last`), `${now() - 27 * 3600}\n`);
+  tick(3600);
+  check();
+  assert.match(sent(), /wifi-watchdog last finished a run 65 min ago \(over 5 min\)/);
+  assert.match(sent(), /backups-check last finished a run 1680 min ago \(over 1560 min\)/);
+  // never ran: wifi-watchdog from the boot, backups-check from this check's first run
+  fresh();
+  unit('wifi-watchdog.timer', { enabled: 'enabled' });
+  unit('backups-check.timer', { enabled: 'enabled' });
+  check();
+  assert.match(sent(), /wifi-watchdog has not finished a run \(over 5 min waited\)/);
+  assert.doesNotMatch(sent(), /backups-check/);
+});
+
+test('claude-vm-check: the quick check after a boot runs wall-check once per boot, from 10 min up', () => {
+  setUp(300);
+  check();
+  assert.ok(!log().some((l) => l.startsWith('claude-vm wall-check')));
+  setUp(600);
+  check();
+  tick(60);
+  check();
+  assert.equal(log().filter((l) => l === 'claude-vm wall-check').length, 1);
+  reboot(600);
+  w(f('wc-rc'), '1');
+  tick(60);
+  check();
+  assert.equal(log().filter((l) => l === 'claude-vm wall-check').length, 2);
+  assert.match(sent(), /after the boot, claude-vm wall-check failed: wall-check: PASS/);
+});
+
+test('claude-vm-check: one run at a time; not root, a bad conf or arguments stop it', () => {
+  fs.mkdirSync(r(RN), { recursive: true });
+  const p = spawnSync(join(ALLOW, 'bash'), ['-c', `exec 9>"${r(`${RN}/claude-vm-check.lock`)}"; flock -n 9; "${join(ALLOW, 'bash')}" "${join(VM, 'claude-vm-check.sh')}"; echo "exit $?"`], { encoding: 'utf8', env: ENV() });
+  assert.equal(p.stdout, 'exit 0\n');
+  assert.ok(!log().length, 'nothing ran under the held lock');
+  assert.match(check({ FAKE_UID: '1000' }).out, /run as root/);
+  assert.equal(run('claude-vm-check.sh', ['x']).code, 2);
+  conf('VM_NAME', 'BadName');
+  const a = check();
+  assert.equal(a.code, 1);
+  assert.match(sent(), /VM_NAME='BadName' .* is not valid: the VM is unchecked/);
+});
+
+// --- backups-check ---
+const HOME = 'home/owner/.local/share';
+const dayOf = (d) => new Date((T0 + d * DAY) * 1000).toISOString().slice(0, 10);
+function backup(app, d, { body = gzipSync('SQLite format 3\0data'), mtime } = {}) {
+  const p = r(`${HOME}/${app}/backups/${app}-${dayOf(d)}.db.gz`);
+  w(p, body);
+  fs.chmodSync(p, 0o600);
+  const t = mtime ?? T0 + d * DAY - 12 * 3600 + 600; // 00:10 that day
+  fileTime(p, t);
+  return p;
+}
+function backupsReady() {
+  for (const app of ['tora', 'saku']) {
+    fs.mkdirSync(r(`${HOME}/${app}/backups`), { recursive: true });
+    fs.chmodSync(r(`${HOME}/${app}/backups`), 0o700);
+    for (let d = -29; d <= 0; d++) backup(app, d);
+    backup(app, -64); // the monthly first ones
+    backup(app, -34);
+  }
+}
+
+test('backups-check: fresh, whole, private copies pass and stamp the run; an empty, corrupt or stale newest fails', () => {
+  backupsReady();
+  let a = backups();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^backups-check: tora: newest 2026-12-04, 32 copies in \S+tora\/backups\nbackups-check: tora: OK\n/);
+  assert.match(a.out, /backups-check: OK\n$/);
+  assert.equal(read(r(`${ST}/backups-check.last`)), `${now()}\n`);
+  assert.equal(sent(), '');
+  const cases = [
+    [() => backup('tora', 0, { mtime: T0 - 37 * 3600 }), /tora: the newest copy \(tora-2026-12-04\.db\.gz\) is 37 h old \(over 36 h\)/],
+    [() => { fs.rmSync(backup('tora', 0)); backup('tora', -1, { mtime: T0 - 37 * 3600 }); }, /tora: the newest copy \(tora-2026-12-03\.db\.gz\) is 37 h old/],
+    [() => backup('tora', 0, { body: '' }), /tora: tora-2026-12-04\.db\.gz is empty/],
+    [() => backup('saku', 0, { body: gzipSync('x').subarray(0, 12) }), /saku: saku-2026-12-04\.db\.gz fails gzip -t/],
+    [() => { for (let d = -3; d <= 0; d++) fs.rmSync(backup('saku', d)); }, /saku: the newest copy is dated 2026-11-30 \(over 3 days before today\)/],
+    [() => fs.chmodSync(r(`${HOME}/tora/backups`), 0o755), /tora: others can list \S+ \(mode 755\)/],
+    [() => { fs.chmodSync(r(`${HOME}/tora/backups`), 0o711); fs.chmodSync(backup('tora', -5), 0o644); }, /others can read the copies in \S+ \(folder mode 711, tora-2026-11-29\.db\.gz readable\)/],
+    [() => fs.rmSync(r(`${HOME}/saku/backups`), { recursive: true }), /saku: \S+saku\/backups is missing/],
+    [() => { for (const n of fs.readdirSync(r(`${HOME}/saku/backups`))) fs.rmSync(r(`${HOME}/saku/backups/${n}`)); }, /saku: no saku-<date>\.db\.gz in \S+/],
+    [() => conf('OWNER_USER', 'nobody'), /tora: its folder is unknown: set TORA_BACKUP_DIR/],
+    [() => conf('SAKU_BACKUP_DIR', 'relative/dir'), /saku: its folder is unknown/],
+    [() => conf('SAKU_BACKUP_DIR', '/srv/../etc'), /saku: its folder is unknown/],
+  ];
+  for (const [arrange, re] of cases) {
+    fresh();
+    backupsReady();
+    arrange();
+    a = backups();
+    assert.equal(a.code, 1, `${re}\n${a.out}`);
+    assert.match(a.out, /backups-check: FAIL \(\d apps\)\n$/);
+    assert.match(sent(), re, a.out);
+  }
+  // Saku's own rule allows 3 days (a long weekend); a copy dated after tomorrow is left out
+  fresh();
+  backupsReady();
+  for (let d = -2; d <= 0; d++) fs.rmSync(backup('saku', d));
+  backup('tora', 5);
+  a = backups();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /tora: newest 2026-12-04, 33 copies/);
+});
+
+test('backups-check: a copy dated within 30 days that the last run saw is gone: an alert; an older one going is the apps own pruning', () => {
+  backupsReady();
+  assert.equal(backups().code, 0);
+  fs.rmSync(backup('tora', -10));
+  fs.rmSync(backup('tora', -64));
+  w(f('clock'), `${T0 + 600}\n`);
+  let a = backups();
+  assert.equal(a.code, 1);
+  assert.match(sent(), /tora: copies dated within 30 days are gone: 2026-11-24$/m);
+  // the next day: the app pruned its oldest (today-30): fine
+  fresh();
+  backupsReady();
+  backups();
+  w(f('clock'), `${T0 + DAY}\n`);
+  backup('tora', 1);
+  backup('saku', 1);
+  fs.rmSync(backup('tora', -29));
+  a = backups();
+  assert.equal(a.code, 0, a.out);
+  // a folder this check has seen for 30 days must hold 30 days: the oldest under 29 days fails
+  fresh();
+  backupsReady();
+  for (const d of [-64, -34, -29, -28, -27]) fs.rmSync(backup('saku', d));
+  w(r(`${ST}/backups-check.saku.since`), `${dayOf(-31)}\n`);
+  a = backups();
+  assert.match(sent(), /saku: the oldest copy is 2026-11-08: under 30 days kept/);
+  w(r(`${ST}/backups-check.saku.since`), `${dayOf(-5)}\n`);
+  fs.rmSync(f('sent'));
+  fs.rmSync(r(`${ST}/alerted`));
+  assert.equal(backups().code, 0);
+  // a conf folder, under the root
+  fresh();
+  backupsReady();
+  fs.renameSync(r(`${HOME}/tora/backups`), r('srv-tora'));
+  conf('TORA_BACKUP_DIR', '/srv-tora');
+  a = backups();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /tora: newest 2026-12-04, 32 copies in \S+\/srv-tora\n/);
+  assert.equal(run('backups-check.sh', ['x']).code, 2);
+  assert.match(backups({ FAKE_UID: '1000' }).out, /run as root/);
+});
