@@ -10,16 +10,11 @@
     "ops/ci-status.test.mjs",
     "ops/update-server.test.mjs",
     ".github/workflows/",
-    ".claude/settings*.json",
-    ".claude/hooks/",
-    ".claude/hooks",
+    ".claude/",
     ".mcp.json",
-    "CLAUDE.md",
-    ".claude/CLAUDE.md",
-    "private/ops/claude-rules.md",
-    ".claude/agents/code-reviewer-light.md",
-    ".claude/agents/code-reviewer.md",
-    ".claude/agents/triage.md"
+    "**/CLAUDE.md",
+    "**/CLAUDE.local.md",
+    "private/ops/claude-rules.md"
   ],
   "tier2New": [],
   "tier0": [
@@ -60,18 +55,13 @@
         ".github/workflows/"
       ]
     },
-    "What limits a Claude session: `.claude/settings*.json`, `.claude/hooks/`, `.claude/hooks`, `.mcp.json`, `CLAUDE.md`, `.claude/CLAUDE.md`, the rules file they name, `private/ops/claude-rules.md`, and the agent file of each reviewer `reviews` names, `.claude/agents/code-reviewer-light.md`, `.claude/agents/code-reviewer.md`, `.claude/agents/triage.md`": {
+    "What limits a Claude session: everything under `.claude/` (settings, hooks, commands, skills, rules and agents, the reviewers' among them), `.mcp.json`, every `CLAUDE.md` and `CLAUDE.local.md`, and the rules file they name, `private/ops/claude-rules.md`": {
       "patterns": [
-        ".claude/settings*.json",
-        ".claude/hooks/",
-        ".claude/hooks",
+        ".claude/",
         ".mcp.json",
-        "CLAUDE.md",
-        ".claude/CLAUDE.md",
-        "private/ops/claude-rules.md",
-        ".claude/agents/code-reviewer-light.md",
-        ".claude/agents/code-reviewer.md",
-        ".claude/agents/triage.md"
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md",
+        "private/ops/claude-rules.md"
       ]
     }
   }

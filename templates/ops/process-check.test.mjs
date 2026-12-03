@@ -2047,8 +2047,24 @@ Some later paragraph.
     // A doc elsewhere stays Tier 0, in the private submodule too.
     const docs = ['README.md', 'docs/setup.md', 'private/ops/notes.md', 'ops/claude-rules.md'];
     for (const path of docs) assert.equal(floor(path, 'M'), 0, path);
-    // The hooks folder's readme is a doc: a folder entry loses to `**/*.md`.
-    assert.equal(floor('.claude/hooks/README.md', 'M'), 0);
+    // Everything Claude Code loads floors at 2 (W87): `.claude/` docs and tests too, and a CLAUDE.md
+    // or CLAUDE.local.md at any depth, though `**/*.md` and the test globs match them.
+    for (const path of ['.claude/hooks/README.md', '.claude/commands/x.md', '.claude/skills/a/SKILL.md',
+      '.claude/rules/r.md', '.claude/agents/other.md', '.claude/hooks/guard.test.mjs', 'apps/web/CLAUDE.md',
+      'CLAUDE.local.md', 'packages/x/CLAUDE.local.md']) {
+      for (const status of ['A', 'M', 'D']) assert.equal(floor(path, status), 2, `${path} ${status}`);
+    }
+    // Names that only look alike stay docs or tests.
+    for (const path of ['README.md', 'docs/x.md', 'a.test.ts', 'docs/CLAUDE.md.bak.md', 'x.claude/a.md', 'NOTCLAUDE.md']) {
+      assert.equal(floor(path, 'M'), 0, path);
+    }
+  });
+
+  test('a file Claude Code loads is never Tier 0, whatever the config says (W87)', () => {
+    const config = parseConfig(JSON.stringify({ tier2: [], tier2New: [], tier0: ['**'], notFetched: {}, reviews: { 0: [], 1: [], 2: [], 3: [] }, profileBullets: {} }));
+    const floor = (path) => floorOf([{ path, status: 'M' }], config.matchers);
+    for (const path of ['.claude/x.md', '.claude/settings.json', 'CLAUDE.md', 'a/b/CLAUDE.local.md']) assert.equal(floor(path), 1, path);
+    for (const path of ['README.md', 'src/a.ts']) assert.equal(floor(path), 0, path);
   });
 
   test("this repo's config, by hand: a rules edit, at the root or in the submodule, fails", (t) => {
