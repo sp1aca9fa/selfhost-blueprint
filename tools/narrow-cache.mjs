@@ -14,6 +14,10 @@
 //   pnpm_config_cache_dir   claude-session/pnpm-cache (pnpm metadata, pnpm dlx)
 //   pnpm_config_store_dir   claude-session/pnpm-store (the pnpm store)
 //   PLAYWRIGHT_BROWSERS_PATH ~/.cache/ms-playwright, the owner's browsers, read-only (never writable)
+//   COREPACK_HOME           ~/.cache/node/corepack, the owner's pnpm, read-only (else XDG_CACHE_HOME would
+//                           move it where sessions write, and excluded commands would run their copy)
+// The env goes only into the user settings (~/.claude/settings.json), which every session merges: a
+// committed project file gets the allowWrite change alone, so no account name lands in a repo.
 // pnpm 11 and up read `pnpm_config_*`, not `npm_config_*` (pnpm 12.10.1 checked 2026-12-04: it
 // ignores npm_config_store_dir), hence the two pnpm names.
 //
@@ -21,12 +25,13 @@
 //   node tools/narrow-cache.mjs [--dry-run] <settings.json> [...]
 // Per file, one line: `narrowed` (a backup beside it, `<file>.before-W86`, kept), `nothing to change`,
 // or `REFUSED <why>`, the file untouched. Refused: not JSON, no such file, a backup already there, an
-// allowWrite entry that is the home folder or an ancestor of ~/.cache, a glob reaching ~/.cache, a
-// folder under ~/.cache other than the two roots, an `env` key holding a different value, or a root
+// allowWrite entry that is the home folder or an ancestor of ~/.cache, ~/.npm or ~/.local/share/pnpm, a
+// glob reaching one of them, a folder under one of them other than the two roots, an `env` key holding a
+// different value (user settings only), or a root
 // folder that is a link, not a folder, or not the user's. Entries are compared after expanding `~`,
-// `$HOME` and `${HOME}`, collapsing `//` and dropping a trailing `/` or `/**`. Creates the two roots
-// (700; the sandbox binds only existing paths). A file git tracks adds `; tracked: commit it in that
-// repo`. Exit 0 when no file was refused, 1 otherwise, 2 on a usage error.
+// `$HOME` and `${HOME}`, normalising (`//`, `.`, `..`) and dropping a trailing `/` or `/**`. Creates the
+// two roots (700; the sandbox binds only existing paths). A file git tracks adds `; tracked: commit it in
+// that repo`, or in a linked worktree `; a worktree: remove it, or commit on the main branch`. Exit 0 when no file was refused, 1 otherwise, 2 on a usage error.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,6 +49,7 @@ export const sessionEnv = (home) => ({
   pnpm_config_cache_dir: `${home}/.cache/claude-session/pnpm-cache`,
   pnpm_config_store_dir: `${home}/.cache/claude-session/pnpm-store`,
   PLAYWRIGHT_BROWSERS_PATH: `${home}/.cache/ms-playwright`,
+  COREPACK_HOME: `${home}/.cache/node/corepack`,
 });
 
 class Refusal extends Error {}
@@ -57,6 +63,7 @@ export function normalise(entry, home) {
   else e = e.replace(/^\$\{HOME\}(?=\/|$)/, home).replace(/^\$HOME(?=\/|$)/, home);
   e = e.replace(/\/{2,}/g, '/');
   for (let n = ''; n !== e;) { n = e; e = e.replace(/\/\*\*$/, '').replace(/(.)\/$/, '$1'); }
+  if (e.startsWith('/')) e = path.posix.normalize(e).replace(/(.)\/$/, '$1');
   return e;
 }
 
@@ -65,6 +72,7 @@ export function normalise(entry, home) {
 export function narrowed(list, home = os.homedir()) {
   if (!Array.isArray(list)) return null;
   const H = path.resolve(home), C = `${H}/.cache`;
+  const TOPS = [C, `${H}/.npm`, `${H}/.local/share/pnpm`]; // hold code the owner runs outside
   const roots = CACHE_DIRS.map((d) => H + d.slice(1));
   const old = REPLACED.map((d) => `${H}/${d}`);
   const out = [];
@@ -76,8 +84,8 @@ export function narrowed(list, home = os.homedir()) {
     if (g >= 0) {
       const lit = n.slice(0, g), cut = lit.lastIndexOf('/');
       const dir = cut > 0 ? lit.slice(0, cut) : cut === 0 ? '/' : '';
-      if (dir && !roots.some((r) => under(dir, r)) && (under(C, dir) || under(dir, C))) {
-        throw new Refusal(`${e}: a glob reaching ~/.cache`);
+      if (dir && !roots.some((r) => under(dir, r)) && TOPS.some((t) => under(t, dir) || under(dir, t))) {
+        throw new Refusal(`${e}: a glob reaching ~/.cache, ~/.npm or ~/.local/share/pnpm`);
       }
       add(e);
     } else if (roots.includes(n)) {
@@ -86,8 +94,8 @@ export function narrowed(list, home = os.homedir()) {
       add(r);
     } else if (roots.some((r) => under(n, r))) add(e);
     else if (old.includes(n)) { changed = true; CACHE_DIRS.forEach(add); }
-    else if (under(C, n)) throw new Refusal(`${e}: the home folder or an ancestor of ~/.cache`);
-    else if (under(n, C)) throw new Refusal(`${e}: a folder under ~/.cache other than ${CACHE_DIRS.join(' and ')}`);
+    else if (TOPS.some((t) => under(t, n))) throw new Refusal(`${e}: the home folder or an ancestor of ~/.cache, ~/.npm or ~/.local/share/pnpm`);
+    else if (TOPS.some((t) => under(n, t))) throw new Refusal(`${e}: a folder under ~/.cache, ~/.npm or ~/.local/share/pnpm other than ${CACHE_DIRS.join(' and ')}`);
     else add(e);
   }
   return changed || out.length !== list.length ? out : null;
@@ -110,8 +118,20 @@ export function prepareDirs(home = os.homedir()) {
   return '';
 }
 
-const tracked = (file) => spawnSync('git', ['ls-files', '--error-unmatch', '--', path.basename(file)],
-  { cwd: path.dirname(path.resolve(file)), stdio: 'ignore' }).status === 0;
+const git = (file, ...a) => spawnSync('git', a, { cwd: path.dirname(path.resolve(file)), encoding: 'utf8' });
+// The note for a file git tracks: commit it, or, in a linked worktree (its git folder is not the common
+// one), remove the worktree or commit on the main branch; '' when untracked.
+const trackedNote = (file) => {
+  if (git(file, 'ls-files', '--error-unmatch', '--', path.basename(file)).status !== 0) return '';
+  const r = git(file, 'rev-parse', '--absolute-git-dir', '--git-common-dir');
+  const [gd, common] = (r.stdout || '').trim().split('\n');
+  const linked = r.status === 0 && common && path.resolve(path.dirname(path.resolve(file)), common) !== gd;
+  return linked ? '; a worktree: remove it, or commit on the main branch' : '; tracked: commit it in that repo';
+};
+const isUserSettings = (file, home) => {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  return real(file) === real(path.join(home, '.claude', 'settings.json'));
+};
 
 export function narrowFile(file, { dryRun = false, home = os.homedir() } = {}) {
   let text;
@@ -122,7 +142,8 @@ export function narrowFile(file, { dryRun = false, home = os.homedir() } = {}) {
   let next;
   try { next = narrowed(list, home); } catch (e) { if (e instanceof Refusal) return `REFUSED ${e.message}`; throw e; }
   if (!next) return 'nothing to change';
-  const want = sessionEnv(path.resolve(home));
+  const user = isUserSettings(file, home);
+  const want = user ? sessionEnv(path.resolve(home)) : {};
   if (s.env !== undefined && (s.env === null || typeof s.env !== 'object' || Array.isArray(s.env))) return 'REFUSED env is not an object';
   const env = s.env ?? {};
   for (const [k, v] of Object.entries(want)) {
@@ -130,11 +151,12 @@ export function narrowFile(file, { dryRun = false, home = os.homedir() } = {}) {
   }
   const backup = `${file}.before-W86`;
   if (fs.existsSync(backup)) return `REFUSED ${path.basename(backup)} already there (an earlier run: compare, then remove it)`;
-  const tail = tracked(file) ? '; tracked: commit it in that repo' : '';
-  if (dryRun) return `would narrow: ${list.join(', ')} -> ${next.join(', ')}; env ${Object.keys(want).filter((k) => !(k in env)).join(', ') || 'kept'}${tail}`;
+  const tail = trackedNote(file);
+  const envNote = user ? `; env ${Object.keys(want).filter((k) => !(k in env)).join(', ') || 'kept'}` : '; env: user settings only';
+  if (dryRun) return `would narrow: ${list.join(', ')} -> ${next.join(', ')}${envNote}${tail}`;
   const bad = prepareDirs(home);
   if (bad) return `REFUSED ${bad}`;
-  s.env = { ...env, ...want };
+  if (user) s.env = { ...env, ...want };
   s.sandbox.filesystem.allowWrite = next;
   fs.copyFileSync(file, backup);
   const tmp = `${file}.tmp-${process.pid}`;

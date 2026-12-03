@@ -138,16 +138,21 @@ two entries. The paths differ per machine, so the shared block lacks them; a new
 - Network: the npm registry, GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`),
   and the documentation sites the project's providers publish. Nothing else by default.
 - Writes beyond the project: two folders only sessions use, `~/.cache/claude-session` and
-  `~/.cache/claude-go` (W86). The settings `env` points the tools' caches into the first
+  `~/.cache/claude-go` (W86). The user settings' `env` points the tools' caches into the first
   (`XDG_CACHE_HOME`, which also holds node-gyp's headers, npm's cache, pnpm's cache and store;
-  absolute paths, since `env` expands no `~`), and `PLAYWRIGHT_BROWSERS_PATH` at the owner's browsers in
-  `~/.cache/ms-playwright`, read-only. `~/.cache`, `~/.npm` and `~/.local/share/pnpm` stay
+  absolute paths, since `env` expands no `~`), and two variables at the owner's read-only copies:
+  `PLAYWRIGHT_BROWSERS_PATH` (the browsers in `~/.cache/ms-playwright`) and `COREPACK_HOME` (corepack's
+  pnpm in `~/.cache/node/corepack`; without it `XDG_CACHE_HOME` would move pnpm where sessions write,
+  and an excluded command would run their copy). `~/.cache`, `~/.npm` and `~/.local/share/pnpm` stay
   read-only: they hold code the owner runs outside the sandbox (browsers, corepack's pnpm, npx and
   dlx installs, the pnpm store every `node_modules` links to, the owner's Go build cache). A tool
-  that ignores its variable fails closed, with a write error. The template holds `/home/<user>`,
-  filled in when a project is made ([new-project.md](new-project.md)); `tools/narrow-cache.mjs`
-  moves an older settings file to these roots (its header says how; the owner runs it outside the
-  sandbox, then commits a tracked file in its repo).
+  that ignores its variable fails closed, with a write error; so does corepack fetching a new pnpm:
+  after a project's `packageManager` changes, the owner runs `corepack install` in it outside the
+  sandbox. Excluded commands inherit the same `env`, so their caches go to the session root too. The
+  `env` lives only in the user settings, which every session merges: a project's committed settings
+  carry the write list alone, so no account name lands in a repo. `tools/narrow-cache.mjs` moves an
+  older settings file to these roots (its header says how; the owner runs it outside the sandbox,
+  then commits a tracked file in its repo).
 - Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: none, in the committed or the local settings. A command that must run
