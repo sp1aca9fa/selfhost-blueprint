@@ -52,8 +52,7 @@ Skip edge inputs, wording, and consistency between the project's own docs.
 
 Report:
 - At most 12 findings, most important first. Each:
-  `[bug|fix|ask] file:line: the claim; what the source says, with its read: or not read: line; one
-  concrete change`.
+  `[bug|fix|ask] file:line: the claim; what the source says, with its read: or not read: line; one concrete change`.
 - Then `Checked:`, one line per claim in scope that rests on something outside the repo, findings
   included: `file:line <claim in a few words>: read: <url> "<quoted line>"` or
   `not read: <reason>`; a claim you did not reach: `not read: not reached`.

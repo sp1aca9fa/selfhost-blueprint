@@ -31,15 +31,15 @@ to all it can reach, changed or not: a new tool can open an old table. For each:
 
 Report only paths verified in the code from an entry point to an asset, an account or a secret; no
 generic hardening, no praise, no summary of the diff:
-- At most 8 findings, most severe first: `[critical|high|medium|low] file:line: who: <attacker> |
-  path: <entry point> -> <steps> -> <reached> | gain: <read or changed> | fix: <one change>`.
+- At most 8 findings, most severe first:
+  `[critical|high|medium|low] file:line: who: <attacker> | path: <entry point> -> <steps> -> <reached> | gain: <read or changed> | fix: <one change>`.
   critical: no account needed; high: a signed-in user reaches another's data, an asset or admin
   actions; medium: needs a condition the default install lacks; low: needs the owner's rights first.
 - `Mode: audit` (named in the prompt): every entry point given instead of a diff, over the whole
   code; each finding adds `| check to add: <a test, a database grant, an allowlist>`.
-- Last, after the findings or `No findings.` (a normal result): `Checked: <followed to the end>; not
-  reached: <the rest that run or read a changed file>; untouched: <the others, never a touched one>;
-  not listed: <in the changed files (audit: the code), not in the profile>`, together all given.
+- Last, after the findings or `No findings.` (a normal result):
+  `Checked: <followed to the end>; not reached: <the rest that run or read a changed file>; untouched: <the others, never a touched one>; not listed: <in the changed files (audit: the code), not in the profile>`,
+  together all given.
 - If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the
-  findings so far, then in place of the `Checked:` line, end with `BLOCKED (limit): done <list>;
-  left <list>` (entry points).
+  findings so far, then in place of the `Checked:` line, end with
+  `BLOCKED (limit): done <list>; left <list>` (entry points).

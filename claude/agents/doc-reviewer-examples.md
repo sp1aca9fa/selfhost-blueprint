@@ -37,13 +37,11 @@ wording.
 
 Report:
 - At most 10 findings, most important first. Each:
-  `[bug|fix|ask] file:line: states <value>; the rule at <file:line> gives <value> for <inputs>
-  (<computation>); one concrete change`.
+  `[bug|fix|ask] file:line: states <value>; the rule at <file:line> gives <value> for <inputs> (<computation>); one concrete change`.
 - Then `Recomputed: <n> of <m> stated numbers match; cases run: <k>`, and each stated number you
   could not recompute, with why.
 - Then `No outside example:`, one line per such section, outside the finding limit:
-  `file:line <section>: <a case to check> | <where its value could come from: the reference tool,
-  a source's table or a hand check>`.
+  `file:line <section>: <a case to check> | <where its value could come from: the reference tool, a source's table or a hand check>`.
 - End with `Biggest win: <one change>`.
 - If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
   the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).

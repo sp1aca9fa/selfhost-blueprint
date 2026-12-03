@@ -31,8 +31,11 @@ report format from the project's `CLAUDE.md` and nothing else.
 ## 1. Tier
 
 Decide by the changed files: the files the spec will touch, or the chunk's
-`git diff --name-only --no-renames --ignore-submodules=none <range>` (working tree: `HEAD`, plus
-`git ls-files --others --exclude-standard`) and the same in each submodule with `git -C <sub>`,
+`git -c diff.relative=false -c core.quotePath=false diff --name-only --no-renames --ignore-submodules=none <range>`
+(working tree: `HEAD`, plus `git -c core.quotePath=false ls-files --others --exclude-standard`;
+on every git listing in this section, these `-c` pairs keep the user's git config from cutting or
+quoting the paths) and the same in each
+submodule with `git -C <sub>`,
 from the id in the parent's `HEAD` (a range: its two pointer ids), prefixed `<sub>/`; a submodule
 with no id at one end (added or removed): every file `git ls-tree -r --name-only <the other id>`
 lists in its repo (removed, its folder gone:
@@ -120,10 +123,10 @@ The strongest automated layer, before anything reaches the owner.
    code fix adds a test failing without it. Then CHECKS, a `grep -cF` (the quoted text and the
    file both through `tr -s ' \n' ' '`) that each text is in place, and a re-review by that
    reviewer in its
-   mode; what it finds is still open, never another round. `log.md` per fix: `Third round (G34):
-   <finding> <report> grep ok`, and for a code fix `; <test> failed without the fix` with its output.
-   Still open: one different approach or a smaller scope (a new plan, the same steps). Still open:
-   section 4, rows 6a-6b.
+   mode; what it finds is still open, never another round. `log.md` per fix:
+   `Third round (G34): <finding> <report> grep ok`, and for a code fix
+   `; <test> failed without the fix` with its output. Still open: one different approach or a
+   smaller scope (a new plan, the same steps). Still open: section 4, rows 6a-6b.
 7. Setup edits (this file or a shared agent's text at trigger b, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
    `claude/` is live once the owner advances the base, so draft in the run folder; a profile edit
@@ -136,12 +139,11 @@ The strongest automated layer, before anything reaches the owner.
      instead of drills.
    - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
      text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
-     last complete batch blocks landing unless a single rerun (no second) at the n `drill.mjs
-     compare` printed is not below the last complete batch's count; both counts are logged (section
-     4). A typo is never
-     fixed alone: one in a shared agent's text goes to the global actions file's "Waiting for the
-     next edit", one in a checklist to that project's to-do list, each with the file and line; the
-     next real edit of that text takes it.
+     last complete batch blocks landing unless a single rerun (no second) at the n
+     `drill.mjs compare` printed is not below the last complete batch's count; both counts are
+     logged (section 4). A typo is never fixed alone: one in a shared agent's text goes to the
+     global actions file's "Waiting for the next edit", one in a checklist to that project's to-do
+     list, each with the file and line; the next real edit of that text takes it.
    - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
      change goes into `REVIEWER_INPUTS` in the `tools/drill.mjs` of the checkout that holds the edit
      (`$B`'s copy is read-only), which builds both that sentence and
@@ -367,26 +369,25 @@ Then:
    `acceptance-tester` when the profile names an acceptance file (else `log.md`: `acceptance: none`)
    and the spec has user tasks (else `acceptance: no user tasks`). The main session first repeats
    step 5's `cmp` (a difference: `acceptance: not run (launcher differs from the blueprint)`), then
-   runs that file's seed guard test alone; only when it exits 0 and prints `seed guard: passed <N>
-   of <N>` with N the count that file states does it copy that line, `; exit 0` added, into the
-   tester's prompt, never
-   typed (else `acceptance: seed not guarded`). It never seeds or starts the dev command itself
-   (each "Run one script" does, through the launcher). The tester gets the spec and file paths, the
-   URL, the run folder and that line. `REFUSED`: `acceptance: refused <n>: <what>`, fixed in the
-   project, never by changing the inputs. `NOT RUN`: one retry, then `acceptance: not run (<why>)`.
-   Refused, not run or not guarded: all user tasks on the not-tested list and an open issue. Tier 2
-   and 3 add `security-reviewer` when a file in the built change (section 1's git form) is under
-   the profile's Security paths (none: `security: no Security paths`). It gets the range, the spec
-   path, the CHECKS output, the profile's Security paths, entry points (all; touched: its file
-   changed) and Assets, those files and new handler files there. A touched
-   one not under `Checked:` or `not reached:` counts as not reached: one rerun alone, then `log.md`
-   and the report's open issues name each left and each `not listed:` (to add to the profile). A
-   review stopped by a limit (below) counts only once its resumed or fresh run returns a full
-   report; triage waits for it. Screenshots a UX or trust reviewer named "not reviewed" or left off
-   its opened list (all of them when that list is longer than its tool-use count, summed over its
-   resumed runs) go once to fresh reviewers of that kind, at most about 15 each, split as above,
-   with their pages' purpose lines; any still left: `log.md` `ux: not reviewed <files>` (or
-   `trust:`) and the not-tested list. Triage waits for them too.
+   runs that file's seed guard test alone; only when it exits 0 and prints
+   `seed guard: passed <N> of <N>` with N the count that file states does it copy that line,
+   `; exit 0` added, into the tester's prompt, never typed (else `acceptance: seed not guarded`). It
+   never seeds or starts the dev command itself (each "Run one script" does, through the launcher).
+   The tester gets the spec and file paths, the URL, the run folder and that line. `REFUSED`:
+   `acceptance: refused <n>: <what>`, fixed in the project, never by changing the inputs. `NOT RUN`:
+   one retry, then `acceptance: not run (<why>)`. Refused, not run or not guarded: all user tasks on
+   the not-tested list and an open issue. Tier 2 and 3 add `security-reviewer` when a file in the
+   built change (section 1's git form) is under the profile's Security paths (none:
+   `security: no Security paths`). It gets the range, the spec path, the CHECKS output, the
+   profile's Security paths, entry points (all; touched: its file changed) and Assets, those files
+   and new handler files there. A touched one not under `Checked:` or `not reached:` counts as not
+   reached: one rerun alone, then `log.md` and the report's open issues name each left and each
+   `not listed:` (to add to the profile). A review stopped by a limit (below) counts only once its
+   resumed or fresh run returns a full report; triage waits for it. Screenshots a UX or trust
+   reviewer named "not reviewed" or left off its opened list (all of them when that list is longer
+   than its tool-use count, summed over its resumed runs) go once to fresh reviewers of that kind,
+   at most about 15 each, split as above, with their pages' purpose lines; any still left: `log.md`
+   `ux: not reviewed <files>` (or `trust:`) and the not-tested list. Triage waits for them too.
 7. Triage: the main session checks a single reviewer's findings against the code itself; `triage`
    with two or more. Fix what is right, take the recommended option on cosmetic asks, skip what is
    wrong; owner choices to the actions file. Triage's `owner` and `cosmetic` marks and a builder's
@@ -461,10 +462,9 @@ Then:
    `request YYYY-MM-DD` or `escape <slug>`; the owner's words that answer or split an item take
    its id; a row with no id: no `Ship-From`, and the record's Why says where it came from. After
    each commit of such a task
-   `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and `git log -1
-   --format='%(trailers:only,unfold)' | grep -cE
-   '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'` must print the same
-   count (a `Ship-` line in a paragraph apart from the attribution is not read),
+   `git log -1 --format=%B | grep -ciE '^(ship|doc)-[a-z-]+:'` and
+   `git log -1 --format='%(trailers:only,unfold)' | grep -cE '^(Ship-(Task|Tier|Tier-Why|Reviews|From|Owner)|Doc-(Level|Reviews)):'`
+   must print the same count (a `Ship-` line in a paragraph apart from the attribution is not read),
    `git log -1 --format='%(trailers:key=Ship-Task,valueonly)'` the slug (matching `^[a-z0-9-]+$`),
    and
    `git log -1 --format='%(trailers:key=Ship-From,valueonly)'` one value matching
@@ -589,12 +589,13 @@ hand-off names the task's newest branch and the worktree holding it.
 ETA (W62): from the spec (step 3), and at each hand-off rewrite after it, the main session reads
 `date` (no guess), estimates the finish from the stages left (from earlier tasks' `eta:` lines in
 `.agent-runs/*/log.md` once there are some), logs `eta: <now> <stage> <finish>` (`<stage>`: the one
-starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish` (`date -Iseconds -d
-'+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the first rewrite after the
-wait ends), `done` (true after its last commit, or when stopped or shelved), `updated`, `session`
-($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session, then whenever it is 15+ min
-from the last finish they gave, or when a window's `pct` plus the expected costs of the agents left
-(usage rule) reaches 100 before the finish; then also that window's reset time.
+starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish`
+(`date -Iseconds -d '+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the
+first rewrite after the wait ends), `done` (true after its last commit, or when stopped or shelved),
+`updated`, `session` ($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session,
+then whenever it is 15+ min from the last finish they gave, or when a window's `pct` plus the
+expected costs of the agents left (usage rule) reaches 100 before the finish; then also that
+window's reset time.
 
 ## 6. Writing for the owner (the actions file)
 
@@ -639,13 +640,14 @@ steps; for a shortened item, its old text (the first saved copy, `<n>` = 1), and
 
 Done items, settled decisions, read comments and answered ideas move to the done file, newest first,
 each entry `- <date>: <id> (<title>): ...` with the id right after the date (else `new` can hand it
-out again). An indexed item moves with `node <ops>/actions-index.mjs done <index> <id> "<entry
-text>"`: its text word for word to `actions/detail/<id>.md` (kept, and linked from the entry), the
-entry, the file deleted, a build. The entry text carries every choice and condition in the item's
-owner lines (checked like the fact list above). `done` stops while owner edits wait in the item,
-including any its first build brings in from the index (read them, answer with a `Claude (<date>):`
-line), and for a kind with no done heading (add it to the done file and `doneHeadings` first);
-after a stop past the file's delete, run `build`. Never move or delete an item by hand.
+out again). An indexed item moves with
+`node <ops>/actions-index.mjs done <index> <id> "<entry text>"`: its text word for word to
+`actions/detail/<id>.md` (kept, and linked from the entry), the entry, the file deleted, a build.
+The entry text carries every choice and condition in the item's owner lines (checked like the fact
+list above). `done` stops while owner edits wait in the item, including any its first build brings
+in from the index (read them, answer with a `Claude (<date>):` line), and for a kind with no done
+heading (add it to the done file and `doneHeadings` first); after a stop past the file's delete, run
+`build`. Never move or delete an item by hand.
 
 ## 7. Setup review (every 10 tasks or every month, whichever comes first)
 
@@ -719,10 +721,10 @@ change, landing at the owner's merge like any other.
 Drills measure what reviews miss (commands, cases, limits: the blueprint's `docs/claude-setup.md`).
 - A batch runs only when the setup changed, since a rerun on an unchanged setup mostly measures
   chance: a reviewer's text (its file or the profile's domain checklist), model or effort changed,
-  or what code reviewers get changed (section 2, step 7), or the view prints `model version moved
-  since the batch of <date>`. It uses all the reviewer's active cases at the profile's models and
-  efforts; other settings only for a named comparison. No calendar batches. Run a comparison twice only when
-  a decision rests on a small gap.
+  or what code reviewers get changed (section 2, step 7), or the view prints
+  `model version moved since the batch of <date>`. It uses all the reviewer's active cases at the
+  profile's models and efforts; other settings only for a named comparison. No calendar batches. Run
+  a comparison twice only when a decision rests on a small gap.
 - A bug that got past review becomes a new case at the setup review, when a good one can be made from
   it. The view then reads `batch incomplete` until the reviewer's next batch covers it.
 - `builder-heavy` writes the cases. The main session never opens them and reads only counts. Never
@@ -730,11 +732,12 @@ Drills measure what reviews miss (commands, cases, limits: the blueprint's `docs
 - A batch is one owner command in the actions file, because a session's sandbox refuses the network
   it needs. If `drill.mjs probe` ever exits 0 from a session, that session may run the same command;
   nothing else changes.
-- Done only when the view prints `current, scored N of N` for the reviewer and no `model version
-  moved` line: a batch for its own text and the domain checklist at the profile's model and effort,
-  covering its active cases. A later comparison cannot reopen it. Until then the item stays in the
-  actions file and reports keep the view's line under Open issues. A command written is not a batch
-  run. `model version not checked` (no agent run on that model to compare) is information only.
+- Done only when the view prints `current, scored N of N` for the reviewer and no
+  `model version moved` line: a batch for its own text and the domain checklist at the profile's
+  model and effort, covering its active cases. A later comparison cannot reopen it. Until then the
+  item stays in the actions file and reports keep the view's line under Open issues. A command
+  written is not a batch run. `model version not checked` (no agent run on that model to compare) is
+  information only.
 - `context changed since the batch of <date>` (the rest of the profile or the rules moved) is
   information only: no item, no Open issue, unless the setup review judges that the edit changes
   what reviewers look for. Then it raises a batch item, with the reason, done when a full batch at
@@ -766,9 +769,10 @@ Builders, tests and reference implementations are all written from the docs, so 
 doc passes every test. Doc review checks doc text by its content, apart from tiers: in any work,
 Tier 0 included, every changed doc hunk at doc level 1-3 is reviewed ("When"), from adoption (top
 of this file). A doc is a file the profile's doc paths ("Doc levels") select under
-`git --glob-pathspecs` (every command; `log.md` at first use: `Doc paths: glob <n> files, default
-<m>`); a generated file it excludes is reviewed through its sources. The doc reviewers are generic;
-the profile's "Doc levels" and "Doc review focus" say what matters in the project.
+`git --glob-pathspecs` (every command; `log.md` at first use:
+`Doc paths: glob <n> files, default <m>`); a generated file it excludes is reviewed through its
+sources. The doc reviewers are generic; the profile's "Doc levels" and "Doc review focus" say what
+matters in the project.
 
 **Levels** ("doc level 0-3", L0-L3 in logs; never D0-D3, which are stage names). Each changed hunk
 is leveled by its content, and the highest hunk sets the change's level. The profile's floor and
@@ -777,15 +781,15 @@ by its effect (a doc file or path dropped, a lower floor or level, a new exclusi
 set or made smaller, a doc reviewer dropped or its model or effort lowered, a focus point dropped or
 weakened; in doubt, it narrows) is a level 3 hunk, on the doc paths or not, and a setup edit with a
 back-check (section 2, step 7); until it lands, hunks are leveled by the profile as it was. A path
-edit is judged by the files the old and new paths select (`git [--glob-pathspecs] ls-files
---recurse-submodules -- <paths>`, with and without the flag), on the working tree and on the base
-tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then the same `ls-files` with that
-`GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule the same with a second
-scratch index (absolute paths for both) and `git -C <sub> read-tree` of `<base>:<sub>`, pathspecs
-relative to `<sub>` and `<sub>/` put in front of its output): a file dropped either way, on either
-tree, narrows, except a rename (`git diff -M <base>`) whose new name the new paths select, and
-both lists empty is a doubt (it narrows). Doubt goes up. `log.md` records each hunk's level and
-the criterion that decided it.
+edit is judged by the files the old and new paths select
+(`git [--glob-pathspecs] ls-files --recurse-submodules -- <paths>`, with and without the flag), on
+the working tree and on the base tree (`GIT_INDEX_FILE=<scratch file> git read-tree <base>`, then
+the same `ls-files` with that `GIT_INDEX_FILE`, never a bare `git read-tree`; inside each submodule
+the same with a second scratch index (absolute paths for both) and `git -C <sub> read-tree` of
+`<base>:<sub>`, pathspecs relative to `<sub>` and `<sub>/` put in front of its output): a file
+dropped either way, on either tree, narrows, except a rename (`git diff -M <base>`) whose new name
+the new paths select, and both lists empty is a doubt (it narrows). Doubt goes up. `log.md` records
+each hunk's level and the criterion that decided it.
 - Level 3: the hunk adds or changes a number (a value something is computed, decided or checked
   with; not an id, a version or a record's date), formula, definition, threshold, tolerance, default,
   method, worked example or expected value; a money, tax or legal rule the app applies (not a
@@ -804,8 +808,8 @@ the criterion that decided it.
   `Mode: actions`, section 6); a wording-only hunk (no number, rule, step or meaning changed).
   These files stay level 0 whatever they state, unless "Doc levels" names that file or a section of
   it for review at level 1-3 (then leveled by content; a pattern or folder merely holding it
-  does not count); a fact or value to build from moves first to its governing doc (`log.md`: `Level
-  0 kind with a value: <file>:<line> -> <doc>`).
+  does not count); a fact or value to build from moves first to its governing doc (`log.md`:
+  `Level 0 kind with a value: <file>:<line> -> <doc>`).
 
 **Reviewers**, one agent each, started in one message (parallel). Each is its own ledger name, so
 section 7's noisy and redundant triggers apply to each.
@@ -904,21 +908,22 @@ crawler or Playwright where the session has one), or a quote not found, counts a
 only the sandbox blocks is a setup item (section 4, Steps), not an owner step. A saved copy counts
 only for a page unreadable live: `sources/<file>` in the private repo the profile's Paths name
 (none: no copy counts), headed `saved <date> from <url>` as cited (a PDF: in `<file>.source`), once
-the owner's answer to the tracked step says they saved it from that URL (`log.md`: `Source copy:
-<file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private repo>`, `log --format=%h
--- sources/<file> [sources/<file>.source]` prints exactly one commit, `status --porcelain` on them
-nothing, each exits 0, and `log --diff-filter=A --format=%cs` a date (else not read). Its date: the
-earlier of that and the header's; searched like a page, it confirms no claim dated later, a later
-year or version, or current behavior (an ask). Claude never writes under `sources/`. A quote not
-found on a fetched page is also logged as that reviewer's fault. A level 3 claim in scope that the
-source reviewer's `Checked:` omits counts as not read. A level 3 claim left not read is never
-confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by a limit (section 5, "Stopped
-by a limit") is resumed or replaced first, and the claims a run marked `blocked` or `not reached`
-are rerun once (after the reset if a limit is near) before any of them is tracked; only a finished
-run that read nothing then counts as not run, so its claims are tracked, and the blueprint's global
-actions file gets an item with the cause (section 1). A task's `No outside example:` lines (from
-`doc-reviewer-examples`) go into `log.md`; those a reference tool only the owner runs could give a
-value for join the task's action step (item 5 below), the rest go to the project's to-do list.
+the owner's answer to the tracked step says they saved it from that URL (`log.md`:
+`Source copy: <file> saved <date>; owner: "<answer>"`); at each use, in `git -C <private repo>`,
+`log --format=%h -- sources/<file> [sources/<file>.source]` prints exactly one commit,
+`status --porcelain` on them nothing, each exits 0, and `log --diff-filter=A --format=%cs` a date
+(else not read). Its date: the earlier of that and the header's; searched like a page, it confirms
+no claim dated later, a later year or version, or current behavior (an ask). Claude never writes
+under `sources/`. A quote not found on a fetched page is also logged as that reviewer's fault. A
+level 3 claim in scope that the source reviewer's `Checked:` omits counts as not read. A level 3
+claim left not read is never confirmed; it is tracked (When). A `doc-reviewer-source` run stopped by
+a limit (section 5, "Stopped by a limit") is resumed or replaced first, and the claims a run marked
+`blocked` or `not reached` are rerun once (after the reset if a limit is near) before any of them is
+tracked; only a finished run that read nothing then counts as not run, so its claims are tracked,
+and the blueprint's global actions file gets an item with the cause (section 1). A task's
+`No outside example:` lines (from `doc-reviewer-examples`) go into `log.md`; those a reference tool
+only the owner runs could give a value for join the task's action step (item 5 below), the rest go
+to the project's to-do list.
 
 **Fixes.** The main session edits the docs. Every doc hunk changed after the batch, fixes included
 (by a doc or code fix round, or the text the compute step writes), is leveled again by its content;
