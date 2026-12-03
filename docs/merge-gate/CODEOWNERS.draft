@@ -1,0 +1,23 @@
+# Draft, not live: applied as .github/CODEOWNERS (README.md here). The last matching line wins.
+/claude/ @<owner-login>
+/templates/ @<owner-login>
+/CLAUDE.md @<owner-login>
+**/CLAUDE*.md @<owner-login>
+/.gitattributes @<owner-login>
+**/.gitattributes @<owner-login>
+# Every tool: some run outside the sandbox, and an owned tool imports the others.
+/tools/ @<owner-login>
+# Code and settings that run outside the sandbox.
+/docs/sandbox.md @<owner-login>
+/docs/user-settings-sandbox.json @<owner-login>
+# The gate itself, at every place GitHub reads a CODEOWNERS file.
+/.github/ @<owner-login>
+/CODEOWNERS @<owner-login>
+/docs/CODEOWNERS @<owner-login>
+/docs/merge-gate/ @<owner-login>
+# No trailing slash, so a symlink named .claude is owned too.
+/.claude @<owner-login>
+**/.claude @<owner-login>
+**/.mcp.json @<owner-login>
+# No owner: these are judged by the settings-tighten check, so a tighten-only change needs no review.
+**/.claude/settings*.json

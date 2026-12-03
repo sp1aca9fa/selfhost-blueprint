@@ -46,6 +46,8 @@
   `git -c alias.p=push p --dry-run` are refused by it.
 - The global git ignore (`~/.gitignore_global`) lists only `CLAUDE.local.md`,
   `.claude/settings.local.json`, `.mcp.json` (it may hold keys) and tool scratch folders.
+- **Merge gate** (drafts, not live): [merge-gate/](merge-gate/README.md) holds the CODEOWNERS, ruleset
+  and check drafts for `main` (settings changes pass `tools/settings-tighten.mjs`) and the push card.
 
 Rule of thumb: if a rule names something private (a shop, a host, a person, an account), it is
 private; otherwise it is public.
@@ -63,8 +65,9 @@ and the paths of the spec template, run logs, ledger and actions file. Why and h
 ## The loop (`/build <task>`)
 
 One copy for every project: [claude/commands/build.md](../claude/commands/build.md), linked into
-`~/.claude/commands`. Projects point to it from their `CLAUDE.md` instead of repeating it, so a
-session loads it only when it does agent work. It holds:
+`~/.claude/commands` from the read-only base (`<main checkout>-base`, its own clone at the `main` commit the owner names; see
+[claude/README.md](../claude/README.md)). Projects point to it from their `CLAUDE.md` instead of
+repeating it, so a session loads it only when it does agent work. It holds:
 
 - **Tiers 0-3**, decided by the changed files against the profile's trust-territory paths; the
   highest wins, doubt goes up, the deciding file is logged.

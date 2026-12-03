@@ -1,0 +1,47 @@
+# Draft, not live: applied as .github/workflows/checks.yml (README.md here). When applying, pin each
+# action to its full commit sha; none is guessed here.
+name: checks
+on:
+  pull_request: { branches: [main], types: [opened, synchronize, reopened, edited] }
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      # Only a PR onto main may post these checks: GitHub matches them by head sha, shared by every PR.
+      - run: '[ "$GITHUB_BASE_REF" = main ] || { echo "checks: not a PR onto main"; exit 1; }'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: node --test tools/*.test.mjs templates/ops/*.test.mjs templates/design/*.test.mjs templates/e2e/*.test.mjs
+  settings-tighten:
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "$GITHUB_BASE_REF" = main ] || { echo "checks: not a PR onto main"; exit 1; }'
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      # Judged against the merge commit's first parent, by that parent's copy of the script.
+      - shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] && git rev-parse -q --verify HEAD^2 >/dev/null ||
+            { echo 'settings-tighten: not the merge commit of this PR'; exit 1; }
+          BASE_SHA=$(git rev-parse HEAD^1)
+          git show "$BASE_SHA:tools/settings-tighten.mjs" >"$RUNNER_TEMP/judge.mjs"
+          git ls-tree -r -z HEAD >"$RUNNER_TEMP/tree"
+          grep -ziE $'^120000 [^\t]*\t(.*/)?[.]claude$' "$RUNNER_TEMP/tree" >"$RUNNER_TEMP/links" || [ $? = 1 ]
+          [ ! -s "$RUNNER_TEMP/links" ] || { echo 'settings-tighten: a .claude that is a symlink'; exit 1; }
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD -- \
+            ':(glob,icase)**/.claude/settings*.json' docs/user-settings-sandbox.json >"$RUNNER_TEMP/list"
+          n=0 bad=0
+          while IFS= read -r -d '' f; do
+            n=$((n + 1)) old=none new=none
+            if git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then old="$RUNNER_TEMP/old"; git show "$BASE_SHA:$f" >"$old"; fi
+            if git cat-file -e "HEAD:$f" 2>/dev/null; then new="$RUNNER_TEMP/new"; git show "HEAD:$f" >"$new"; fi
+            echo "== $f"; node "$RUNNER_TEMP/judge.mjs" --old "$old" --new "$new" || bad=1
+          done <"$RUNNER_TEMP/list"
+          [ "$n" -gt 0 ] || echo 'no settings file changed'
+          exit "$bad"

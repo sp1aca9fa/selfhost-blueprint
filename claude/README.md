@@ -5,6 +5,60 @@ One set of agents for every project built on this blueprint, linked into `~/.cla
 `docs/agents.md` (template: `../templates/docs/agents.md`), that tells the agents what the app is,
 what can go wrong, where its rules are, and which model and effort each role uses there.
 
+The links point into the base: `<main checkout>-base`, a read-only clone of its own, detached at the
+`main` commit the owner names, so a branch, a local commit or an uncommitted edit in the main
+checkout is never live. `<sha>` is always `main`'s full 40-hex commit id, copied from the owner's
+own push output
+(`test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git -c core.abbrev=no push`) or, once
+PRs merge on GitHub, from the merge commit's page there; never from a ref or `FETCH_HEAD` in the
+main checkout, and never shortened: a session can grind a commit to match any short prefix.
+`install.sh` never runs from the main checkout and never runs git there: only from a clone the owner
+made, fetching from GitHub.
+
+The `test "$(cat .git/commondir 2>/dev/null || echo .)" = . &&` prefix on the owner's git commands
+in the main checkout passes with no commondir or with the one W69's fix writes (`.`, the
+repository's own `.git`) and stops at any other content: a commondir planted beforehand points git
+at a session's config and hooks. It is no guard against a running session, which can change it
+between the test and git. Until W69's fix lands, the owner runs git in the main checkout with no
+Claude session open.
+
+Every line below runs in the owner's own shell and starts with `cd ~`, since a relative PATH entry
+such as `./bin` finds commands in the current folder. `cd ~` and the prefix guard only the line
+typed: a terminal whose prompt shows git status has run git in its folder before anything is typed,
+so W70 (A or B: a project's own `bin` folders last or gone) and W69's fix come before this install.
+First install, from a fresh clone of GitHub at `<sha>`, `main`'s current head on GitHub (the copy
+that runs is `<sha>`'s own, so the line checks it first: it stops with `that sha is not main on
+GitHub now`, or `that sha predates G33` for an `install.sh` with no `--main=`):
+`cd ~ && T=$(mktemp -d /tmp/bp.XXXXXX) && git clone --no-checkout <GitHub URL> "$T/bp" && git -C "$T/bp" checkout -q --detach <sha> && { [ "$(git -C "$T/bp" rev-parse refs/remotes/origin/main)" = <sha> ] || { echo 'that sha is not main on GitHub now'; false; }; } && { grep -qF -- --main= "$T/bp/claude/install.sh" || { echo 'that sha predates G33'; false; }; } && "$T/bp/claude/install.sh" --main=<main checkout> <sha>`.
+Success ends `base: <main checkout>-base: current at <sha7>`. It refuses a clone at another commit,
+an edited copy, an origin not on GitHub (`https://github.com/`, `git@github.com:`,
+`ssh://git@github.com/`), a clone under the main checkout, a `<sha>` not on GitHub's `main`, and a
+`--main=` that is not the folder holding a real `.git` folder or sits inside another checkout. Every
+later run is the base's own copy, `cd ~ && "<main checkout>-base/claude/install.sh"`: with no
+arguments it links to the base again; the main checkout's copy, or any other, refuses every mode.
+`--check` shows the links and the base against GitHub's `main` now (unknown when unreachable), and
+the line that links them again when they miss a clean base.
+Only the owner moves the base, at the end of the push step:
+`cd ~ && "<main checkout>-base/claude/install.sh" --advance <sha>`, or `--reseat <sha>` after an amend
+or rebase (`--reseat --repair <sha>` for an edited base; it saves the changed files beside the base
+first). Each move fetches GitHub's `main` with every object checked, takes `<sha>` only on its
+first-parent chain (never a commit inside a merged branch, a state `main` never had), and refuses
+one whose agents or commands hold a link or a control byte in a name; one that changes
+`install.sh` prints the change and waits for `--installer-read=<id>`, the full blob id it printed.
+Every run ends with the links and the base against GitHub's `main`, exit 0 only when current. Undo
+(G33's own undo too; never `--advance` to a commit before it): point `~/.claude/agents` and `commands`
+back here with `ln -sfn`, then `chmod -R u+w <base> && rm <base>/private && rm -rf <base>`; after the
+first step alone, the base's copy with no arguments links back to the base. The temp clone can go
+once installed.
+
+Known limits (shipped with no further review, the owner's G43 B, 2026-12-02): the base trusts what
+GitHub holds and the `<sha>` the owner types. A session pushing with the owner's GitHub login could
+put a rule file the owner never approved on GitHub, `main` included; no session has held a write
+credential since A41 (that gh's token is read-only is still to check, A45), so this needs one to
+leak. A wrong commit id the owner copies (a branch's, or one inside a merged branch) is refused by
+the first-install line's head check and by the moves' first-parent check, but those round-6 fixes
+were not reviewed again: copy `<sha>` only from your own push output.
+
 ## Why shared
 
 The agents of the first two projects were 90% the same text; the rest was project context (the

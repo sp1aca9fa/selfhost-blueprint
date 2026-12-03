@@ -87,10 +87,11 @@ editing. Trigger b also takes a tools edit
 that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
-project's row. CHECKS for any blueprint edit: `node --test` on `$B/tools/*.test.mjs`,
-`$B/templates/ops/*.test.mjs`, `$B/templates/design/*.test.mjs` and `$B/templates/e2e/*.test.mjs`
-(globs unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure), with
-`SHIP_MD=<draft>` while this file is a draft, and again once it lands.
+project's row. CHECKS for any blueprint edit: `node --test` on `tools/*.test.mjs`,
+`templates/ops/*.test.mjs`, `templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` in the
+checkout that holds the edit, never on `$B` (the live base, at `main`: it would test `main`'s code,
+a silent pass) (globs unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure),
+with `SHIP_MD=<draft>` while this file is a draft, and again once it lands.
 Owner items about the shared setup go only to `$B/private/global-actions.md`, never to a project's
 actions file.
 
@@ -125,7 +126,8 @@ The strongest automated layer, before anything reaches the owner.
    section 4, rows 6a-6b.
 7. Setup edits (this file or a shared agent's text at trigger b, the profile's domain checklist, a profile edit
    narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
-   `claude/` is live on save, so draft in the run folder; a profile edit is held as a patch there
+   `claude/` is live once the owner advances the base, so draft in the run folder; a profile edit
+   is held as a patch there
    and lands as one commit by the project session (step 4), and its reviews get the patch's path as the change
    (doc reviewers: the patch in place of the range). First run `build` on
    `$B/private/global-actions.md`, then read it (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
@@ -141,11 +143,14 @@ The strongest automated layer, before anything reaches the owner.
      next edit", one in a checklist to that project's to-do list, each with the file and line; the
      next real edit of that text takes it.
    - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
-     change goes into `REVIEWER_INPUTS` in `$B/tools/drill.mjs`, which builds both that sentence and
+     change goes into `REVIEWER_INPUTS` in the `tools/drill.mjs` of the checkout that holds the edit
+     (`$B`'s copy is read-only), which builds both that sentence and
      the drill prompt; a test fails while the two differ. Then the drills for every project, each
      project's batch an item in the global actions file, since the view's hash cannot see this edit
      and still prints `current`. An item is done only when that project's drill ledger holds a
-     complete batch for the reviewer dated on or after the edit's commit; until then reports keep
+     complete batch for the reviewer run after `git -C "$B" merge-base --is-ancestor <commit> HEAD`
+     exited 0 (the live base holds the edit; a batch before the owner's advance builds the old
+     prompt); until then reports keep
      it under Open issues by name.
    - Any other edit, other prompts included (modes, UX and trust inputs, finding limits): no drills,
      since reviewers never read this file and a batch cannot see it. One that could let more through
@@ -421,7 +426,14 @@ Then:
      auth, access, leaks, backup, restore or undo, is fixed as usual, and no such code or its fault
      test is removed this way. Step 3's limits on dropping apply.
 8. Commit files by name (never `git add -A`); the owner pushes `main` and a local session never
-   pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). A cloud task (Claude
+   pushes (who decides a push or a deploy: section 4, rows 1a-1c, 3a and 3b). In the blueprint the
+   owner pushes with
+   `test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git -c core.abbrev=no push`
+   and ends the step with `cd ~ && "$B/claude/install.sh" --advance <sha>`, `<sha>` the full 40
+   hex that push printed for `main`, never a local ref, `FETCH_HEAD` or a short id
+   (`--reseat <sha>` after an amend or rebase), which fetches GitHub's `main` with every object
+   checked and moves the live base to `<sha>` only when it is on `main`'s first-parent chain; the
+   loop never runs either. A cloud task (Claude
    Code on the web) pushes only its own `claude/*` branch; to a public repo only when the owner's
    ask names that push (starting the task is not it) and after it has read the project's private
    rules file and checked its branch name, its commits and their messages for private names,
