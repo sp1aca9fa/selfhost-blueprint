@@ -2,8 +2,9 @@
 # Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
 # this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
 # host's conf; QRUN_SLOTS, qrun's slots; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
-# `guest-setup.sh --remove-git-wrapper` (install.sh --uninstall) takes the git wrapper out of /usr/bin and
-# /usr/local/bin and then the diversion, so the package's git is /usr/bin/git again (fix 1b item 25).
+# `guest-setup.sh --remove-git-wrapper` (install.sh --uninstall) stops and disables the session units, takes
+# the git wrapper (and its exec path) out of /usr/bin, /usr/local/bin and /opt/claude-vm and then the diversion, so the
+# package's git is /usr/bin/git again (fix 1b item 25, fix 3 item 6).
 # Steps, each looking first: checks on claude; tools as claude (nvm Node, Claude Code), root copies of node
 # and pnpm; bwrap probe; root files (hooks, CLAUDE.md, units never enabled here, repos.conf, commands);
 # claude's home files root-owned; public clones; deploy keys and submodule addresses; trust; the settings.
@@ -19,7 +20,20 @@ GH_HOSTKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9ok
 SHA=""
 if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
   [ "$(id -u)" = 0 ] || fail "run as root"
-  for p in "$R/usr/bin/git" "$R/usr/local/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
+  # The session units first (fix 3 item 6): a session running on would find the package's git with no wrapper.
+  # Every enabled one is disabled, every loaded one stopped; the next setup's stamp differs, so they stay off
+  # until claude-vm verify and enable.
+  units=()
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+    [ -e "$x" ] || [ -L "$x" ] || continue
+    printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
+  done
+  [ "${#units[@]}" = 0 ] || systemctl disable --quiet "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
+  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the git wrapper stays"
+  rm -f "$STAMP"
+  for p in "$R/usr/bin/git" "$R/usr/local/bin/git" "$OPT/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
+  [ ! -e "$OPT/bin/git" ] && [ ! -L "$OPT/bin/git" ] || fail "$OPT/bin/git is not the git wrapper: left in place"
+  rm -rf "$OPT/git-exec"
   if [ "$(dpkg-divert --truename /usr/bin/git)" = /usr/bin/git.distrib ]; then
     [ ! -e "$R/usr/bin/git" ] && [ ! -L "$R/usr/bin/git" ] || fail "/usr/bin/git is not the git wrapper: the diversion stays (dpkg-divert --list /usr/bin/git)"
     dpkg-divert --quiet --local --rename --remove /usr/bin/git || fail "dpkg-divert did not remove the diversion of /usr/bin/git"
@@ -157,6 +171,20 @@ fi
 put "$GLIB/git-wrapper.sh" "$R/usr/bin/git" 755
 put "$GLIB/git-wrapper.sh" "$R/usr/local/bin/git" 755
 realgit
+# The wrapper's exec path (fix 3 item 1): every entry of the package's (git --exec-path) linked by its name,
+# but `git`, which is the wrapper, so the gits a git starts meet the wrapper too. Root's, rebuilt when the
+# package's entries change (a git upgrade); root's scripts run the package's git with its own exec path.
+src="$("$GITREAL" --exec-path)" && [ -d "$src" ] || fail "$GITREAL --exec-path names no folder"
+want="$(for x in "$src"/*; do [ "${x##*/}" = git ] || printf '%s\t%s\n' "${x##*/}" "$x"; done; printf 'git\t%s\n' "$OPT/bin/git")"
+have="$([ ! -d "$OPT/git-exec" ] || for x in "$OPT/git-exec"/*; do printf '%s\t%s\n' "${x##*/}" "$(readlink "$x")"; done)"
+if [ "$(sort <<<"$want")" != "$(sort <<<"$have")" ] || [ -L "$OPT/git-exec" ] || [ "$(stat -c '%U %a' "$OPT/git-exec")" != "root 755" ]; then
+  CHANGED=1
+  rm -rf "$OPT/git-exec.new"
+  install -d -m 755 "$OPT/git-exec.new"
+  while IFS=$'\t' read -r n x; do ln -s "$x" "$OPT/git-exec.new/$n"; done <<<"$want"
+  rm -rf "$OPT/git-exec"
+  mv -T "$OPT/git-exec.new" "$OPT/git-exec"
+fi
 for d in "$GLIB"/hooks/*/; do
   for s in "$d"*; do [ ! -f "$s" ] || put "$s" "$CC/hooks/$(basename "$d")/$(basename "$s")" 644; done
 done
@@ -274,9 +302,11 @@ Host gh-${REPO[$i]}
 "
   [ -n "${PARENT[$i]}" ] || continue
   p="$CODE/${PARENT[$i]}"
-  m="$(submodule_name "$p" "${SUB[$i]}")"
+  m="${MOD[$i]}"
   if [ -n "$m" ]; then
-    [[ "$m" =~ ^[A-Za-z0-9._-]+$ ]] || fail "${PARENT[$i]}: submodule name '$m' is not plain"
+    # The name is repos.conf's (fix 3 item 3); main's .gitmodules must agree on its path and url.
+    [ "$(main_modules "$p" --get "submodule.$m.path" 2>/dev/null)" = "${SUB[$i]}" ] ||
+      fail "${PARENT[$i]} has no submodule '$m' at ${SUB[$i]} (repos.conf): fix repos.conf's name or path"
     u="$(main_modules "$p" --get "submodule.$m.url")" || u=""
     [[ "$u" =~ ^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)${SLUG[$i]}(\.git)?/?$ ]] ||
       fail "${PARENT[$i]}'s submodule at ${SUB[$i]} is '$u', not ${SLUG[$i]} (repos.conf)"
@@ -287,16 +317,16 @@ Host gh-${REPO[$i]}
       gitc -C "$p" config "submodule.$m.url" "$want"
     fi
   else
-    gitc -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} neither has a submodule at ${SUB[$i]} nor ignores it: a clone there would show as new files"
+    gitc -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} ignores nothing at ${SUB[$i]} and repos.conf names no submodule there: a clone there would show as new files"
   fi
 done
-# Every submodule of a parent must be in repos.conf (an empty one would fail setup-repos' check).
+# Every submodule of a parent must be in repos.conf with its name (an empty one would fail setup-repos' check).
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = public ] && main_has "$CODE/${REPO[$i]}" .gitmodules || continue
-  while read -r _ path; do
-    ok=0
-    for j in "${!REPO[@]}"; do [ "${PARENT[$j]}" != "${REPO[$i]}" ] || [ "${SUB[$j]}" != "$path" ] || ok=1; done
-    [ "$ok" = 1 ] || fail "${REPO[$i]} has a submodule at '$path' that repos.conf does not list"
+  while read -r key path; do
+    ok=0 key="${key#submodule.}"
+    for j in "${!REPO[@]}"; do [ "${PARENT[$j]}" != "${REPO[$i]}" ] || [ "${SUB[$j]}" != "$path" ] || [ "${MOD[$j]}" != "${key%.path}" ] || ok=1; done
+    [ "$ok" = 1 ] || fail "${REPO[$i]} has a submodule '${key%.path}' at '$path' that repos.conf does not list with that name"
   done < <(main_modules "$CODE/${REPO[$i]}" --get-regexp '^submodule\..*\.path$')
 done
 t="$(mktemp)"

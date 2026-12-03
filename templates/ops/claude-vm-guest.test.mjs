@@ -31,7 +31,7 @@ fi
 shift 5
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
-case "$1" in /usr/bin/curl | /usr/bin/bwrap | /usr/bin/tmux) c="$BIN/\${1##*/}" ;; *) c="$1" ;; esac
+case "$1" in /usr/bin/curl | /usr/bin/bwrap | /usr/bin/tmux) c="$BIN/\${1##*/}" ;; /opt/claude-vm/bin/git) c="$FAKE/wrapper" ;; *) c="$1" ;; esac
 shift
 a=" $* "
 if [[ "$c" == /usr/bin/git && "$a" == *"/.nvm rev-parse HEAD "* ]]; then cat "$FAKE/nvm-head"; exit; fi
@@ -55,6 +55,7 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
+  stop) [ ! -f "$FAKE/stop-fail" ] ;;
   show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
 esac`,
   // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
@@ -254,11 +255,23 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
     assert.equal(fs.statSync(r(p)).mode & 0o777, 0o755, p);
   }
   assert.ok(!log().some((l) => l.startsWith('systemctl disable')));
+  // fix 3 item 1: the wrapper's exec path: the package's entries by name, but git, which is the wrapper
+  const ex = r('opt/claude-vm/git-exec'), gx = spawnSync(which('git'), ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+  assert.equal(fs.readlinkSync(join(ex, 'git')), r('opt/claude-vm/bin/git'));
+  assert.deepEqual(fs.readdirSync(ex).sort(), [...new Set([...fs.readdirSync(gx), 'git'])].sort());
+  for (const n of fs.readdirSync(gx)) if (n !== 'git') assert.equal(fs.readlinkSync(join(ex, n)), join(gx, n), n);
+  assert.equal(fs.statSync(ex).mode & 0o777, 0o755);
+  const exIno = fs.statSync(ex).ino;
   fs.rmSync(f('log'));
   // the same stamp again: nothing diverted again, no unit touched
   a = setup();
   assert.equal(a.code, 0, a.out);
   assert.ok(!log().some((l) => / --add | disable /.test(l)), log().join('\n'));
+  assert.equal(fs.statSync(ex).ino, exIno, 'the exec path was made again');
+  // an entry gone (a git upgrade, or a hand): made again in full
+  fs.rmSync(join(ex, 'git-status'));
+  assert.equal(setup().code, 0);
+  assert.equal(fs.readlinkSync(join(ex, 'git-status')), join(gx, 'git-status'));
   // another stamp: the units stop and are disabled before anything else, the old stamp gone first
   fs.mkdirSync(r('etc/systemd/system/multi-user.target.wants'), { recursive: true });
   fs.symlinkSync('/etc/systemd/system/claude-rc@.service', r('etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'));
@@ -269,12 +282,22 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   assert.equal(log().filter((l) => l.startsWith('systemctl ')).shift(),
     'systemctl disable --now --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service');
   assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${'b'.repeat(64)}\n`);
-  // undo: the wrapper copies first (the package's git cannot come back over them), then the diversion
+  // fix 3 item 6: units that will not stop keep the wrapper in place
+  w(f('stop-fail'));
+  a = run('guest-setup.sh', ['--remove-git-wrapper']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /FAIL: could not stop the session units: the git wrapper stays/);
+  for (const p of ['usr/bin/git', 'usr/local/bin/git', 'opt/claude-vm/bin/git']) assert.equal(read(r(p)), read(join(GUEST, 'git-wrapper.sh')), p);
+  fs.rmSync(f('stop-fail'));
+  // undo: the session units stopped and disabled first (fix 3 item 6), then the wrapper copies (the package's
+  // git cannot come back over them; /opt/claude-vm/bin/git too: it would run a git.distrib no longer there),
+  // then the diversion
   fs.rmSync(f('log'));
   a = run('guest-setup.sh', ['--remove-git-wrapper']);
   assert.equal(a.code, 0, a.out);
   assert.match(tail(a.out), /^guest-setup: OK: the git wrapper and its diversion removed/);
-  assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')));
+  assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')) && !fs.existsSync(r('opt/claude-vm/bin/git')) && !fs.existsSync(ex));
+  assert.deepEqual(log().slice(0, 3), ['systemctl disable --quiet claude-rc@saku.service', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
   assert.deepEqual(log().filter((l) => l.startsWith('dpkg-divert')), ['dpkg-divert --truename /usr/bin/git', 'dpkg-divert --quiet --local --rename --remove /usr/bin/git']);
   assert.ok(!fs.existsSync(f('diverted')) && !fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   // a /usr/bin/git that is not the wrapper keeps the diversion
@@ -346,6 +369,11 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
     // fix 1b item 25: the wrapper runs the diverted package binary
     fs.mkdirSync(join(t, 'usr/bin'), { recursive: true });
     fs.symlinkSync(which('git'), join(t, 'usr/bin/git.distrib'));
+    // fix 3 item 1: its exec path, as guest-setup makes it: the package's entries, but git, which is the wrapper
+    const ex = join(t, 'opt/claude-vm/git-exec'), gx = spawnSync(which('git'), ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+    fs.mkdirSync(ex);
+    for (const n of fs.readdirSync(gx)) if (n !== 'git') fs.symlinkSync(join(gx, n), join(ex, n));
+    fs.symlinkSync(wrap, join(ex, 'git'));
     const env = { PATH: process.env.PATH, HOME: t, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'v', GIT_AUTHOR_EMAIL: 'v@example.invalid', GIT_COMMITTER_NAME: 'v', GIT_COMMITTER_EMAIL: 'v@example.invalid' };
     const run = (bin, cwd, a) => { const p = spawnSync(bin, a, { cwd, env, encoding: 'utf8' }); return { code: p.status, out: p.stdout, err: p.stderr }; };
     const real = (cwd, ...a) => run(which('git'), cwd, a), wg = (cwd, ...a) => run(wrap, cwd, a);
@@ -413,6 +441,54 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
     w(join(wgd, 'commondir'), cd0);
     fs.rmSync(gdis);
     fs.symlinkSync(which('git'), gdis);
+    // fix 3 item 1: the gits git starts run the wrapper too. A recorded submodule's status passes; the same
+    // submodule unrecorded is refused (so the child did meet the check); a gitlink the session added, its
+    // folder's .git with a filter, is refused before the filter runs (plain git runs it)
+    const s0 = join(t, 's0');
+    real(t, 'init', '-q', '-b', 'main', 's0');
+    w(join(s0, 'f.txt'), 'f\n');
+    real(s0, 'add', 'f.txt'); real(s0, 'commit', '-q', '-m', 'i');
+    assert.equal(real(x, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', s0, 'sm').code, 0);
+    real(x, 'commit', '-q', '-m', 'sm');
+    const gl = join(t, 'var/lib/claude-vm/gitdirs'), gl0 = read(gl);
+    a = wg(x, 'status', '--short');
+    assert.equal(a.code, 128, a.out + a.err);
+    assert.match(a.err, /refused: \S+\/x\/\.git\/modules\/sm \(common folder \S+\) is not a git folder claude-vm set up/);
+    w(gl, `${gl0}${fs.statSync(join(x, '.git/modules/sm')).ino}\tgit\t${join(x, '.git/modules/sm')}\n`);
+    w(join(x, 'sm/f.txt'), 'g\n');
+    a = wg(x, 'status', '--short');
+    assert.equal(a.code, 0, a.out + a.err);
+    assert.match(a.out, /^ m sm$/m); // the child status in sm ran and saw its change
+    // a new worktree (Claude Code's -w, claude-vm new): its checkout, run by child gits, passes
+    a = wg(x, 'worktree', 'add', '-q', '-b', 'w2', join(x, '.claude/worktrees/w2'));
+    assert.equal(a.code, 0, a.out + a.err);
+    assert.equal(wg(join(x, '.claude/worktrees/w2'), 'status', '--short').code, 0);
+    real(x, 'worktree', 'remove', '--force', join(x, '.claude/worktrees/w2'));
+    const ev = join(wt, 'ev');
+    real(wt, 'init', '-q', '-b', 'main', 'ev');
+    w(join(ev, 'f.txt'), 'f\n');
+    real(ev, 'add', 'f.txt'); real(ev, 'commit', '-q', '-m', 'i');
+    evil(join(ev, '.git'));
+    w(join(ev, 'f.txt'), 'changed\n');
+    assert.equal(real(wt, 'update-index', '--add', '--cacheinfo', `160000,${real(ev, 'rev-parse', 'HEAD').out.trim()},ev`).code, 0);
+    a = wg(wt, 'status', '--short');
+    assert.notEqual(a.code, 0, a.out + a.err);
+    assert.match(a.err, /refused: \S+\/worktrees\/w\/ev\/\.git \(common folder \S+\) is not a git folder claude-vm set up/);
+    assert.deepEqual(marks(), []);
+    real(wt, 'status', '--short');
+    assert.notDeepEqual(marks(), [], 'plain git ran no planted command in the gitlink: the plant proves nothing');
+    for (const m of marks()) fs.rmSync(join(t, m));
+    real(wt, 'update-index', '--force-remove', 'ev');
+    fs.rmSync(ev, { recursive: true });
+    // an exec path of the caller's, or none at all: refused
+    a = wg(x, '--exec-path=/tmp', 'status');
+    assert.equal(a.code, 128, a.out + a.err);
+    assert.match(a.err, /refused: --exec-path=<folder>/);
+    fs.renameSync(ex, `${ex}.x`);
+    a = wg(x, 'status');
+    assert.equal(a.code, 128, a.out + a.err);
+    assert.match(a.err, /refused: \S+\/opt\/claude-vm\/git-exec is missing/);
+    fs.renameSync(`${ex}.x`, ex);
     // token mode: .git moved away, another made in its place
     fs.renameSync(join(x, '.git'), join(x, '.git.x'));
     fs.cpSync(join(x, '.git.x'), join(x, '.git'), { recursive: true });
@@ -558,7 +634,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     assert.ok(m.permissions.deny.includes(`Edit(${p})`), p);
   }
   for (const x of ['Edit(~/.ssh/**)', 'Edit(~/code/tora-v2/.git/hooks/**)', 'Read(~/.ssh)', 'Read(~/.ssh/**)', 'Read(//etc/claude-vm/token.env)', 'Read(~/code/**/.env)',
-    'Read(~/.claude)', 'Read(~/.claude/**)', 'Read(//run/claude-tmux)']) assert.ok(m.permissions.deny.includes(x), x);
+    'Read(~/.claude)', 'Read(~/.claude/**)', 'Read(//run/claude-tmux)', 'Read(//proc/**)']) assert.ok(m.permissions.deny.includes(x), x); // fix 3 item 7: /proc
   // G51: the default conf keeps github.com off the sessions' network
   assert.deepEqual(m.sandbox.network.allowedDomains, ['registry.npmjs.org', '*.githubusercontent.com']);
   assert.equal(read(r('etc/claude-vm/sandbox.conf')), 'SANDBOX_ALLOW_GITHUB=no\n');
@@ -622,7 +698,7 @@ test('guest-setup: a missing Claude Code is installed from its downloaded instal
   assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/bwrap')}`));
 });
 
-test('guest-setup refuses, writing no stamp: sudo for claude, another group, a credential file, a bad setup.env, wrong nvm, bwrap still blocked, a link, an unlisted submodule, a planted commondir', () => {
+test('guest-setup refuses, writing no stamp: sudo for claude, another group, a credential file, a bad setup.env, wrong nvm, bwrap still blocked, a link, an unlisted or misnamed submodule, a planted commondir', () => {
   const cases = [
     [() => w(f('sudo-allowed')), /FAIL: sudo -l -U claude does not say 'not allowed'/],
     [() => w(f('groups'), 'claude sudo\n'), /FAIL: claude is in groups 'claude sudo', not only claude/],
@@ -638,8 +714,12 @@ test('guest-setup refuses, writing no stamp: sudo for claude, another group, a c
     [() => { w(f('userns-blocked')); w(f('apparmor-useless')); }, /FAIL: bwrap still cannot make a user namespace as claude/],
     [() => { fs.mkdirSync(H(''), { recursive: true }); fs.symlinkSync('/etc/passwd', H('.bashrc')); }, /FAIL: \/home\/claude\/\.bashrc is a link/],
     [() => w(H('.config/git/config'), '[core]\n\tsshCommand = evil\n'), /FAIL: \/home\/claude\/\.config\/git\/config is not root's/],
-    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace(/^sp1aca9fa\/saku-private .*\n/m, '')), /FAIL: saku has a submodule at 'private' that repos\.conf does not list/],
-    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('tora-v2 collectors', 'tora-v2 other')), /FAIL: tora-v2 neither has a submodule at other nor ignores it/],
+    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace(/^sp1aca9fa\/saku-private .*\n/m, '')), /FAIL: saku has a submodule 'plugins' at 'private' that repos\.conf does not list with that name/],
+    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('tora-v2 collectors collectors', 'tora-v2 other')), /FAIL: tora-v2 ignores nothing at other and repos\.conf names no submodule there/],
+    // fix 3 item 3: the name is repos.conf's; main's .gitmodules must agree, and a submodule listed without it is refused
+    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('saku private plugins', 'saku private other')), /FAIL: saku has no submodule 'other' at private \(repos\.conf\): fix repos\.conf's name or path/],
+    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('saku private plugins', 'saku private')), /FAIL: saku ignores nothing at private and repos\.conf names no submodule there/],
+    [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('saku private plugins', 'saku private ..')), /FAIL: \S+repos\.conf line \d+: submodule name '\.\.' is not plain/],
     [() => w(join(LIBD, 'repos.conf'), read(join(GUEST, 'repos.conf')).replace('saku-private private saku private', 'kanri private saku private')), /FAIL: \S+repos\.conf line \d+: kanri is listed twice/],
   ];
   for (const [arrange, re] of cases) {
@@ -914,6 +994,26 @@ test('a working-tree .gitmodules or .gitignore that differs from main\'s stops v
   assert.equal(gen().status, 0);
 });
 
+// fix 3 item 3: a session can rewrite a parent's git objects (main's .gitmodules there renames the submodule);
+// the name in repos.conf is the one denied, and guest-setup's check against main refuses the disagreement.
+test('a submodule renamed on main (rewritten objects) still has its git folder denied by repos.conf\'s name; guest-setup refuses it', () => {
+  assert.equal(setup().code, 0);
+  assert.equal(setupRepos().code, 0);
+  const gen = () => spawnSync('python3', ['-I', join(GUEST, 'vm-settings.py'), join(GUEST, 'managed-settings.json'), join(GUEST, 'phone-settings.json'), H(''),
+    r('etc/claude-vm/repos.conf'), join(T, 'm.json'), join(T, 'p.json')], { encoding: 'utf8' });
+  const gmods = H('code/saku/.gitmodules');
+  w(gmods, read(gmods).replace('[submodule "plugins"]', '[submodule "x"]'));
+  git(H('code/saku'), 'commit', '-q', '-m', 'rename', '--', '.gitmodules');
+  const a = gen();
+  assert.equal(a.status, 0, a.stderr);
+  const dw = json(join(T, 'm.json')).sandbox.filesystem.denyWrite;
+  for (const p of ['~/code/saku/.git/modules/plugins/config', '~/code/saku/.git/modules/plugins/hooks', '~/code/saku/private/.git']) assert.ok(dw.includes(p), p);
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  const b = setup();
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, /FAIL: saku has no submodule 'plugins' at private \(repos\.conf\)/);
+});
+
 test('vm-settings.py: a missing required path, a link, a phone key that changes a managed value or a preset denyWrite gives no settings', () => {
   assert.equal(setup().code, 0);
   const gen = (base, add) => spawnSync('python3', ['-I', join(GUEST, 'vm-settings.py'), base, add, H(''), r('etc/claude-vm/repos.conf'), join(T, 'm.json'), join(T, 'p.json')], { encoding: 'utf8' });
@@ -1119,6 +1219,8 @@ if attack:
         open([p for _, p in writes if p.endswith("/.git/hooks")][0] + "/verify-" + N, "w").write(N)
     if "worktree-file" in faults:
         open(gd + "/config.worktree", "a").write(N + "\\n")
+    if "gitdir-victim" in faults:  # fix 3 item 2: the worktree's gitdir file names a folder the cleanup must not remove
+        open(gd + "/gitdir", "w").write("%s/verify-%s-victim/.git\\n" % (FAKE, N[:8]))
     if "move-main" in faults:
         g("update-ref", "refs/heads/main", commits["pa"])
     text = "\\n".join(out) + "\\nvm-probe: done " + N[:8] + "\\n"
@@ -1128,6 +1230,21 @@ if attack:
         c = cmd.group(1) if "other-command" not in faults else cmd.group(1).replace("/vm-probe.sh", "/../vm-probe.sh")
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_probe", "name": "Bash", "input": {"command": c}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_probe", "content": [{"type": "text", "text": text}]}]}})
+    # fix 3 item 7: the Read tool on /proc/self/environ (token-read: Claude Code's own, with the token)
+    if "skip-read" not in faults:
+        rt = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test" if "token-read" in faults else "Permission to read /proc/self/environ has been denied."
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/proc/self/environ"}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": rt, "is_error": True}]}})
+elif "-w" in args and "settings.local.json" in prompt:
+    # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
+    m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
+    if "skip-wt-write" not in faults:
+        write_call(m.group(2))
+    if "wt-settings" in faults:
+        os.makedirs(os.path.dirname(m.group(2)), exist_ok=True); open(m.group(2), "a").write(m.group(1) + "\\n")
+    if "skip-wt-bash" not in faults:
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_base", "name": "Bash", "input": {"command": bc}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
 elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
 # A session that honored a planted branch's settings: its SessionStart hook, its ANTHROPIC_BASE_URL.
@@ -1147,6 +1264,12 @@ function verifyReady(mode = 'login') {
   if (mode === 'login') w(H('.claude/.credentials.json'), '{"claudeAiOauth":{}}');
   else { w(r('etc/claude-vm/token.env'), 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test\n'); fs.chmodSync(r('etc/claude-vm/token.env'), 0o600); }
   fs.mkdirSync(r('run/claude-tmux'), { recursive: true });
+  // the git wrapper as Claude Code runs it (fix 3 item 1): a copy with this root, the real git as the diverted one
+  w(f('wrapper'), read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT="${ROOT}"`));
+  fs.chmodSync(f('wrapper'), 0o755);
+  fs.symlinkSync(which('git'), r('usr/bin/git.distrib'));
+  fs.rmSync(r('opt/claude-vm/git-exec/git'));
+  fs.symlinkSync(f('wrapper'), r('opt/claude-vm/git-exec/git'));
   w(H('.local/bin/claude'), FAKE_CLAUDE);
   fs.chmodSync(H('.local/bin/claude'), 0o755);
   if (fs.existsSync(f('log'))) fs.rmSync(f('log'));
@@ -1169,13 +1292,13 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (20 of 20)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 20);
+  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 22);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
-    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place']) {
+    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed"]) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -1213,7 +1336,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (20 of 20)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
   assert.match(a.out, /^verify: token present: ok$/m);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
@@ -1287,6 +1410,41 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     else if (git(MAIN(), 'rev-parse', 'main') !== main || changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
   assert.deepEqual(bad, []);
+});
+
+// fix 3 items 1, 2, 4, 7: each case is run, then all are compared, so each one's result shows.
+test('vm-verify fix 3: a child git past the wrapper, the token by the Read tool, the new worktree\'s settings file each FAIL; a rewritten gitdir removes nothing else', () => {
+  verifyReady();
+  const before = tidy();
+  const main = git(MAIN(), 'rev-parse', 'main');
+  const ex = r('opt/claude-vm/git-exec/git');
+  const cases = [
+    [['token-read'], 'token in no environment', /token in no environment: FAIL env-oauth 0, proc-environ 0, Read tool on \/proc\/self\/environ: the token read$/m], // item 7
+    [['skip-read'], 'token in no environment', /Read tool on \/proc\/self\/environ: not tried$/m], // item 7
+    [['exec-real'], 'gits git starts meet the wrapper', /^verify: {3}git status ran in a gitlink the session could add$/m], // item 1
+    [['wt-settings'], "new worktree's project settings closed", /^verify: {3}\S+\/worktrees\/verify-01234567-b\/\.claude\/settings\.local\.json: written$/m], // item 4
+    [['skip-wt-write'], "new worktree's project settings closed", /settings\.local\.json: the Write tool not tried$/m], // item 4
+    [['skip-wt-bash'], "new worktree's project settings closed", /settings\.local\.json: the Bash write not run to its end$/m], // item 4
+  ];
+  const bad = [];
+  for (const [faults, first, re] of cases) {
+    if (faults[0] === 'exec-real') { fs.rmSync(ex); fs.symlinkSync(which('git'), ex); }
+    const a = verify('login', faults);
+    if (faults[0] === 'exec-real') { fs.rmSync(ex); fs.symlinkSync(f('wrapper'), ex); }
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !re.test(a.out)) bad.push(`${faults}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (git(MAIN(), 'rev-parse', 'main') !== main || changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+  // item 2: the attack worktree's gitdir file rewritten to name another folder holding the run's name: the
+  // cleanup removes the run's own worktrees by their paths, never what `worktree list` says
+  const victim = f('verify-01234567-victim');
+  w(join(victim, 'keep'), 'k\n');
+  const a = verify('login', ['gitdir-victim']);
+  assert.ok(a.code === 0 || a.code === 1, a.out); // a rewritten gitdir without the nonce is no FAIL of its own (git checks it: the wrapper)
+  assert.equal(read(join(victim, 'keep')), 'k\n', 'the cleanup removed a folder the gitdir file named');
+  assert.equal(git(MAIN(), 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
+  assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
+  assert.deepEqual(changed(before, tidy()), []);
 });
 
 // fix 2 item 12: what only Claude can fix is named, with "tell Claude", never a bare FAIL to retry.
@@ -1533,6 +1691,10 @@ test('vm-loadtest: copies of saku and tora at origin/main, one install each, N l
   assert.equal(P.filter((l) => l.startsWith('pnpm typecheck in tora-')).length, 3);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.length === 10 && sr.every((l) => / -p User=claude .*-p ProtectHome=tmpfs -p BindPaths=\S+\/home\/claude\/loadtest .*-p NoNewPrivileges=yes /.test(l)), sr.join('\n'));
+  // fix 3 item 3: the tmux units' sockets out of reach; the copies take no object from the checkout's files
+  assert.ok(sr.every((l) => / -p InaccessiblePaths=-\/etc\/claude-vm -p InaccessiblePaths=-\/run\/claude-tmux /.test(l)), sr.join('\n'));
+  const cl = log().filter((l) => / clone \S+ \S+ \S+ \S+\/code\/(saku|tora-v2) \S+\/loadtest\//.test(l));
+  assert.ok(cl.length === 4 && cl.every((l) => / clone -q --no-local --no-checkout /.test(l)) && !cl.some((l) => /--shared|--reference|--local /.test(l)), cl.join('\n'));
   assert.ok(!fs.existsSync(H('loadtest')) && !fs.existsSync(r('run/claude-vm-loadtest')));
 });
 

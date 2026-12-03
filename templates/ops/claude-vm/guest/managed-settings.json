@@ -36,7 +36,8 @@
       "Edit(~/code/**/.claude/agents/**)",
       "Edit(~/code/**/.claude/commands/**)",
       "Edit(~/code/**/.claude/skills/**)",
-      "Edit(~/code/**/.mcp.json)"
+      "Edit(~/code/**/.mcp.json)",
+      "Read(//proc/**)"
     ]
   },
   "worktree": { "baseRef": "head" },

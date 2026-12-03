@@ -69,19 +69,21 @@ def load(path):
 
 
 def repos(conf):
+    """(repo, kind, parent, path, submodule name) per line; the name is repos.conf's, written by the owner's
+    install, never read from a parent's git objects, which a session can rewrite (fix 3 item 3)."""
     out = []
     with open(conf, encoding="utf-8") as f:
         for line in f:
             w = line.split()
             if not w or w[0].startswith("#"):
                 continue
-            if len(w) not in (2, 4) or w[1] not in ("public", "private"):
+            if len(w) not in (2, 4, 5) or w[1] not in ("public", "private"):
                 die(f"bad line in {conf}: {line.strip()}")
             name = w[0].split("/", 1)[-1]
-            parts = [name] + ([w[2]] + w[3].split("/") if len(w) == 4 else [])
+            parts = [name] + ([w[2]] + w[3].split("/") if len(w) >= 4 else []) + w[4:5]
             if not all(NAME.match(p) and p not in (".", "..") for p in parts):
                 die(f"bad name in {conf}: {line.strip()}")
-            out.append((name, w[1], w[2] if len(w) == 4 else None, w[3] if len(w) == 4 else None))
+            out.append((name, w[1], w[2] if len(w) >= 4 else None, w[3] if len(w) >= 4 else None, w[4] if len(w) == 5 else None))
     return out
 
 
@@ -122,23 +124,6 @@ def same_as_main(repo):
             die(f"{p} differs from main's: commit it or put main's back (git -C {repo} checkout main -- {name})")
 
 
-def submodules(repo):
-    """name by path, from main's .gitmodules (git config syntax; names and paths are plain)."""
-    found, name = {}, None
-    data = main_file(repo, ".gitmodules")
-    if data is None:
-        return found
-    for line in data.decode("utf-8", errors="replace").splitlines():
-        m = re.match(r'^\s*\[submodule\s+"([^"]+)"\]\s*$', line)
-        if m:
-            name = m.group(1)
-            continue
-        m = re.match(r"^\s*path\s*=\s*(\S+)\s*$", line)
-        if m and name:
-            found[m.group(1)] = name
-    return found
-
-
 def main(argv):
     if len(argv) not in (7, 8) or (len(argv) == 8 and argv[7] != "--allow-github"):
         die("usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github]")
@@ -166,7 +151,7 @@ def main(argv):
 
     for rel in HOME_DENY_WRITE:
         deny(rel, True)
-    for name, kind, parent, sub in repos(conf):
+    for name, kind, parent, sub, mod in repos(conf):
         if parent is None:
             top = f"code/{name}"
             if not os.path.isdir(os.path.join(home, top, ".git")):
@@ -177,9 +162,8 @@ def main(argv):
             trees = [top]
             same_as_main(os.path.join(home, top))
         else:
-            mods = submodules(os.path.join(home, "code", parent))
-            if sub in mods:
-                g = f"code/{parent}/.git/modules/{mods[sub]}"
+            if mod:
+                g = f"code/{parent}/.git/modules/{mod}"
                 gits = [(g, False)]
                 if not os.path.isdir(os.path.join(home, g)):
                     continue  # not cloned yet: vm-setup-repos.sh runs this again after the clone

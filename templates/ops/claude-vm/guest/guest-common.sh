@@ -68,17 +68,19 @@ os.fchmod(f, int(mode, 8))
 ' "${R:-/}" "$3" "$1" "$2" || fail "cannot set $1 $2 on ${3#"$R"} (above): nothing followed"
 }
 
-# repos.conf: "<owner/repo> public|private [<parent> <path>]". Fills SLUG REPO KIND PARENT SUB (one index
-# per line). A public repo is top-level; a parent is a public repo listed above it.
+# repos.conf: "<owner/repo> public|private [<parent> <path> [<submodule name>]]". Fills SLUG REPO KIND PARENT
+# SUB MOD (one index per line). A public repo is top-level; a parent is a public repo listed above it.
 read_repos() {
-  local slug kind parent sub extra n=0 i ok
-  SLUG=() REPO=() KIND=() PARENT=() SUB=()
+  local slug kind parent sub mod extra n=0 i ok
+  SLUG=() REPO=() KIND=() PARENT=() SUB=() MOD=()
   [ -r "$REPOS_CONF" ] || fail "cannot read $REPOS_CONF"
-  while read -r slug kind parent sub extra; do
+  while read -r slug kind parent sub mod extra; do
     n=$((n + 1))
     [ -n "$slug" ] && [ "${slug:0:1}" != "#" ] || continue
     [[ "$slug" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$slug" != *..* ]] && [ -z "$extra" ] &&
-      { [ "$kind" = public ] || [ "$kind" = private ]; } || fail "$REPOS_CONF line $n is not '<owner/repo> public|private [<parent> <path>]'"
+      { [ "$kind" = public ] || [ "$kind" = private ]; } || fail "$REPOS_CONF line $n is not '<owner/repo> public|private [<parent> <path> [<submodule name>]]'"
+    [ -z "$mod" ] || { [ -n "$sub" ] && [[ "$mod" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$mod" != . ] && [ "$mod" != .. ]; } ||
+      fail "$REPOS_CONF line $n: submodule name '$mod' is not plain"
     if [ -n "$parent" ]; then
       [ "$kind" = private ] && [[ "$sub" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && [[ "/$sub/" != */../* && "/$sub/" != */./* ]] ||
         fail "$REPOS_CONF line $n: only a private repo sits inside another, at a plain relative path"
@@ -87,7 +89,7 @@ read_repos() {
       [ "$ok" = 1 ] || fail "$REPOS_CONF line $n: parent '$parent' is not a public repo listed above"
     fi
     for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "${slug#*/}" ] || fail "$REPOS_CONF line $n: ${slug#*/} is listed twice"; done
-    SLUG+=("$slug") REPO+=("${slug#*/}") KIND+=("$kind") PARENT+=("$parent") SUB+=("$sub")
+    SLUG+=("$slug") REPO+=("${slug#*/}") KIND+=("$kind") PARENT+=("$parent") SUB+=("$sub") MOD+=("$mod")
   done <"$REPOS_CONF"
   [ "${#REPO[@]}" -gt 0 ] || fail "$REPOS_CONF lists no repo"
 }
@@ -109,10 +111,14 @@ same_as_main() {
     fi || fail "$1/$x differs from main's: commit it or put main's back (git -C $1 checkout main -- $x)"
   done
 }
-# submodule_name <parent dir> <path>: the submodule's name in main's .gitmodules, or nothing.
+# submodule_name <parent dir> <path>: the submodule's name in repos.conf (its fifth field), or nothing (a
+# nested clone the parent ignores). Never read from the parent's git objects, which a session can rewrite
+# (fix 3 item 3); guest-setup checks main's .gitmodules agrees. Needs read_repos.
 submodule_name() {
-  main_has "$1" .gitmodules || return 0
-  main_modules "$1" --get-regexp '^submodule\..*\.path$' | awk -v p="$2" '$2 == p { sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1 }'
+  local i
+  for i in "${!REPO[@]}"; do
+    [ -n "${PARENT[$i]}" ] && [ "$CODE/${PARENT[$i]}" = "$1" ] && [ "${SUB[$i]}" = "$2" ] && { echo "${MOD[$i]}"; return 0; }
+  done
 }
 alias_url() { echo "gh-${REPO[$1]}:${SLUG[$1]}.git"; }
 keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
@@ -181,7 +187,7 @@ record_gitdirs() {
   t="$(mktemp)"
   for i in "${!REPO[@]}"; do
     d="$(repo_dir "$i")"
-    if [ -n "${PARENT[$i]}" ] && [ -f "$d/.git" ]; then g="$CODE/${PARENT[$i]}/.git/modules/$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
+    if [ -n "${MOD[$i]}" ]; then g="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
     else g="$d/.git"; fi
     for k in git tree; do
       p="$g"
@@ -204,8 +210,8 @@ record_gitdirs() {
 }
 
 # gitdir_repo <path>: the repo in repos.conf whose recorded folder <path> is (its git folder, a submodule's
-# under its parent's .git/modules, or a top-level repo's .claude), or nothing. A submodule's name comes from its
-# parent's main (git, so the caller checks the parent's .git first).
+# under its parent's .git/modules, or a top-level repo's .claude), or nothing. A submodule's name comes from
+# repos.conf.
 gitdir_repo() {
   local i d
   for i in "${!REPO[@]}"; do

@@ -31,12 +31,20 @@ while [ "$i" -le $# ]; do
     --git-dir | --work-tree) chk+=("$a" "${!j-}") i=$((i + 2)) ;;
     -c | --namespace | --config-env | --super-prefix | --attr-source | --list-cmds) i=$((i + 2)) ;;
     --git-dir=* | --work-tree=* | --bare) chk+=("$a") i=$((i + 1)) ;;
+    --exec-path=*) no "--exec-path=<folder> would run git's helpers from elsewhere" ;;
     -*) i=$((i + 1)) ;;
     *) sub="$a"; break ;;
   esac
 done
 # `git --version` alone reads no repository.
 [ $# != 1 ] || [ "$1" != --version ] || exec "$REAL" "$@"
+# Every git a git run here starts (a submodule's `git status`, fetch's index-pack, worktree add's checkout)
+# is looked up first in git's exec path (fix 3 item 1). GIT_EXEC_PATH names root's copy of the package's
+# (guest-setup), whose `git` is this wrapper: each child meets this check too, so a <path>/.git a session made
+# under a gitlink of its own, with a filter in its config, is refused like any other unrecorded folder.
+EXEC="$ROOT/opt/claude-vm/git-exec"
+[ -d "$EXEC" ] && [ ! -L "$EXEC" ] && [ -x "$EXEC/git" ] || no "$EXEC is missing: run guest-setup.sh (claude-vm install)"
+export GIT_EXEC_PATH="$EXEC"
 
 sd="$(cd -- "$d" 2>/dev/null && pwd -P)" || sd=""
 out="$("$REAL" "${chk[@]}" rev-parse --absolute-git-dir --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null)" || out=""

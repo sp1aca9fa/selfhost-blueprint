@@ -50,12 +50,14 @@ trap cleanup EXIT
 [ -L "$LT" ] || asc /usr/bin/rm -rf "$LT"
 asc /usr/bin/mkdir -p "$LT/home" "$LT/store"
 
-# The copies, as claude: each at its source's origin/main, detached (objects shared with the checkout).
+# The copies, as claude: each at its source's origin/main, detached. Objects are copied over git's own
+# transport, never shared or hard-linked (fix 3 item 3): a session can rewrite the checkout's object files, and
+# the transfer recomputes each object's name from its content.
 for k in 0 1; do
   nm=(saku tora)
   tip="$(gitc -C "${SRCD[$k]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}')" || fail "${nm[$k]}: no origin/main in the VM (claude-vm sync)"
   for ((c = 1; c <= MAXN; c++)); do
-    gitc clone -q --shared --no-checkout "${SRCD[$k]}" "$LT/${nm[$k]}-$c" && gitc -C "$LT/${nm[$k]}-$c" checkout -q --detach "$tip" ||
+    gitc clone -q --no-local --no-checkout "${SRCD[$k]}" "$LT/${nm[$k]}-$c" && gitc -C "$LT/${nm[$k]}-$c" checkout -q --detach "$tip" ||
       fail "cannot make the copy ${nm[$k]}-$c"
   done
 done
@@ -66,7 +68,7 @@ unit() {
   shift 2
   timeout 1860 systemd-run --quiet --wait --pipe --collect "--unit=claude-vm-loadtest-$n" -p User=claude -p Group=claude \
     -p "WorkingDirectory=$d" -p RuntimeMaxSec=1800 -p ProtectHome=tmpfs -p "BindPaths=$LT" -p "BindReadOnlyPaths=$H/.nvm" \
-    -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm \
+    -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux \
     -E "HOME=$LT/home" -E COREPACK_HOME=/opt/claude-vm/corepack -E "PATH=$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E CI=1 \
     -E "npm_config_store_dir=$LT/store" -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks \
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false "$@" </dev/null >>"$T/$n.log" 2>&1
