@@ -538,22 +538,31 @@ hand-off (the tool waits up to 2 s for the status line's write). Other sessions'
 (`agentsOther`, when not null) count among the agents already running, at 10 each.
 5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
 running plus its own stays under 100. Expected costs, in percent of the 5-hour window on the Max
-plan: a builder or builder-heavy chunk 30 (measured 2026-12-04: a Tier 3 Opus builder at high or
-xhigh effort); one Opus reviewer 10, a triage 5, any other agent 10, until measured (the Pro-plan
-figures were far too low); a drill batch counts as one reviewer (its runs are sequential and
-`--resume` keeps the finished ones). Give agents the work that can finish before 100. So fewer
-agents run at once as the window fills. Each time an agent
-returns, the main session reruns usage.mjs and the check. When the next agent does not fit even
-with no agent running, it writes the hand-off first and takes the work itself until the reset: build
-work, specs, triage of finished reports, filing (never a review, keeping the hand-off current at
-each step boundary). Only with nothing left that it may do alone does it wait: unattended, with
-`/loop` wakeups of at most an hour, the last a few minutes after the reset; attended, it names the
-reset time and ends its turn. Then it continues.
+plan: a builder or builder-heavy chunk 30 (measured 2026-12-04 for a Tier 3 Opus builder at xhigh;
+high taken the same until measured); one Opus reviewer 10, a triage 5, any other agent 10, until
+measured (the Pro-plan figures were far too low); a drill batch counts as one reviewer (its runs are
+sequential and `--resume` keeps the finished ones). Give agents the work that can finish before 100.
+So fewer agents run at once as the window fills. Each time an agent returns, the main session reruns
+usage.mjs and the check. While any of its own agents run, the main session's own build work counts
+as one more builder (30) in the same check; when that does not fit, it does only light work
+(filing, specs, the check of a single reviewer's report) until they return. When the next agent
+does not fit even with none of its own agents running, it writes the hand-off first and takes the
+work itself until the reset: build work, specs, the check of a single reviewer's report (step 7),
+filing; never a review, a merged triage or builder-heavy's drill cases, which wait like any agent,
+keeping the hand-off current at each step boundary. Unattended, before it takes that work it
+schedules a `/loop` wakeup a few minutes after the reset, so a limit that stops it mid-turn does not
+end the run. Only with nothing left that it may do alone does it wait: unattended, with `/loop`
+wakeups of at most an hour, the last a few minutes after the reset; attended, it names the reset
+time and ends its turn. Then it continues. Holding (`hold`) with none of its own agents running
+(other sessions' agents fill the window) reruns usage.mjs and the check at wakeups of at most 15
+minutes.
 Weekly: no throttle; the aim is the window used to 100% by its reset time, never by agents that
-would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly
-`pct` rise divided by the 5-hour `pct` rise over the session's first full window, logged once),
-and 1 per agent until that is measured. When nothing fits, the main session may build itself as
-above, then writes the hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with
+weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly `pct` rise divided by
+the 5-hour `pct` rise over the session's first full window, logged once); until this session has
+measured it, the ratio last logged in an earlier run's `log.md`, and with none logged each 5-hour
+cost divided by 10. When nothing fits, the main session may build itself as above, then writes the
+hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
 A weekly window far from 100% near its reset is no reason to skip a gate or a review.
 Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
 output's `summary` and the action (`start`, `hold` while agents return, `wait 5h` and `wait weekly`
