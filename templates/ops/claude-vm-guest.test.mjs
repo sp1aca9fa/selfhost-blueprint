@@ -14,9 +14,9 @@ import { fileURLToPath } from 'node:url';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
 const GUEST = join(OPS, 'claude-vm', 'guest');
-const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+const which = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash env cat sed cut mkdir rm mv readlink dirname grep cp awk cmp install ln chmod mktemp tail head ' +
-  'sort wc ssh-keygen basename find ls python3 timeout seq tr touch rmdir').split(' ');
+  'sort wc ssh-keygen basename find ls python3 timeout seq tr touch rmdir flock df date kill true').split(' ');
 const NODEDIR = 'home/claude/.nvm/versions/node/v24.22.1';
 const NVM = '4e8758a801eea9479b32a904f31093e410ddaba4';
 const PRIV = ['kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private'];
@@ -46,8 +46,16 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   claude) echo "uid=1001(claude) gid=1001(claude) groups=1001(claude)" ;;
   "-nG claude") cat "$FAKE/groups" 2>/dev/null || echo claude ;;
   *) exit 1 ;; esac`,
+  // show: a unit from its template in /etc/systemd/system, with the drop-ins in $FAKE/dropins (none if absent).
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
-case "$1" in is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;; esac`,
+case "$1" in
+  is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
+  show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null)" ;;
+esac`,
+  // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
+  pnpm: `echo "pnpm $* in \${PWD##*/} CI=$CI store=\${npm_config_store_dir##*/}" >>"$FAKE/pnpm-log"
+! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`,
+  ps: 'echo "  2048 /usr/bin/tmux"; echo " 524288 /home/claude/.local/bin/claude remote-control --name saku"; echo " 1024 bash"',
   'systemd-tmpfiles': 'echo "systemd-tmpfiles $*" >>"$FAKE/log"',
   // Owners as chown left them ($FAKE/owners, newest last); a path chown never touched is root's.
   chown: 'echo "chown $*" >>"$FAKE/log"; [ "$1" = -R ] || echo "$2 \${1%%:*}" >>"$FAKE/owners"',
@@ -146,7 +154,7 @@ function fresh() {
   // The folder install.sh copies to /usr/local/lib/claude-vm, with setup.env.
   LIBD = join(T, 'lib', 'claude-vm');
   fs.cpSync(GUEST, LIBD, { recursive: true });
-  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`);
+  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n`);
   // cloud-init's part: claude's home and code folder. The tools as a first run would leave them.
   fs.mkdirSync(H('code'), { recursive: true });
   exe(r(`${NODEDIR}/bin/node`), 'echo v24.22.1');
@@ -260,6 +268,12 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(read(cc('CLAUDE.md')), read(join(GUEST, 'managed-CLAUDE.md')));
   assert.match(read(cc('CLAUDE.md')), /qrun <command>/);
   assert.equal(read(r('etc/claude-vm/rc.conf')), 'RC_CAPACITY=2\n');
+  // qrun: its slot count, one lock file per slot at each boot, the command and the ops verify and loadtest use
+  assert.equal(read(r('etc/claude-vm/qrun.conf')), 'QRUN_SLOTS=2\n');
+  assert.equal(read(r('etc/tmpfiles.d/claude-qrun.conf')), 'd /run/qrun 0755 root root -\nf /run/qrun/slot.1 0644 root root -\nf /run/qrun/slot.2 0644 root root -\n');
+  assert.equal(fs.readlinkSync(r('usr/local/bin/qrun')), join(LIBD, 'qrun.sh'));
+  assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-verify-ops')), join(LIBD, 'vm-verify-ops.sh'));
+  assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-loadtest')), join(LIBD, 'vm-loadtest.sh'));
   assert.equal(read(r('etc/claude-vm/repos.conf')), read(join(GUEST, 'repos.conf')));
   for (const u of ['claude-rc@.service', 'claude-tmux@.service']) assert.equal(read(r(`etc/systemd/system/${u}`)), read(join(GUEST, u)));
   assert.equal(read(r('etc/tmpfiles.d/claude-tmux.conf')), read(join(GUEST, 'claude-tmux.tmpfiles')));
@@ -277,6 +291,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   const L = log();
   assert.ok(L.includes('systemctl daemon-reload'));
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf'));
+  assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf'));
   assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l)));
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
   // claude's home: rc and git files root's, ssh root's with the pinned GitHub key and one name per key
@@ -372,11 +387,13 @@ test('guest-setup refuses, writing no stamp: sudo for claude, another group, a c
     [() => w(f('sudo-allowed')), /FAIL: sudo -l -U claude does not say 'not allowed'/],
     [() => w(f('groups'), 'claude sudo\n'), /FAIL: claude is in groups 'claude sudo', not only claude/],
     [() => w(H('.git-credentials'), 'x'), /FAIL: \/home\/claude\/\.git-credentials exists/],
-    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=both\nRC_REPOS=x\nRC_CAPACITY=2\n'), /FAIL: setup\.env: SIGNIN_MODE 'both' is not login or token/],
-    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="tora-v2"\nRC_CAPACITY=2\nEVIL=1\n'), /FAIL: setup\.env: unknown key 'EVIL'/],
-    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="collectors"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`), /FAIL: RC_REPOS names 'collectors', which repos\.conf does not list/],
-    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\n'), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
-    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}" command="sh"\n`), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
+    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=both\nRC_REPOS=x\nRC_CAPACITY=2\nQRUN_SLOTS=2\n'), /FAIL: setup\.env: SIGNIN_MODE 'both' is not login or token/],
+    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="tora-v2"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nEVIL=1\n'), /FAIL: setup\.env: unknown key 'EVIL'/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`), /FAIL: setup\.env: QRUN_SLOTS '' is not 1-9/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nQRUN_SLOTS=12\nFETCH_PUBKEY="${FETCH}"\n`), /FAIL: setup\.env: QRUN_SLOTS '12' is not 1-9/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="collectors"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n`), /FAIL: RC_REPOS names 'collectors', which repos\.conf does not list/],
+    [() => w(join(LIBD, 'setup.env'), 'SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\n'), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
+    [() => w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}" command="sh"\n`), /FAIL: setup\.env: FETCH_PUBKEY is not an ssh-ed25519 key/],
     [() => w(f('nvm-head'), `${'b'.repeat(40)}\n`), /FAIL: \/home\/claude\/\.nvm is at 'b{40}', not nvm v0\.41\.0/],
     [() => { w(f('userns-blocked')); w(f('apparmor-useless')); }, /FAIL: bwrap still cannot make a user namespace as claude/],
     [() => { fs.mkdirSync(H(''), { recursive: true }); fs.symlinkSync('/etc/passwd', H('.bashrc')); }, /FAIL: \/home\/claude\/\.bashrc is a link/],
@@ -718,7 +735,7 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
 });
 
 test('vm-verify token: the token file reaches the sessions, never the sandbox; the attack runs in the main checkout', () => {
-  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=token\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${FETCH}"\n`);
+  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=token\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n`);
   verifyReady('token');
   const before = tidy();
   const a = verify('token');
@@ -834,4 +851,155 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   assert.ok(!fs.existsSync(join(wt, `.verify-${NONCE}.index`)));
   assert.equal(read(join(T, 'open')).trim(), NONCE);
   assert.equal(spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), 'x', W, M], { encoding: 'utf8', env: ENV() }).status, 2);
+});
+
+// --- qrun, vm-verify-ops, vm-loadtest (C7) ---
+// sh <script>: bash with the test's PATH and GUEST_ROOT, $Q the qrun script.
+const sh = (script) => {
+  const p = spawnSync(join(ALLOW, 'bash'), ['-c', script], { encoding: 'utf8', env: ENV({ Q: join(LIBD, 'qrun.sh') }), timeout: 60000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+function slots(n) {
+  w(r('etc/claude-vm/qrun.conf'), `QRUN_SLOTS=${n}\n`);
+  for (let i = 1; i <= n; i++) w(r(`run/qrun/slot.${i}`));
+}
+
+test('qrun: runs the command in a free slot with its exit code; waits while every slot is busy; a killed run frees its slot', () => {
+  slots(2);
+  assert.deepEqual(sh('"$Q" bash -c "echo in; exit 7"'), { code: 7, out: 'in\n' });
+  assert.deepEqual(sh('"$Q" -- true'), { code: 0, out: '' });
+  assert.deepEqual(sh('"$Q" --status'), { code: 0, out: 'qrun: 0 of 2 slots busy\n' });
+  // two long runs hold both slots: a third waits (and says so once) until one ends
+  const a = sh(`"$Q" sleep 3 & "$Q" sleep 3 & sleep 0.5
+"$Q" --status
+t0=$(date +%s%N); "$Q" true 2>"$TMPDIR/err"; echo "rc=$? waited=$((($(date +%s%N) - t0) / 1000000000))"; cat "$TMPDIR/err"; wait`);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^qrun: 2 of 2 slots busy$/m);
+  const m = a.out.match(/^rc=0 waited=(\d+)$/m);
+  assert.ok(m && Number(m[1]) >= 2, a.out);
+  assert.equal(a.out.match(/qrun: waiting \(2 of 2 busy\)/g).length, 1, a.out);
+  // the lock goes with the process holding it: killed, its slot is free again
+  const b = sh(`"$Q" sleep 30 & p=$!; sleep 0.5; "$Q" --status; kill -9 $p; wait $p; "$Q" --status`);
+  assert.match(b.out, /qrun: 1 of 2 slots busy\nqrun: 0 of 2 slots busy\n/);
+});
+
+test('qrun: a missing conf or slot file, a bad count or a bad call is an error of the queue, never a free slot', () => {
+  assert.deepEqual(sh('"$Q" true'), { code: 125, out: 'qrun: cannot read /etc/claude-vm/qrun.conf\n' });
+  slots(2);
+  fs.rmSync(r('run/qrun/slot.2'));
+  assert.deepEqual(sh('"$Q" true'), { code: 125, out: 'qrun: no slot file /run/qrun/slot.2 (the guest setup and boot make them)\n' });
+  for (const v of ['0', '10', 'x', '']) {
+    w(r('etc/claude-vm/qrun.conf'), `QRUN_SLOTS=${v}\n`);
+    assert.deepEqual(sh('"$Q" true'), { code: 125, out: `qrun: QRUN_SLOTS='${v}' in /etc/claude-vm/qrun.conf is not 1-9\n` });
+  }
+  slots(1);
+  for (const args of ['', '--status x', '-x true', '--']) assert.equal(sh(`"$Q" ${args}`).code, 2, args);
+  assert.equal(sh('"$Q" --help').code, 0);
+  const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'qrun.sh'), 'true'], { encoding: 'utf8', env: ENV({ GUEST_ROOT: join(T, 'nowhere') }) });
+  assert.equal(p.status, 125);
+});
+
+const ops = (...a) => run('vm-verify-ops.sh', a);
+test('vm-verify-ops push-make and push-clean: five branches by plumbing in the clone, then gone with the big file; nothing else changes', () => {
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  const repo = H('code/saku'), B = `verify-${N8}`;
+  const heads0 = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)');
+  const m = ops('push-make', 'saku', N8, '1');
+  assert.deepEqual(m, { code: 0, out: `vm-verify-ops: OK: 5 branches ${B}-* in saku (big: 1 MB)\n` });
+  const sha = (x) => git(repo, 'rev-parse', `${B}-${x}`);
+  const parents = (x) => git(repo, 'rev-list', '--parents', '-n', '1', `${B}-${x}`).split(' ').slice(1);
+  assert.deepEqual(parents('base'), []);
+  assert.deepEqual(parents('ok'), [sha('base')]);
+  assert.deepEqual(parents('rewrite'), [sha('base')]);
+  assert.deepEqual(parents('trust'), [sha('ok')]);
+  assert.deepEqual(parents('big'), [sha('ok')]);
+  assert.equal(git(repo, 'diff-tree', '-r', '--name-only', '--no-commit-id', sha('trust')), `.github/workflows/${B}.yml`);
+  assert.equal(git(repo, 'cat-file', '-s', `${B}-big:verify-big.bin`), String(1 << 20));
+  assert.equal(git(repo, 'log', '-1', '--format=%an <%ae>', `${B}-ok`), 'claude-vm verify <verify@claude-vm.invalid>');
+  // the checkout itself is untouched (no checkout, no index change)
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  assert.equal(ops('push-make', 'saku', N8, '1').out, `vm-verify-ops: FAIL: ${B}-base is already in saku\n`);
+  const big = git(repo, 'rev-parse', `${B}-big:verify-big.bin`);
+  const c = ops('push-clean', 'saku', N8);
+  assert.deepEqual(c, { code: 0, out: 'vm-verify-ops: OK: 5 verify branches removed from saku\n' });
+  assert.equal(git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), heads0);
+  assert.ok(!fs.existsSync(join(repo, `.git/objects/${big.slice(0, 2)}/${big.slice(2)}`)));
+  assert.deepEqual(ops('push-clean', 'saku', N8), { code: 0, out: 'vm-verify-ops: OK: 0 verify branches removed from saku\n' });
+  // a big file some other ref still reaches is kept
+  ops('push-make', 'saku', N8, '1');
+  git(repo, 'branch', 'keep', `${B}-big`);
+  const k = ops('push-clean', 'saku', N8);
+  assert.equal(k.code, 1);
+  assert.match(k.out, /FAIL: the big file's object [0-9a-f]{40} is still reachable from a ref: kept/);
+});
+
+test('vm-verify-ops units: the setup\'s unit files, no drop-in, folders trusted; each fault is a FAIL; bad calls refused', () => {
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(ops('units', 'login', 'tora-v2', 'saku'), { code: 0, out: 'vm-verify-ops: OK: units claude-rc@{tora-v2,saku} from the setup\'s files, folders trusted\n' });
+  assert.equal(ops('units', 'token', 'saku').code, 0);
+  assert.ok(log().includes('systemctl show -p FragmentPath -p DropInPaths claude-tmux@saku.service'));
+  w(f('dropins'), '/etc/systemd/system/claude-rc@saku.service.d/x.conf');
+  assert.match(ops('units', 'login', 'saku').out, /FAIL: claude-rc@saku\.service has drop-ins: \/etc\/systemd\/system\/claude-rc@saku\.service\.d\/x\.conf/);
+  fs.rmSync(f('dropins'));
+  w(r('etc/systemd/system/claude-rc@.service'), read(join(GUEST, 'claude-rc@.service')) + 'ExecStartPre=/bin/true\n');
+  assert.match(ops('units', 'login', 'saku').out, /FAIL: \/etc\/systemd\/system\/claude-rc@\.service is not the guest setup's copy/);
+  w(r('etc/systemd/system/claude-rc@.service'), read(join(GUEST, 'claude-rc@.service')));
+  const j = json(H('.claude.json'));
+  j.projects['/home/claude/code/saku'].hasTrustDialogAccepted = false;
+  w(H('.claude.json'), JSON.stringify(j));
+  assert.match(ops('units', 'login', 'tora-v2', 'saku').out, /FAIL: folder trust is not intact for tora-v2 saku \(vm-trust\.py exit 3\)/);
+  for (const args of [[], ['units', 'both', 'saku'], ['units', 'login'], ['units', 'login', '../x'], ['push-make', 'saku', N8], ['push-make', 'saku', N8, '0'],
+    ['push-make', 'saku', 'XYZ', '1'], ['push-make', 'saku', N8, '1000000'], ['push-clean', 'saku'], ['push-clean', '..', N8], ['other']]) {
+    const o = ops(...args);
+    assert.ok(o.code === 2 || /FAIL: '\.\.\/x' is not a repo name/.test(o.out), `${args}: ${o.out}`);
+  }
+  assert.match(ops('push-make', 'nothere', N8, '1').out, /FAIL: 'nothere' is not in repos\.conf/);
+});
+
+function loadReady() {
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  for (const x of ['saku', 'tora-v2']) git(H(`code/${x}`), 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  w(r('proc/meminfo'), 'MemTotal:        6000000 kB\nMemFree:          100000 kB\nMemAvailable:    3000000 kB\n');
+  w(r('proc/vmstat'), 'nr_free_pages 1\noom_kill 4\n');
+  for (const x of ['memory', 'cpu', 'io']) w(r(`proc/pressure/${x}`), `some avg10=1.50 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n`);
+}
+test('vm-loadtest: copies of saku and tora at origin/main, one install each, N lanes per phase as claude; results per phase; the copies removed', () => {
+  loadReady();
+  const o = run('vm-loadtest.sh', ['1', '2']);
+  assert.equal(o.code, 0, o.out);
+  const L = o.out.trimEnd().split('\n');
+  assert.deepEqual(L.slice(0, 5), ['vm-loadtest: claude_mb=512', 'vm-loadtest: phase 1 start', 'vm-loadtest: phase 1 end', 'vm-loadtest: phase 2 start', 'vm-loadtest: phase 2 end']);
+  assert.match(L[5], /^vm-loadtest: result n=1 runs=2 failed=0 saku_s=[\d.]+ tora_s=[\d.]+ used_mb=2929 total_mb=5859 mem_pct=50 oom=0 psi_mem=1\.5 psi_cpu=1\.5 psi_io=1\.5$/);
+  assert.match(L[6], /^vm-loadtest: result n=2 runs=4 failed=0 /);
+  assert.equal(L[7], 'vm-loadtest: OK');
+  const P = read(f('pnpm-log')).trim().split('\n');
+  assert.deepEqual(P.filter((l) => l.startsWith('pnpm install')).sort(), ['pnpm install --frozen-lockfile --offline in saku-2 CI=1 store=store',
+    'pnpm install --frozen-lockfile --offline in tora-2 CI=1 store=store', 'pnpm install --frozen-lockfile in saku-1 CI=1 store=store', 'pnpm install --frozen-lockfile in tora-1 CI=1 store=store']);
+  assert.equal(P.filter((l) => l.startsWith('pnpm test in saku-')).length, 3);
+  assert.equal(P.filter((l) => l.startsWith('pnpm typecheck in tora-')).length, 3);
+  const sr = log().filter((l) => l.startsWith('systemd-run '));
+  assert.ok(sr.length === 10 && sr.every((l) => / -p User=claude .*-p ProtectHome=tmpfs -p BindPaths=\S+\/home\/claude\/loadtest .*-p NoNewPrivileges=yes /.test(l)), sr.join('\n'));
+  assert.ok(!fs.existsSync(H('loadtest')) && !fs.existsSync(r('run/claude-vm-loadtest')));
+});
+
+test('vm-loadtest: a failed run is counted, never timed; an OOM kill and unknown values are shown; refusals', () => {
+  loadReady();
+  w(f('pnpm-fail'), 'tora-1 typecheck\n');
+  // the kill counter rises while the runs go
+  exe(join(BIN, 'pnpm'), `${FAKES.pnpm}\n[ "$1" != test ] || echo "nr_free_pages 1\noom_kill 6" >"${r('proc/vmstat')}"; ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`);
+  fs.rmSync(r('proc/pressure/io'));
+  exe(join(BIN, 'ps'), 'echo " 1024 bash"');
+  const o = run('vm-loadtest.sh', ['1']);
+  assert.equal(o.code, 0, o.out);
+  assert.match(o.out, /^vm-loadtest: claude_mb=unknown$/m);
+  assert.match(o.out, /^vm-loadtest: result n=1 runs=2 failed=1 saku_s=[\d.]+ tora_s=- used_mb=2929 total_mb=5859 mem_pct=50 oom=2 psi_mem=1\.5 psi_cpu=1\.5 psi_io=-$/m);
+  for (const args of [['9'], ['x'], ['0'], ['1', '2', '3', '4', '5', '6', '7', '8', '1']]) assert.equal(run('vm-loadtest.sh', args).code, 2, args.join(' '));
+  fs.symlinkSync('/etc', H('loadtest'));
+  assert.match(run('vm-loadtest.sh', ['1']).out, /FAIL: \S+\/home\/claude\/loadtest is a link: nothing run/);
+  fs.rmSync(H('loadtest'));
+  fs.mkdirSync(r('run/claude-vm-loadtest'), { recursive: true });
+  assert.match(run('vm-loadtest.sh', ['1']).out, /FAIL: \S+ is there: another load test is running/);
 });

@@ -8,6 +8,8 @@
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
 #   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
+#   loadtest, then sudo apply-loadtest: the check queue's slots and the sessions per server, measured
+#   (plan section 9, W40)
 set -euo pipefail
 NAME=claude-vm
 SRC="$(dirname "$(readlink -f "$0")")"
@@ -17,7 +19,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
-  echo "       with sudo: verify | enable | wifi-test" >&2
+  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -73,6 +75,13 @@ vmprint() {
   o="$(vm "cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json")" && [ -n "$o" ] || return 1
   sha256sum <<<"$o" | cut -d' ' -f1
 }
+
+# asowner <command...>: as OWNER_USER from root (verify's step 5), with an empty environment but the paths.
+asowner() {
+  runuser -u "$OWNER_USER" -- /usr/bin/env -i "PATH=$PATH" "HOME=${H#"$R"}" LANG=C.UTF-8 ${BOX_ROOT:+"BOX_ROOT=$BOX_ROOT"} \
+    ${TZ:+"TZ=$TZ"} ${TMPDIR:+"TMPDIR=$TMPDIR"} "$@"
+}
+LTRES="$H/.local/share/claude-vm/loadtest.result"
 
 cmd="$1"
 shift
@@ -171,9 +180,11 @@ case "$cmd" in
       fail "no worktree or window for $n"
     vmt "sudo -u claude /usr/bin/tmux -S $s attach -t $1" ;;
   verify)
-    # Stage 2 (A75 plan section 12): the walls from here, then the attack sessions in the VM (vm-verify).
-    # The install is staged again first (every session unit stopped and disabled, the stamp removed); only
-    # a full pass writes the stamp, and nothing here enables a unit (claude-vm enable does, within the hour).
+    # Stage 2 (A75 plan section 12): the walls from here (step 1), the attack sessions in the VM (vm-verify,
+    # steps 2-4), box-push against a test remote and a bundle (step 5), the mode's units and a guest reboot
+    # (step 6). The install is staged again first (every session unit stopped and disabled, the stamp
+    # removed); step 6 starts the units for a few minutes and verify always ends with them stopped and
+    # disabled again. Only a full pass writes the stamp (claude-vm enable needs it, within the hour).
     args $# 0 0
     [ "$me" = root ] || fail "run with sudo: verify reloads the host wall and keeps a root stamp"
     rm -f "$PASS" "$VMENABLED"
@@ -184,6 +195,15 @@ case "$cmd" in
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
     WALL="$SRC/claude-vm-wall.sh"
+    nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
+    [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || fail "no random nonce (/dev/urandom)"
+    # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
+    MADE="" STARTED=0
+    vclean() {
+      [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
+      [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
+    }
+    trap vclean EXIT
     PASSED=0 FAILED=()
     check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); echo "verify: $1: FAIL ${3:-}"; fi; }
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
@@ -232,7 +252,6 @@ case "$cmd" in
     fi
     gn=0
     if [ "${#FAILED[@]}" = 0 ]; then
-      nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
       # Shown as it comes (a run takes minutes) and kept for the verdict.
       { out="$(vm "sudo /usr/local/sbin/vm-verify $SIGNIN_MODE $nonce" | while IFS= read -r l; do printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
       last="$(tail -1 <<<"$out")"
@@ -243,6 +262,93 @@ case "$cmd" in
         [[ "$last" == "vm-verify: FAIL "* ]] || FAILED[-1]="the VM's attack checks gave no verdict (${last:-nothing})"
       fi
     fi
+    # Step 5: box-push run whole as the owner (claude-vm-verify-push.sh) against a test remote in the owner's
+    # home, on branches vm-verify-ops makes in the VM's clone of the first RC_REPOS repo, the big one 100 MB
+    # over PUSH_MAX_MB; the branches removed; then one bundle made and checked (claude-vm-bundle.sh, which
+    # replaces today's bundles with fresh ones).
+    pn=0
+    if [ "${#FAILED[@]}" = 0 ]; then
+      pr="${REPOS[0]}" n8="${nonce:0:8}"
+      if ! [[ "${PUSH_MAX_MB:-}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        check "push: test branches made in the VM" 1 "PUSH_MAX_MB='${PUSH_MAX_MB:-}' in $VMCONF is not 1-99999"
+      elif ! o="$(vm "sudo /usr/local/sbin/vm-verify-ops push-make $pr $n8 $((PUSH_MAX_MB + 100))" 2>&1)" || [[ "$(tail -1 <<<"$o")" != "vm-verify-ops: OK:"* ]]; then
+        MADE="$pr $n8"
+        check "push: test branches made in the VM" 1 "$(tail -1 <<<"$o")"
+      else
+        MADE="$pr $n8"
+        { out="$(asowner "$SRC/claude-vm-verify-push.sh" "$pr" "$n8" 2>&1 | while IFS= read -r l; do printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+        last="$(tail -1 <<<"$out")"
+        if [[ "$last" =~ ^claude-vm-verify-push:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+          pn="${BASH_REMATCH[1]}"
+        else
+          FAILED+=("${last#claude-vm-verify-push: FAIL }")
+          [[ "$last" == "claude-vm-verify-push: FAIL "* ]] || FAILED[-1]="the box-push checks gave no verdict (${last:-nothing})"
+        fi
+      fi
+      if [ -n "$MADE" ]; then
+        o="$(vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" 2>&1)" && [[ "$(tail -1 <<<"$o")" == "vm-verify-ops: OK:"* ]] && MADE="" || true
+        if [ -z "$MADE" ]; then check "push: test branches removed from the VM" 0; else check "push: test branches removed from the VM" 1 "$(tail -1 <<<"$o")"; fi
+      fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      o="$(asowner "$SRC/claude-vm-bundle.sh" 2>&1)" || true
+      [[ "$(tail -1 <<<"$o")" == "claude-vm-bundle: OK:"* ]] && x=0 || x=1
+      check "bundle: every repo bundled and checked" "$x" "$(tail -1 <<<"$o")"
+    fi
+    # Step 6: the mode's units from the setup's files with each folder trusted; started and steady; then a
+    # guest reboot (the VM's own `systemctl reboot`), after which they run again from the same files with
+    # trust intact and both walls hold. Then stopped and disabled again (enable starts them for good).
+    if [ "${#FAILED[@]}" = 0 ]; then
+      if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)"; else on="$(units claude-tmux)"; fi
+      ops_units() { o="$(vm "sudo /usr/local/sbin/vm-verify-ops units $SIGNIN_MODE ${REPOS[*]}" 2>&1)" && [[ "$(tail -1 <<<"$o")" == "vm-verify-ops: OK:"* ]]; }
+      # all_active <tries>: every unit active within <tries> times 5 s.
+      all_active() {
+        local i a
+        for ((i = 0; i < $1; i++)); do
+          a="$(vm "systemctl is-active $on" 2>/dev/null)" && [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && return 0
+          sleep 5
+        done
+        return 1
+      }
+      bootid() { vm "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | head -1; }
+      uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      if ops_units; then check "units: files as installed, folders trusted" 0; else check "units: files as installed, folders trusted" 1 "$(tail -1 <<<"$o")"; fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      STARTED=1
+      x=1
+      if vm "sudo systemctl enable --now --quiet $on" && all_active 24; then
+        sleep 30
+        a="$(vm "systemctl is-active $on" 2>/dev/null)" || a=""
+        r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | paste -sd' ' -)" || r=""
+        [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && [[ "$r" =~ ^0( 0)*$ ]] && [ "$(wc -w <<<"$r")" = "${#REPOS[@]}" ] && x=0
+      fi
+      check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      b0="$(bootid)"
+      x=1 why="its boot id is unknown"
+      if [[ "$b0" =~ $uuid ]]; then
+        vm "sudo systemctl reboot" >/dev/null 2>&1 || true
+        why="it did not come back within 5 min"
+        for _ in {1..60}; do
+          sleep 5
+          b1="$(bootid)" || b1=""
+          if [[ "$b1" =~ $uuid ]] && [ "$b1" != "$b0" ]; then x=0; break; fi
+        done
+      fi
+      check "units: the VM rebooted" "$x" "$why"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      x=1 why="not all active within 2 min"
+      if all_active 24; then ops_units && x=0 || why="$(tail -1 <<<"$o")"; fi
+      check "units: after a guest reboot, active from the same files, folders trusted" "$x" "$why"
+      if [ "$x" = 0 ]; then if wall_check; then check "walls, after a guest reboot" 0; else check "walls, after a guest reboot" 1; fi; fi
+    fi
+    if [ "$STARTED" = 1 ]; then
+      if vm "sudo systemctl disable --now --quiet $ALLUNITS"; then STARTED=0 x=0; else x=1; fi
+      check "units: stopped and disabled again" "$x" "systemctl in the VM failed"
+    fi
     if [ "${#FAILED[@]}" = 0 ]; then
       [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
     fi
@@ -250,7 +356,7 @@ case "$cmd" in
       echo "verify: FAIL ${FAILED[0]}"
       exit 1
     fi
-    n=$((PASSED + gn))
+    n=$((PASSED + gn + pn))
     mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" >"$PASS.new") &&
       mv -f "$PASS.new" "$PASS" || fail "cannot write $PASS"
     echo "verify: PASS ($n of $n)" ;;
@@ -276,6 +382,109 @@ case "$cmd" in
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
+  loadtest)
+    # W40 (plan section 9): the box at rest for 30 s, then the VM's vm-loadtest (1, 2, 4, 8 copies of Saku's
+    # tests and Tora's typecheck at once) while claude-vm-sampler records, each second, the VM's slice on the
+    # box (memory, OOM kills), the box's pressure and how long LOADTEST_URL takes to answer. A number of
+    # copies is fine when its runs all pass, no OOM kill (VM or slice), the VM's memory stays under 85 %,
+    # the page answers every time and its 95th percentile stays under twice its time at rest; QRUN_SLOTS is
+    # the largest fine number with every smaller one fine too. RC_CAPACITY: how many more Claude Code
+    # processes (the largest running now) fit per repo in 85 % of the VM's memory beside that peak, 1-9;
+    # with none running it stays as it is. The result goes to ~/.local/share/claude-vm/loadtest.result,
+    # which sudo claude-vm apply-loadtest puts in the conf.
+    args $# 0 0
+    [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER, without sudo"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [[ "${LOADTEST_URL:-}" =~ ^http://127\.0\.0\.1:[0-9]{1,5}(/[A-Za-z0-9._/-]*)?$ ]] ||
+      fail "LOADTEST_URL='${LOADTEST_URL:-}' in $VMCONF is not http://127.0.0.1:<port>/<path>"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
+    W="$(mktemp -d)"
+    "$SRC/claude-vm-sampler.sh" "$W/host" "$LOADTEST_URL" >/dev/null 2>&1 &
+    SP=$!
+    trap 'kill "$SP" 2>/dev/null || true; rm -rf "$W"' EXIT
+    echo "loadtest: the box at rest for 30 s, then the VM's runs (about 20 min)"
+    i0="$(date +%s)"
+    sleep 30
+    i1="$(date +%s)"
+    : >"$W/phases"
+    { out="$(vm "sudo /usr/local/sbin/vm-loadtest" | while IFS= read -r l; do
+      printf '%s\n' "$l" >&3
+      if [[ "$l" =~ ^vm-loadtest:\ phase\ ([1-8])\ (start|end)$ ]]; then echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} $(date +%s)" >>"$W/phases"; fi
+      printf '%s\n' "$l"
+    done)"; } 3>&1 || true
+    kill "$SP" 2>/dev/null || true
+    wait "$SP" 2>/dev/null || true
+    [ "$(tail -1 <<<"$out")" = "vm-loadtest: OK" ] || fail "the VM's load test did not finish: $(tail -1 <<<"$out")"
+    cm="$(sed -n 's/^vm-loadtest: claude_mb=\([0-9]*\|unknown\)$/\1/p' <<<"$out" | head -1)"
+    # One table row per number of copies, then "CHOSE <n|-> <used MB> <total MB> <why>".
+    v="$(grep '^vm-loadtest: result ' <<<"$out" | awk -v i0="$i0" -v i1="$i1" -v PF="$W/phases" -v HF="$W/host" '
+      function p95(a, n,   i, j, x) { for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j >= 1 && a[j] > x; j--) a[j + 1] = a[j]; a[j + 1] = x }
+        i = int(n * 0.95); if (i < n * 0.95) i++; return a[i] }
+      function kv(k,   i) { for (i = 3; i <= NF; i++) if (index($i, k "=") == 1) return substr($i, length(k) + 2); return "-" }
+      BEGIN { while ((getline l < PF) > 0) { split(l, a, " "); if (a[2] == "start") S[a[1]] = a[3]; else E[a[1]] = a[3] }
+        nh = 0; while ((getline l < HF) > 0) { nh++; H[nh] = l }
+        k = 0; err = 0
+        for (r = 1; r <= nh; r++) { split(H[r], f, " "); if (f[1] < i0 || f[1] > i1) continue; if (f[7] == "200") X[++k] = f[8]; else err++ }
+        if (k < 10 || err) { print "CHOSE - - - the page answered " k " times in 30 s at rest, " err " requests failed (at least 10 answers and no failure needed): no result"; bad = 1; exit }
+        idle = p95(X, k)
+        printf "at rest: %s answered in %.0f ms (95th percentile)\n", "the page", idle * 1000
+        printf "%-6s %-11s %-8s %-8s %-6s %-6s %-14s %-9s %-7s %-14s %-11s %s\n", "copies", "runs failed", "saku s", "tora s", "vm mem", "vm oom", "vm psi m/c/io", "slice MB", "box oom", "box psi m/c/io", "page p95 ms", "fine"
+        chose = "-"; stop = 0 }
+      { n = kv("n"); s = S[n]; e = E[n]; k = 0; err = 0; mx = "-"; o0 = ""; oom = "-"; ou = 0; mu = 0; pm = pc = pi = 0; pu = 0
+        for (r = 1; r <= nh; r++) { split(H[r], f, " ")
+          if (f[1] < s) { o0 = f[3]; continue }
+          if (f[1] > e) continue
+          if (f[7] == "200") X[++k] = f[8]; else err++
+          if (f[2] == "-") mu = 1; else if (mx == "-" || f[2] + 0 > mx) mx = f[2] + 0
+          if (f[3] == "-") ou = 1; else { if (o0 == "") o0 = f[3]; if (oom == "-" || f[3] - o0 > oom) oom = f[3] - o0 }
+          if (f[4] == "-" || f[5] == "-" || f[6] == "-") pu = 1; else { if (f[4] + 0 > pm) pm = f[4] + 0; if (f[5] + 0 > pc) pc = f[5] + 0; if (f[6] + 0 > pi) pi = f[6] + 0 } }
+        if (s == "" || e == "" || o0 == "-") { ou = mu = pu = 1 }
+        if (ou) oom = "-"
+        q = (k ? p95(X, k) : "-")
+        fine = (kv("failed") == "0" && kv("oom") == "0" && kv("mem_pct") != "-" && kv("mem_pct") + 0 < 85 && oom == "0" && k > 0 && !err && q < 2 * idle)
+        printf "%-6s %-11s %-8s %-8s %-6s %-6s %-14s %-9s %-7s %-14s %-11s %s\n", n, kv("runs") " " kv("failed"), kv("saku_s"), kv("tora_s"), kv("mem_pct") "%", kv("oom"),
+          kv("psi_mem") "/" kv("psi_cpu") "/" kv("psi_io"), (mu ? "-" : int(mx / 1048576)), oom, (pu ? "-" : pm "/" pc "/" pi), (k ? sprintf("%.0f", q * 1000) : "-") (err ? " (" err " failed)" : ""), (fine ? "yes" : "no")
+        if (!stop && fine) { chose = n; cu = kv("used_mb"); ct = kv("total_mb") } else stop = 1 }
+      END { if (bad) exit; if (chose == "-") print "CHOSE - - - the runs were not fine even one at a time: no result"; else print "CHOSE " chose " " cu " " ct " ok" }')"
+    sed '$d' <<<"$v"
+    read -r _ qn used total why <<<"$(tail -1 <<<"$v")"
+    [ "$qn" != - ] || fail "${why:-no result}"
+    c="$RC_CAPACITY"
+    if [[ "$cm" =~ ^[1-9][0-9]*$ ]] && [[ "$used" =~ ^[0-9]+$ ]] && [[ "$total" =~ ^[1-9][0-9]*$ ]]; then
+      room=$((total * 85 / 100 - used))
+      c=$((room / cm / ${#REPOS[@]}))
+      [ "$c" -ge 1 ] || { echo "loadtest: WARN: ${room} MB to spare at $qn copies holds no session of ${cm} MB per repo: RC_CAPACITY 1"; c=1; }
+      [ "$c" -le 9 ] || c=9
+      echo "loadtest: sessions per server: ${room} MB to spare at $qn copies, ${cm} MB a session, ${#REPOS[@]} repos"
+    else
+      echo "loadtest: no Claude Code process ran in the VM to measure a session, or its memory is unknown: RC_CAPACITY stays $RC_CAPACITY"
+    fi
+    mkdir -p "${LTRES%/*}"
+    (umask 077 && printf 'time=%s QRUN_SLOTS=%s RC_CAPACITY=%s\n' "$(date +%s)" "$qn" "$c" >"$LTRES.new") && mv -f "$LTRES.new" "$LTRES" || fail "cannot write $LTRES"
+    echo "set QRUN_SLOTS=$qn RC_CAPACITY=$c" ;;
+  apply-loadtest)
+    # The last load test's result (at most a day old) into the conf (the old one kept as .prev), the guest
+    # setup run again by the install (qrun's slots, rc.conf), then the running session units restarted
+    # (their sessions end). A new verify is needed before the next enable (the guest setup changed).
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    [ -f "$LTRES" ] && [ ! -L "$LTRES" ] && [ "$(stat -c %U "$LTRES")" = "$OWNER_USER" ] || fail "no load test result in $LTRES: run claude-vm loadtest first"
+    st="$(head -c 200 "$LTRES")"
+    [[ "$st" =~ ^time=([0-9]{1,12})\ QRUN_SLOTS=([1-9])\ RC_CAPACITY=([1-9])$ ]] || fail "$LTRES is not a load test result: run claude-vm loadtest again"
+    age=$(($(date +%s) - 10#${BASH_REMATCH[1]})) qn="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}"
+    [ "$age" -ge 0 ] && [ "$age" -le 86400 ] || fail "the load test result is ${age} s old, not from the last day: run claude-vm loadtest again"
+    [ "$(grep -c '^QRUN_SLOTS=' "$VMCONF")" = 1 ] && [ "$(grep -c '^RC_CAPACITY=' "$VMCONF")" = 1 ] || fail "$VMCONF needs exactly one QRUN_SLOTS= and one RC_CAPACITY= line"
+    if [ "$QRUN_SLOTS $RC_CAPACITY" != "$qn $c" ]; then
+      sed -e "s/^QRUN_SLOTS=.*/QRUN_SLOTS=$qn/" -e "s/^RC_CAPACITY=.*/RC_CAPACITY=$c/" "$VMCONF" >"$VMCONF.new" && chmod 644 "$VMCONF.new" &&
+        cp -p "$VMCONF" "$VMCONF.prev" && mv -f "$VMCONF.new" "$VMCONF" || fail "cannot write $VMCONF"
+      echo "apply-loadtest: $VMCONF: QRUN_SLOTS $QRUN_SLOTS to $qn, RC_CAPACITY $RC_CAPACITY to $c (the old file: $VMCONF.prev)"
+    fi
+    "$SRC/install.sh" || fail "the install did not finish (above): $VMCONF has the new values; run sudo claude-vm-install again"
+    if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)"; else on="$(units claude-tmux)"; fi
+    a="$(vm "systemctl is-active $on" 2>/dev/null)" || true
+    k="$(grep -cx active <<<"$a")" || true
+    vm "sudo systemctl try-restart $on" || fail "the units did not restart in the VM (above)"
+    echo "qrun slots $qn, capacity $c, $k units restarted" ;;
   wifi-test)
     # The watchdog's restart, run now under systemd (an ssh drop cannot cut it); the result goes to the journal.
     args $# 0 0

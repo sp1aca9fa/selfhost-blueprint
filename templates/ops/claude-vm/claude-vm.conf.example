@@ -28,11 +28,14 @@ SLICE_IO_WEIGHT=25
 SLICE_MEMORY_HIGH=7G
 SLICE_MEMORY_MAX=7500M
 
-# Remote Control (login mode): one server per repo, sessions per server; qrun: heavy checks at once.
+# Remote Control (login mode): one server per repo, sessions per server (1-9); qrun: heavy checks at once (1-9).
 # The load test (`claude-vm loadtest`) prints the values to set.
 RC_REPOS="selfhost-blueprint tora-v2 saku"
 RC_CAPACITY=2
 QRUN_SLOTS=2
+# The load test times this page of an app on the box each second (Tora's login page: its update script
+# checks the same one). Only http://127.0.0.1:<port>/<path>.
+LOADTEST_URL=http://127.0.0.1:3000/login
 
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=

@@ -35,6 +35,7 @@ const CONF = {
   SIGNIN_MODE: 'login', VM_NAME: 'claude-vm', VM_RAM_MB: '6144', VM_VCPUS: '3', VM_DISK_GB: '40',
   VM_DIR: '/var/lib/libvirt/images/claude-vm', VM_NET: 'claude-vm', VM_BRIDGE: 'virbr-claude', VM_SUBNET: '192.168.123',
   VM_MAC: '52:54:00:c1:a7:10', SLICE_CPU_WEIGHT: '25', SLICE_IO_WEIGHT: '25', SLICE_MEMORY_HIGH: '7G', SLICE_MEMORY_MAX: '7500M',
+  RC_CAPACITY: '2', QRUN_SLOTS: '2',
 };
 
 let T, ROOT, FAKE, BIN, ALLOW;

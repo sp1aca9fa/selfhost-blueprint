@@ -206,3 +206,46 @@ join each by its full name.
 
 The owner's real values (host alias, addresses, tailnet name, ports, which apps run, quirks met)
 go in each app's private `ops/notes.md`, never in public docs.
+
+## 10. Claude's VM
+
+A virtual machine on the box where Claude Code sessions work on the repos, started from the phone
+(Remote Control in login mode, or tmux over ssh in token mode). Walls keep it away from the apps,
+the home network and the box itself; it holds its own clones and never the apps' data or `.env`
+files. Its work reaches GitHub only through `box-push`, run by you. The files are in
+`templates/ops/claude-vm/`; each script's header (or `--help`) says what it does and refuses.
+
+- **Conf.** `/etc/selfhost-box/claude-vm.conf`, from `claude-vm.conf.example` (the sign-in mode,
+  the repos, the VM's size and caps, `RC_CAPACITY`, `QRUN_SLOTS`, the push limits, `LOADTEST_URL`).
+  Every value is checked against its pattern; a bad one stops the script.
+- **Install, stage 1.** `sudo install.sh --dry-run`, then `sudo install.sh`: packages, walls, the
+  VM and its first boot, the guest setup, the host's timers. No session unit is enabled. It prints
+  one deploy key per private repo to add on GitHub (read-only). Then `claude-vm setup-repos`, and
+  the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
+- **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
+  the walls three ways and their repair; attack sessions in the VM (planted settings, denied
+  writes and reads); `box-push` whole against a test remote in your home (one commit pushed; a
+  rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
+  the mode's units started, then a guest reboot, after which they run again with folder trust
+  intact. It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`.
+  The wall drill sends one "wall reloaded" alert by design.
+- **Enable.** `sudo claude-vm enable`, within an hour of a pass, starts the mode's units for good.
+  `claude-vm status` shows the sign-in and each unit.
+- **box-push.** `box-push <repo> <branch> [<target>]` as yourself: it shows the commits and pushes
+  after you type yes. A rewrite of GitHub's branch, a trust path (workflows, settings, hooks,
+  dependency files) or a branch over `PUSH_MAX_MB` is refused: merge those at the PC. A daily
+  bundle of every branch (`claude-vm-bundle`, 02:30) keeps work not pushed yet.
+- **The check queue.** In the VM, sessions run tests, typecheck and builds through `qrun`, which
+  lets `QRUN_SLOTS` run at once. `claude-vm loadtest` (about 20 min, as yourself) runs 1, 2, 4 and
+  8 copies of Saku's tests and Tora's typecheck while timing Tora's page on the box, and prints a
+  table and `set QRUN_SLOTS=<n> RC_CAPACITY=<c>`; `sudo claude-vm apply-loadtest` puts them in the
+  conf and restarts the running units (their sessions end). Run verify again before the next
+  enable.
+- **Checks and alerts.** `claude-vm-check` (every minute) reloads a wall that is not as installed
+  (and alerts), restarts the VM once a day after an out-of-memory kill, and alerts on: the VM down
+  (once a day, a deliberate shutdown included), a sign-in or token gone, units restarting, bundles
+  over 36 h old, the router's address unknown for an hour. `wifi-watchdog` restarts Wi-Fi after
+  7 min without the router and reboots the box after 17 min (`sudo claude-vm wifi-test` tries
+  it). `backups-check` (12:30) alerts on the apps' backups.
+- **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
+  reverse; it keeps the conf, the VM's disk, the bundles and the state, and prints what it kept.

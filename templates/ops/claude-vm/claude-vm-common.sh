@@ -30,7 +30,8 @@ load_vm_conf() {
     "VM_BRIDGE:^virbr-[a-z0-9]{1,9}$" "VM_SUBNET:^$octet\.$octet\.$octet$" "VM_MAC:^52:54:00(:[0-9a-f]{2}){3}$"
     "VM_RAM_MB:^[1-9][0-9]{3,5}$" "VM_VCPUS:^[1-9]$" "VM_DISK_GB:^[1-9][0-9]{1,3}$" "VM_DIR:^/[A-Za-z0-9._/-]+$"
     "SLICE_CPU_WEIGHT:^[1-9][0-9]{0,3}$" "SLICE_IO_WEIGHT:^[1-9][0-9]{0,3}$"
-    "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$")
+    "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$"
+    "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$")
   for v in "${pats[@]}"; do
     k="${v%%:*}"
     [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
 # this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
-# host's conf; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
+# host's conf; QRUN_SLOTS, qrun's slots; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
 # Steps, each looking first: checks on claude; tools as claude (nvm Node, Claude Code), root copies of node
 # and pnpm; bwrap probe; root files (hooks, CLAUDE.md, units never enabled here, repos.conf, commands);
 # claude's home files root-owned; public clones; deploy keys and submodule addresses; trust; the settings.
@@ -19,13 +19,14 @@ SHA=""
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" FETCH_PUBKEY=""
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY=""
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
 [[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
+[[ "$QRUN_SLOTS" =~ ^[1-9]$ ]] || fail "setup.env: QRUN_SLOTS '$QRUN_SLOTS' is not 1-9"
 read -ra RCR <<<"$RC_REPOS"
 [ "${#RCR[@]}" -gt 0 ] || fail "setup.env: RC_REPOS is empty"
 [[ "$FETCH_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: FETCH_PUBKEY is not an ssh-ed25519 key"
@@ -38,7 +39,7 @@ grep -q "is not allowed to run sudo" <<<"$s" || fail "sudo -l -U claude does not
 for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] || fail "$CH/$x exists: no git credential may be in the VM"; done
 [ -z "$(gitc config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
 
-install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$(dirname "$STAMP")"
+install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$R/usr/local/bin" "$(dirname "$STAMP")"
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
 read_repos
 for r in "${RCR[@]}"; do
@@ -120,12 +121,23 @@ c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-tmux.tmpfiles" "$R/etc/tmpfiles.d/cl
 [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf
 CHANGED=$((c0 | CHANGED))
 [ "$U" = 0 ] || systemctl daemon-reload
+# qrun (plan section 9): the slot count, and one lock file per slot, made now and at each boot (tmpfiles.d).
+t="$(mktemp)"
+printf 'QRUN_SLOTS=%s\n' "$QRUN_SLOTS" >"$t"
+put "$t" "$ETC/qrun.conf" 644
+{ echo "d /run/qrun 0755 root root -"; for ((i = 1; i <= QRUN_SLOTS; i++)); do echo "f /run/qrun/slot.$i 0644 root root -"; done; } >"$t"
+c0="$CHANGED"; CHANGED=0; put "$t" "$R/etc/tmpfiles.d/claude-qrun.conf" 644
+[ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf
+CHANGED=$((c0 | CHANGED))
+rm -f "$t"
+[ "$(readlink "$R/usr/local/bin/qrun" 2>/dev/null)" = "$GLIB/qrun.sh" ] || { CHANGED=1; ln -sfn "$GLIB/qrun.sh" "$R/usr/local/bin/qrun"; }
 # The host's fetch key (box-push, bundles): as vmfetch it runs vm-git-serve and nothing else (plan section 8).
 t="$(mktemp)"
 printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"$t"
 put "$t" "$R/etc/ssh/authorized_keys/vmfetch" 644
 rm -f "$t"
-for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify; do
+for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify \
+  vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
 done
 

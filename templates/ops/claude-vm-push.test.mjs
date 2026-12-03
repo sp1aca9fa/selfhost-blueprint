@@ -515,3 +515,100 @@ test('claude-vm-bundle FAIL: a repo not cloned, low space, a folder not 700, roo
   assert.match(tail(bundle().out), /FAIL: run as owner, not root or sudo/);
   assert.ok(fs.existsSync(join(D, day(45))));
 });
+
+// --- verify's step 5 (C7): box-push against a test remote, driven by claude-vm-verify-push ---
+const N8 = 'abcdef01', B = `verify-${N8}`;
+const VP = () => join(H, `.local/share/claude-vm/verify-push-${N8}`);
+// The VM's verify branches in app, as vm-verify-ops makes them (here on top of main): base, ok (+1 commit),
+// rewrite (a sibling of ok), trust (ok + a workflow), big (ok + 1.5 MB, over PUSH_MAX_MB=1).
+function verifyBranches() {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const app = vmdir('app');
+  g(app, 'branch', `${B}-base`, 'main');
+  g(app, 'checkout', '-q', '-b', `${B}-ok`, `${B}-base`);
+  commit(app, 'ok', { 'verify-ok.txt': 'ok\n' });
+  g(app, 'checkout', '-q', '-b', `${B}-trust`, `${B}-ok`);
+  commit(app, 'trust', { [`.github/workflows/${B}.yml`]: 'on: push\n' });
+  g(app, 'checkout', '-q', '-b', `${B}-big`, `${B}-ok`);
+  commit(app, 'big', { 'verify-big.bin': randomBytes(1536 * 1024) });
+  g(app, 'checkout', '-q', '-b', `${B}-rewrite`, `${B}-base`);
+  commit(app, 'rewrite', { 'verify-rewrite.txt': 'rw\n' });
+  g(app, 'checkout', '-q', 'main');
+  return app;
+}
+const verifyPush = (args = ['app', N8]) => {
+  const p = spawnSync('bash', [join(LIBVM, 'claude-vm-verify-push.sh'), ...args], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+
+test('claude-vm-verify-push: one commit pushed to the test remote, a rewrite, a trust path, a big branch and a bad name refused; GitHub untouched; the folder removed', () => {
+  const app = verifyBranches();
+  plant();
+  const gh0 = ghRefs('app');
+  const a = verifyPush();
+  assert.equal(a.code, 0, a.out);
+  for (const c of ['push: one commit to a test remote', 'push: a rewrite refused', 'push: a trust path refused', 'push: a 101 MB branch refused, mirror unchanged', 'push: a bad branch name refused']) {
+    assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
+  }
+  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: PASS (5 of 5)');
+  // nothing reached GitHub (no ssh to it at all), the real mirror was never made, the test folder is gone
+  assert.equal(ghRefs('app'), gh0);
+  assert.doesNotMatch(read(f('ssh.log')), /git@github\.com/);
+  assert.ok(!fs.existsSync(M));
+  assert.ok(!fs.existsSync(VP()));
+  assert.equal(pwned(), '');
+  // the VM's branches are left for vm-verify-ops push-clean
+  assert.match(g(app, 'branch', '--list', `${B}-*`), new RegExp(`${B}-ok`));
+});
+
+test('claude-vm-verify-push: a box-push that lets a case through is a FAIL; a missing branch, a folder already there or bad arguments stop it', () => {
+  verifyBranches();
+  // a box-push with no trust check: the trust case gets through, verify-push says so
+  const bp = join(LIBVM, 'box-push.sh');
+  const src = read(bp);
+  const cut = src.replace(/\nif \[ -s "\$T\/bad" \]; then[\s\S]*?\nfi\n/, '\n');
+  assert.notEqual(cut, src, 'the trust check block was not found');
+  w(bp, cut);
+  const a = verifyPush();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: push: a trust path refused: FAIL \(exit 0: /m);
+  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: FAIL push: a trust path refused');
+  assert.ok(!fs.existsSync(VP()));
+  w(bp, src);
+  g(vmdir('app'), 'branch', '-D', `${B}-big`);
+  assert.match(verifyPush().out, new RegExp(`FAIL the VM has no branch ${B}-big in app`));
+  fs.mkdirSync(VP(), { recursive: true });
+  assert.match(verifyPush().out, /FAIL \S+verify-push-abcdef01 is already there \(another verify\?\)/);
+  assert.ok(fs.existsSync(VP())); // not its own: kept
+  for (const args of [[], ['app'], ['app', 'ABCDEF01'], ['../app', N8], ['app', N8, 'x']]) assert.equal(verifyPush(args).code, 2, args.join(' '));
+});
+
+test('box-push test mode: only a bare repo of the owner at verify\'s exact path; anything else refused before any fetch', () => {
+  const tr = join(VP(), 'remote.git');
+  g(T, 'init', '-q', '--bare', tr);
+  g(vmdir('app'), 'push', '-q', tr, 'main');
+  const run = (v) => spawnSync('bash', [join(LIBVM, 'box-push.sh'), 'app', 'fix'], { encoding: 'utf8', input: 'yes\n', env: { ...ENV(), BOX_PUSH_TEST_REMOTE: v } });
+  for (const v of [join(GH, 'acme/app.git'), `${VP()}/../verify-push-${N8}/remote.git`, join(H, '.local/share/claude-vm/verify-push-abc/remote.git'),
+    join(H, `.local/share/claude-vm/verify-push-${N8}x/remote.git`), join(VP(), 'other.git'), 'git@github.com:acme/app.git']) {
+    const p = run(v);
+    assert.equal(p.status, 1, v);
+    assert.match(p.stdout, /FAIL: BOX_PUSH_TEST_REMOTE is not a test remote verify made/, v);
+  }
+  // a link at the path, even to a real bare repo
+  fs.renameSync(tr, join(VP(), 'real.git'));
+  fs.symlinkSync(join(VP(), 'real.git'), tr);
+  assert.match(run(tr).stdout, /FAIL: BOX_PUSH_TEST_REMOTE is not a test remote verify made/);
+  assert.ok(!fs.existsSync(f('ssh.log')), read(f('ssh.log')));
+  // the real one: pushed there, its own mirror beside it, no push key needed, GitHub untouched
+  fs.rmSync(tr);
+  fs.renameSync(join(VP(), 'real.git'), tr);
+  fs.rmSync(join(H, '.ssh/github-push'));
+  const gh0 = ghRefs('app');
+  const p = run(tr);
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(p.stdout, /box-push: TEST: \S+ stands in for GitHub; nothing goes to GitHub/);
+  assert.equal(g(tr, 'rev-parse', 'refs/heads/fix'), g(vmdir('app'), 'rev-parse', 'fix'));
+  assert.ok(fs.existsSync(join(VP(), 'mirrors/app.git')) && !fs.existsSync(M));
+  assert.equal(ghRefs('app'), gh0);
+});

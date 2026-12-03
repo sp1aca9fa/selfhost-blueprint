@@ -7,6 +7,9 @@
 #   twice the size); the branch fetched under ulimit -f with every object checked, its size checked again;
 #   a fast-forward of GitHub's <target>; no commit touches a trust path (no override: merge those at the
 #   PC); the commits shown; "yes" typed; pushed without --force.
+# BOX_PUSH_TEST_REMOTE (only `claude-vm verify`, plan section 12 step 5): a bare repo the verify driver made,
+# exactly <home>/.local/share/claude-vm/verify-push-<8 hex>/remote.git and yours, stands in for GitHub (no
+# key; its own mirror beside it); every other step and refusal is the same.
 set -euo pipefail
 export LC_ALL=C
 NAME=box-push
@@ -48,12 +51,20 @@ owner_ctx
 [[ "${PUSH_KEY:-}" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$PUSH_KEY" != *..* ]] && [ "${PUSH_KEY:0:1}" != / ] ||
   fail "PUSH_KEY='${PUSH_KEY:-}' in $VMCONF is not a path in your home (see box-push --help)"
 KEY="$H/$PUSH_KEY"
-[ -r "$KEY" ] || fail "no push key at $KEY (see box-push --help)"
 read_host_repos
 SLUG="$(slug_of "$REPO")" || fail "'$REPO' is not in $HREPOS"
-GHURL="git@github.com:$SLUG.git"
-
-MD="$H/.local/share/claude-vm/mirrors" M="$H/.local/share/claude-vm/mirrors/$REPO.git"
+GHURL="git@github.com:$SLUG.git" GHX=() MD="$H/.local/share/claude-vm/mirrors"
+TR="${BOX_PUSH_TEST_REMOTE:-}"
+if [ -n "$TR" ]; then
+  t="${TR#"$H/.local/share/claude-vm/verify-push-"}"
+  [[ "${t%/remote.git}" =~ ^[0-9a-f]{8}$ ]] && [ "$TR" = "$H/.local/share/claude-vm/verify-push-${t%/remote.git}/remote.git" ] &&
+    [ -d "$TR" ] && [ ! -L "$TR" ] && [ -O "$TR" ] || fail "BOX_PUSH_TEST_REMOTE is not a test remote verify made"
+  GHURL="$TR" GHX=(-c protocol.file.allow=always) MD="${TR%/remote.git}/mirrors"
+  echo "$NAME: TEST: $TR stands in for GitHub; nothing goes to GitHub"
+else
+  [ -r "$KEY" ] || fail "no push key at $KEY (see box-push --help)"
+fi
+M="$MD/$REPO.git"
 mkdir -p "$MD"
 chmod 700 "$MD"
 exec 9>"$MD/$REPO.lock"
@@ -69,7 +80,7 @@ cleanup() {
   rm -rf "$T"
 }
 trap cleanup EXIT
-gh() { hgit "$GHSSH" "$@"; }
+gh() { hgit "$GHSSH" "${GHX[@]}" "$@"; }
 mg() { hgit "$VMSSH" -C "$M" "$@"; }
 
 # The mirror: the host writes its whole config each run; nothing a fetch brings in is read as config.

@@ -327,7 +327,7 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   assert.equal(fs.statSync(join(d, 'guest-setup.sh')).mode & 0o777, 0o755);
   const fpub = read(r('home/owner/.ssh/claude-vm-fetch.pub')).split(' ').slice(0, 2).join(' ');
   assert.match(fpub, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/);
-  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nFETCH_PUBKEY="${fpub}"\n`);
+  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${fpub}"\n`);
   assert.equal(read(join(d, 'vm-git-serve.sh')), read(join(VM, 'guest/vm-git-serve.sh')));
   const stamp = read(f('setup-sha')).trim();
   assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
@@ -800,7 +800,25 @@ case "$c" in
   *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
   *vm-wall-check*) case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
   *"/usr/local/sbin/vm-verify "*) cat "$FAKE/vm-verify-out"; exit "$(cat "$FAKE/vm-verify-rc" 2>/dev/null || echo 0)" ;;
+  # verify's steps 5 and 6 (C7): $FAKE/<op>-fail makes that op fail; after the reboot $FAKE/units-fail-rebooted does
+  *"/usr/local/sbin/vm-verify-ops push-make "*) [ ! -f "$FAKE/push-make-fail" ] || { echo "vm-verify-ops: FAIL: x has 10 MB free"; exit 1; }; echo "vm-verify-ops: OK: 5 branches" ;;
+  *"/usr/local/sbin/vm-verify-ops push-clean "*) [ ! -f "$FAKE/push-clean-fail" ] || { echo "vm-verify-ops: FAIL: cannot remove"; exit 1; }; echo "vm-verify-ops: OK: 5 verify branches removed" ;;
+  *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
+    { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
+  "systemctl is-active "*) for u in \${c#systemctl is-active }; do [ -f "$FAKE/inactive" ] && echo inactive || echo active; done ;;
+  "systemctl show -p NRestarts --value "*) for u in \${c#systemctl show -p NRestarts --value }; do cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
+  "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
+  "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
+  "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
   *) [ ! -f "$FAKE/ssh-fail" ] ;;
+esac`;
+// verify's step 5 as the owner: the box-push checks and the bundle answer from $FAKE (each has its own tests).
+const RUNUSER = `echo "runuser $*" >>"$FAKE/log"
+[ "$1 $2 $3 $4 $5" = "-u owner -- /usr/bin/env -i" ] || exit 99
+case "$*" in
+  *claude-vm-verify-push.sh*) cat "$FAKE/verify-push-out" ;;
+  *claude-vm-bundle.sh) cat "$FAKE/bundle-out" ;;
+  *) exit 98 ;;
 esac`;
 const TS = `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") printf '{\\n  "Self": {\\n    "DNSName": "box.tail1234.ts.net.",\\n    "OS": "linux"\\n  }\\n}\\n' ;;
   "serve status --json") printf '{ "Web": { "x": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3100" } } } } }\\n' ;; esac`;
@@ -811,6 +829,9 @@ function verifyReady() {
   installed();
   exe(join(BIN, 'ssh'), VMSSH);
   exe(join(BIN, 'tailscale'), TS);
+  exe(join(BIN, 'runuser'), RUNUSER);
+  w(f('verify-push-out'), 'verify: push: one commit to a test remote: ok\nclaude-vm-verify-push: PASS (5 of 5)\n');
+  w(f('bundle-out'), 'claude-vm-bundle: OK: 3 repos bundled and checked\n');
   w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
   w(f('vm-verify-out'), 'verify: settings current: ok\nvm-verify: PASS (17 of 17)\n');
   // claude-vm-check's part in the drill, as it does it: not while verify's pause file is there; a host
@@ -827,8 +848,11 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (22 of 22)');
-  for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check']) {
+  assert.equal(tail(a.out), 'verify: PASS (35 of 35)');
+  for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
+    'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
+    'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", 'units: the VM rebooted',
+    'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
@@ -837,7 +861,16 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo nft delete table inet claude_guest_wall$/, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft && sudo nft list table inet claude_guest_wall >\/dev\/null$/,
     /^nft delete table inet claude_vm_wall$/, /^ssh .*vm-wall-check .* 3100 --private-only$/, /^nft -f -$/, /^systemctl restart libvirtd$/,
-    /^nft delete table inet claude_vm_wall$/, /^check reload$/, /^nft -f -$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify login [0-9a-f]{32}$/];
+    /^nft delete table inet claude_vm_wall$/, /^check reload$/, /^nft -f -$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify login [0-9a-f]{32}$/,
+    // step 5: branches in the first repo's clone, 100 MB over PUSH_MAX_MB; box-push as the owner; removed; a bundle
+    /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-make selfhost-blueprint [0-9a-f]{8} 300$/,
+    /^runuser -u owner -- \/usr\/bin\/env -i PATH=\S+ HOME=\/home\/owner LANG=C\.UTF-8 BOX_ROOT=\S+ TZ=UTC TMPDIR=\S+ \S+\/claude-vm-verify-push\.sh selfhost-blueprint [0-9a-f]{8}$/,
+    /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-clean selfhost-blueprint [0-9a-f]{8}$/, /^runuser .*\/claude-vm-bundle\.sh$/,
+    // step 6: the units checked, started, steady; a guest reboot; checked again with the walls; stopped
+    /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
+    new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
+    /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
+    /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/];
   let last = -1;
   for (const re of steps) {
     const i = L.findIndex((l, k) => k > last && re.test(l));
@@ -845,7 +878,11 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     last = i;
   }
   assert.ok(at(/^virsh .*destroy/) < 0);
-  assert.ok(!L.some((l) => /systemctl.* enable /.test(l)));
+  // the nonce's first 8 hex name the branches made and removed
+  const n8 = L.find((l) => /\/vm-verify login /.test(l)).slice(-32, -24);
+  assert.ok(L.some((l) => l.endsWith(`push-clean selfhost-blueprint ${n8}`)), n8);
+  // after the units started nothing but the disable enables or starts them
+  assert.ok(last === L.length - 1 || !L.slice(last + 1).some((l) => /systemctl .*(enable|start)/.test(l)));
   assert.match(read(PASSF()), /^time=\d+ mode=login print=[0-9a-f]{64} repos=selfhost-blueprint,tora-v2,saku\n$/);
   assert.equal(fs.statSync(PASSF()).mode & 0o777, 0o600);
   fs.rmSync(f('log'));
@@ -859,7 +896,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   // token mode: its own verify, then the tmux units only
   setMode('token');
   assert.match(cli(['enable'], root).out, /verify passed in login mode; \S+ has SIGNIN_MODE=token/);
-  assert.equal(cli(['verify'], root).code, 0);
+  { const v = cli(["verify"], root); assert.equal(v.code, 0, v.out); }
   assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify token [0-9a-f]{32}$/.test(l)));
   assert.match(read(PASSF()), / mode=token /);
   assert.equal(cli(['enable'], root).code, 0);
@@ -940,4 +977,197 @@ test('claude-vm enable: refuses a stamp over an hour old, from the future, of ot
   w(PASSF(), good);
   w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
   assert.equal(cli(['enable'], root).code, 0);
+});
+
+test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the test branches removed; started units stopped again', () => {
+  // [arrange, first failure, the units were started]
+  const cases = [
+    [() => w(f('push-make-fail')), 'push: test branches made in the VM', false],
+    [() => w(f('verify-push-out'), 'verify: push: a rewrite refused: FAIL (exit 0: box-push: OK)\nclaude-vm-verify-push: FAIL push: a rewrite refused\n'), 'push: a rewrite refused', false],
+    [() => w(f('verify-push-out'), ''), 'the box-push checks gave no verdict (nothing)', false],
+    [() => w(f('verify-push-out'), 'claude-vm-verify-push: PASS (0 of 0)\n'), 'the box-push checks gave no verdict (claude-vm-verify-push: PASS (0 of 0))', false],
+    [() => w(f('push-clean-fail')), 'push: test branches removed from the VM', false],
+    [() => w(f('bundle-out'), 'claude-vm-bundle: FAIL: saku: bundle verify failed\n'), 'bundle: every repo bundled and checked', false],
+    [() => w(f('units-fail')), 'units: files as installed, folders trusted', false],
+    [() => w(f('inactive')), "units: login mode's 3 units active, no restart in 30 s", true],
+    [() => w(f('nrestarts'), '1\n'), "units: login mode's 3 units active, no restart in 30 s", true],
+    [() => w(f('no-reboot')), 'units: the VM rebooted', true],
+    [() => w(f('units-fail-rebooted')), 'units: after a guest reboot, active from the same files, folders trusted', true],
+  ];
+  for (const [arrange, first, started] of cases) {
+    fresh();
+    verifyReady();
+    arrange();
+    const a = cli(['verify'], root);
+    assert.equal(a.code, 1, a.out);
+    // the verdict; a branch clean that failed is tried once more on the way out, and says so after it
+    assert.equal(a.out.match(/^verify: FAIL .*$/gm).at(-1), `verify: FAIL ${first}`, a.out);
+    if (first.startsWith('push: test branches removed')) assert.match(tail(a.out), /^verify: the test branches verify-[0-9a-f]{8} may be left in the VM$/);
+    else assert.equal(tail(a.out), `verify: FAIL ${first}`, a.out);
+    assert.ok(!fs.existsSync(PASSF()), first);
+    const L = log();
+    // branches made are removed whatever failed after (the clean is tried even when push-make failed half way)
+    assert.equal(L.some((l) => / push-clean selfhost-blueprint [0-9a-f]{8}$/.test(l)), true, first);
+    assert.equal(L.some((l) => / sudo systemctl enable --now /.test(l)), started, first);
+    if (started) assert.match(L.filter((l) => l.startsWith('ssh ')).at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/, first);
+    assert.ok(!L.some((l) => /virsh .*destroy/.test(l)), first);
+  }
+});
+
+// --- claude-vm loadtest and apply-loadtest (C7) ---
+const LTRES = () => r('home/owner/.local/share/claude-vm/loadtest.result');
+const RSLEEP = which('sleep');
+// The VM's vm-loadtest as the host sees it: phases ($FAKE/phases, default 1 2 4) with real gaps so the host's
+// samples fall in them; $FAKE/slow-at <n>: the page slows from phase n on; $FAKE/oom-at <n>: the slice's
+// oom_kill rises in phase n; the result lines from $FAKE/results.
+const VMLOADTEST = `echo "vm-loadtest: claude_mb=$(cat "$FAKE/claude-mb" 2>/dev/null || echo 300)"
+for n in $(cat "$FAKE/phases" 2>/dev/null || echo 1 2 4); do
+  ${RSLEEP} 1.3
+  [ "$n" != "$(cat "$FAKE/slow-at" 2>/dev/null)" ] || echo 0.5 >"$FAKE/page-time"
+  echo "vm-loadtest: phase $n start"
+  [ "$n" != "$(cat "$FAKE/oom-at" 2>/dev/null)" ] || echo "oom 0
+oom_kill 1" >"$BOX_ROOT/sys/fs/cgroup/machine.slice/memory.events"
+  ${RSLEEP} 1.3
+  echo "vm-loadtest: phase $n end"
+done
+cat "$FAKE/results"
+cat "$FAKE/lt-last" 2>/dev/null || echo "vm-loadtest: OK"`;
+const RES = (n, mem = 16, failed = 0) => `vm-loadtest: result n=${n} runs=${2 * n} failed=${failed} saku_s=10.0 tora_s=20.0 used_mb=${Math.round(mem * 60)} total_mb=6000 mem_pct=${mem} oom=0 psi_mem=0 psi_cpu=1 psi_io=0\n`;
+function loadReady() {
+  installed();
+  exe(join(BIN, 'ssh'), VMSSH);
+  exe(f('vm-loadtest'), VMLOADTEST);
+  // the sampler's second is 50 ms here; the 30 s at rest are 2.5 s
+  exe(join(BIN, 'sleep'), `case "$1" in 30) exec ${RSLEEP} 2.5 ;; 1) exec ${RSLEEP} 0.05 ;; esac`);
+  exe(join(BIN, 'curl'), 'echo "$(cat "$FAKE/page-code" 2>/dev/null || echo 200) $(cat "$FAKE/page-time" 2>/dev/null || echo 0.010)"');
+  w(r('sys/fs/cgroup/machine.slice/memory.current'), '3221225472\n');
+  w(r('sys/fs/cgroup/machine.slice/memory.events'), 'oom 0\noom_kill 0\n');
+  for (const x of ['memory', 'cpu', 'io']) w(r(`proc/pressure/${x}`), 'some avg10=0.20 avg60=0.00 avg300=0.00 total=1\n');
+  w(f('results'), RES(1) + RES(2) + RES(4, 90));
+}
+
+test('claude-vm loadtest: the largest number of copies fine with every smaller one; sessions per server from the room left; the result kept for apply', () => {
+  loadReady();
+  const a = cli(['loadtest']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^at rest: the page answered in 10 ms \(95th percentile\)$/m);
+  assert.match(a.out, /^1 +2 0 +10\.0 +20\.0 +16% +0 +0\/1\/0 +3072 +0 +0\.2\/0\.2\/0\.2 +10 +yes$/m);
+  assert.match(a.out, /^2 +4 0 .* yes$/m);
+  assert.match(a.out, /^4 +8 0 .* 90% .* no$/m);
+  // 85 % of 6000 MB less the 960 MB used at 2 copies, over 300 MB a session and 3 repos: 4
+  assert.match(a.out, /^loadtest: sessions per server: 4140 MB to spare at 2 copies, 300 MB a session, 3 repos$/m);
+  assert.equal(tail(a.out), 'set QRUN_SLOTS=2 RC_CAPACITY=4');
+  assert.match(read(LTRES()), /^time=\d+ QRUN_SLOTS=2 RC_CAPACITY=4\n$/);
+  assert.equal(fs.statSync(LTRES()).mode & 0o777, 0o600);
+  assert.ok(sshLog().some((l) => l.endsWith(' sudo /usr/local/sbin/vm-loadtest')));
+  assert.deepEqual(fs.readdirSync(T).filter((n) => n.startsWith('tmp.')), []); // its work folder removed
+});
+
+test('claude-vm loadtest: a slower page, a slice OOM kill or a failed run is not fine; no session measured keeps RC_CAPACITY; no result is no file', () => {
+  const cases = [
+    // the page over twice its time at rest from 2 copies on; no claude process: RC_CAPACITY stays 2
+    [() => { w(f('slow-at'), '2'); w(f('phases'), '1 2'); w(f('results'), RES(1) + RES(2)); w(f('claude-mb'), 'unknown'); }, 0, 'set QRUN_SLOTS=1 RC_CAPACITY=2',
+      /RC_CAPACITY stays 2/],
+    // the box's slice had an OOM kill at 1 copy: no result
+    [() => { w(f('oom-at'), '1'); w(f('phases'), '1'); w(f('results'), RES(1)); }, 1, 'claude-vm: FAIL: the runs were not fine even one at a time: no result', /^1 .* 1 +\S+ +\S+ +no$/m],
+    [() => { w(f('phases'), '1'); w(f('results'), RES(1, 16, 1)); }, 1, 'claude-vm: FAIL: the runs were not fine even one at a time: no result', /^1 +2 1 /m],
+    // the page did not answer at rest
+    [() => { w(f('page-code'), '000'); w(f('phases'), '1'); w(f('results'), RES(1)); }, 1, null, /^claude-vm: FAIL: the page answered 0 times in 30 s at rest, [1-9]\d* requests failed \(at least 10 answers and no failure needed\): no result$/m],
+    [() => { w(f('phases'), '1'); w(f('results'), RES(1)); w(f('lt-last'), 'vm-loadtest: FAIL: saku is not cloned in the VM (claude-vm setup-repos)\n'); }, 1,
+      "claude-vm: FAIL: the VM's load test did not finish: vm-loadtest: FAIL: saku is not cloned in the VM (claude-vm setup-repos)", null],
+  ];
+  for (const [arrange, code, last, re] of cases) {
+    fresh();
+    loadReady();
+    arrange();
+    const a = cli(['loadtest']);
+    assert.equal(a.code, code, a.out);
+    if (last) assert.equal(tail(a.out), last, a.out);
+    if (re) assert.match(a.out, re);
+    assert.equal(fs.existsSync(LTRES()), code === 0, a.out);
+  }
+  // refusals before anything runs
+  fresh();
+  loadReady();
+  fs.rmSync(f('log'));
+  assert.match(cli(['loadtest'], root).out, /run as owner, without sudo/);
+  const c = r('etc/selfhost-box/claude-vm.conf');
+  w(c, read(c).replace(/^LOADTEST_URL=.*$/m, 'LOADTEST_URL=http://example.com/'));
+  assert.match(cli(['loadtest']).out, /LOADTEST_URL='http:\/\/example\.com\/' in \S+ is not http:\/\/127\.0\.0\.1:<port>\/<path>/);
+  assert.ok(!sshLog().length);
+});
+
+test('claude-vm apply-loadtest: a result from the last day into the conf (the old kept), the install run again, the running units restarted', () => {
+  installed();
+  exe(join(BIN, 'stat'), `[ "$1 $2" = "-c %U" ] && { cat "$FAKE/owner" 2>/dev/null || echo owner; exit; }; exec ${which('stat')} "$@"`);
+  const conf = r('etc/selfhost-box/claude-vm.conf'), old = read(conf);
+  const now = () => Math.floor(Date.now() / 1000);
+  w(LTRES(), `time=${now()} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
+  w(f('ssh-out'), 'active\nactive\ninactive\n');
+  fs.rmSync(f('log'));
+  const a = cli(['apply-loadtest'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /QRUN_SLOTS 2 to 3, RC_CAPACITY 2 to 4 \(the old file: \S+claude-vm\.conf\.prev\)/);
+  assert.equal(tail(a.out), 'qrun slots 3, capacity 4, 2 units restarted');
+  assert.equal(read(conf), old.replace('QRUN_SLOTS=2', 'QRUN_SLOTS=3').replace('RC_CAPACITY=2', 'RC_CAPACITY=4'));
+  assert.equal(read(`${conf}.prev`), old);
+  assert.equal(fs.statSync(conf).mode & 0o777, 0o644);
+  const env = read(join(guestTar(), 'setup.env'));
+  assert.match(env, /^QRUN_SLOTS=3$/m);
+  assert.match(env, /^RC_CAPACITY=4$/m);
+  assert.match(sshLog().at(-1), / sudo systemctl try-restart claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service$/);
+  // the same values again: the conf and its .prev untouched, the install still run
+  fs.rmSync(`${conf}.prev`);
+  assert.equal(cli(['apply-loadtest'], root).code, 0);
+  assert.ok(!fs.existsSync(`${conf}.prev`));
+  // refusals: nothing written, nothing restarted
+  const cases = [
+    [() => w(LTRES(), `time=${now() - 90000} QRUN_SLOTS=1 RC_CAPACITY=1\n`), /is \d+ s old, not from the last day/],
+    [() => w(LTRES(), `time=${now() + 600} QRUN_SLOTS=1 RC_CAPACITY=1\n`), /is -\d+ s old/],
+    [() => w(LTRES(), `time=${now()} QRUN_SLOTS=10 RC_CAPACITY=1\n`), /is not a load test result/],
+    [() => w(f('owner'), 'mallory\n'), /no load test result in/],
+    [() => { fs.rmSync(LTRES()); fs.symlinkSync(f('x'), LTRES()); w(f('x'), `time=${now()} QRUN_SLOTS=1 RC_CAPACITY=1\n`); }, /no load test result in/],
+    [() => w(conf, `${read(conf)}QRUN_SLOTS=1\n`), /needs exactly one QRUN_SLOTS= and one RC_CAPACITY= line/],
+  ];
+  for (const [arrange, re] of cases) {
+    w(conf, old);
+    fs.rmSync(f('owner'), { force: true });
+    fs.rmSync(LTRES(), { force: true });
+    w(LTRES(), `time=${now()} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
+    arrange();
+    const before = read(conf);
+    fs.rmSync(f('log'), { force: true });
+    const b = cli(['apply-loadtest'], root);
+    assert.equal(b.code, 1, b.out);
+    assert.match(b.out, re);
+    assert.equal(read(conf), before);
+    assert.ok(!sshLog().length, String(re));
+  }
+  assert.match(cli(['apply-loadtest']).out, /run with sudo/);
+});
+
+test('claude-vm-sampler: one line a second; what it cannot read is "-", a page with no answer 000; bad arguments refused', () => {
+  exe(join(BIN, 'sleep'), `exec ${RSLEEP} 0.05`);
+  exe(join(BIN, 'curl'), 'exit 7');
+  w(r('sys/fs/cgroup/machine.slice/memory.current'), 'max\n');
+  w(r('proc/pressure/cpu'), 'some avg10=3.25 avg60=0.00 avg300=0.00 total=1\n');
+  const S = join(VM, 'claude-vm-sampler.sh'), out = join(T, 'samples');
+  const run = (args, env = {}) => spawnSync(join(ALLOW, 'timeout'), ['0.6', join(ALLOW, 'bash'), S, ...args], { encoding: 'utf8', env: ENV(env) });
+  run([out, 'http://127.0.0.1:3000/login']);
+  const L = read(out).trim().split('\n');
+  assert.ok(L.length >= 3, L.join('\n'));
+  for (const l of L) assert.match(l, /^\d+ - - - 3\.25 - 000 -$/);
+  // read again with every value there
+  fs.rmSync(out);
+  exe(join(BIN, 'curl'), 'echo "503 0.250"');
+  w(r('sys/fs/cgroup/machine.slice/memory.current'), '1048576\n');
+  w(r('sys/fs/cgroup/machine.slice/memory.events'), 'low 0\noom 2\noom_kill 1\n');
+  for (const x of ['memory', 'io']) w(r(`proc/pressure/${x}`), 'some avg10=0.10 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n');
+  run([out, 'http://127.0.0.1:3000/login']);
+  assert.match(read(out).split('\n')[0], /^\d+ 1048576 1 0\.10 3\.25 0\.10 503 0\.250$/);
+  for (const args of [[], [out], [out, 'http://example.com/'], [out, 'http://127.0.0.1:3000/a b'], [out, 'https://127.0.0.1:3000/']]) {
+    assert.equal(run(args).status, 2, args.join(' '));
+  }
+  fs.rmSync(r('.box-test-root'));
+  assert.equal(run([out, 'http://127.0.0.1:3000/']).status, 1);
 });
