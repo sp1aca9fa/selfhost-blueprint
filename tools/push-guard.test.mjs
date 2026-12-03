@@ -38,23 +38,25 @@ const git = (dir, ...args) => {
 // The three documented forms: one code span each, every push with --recurse-submodules=no.
 const PUSH = 'git push --recurse-submodules=no';
 const STOP = ' || echo "NOT PUSHED from <repo>: tell Claude"';
+// The lines call the protected base copy's guard; here the branch's own copy runs in its place.
+const GUARD = '~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh';
 const span = (start) => {
   const found = [...DOC.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]).filter((s) => s.startsWith(start));
   assert.equal(found.length, 1, `wrap.md has one push line starting ${start}`);
   assert.ok(found[0].endsWith(STOP), `${found[0]} ends with${STOP}`);
   assert.equal(found[0].split('git push').length, found[0].split(PUSH).length, `every push in ${found[0]} says =no`);
-  return found[0].replaceAll(PUSH, 'echo PUSHED "$(pwd -P)"');
+  return found[0].replaceAll(PUSH, 'echo PUSHED "$(pwd -P)"').replaceAll(GUARD, `/bin/bash '${join(REPO, 'tools/git-guard.sh')}'`);
 };
-const ONE = span('(cd <repo> &&');
-const PAIR_DIR = span('(cd <repo>/<sub> && test ');
-const PAIR_FILE = span('(cd <repo>/<sub> && g=');
+const ONE = span(`(${GUARD} <repo> &&`);
+const PAIR_DIR = span(`(${GUARD} <repo>/<sub> && cd`);
+const PAIR_FILE = span(`(${GUARD} <repo>/<sub> <repo> &&`);
 
 // Runs a line from the scratch folder (the owner's shell may be anywhere): the folders it pushed
 // from, and whether it printed NOT PUSHED; nothing else may be printed.
 const run = (form, repo, { sub = 'sub', name = sub, extra = {} } = {}) => {
   const cmd = form.replaceAll('<repo>', `'${repo}'`).replaceAll('<sub>', sub).replaceAll('<name>', name);
   const r = spawnSync('sh', ['-c', cmd], { cwd: scratch, encoding: 'utf8', env: { ...env, ...extra } });
-  const lines = r.stdout.split('\n').filter(Boolean);
+  const lines = r.stdout.split('\n').filter((l) => l && !l.startsWith('git-guard: '));
   const pushed = lines.filter((l) => l.startsWith('PUSHED ')).map((l) => l.slice('PUSHED '.length));
   const stopped = lines.filter((l) => l.startsWith('NOT PUSHED from '));
   assert.equal(pushed.length + stopped.length, lines.length, `${cmd}: ${r.stdout}${r.stderr}`);
@@ -167,7 +169,8 @@ describe('push line stops', () => {
     stops(run(PAIR_FILE, saku, { sub: 'private', name: 'plugins' }));
     const tora = withSub({ path: 'collectors', name: 'ops' });
     stops(run(PAIR_DIR, tora, { sub: 'collectors', name: 'ops' }));
-    stops(run(PAIR_FILE, tora, { sub: 'collectors', name: 'collectors' }));
+    // No wrong name can be given any more: git-guard takes it from the parent's committed .gitmodules.
+    passes(run(PAIR_FILE, tora, { sub: 'collectors' }), join(tora, 'collectors'), tora);
   });
 
   it('(b) a top .git with no HEAD and a bare repo planted beside it (its hooks would run)', () => {
@@ -197,9 +200,10 @@ describe('push line stops', () => {
     const saku = withSub({ path: 'private', name: 'plugins', embedded: true });
     writeFileSync(join(saku, 'private/.git/commondir'), `${bare()}\n`);
     stops(run(PAIR_DIR, saku, { sub: 'private', name: 'plugins' }));
-    // The submodule's push went; the parent's guard stops its own.
+    // The parent's planted commondir stops the submodule's push too (git-guard reads the parent's
+    // committed .gitmodules through it), and the parent's own guard stops its push.
     const parent = withSub();
     writeFileSync(join(parent, '.git/commondir'), `${bare()}\n`);
-    stops(run(PAIR_FILE, parent), join(parent, 'sub'));
+    stops(run(PAIR_FILE, parent));
   });
 });

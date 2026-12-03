@@ -31,14 +31,16 @@ Work through these in order, quietly; fix gaps instead of listing them.
    instead of creating it in a tracked place.
 6. Report, short: what was filed where (one line each), the hand-off state, and one push line per
    repo with unpushed commits (for the blueprint, both repos), paths absolute, each part in `( )` so
-   the owner's shell stays where it was:
-   `(cd <repo> && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" && test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
+   the owner's shell stays where it was, each guarded by the protected base copy's `git-guard.sh`
+   (one guard for every owner git line: the blueprint's `tools/git-guard.sh` says what it checks):
+   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
    A submodule with unpushed commits goes first on its parent's line. Its `.git` a folder (Saku's
    `private/`):
-   `(cd <repo>/<sub> && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" && test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git push --recurse-submodules=no) && (cd <repo> && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" && test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`;
-   a `.git` file, `<name>` from `<repo>/.gitmodules`:
-   `(cd <repo>/<sub> && g="$(git rev-parse --absolute-git-dir)" && test "$g" = "$(cd <repo> && pwd -P)/.git/modules/<name>" && test "$(cat "$g/commondir" 2>/dev/null || echo .)" = . && git push --recurse-submodules=no) && (cd <repo> && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" && test "$(cat .git/commondir 2>/dev/null || echo .)" = . && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
+   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> && cd <repo>/<sub> && git push --recurse-submodules=no) && (~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`;
+   a `.git` file (the guard takes the parent as its second folder and checks the module's git folder):
+   `(~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo>/<sub> <repo> && cd <repo>/<sub> && git push --recurse-submodules=no) && (~/code/sp1aca9fa/selfhost-blueprint-base/tools/git-guard.sh <repo> && cd <repo> && git push --recurse-submodules=no) || echo "NOT PUSHED from <repo>: tell Claude"`.
    Every push says `--recurse-submodules=no`: with `on-demand` set, a plain push runs git in the
    submodule past its guard. (A session can plant a `commondir` or break a `.git` so git uses
-   another repo, W69; a protected `commondir` holds `.`: the blueprint's `docs/sandbox.md`.) End
+   another repo, W69; a protected `commondir` holds `.`: the blueprint's `docs/sandbox.md`.) A guard
+   not found (the base not yet advanced past it) prints NOT PUSHED: nothing is pushed unguarded. End
    with the line the global rules require about new actions.
