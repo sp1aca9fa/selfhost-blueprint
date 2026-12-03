@@ -18,7 +18,7 @@ const DROPIN = 'etc/systemd/system/machine.slice.d/50-rehearsal-vm.conf';
 const GRUB = 'set timeout=30\n\nloadfont unicode\n\nmenuentry "Try or Install Ubuntu Server" {\n\tset gfxpayload=keep\n\tlinux\t/casper/vmlinuz  ---\n'
   + '\tinitrd\t/casper/initrd\n}\nmenuentry "Ubuntu Server with the HWE kernel" {\n\tset gfxpayload=keep\n\tlinux\t/casper/hwe-vmlinuz  ---\n\tinitrd\t/casper/hwe-initrd\n}\n';
 const GOOD = 'kernel=6.8.0-71-generic\nkernels=1\nids=1\nfs=ext2 abs=[]\nwd=i6300ESB timer inactive\nsb=1\n'
-  + 'nr=/usr/sbin/needrestart ts=/usr/bin/tailscale lock=/var/lib/dpkg/lock-frontend\nkx=0\n';
+  + 'nr=/usr/sbin/needrestart ts=/usr/bin/tailscale lock=/var/lib/dpkg/lock-frontend\nkx=0\nupd=1\nhwe=1\n';
 const ALLOWED = 'bash env cat ls sort tail head grep sed cut tr mkdir rm rmdir cp mv stat chmod wc paste mktemp readlink dirname touch sha256sum'.split(' ');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const REAL = Object.fromEntries([...ALLOWED, 'mawk'].map((c) => [c, which(c)]));
@@ -32,14 +32,16 @@ const FAKES = {
   systemctl: `case "$1 $*" in
   "show "*MemoryHigh*) printf 'MemoryHigh=2831155200\\nMemoryMax=3221225472\\n' ;;
   "show "*) cat "$FAKE/memmax" 2>/dev/null || echo 3221225472 ;;
-  "is-active "*) echo inactive; exit 3 ;;
+  "is-active "*) [ -f "$FAKE/active-$2" ] && { echo active; exit 0; }; echo inactive; exit 3 ;;
 esac`,
-  'apt-get': '[ ! -d "$FAKE/stash" ] || cp "$FAKE/stash"/* "$(dirname "$0")"/',
+  'apt-get': 'echo "apt-get env NEEDRESTART_SUSPEND=${NEEDRESTART_SUSPEND:-} DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-}" >>"$FAKE/log"\n'
+    + '[ ! -d "$FAKE/stash" ] || cp "$FAKE/stash"/* "$(dirname "$0")"/',
+  dpkg: '[ "$1" = --audit ] && cat "$FAKE/dpkg-audit" 2>/dev/null; exit 0',
   curl: `o="" prev=""; for a; do [ "$prev" != -o ] || o="$a"; prev="$a"; done
 u="\${@: -1}"; f="$FAKE/web/\${u##*/}"; [ -f "$f" ] || exit 22; cp "$f" "$o"`,
   gpgv: '[ ! -f "$FAKE/gpgv-fail" ]',
   xorriso: `a=("$@") out="" map=""
-for ((i = 0; i < \${#a[@]}; i++)); do case "\${a[i]}" in -extract) cp "$FAKE/grub.cfg" "\${a[i+2]}" ;; -outdev) out="\${a[i+1]}" ;; -map) map="\${a[i+1]}" ;; esac; done
+for ((i = 0; i < \${#a[@]}; i++)); do case "\${a[i]}" in -find) [ -f "$FAKE/no-pool" ] || echo "'/pool/main/l/linux-meta/linux-generic_6.8.0-71.71_amd64.deb'" ;; -extract) cp "$FAKE/grub.cfg" "\${a[i+2]}" ;; -outdev) out="\${a[i+1]}" ;; -map) map="\${a[i+1]}" ;; esac; done
 [ -z "$out" ] || { cp "$map" "$out"; cp "$map" "$FAKE/grub.out"; }`,
   'cloud-localds': 'cp "$2" "$1"; cp "$2" "$FAKE/user-data"',
   'qemu-img': 'touch "${@: -2:1}"',
@@ -52,6 +54,8 @@ case "$1" in
   dominfo) [ -f "$FAKE/dom" ] ;;
   domstate) f="$FAKE/state"; s="$(head -1 "$f")"; [ "$(wc -l <"$f")" -le 1 ] || sed -i 1d "$f"; echo "$s" ;;
   desc) cat "$FAKE/desc" 2>/dev/null || echo "No description for domain: boxvm" ;;
+  net-start) echo yes >"$FAKE/net-active" ;;
+  net-destroy) echo no >"$FAKE/net-active" ;;
   net-info) printf 'Name:           default\\nActive:         %s\\n' "$(cat "$FAKE/net-active" 2>/dev/null || echo yes)" ;;
   net-dumpxml) echo "<network>"; cat "$FAKE/pin" 2>/dev/null; echo "</network>" ;;
   net-update) case "$3" in add) echo "  <host mac='52:54:00:a4:90:01' ip='192.168.122.57'/>" >"$FAKE/pin" ;; delete) rm -f "$FAKE/pin" ;; esac ;;
@@ -105,7 +109,7 @@ function run(args, extra = {}) {
   const p = spawnSync('bash', [SCRIPT, ...args], {
     encoding: 'utf8', timeout: 60000, env: { PATH: `${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, LC_ALL: 'C', TMPDIR: process.env.TMPDIR || tmpdir(), ...extra },
   });
-  return { code: p.status, out: p.stdout + p.stderr };
+  return { code: p.status, out: p.stdout + p.stderr, stdout: p.stdout };
 }
 
 test('create makes the VM offline from the signed ISO, checks it as step 1 does and prints the WSL ssh config', () => {
@@ -143,9 +147,9 @@ test('create makes the VM offline from the signed ISO, checks it as step 1 does 
   assert.equal(run(['ssh-config'], { FAKE_UID: '1000' }).out.split('\n')[1], '  HostName 192.168.122.57'); // no sudo: its output goes to a WSL file
   assert.match(run(['status'], { FAKE_UID: '1000' }).out, /FAIL: run as root/);
   assert.match(run(['destroy'], { FAKE_UID: '1000' }).out, /FAIL: run as root/);
-  assert.deepEqual(run(['known-hosts']), { code: 0, out: 'boxvm ssh-ed25519 AAAAvmHostKey\n' });
+  assert.deepEqual(run(['known-hosts']), { code: 0, out: 'boxvm ssh-ed25519 AAAAvmHostKey\n', stdout: 'boxvm ssh-ed25519 AAAAvmHostKey\n' });
   w(f('state'), 'running\n');
-  assert.match(run(['status']).out, /boxvm is running, address 192\.168\.122\.57\n.*caps: MemoryHigh=2831155200 MemoryMax=3221225472\n.*ISO cache: .*\.iso\n/);
+  assert.match(run(['status']).out, /boxvm is running, address 192\.168\.122\.57\n.*caps: MemoryHigh=2831155200 MemoryMax=3221225472\n.*cache: .*\.iso\n/);
   const d = run(['destroy']);
   assert.equal(d.code, 0, d.out);
   assert.ok(log().includes('virsh -c qemu:///system destroy boxvm') && log().includes('undefine boxvm --nvram --managed-save'));
@@ -198,7 +202,7 @@ test('create installs the packages only when a tool is missing, and stops when o
   const a = run(['create', KEY]);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /missing: virsh virt-install xorriso cloud-localds qemu-img: installing/);
-  assert.ok(log().includes('apt-get install -y -q qemu-kvm libvirt-daemon-system virtinst ovmf cloud-image-utils xorriso'));
+  assert.ok(log().includes('apt-get install -y -q -o DPkg::Lock::Timeout=600 qemu-kvm libvirt-daemon-system virtinst ovmf cloud-image-utils xorriso'));
   for (const t of TOOLS) fs.rmSync(join(BIN, t));
   fs.rmSync(f('stash'), { recursive: true });
   fs.rmSync(r(VD), { recursive: true });
@@ -311,5 +315,112 @@ test('destroy refuses a boxvm it did not make, and status, ssh-config and known-
   fs.rmSync(r(VD), { recursive: true });
   assert.match(run(['ssh-config']).out, /FAIL: no VM made by create/);
   assert.equal(run(['known-hosts']).code, 1);
-  assert.deepEqual(run(['status']), { code: 0, out: 'rehearsal-vm: no VM boxvm\n' });
+  assert.deepEqual(run(['status']), { code: 0, out: 'rehearsal-vm: no VM boxvm\n', stdout: 'rehearsal-vm: no VM boxvm\n' });
+});
+
+// Review round 1 (code-reviewer-1.md), one test per finding.
+test('finding 1: the seed gives the NIC added after the install a netplan config (the installer leaves it none)', () => {
+  assert.equal(run(['create', KEY]).code, 0);
+  assert.ok(read(f('user-data')).includes(`    - "echo 'network: {version: 2, ethernets: {en: {match: {name: \\"en*\\"}, dhcp4: true}}}' > /target/etc/netplan/60-boxvm.yaml && chmod 600 /target/etc/netplan/60-boxvm.yaml"\n`));
+});
+
+test('finding 2: ssh-config and known-hosts with no VM print nothing on stdout, so a WSL file never gets a FAIL line', () => {
+  for (const c of ['ssh-config', 'known-hosts']) {
+    const a = run([c], { FAKE_UID: '1000' });
+    assert.equal(a.code, 1);
+    assert.equal(a.stdout, '');
+    assert.match(a.out, /FAIL: no VM made by create/);
+  }
+  assert.equal(run(['create', 'x']).stdout, '');
+  w(f('doms'), 'boxvm\n');
+  assert.equal(run(['create', KEY]).stdout, '');
+});
+
+test('finding 3: create fails when the archive has no newer GA kernel or no HWE kernel, and judges the sources by apt', () => {
+  for (const [out, re] of [[GOOD.replace('upd=1', 'upd=0'), /\/\^upd=1\$\//], [GOOD.replace('hwe=1', 'hwe='), /\/\^hwe=1\$\//]]) {
+    w(f('guest-out'), out);
+    const a = run(['create', KEY]);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, re);
+    run(['destroy']);
+    w(f('state'), 'shut off\n');
+  }
+  const g = read(f('guest-script'));
+  assert.match(g, /if ! apt-cache policy \| grep -q 'archive\\\.ubuntu\\\.com\/ubuntu noble-updates\/'; then/);
+  assert.doesNotMatch(g, /grep -rqsE/);
+});
+
+test('finding 4: an ISO without linux-generic 6.8 in its pool stops create in seconds; a failed install powers off', () => {
+  w(f('no-pool'));
+  const a = run(['create', KEY]);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /has no linux-generic 6\.8 in its pool.*nothing made/);
+  assert.ok(!fs.existsSync(r(VD)) && !log().includes('virt-install --connect') && !fs.existsSync(r(DROPIN)));
+  assert.ok(log().includes(`xorriso -indev ${ROOT}/${CACHE}/${ISO} -find /pool -name linux-generic_6.8.*`));
+  fs.rmSync(f('no-pool'));
+  assert.equal(run(['create', KEY]).code, 0);
+  assert.match(read(f('user-data')), /\n {2}error-commands: \[poweroff\]\n/);
+});
+
+test('finding 5: create refuses unfinished dpkg work; destroy refuses while create still runs', () => {
+  w(f('dpkg-audit'), 'The following packages are only half configured:\n libvirt0\n');
+  const a = run(['create', KEY]);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /dpkg has unfinished work \(dpkg --audit\): sudo dpkg --configure -a first/);
+  assert.ok(!/curl|apt-get|virt-install --connect/.test(log()));
+  fs.rmSync(f('dpkg-audit'));
+  w(f('active-rehearsal-vm-create.service'));
+  w(r(`${VD}/disk.qcow2`));
+  const d = run(['destroy']);
+  assert.equal(d.code, 1);
+  assert.match(d.out, /create still runs/);
+  assert.ok(fs.existsSync(r(`${VD}/disk.qcow2`)));
+});
+
+test('finding 6: the host apt-get suspends needrestart and waits for apt locks', () => {
+  fs.mkdirSync(f('stash'));
+  fs.renameSync(join(BIN, 'virsh'), f('stash/virsh'));
+  assert.equal(run(['create', KEY]).code, 0);
+  assert.ok(log().includes('apt-get env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive'));
+  assert.ok(log().includes('apt-get install -y -q -o DPkg::Lock::Timeout=600 qemu-kvm'));
+});
+
+test('finding 7: create wants 30 GiB free on /var', () => {
+  w(f('df'), String(29 * 1024 * 1024));
+  const a = run(['create', KEY]);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /only 29 GiB free on \/var: .* need 30 GiB/);
+  w(f('df'), String(30 * 1024 * 1024));
+  assert.equal(run(['create', KEY]).code, 0);
+});
+
+test('finding 8: destroy stops the network create started and drops a cut download; status lists the cache; older ISOs go', () => {
+  w(f('net-active'), 'no\n');
+  w(r(`${CACHE}/ubuntu-24.04.2-live-server-amd64.iso`), 'old');
+  w(r(`${CACHE}/ubuntu-24.04.2-live-server-amd64.iso.part`), 'cut');
+  assert.equal(run(['create', KEY]).code, 0);
+  assert.ok(log().includes('virsh -c qemu:///system net-start default') && fs.existsSync(r(`${VD}/net-started`)));
+  assert.deepEqual(fs.readdirSync(r(CACHE)), [ISO]);
+  w(r(`${CACHE}/${ISO}.part`), 'cut');
+  assert.match(run(['status']).out, /cache: .*\.iso\.part\n/);
+  assert.equal(run(['destroy']).code, 0);
+  assert.ok(log().includes('virsh -c qemu:///system net-destroy default'));
+  assert.deepEqual(fs.readdirSync(r(CACHE)), [ISO]);
+  assert.equal(read(f('net-active')), 'no\n');
+  // A network that was already up stays up.
+  w(f('net-active'), 'yes\n');
+  w(f('log'));
+  assert.equal(run(['create', KEY]).code, 0);
+  assert.equal(run(['destroy']).code, 0);
+  assert.ok(!/net-start|net-destroy/.test(log()));
+});
+
+test('finding 9: an ecdsa key goes into the seed as its type and base64 only', () => {
+  const k = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY= me@wsl';
+  assert.equal(run(['create', k]).code, 0);
+  assert.ok(read(f('user-data')).includes("authorized-keys: ['ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=', "));
+});
+
+test('finding 10: the public script names no private path', () => {
+  assert.doesNotMatch(fs.readFileSync(SCRIPT, 'utf8'), /private\//);
 });

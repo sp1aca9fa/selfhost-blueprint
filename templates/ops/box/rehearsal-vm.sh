@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# A49's rehearsal VM on the box host (private/actions/detail/A49.md sections 7 and 7a). Root only.
-#   rehearsal-vm.sh create '<ssh public key>'   makes, installs and checks the VM (about 30 min)
+# A49's rehearsal VM on the box host: a throwaway copy of the box to rehearse the reboot window on. Root only.
+#   rehearsal-vm.sh create '<ssh public key>'   makes, installs and checks the VM (about 30 min; run it under
+#                                               systemd-run so a dropped ssh session cannot cut it, e.g. mid apt-get)
 #   rehearsal-vm.sh status | ssh-config | known-hosts   (the last two need no root)
 #   rehearsal-vm.sh destroy [--all]             the VM, its disk, seed, address pin and caps; --all: the ISO too
 # The VM as the rehearsal's step 1 checks it: UEFI Secure Boot (OVMF, Microsoft keys), an i6300esb watchdog
@@ -9,10 +10,12 @@
 # needrestart, Tailscale (the owner logs it in). create checks each before it says OK.
 # Offline: the VM has no network card during the install, so subiquity reaches no mirror and installs from
 # the ISO's pool (apt.fallback: offline-install): no kernel or security updates come in. The card is added
-# after. Unattended upgrades in the VM then skip linux-* until destroy: a kernel they installed before the
+# after, with a netplan file for it written in late-commands (the installer's own config has no interface). Unattended upgrades in the VM then skip linux-* until destroy: a kernel they installed before the
 # rehearsal's step 10 would break its "would reboot (default kernel ...)" check.
 # Refuses before any change: not root, another libvirt domain or machine.slice drop-in (the caps hold every
-# guest), a trial kernel, busy (75), MemAvailable under 4 GiB, under 20 GiB free on /var, no /dev/kvm.
+# guest), a trial kernel, busy (75), unfinished dpkg work, MemAvailable under 4 GiB, under 30 GiB free on
+# /var (the ISO, its copy at the peak and the disk growing to 12 GiB, with room left for the apps), no /dev/kvm,
+# no libvirt network 'default'. FAIL lines go to stderr, so ssh-config's output alone can go to a file.
 set -euo pipefail
 NAME=rehearsal-vm
 SRC="$(dirname "$(readlink -f "$0")")"
@@ -28,7 +31,7 @@ case "$CMD $#" in
 esac
 if [ "$CMD" = create ]; then
   re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) (AAAA[A-Za-z0-9+/]+=*)( [^[:cntrl:]]*)?$'
-  [[ "$KEY" =~ $re ]] || { echo "$NAME: FAIL: the argument is not one ssh public key line (cat ~/.ssh/boxvm.pub)"; exit 2; }
+  [[ "$KEY" =~ $re ]] || { echo "$NAME: FAIL: the argument is not one ssh public key line (cat ~/.ssh/boxvm.pub)" >&2; exit 2; }
   KEY="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}" # the comment is dropped: nothing but base64 goes into the seed
 fi
 case "$CMD" in ssh-config | known-hosts) ;; *) need_root ;; esac # those two only read files: no sudo, so their output can go to a WSL file
@@ -48,8 +51,8 @@ W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 
 fail() {
-  echo "$NAME: FAIL: $*"
-  [ "$MADE" = 0 ] || echo "$NAME: sudo $0 destroy undoes what was made"
+  echo "$NAME: FAIL: $*" >&2
+  [ "$MADE" = 0 ] || echo "$NAME: sudo $0 destroy undoes what was made" >&2
   exit 1
 }
 has_virsh() { command -v virsh >/dev/null; }
@@ -78,18 +81,20 @@ case "$CMD" in
       echo "$NAME: no VM $VM"
     fi
     [ ! -e "$DROPIN" ] || echo "$NAME: caps: $(systemctl show machine.slice -p MemoryHigh -p MemoryMax | paste -sd' ')"
-    for f in "$CACHE"/*.iso; do [ ! -f "$f" ] || echo "$NAME: ISO cache: $f"; done
+    for f in "$CACHE"/*; do [ ! -f "$f" ] || echo "$NAME: cache: $f"; done
     exit 0 ;;
   destroy)
+    ! is_running rehearsal-vm-create.service || fail "create still runs (rehearsal-vm-create): wait for its OK or FAIL line"
     if has_dom; then
       [ "$("${V[@]}" desc "$VM" 2>/dev/null)" = "$MARK" ] || fail "the domain $VM was not made by this script (its description is not '$MARK'): nothing removed"
       [ "$(domstate)" = "shut off" ] || "${V[@]}" destroy "$VM" >/dev/null
       "${V[@]}" undefine "$VM" --nvram --managed-save >/dev/null
     fi
     ! has_virsh || unpin || fail "cannot remove the VM's address pin from libvirt's network 'default'"
+    [ ! -e "$VD/net-started" ] || "${V[@]}" net-destroy default >/dev/null || fail "cannot stop libvirt's network 'default' (create started it)"
     [ ! -e "$DROPIN" ] || { rm -f "$DROPIN"; systemctl daemon-reload; }
     rm -rf "${VD:?}"
-    if [ "$ALL" = 1 ]; then rm -rf "${CACHE:?}"; else echo "$NAME: kept the ISO cache $CACHE (destroy --all removes it)"; fi
+    if [ "$ALL" = 1 ]; then rm -rf "${CACHE:?}"; else rm -f "$CACHE"/*.part; echo "$NAME: kept the ISO cache $CACHE (destroy --all removes it)"; fi
     echo "$NAME: OK: $VM destroyed"
     exit 0 ;;
 esac
@@ -107,13 +112,14 @@ for f in "$R"/etc/systemd/system/machine.slice.d/*.conf; do
 done
 [ ! -f "$TRIAL" ] || fail "a trial kernel waits for boot-check ($TRIAL): try after its verdict"
 why="$(busy)"
-[ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
+[ -z "$why" ] || { echo "$NAME: FAIL: busy: $why" >&2; exit 75; }
+x="$(dpkg --audit 2>&1)" && [ -z "$x" ] || fail "dpkg has unfinished work (dpkg --audit): sudo dpkg --configure -a first"
 m="$(sed -n 's/^MemAvailable: *\([0-9]*\) kB$/\1/p' "$R/proc/meminfo" 2>/dev/null)" || m=""
 [[ "$m" =~ ^[0-9]+$ ]] || fail "cannot read MemAvailable in /proc/meminfo"
 [ "$m" -ge 4194304 ] || fail "only $((m / 1024)) MiB of memory is available: the VM needs 4 GiB free (MemAvailable) so the apps keep theirs"
 a="$(df -Pk "$R/var" 2>/dev/null | awk 'NR == 2 { print $4 }')" || a=""
 [[ "$a" =~ ^[0-9]+$ ]] || fail "cannot read the free space on /var (df)"
-[ "$a" -ge $((20 * 1024 * 1024)) ] || fail "only $((a / 1024 / 1024)) GiB free on /var: the ISO, its copy and the VM's 12 GiB disk need 20 GiB"
+[ "$a" -ge $((30 * 1024 * 1024)) ] || fail "only $((a / 1024 / 1024)) GiB free on /var: the ISO, its copy and the VM's 12 GiB disk need 30 GiB, with room left for the apps"
 [ -c "$R/dev/kvm" ] || fail "no /dev/kvm: turn on virtualization (VT-x) in the firmware settings"
 
 # Packages, only when a tool is missing (A75 installs the same ones).
@@ -121,12 +127,12 @@ missing=""
 for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || missing+=" $c"; done
 if [ -n "$missing" ]; then
   echo "$NAME: missing:$missing: installing ${PKGS[*]}"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${PKGS[@]}" >/dev/null || fail "apt-get install ${PKGS[*]} failed"
+  # needrestart suspended: a library upgrade pulled in here must not restart the apps' services.
+  NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=600 "${PKGS[@]}" >/dev/null || fail "apt-get install ${PKGS[*]} failed"
   for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
 fi
 for f in "$CODE" "$VARS" "$KEYRING"; do [ -r "$f" ] || fail "$f is missing (packages ovmf, ubuntu-keyring)"; done
 x="$("${V[@]}" net-info default 2>/dev/null)" || fail "libvirt has no network 'default'"
-grep -qE '^Active: +yes' <<<"$x" || "${V[@]}" net-start default >/dev/null || fail "cannot start libvirt's network 'default'"
 
 # The ISO: Ubuntu's signed list, then the one 24.04 live-server ISO's sum; a cached copy is used when it matches.
 mkdir -p "$CACHE"
@@ -137,15 +143,24 @@ grep -E '^[0-9a-f]{64} \*?ubuntu-24\.04(\.[0-9]+)?-live-server-amd64\.iso$' "$W/
 ISO="$(sed -E 's/^[0-9a-f]{64} \*?//' "$W/iso.sum")"
 if ! (cd "$CACHE" && sha256sum -c --status "$W/iso.sum" 2>/dev/null); then
   echo "$NAME: downloading $ISO (about 3 GB)"
-  curl -f -L -# --proto =https --retry 3 -o "$CACHE/$ISO.part" "$ISOURL/$ISO" || fail "cannot download $ISOURL/$ISO"
+  curl -fsSL --proto =https --retry 3 -o "$CACHE/$ISO.part" "$ISOURL/$ISO" || fail "cannot download $ISOURL/$ISO"
   mv -f "$CACHE/$ISO.part" "$CACHE/$ISO"
   (cd "$CACHE" && sha256sum -c --status "$W/iso.sum") || { rm -f "$CACHE/$ISO"; fail "$ISO does not match its signed sha256: deleted, nothing made"; }
 fi
+for f in "$CACHE"/*.iso "$CACHE"/*.part; do [ ! -e "$f" ] || [ "$f" = "$CACHE/$ISO" ] || rm -f "$f"; done # older point releases
+# The offline install takes the kernel from the ISO's pool: without linux-generic 6.8 there it would stop at
+# subiquity's error screen.
+x="$(xorriso -indev "$CACHE/$ISO" -find /pool -name 'linux-generic_6.8.*' 2>/dev/null)" || x=""
+grep -q 'linux-generic_6\.8\.' <<<"$x" || fail "$ISO has no linux-generic 6.8 in its pool, so the offline install cannot take the GA kernel: nothing made"
 
 # The install ISO: the same, with `autoinstall` on its first entry (no confirmation prompt) and a 1 s menu.
 # The boot chain (shim, GRUB) stays Ubuntu's signed one: xorriso replays its boot records.
 MADE=1
 mkdir -p "$VD"
+if ! grep -qE '^Active: +yes' <<<"$("${V[@]}" net-info default 2>/dev/null)"; then
+  "${V[@]}" net-start default >/dev/null || fail "cannot start libvirt's network 'default'"
+  touch "$VD/net-started" # destroy stops it again
+fi
 xorriso -osirrox on -indev "$CACHE/$ISO" -extract /boot/grub/grub.cfg "$W/grub.cfg.iso" >/dev/null 2>&1 || fail "cannot read /boot/grub/grub.cfg in $ISO (xorriso)"
 awk '!d && /^[[:space:]]*linux[[:space:]]+\/casper\/vmlinuz[[:space:]]+---/ { sub(/[[:space:]]+---/, " autoinstall console=ttyS0,115200 ---"); d = 1 }
   /^set timeout=/ { $0 = "set timeout=1" } { print }' "$W/grub.cfg.iso" >"$W/grub.cfg"
@@ -174,6 +189,8 @@ autoinstall:
     authorized-keys: ['$KEY', '$(cut -d' ' -f1,2 "$VD/key.pub")']
   late-commands:
     - "echo 'boxvm ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/boxvm && chmod 440 /target/etc/sudoers.d/boxvm"
+    - "echo 'network: {version: 2, ethernets: {en: {match: {name: \"en*\"}, dhcp4: true}}}' > /target/etc/netplan/60-boxvm.yaml && chmod 600 /target/etc/netplan/60-boxvm.yaml"
+  error-commands: [poweroff]
   shutdown: poweroff
 EOF
 printf 'instance-id: %s-install\nlocal-hostname: %s\n' "$VM" "$VM" >"$W/meta-data"
@@ -225,7 +242,8 @@ for ((i = 1; ; i++)); do
 done
 
 # In the VM: the host's time zone, no unattended kernel updates, the archive in apt's sources (an offline
-# install may leave none), Tailscale from its repository, needrestart; then the step 1 facts.
+# install may leave none, or a disabled one: judged by apt-cache policy), Tailscale from its repository,
+# needrestart; then the step 1 facts, and that the archive has a newer GA kernel (step 10) and the HWE one (step 13).
 tz="$(timedatectl show -p Timezone --value 2>/dev/null)" || tz=""
 [[ "$tz" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || { echo "$NAME: the host's time zone is unknown: the VM stays on UTC"; tz=""; }
 out="$("${SSHVM[@]}" "boxvm@$IP" "bash -s -- '$tz'" 2>&1 <<'GUEST'
@@ -233,14 +251,16 @@ set -euo pipefail
 sudo cloud-init status --wait >/dev/null 2>&1 || true
 [ -z "$1" ] || sudo timedatectl set-timezone "$1"
 echo 'Unattended-Upgrade::Package-Blacklist { "linux-"; };' | sudo tee /etc/apt/apt.conf.d/51-boxvm-rehearsal >/dev/null
-grep -rqsE '(archive|security)\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d ||
-  printf '%s\n' 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu/' 'Suites: noble noble-updates noble-backports noble-security' \
-    'Components: main restricted universe multiverse' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
-  sudo tee /etc/apt/sources.list.d/ubuntu.sources >/dev/null
 curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
 curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list | sudo tee /etc/apt/sources.list.d/tailscale.list >/dev/null
 while systemctl is-active -q apt-daily.service apt-daily-upgrade.service; do sleep 10; done
 sudo apt-get -q update >/dev/null
+if ! apt-cache policy | grep -q 'archive\.ubuntu\.com/ubuntu noble-updates/'; then # none, or only disabled ones
+  printf '%s\n' 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu/' 'Suites: noble noble-updates noble-backports noble-security' \
+    'Components: main restricted universe multiverse' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
+    sudo tee /etc/apt/sources.list.d/ubuntu.sources >/dev/null
+  sudo apt-get -q update >/dev/null
+fi
 A=(-q -y -o DPkg::Lock::Timeout=600)
 sudo DEBIAN_FRONTEND=noninteractive apt-get "${A[@]}" install tailscale >/dev/null
 command -v needrestart >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get "${A[@]}" install needrestart >/dev/null
@@ -252,10 +272,12 @@ echo "wd=$(cat /sys/class/watchdog/watchdog0/identity) $(cat /sys/class/watchdog
 echo "sb=$(od -An -tu1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | awk '{ print $NF }')"
 echo "nr=$(command -v needrestart) ts=$(command -v tailscale) lock=$(ls /var/lib/dpkg/lock-frontend)"
 echo "kx=$(cat /sys/kernel/kexec_crash_loaded)"
+echo "upd=$(apt-cache policy linux-generic | awk '/Installed:/ { i = $2 } /Candidate:/ { c = $2 } END { print (c != i) }')"
+echo "hwe=$(apt-cache show linux-image-generic-hwe-24.04 >/dev/null 2>&1 && echo 1)"
 GUEST
 )" || fail "the setup in the VM failed:"$'\n'"$out"
 bad=""
-for p in '^kernel=6\.8\.' '^kernels=1$' '^ids=1$' '^fs=ext2 abs=\[\]$' '^wd=i6300ESB.* inactive$' '^sb=1$' '^nr=/.* ts=/.* lock=/var/lib/dpkg/lock-frontend$' '^kx=[01]$'; do
+for p in '^kernel=6\.8\.' '^kernels=1$' '^ids=1$' '^fs=ext2 abs=\[\]$' '^wd=i6300ESB.* inactive$' '^sb=1$' '^nr=/.* ts=/.* lock=/var/lib/dpkg/lock-frontend$' '^kx=[01]$' '^upd=1$' '^hwe=1$'; do
   grep -qE -- "$p" <<<"$out" || bad+=" /$p/"
 done
 [ -z "$bad" ] || fail "the VM would not pass the rehearsal's step 1 (missing$bad):"$'\n'"$out"
