@@ -9,7 +9,8 @@ against instructions hidden in fetched content; it should not get in the way of 
 ## Every session (`~/.claude/settings.json`)
 
 The block in [user-settings-sandbox.json](user-settings-sandbox.json) holds the template's sandbox
-switches, network list and cache writes. It denies reads of the credential files: `~/.ssh`, git's
+switches, network list, cache writes and the `env` that points every tool's cache at them (Baseline,
+below). It denies reads of the credential files: `~/.ssh`, git's
 (`~/.git-credentials`, `~/.config/git/credentials`), `~/.netrc` and Claude Code's own sign-in
 (`~/.claude/.credentials.json`), both for shell commands (`filesystem.denyRead`) and for the Read
 tool (`permissions.deny`). It denies reads of `.env` and `.env.*` in every project under `~/code`,
@@ -43,8 +44,13 @@ with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails
 
 Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
 copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
-that copy byte for byte, or removes only the block's entries if the file changed since. Then open a
-new session: `/status` shows the sandbox, and `cat ~/.ssh/known_hosts` fails.
+that copy byte for byte, or removes only the block's entries if the file changed since. `merge` fills
+the home folder into the `env` paths, creates each `~/` folder of the write list (700), and refuses,
+writing nothing, when one is a link, not a folder or not the owner's, or when `env` already holds a
+different value for one of its keys, or when the file still writes `~/.cache`, `~/.npm` or
+`~/.local/share/pnpm` (settings merged before W86: run `node tools/narrow-cache.mjs <file>` first,
+Baseline below; `undo` says so too when the file it leaves still writes them). Then open a new
+session: `/status` shows the sandbox, and `cat ~/.ssh/known_hosts` fails.
 
 ```bash
 cd ~/code/<<GROUP>>/selfhost-blueprint
@@ -55,7 +61,17 @@ sed -n '/^```js wire-user-settings$/,/^```$/p' docs/sandbox.md | sed '1d;$d' | n
 ```js wire-user-settings
 const fs = require('fs'), os = require('os'), path = require('path');
 const f = process.env.SETTINGS || os.homedir() + '/.claude/settings.json', bak = f + '.before-sandbox';
-const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf8'));
+const block = JSON.parse(fs.readFileSync('docs/user-settings-sandbox.json', 'utf8')), home = os.homedir();
+// The env's /home/<user> becomes this home folder (env expands no ~; W86).
+for (const k of Object.keys(block.env || {})) block.env[k] = block.env[k].replace(/^\/home\/<user>(?=\/)/, home);
+// Each ~/ folder of the write list exists (the sandbox binds only existing paths), owner-only, and is
+// a real folder of this user: a link planted there would hand sessions its target (as narrow-cache).
+const dirsOk = () => { for (const d of block.sandbox.filesystem.allowWrite.filter((x) => x.startsWith('~/'))) {
+  const p = home + d.slice(1); try { fs.mkdirSync(p, { recursive: true, mode: 0o700 }); } catch {}
+  let st = null; try { st = fs.lstatSync(p); } catch {}
+  const why = !st ? 'missing' : st.isSymbolicLink() ? 'a link' : !st.isDirectory() ? 'not a folder' : st.uid !== process.getuid() ? 'not yours' : '';
+  if (why) { console.log('refused: ' + p + ' is ' + why + '; nothing written'); process.exitCode = 1; return false; }
+  fs.chmodSync(p, 0o700); } return true; };
 // Sessions in other projects file items in the blueprint's own actions files: its private folder
 // is writable to shell commands (not a working directory), found from the folder this runs in.
 if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
@@ -73,10 +89,25 @@ const unmerge = (c, o, b) => { for (const [k, v] of Object.entries(b)) { if (!(k
   else if (isObj(v) && isObj(c[k])) { unmerge(c[k], isObj(o[k]) ? o[k] : {}, v); if (!(k in o) && !Object.keys(c[k]).length) delete c[k]; }
   else if (k in o) c[k] = o[k]; else delete c[k]; } return c; };
 const write = (text) => { fs.writeFileSync(f + '.tmp', text); fs.renameSync(f + '.tmp', f); };
+// Writes to ~/.cache, ~/.npm or ~/.local/share/pnpm (or above them, or inside other than the two
+// session roots): settings merged before W86, which a merge would keep (narrow-cache moves them).
+const under = (x, t) => x === t || x.startsWith(t === '/' ? '/' : t + '/');
+const wide = (l) => (Array.isArray(l) ? l : []).filter((e) => {
+  const p = path.posix.normalize(String(e).replace(/^~(?=\/|$)/, home).replace(/^\$\{?HOME\}?(?=\/|$)/, home))
+    .replace(/\/\*\*$/, '').replace(/(.)\/$/, '$1');
+  const at = (t) => home + '/' + t;
+  return !['.cache/claude-session', '.cache/claude-go'].some((r) => under(p, at(r)))
+    && ['.cache', '.npm', '.local/share/pnpm'].some((t) => under(at(t), p) || under(p, at(t))); });
+const narrowFirst = (s) => { const w = wide(s.sandbox?.filesystem?.allowWrite);
+  return w.length ? f + ' still writes ' + w.join(', ') + ': run node tools/narrow-cache.mjs ' + f + ' first' : ''; };
 const text = fs.readFileSync(f, 'utf8'), cur = JSON.parse(text);
 if (process.argv[2] === 'merge') {
   const out = merge(JSON.parse(text), block);
-  if (canon(out) === canon(cur)) console.log('already merged: nothing written');
+  if (narrowFirst(cur)) { console.log('refused: ' + narrowFirst(cur) + '; nothing written'); process.exitCode = 1; process.exit(); }
+  const clash = Object.keys(block.env || {}).find((k) => isObj(cur.env) && k in cur.env && cur.env[k] !== block.env[k]);
+  if (clash) { console.log('refused: env ' + clash + ' is already ' + JSON.stringify(cur.env[clash]) + '; nothing written'); process.exitCode = 1; }
+  else if (!dirsOk()) {}
+  else if (canon(out) === canon(cur)) console.log('already merged: nothing written');
   else if (fs.existsSync(bak)) { console.log('refused: ' + bak + ' exists from an earlier merge; undo first'); process.exitCode = 1; }
   else { fs.copyFileSync(f, bak); write(JSON.stringify(out, null, 2) + '\n'); console.log('merged; backup ' + bak); }
 } else if (process.argv[2] === 'undo') {
@@ -85,6 +116,7 @@ if (process.argv[2] === 'merge') {
   if (canon(out) === canon(old)) { fs.copyFileSync(bak, f); console.log('restored the backup byte for byte'); }
   else { write(JSON.stringify(out, null, 2) + '\n'); console.log('removed the block; later edits kept'); }
   fs.unlinkSync(bak);
+  if (narrowFirst(out)) console.log('note: ' + narrowFirst(out));
 } else { console.log('usage: node - merge|undo'); process.exitCode = 2; }
 ```
 
@@ -120,8 +152,27 @@ owner's push guard (`tools/git-guard.sh`) pushes only a repo whose files are on 
   `allowUnsandboxedCommands: false`.
 - Network: the npm registry, GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`),
   and the documentation sites the project's providers publish. Nothing else by default.
-- Writes beyond the project: package-manager caches only (`~/.cache`, `~/.local/share/pnpm`,
-  `~/.npm`).
+- Writes beyond the project: two folders only sessions use, `~/.cache/claude-session` and
+  `~/.cache/claude-go` (W86). The user settings' `env` points the tools' caches into the first
+  (`XDG_CACHE_HOME`, which also holds node-gyp's headers, npm's cache and pnpm's cache;
+  absolute paths, since `env` expands no `~`), and two variables at the owner's read-only copies:
+  `PLAYWRIGHT_BROWSERS_PATH` (the browsers in `~/.cache/ms-playwright`) and `COREPACK_HOME` (corepack's
+  pnpm in `~/.cache/node/corepack`; without it `XDG_CACHE_HOME` would move pnpm where sessions write,
+  and an excluded command would run their copy). `~/.cache`, `~/.npm` and `~/.local/share/pnpm` stay
+  read-only: they hold code the owner runs outside the sandbox (browsers, corepack's pnpm, npx and
+  dlx installs, the pnpm store every `node_modules` links to, the owner's Go build cache). A tool
+  that ignores its variable fails closed, with a write error; so does corepack fetching a new pnpm:
+  after a project's `packageManager` changes, the owner runs `corepack install` in it outside the
+  sandbox. Excluded commands inherit the same `env`, so their caches go to the session root too. The
+  pnpm store is each project's own (`store-dir=.pnpm-store` in its `.npmrc`, git-ignored; the
+  template has both), never one shared root: pnpm hardlinks the store into `node_modules`, so a shared
+  store would let a session in one project rewrite what another project runs outside the sandbox. The
+  same sharing remains for the session root's node-gyp headers and pnpm's metadata cache (known limit,
+  W96). The
+  `env` lives only in the user settings, which every session merges: a project's committed settings
+  carry the write list alone, so no account name lands in a repo. `tools/narrow-cache.mjs` moves an
+  older settings file to these roots (its header says how; the owner runs it outside the sandbox,
+  then commits a tracked file in its repo).
 - Denied: what the template's `permissions.deny` lists (see [claude-setup.md](claude-setup.md),
   Permissions); editing `.claude/**` among them, so Claude cannot loosen its own settings.
 - `excludedCommands`: none, in the committed or the local settings. A command that must run
@@ -143,14 +194,16 @@ owner's push guard (`tools/git-guard.sh`) pushes only a repo whose files are on 
   `sum.golang.org`; toolchains come through the proxy too) in its own `.claude/settings.json`, an
   owner step. Nothing a session writes may run outside one later, and Go's caches hold code (the
   module cache: dependencies and downloaded toolchains; the build cache: compiled packages). So
-  the settings point both at folders only sessions use, under `~/.cache` (already writable;
-  absolute paths, since `env` expands no `~`), and set `GOTOOLCHAIN=local`: a session builds with
+  the settings point both at folders only sessions use, under `~/.cache/claude-go` (on the
+  baseline's write list; absolute paths, since `env` expands no `~`; the user-settings `merge` and
+  `tools/narrow-cache.mjs` create it owner-only and refuse a link there), and set
+  `GOTOOLCHAIN=local`: a session builds with
   the owner's Go, and a command that overrides it fetches only into the sessions' cache. No write
   to `~/go`, no `go` command in `excludedCommands`. Go stays the owner's install at `~/.local/go`,
   off PATH (the project's private rules say how a session runs it), so `go.dev` and
-  `dl.google.com` stay unlisted. Sessions can write all of `~/.cache`, so the owner's own Go keeps
-  its build cache elsewhere, set once outside a session with
-  `go env -w GOCACHE=$HOME/.local/state/go-build`.
+  `dl.google.com` stay unlisted. Sessions cannot write the owner's own Go build cache
+  (`~/.cache/go-build`, off the write list since W86); one kept elsewhere with
+  `go env -w GOCACHE=$HOME/.local/state/go-build` is out of reach too.
 
   ```json
   {

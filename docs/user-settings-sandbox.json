@@ -1,4 +1,11 @@
 {
+  "env": {
+    "XDG_CACHE_HOME": "/home/<user>/.cache/claude-session/xdg",
+    "npm_config_cache": "/home/<user>/.cache/claude-session/npm",
+    "pnpm_config_cache_dir": "/home/<user>/.cache/claude-session/pnpm-cache",
+    "PLAYWRIGHT_BROWSERS_PATH": "/home/<user>/.cache/ms-playwright",
+    "COREPACK_HOME": "/home/<user>/.cache/node/corepack"
+  },
   "permissions": {
     "deny": [
       "Read(~/.ssh/**)",
@@ -25,7 +32,10 @@
       ]
     },
     "filesystem": {
-      "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm"],
+      "allowWrite": [
+        "~/.cache/claude-session",
+        "~/.cache/claude-go"
+      ],
       "denyRead": [
         "~/.ssh",
         "~/.git-credentials",

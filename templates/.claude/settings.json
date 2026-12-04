@@ -67,7 +67,10 @@
       "deniedDomains": []
     },
     "filesystem": {
-      "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm"]
+      "allowWrite": [
+        "~/.cache/claude-session",
+        "~/.cache/claude-go"
+      ]
     }
   }
 }
