@@ -109,7 +109,8 @@ one), and an idle session's older reading never replaces a newer one (deleting t
 wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` starts an agent only while it can finish before a limit; when none fits it writes the
-hand-off and waits for that window's reset (section 5's usage rule). The line also shows the
+hand-off and does the work itself until the reset (never a review), waiting only when nothing is
+left (section 5's usage rule). The line also shows the
 session's `/build` task and its expected finish (`w62-eta ~14:00`, `late` once passed, or `paused`),
 from `<project_dir>/.agent-runs/*/eta.json` (format in `claude/commands/build.md`, "ETA (W62)").
 After rolling these tools back to an older commit, an older reader shows usage unknown until the next

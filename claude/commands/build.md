@@ -522,8 +522,10 @@ resume or replacement make one agent-ledger row, which counts each finding once 
 partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
 records which route was taken.
 
-Usage (the owner's rule): reaching a limit is fine; losing work is not. An agent cut off by a limit
-is redone, so its usage is spent twice. Before starting any agent (a `SendMessage` resume or a
+Usage (the owner's rule, restated 2026-12-04): reaching a limit is fine; losing work is not. Only an
+agent cut off by a limit loses work (it is redone, so its usage is spent twice); the main session
+stopped by a limit loses nothing and goes on after the reset. Before starting any agent (a
+`SendMessage` resume or a
 fresh replacement after a stop counts as a start at the agent's full cost; an agent waiting for a
 resume is not running), the main session runs
 `node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's check uses
@@ -533,24 +535,41 @@ check; no JSON line (logged `usage: unknown (no output)`) skips both, so agents 
 in a run with no status line (`claude -p`). `stale` and the top-level `ageSeconds` are for the log
 only. The check runs in a reply after the one that writes the
 hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
-(`agentsOther`, when not null) count among the agents already running, at 8 each.
+(`agentsOther`, when not null) count among the agents already running, at 30 each (the highest
+expected cost, until usage.mjs reports what kind each is).
 5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
-running plus its own stays under 100. Expected costs, in percent of the 5-hour window, measured on
-the Pro plan (take the upper end; on a larger plan they are smaller): a builder or builder-heavy
-chunk 8, one Opus reviewer 5, a triage 2, any other agent 5 until measured; a drill batch counts
-as one reviewer (its runs are sequential and `--resume` keeps the finished ones). So fewer agents run at once as the window fills. Each time an agent
-returns, the main session reruns usage.mjs and the check. When the next agent does not fit even
-with no agent running, it writes the hand-off first, may then do build work itself (never a
-review, keeping the hand-off current at each step boundary), and waits for the reset: unattended,
-with `/loop` wakeups of at most an hour, the last a few minutes after the reset; attended, it names
-the reset time and ends its turn. Then it continues.
-Weekly: no throttle; use as much of it as possible. The same check runs on the weekly `pct` before
-every agent, with weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly
-`pct` rise divided by the 5-hour `pct` rise over the session's first full window, logged once),
-and 1 per agent until that is measured. When nothing fits, the main session may build itself as
-above, then writes the hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+running plus its own stays under 100. Expected costs, in percent of the 5-hour window on the Max
+plan: a builder or builder-heavy chunk 30 (measured 2026-12-04 for a Tier 3 Opus builder at xhigh;
+high taken the same until measured); one Opus reviewer 10, a triage 5, any other agent 10, until
+measured (the Pro-plan figures were far too low); a drill batch counts as one reviewer (its runs are
+sequential and `--resume` keeps the finished ones). Give agents the work that can finish before 100.
+So fewer agents run at once as the window fills. Each time an agent returns, the main session reruns
+usage.mjs and the check. While any agents run (its own or other sessions'), the main session's own
+build work counts as one more builder (30) in the same check; when that does not fit, it does only
+light work (filing, specs, the check of a single reviewer's report) until they return. When the next
+agent does not fit but would without other sessions' agents, it holds (`hold`): light work only,
+rerunning usage.mjs and the check at each step boundary and at wakeups of at most 15 minutes; so
+too while other sessions' agents run and none fits. When it does not fit even with no agent
+running and no agent runs (its own or other sessions', `agentsOther` 0), it writes the hand-off
+first and takes the work itself until the reset: build work, specs, the check of a single
+reviewer's report (step 7), filing; never a review, a merged triage or builder-heavy's drill cases, which wait like any agent, keeping the
+hand-off current at each step boundary. Unattended, before it takes that work it schedules a `/loop`
+wakeup a few minutes after the reset, so a limit that stops it mid-turn does not end the run. Only
+with nothing left that it may do alone does it wait: unattended, with `/loop` wakeups of at most an
+hour, the last a few minutes after the reset; attended, it names the reset time and ends its turn.
+Then it continues.
+Weekly: no throttle; the aim is the window used to 100% by its reset time, never by agents that
+would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with
+weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly `pct` rise divided by
+the 5-hour `pct` rise over the session's first full window, logged once in `log.md` as
+`weekly-ratio: <n> (<plan>)`); the ratio is account-wide, so until this session has measured it, the newest such line for the
+current plan in any project's run log (`~/code/<group>/*/.agent-runs/*/log.md`), and with none each
+5-hour cost divided by 5 (logged as an assumption). When nothing fits, the main session may build itself as above, then writes the
+hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+A weekly window far from 100% near its reset is no reason to skip a gate or a review.
 Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
-output's `summary` and the action (`start`, `hold` while agents return, `wait 5h`, `wait weekly`)
+output's `summary` and the action (`start`, `hold` while agents return, `wait 5h` and `wait weekly`
+while the main session works alone or waits)
 at the task's first check and when the action changes, never the word "limit" (stops are counted
 by it).
 
