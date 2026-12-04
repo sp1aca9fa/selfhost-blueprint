@@ -37,10 +37,9 @@ typical builder would not meet, and style.
 
 Report:
 - At most 10 findings, most important first. Each:
-  `[bug|fix|ask] file:line: the two readings (or what is missing) and an input where they differ;
-  the one line of text that settles it`.
-  `bug`: the readings give different results a user would see. `fix`: missing or undefined.
-  `ask`: settling it needs a choice; give the options, the one you recommend and its basis.
+  `[bug|fix|ask] file:line: the two readings (or what is missing) and an input where they differ; the one line of text that settles it`.
+  `bug`: the readings give different results a user would see. `fix`: missing or undefined. `ask`:
+  settling it needs a choice; give the options, the one you recommend and its basis.
 - End with `Biggest win: <one change>`.
 - If a tool fails on your own usage or rate limit (not a site refusing a page), stop: in place of
   the `Biggest win:` line, end with `BLOCKED (limit): done <list>; left <list>` (sections).

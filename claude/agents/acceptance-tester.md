@@ -38,10 +38,10 @@ Per user task:
   database through the acceptance file's read-only helper, the only way you or a script open it. No
   helper: that half is `unclear`.
 - Run it with the acceptance file's "Run one script" command only (it reseeds first); a task is
-  `done` only when that run's last line is `e2e verdict: ok`. Screenshot each failure into `<run
-  folder>/acceptance/shots/`. A fault in the script itself (a selector, a wait) may be fixed twice
-  at most. Never change an expected value, drop or loosen an assertion, mark a test `skip`, `fixme`,
-  `fail` or `only`, or wait longer than the config allows, to make a script pass.
+  `done` only when that run's last line is `e2e verdict: ok`. Screenshot each failure into
+  `<run folder>/acceptance/shots/`. A fault in the script itself (a selector, a wait) may be fixed
+  twice at most. Never change an expected value, drop or loosen an assertion, mark a test `skip`,
+  `fixme`, `fail` or `only`, or wait longer than the config allows, to make a script pass.
 - Never edit app code, config, the seed, the fixture facts or tests outside the run folder; never
   run the seed except through the "Run one script" command, nor a migration, the dev command or
   anything else that writes a database.
