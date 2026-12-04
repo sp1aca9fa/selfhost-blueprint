@@ -134,12 +134,13 @@ fi
 for f in "$CODE" "$VARS" "$KEYRING"; do [ -r "$f" ] || fail "$f is missing (packages ovmf, ubuntu-keyring)"; done
 x="$("${V[@]}" net-info default 2>/dev/null)" || fail "libvirt has no network 'default'"
 
-# The ISO: Ubuntu's signed list, then the one 24.04 live-server ISO's sum; a cached copy is used when it matches.
+# The ISO: Ubuntu's signed list, then the newest 24.04 live-server ISO's sum (the list keeps several point
+# releases; the box runs the newest); a cached copy is used when it matches.
 mkdir -p "$CACHE"
 for g in SHA256SUMS SHA256SUMS.gpg; do curl -fsSL --proto =https --retry 3 -o "$W/$g" "$ISOURL/$g" || fail "cannot download $ISOURL/$g"; done
 gpgv --keyring "$KEYRING" "$W/SHA256SUMS.gpg" "$W/SHA256SUMS" >/dev/null 2>&1 || fail "the signature of $ISOURL/SHA256SUMS did not verify (gpgv): nothing made"
-grep -E '^[0-9a-f]{64} \*?ubuntu-24\.04(\.[0-9]+)?-live-server-amd64\.iso$' "$W/SHA256SUMS" >"$W/iso.sum" || true
-[ "$(wc -l <"$W/iso.sum")" = 1 ] || fail "the signed list does not hold exactly one 24.04 live-server ISO: nothing made"
+{ grep -E '^[0-9a-f]{64} \*?ubuntu-24\.04(\.[0-9]+)?-live-server-amd64\.iso$' "$W/SHA256SUMS" || true; } | sort -V -k2 | tail -n 1 >"$W/iso.sum"
+[ -s "$W/iso.sum" ] || fail "the signed list holds no 24.04 live-server ISO: nothing made"
 ISO="$(sed -E 's/^[0-9a-f]{64} \*?//' "$W/iso.sum")"
 if ! (cd "$CACHE" && sha256sum -c --status "$W/iso.sum" 2>/dev/null); then
   echo "$NAME: downloading $ISO (about 3 GB)"
