@@ -288,4 +288,4 @@ echo "$NAME: OK: $VM runs kernel $(sed -n 's/^kernel=//p' <<<"$out") at $IP: Sec
 echo "$NAME: WSL ssh config (ssh-config prints it again):"
 ssh_config "$IP"
 echo "$NAME: Tailscale, from WSL once ssh boxvm works, with an auth key you made:"
-echo "read -rsp 'Tailscale auth key: ' K && echo && ssh boxvm \"sudo tailscale up --auth-key=\$K\"; unset K"
+echo "printf 'Tailscale auth key: ' && read -rs K && echo && ssh boxvm \"sudo tailscale up --auth-key=\$K\"; unset K" # bash and zsh
