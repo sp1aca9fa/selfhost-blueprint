@@ -1182,7 +1182,17 @@ test('uninstall refuses while a kernel marked bad is installed, then removes the
   w(bad(), `${NEW}\n`);
   const a = run(INSTALL, ['--uninstall']);
   assert.equal(a.code, 1);
-  assert.match(a.out, new RegExp(`kernel ${NEW} is marked bad and still installed\\. First: sudo apt purge linux-image-${NEW}`));
+  assert.match(a.out, new RegExp(`kernel ${NEW} is marked bad and still installed\\. First: sudo apt purge linux-image-${NEW}$`, 'm'));
+  // newer kernels: the image is in linux-image-unsigned-<v>; every installed package of the version is named
+  const st = r('var/lib/dpkg/status');
+  const keep = fs.readFileSync(st, 'utf8');
+  const pkg = (n, s = 'install ok installed') => `Package: ${n}\nStatus: ${s}\nVersion: 1\n\n`;
+  fs.writeFileSync(st, keep + pkg(`linux-image-unsigned-${NEW}`) + pkg(`linux-modules-${NEW}`, 'hold ok installed') +
+    pkg(`linux-image-${NEW}`, 'deinstall ok config-files') + pkg(`linux-modules-${NEW}x`));
+  const c = run(INSTALL, ['--uninstall']);
+  assert.equal(c.code, 1);
+  assert.match(c.out, new RegExp(`First: sudo apt purge linux-image-unsigned-${NEW} linux-modules-${NEW}$`, 'm'));
+  fs.writeFileSync(st, keep);
   assert.ok(fs.existsSync(r(INSTALLED[0])));
   kernels([OLD]);
   const b = run(INSTALL, ['--uninstall']);

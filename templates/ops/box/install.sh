@@ -27,7 +27,11 @@ if [ "$UN" = 1 ]; then
   # Without the GRUB settings GRUB_DEFAULT is 0 and panic=10 is gone: a bad kernel still installed
   # could boot and hang (review finding 9).
   for v in $(cat "$BAD" 2>/dev/null); do
-    [ ! -e "$R/boot/vmlinuz-$v" ] || { echo "install: FAIL: kernel $v is marked bad and still installed. First: sudo apt purge linux-image-$v"; exit 1; }
+    [ -e "$R/boot/vmlinuz-$v" ] || continue
+    # Every installed package of that version: on newer kernels the image is in linux-image-unsigned-$v,
+    # not linux-image-$v (A49 rehearsal, kernel 7.0). dpkg's status lists Package before Status.
+    pk="$(awk -v s="-$v" '/^Package: /{p=$2} /^Status: [a-z]+ ok installed$/{if (length(p) > length(s) && substr(p, length(p) - length(s) + 1) == s) print p}' "$R/var/lib/dpkg/status" 2>/dev/null | sort | paste -sd' ')"
+    echo "install: FAIL: kernel $v is marked bad and still installed. First: sudo apt purge ${pk:-linux-image-$v}"; exit 1
   done
   act systemctl disable --now "${ENABLE[@]}" || echo "install: the units were not enabled"
   for u in "${UNITS[@]}"; do act rm -f "$SD/$u"; done
