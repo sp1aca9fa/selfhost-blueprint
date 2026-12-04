@@ -117,7 +117,7 @@ test('create makes the VM offline from the signed ISO, checks it as step 1 does 
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /OK: boxvm runs kernel 6\.8\.0-71-generic at 192\.168\.122\.57/);
   assert.match(a.out, /Host boxvm\n {2}HostName 192\.168\.122\.57\n {2}User boxvm\n.*\n.*\n {2}ProxyJump box\n/);
-  assert.match(a.out, /read -rsp 'Tailscale auth key: ' K && echo && ssh boxvm "sudo tailscale up --auth-key=\$K"; unset K\n$/);
+  assert.match(a.out, /printf 'Tailscale auth key: ' && read -rs K && echo && ssh boxvm "sudo tailscale up --auth-key=\$K"; unset K\n$/);
   const vi = log().split('\n').find((l) => l.startsWith('virt-install --connect'));
   for (const s of ['--import', '--name boxvm', '--memory 2048', '--vcpus 2', '--machine q35', '--features smm.state=on', 'loader.secure=yes',
     `loader=${ROOT}/usr/share/OVMF/OVMF_CODE_4M.ms.fd`, `nvram.template=${ROOT}/usr/share/OVMF/OVMF_VARS_4M.ms.fd`, '--network none',
@@ -212,11 +212,12 @@ test('create installs the packages only when a tool is missing, and stops when o
   assert.match(b.out, /virsh is still missing after apt-get install/);
 });
 
-test('create stops before making anything on a bad signature, no single ISO line, or an ISO that does not match', () => {
+test('create stops before making anything on a bad signature, no ISO line, or an ISO that does not match', () => {
   const cases = [
     [() => w(f('gpgv-fail')), /signature of .*SHA256SUMS did not verify/],
-    [() => sums([`${sha('desktop\n')} *ubuntu-24.04.3-desktop-amd64.iso`]), /not hold exactly one 24.04 live-server ISO/],
-    [() => sums([`${sha('the iso\n')} *${ISO}`, `${sha('x')} *ubuntu-24.04.2-live-server-amd64.iso`]), /not hold exactly one/],
+    [() => sums([`${sha('desktop\n')} *ubuntu-24.04.3-desktop-amd64.iso`]), /holds no 24.04 live-server ISO/],
+    // several point releases: the newest (version order, .10 after .3) is taken
+    [() => sums([`${sha('the iso\n')} *${ISO}`, `${sha('x')} *ubuntu-24.04.10-live-server-amd64.iso`]), /cannot download https:\/\/releases.ubuntu.com\/24.04\/ubuntu-24\.04\.10-live-server-amd64\.iso/],
     [() => w(f(`web/${ISO}`), 'tampered\n'), /does not match its signed sha256: deleted/],
     [() => fs.rmSync(f('web/SHA256SUMS.gpg')), /cannot download https:\/\/releases.ubuntu.com\/24.04\/SHA256SUMS.gpg/],
   ];
@@ -232,6 +233,14 @@ test('create stops before making anything on a bad signature, no single ISO line
     w(f('web/SHA256SUMS.gpg'));
     sums([`${sha('the iso\n')} *${ISO}`]);
   }
+});
+
+test('create takes the newest of several 24.04 live-server ISOs in the signed list', () => {
+  sums([`${sha('x')} *ubuntu-24.04.2-live-server-amd64.iso`, `${sha('the iso\n')} *${ISO}`, `${sha('d')} *ubuntu-24.04.9-desktop-amd64.iso`]);
+  const a = run(['create', KEY]);
+  assert.equal(a.code, 0, a.out);
+  assert.match(log(), new RegExp(`curl .*/${ISO.replace(/\./g, '\\.')}$`, 'm'));
+  sums([`${sha('the iso\n')} *${ISO}`]);
 });
 
 test('create uses a cached ISO that matches its signed sum, and downloads over one that does not', () => {
