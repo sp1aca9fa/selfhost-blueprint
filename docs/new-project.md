@@ -25,11 +25,12 @@ git submodule add git@github.com:<<USER>>/<<APP>>-private.git private
 for g in .git .git/modules/private; do printf '.\n' > "$g/commondir"; done   # why: sandbox.md
 ```
 
-Then the owner, with no Claude session open, write-protects both `commondir` files and the
-submodule's `.git` file for every session (expected `write-protected: 3 paths`):
+Then the owner, with no Claude session open, write-protects both `commondir` files, the
+submodule's `.git` file and its git folder's `config` and `hooks` for every session (expected
+`write-protected: 5 paths`; the push guard, `tools/git-guard.sh`, refuses a repo without them):
 
 ```bash
-node -e 'const fs=require("fs"),f=process.env.HOME+"/.claude/settings.json",b=f+".before-<<APP>>",r="~/code/<<GROUP>>/<<APP>>/",g=[".git/commondir",".git/modules/private/commondir","private/.git"].map(x=>r+x);const s=JSON.parse(fs.readFileSync(f,"utf8"));if(!fs.existsSync(b))fs.copyFileSync(f,b);s.sandbox??={};s.sandbox.filesystem??={};const w=s.sandbox.filesystem.denyWrite??=[];s.permissions??={};const d=s.permissions.deny??=[];for(const p of g){if(!w.includes(p))w.push(p);if(!d.includes("Edit("+p+")"))d.push("Edit("+p+")")}fs.writeFileSync(f,JSON.stringify(s,null,2)+"\n");console.log("write-protected: "+g.length+" paths")'
+node -e 'const fs=require("fs"),f=process.env.HOME+"/.claude/settings.json",b=f+".before-<<APP>>",r="~/code/<<GROUP>>/<<APP>>/",g=[".git/commondir",".git/modules/private/commondir","private/.git",".git/modules/private/config",".git/modules/private/hooks"].map(x=>r+x);const s=JSON.parse(fs.readFileSync(f,"utf8"));if(!fs.existsSync(b))fs.copyFileSync(f,b);s.sandbox??={};s.sandbox.filesystem??={};const w=s.sandbox.filesystem.denyWrite??=[];s.permissions??={};const d=s.permissions.deny??=[];for(const p of g){if(!w.includes(p))w.push(p);const e="Edit("+p+(p.endsWith("/hooks")?"/**":"")+")";if(!d.includes(e))d.push(e)}fs.writeFileSync(f,JSON.stringify(s,null,2)+"\n");console.log("write-protected: "+g.length+" paths")'
 ```
 
 A new session then checks each path is refused both ways: `: >> <path>` (shell) and a Write of its

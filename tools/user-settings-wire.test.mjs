@@ -179,7 +179,9 @@ describe('undo', () => {
 describe('new-project write-protect line', () => {
   const NP = readFileSync(join(REPO, 'docs/new-project.md'), 'utf8');
   const found = NP.split('\n').filter((x) => x.startsWith("node -e '") && x.includes('write-protected: '));
-  const PATHS = ['.git/commondir', '.git/modules/private/commondir', 'private/.git'].map((x) => `~/code/grp/app/${x}`);
+  const PATHS = ['.git/commondir', '.git/modules/private/commondir', 'private/.git', '.git/modules/private/config',
+    '.git/modules/private/hooks'].map((x) => `~/code/grp/app/${x}`);
+  const EDIT = (p) => `Edit(${p}${p.endsWith('/hooks') ? '/**' : ''})`;
   const protect = (settingsText) => {
     const home = join(scratch, `np${++n}`);
     mkdirSync(join(home, '.claude'), { recursive: true });
@@ -195,10 +197,10 @@ describe('new-project write-protect line', () => {
 
   it('is in the doc once', () => assert.equal(found.length, 1));
 
-  it('adds the three paths to denyWrite and as Edit(~/...) deny rules, with a backup', () => {
+  it('adds the five paths to denyWrite and as Edit(~/...) deny rules (hooks as hooks/**), with a backup', () => {
     const s = protect('{}\n');
-    assert.deepEqual(s.run(), { code: 0, out: 'write-protected: 3 paths' });
-    assert.deepEqual(s.json(), { sandbox: { filesystem: { denyWrite: PATHS } }, permissions: { deny: PATHS.map((p) => `Edit(${p})`) } });
+    assert.deepEqual(s.run(), { code: 0, out: 'write-protected: 5 paths' });
+    assert.deepEqual(s.json(), { sandbox: { filesystem: { denyWrite: PATHS } }, permissions: { deny: PATHS.map(EDIT) } });
     assert.equal(readFileSync(s.bak, 'utf8'), '{}\n');
   });
 
@@ -212,7 +214,7 @@ describe('new-project write-protect line', () => {
     assert.equal(s.run().code, 0);
     const got = s.json();
     assert.deepEqual(got.sandbox.filesystem.denyWrite, ['~/.ssh', ...PATHS]);
-    assert.deepEqual(got.permissions.deny, [`Edit(${PATHS[0]})`, 'Bash(rm:*)', `Edit(${PATHS[1]})`, `Edit(${PATHS[2]})`]);
+    assert.deepEqual(got.permissions.deny, [`Edit(${PATHS[0]})`, 'Bash(rm:*)', ...PATHS.slice(1).map(EDIT)]);
     for (const k of ['model', 'autoMode', 'statusLine', 'cleanupPeriodDays']) assert.deepEqual(got[k], was[k], k);
     assert.equal(got.sandbox.enabled, true);
     assert.equal(readFileSync(s.bak, 'utf8'), text);
