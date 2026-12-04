@@ -240,15 +240,16 @@ name stays on its trust path. A test that guards the check or the gates itself
 (`ops/process-check.test.mjs`, `ops/ci-status.test.mjs`, `ops/update-server.test.mjs`) is a `tier2`
 entry of its own: an exact file beats `tier0`, so deleting it is never Tier 0.
 
-What limits a Claude session is in `tier2` too, under one Paths bullet: `.claude/settings*.json`
-(the sandbox switch and the permission deny list; `settings.local.json` when it is committed),
-`.claude/hooks/` (the hook scripts) and `.claude/hooks` (a symlinked hooks folder, one file at
-that path), `.mcp.json` (the MCP servers a session starts), `CLAUDE.md`, `.claude/CLAUDE.md` and
-the rules file they name (`private/ops/claude-rules.md`), and `.claude/agents/<name>.md` for each
-reviewer `reviews` names (a project's agent file replaces the shared one of that name, so editing
-it changes the review). The `.md` files are exact entries, so they beat `**/*.md`; a `.md` or a
-test under `.claude/hooks/` stays Tier 0 by name. A name added to `reviews` needs its agent file's
-entry too, and a test checks it. The rules file sits in the private submodule: CI passes its bump
+What limits a Claude session is in `tier2` too, under one Paths bullet: `**/.claude/` (everything
+under every `.claude/` folder: settings with the sandbox switch and the permission deny list, hooks,
+commands, skills, rules and agents, the reviewers' among them, since a project's agent file replaces
+the shared one of that name), `**/.mcp.json` (the MCP servers a session starts), `**/CLAUDE.md`,
+`**/CLAUDE.local.md` and the rules file they name (`private/ops/claude-rules.md`). Each is matched at
+any depth, because a session started in a subfolder of a monorepo loads that folder's own. These
+files are never `tier0`, whatever the config says: `process-check.mjs` keeps them out of it by name
+(its `SESSION` rule), so `**/*.md` and the test globs cannot make a `.claude/` doc or test, or a
+`CLAUDE.md`, Tier 0; with no `tier2` entry for them they still floor at 1, and a test checks both.
+The rules file sits in the private submodule: CI passes its bump
 with the notice, and the run by hand at the start of every session judges it ("By hand"). Every
 rule edit is therefore Tier 2 by path, one review per edit, since each one changes what every later
 session may do; a do-not rule edit is still Tier 3 by `/build` trigger b. A project keeps its rules
@@ -352,8 +353,6 @@ after the revert: the revert itself goes in under the installed filter.
   where it is checked out and one not read fails.
 - Reviewers that depend on whether a change is visible (UX, trust) are not required: "visible" is not
   a path.
-- `.md` files under `.claude/` other than the exact entries, and a `CLAUDE.md` below the root, stay
-  Tier 0 (W87).
 - A symlink at a trust path, or an `@` import in a rules file, moves that content to its target's
   floor; a review of the link or import refuses a target off the Paths list.
 - Deleting the workflow silences the check, and nothing inside it can detect that. The Paths list

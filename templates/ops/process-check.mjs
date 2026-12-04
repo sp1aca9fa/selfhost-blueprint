@@ -196,20 +196,29 @@ function isGitlink(file) {
 
 const matchesAny = (matchers, path) => matchers.some((re) => re.test(path));
 
+// What Claude Code loads into a session (W87): anything under a `.claude/` folder (settings, hooks,
+// commands, skills, rules, agents), every `.mcp.json` and every CLAUDE.md or CLAUDE.local.md, at any
+// depth (a session started in a subfolder of a monorepo loads that folder's own), and a `.claude`
+// that is itself one file (a symlinked folder). tier0 never covers
+// these, whatever the config says (`**/*.md` and the test globs would): such a file floors at 1 at
+// least, and at 2 where tier2 names it.
+const SESSION = /(?:^|\/)(?:\.claude(?:\/|$)|\.mcp\.json$|CLAUDE(?:\.local)?\.md$)/;
+
 /**
  * The lowest tier the paths allow. Gitlinks are left out: `readCommit` has replaced each by its
  * submodule's files, or listed it as unseen. 2: a file is named exactly by a tier2 entry, matches
  * tier2 and not tier0, or is added and matches tier2New. 0: every file matches tier0 (an empty
- * commit too). Otherwise 1.
+ * commit too). Otherwise 1. A file Claude Code loads (SESSION) never matches tier0.
  */
 export function floorOf(files, matchers) {
   const judged = files.filter((file) => !isGitlink(file));
+  const tier0 = (path) => !SESSION.test(path) && matchesAny(matchers.tier0, path);
   const isTrust = (file) =>
     matchesAny(matchers.tier2Exact, file.path) ||
-    (matchesAny(matchers.tier2, file.path) && !matchesAny(matchers.tier0, file.path)) ||
+    (matchesAny(matchers.tier2, file.path) && !tier0(file.path)) ||
     (file.status === 'A' && matchesAny(matchers.tier2New, file.path));
   if (judged.some(isTrust)) return 2;
-  return judged.every((file) => matchesAny(matchers.tier0, file.path)) ? 0 : 1;
+  return judged.every((file) => tier0(file.path)) ? 0 : 1;
 }
 
 /**
