@@ -1,7 +1,7 @@
 // Tests for the fit check's pure parts (no browser).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, isFontRequest, classifyEvent, SIZES, FIT } from "./shoot.mjs";
+import { parseArgs, pageUrl, pageName, problemsOf, layoutWidth, isFontRequest, classifyEvent, eventLog, SIZES, FIT } from "./shoot.mjs";
 
 test("parseArgs: defaults are every size and both themes", () => {
   const a = parseArgs(["out", "a.html"]);
@@ -134,4 +134,18 @@ test("classifyEvent: a failed load is judged on its response or failure event; a
   assert.equal(classifyEvent({ kind: "requestfailed", url: "file:///app/design/fonts/x.woff2", resourceType: "font" }), "warn");
   assert.equal(classifyEvent({ kind: "requestfailed", url: data, resourceType: "fetch" }), "err");
   assert.throws(() => classifyEvent({ kind: "dialog" }), /unknown event kind/);
+});
+
+test("eventLog: a font 404 that also fires requestfailed gives one warning; distinct URLs stay apart", () => {
+  const font = "http://127.0.0.1:1/fonts/x.woff2", img = "http://127.0.0.1:1/missing.png";
+  const { note, errs, warns } = eventLog();
+  note({ kind: "response", status: 404, url: font, resourceType: "font" }, `HTTP 404: ${font}`);
+  note({ kind: "requestfailed", url: font, resourceType: "font" }, `request failed: ${font}`);
+  note({ kind: "response", status: 404, url: img, resourceType: "image" }, `HTTP 404: ${img}`);
+  note({ kind: "requestfailed", url: img, resourceType: "image" }, `request failed: ${img}`);
+  note({ kind: "pageerror" }, "TypeError: a");
+  note({ kind: "pageerror" }, "TypeError: a");
+  note({ kind: "pageerror" }, "TypeError: b");
+  assert.deepEqual([...warns.values()], [`HTTP 404: ${font}`]);
+  assert.deepEqual([...errs.values()], [`HTTP 404: ${img}`, "TypeError: a", "TypeError: b"]);
 });

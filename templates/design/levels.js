@@ -402,14 +402,16 @@
     var fill = el.classList.contains("chart-fill");
     var H = fill ? Math.max(100, el.clientHeight) : o.h || 240, n = o.x.length, end = o.end == null ? n - 1 : o.end;
     var vis = o.series.filter(function (s) { return !s.hidden; });
+    /* On a log scale a value at or below 0 has no place: it is drawn as missing, like an unknown one. */
+    var pk = o.log ? function (v) { return known(v) && +v > 0; } : known;
     var lo = Infinity, hi = -Infinity;
     /* A value is drawn only when known (C.known): null, undefined, NaN, Infinity and non-numeric strings are
        missing, never 0 and never a point (docs/design.md, "Tables and numbers"). */
-    vis.forEach(function (s) { for (var i = 0; i <= end; i++) { var v = s.values[i]; if (known(v)) { v = +v; if (v < lo) lo = v; if (v > hi) hi = v; } } });
-    (o.hlines || []).forEach(function (l) { if (l.fit !== false) { lo = Math.min(lo, l.y); hi = Math.max(hi, l.y); } });
-    (o.bands || []).forEach(function (b) { if (b.fit) { lo = Math.min(lo, b.from); hi = Math.max(hi, b.to); } });
-    if (o.yMin != null) lo = Math.min(lo, o.yMin); if (o.yMax != null) hi = Math.max(hi, o.yMax);
-    if (!isFinite(lo)) { lo = 0; hi = 1; }
+    vis.forEach(function (s) { for (var i = 0; i <= end; i++) { var v = s.values[i]; if (pk(v)) { v = +v; if (v < lo) lo = v; if (v > hi) hi = v; } } });
+    (o.hlines || []).forEach(function (l) { if (l.fit !== false && pk(l.y)) { lo = Math.min(lo, l.y); hi = Math.max(hi, l.y); } });
+    (o.bands || []).forEach(function (b) { if (b.fit) { if (pk(b.from)) lo = Math.min(lo, b.from); if (pk(b.to)) hi = Math.max(hi, b.to); } });
+    if (pk(o.yMin)) lo = Math.min(lo, o.yMin); if (pk(o.yMax)) hi = Math.max(hi, o.yMax);
+    if (!isFinite(lo) || !isFinite(hi)) { lo = o.log ? 1 : 0; hi = o.log ? 10 : 1; }
     var tf = o.log ? Math.log : function (v) { return v; };
     var ticks;
     if (o.log) {
@@ -429,6 +431,7 @@
     function Y(v) { return T + (1 - (tf(v) - tlo) / (thi - tlo || 1)) * (H - T - B); }
     var g = "";
     (o.bands || []).forEach(function (b) {
+      if (!(b.to > lo && b.from < hi)) return; /* outside the scale (on a log scale also a band at or below 0) */
       var y1 = Y(Math.min(b.to, hi)), y0 = Y(Math.max(b.from, lo));
       g += '<rect x="' + L + '" y="' + y1 + '" width="' + (W - L - R) + '" height="' + Math.max(0, y0 - y1) + '" style="fill:' + b.color + ';opacity:' + (b.opacity || 0.12) + '"/>';
     });
@@ -456,6 +459,7 @@
        labels that would touch are pushed apart, top to bottom */
     var outs = [];
     (o.hlines || []).forEach(function (l) {
+      if (!pk(l.y)) return; /* a line at or below 0 has no place on a log scale */
       var y = Math.round(Y(l.y)) + 0.5;
       g += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '" style="stroke:' + l.color + ';stroke-width:' + (l.width || 1.25) + ';stroke-dasharray:' + (l.dash || "none") + '"/>';
       if (l.label && l.out) { outs.push({ y: y, l: l }); return; }
@@ -470,12 +474,12 @@
     vis.forEach(function (s) {
       var d = "", first = null, last = null, pen = false;
       for (var i = 0; i <= end; i++) {
-        var v = s.values[i]; if (!known(v)) { if (s.gaps) pen = false; continue; }
+        var v = s.values[i]; if (!pk(v)) { if (s.gaps) pen = false; continue; }
         d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(+v).toFixed(1); pen = true; if (first == null) first = i; last = i;
       }
       if (!d) return;
       if (s.area) {
-        var base = s.areaBase != null ? Y(s.areaBase) : H - B;
+        var base = s.areaBase != null && pk(s.areaBase) ? Y(+s.areaBase) : H - B; /* a base at or below 0 on a log scale: the axis */
         g += '<path d="' + d + "L" + X(last).toFixed(1) + " " + base + "L" + X(first).toFixed(1) + " " + base + 'Z" style="fill:' + s.color + ";opacity:" + (s.areaOpacity || "var(--fill-alpha)") + '"/>';
       }
       g += '<path d="' + d + '" style="fill:none;stroke:' + s.color + ";stroke-width:" + (s.width || 1.75) + ";stroke-dasharray:" + (s.dash || "none") + (s.opacity != null ? ";opacity:" + s.opacity : "") + ';stroke-linejoin:round;stroke-linecap:round"/>';
@@ -483,7 +487,7 @@
     var lastLab = -1e9;
     (o.markers || []).forEach(function (m) {
       if (m.i > end) return;
-      var s0 = vis[0], v = s0 && s0.values[m.i], x = X(m.i), y = known(v) ? Y(+v) : T;
+      var s0 = vis[0], v = s0 && s0.values[m.i], x = X(m.i), y = pk(v) ? Y(+v) : T;
       g += '<line x1="' + x + '" x2="' + x + '" y1="' + T + '" y2="' + (H - B) + '" style="stroke:' + m.color + ';stroke-width:1;stroke-dasharray:2 3;opacity:.7"/>' +
         '<circle cx="' + x + '" cy="' + y + '" r="4.5" style="fill:var(--surface);stroke:' + m.color + ';stroke-width:2"><title>' + esc(m.label) + "</title></circle>";
       /* short labels: skipped when too close to the previous one; anchored left of the line near the right edge */
@@ -504,7 +508,7 @@
       var date = o.x[i];
       lg.innerHTML = '<span class="date">' + esc(o.dateFmt ? o.dateFmt(date) : C.dateLabel(date, true)) + "</span>" + vis.map(function (s) {
         var v = s.values[i];
-        return '<span class="k"><i style="color:' + s.color + ';background:' + s.color + '"' + (s.dash ? ' class="dash"' : "") + "></i>" + esc(s.name) + " <b>" + (!known(v) ? "No trade" : (s.fmt || yFmt)(+v)) + "</b></span>";
+        return '<span class="k"><i style="color:' + s.color + ';background:' + s.color + '"' + (s.dash ? ' class="dash"' : "") + "></i>" + esc(s.name) + " <b>" + (!pk(v) ? "No data" : (s.fmt || yFmt)(+v)) + "</b></span>";
       }).join("");
     }
     legend(end);
@@ -513,7 +517,7 @@
       var r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / (r.width || W); /* window px to SVG px (zoom) */
       var i = Math.round((px - L) / (W - L - R) * (n - 1)); i = Math.max(0, Math.min(end, i));
       hov.style.display = ""; xl.setAttribute("x1", X(i)); xl.setAttribute("x2", X(i));
-      vis.forEach(function (s, k) { var v = s.values[i]; dots[k].style.display = known(v) ? "" : "none"; if (known(v)) { dots[k].setAttribute("cx", X(i)); dots[k].setAttribute("cy", Y(+v)); } });
+      vis.forEach(function (s, k) { var v = s.values[i]; dots[k].style.display = pk(v) ? "" : "none"; if (pk(v)) { dots[k].setAttribute("cx", X(i)); dots[k].setAttribute("cy", Y(+v)); } });
       legend(i);
     }
     svg.addEventListener("mousemove", move);

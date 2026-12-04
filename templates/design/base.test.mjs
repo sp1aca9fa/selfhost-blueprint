@@ -146,3 +146,41 @@ test("tokens.css: every Pro rule also covers a page with no data-level (Pro is t
     }
   }
 });
+
+// A chart element stub: records the SVG and the legend text C.line writes.
+function chartEl() {
+  const noop = () => {};
+  const node = () => ({ style: {}, setAttribute: noop, addEventListener: noop,
+    querySelector: () => node(), querySelectorAll: () => [node(), node(), node()] });
+  const el = { clientWidth: 600, clientHeight: 240, style: {}, classList: { contains: () => false },
+    querySelector: () => node(), addEventListener: noop, html: "" };
+  Object.defineProperty(el, "innerHTML", { set(v) { el.html = v; }, get() { return el.html; } });
+  const legend = { html: "" };
+  Object.defineProperty(legend, "innerHTML", { set(v) { legend.html = v; }, get() { return legend.html; } });
+  return { el, legend };
+}
+
+test("levels.js C.line: on a log scale, values, lines and bands at or below 0 are missing, never NaN", () => {
+  const C = loadC();
+  const { el, legend } = chartEl();
+  C.line(el, { x: ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"], log: true, legend,
+    series: [{ name: "A", values: [10, 0, 100, -5], color: "#000" }],
+    hlines: [{ y: 0, color: "#f00", label: "zero" }, { y: 50, color: "#0f0" }], bands: [{ from: -1, to: 0, color: "#00f", fit: true }] });
+  assert.ok(el.html.length > 0, "drew something");
+  assert.doesNotMatch(el.html, /NaN|Infinity/);
+  assert.match(legend.html, /No data/, "the last value (-5) shows as No data");
+  const { el: el2 } = chartEl();
+  C.line(el2, { x: ["a", "b"], log: true, series: [{ name: "B", values: [0, -1], color: "#000" }] });
+  assert.doesNotMatch(el2.html, /NaN|Infinity/, "no positive value at all");
+  const { el: el3 } = chartEl();
+  C.line(el3, { x: ["a", "b"], log: true, series: [{ name: "C", values: [1, 10], color: "#000", area: true, areaBase: 0 }] });
+  assert.doesNotMatch(el3.html, /NaN|Infinity/, "an area based at 0 on a log scale");
+});
+
+test("levels.js C.line: a missing value's legend says No data (not No trade)", () => {
+  const C = loadC();
+  const { el, legend } = chartEl();
+  C.line(el, { x: ["a", "b"], legend, series: [{ name: "A", values: [1, null], color: "#000" }] });
+  assert.match(legend.html, /No data/);
+  assert.doesNotMatch(legend.html, /No trade/);
+});
