@@ -672,9 +672,20 @@ export const doneFile = (indexPath) => indexPath.replace(/\.md$/, '-done.md');
 const ownEntry = (id, rel) => new RegExp(`^- \\d{4}-\\d{2}-\\d{2}: ${id} \\(.*; detail: ${rel}/detail/${id}\\.md$`, 'm'); // done's own entry, any date (never a hand-written line)
 
 const MOVED = /^moved out \(\d{4}-\d{2}-\d{2}\)$/gm; // one per finished done, in detail/<id>.md
-function writeWhole(path, text) { // through a temporary file and a rename: never half written
-  writeFileSync(`${path}.tmp-${process.pid}`, text);
-  renameSync(`${path}.tmp-${process.pid}`, path);
+// Through a temporary file and a rename, so never half written; except a file the sandbox mounts on its own
+// (a project session's view of the global done file), which cannot be replaced, only written (EBUSY; EXDEV
+// across mounts): that one is written in place, as build does the index (W90). The temporary file never stays.
+function writeWhole(path, text) {
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    if (e.code !== 'EBUSY' && e.code !== 'EXDEV') throw e;
+    writeFileSync(path, text);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* renamed: gone already */ }
+  }
 }
 
 // Moves an item out without dropping text (W21, W22), one run at a time (actions/.lock): (0) build, then

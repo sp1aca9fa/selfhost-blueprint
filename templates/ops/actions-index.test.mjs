@@ -1037,3 +1037,35 @@ test('split refused at its lock leaves no folder it made, and keeps one that was
   lockWaitMs('soon', () => assert.throws(() => split(index, '2026-11-28'), /whole number/));
   assert.ok(existsSync(join(root, 'actions')));
 });
+
+test('done writes in place when the sandbox refuses the rename (EBUSY, W90), and rethrows other errors', async () => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const real = fs.renameSync;
+  const refuse = (code) => { fs.renameSync = () => { throw Object.assign(new Error(code), { code }); }; syncBuiltinESMExports(); };
+  try {
+    const { dir, index } = setup({ 'C2.md': item('C2', 'comment') });
+    writeFileSync(join(dir, '..', 'actions-done.md'), '# Done\n\n## Comments read\n');
+    build(index);
+    refuse('EBUSY');
+    doneItem(index, 'C2', 'read', { today: '2026-11-28' });
+    assert.match(readFileSync(join(dir, '..', 'actions-done.md'), 'utf8'), /^- 2026-11-28: C2 \(.*\): read; detail:/m);
+    assert.ok(!existsSync(join(dir, 'C2.md')));
+    assert.deepEqual(readdirSync(join(dir, '..')).filter((n) => n.includes('.tmp-')), []);
+    assert.deepEqual(readdirSync(join(dir, 'detail')).filter((n) => n.includes('.tmp-')), []);
+    const second = setup({ 'C3.md': item('C3', 'comment') });
+    writeFileSync(join(second.dir, '..', 'actions-done.md'), '# Done\n\n## Comments read\n');
+    build(second.index);
+    refuse('EACCES');
+    assert.throws(() => doneItem(second.index, 'C3', 'read', { today: '2026-11-28' }), /EACCES/);
+    const tmps = (d) => readdirSync(d, { recursive: true }).filter((n) => String(n).includes('.tmp-'));
+    assert.deepEqual(tmps(join(second.dir, '..')), [], 'no temporary file after a refused rename');
+    const third = setup({ 'C4.md': item('C4', 'comment') });
+    writeFileSync(join(third.dir, '..', 'actions-done.md'), '# Done\n\n## Comments read\n');
+    build(third.index);
+    refuse('EXDEV');
+    doneItem(third.index, 'C4', 'read', { today: '2026-11-28' });
+    assert.match(readFileSync(join(third.dir, '..', 'actions-done.md'), 'utf8'), /: C4 \(/);
+    assert.deepEqual(tmps(join(third.dir, '..')), []);
+  } finally { fs.renameSync = real; syncBuiltinESMExports(); }
+});
