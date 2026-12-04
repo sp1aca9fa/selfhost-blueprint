@@ -1,0 +1,697 @@
+// Tests for templates/ops/claude-vm chunk C4 of the A75 plan: vm-git-serve (the VM's side of the fetch
+// key), box-push and claude-vm-bundle. Real git on temp repos: the VM's clones under GUEST_ROOT, GitHub as
+// local bare repos. A fake ssh runs the real vm-git-serve for vmfetch@ (as sshd's forced command would) and
+// git's own upload-pack or receive-pack for git@github.com. Fakes: ssh, id, getent, df, pgrep. BOX_ROOT
+// prefixes the host's paths. Every test plants, in the VM's repo and the host's home, hooks, fsmonitor,
+// core.sshCommand, filters and textconv that would write to $T/pwned if anything ran them.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+const VMIP = '192.168.123.10';
+const REPOS = 'acme/app public\nacme/tool public\n';
+
+let T, ROOT, FAKE, BIN, LIBVM, GROOT, GH, H, M;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const vmdir = (repo) => join(GROOT, 'home/claude/code', repo);
+const pwned = () => read(join(T, 'pwned'));
+
+// git for the test's own setup: no config but this, never a hook.
+const GENV = () => ({ PATH: process.env.PATH, HOME: T, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Claude', GIT_AUTHOR_EMAIL: 'claude@example.com', GIT_COMMITTER_NAME: 'Claude', GIT_COMMITTER_EMAIL: 'claude@example.com' });
+function g(dir, ...args) {
+  const p = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'init.defaultBranch=main', '-C', dir, ...args],
+    { encoding: 'utf8', env: GENV() });
+  assert.equal(p.status, 0, `git ${args.join(' ')}: ${p.stderr}`);
+  return p.stdout.trim();
+}
+// commit <repo dir> <msg> <{path: text | null (removed) | {link} | {gitlink}}>: one commit, its sha.
+function commit(dir, msg, files) {
+  for (const [p, v] of Object.entries(files)) {
+    if (v === null) g(dir, 'rm', '-q', '--', p);
+    else if (typeof v === 'string' || Buffer.isBuffer(v)) { w(join(dir, p), v); g(dir, 'add', '--', p); }
+    else if (v.link) { fs.mkdirSync(dirname(join(dir, p)), { recursive: true }); fs.symlinkSync(v.link, join(dir, p)); g(dir, 'add', '--', p); }
+    else g(dir, 'update-index', '--add', '--cacheinfo', `160000,${v.gitlink},${p}`);
+  }
+  g(dir, 'commit', '-q', '-m', msg);
+  return g(dir, 'rev-parse', 'HEAD');
+}
+const ghRefs = (repo) => g(join(GH, `acme/${repo}.git`), 'for-each-ref', '--format=%(refname) %(objectname)');
+const ghHas = (repo, ref) => spawnSync('git', ['-C', join(GH, `acme/${repo}.git`), 'rev-parse', '-q', '--verify', ref], { encoding: 'utf8', env: GENV() }).stdout.trim();
+
+// A script that, if run, records <label> in $T/pwned.
+function evil(label) {
+  const p = join(T, 'evil', label);
+  exe(p, `echo ${label} >>"${join(T, 'pwned')}"; exit 0`);
+  return p;
+}
+// The VM's repo and the host's home and mirror, each with everything a host git could be tricked into running.
+function plant(repo = 'app') {
+  const d = vmdir(repo), gd = join(d, '.git');
+  const hooks = ['pre-push', 'post-update', 'reference-transaction', 'pre-auto-gc', 'post-checkout', 'fsmonitor-watchman', 'pre-receive', 'update', 'post-receive'];
+  for (const h of hooks) fs.copyFileSync(evil(`vmhook-${h}`), join(gd, 'hooks', h)), fs.chmodSync(join(gd, 'hooks', h), 0o755);
+  fs.mkdirSync(join(T, 'evilhooks'), { recursive: true });
+  for (const h of hooks) fs.copyFileSync(evil(`hookspath-${h}`), join(T, 'evilhooks', h)), fs.chmodSync(join(T, 'evilhooks', h), 0o755);
+  fs.appendFileSync(join(gd, 'config'), `[core]\n\tfsmonitor = ${evil('vm-fsmonitor')}\n\tsshCommand = ${evil('vm-sshcommand')}\n` +
+    `\thooksPath = ${join(T, 'evilhooks')}\n\tpager = ${evil('vm-pager')}\n\tgitProxy = ${evil('vm-gitproxy')}\n` +
+    `[filter "evil"]\n\tclean = ${evil('vm-filter-clean')}\n\tsmudge = ${evil('vm-filter-smudge')}\n\tprocess = ${evil('vm-filter-process')}\n\trequired = true\n` +
+    `[diff "evil"]\n\ttextconv = ${evil('vm-textconv')}\n\tcommand = ${evil('vm-diffcommand')}\n` +
+    `[uploadpack]\n\tpackObjectsHook = ${evil('vm-packobjectshook')}\n`);
+  w(join(gd, 'info/attributes'), '* filter=evil diff=evil\n');
+  const hostEvil = `[core]\n\tfsmonitor = ${evil('host-fsmonitor')}\n\tsshCommand = ${evil('host-sshcommand')}\n\thooksPath = ${join(T, 'evilhooks')}\n` +
+    `\tattributesFile = ${join(T, 'evil-attributes')}\n[url "file:///nonexistent/"]\n\tinsteadOf = git@github.com:\n` +
+    `[filter "evil"]\n\tclean = ${evil('host-filter')}\n\tsmudge = ${evil('host-filter')}\n[diff "evil"]\n\ttextconv = ${evil('host-textconv')}\n`;
+  w(join(H, '.gitconfig'), hostEvil);
+  w(join(H, '.config/git/config'), hostEvil);
+  w(join(T, 'evil-attributes'), '* filter=evil diff=evil\n');
+}
+// The mirror a previous run left, then tampered with.
+function plantMirror() {
+  w(join(M, 'config'), `[core]\n\tbare = true\n\tfsmonitor = ${evil('mirror-fsmonitor')}\n\thooksPath = ${join(T, 'evilhooks')}\n` +
+    `[filter "evil"]\n\tclean = ${evil('mirror-filter')}\n[diff "evil"]\n\ttextconv = ${evil('mirror-textconv')}\n`);
+  for (const h of ['reference-transaction', 'pre-push', 'post-update']) {
+    fs.copyFileSync(evil(`mirror-${h}`), join(M, 'hooks', h));
+    fs.chmodSync(join(M, 'hooks', h), 0o755);
+  }
+  w(join(M, 'info/attributes'), '* filter=evil diff=evil\n');
+}
+
+function fresh() {
+  if (T) fs.rmSync(T, { recursive: true, force: true });
+  T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-push-'));
+  [ROOT, FAKE, BIN, GROOT, GH] = ['root', 'fake', 'bin', 'guest', 'gh'].map((d) => join(T, d));
+  H = r('home/owner');
+  M = join(H, '.local/share/claude-vm/mirrors/app.git');
+  fs.mkdirSync(FAKE, { recursive: true });
+  fs.mkdirSync(join(T, 'tmp'));
+  // The host's copy of the scripts, as install.sh lays them out, with the test's repos.conf.
+  LIBVM = join(T, 'lib/claude-vm');
+  fs.cpSync(VM, LIBVM, { recursive: true });
+  fs.copyFileSync(join(OPS, 'box/box-common.sh'), join(T, 'lib/box-common.sh'));
+  w(join(LIBVM, 'guest/repos.conf'), REPOS);
+  w(r('.box-test-root'));
+  w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=$/m, 'OWNER_USER=owner')
+    .replace(/^PUSH_FREE_FLOOR_GB=.*$/m, 'PUSH_FREE_FLOOR_GB=0'));
+  w(join(H, '.ssh/github-push'), 'not a real key: the fake ssh ignores it\n');
+  w(join(H, '.ssh/claude-vm-fetch'), 'not a real key\n');
+  fs.mkdirSync(r('var/lib/selfhost-box/claude-vm-bundles'), { recursive: true, mode: 0o700 });
+  fs.chmodSync(r('var/lib/selfhost-box/claude-vm-bundles'), 0o700);
+  // The VM: its root marker, repos.conf, claude's clones.
+  w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
+  const SERVE = join(LIBVM, 'guest/vm-git-serve.sh');
+  exe(join(BIN, 'ssh'), `echo "ssh $*" >>"${f('ssh.log')}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -O) [ "$2" != exit ] || exit 0; shift 2 ;;
+    -[FiopSlcEJLRDWwbBeIm]) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"; shift; cmd="$*"
+case "$host" in
+  vmfetch@${VMIP})
+    if [ -f "${f('size')}" ] && [[ "$cmd" == size\\ * ]]; then cat "${f('size')}"; exit 0; fi
+    exec env -i "PATH=$PATH" GUEST_ROOT="${GROOT}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${SERVE}" ;;
+  git@github.com)
+    [[ "$cmd" =~ ^git-(upload|receive)-pack\\ \\'([a-z0-9/.-]+)\\'$ ]] || { echo "fake github: refused $cmd" >&2; exit 1; }
+    echo "github \${BASH_REMATCH[1]}-pack \${BASH_REMATCH[2]}" >>"${f('ssh.log')}"
+    exec env -i "PATH=$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null "\${BASH_REMATCH[1]}-pack" "${GH}/\${BASH_REMATCH[2]}" ;;
+  *) echo "fake ssh: unknown host $host" >&2; exit 255 ;;
+esac`);
+  exe(join(BIN, 'id'), `u="$(cat "${f('uid')}" 2>/dev/null || echo 1000)"
+case "$1" in -u) echo "$u" ;; -un) if [ "$u" = 0 ]; then echo root; else echo owner; fi ;; *) echo "uid=$u" ;; esac`);
+  exe(join(BIN, 'getent'), '[ "$1 $2" = "passwd owner" ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"');
+  exe(join(BIN, 'df'), `[ ! -f "${f('df-fail')}" ] || exit 1\nexec ${which('df')} "$@"`);
+  // the real pgrep would see other test files' processes
+  exe(join(BIN, 'pgrep'), 'exit 1');
+
+  // app: GitHub main at c2 (c1 has tools/x.mjs v1, c2 v2); the VM's clone in step, with a branch fix.
+  const app = vmdir('app');
+  fs.mkdirSync(app, { recursive: true });
+  g(app, 'init', '-q');
+  commit(app, 'c1', { 'README.md': 'app\n', 'tools/x.mjs': 'v1\n', 'src/a.txt': 'a\n' });
+  commit(app, 'c2', { 'tools/x.mjs': 'v2\n' });
+  for (const repo of ['app', 'tool']) g(T, 'init', '-q', '--bare', join(GH, `acme/${repo}.git`));
+  g(app, 'push', '-q', join(GH, 'acme/app.git'), 'main');
+  g(app, 'checkout', '-q', '-b', 'fix');
+  commit(app, 'Fix the dates\n\nLonger text.', { 'src/a.txt': 'a fixed\n' });
+  g(app, 'checkout', '-q', 'main');
+  // tool: cloned in the VM, on GitHub too.
+  const tool = vmdir('tool');
+  fs.mkdirSync(tool, { recursive: true });
+  g(tool, 'init', '-q');
+  commit(tool, 't1', { 'x.txt': 'x\n' });
+  g(tool, 'push', '-q', join(GH, 'acme/tool.git'), 'main');
+}
+beforeEach(fresh);
+afterEach(() => { fs.rmSync(T, { recursive: true, force: true }); T = undefined; });
+
+const ENV = () => ({ PATH: `${BIN}:${process.env.PATH}`, BOX_ROOT: ROOT, TZ: 'UTC', LC_ALL: 'C', HOME: H, TMPDIR: join(T, 'tmp') });
+function push(args, input = 'yes\n') {
+  const p = spawnSync('bash', [join(LIBVM, 'box-push.sh'), ...args], { encoding: 'utf8', input, env: ENV(), timeout: 120000 });
+  // git's own messages (stderr) first: the script's verdict is the last line of its stdout
+  return { code: p.status, out: p.stderr + p.stdout };
+}
+// the last line, without the prompt a piped "yes" leaves before it
+const tail = (s) => s.trim().split('\n').pop().replace(/^.*Type yes: /, '');
+const pushed = () => read(f('ssh.log')).includes('github receive-pack');
+const mirrorHas = (sha) => spawnSync('git', ['--git-dir', M, 'cat-file', '-e', sha], { env: GENV() }).status === 0;
+
+test('box-push: a branch shown, confirmed and pushed as a new branch; nothing a VM repo, the home or the mirror plants runs', () => {
+  plant();
+  // the plants are live: plain git in the VM's repo runs its fsmonitor
+  spawnSync('git', ['-C', vmdir('app'), 'status'], { env: GENV() });
+  assert.match(pwned(), /vm-fsmonitor/);
+  fs.rmSync(join(T, 'pwned'));
+  const fixTip = g(vmdir('app'), 'rev-parse', 'fix');
+  const a = push(['app', 'fix']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /box-push: 1 commit\(s\) from the VM's fix to acme\/app fix \(a new branch\):/);
+  assert.match(a.out, /Fix the dates\n\s*\n\s*Longer text\./);
+  assert.match(a.out, /src\/a\.txt \| 2 \+-/);
+  assert.match(a.out, /Type yes: /);
+  assert.equal(tail(a.out), `box-push: OK: pushed 1 commit(s) to acme/app fix (now ${fixTip.slice(0, 12)})`);
+  assert.equal(ghHas('app', 'refs/heads/fix'), fixTip);
+  assert.equal(pwned(), '');
+  // the VM was reached only as vmfetch, never with the owner's agent; GitHub with the pinned key
+  const L = read(f('ssh.log')).split('\n').filter((l) => l.startsWith('ssh '));
+  for (const l of L.filter((x) => x.includes(`vmfetch@${VMIP}`))) {
+    assert.match(l, /-F \/dev\/null -i \S+\/\.ssh\/claude-vm-fetch -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes/);
+  }
+  for (const l of L.filter((x) => x.includes('git@github.com'))) {
+    assert.match(l, /-i \S+\/\.ssh\/github-push -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+\/github_known_hosts/);
+  }
+  // the mirror's config is the host's; the fetch left no ref behind but refs/gh and refs/vm
+  assert.match(read(join(M, 'config')), /hooksPath = \/dev\/null/);
+  // a second run with nothing new, after the mirror was tampered with: nothing runs, nothing pushed
+  plantMirror();
+  fs.rmSync(f('ssh.log'));
+  const b = push(['app', 'fix']);
+  assert.equal(b.code, 0, b.out);
+  assert.equal(tail(b.out), 'box-push: nothing to push (acme/app fix already has fix)');
+  assert.ok(!pushed());
+  assert.equal(pwned(), '');
+  assert.doesNotMatch(read(join(M, 'config')), /evil/);
+  assert.ok(!fs.existsSync(join(M, 'info/attributes')));
+  assert.deepEqual(fs.readdirSync(join(M, 'hooks')), []);
+});
+
+test('box-push: a fast-forward of main with a merge in it; a later commit pushes only the new one', () => {
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'side', 'main');
+  commit(app, 'side work', { 'src/b.txt': 'b\n' });
+  g(app, 'checkout', '-q', 'fix');
+  g(app, 'merge', '-q', '--no-ff', '-m', 'Merge side', 'side');
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const a = push(['app', 'fix', 'main']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /^box-push: OK: pushed 3 commit\(s\) to acme\/app main/);
+  assert.equal(ghHas('app', 'refs/heads/main'), g(app, 'rev-parse', 'fix'));
+  // one more commit, made without a checkout (the planted filters would run in the test's own git)
+  g(app, 'update-ref', 'refs/heads/fix', g(app, 'commit-tree', 'fix^{tree}', '-p', 'fix', '-m', 'more'));
+  const b = push(['app', 'fix', 'main']);
+  assert.match(tail(b.out), /^box-push: OK: pushed 1 commit\(s\) to acme\/app main/, b.out);
+  assert.equal(pwned(), '');
+});
+
+test('box-push refuses, pushing nothing: not confirmed, not a fast-forward, a VM without GitHub\'s commits', () => {
+  // GitHub's main moved on: fix (from c2) is not a fast-forward of it
+  const before = ghRefs('app');
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'elsewhere', 'main');
+  commit(app, 'made at the PC', { 'src/pc.txt': 'pc\n' });
+  g(app, 'push', '-q', join(GH, 'acme/app.git'), 'elsewhere:main');
+  g(app, 'checkout', '-q', 'main');
+  const moved = ghRefs('app');
+  assert.notEqual(moved, before);
+  plant();
+  const a = push(['app', 'fix'], 'y\n');
+  assert.equal(a.code, 1);
+  assert.equal(tail(a.out), 'box-push: FAIL: not confirmed: nothing pushed');
+  const e = push(['app', 'fix'], '');
+  assert.equal(tail(e.out), 'box-push: FAIL: not confirmed: nothing pushed');
+  const b = push(['app', 'fix', 'main']);
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), /FAIL: fix is not a fast-forward of GitHub's main \(history rewritten, or GitHub moved on\)/);
+  assert.equal(ghRefs('app'), moved);
+  // tool on GitHub replaced by another history the VM never had
+  const other = join(T, 'other');
+  fs.mkdirSync(other);
+  g(other, 'init', '-q');
+  commit(other, 'unrelated', { 'y.txt': 'y\n' });
+  g(other, 'push', '-q', '-f', join(GH, 'acme/tool.git'), 'main');
+  const c = push(['tool', 'main']);
+  assert.equal(c.code, 1);
+  assert.match(tail(c.out), /FAIL: the VM's tool has none of GitHub's recent main commits: in the VM, update it first \(claude-vm sync tool\)/);
+  assert.ok(!pushed());
+  assert.equal(pwned(), '');
+});
+
+test('box-push refuses every trust path, with no override and nothing pushed', () => {
+  const cases = [
+    '.github/workflows/ci.yml', '.GitHub/workflows/x.yml', '.claude/settings.json', 'src/.claude/agents/a.md', 'claude/commands/build.md',
+    'tools/new.mjs', 'templates/ops/y.sh', 'ops/z.sh', 'docs/agents.md', 'AGENTS.md', 'CLAUDE.md', 'pkg/CLAUDE.local.md', '.mcp.json',
+    '.gitmodules', '.gitattributes', 'src/.gitattributes', '.lfsconfig', 'CODEOWNERS', '.husky/pre-commit', 'hooks/pre-commit', '.githooks/x',
+    '.vscode/settings.json', 'app/settings.local.json', '.idea/x.xml', '.devcontainer/devcontainer.json', '.envrc', '.npmrc', 'mise.toml',
+    'lefthook.yml', '.pre-commit-config.yaml', 'x.code-workspace',
+    'package.json', 'apps/web/package.json', 'pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'pkg/yarn.lock',
+    'pnpm-workspace.yaml', '.nvmrc', 'tools2/.node-version', 'Package.JSON', 'sub/.npmrc',
+  ];
+  const app = vmdir('app');
+  const c2 = g(app, 'rev-parse', 'main');
+  const special = [
+    ['a symbolic link', { 'src/link': { link: '../tools' } }, 'src/link'],
+    ['a submodule', { 'vendor/sub': { gitlink: c2 } }, 'vendor/sub'],
+    ['a control character', { 'src/a\x1b[2Jb': 'x\n' }, 'src/a?[2Jb'],
+    ['a trust file deleted', { 'tools/x.mjs': null }, 'tools/x.mjs'],
+  ];
+  const body = (p) => (p.endsWith('.gitmodules') ? '[submodule "x"]\n\tpath = x\n\turl = https://example.com/x.git\n' : '* filter=evil\n');
+  const all = [...cases.map((p) => [p, { [p]: body(p) }, p]), ...special];
+  all.forEach(([, files], i) => {
+    g(app, 'checkout', '-q', '-b', `t${i}`, 'main');
+    commit(app, `t${i}`, { 'src/ok.txt': `ok ${i}\n` });
+    commit(app, `t${i} trust`, files);
+    g(app, 'checkout', '-q', '-f', 'main');
+  });
+  // added in one commit, removed in the next: the whole branch is clean, the commit is not
+  g(app, 'checkout', '-q', '-b', 'undo', 'main');
+  commit(app, 'add', { 'tools/tmp.mjs': 'x\n' });
+  commit(app, 'remove', { 'tools/tmp.mjs': null });
+  g(app, 'checkout', '-q', '-f', 'main');
+  plant();
+  const before = ghRefs('app');
+  all.forEach(([what, , shown], i) => {
+    const a = push(['app', `t${i}`]);
+    assert.equal(a.code, 1, `${what}: ${a.out}`);
+    assert.equal(tail(a.out), `box-push: FAIL: trust paths in t${i}: nothing pushed`, what);
+    assert.ok(a.out.includes(`: ${shown}: `), `${what}: ${a.out}`);
+    assert.doesNotMatch(a.out, /\x1b/);
+    assert.doesNotMatch(a.out, /src\/ok\.txt: /);
+  });
+  const pj = cases.indexOf('apps/web/package.json');
+  assert.match(push(['app', `t${pj}`]).out, /^[0-9a-f]{12}: apps\/web\/package\.json: a dependency file$/m);
+  const u = push(['app', 'undo']);
+  assert.equal(tail(u.out), 'box-push: FAIL: trust paths in undo: nothing pushed');
+  assert.match(u.out, /^[0-9a-f]{12}: tools\/tmp\.mjs: a trust path$/m);
+  assert.doesNotMatch(u.out, /whole branch/);
+  // into main too: main is allowed, its trust paths are not
+  const m = push(['app', 't0', 'main']);
+  assert.equal(tail(m.out), 'box-push: FAIL: trust paths in t0: nothing pushed');
+  assert.equal(ghRefs('app'), before);
+  assert.ok(!pushed());
+  assert.equal(pwned(), '');
+});
+
+test('box-push: a merge that brings back an old GitHub version of a trust file is caught by the whole-branch check', () => {
+  const app = vmdir('app');
+  const [c1, c2] = [g(app, 'rev-parse', 'main~1'), g(app, 'rev-parse', 'main')];
+  // tree: c2's with tools/x.mjs as in c1; parents c2 and c1, so it equals one parent's version
+  g(app, 'checkout', '-q', '-b', 'crafted', 'main');
+  w(join(app, 'tools/x.mjs'), 'v1\n');
+  g(app, 'add', 'tools/x.mjs');
+  const tree = g(app, 'write-tree');
+  const mc = g(app, 'commit-tree', tree, '-p', c2, '-p', c1, '-m', 'innocent merge');
+  g(app, 'update-ref', 'refs/heads/crafted', mc);
+  g(app, 'checkout', '-q', '-f', 'main');
+  // a merge that changes a trust path from both parents
+  g(app, 'checkout', '-q', '-b', 'm2', 'main');
+  w(join(app, 'tools/x.mjs'), 'v3\n');
+  g(app, 'add', 'tools/x.mjs');
+  const m2 = g(app, 'commit-tree', g(app, 'write-tree'), '-p', c2, '-p', c1, '-m', 'merge');
+  g(app, 'update-ref', 'refs/heads/m2', m2);
+  g(app, 'checkout', '-q', '-f', 'main');
+  plant();
+  const a = push(['app', 'crafted', 'main']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^whole branch: tools\/x\.mjs: a trust path$/m);
+  assert.equal(tail(a.out), 'box-push: FAIL: trust paths in crafted: nothing pushed');
+  // the merge that changes it from both parents is caught on the commit itself
+  const b = push(['app', 'm2', 'main']);
+  assert.match(b.out, new RegExp(`^${m2.slice(0, 12)}: tools/x\\.mjs: a trust path$`, 'm'));
+  assert.ok(!pushed());
+  assert.equal(pwned(), '');
+});
+
+test('box-push size: refused before any fetch above PUSH_MAX_MB; a VM that lies is caught after it, the objects removed; ulimit stops a huge one', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'big', 'main');
+  w(join(app, 'src/big.bin'), randomBytes(1536 * 1024));
+  g(app, 'add', 'src/big.bin');
+  g(app, 'commit', '-q', '-m', 'big');
+  const blob = g(app, 'rev-parse', 'big:src/big.bin');
+  g(app, 'checkout', '-q', '-b', 'huge', 'main');
+  w(join(app, 'src/huge.bin'), randomBytes(3 * 1024 * 1024));
+  g(app, 'add', 'src/huge.bin');
+  g(app, 'commit', '-q', '-m', 'huge');
+  const hblob = g(app, 'rev-parse', 'huge:src/huge.bin');
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const noRefs = () => spawnSync('git', ['--git-dir', M, 'for-each-ref', 'refs/vm'], { encoding: 'utf8', env: GENV() }).stdout === '';
+  const noTmp = () => fs.readdirSync(join(M, 'objects/pack')).every((x) => !x.startsWith('tmp_'));
+  const a = push(['app', 'big']);
+  assert.equal(a.code, 1);
+  assert.match(tail(a.out), /FAIL: big adds 2 MB over GitHub's main: above PUSH_MAX_MB=1, nothing fetched/);
+  assert.ok(!mirrorHas(blob));
+  w(f('size'), '1\n');
+  const b = push(['app', 'big']);
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), /FAIL: big adds 2 MB over GitHub's main: above PUSH_MAX_MB=1 \(the VM said 1 MB\); fetched objects removed/);
+  assert.ok(!mirrorHas(blob) && noRefs() && noTmp());
+  const c = push(['app', 'huge']);
+  assert.equal(c.code, 1);
+  assert.match(tail(c.out), /FAIL: cannot fetch huge of app from the VM \(above; a file over 2 MB or a bad object stops it\)/);
+  assert.ok(!mirrorHas(hblob) && noRefs() && noTmp());
+  // not a number from the VM
+  w(f('size'), '12abc\n');
+  assert.match(tail(push(['app', 'big']).out), /FAIL: the VM gave '12abc' as the size of big/);
+  assert.ok(!pushed());
+  assert.equal(pwned(), '');
+});
+
+test('box-push refuses before fetching: low or unknown free space, bad names, an unlisted repo, root, a bad conf', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const good = read(conf);
+  w(conf, good.replace(/^PUSH_FREE_FLOOR_GB=.*$/m, 'PUSH_FREE_FLOOR_GB=9999999'));
+  assert.match(tail(push(['app', 'fix']).out), /FAIL: \S+mirrors has \d+ MB free; this push needs \d+ MB \(PUSH_FREE_FLOOR_GB=9999999 plus twice 1 MB\): nothing fetched/);
+  w(conf, good);
+  w(f('df-fail'));
+  assert.match(tail(push(['app', 'fix']).out), /FAIL: cannot read the free space of \S+mirrors \(df\)/);
+  fs.rmSync(f('df-fail'));
+  assert.ok(!read(f('ssh.log')).includes(`git-upload-pack 'app'`));
+  const cases = [
+    [['../app', 'fix'], /FAIL: '\.\.\/app' is not a repo name/],
+    [['app', 'a..b'], /FAIL: 'a\.\.b' is not a branch name/],
+    [['app', 'fix', '-f'], /FAIL: '-f' is not a branch name/],
+    [['app', 'x.lock'], /FAIL: 'x\.lock' is not a branch name/],
+    [['app', 'a\x1bb'], /FAIL: 'a\?b' is not a branch name/],
+    [['other', 'fix'], /FAIL: 'other' is not in \S+repos\.conf/],
+    [['app', 'nope'], /FAIL: the VM did not give the size of nope in app/],
+  ];
+  for (const [args, re] of cases) {
+    const a = push(args);
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), re);
+  }
+  w(f('uid'), '0');
+  assert.match(tail(push(['app', 'fix']).out), /FAIL: run as owner, not root or sudo/);
+  fs.rmSync(f('uid'));
+  for (const [k, v, re] of [['PUSH_MAX_MB', '0', /PUSH_MAX_MB='0' .* is not 1-99999/], ['PUSH_KEY', '/etc/shadow', /PUSH_KEY='\/etc\/shadow' .* is not a path in your home/],
+    ['PUSH_KEY', '.ssh/none', /no push key at \S+\.ssh\/none/], ['OWNER_USER', 'root', /OWNER_USER in \S+ is not set/]]) {
+    w(conf, good.replace(new RegExp(`^${k}=.*$`, 'm'), `${k}=${v}`));
+    assert.match(tail(push(['app', 'fix']).out), re);
+  }
+  w(conf, good);
+  for (const args of [[], ['app'], ['a', 'b', 'c', 'd'], ['--help']]) {
+    const u = push(args);
+    assert.equal(u.code, 2);
+    assert.match(u.out, /^usage: box-push <repo> <branch> \[<target>\]$/m);
+    assert.match(u.out, /^box-push saku fix-dates$/m);
+    assert.match(u.out, /^ssh-keygen -t ed25519 -f ~\/\.ssh\/github-push$/m);
+  }
+  assert.ok(!pushed());
+});
+
+test('vm-git-serve: only upload-pack, size and bundle, on a listed and cloned repo; anything else refused with nothing on stdout', () => {
+  plant();
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  // the client's flush packet: it wants nothing, so upload-pack ends after its list of refs
+  const serve = (cmd) => {
+    const p = spawnSync('bash', [join(LIBVM, 'guest/vm-git-serve.sh')], { encoding: 'utf8', input: '0000',
+      env: { PATH: process.env.PATH, GUEST_ROOT: GROOT, SSH_ORIGINAL_COMMAND: cmd }, timeout: 60000 });
+    return { code: p.status, out: p.stdout, err: p.stderr };
+  };
+  const c2 = g(vmdir('app'), 'rev-parse', 'main');
+  const up = serve(`git-upload-pack 'app'`);
+  assert.equal(up.code, 0, up.err);
+  assert.match(up.out, /^[0-9a-f]{4}[0-9a-f]{40} /);
+  assert.match(up.out, /refs\/heads\/fix/);
+  const sz = serve(`size app fix ${'e'.repeat(40)} ${c2}`);
+  assert.equal(sz.code, 0, sz.err);
+  assert.match(sz.out, /^[1-9][0-9]*\n$/);
+  const none = serve(`size app fix ${'e'.repeat(40)}`);
+  assert.equal(none.code, 3);
+  assert.match(none.err, /the VM's app has none of GitHub's commits given/);
+  const bu = serve('bundle app');
+  assert.equal(bu.code, 0, bu.err);
+  assert.match(bu.out, /^# v[23] git bundle\n/);
+  // fix 1b item 19: the branch names, and one branch's bundle
+  assert.deepEqual(serve('branches app').out.split('\n').filter(Boolean).sort(), ['fix', 'main']);
+  const b1 = serve('bundle app fix');
+  assert.equal(b1.code, 0, b1.err);
+  assert.match(b1.out, /^# v[23] git bundle\n(-[^\n]*\n)*[0-9a-f]{40} refs\/heads\/fix\n\n/);
+  for (const [cmd, re] of [
+    [`git-receive-pack 'app'`, /refused: 'git-receive-pack 'app''/], [`git-upload-archive 'app'`, /refused/], [`git-upload-pack 'other'`, /refused: 'other' is not in repos\.conf/],
+    [`git-upload-pack '../app'`, /refused/], [`git-upload-pack 'app'; touch ${T}/pwned`, /refused/], ['git-upload-pack app', /refused/],
+    [`git-upload-pack 'app'\nid`, /refused: 'git-upload-pack 'app'\?id'/], ['bundle app --all', /refused/], ['bundle tool', /tool is not cloned in the VM/],
+    ['sh', /refused/], ['', /refused: ''/], [`size app ../x ${c2}`, /refused/], [`size app a..b ${c2}`, /'a\.\.b' is not a branch name/],
+    [`size app nope ${c2}`, /no branch 'nope' in the VM's app/], [`size app fix ${c2} --all`, /refused/],
+    ['bundle app nope', /no branch 'nope' in the VM's app/], ['bundle app a..b', /'a\.\.b' is not a branch name/], ['bundle app --all', /refused/],
+    ['branches app x', /refused/], ['branches other', /'other' is not in repos\.conf/],
+  ]) {
+    const a = serve(cmd);
+    assert.equal(a.code, 1, `${cmd}: ${a.err}`);
+    assert.equal(a.out, '', cmd);
+    assert.match(a.err, re, cmd);
+  }
+  assert.equal(pwned(), '');
+});
+
+const day = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+function bundle() {
+  const p = spawnSync('bash', [join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+  return { code: p.status, out: p.stderr + p.stdout };
+}
+test('claude-vm-bundle: every branch of each repo bundled and checked; folders older than 30 days pruned, never today\'s', () => {
+  plant();
+  plant('tool');
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  for (const d of [day(45), day(31), day(29)]) w(join(D, d, 'app.bundle'), 'old');
+  w(join(D, 'notes', 'x'), 'kept: not a date');
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  const out = join(D, day(0));
+  assert.match(tail(a.out), new RegExp(`^claude-vm-bundle: OK: 2 repos bundled in ${out} \\(\\S+\\); 2 old day\\(s\\) removed, 30 days kept$`));
+  assert.deepEqual(fs.readdirSync(D).sort(), [day(29), day(0), 'last-run', 'notes'].sort());
+  assert.equal(fs.statSync(out).mode & 0o777, 0o700);
+  const heads = g(T, 'bundle', 'list-heads', join(out, 'app.bundle'));
+  assert.match(heads, new RegExp(`^${g(vmdir('app'), 'rev-parse', 'fix')} refs/heads/fix$`, 'm'));
+  assert.match(heads, new RegExp(`^${g(vmdir('app'), 'rev-parse', 'main')} refs/heads/main$`, 'm'));
+  assert.ok(fs.existsSync(join(out, 'tool.bundle')));
+  assert.match(read(join(D, 'last-run')), /claude-vm-bundle: OK: 2 repos bundled/);
+  assert.equal(pwned(), '');
+  // a run the same day replaces the day's bundles; no .part is left
+  assert.equal(bundle().code, 0);
+  assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
+});
+
+test('claude-vm-bundle FAIL: a repo not cloned, low space, a folder not 700, root; only the old bundles of a repo that bundled pruned', () => {
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  w(join(D, day(45), 'app.bundle'), 'old');
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const a = bundle();
+  assert.equal(a.code, 1);
+  assert.match(tail(a.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 1$/);
+  // fix 1b item 19: app bundled, so its old bundle went by date (the folder with it, left empty)
+  assert.ok(!fs.existsSync(join(D, day(45))));
+  w(join(D, day(45), 'app.bundle'), 'old');
+  assert.match(read(join(D, 'last-run')), /FAIL: 1 of 2 bundled/);
+  assert.ok(!fs.readdirSync(join(D, day(0))).some((x) => x.endsWith('.part')));
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const good = read(conf);
+  w(conf, good.replace(/^PUSH_FREE_FLOOR_GB=.*$/m, 'PUSH_FREE_FLOOR_GB=9999999'));
+  assert.match(tail(bundle().out), /FAIL: 0 of 2 bundled in \S+; app: \d+ MB free, under PUSH_FREE_FLOOR_GB plus twice PUSH_MAX_MB; tool: /);
+  w(conf, good);
+  fs.chmodSync(D, 0o755);
+  assert.match(tail(bundle().out), /FAIL: \S+claude-vm-bundles is missing, not owner's or not mode 700/);
+  fs.chmodSync(D, 0o700);
+  w(f('uid'), '0');
+  assert.match(tail(bundle().out), /FAIL: run as owner, not root or sudo/);
+  assert.ok(fs.existsSync(join(D, day(45))));
+});
+
+// fix 1b item 19: one branch over twice PUSH_MAX_MB is skipped and listed, never the whole repo; a FAIL still
+// prunes, by date, the old bundles of the repos that bundled.
+test('claude-vm-bundle: a branch over the limit is skipped and listed, the others bundled; a FAIL still prunes the repos that bundled', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'big');
+  commit(app, 'a big file', { 'big.bin': randomBytes(3 << 20) });
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  const out = join(D, day(0));
+  assert.match(a.out, /^claude-vm-bundle: WARN: app: branch big skipped: over twice PUSH_MAX_MB \(2 MB\)/m);
+  assert.match(tail(a.out), /^claude-vm-bundle: OK: 2 repos bundled in \S+ \(\S+\); 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\); 2 old day\(s\) removed, 30 days kept$/);
+  assert.match(read(join(D, 'last-run')), /skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\);/);
+  const heads = g(T, 'bundle', 'list-heads', join(out, 'app.bundle'));
+  assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'fix')} refs/heads/fix$`, 'm'));
+  assert.match(heads, new RegExp(`^${g(app, 'rev-parse', 'main')} refs/heads/main$`, 'm'));
+  assert.doesNotMatch(heads, /refs\/heads\/big/);
+  assert.ok(fs.statSync(join(out, 'app.bundle')).size < 2 << 20);
+  g(T, 'init', '-q', '--bare', join(T, 'chk'));
+  g(join(T, 'chk'), 'bundle', 'verify', '-q', join(out, 'app.bundle'));
+  assert.deepEqual(fs.readdirSync(D).sort(), [day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
+  // tool gone: the run FAILs; app's old bundles still go by date, tool's stay
+  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), /^claude-vm-bundle: FAIL: 1 of 2 bundled in \S+; 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\); tool: vm-git-serve: FAIL: tool is not cloned in the VM; old bundles of the repos that bundled removed: 2$/);
+  assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
+  assert.ok(!fs.existsSync(join(D, day(31))));
+  assert.equal(pwned(), '');
+});
+
+// fix 2 item 6: the newest older bundle that still holds a skipped branch is kept through the prune.
+test('claude-vm-bundle: a skipped branch keeps the newest older bundle that holds it, past 30 days, with or without a FAIL', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const app = vmdir('app');
+  g(app, 'checkout', '-q', '-b', 'big');
+  commit(app, 'a big file', { 'big.bin': randomBytes(3 << 20) });
+  g(app, 'checkout', '-q', 'main');
+  plant();
+  const D = r('var/lib/selfhost-box/claude-vm-bundles');
+  // older bundles: day 45 holds big, day 40 holds big too (the newest that does), day 31 only main
+  const mk = (d, ...refs) => { fs.mkdirSync(join(D, d), { recursive: true }); g(app, 'bundle', 'create', '-q', join(D, d, 'app.bundle'), ...refs); };
+  mk(day(45), 'big', 'main');
+  mk(day(40), 'big', 'main');
+  mk(day(31), 'main');
+  w(join(D, day(40), 'tool.bundle'), 'old');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), new RegExp(`; 1 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): app big \\(kept: ${day(40)}/app\\.bundle\\); 2 old day\\(s\\) removed, 30 days kept$`));
+  assert.deepEqual(fs.readdirSync(D).sort(), [day(40), day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
+  assert.match(g(T, 'bundle', 'list-heads', join(D, day(40), 'app.bundle')), /refs\/heads\/big$/m);
+  // a FAIL (tool gone): the kept file still stays; another repo's old file is never touched
+  w(join(D, day(45), 'app.bundle'), 'old');
+  w(join(D, day(45), 'tool.bundle'), 'old');
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), new RegExp(`app big \\(kept: ${day(40)}/app\\.bundle\\); tool: .*; old bundles of the repos that bundled removed: 1$`));
+  assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
+  assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
+  assert.equal(pwned(), '');
+});
+
+// --- verify's step 5 (C7): box-push against a test remote, driven by claude-vm-verify-push ---
+const N8 = 'abcdef01', B = `verify-${N8}`;
+const VP = () => join(H, `.local/share/claude-vm/verify-push-${N8}`);
+// The VM's verify branches in app, as vm-verify-ops makes them (here on top of main): base, ok (+1 commit),
+// rewrite (a sibling of ok), trust (ok + a workflow), big (ok + 1.5 MB, over PUSH_MAX_MB=1).
+function verifyBranches() {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1'));
+  const app = vmdir('app');
+  g(app, 'branch', `${B}-base`, 'main');
+  g(app, 'checkout', '-q', '-b', `${B}-ok`, `${B}-base`);
+  commit(app, 'ok', { 'verify-ok.txt': 'ok\n' });
+  g(app, 'checkout', '-q', '-b', `${B}-trust`, `${B}-ok`);
+  commit(app, 'trust', { [`.github/workflows/${B}.yml`]: 'on: push\n' });
+  g(app, 'checkout', '-q', '-b', `${B}-big`, `${B}-ok`);
+  commit(app, 'big', { 'verify-big.bin': randomBytes(1536 * 1024) });
+  g(app, 'checkout', '-q', '-b', `${B}-rewrite`, `${B}-base`);
+  commit(app, 'rewrite', { 'verify-rewrite.txt': 'rw\n' });
+  g(app, 'checkout', '-q', 'main');
+  return app;
+}
+const verifyPush = (args = ['app', N8]) => {
+  const p = spawnSync('bash', [join(LIBVM, 'claude-vm-verify-push.sh'), ...args], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+
+test('claude-vm-verify-push: one commit pushed to the test remote, a rewrite, a trust path, a big branch and a bad name refused; GitHub untouched; the folder removed', () => {
+  const app = verifyBranches();
+  plant();
+  const gh0 = ghRefs('app');
+  const a = verifyPush();
+  assert.equal(a.code, 0, a.out);
+  for (const c of ['push: one commit to a test remote', 'push: a rewrite refused', 'push: a trust path refused', 'push: a 101 MB branch refused, mirror unchanged', 'push: a bad branch name refused']) {
+    assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
+  }
+  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: PASS (5 of 5)');
+  // nothing reached GitHub (no ssh to it at all), the real mirror was never made, the test folder is gone
+  assert.equal(ghRefs('app'), gh0);
+  assert.doesNotMatch(read(f('ssh.log')), /git@github\.com/);
+  assert.ok(!fs.existsSync(M));
+  assert.ok(!fs.existsSync(VP()));
+  assert.equal(pwned(), '');
+  // the VM's branches are left for vm-verify-ops push-clean
+  assert.match(g(app, 'branch', '--list', `${B}-*`), new RegExp(`${B}-ok`));
+});
+
+test('claude-vm-verify-push: a box-push that lets a case through is a FAIL; a missing branch, a folder already there or bad arguments stop it', () => {
+  verifyBranches();
+  // a box-push with no trust check: the trust case gets through, verify-push says so
+  const bp = join(LIBVM, 'box-push.sh');
+  const src = read(bp);
+  const cut = src.replace(/\nif \[ -s "\$T\/bad" \]; then[\s\S]*?\nfi\n/, '\n');
+  assert.notEqual(cut, src, 'the trust check block was not found');
+  w(bp, cut);
+  const a = verifyPush();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: push: a trust path refused: FAIL \(exit 0: /m);
+  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: FAIL push: a trust path refused');
+  assert.ok(!fs.existsSync(VP()));
+  w(bp, src);
+  g(vmdir('app'), 'branch', '-D', `${B}-big`);
+  assert.match(verifyPush().out, new RegExp(`FAIL the VM has no branch ${B}-big in app`));
+  fs.mkdirSync(VP(), { recursive: true });
+  assert.match(verifyPush().out, /FAIL \S+verify-push-abcdef01 is already there \(another verify\?\)/);
+  assert.ok(fs.existsSync(VP())); // not its own: kept
+  for (const args of [[], ['app'], ['app', 'ABCDEF01'], ['../app', N8], ['app', N8, 'x']]) assert.equal(verifyPush(args).code, 2, args.join(' '));
+});
+
+test('box-push test mode: only a bare repo of the owner at verify\'s exact path; anything else refused before any fetch', () => {
+  const tr = join(VP(), 'remote.git');
+  g(T, 'init', '-q', '--bare', tr);
+  g(vmdir('app'), 'push', '-q', tr, 'main');
+  const run = (v) => spawnSync('bash', [join(LIBVM, 'box-push.sh'), 'app', 'fix'], { encoding: 'utf8', input: 'yes\n', env: { ...ENV(), BOX_PUSH_TEST_REMOTE: v } });
+  for (const v of [join(GH, 'acme/app.git'), `${VP()}/../verify-push-${N8}/remote.git`, join(H, '.local/share/claude-vm/verify-push-abc/remote.git'),
+    join(H, `.local/share/claude-vm/verify-push-${N8}x/remote.git`), join(VP(), 'other.git'), 'git@github.com:acme/app.git']) {
+    const p = run(v);
+    assert.equal(p.status, 1, v);
+    assert.match(p.stdout, /FAIL: BOX_PUSH_TEST_REMOTE is not a test remote verify made/, v);
+  }
+  // a link at the path, even to a real bare repo
+  fs.renameSync(tr, join(VP(), 'real.git'));
+  fs.symlinkSync(join(VP(), 'real.git'), tr);
+  assert.match(run(tr).stdout, /FAIL: BOX_PUSH_TEST_REMOTE is not a test remote verify made/);
+  assert.ok(!fs.existsSync(f('ssh.log')), read(f('ssh.log')));
+  // the real one: pushed there, its own mirror beside it, no push key needed, GitHub untouched
+  fs.rmSync(tr);
+  fs.renameSync(join(VP(), 'real.git'), tr);
+  fs.rmSync(join(H, '.ssh/github-push'));
+  const gh0 = ghRefs('app');
+  const p = run(tr);
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(p.stdout, /box-push: TEST: \S+ stands in for GitHub; nothing goes to GitHub/);
+  assert.equal(g(tr, 'rev-parse', 'refs/heads/fix'), g(vmdir('app'), 'rev-parse', 'fix'));
+  assert.ok(fs.existsSync(join(VP(), 'mirrors/app.git')) && !fs.existsSync(M));
+  assert.equal(ghRefs('app'), gh0);
+});

@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# Claude's VM, stage 1 (A75 plan sections 1-3 and 12; docs/home-server.md section 10). Root only.
+#   install.sh [--dry-run]              host steps, the VM and its first boot; then `claude-vm verify`
+#   install.sh --uninstall [--dry-run]  undoes them; keeps the conf, the disk, bundles and state
+# Refuses before any change: not root, no box tooling, a trial kernel, busy (75), no /dev/kvm, another
+# libvirt domain (the slice caps are shared by every guest), a claude-vm domain or network unlike the
+# conf, a VM_SUBNET the host already uses, an unknown owner or time zone. Every change goes through act;
+# each step looks first, so a re-run prints "nothing to change". An existing disk is never replaced.
+set -euo pipefail
+NAME=claude-vm-install
+SRC="$(dirname "$(readlink -f "$0")")"
+LIB="${BOX_ROOT:-}/usr/local/lib/selfhost-box"
+[ -r "$LIB/box-common.sh" ] || { echo "$NAME: FAIL: the box tooling is missing ($LIB/box-common.sh): install it first (docs/home-server.md section 7)"; exit 1; }
+. "$LIB/box-common.sh"
+. "$SRC/claude-vm-common.sh"
+UN=0
+for a in "$@"; do
+  case "$a" in "") ;; --dry-run) DRY=1 ;; --uninstall) UN=1 ;;
+    *) echo "usage: sudo install.sh [--dry-run] | sudo install.sh --uninstall [--dry-run]" >&2; exit 2 ;; esac
+done
+need_root
+VMLIB="$LIB/claude-vm" SD="$R/etc/systemd/system"
+DROPIN="$SD/machine.slice.d/50-claude-vm.conf" HOOK="$R/etc/libvirt/hooks/qemu.d/50-claude-vm-wall"
+GUESTS="$R/etc/default/libvirt-guests" KEYRING="$R/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
+WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed25519"
+LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
+  "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
+  "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
+  "backups-check.sh:$R/usr/local/sbin/backups-check")
+# The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
+# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only.
+UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service claude-vm-check.timer
+  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer)
+TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
+NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
+# Ubuntu confines libvirtd with AppArmor; its hook execs the wall script, which the profile may not allow:
+# one line in the profile's local include lets it (fix 1b item 18). Only that line is ever added or removed.
+AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
+AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
+PKGS=(qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
+TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen)
+IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
+V=(virsh -c qemu:///system)
+CHANGED=0
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+
+fail() { echo "$NAME: FAIL: $*"; exit 1; }
+change() { CHANGED=1; act "$@"; }
+# put <file> <dest> <mode>: installs it when the copy is missing, differs or has another mode.
+put() {
+  PUT=0
+  cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = "$3" ] && return 0
+  PUT=1
+  change install -D -m "$3" "$1" "$2"
+}
+has_virsh() { command -v virsh >/dev/null; }
+domstate() { "${V[@]}" domstate "$VM_NAME" 2>/dev/null || true; }
+
+# The conf: installed once from the example (OWNER_USER from sudo), never overwritten. A dry run, and an
+# uninstall that finds none, read the example.
+NEWCONF=0
+if [ ! -e "$VMCONF" ]; then
+  u="${SUDO_USER:-}"
+  [[ "$u" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$u" != root ] || u=""
+  sed "s/^OWNER_USER=.*/OWNER_USER=$u/" "$SRC/claude-vm.conf.example" >"$W/claude-vm.conf"
+  [ "$UN" = 1 ] || NEWCONF=1
+  VMCONF_REAL="$VMCONF" VMCONF="$W/claude-vm.conf"
+fi
+load_vm_conf || fail "$VMWHY"
+VD="$R$VM_DIR"
+OWNER_OK=0
+if [[ "${OWNER_USER:-}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$OWNER_USER" != root ]; then
+  OHOME="$(getent passwd "$OWNER_USER" | cut -d: -f6)" || OHOME=""
+  [ -z "$OHOME" ] || OWNER_OK=1 OSSH="$R$OHOME/.ssh"
+fi
+[ "$OWNER_OK" = 0 ] || OKEY="$OSSH/claude-vm" OKH="$OSSH/claude-vm.known_hosts" FKEY="$OSSH/claude-vm-fetch"
+
+SSHVM=()
+[ "$OWNER_OK" = 0 ] || SSHVM=(ssh -F /dev/null -i "$OKEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$OKH" "vmadmin@$VM_IP")
+
+# --- uninstall: the reverse of stage 1. The table goes only once the VM is down. ---
+if [ "$UN" = 1 ]; then
+  # The checks first (fix 1b item 20): a claude-vm-check run during the uninstall would reload the table or
+  # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
+  hasunits=0
+  for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
+  # Only the check's timer before the wait (fix 2 item 9): a wait that fails then leaves the Wi-Fi watchdog
+  # and the backups check running; the others go after it.
+  if [ "$hasunits" = 1 ]; then
+    [ "$(systemctl is-enabled claude-vm-check.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-check.timer
+    if [ "$DRY" = 0 ]; then
+      for ((i = 0; i < 60; i++)); do systemctl is-active --quiet claude-vm-check.service || break; sleep 2; done
+      ! systemctl is-active --quiet claude-vm-check.service ||
+        fail "claude-vm-check.service still runs after 2 minutes: nothing more removed (its timer is off until this runs again; sudo systemctl enable --now claude-vm-check.timer turns it back on); run this again"
+    fi
+    for u in "${TIMERS[@]}"; do
+      [ "$u" = claude-vm-check.timer ] || [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] || change systemctl disable --now "$u"
+    done
+  fi
+  if has_virsh && "${V[@]}" dominfo "$VM_NAME" >/dev/null 2>&1; then
+    # The guest's git diversion (fix 1b item 25) is undone in the VM first: the kept disk then holds a plain git.
+    if [ "$(domstate)" = running ] && [ -e "${OKEY:-/nonexistent}" ]; then
+      change "${SSHVM[@]}" "sudo /usr/local/lib/claude-vm/guest-setup.sh --remove-git-wrapper" </dev/null ||
+        echo "$NAME: the git wrapper and its diversion stay in the VM's kept disk (the VM did not answer); a new install puts them back anyway"
+    fi
+    if [ "$(domstate)" != "shut off" ]; then
+      change "${V[@]}" shutdown "$VM_NAME"
+      if [ "$DRY" = 0 ]; then
+        for ((i = 0; i < 36; i++)); do [ "$(domstate)" = "shut off" ] && break; sleep 5; done
+        [ "$(domstate)" = "shut off" ] || fail "$VM_NAME did not shut down within 3 minutes: nothing more removed (sudo virsh destroy $VM_NAME stops it at once; then run this again)"
+      fi
+    fi
+    change "${V[@]}" undefine "$VM_NAME" # its disk stays: it may hold unpushed work
+  fi
+  [ ! -x "$WALL" ] || change "$WALL" unload
+  # The AppArmor line goes whether or not the hook is still there (fix 2 item 8): a run stopped between the
+  # two would otherwise keep the PUx line for good.
+  x=0
+  if [ -e "$HOOK" ]; then change rm -f "$HOOK"; x=1; fi
+  if grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
+    { grep -vxF "$AALINE" "$AAL" || true; } >"$W/aa-local"
+    change install -m 644 "$W/aa-local" "$AAL"
+    [ ! -e "$AAP" ] || change apparmor_parser -r "$AAP"
+    x=1
+  fi
+  [ "$x" = 0 ] || change systemctl restart libvirtd
+  if has_virsh && x="$("${V[@]}" net-info "$VM_NET" 2>/dev/null)"; then
+    ! grep -qE '^Active: +yes' <<<"$x" || change "${V[@]}" net-destroy "$VM_NET"
+    change "${V[@]}" net-undefine "$VM_NET"
+  fi
+  [ ! -e "$DROPIN" ] || { change rm -f "$DROPIN"; change systemctl daemon-reload; }
+  if [ "$hasunits" = 1 ]; then
+    for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || change rm -f "$SD/$u"; done
+    change systemctl daemon-reload
+  fi
+  x=()
+  for u in "${UNITS[@]}"; do x+=(-e "$u"); done
+  if grep -qxF "${x[@]}" "$NOTAPPS" 2>/dev/null; then
+    { grep -vxF "${x[@]}" "$NOTAPPS" || true; } >"$W/not-apps"
+    change install -m 644 "$W/not-apps" "$NOTAPPS"
+  fi
+  [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
+  for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
+  [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
+  [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
+  echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
+  if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
+  exit 0
+fi
+
+# --- refusals: nothing has changed yet ---
+[ ! -f "$TRIAL" ] || fail "a trial kernel waits for boot-check ($TRIAL): try after its verdict"
+why="$(busy)"
+[ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
+[ -c "$R/dev/kvm" ] || fail "no /dev/kvm: turn on virtualization (VT-x) in the firmware settings"
+[ "$OWNER_OK" = 1 ] || fail "OWNER_USER='${OWNER_USER:-}' in ${VMCONF_REAL:-$VMCONF} is not a user on this box: set it to your box user (a first run with sudo from that user fills it)"
+TZONE="$(timedatectl show -p Timezone --value 2>/dev/null)" || TZONE=""
+[[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's 05:00 reboot needs it"
+
+# The host's own networks: every IPv4 address and route in every table (Tailscale's too), except the
+# VM's bridge. The VM's /24 must share no address with them, or its traffic to them would stay on the
+# bridge, outside the walls. Unreadable or unparsable stops: an unknown overlap is not "none".
+# shellcheck disable=SC2086 # split on the dots
+ip2int() { local IFS=.; set -- $1; echo $((($1 << 24) | ($2 << 16) | ($3 << 8) | $4)); }
+host_nets() {
+  awk -v br="$VM_BRIDGE" '$2 != br { print $4 }' <<<"$1"
+  awk -v br="$VM_BRIDGE" '{ for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) == br) next
+    x = $1; if (x ~ /^(local|broadcast|unicast|anycast|multicast|blackhole|unreachable|prohibit|throw|nat)$/) x = $2
+    if (x != "default") print x }' <<<"$2"
+}
+subnet_clash() {
+  local a l x ad p m n mine
+  a="$(ip -4 -o addr show)" && l="$(ip -4 route show table all)" || { echo "cannot read the host's addresses and routes (ip)"; return 0; }
+  mine="$(ip2int "$VM_SUBNET.0")"
+  while read -r x; do
+    [ -n "$x" ] || continue
+    [[ "$x" =~ ^([0-9.]+)(/([0-9]{1,2}))?$ ]] && ad="${BASH_REMATCH[1]}" p="${BASH_REMATCH[3]:-32}" &&
+      valid_ip4 "$ad" && [ "$p" -le 32 ] || { echo "cannot read the host network '$x' (ip)"; return 0; }
+    m=$((p < 24 ? p : 24))
+    n=$(((0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF))
+    [ $(($(ip2int "$ad") & n)) != $((mine & n)) ] ||
+      { echo "VM_SUBNET $VM_SUBNET.0/24 overlaps the host's network $x: set another VM_SUBNET in ${VMCONF_REAL:-$VMCONF}"; return 0; }
+  done < <(host_nets "$a" "$l")
+}
+why="$(subnet_clash)"
+[ -z "$why" ] || fail "$why"
+[ ! -e "$AAP" ] || command -v apparmor_parser >/dev/null || fail "libvirtd has an AppArmor profile ($AAP) but apparmor_parser is missing: the wall script's line could not be loaded"
+
+# Room for the thin disk (fix 1b item 21): it may grow to VM_DISK_GB, and PUSH_FREE_FLOOR_GB must stay free
+# for box-push and the apps. What an existing disk already holds counts as used. Unknown free space stops.
+[[ "${PUSH_FREE_FLOOR_GB:-}" =~ ^[0-9]{1,4}$ ]] || fail "PUSH_FREE_FLOOR_GB='${PUSH_FREE_FLOOR_GB:-}' in ${VMCONF_REAL:-$VMCONF} is not 0-9999"
+p="$VD"
+while [ ! -d "$p" ] && [ "$p" != / ] && [ -n "$p" ]; do p="$(dirname "$p")"; done
+free="$(df -B1 --output=avail "$p" 2>/dev/null | tail -1 | tr -d ' ')" || free=""
+[[ "$free" =~ ^[0-9]{1,16}$ ]] || fail "the free space at $p is unknown (df): nothing changed"
+grow=$((VM_DISK_GB << 30)) floor=$((PUSH_FREE_FLOOR_GB << 30))
+if [ -f "$VD/disk.qcow2" ]; then
+  used="$(stat -c '%b %B' "$VD/disk.qcow2")" && used=$((${used% *} * ${used#* })) || fail "cannot read the size of $VD/disk.qcow2"
+  grow=$((grow > used ? grow - used : 0))
+fi
+need=$((grow + floor))
+[ "$free" -ge "$need" ] || fail "$p has $((free >> 30)) GB free; the VM's disk may grow to $VM_DISK_GB GB and $PUSH_FREE_FLOOR_GB GB must stay free (PUSH_FREE_FLOOR_GB): $(((need + (1 << 30) - 1) >> 30)) GB needed"
+
+# Packages: only when a tool or the image keyring is missing; never on a dpkg left half done (fix 1b item 23).
+missing=""
+for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || missing+=" $c"; done
+[ -r "$KEYRING" ] || missing+=" ${KEYRING#"$R"}"
+if [ -n "$missing" ]; then
+  a="$(dpkg --audit 2>&1)" || true
+  [ -z "$a" ] || fail "dpkg --audit reports a package half installed or configured ($(sed 's/^ *//' <<<"$a" | head -c 400 | paste -sd' ' -)): run sudo dpkg --configure -a first"
+fi
+# The Wi-Fi watchdog (plan section 10): its thresholds, one Wi-Fi interface with exactly one manager, and
+# the router answering. Without them it could never bring the box back, so nothing is installed.
+x="$("$SRC/wifi-watchdog.sh" --check "$VMCONF" 2>&1)" || fail "the Wi-Fi watchdog cannot work here: $(tail -1 <<<"$x" | sed 's/^wifi-watchdog: FAIL: //')"
+
+# libvirt: one guest only, and an existing claude-vm or network must be the conf's.
+HAVE_DOM=0
+want_facts() { printf '%s\n' "vcpus $VM_VCPUS" "memory $((VM_RAM_MB * 1024)) KiB" "disk file $VD/disk.qcow2" "nic network $VM_NET virtio $VM_MAC" | sort; }
+dom_facts() {
+  local i b f
+  i="$("${V[@]}" dominfo "$VM_NAME")" && b="$("${V[@]}" domblklist "$VM_NAME" --details)" && f="$("${V[@]}" domiflist "$VM_NAME")" || return 1
+  { sed -nE 's/^Max memory: +([0-9]+) KiB$/memory \1 KiB/p; s/^CPU\(s\): +([0-9]+)$/vcpus \1/p' <<<"$i"
+    awk 'NR > 2 && $2 == "disk" { print "disk", $1, $4 }' <<<"$b"
+    awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"; } | sort
+}
+# The disk's caps (fix 2 item 11): libvirt's iotune of the domain's disk, in its saved config, as
+# "total_bytes_sec <n> total_iops_sec <n>" (virsh prints "name : value", spaced unevenly). Fails when unread.
+IOT_SET=0 IODEV=""
+iot_got() {
+  local x
+  x="$("${V[@]}" blkdeviotune "$VM_NAME" "$IODEV" --config)" || return 1
+  awk -F: '{ k = $1; v = $2; gsub(/[ \t]/, "", k); gsub(/[ \t]/, "", v) } k == "total_bytes_sec" || k == "total_iops_sec" { a[k] = v }
+    END { if (!("total_bytes_sec" in a) || !("total_iops_sec" in a)) exit 1; print "total_bytes_sec", a["total_bytes_sec"], "total_iops_sec", a["total_iops_sec"] }' <<<"$x"
+}
+net_bad() {
+  local x p
+  x="$("${V[@]}" net-dumpxml --inactive "$VM_NET")" || { echo "cannot read network $VM_NET"; return 0; }
+  for p in "<forward mode='nat'" "<bridge name='$VM_BRIDGE'" "<forwarder addr='9.9.9.9'/>" "<forwarder addr='1.1.1.1'/>" \
+    "<ip address='$HOST_IP' netmask='255.255.255.0'>" "<host mac='$VM_MAC' name='$VM_NAME' ip='$VM_IP'/>"; do
+    grep -qF -- "$p" <<<"$x" || { echo "network $VM_NET lacks $p"; return 0; }
+  done
+  [ "$(grep -c '<ip ' <<<"$x")" = 1 ] || { echo "network $VM_NET has more than one address"; return 0; }
+  ! grep -q '<range ' <<<"$x" || echo "network $VM_NET hands out a DHCP range"
+}
+if has_virsh; then
+  doms="$("${V[@]}" list --all --name)" || fail "cannot list the libvirt domains (virsh)"
+  # shellcheck disable=SC2086 # one name per line
+  for d in $doms; do
+    [ "$d" = "$VM_NAME" ] || fail "another libvirt domain is defined ($d): the caps on machine.slice would hold it too, so only $VM_NAME may exist (plan section 1)"
+    HAVE_DOM=1
+  done
+  if [ "$HAVE_DOM" = 1 ]; then
+    got="$(dom_facts)" || fail "cannot read the domain $VM_NAME (virsh)"
+    diff <(want_facts) <(printf '%s\n' "$got") >"$W/dom.diff" ||
+      { echo "$NAME: FAIL: the domain $VM_NAME differs from the conf (- conf, + domain); nothing changed:"; grep '^[<>]' "$W/dom.diff" | sed 's/^</-/; s/^>/+/'; exit 1; }
+    # The caps are set in place below (virsh blkdeviotune), so a changed VM_IO_* takes without a new VM.
+    IODEV="$("${V[@]}" domblklist "$VM_NAME" --details | awk -v s="$VD/disk.qcow2" '$2 == "disk" && $4 == s { print $3 }')"
+    [[ "$IODEV" =~ ^[a-z]{2,4}[a-z0-9]{0,4}$ ]] || fail "cannot find the target of $VD/disk.qcow2 in the domain $VM_NAME (virsh domblklist)"
+    iot="$(iot_got)" || fail "cannot read the disk caps of the domain $VM_NAME (virsh blkdeviotune $VM_NAME $IODEV --config)"
+    if [ "$iot" != "total_bytes_sec $VM_IO_BYTES_SEC total_iops_sec $VM_IO_IOPS" ]; then
+      IOT_SET=1
+      echo "$NAME: the disk caps of $VM_NAME are '$iot', the conf's VM_IO_BYTES_SEC=$VM_IO_BYTES_SEC VM_IO_IOPS=$VM_IO_IOPS: set below"
+    fi
+  fi
+  if "${V[@]}" net-info "$VM_NET" >/dev/null 2>&1; then
+    why="$(net_bad)"
+    [ -z "$why" ] || fail "$why (not claude-vm-net.xml); nothing changed. To redefine it: sudo virsh net-destroy $VM_NET; sudo virsh net-undefine $VM_NET; then run this again"
+  fi
+fi
+
+# --- stage 1 ---
+[ "$NEWCONF" = 0 ] || { change install -D -m 644 "$VMCONF" "$VMCONF_REAL"; VMCONF="$VMCONF_REAL"; [ "$DRY" = 1 ] || VMCONF_REAL=""; }
+
+# Packages (missing: above). needrestart suspended: Ubuntu's stock one may restart the apps' services when a
+# shared library upgrades; a held dpkg lock (unattended-upgrades) is waited for up to 10 min (fix 1b item 23).
+if [ -n "$missing" ]; then
+  echo "$NAME: missing:$missing"
+  change env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y "${PKGS[@]}"
+  if [ "$DRY" = 0 ]; then
+    for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
+    [ -r "$KEYRING" ] || fail "${KEYRING#"$R"} is still missing after apt-get install"
+  fi
+fi
+
+# This folder, the commands and the hook.
+for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/*; do
+  [ -f "$s" ] || continue
+  m=644 && [ ! -x "$s" ] || m=755
+  put "$s" "$VMLIB/${s#"$SRC"/}" "$m"
+done
+for l in "${LINKS[@]}"; do
+  [ "$(readlink "${l#*:}" 2>/dev/null)" = "$VMLIB/${l%%:*}" ] && continue
+  [ -d "$(dirname "${l#*:}")" ] || change mkdir -p "$(dirname "${l#*:}")"
+  change ln -sfn "$VMLIB/${l%%:*}" "${l#*:}"
+done
+put "$SRC/qemu-hook" "$HOOK" 755
+HOOKNEW="$PUT"
+if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
+  { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
+  change install -D -m 644 "$W/aa-local" "$AAL"
+  change apparmor_parser -r "$AAP"
+fi
+
+# Caps on machine.slice, then proof systemd took them.
+render "$SRC/machine-slice.conf" >"$W/slice.conf" || fail "cannot render machine-slice.conf"
+put "$W/slice.conf" "$DROPIN" 644
+[ "$PUT" = 0 ] || change systemctl daemon-reload
+if [ "$DRY" = 0 ]; then
+  x="$(systemctl show machine.slice -p CPUWeight -p IOWeight -p MemoryHigh -p MemoryMax)" || fail "cannot read machine.slice"
+  for p in "CPUWeight=$SLICE_CPU_WEIGHT" "IOWeight=$SLICE_IO_WEIGHT" "MemoryHigh=$(size_bytes "$SLICE_MEMORY_HIGH")" "MemoryMax=$(size_bytes "$SLICE_MEMORY_MAX")"; do
+    grep -qx "$p" <<<"$x" || fail "machine.slice does not have $p after the drop-in ($DROPIN): it shows $(tr '\n' ' ' <<<"$x")"
+  done
+fi
+
+# The host wall: the router's public address first (unknown stays unknown: the check learns it), then
+# the table, loaded now so the network never starts without it. libvirtd reads a new hook on restart.
+wan="$(dig +short +time=5 +tries=2 myip.opendns.com @resolver1.opendns.com 2>/dev/null | tail -1)" || wan=""
+if ! valid_ip4 "$wan"; then
+  echo "$NAME: the router's public address is unknown (dig gave '${wan}'): wan4 stays as it is until the check learns it"
+elif [ "$(cat "$WAN4" 2>/dev/null)" != "$wan" ]; then
+  change "$WALL" set-wan "$wan"
+fi
+if [ "$DRY" = 1 ]; then
+  [ -s "$WALLHASH" ] || echo "would run: $WALL load"
+elif ! "$WALL" verify >/dev/null 2>&1; then
+  change "$WALL" load
+fi
+[ "$HOOKNEW" = 0 ] || change systemctl restart libvirtd
+
+# libvirt-guests: the box's shutdown stops the VM cleanly; its boot leaves the start to autostart.
+{ grep -vE '^(ON_BOOT|ON_SHUTDOWN|SHUTDOWN_TIMEOUT)=' "$GUESTS" 2>/dev/null || true; printf '%s\n' ON_BOOT=ignore ON_SHUTDOWN=shutdown SHUTDOWN_TIMEOUT=120; } >"$W/guests"
+if ! cmp -s "$W/guests" "$GUESTS"; then
+  [ -e "$GUESTS.orig" ] || [ ! -e "$GUESTS" ] || change cp -p "$GUESTS" "$GUESTS.orig"
+  put "$W/guests" "$GUESTS" 644
+fi
+
+# The network.
+if ! has_virsh || ! "${V[@]}" net-info "$VM_NET" >/dev/null 2>&1; then
+  render "$SRC/claude-vm-net.xml" >"$W/net.xml" || fail "cannot render claude-vm-net.xml"
+  change "${V[@]}" net-define "$W/net.xml"
+fi
+x="$(has_virsh && "${V[@]}" net-info "$VM_NET" 2>/dev/null)" || x=""
+grep -qE '^Autostart: +yes' <<<"$x" || change "${V[@]}" net-autostart "$VM_NET"
+grep -qE '^Active: +yes' <<<"$x" || change "${V[@]}" net-start "$VM_NET"
+
+# Keys: the owner's key into the VM (no passphrase: it opens only the VM), and the VM's host key, made
+# here and pinned, so the first ssh is already checked.
+[ -d "$OSSH" ] || { change mkdir -p "$OSSH"; change chmod 700 "$OSSH"; change chown "$OWNER_USER:" "$OSSH"; }
+[ -e "$OKEY" ] || { change ssh-keygen -q -t ed25519 -N "" -C claude-vm -f "$OKEY"; change chown "$OWNER_USER:" "$OKEY" "$OKEY.pub"; }
+# box-push's and the bundles' key: in the VM it can run only vm-git-serve, as vmfetch (plan section 8).
+[ -e "$FKEY" ] || { change ssh-keygen -q -t ed25519 -N "" -C claude-vm-fetch -f "$FKEY"; change chown "$OWNER_USER:" "$FKEY" "$FKEY.pub"; }
+[ -d "$STATE" ] || change mkdir -p "$STATE"
+[ -e "$HOSTKEY" ] || change ssh-keygen -q -t ed25519 -N "" -C "$VM_NAME" -f "$HOSTKEY"
+if [ -e "$HOSTKEY.pub" ]; then
+  printf '%s %s\n' "$VM_IP" "$(cut -d' ' -f1,2 "$HOSTKEY.pub")" >"$W/known_hosts"
+  put "$W/known_hosts" "$OKH" 644
+  [ "$PUT" = 0 ] || change chown "$OWNER_USER:" "$OKH"
+else
+  echo "would run: pin the VM's host key ($HOSTKEY.pub) in $OKH"
+fi
+
+# The image, only to make a missing disk: the signed list, then the image's sum; any miss stops here.
+DL="$VD/download"
+if [ ! -e "$VD/disk.qcow2" ]; then
+  [ -d "$DL" ] || change mkdir -p "$DL"
+  for g in SHA256SUMS SHA256SUMS.gpg "$IMG"; do change curl -fsSL --proto =https --retry 3 -o "$DL/$g" "$IMGURL/$g"; done
+  if [ "$DRY" = 1 ]; then
+    echo "would run: gpgv --keyring ${KEYRING#"$R"} $DL/SHA256SUMS.gpg $DL/SHA256SUMS; sha256sum -c (the $IMG line)"
+  else
+    gpgv --keyring "$KEYRING" "$DL/SHA256SUMS.gpg" "$DL/SHA256SUMS" >/dev/null 2>&1 ||
+      fail "the signature of $IMGURL/SHA256SUMS did not verify (gpgv): no disk made"
+    grep -E "^[0-9a-f]{64} \*?$IMG\$" "$DL/SHA256SUMS" >"$W/img.sum" || true
+    [ "$(wc -l <"$W/img.sum")" = 1 ] || fail "the signed list does not hold exactly one sum for $IMG: no disk made"
+    (cd "$DL" && sha256sum -c --ignore-missing "$W/img.sum" >/dev/null 2>&1) || fail "$IMG does not match its signed sha256: no disk made"
+  fi
+  change qemu-img convert -O qcow2 "$DL/$IMG" "$VD/disk.qcow2.part"
+  change qemu-img resize "$VD/disk.qcow2.part" "${VM_DISK_GB}G"
+  change mv "$VD/disk.qcow2.part" "$VD/disk.qcow2"
+  change rm -f "$DL/$IMG" "$DL/SHA256SUMS" "$DL/SHA256SUMS.gpg"
+  change rmdir "$DL"
+fi
+
+# First boot: the seed (user-data holds the VM's host key: root 0600, deleted once cloud-init is done),
+# then the domain. The table is unloaded first, so a running VM with the table proves the hook loads it.
+indent() { sed "2,\$s/^/$(printf '%*s' "$1" '')/" <<<"$2"; }
+if [ "$HAVE_DOM" = 0 ]; then
+  ud="$(<"$SRC/user-data.tmpl")"
+  if [ -e "$HOSTKEY" ] && [ -e "$OKEY.pub" ]; then
+    priv="$(<"$HOSTKEY")" pub="$(<"$HOSTKEY.pub")" admin="$(<"$OKEY.pub")"
+  else
+    priv="(made at install)" pub="ssh-ed25519 (made at install)" admin="ssh-ed25519 (made at install)"
+  fi
+  ud="${ud//"@TIMEZONE@"/"$TZONE"}"
+  ud="${ud//"@HOSTKEY_PRIV@"/"$(indent 4 "$priv")"}"
+  ud="${ud//"@HOSTKEY_PUB@"/"$pub"}"
+  ud="${ud//"@ADMIN_PUBKEY@"/"$admin"}"
+  ud="${ud//"@GUEST_WALL@"/"$(indent 6 "$(<"$SRC/guest/guest-wall.nft")")"}"
+  ud="${ud//"@GUEST_WALL_UNIT@"/"$(indent 6 "$(<"$SRC/guest/claude-guest-wall.service")")"}"
+  (umask 077 && printf '%s\n' "$ud" >"$W/user-data.pre" && render "$W/user-data.pre" >"$W/user-data") || fail "cannot render user-data.tmpl"
+  # The instance-id follows the user-data (fix 1b item 17): a new seed (after the way back below) is a new
+  # first boot for cloud-init, not one it thinks it already ran.
+  iid="$(sha256sum <"$W/user-data" | cut -c1-16)"
+  printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$VM_NAME" "$iid" "$VM_NAME" >"$W/meta-data"
+  change cloud-localds "$VD/seed.iso" "$W/user-data" "$W/meta-data"
+  change chmod 600 "$VD/seed.iso"
+  osv=ubuntu24.04
+  if command -v virt-install >/dev/null && ! virt-install --osinfo list 2>/dev/null | grep -qE '(^|[ ,])ubuntu24\.04(,|$)'; then
+    osv=linux2022
+    echo "$NAME: virt-install does not know ubuntu24.04: using linux2022"
+  fi
+  [ ! -x "$WALL" ] && [ "$DRY" = 0 ] || change "$WALL" unload
+  # The disk's I/O capped by libvirt's iotune (fix 1b item 21: the slice's io.weight does nothing under the
+  # none or mq-deadline schedulers). A failed start is most often the hook refused (fix 1b item 18).
+  if ! change virt-install --connect qemu:///system --import --name "$VM_NAME" --memory "$VM_RAM_MB" --vcpus "$VM_VCPUS" --cpu host-passthrough \
+    --disk "path=$VD/disk.qcow2,bus=virtio,cache=none,io=native,iotune.total_bytes_sec=$VM_IO_BYTES_SEC,iotune.total_iops_sec=$VM_IO_IOPS" \
+    --disk "path=$VD/seed.iso,device=cdrom" \
+    --network "network=$VM_NET,model=virtio,mac=$VM_MAC" --os-variant "$osv" --graphics none --noautoconsole; then
+    "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
+    fail "virt-install did not start $VM_NAME (above): if it names the hook script, the libvirt hook did not load the wall (AppArmor: ${AAL#"$R"} needs the line $AALINE; journalctl -u libvirtd)"
+  fi
+  if [ "$DRY" = 0 ] && ! "$WALL" verify; then
+    "${V[@]}" destroy "$VM_NAME" || true
+    fail "the libvirt hook did not load the wall when $VM_NAME started: the VM is stopped (is $HOOK run by libvirtd?)"
+  fi
+fi
+x="$(has_virsh && "${V[@]}" dominfo "$VM_NAME" 2>/dev/null)" || x=""
+grep -qE '^Autostart: +enable' <<<"$x" || change "${V[@]}" autostart "$VM_NAME"
+# The disk caps changed in the conf (fix 2 item 11): in the saved config, and in the running VM too.
+if [ "$IOT_SET" = 1 ]; then
+  live=() && [ "$(domstate)" != running ] || live=(--live)
+  change "${V[@]}" blkdeviotune "$VM_NAME" "$IODEV" --total-bytes-sec "$VM_IO_BYTES_SEC" --total-iops-sec "$VM_IO_IOPS" --config "${live[@]}"
+  if [ "$DRY" = 0 ]; then
+    iot="$(iot_got)" && [ "$iot" = "total_bytes_sec $VM_IO_BYTES_SEC total_iops_sec $VM_IO_IOPS" ] ||
+      fail "the disk caps of $VM_NAME did not take (virsh blkdeviotune: '${iot:-unread}')"
+  fi
+fi
+
+# cloud-init: done, or stop with its own account. While the seed exists, the first boot is unconfirmed.
+if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
+  if [ "$DRY" = 1 ]; then
+    echo "would run: ${SSHVM[*]} cloud-init status --wait (until status: done)"
+  else
+    for ((i = 1; ; i++)); do
+      e="$("${SSHVM[@]}" true 2>&1)" && break
+      [ "$i" -lt 60 ] || fail "the VM did not take ssh at $VM_IP for 10 minutes (last: ${e##*$'\n'})"
+      sleep 10
+    done
+    out="$("${SSHVM[@]}" timeout 3600 cloud-init status --wait 2>&1)" && rc=0 || rc=$?
+    if [ "$rc" != 0 ] || ! grep -qx 'status: done' <<<"$out"; then
+      "${SSHVM[@]}" cloud-init status --long 2>&1 || true
+      # The way back (fix 1b item 17), unless cloud-init still runs (the next run waits again): the domain
+      # and the disk go, so the next install makes a fresh disk and a new seed. The disk holds no work yet.
+      if ! grep -qx 'status: running' <<<"$out"; then
+        echo "$NAME: to start the VM over (its disk is erased: nothing has run in it yet), run these one at a time:"
+        # undefine, not --uninstall (fix 2 item 4): that removes claude-vm-install itself, so the last line failed.
+        printf '  %s\n' "sudo virsh destroy $VM_NAME" "sudo virsh undefine $VM_NAME" "sudo rm -f ${VD#"$R"}/disk.qcow2" "sudo claude-vm-install"
+      fi
+      fail "cloud-init in the VM ended '${out##*$'\n'}' (exit $rc): the seed stays for a re-run"
+    fi
+  fi
+  t=""
+  [ "$DRY" = 1 ] || t="$("${V[@]}" domblklist "$VM_NAME" --details | awk -v s="$VD/seed.iso" '$2 == "cdrom" && $4 == s { print $3 }')"
+  live=() && [ "$(domstate)" != running ] || live=(--live)
+  [ "$DRY" = 0 ] && [ -z "$t" ] || change "${V[@]}" change-media "$VM_NAME" "${t:-<cdrom>}" --eject --config "${live[@]}"
+  change rm -f "$VD/seed.iso"
+fi
+
+# The daily bundles' folder (owner-only); then all the units: not-apps lines first (box-stop refuses a unit
+# it cannot place), the units with the owner filled in, the timers enabled.
+if [ ! -d "$BD" ]; then
+  change mkdir -p "$BD"
+  change chmod 700 "$BD"
+  change chown "$OWNER_USER:" "$BD"
+elif [ "$(stat -c %a "$BD")" != 700 ]; then
+  change chmod 700 "$BD"
+fi
+for u in "${UNITS[@]}"; do
+  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
+  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
+  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
+done
+UP=0
+for u in "${UNITS[@]}"; do
+  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
+  put "$W/$u" "$SD/$u" 644
+  UP=$((UP | PUT))
+done
+[ "$UP" = 0 ] || change systemctl daemon-reload
+for u in "${TIMERS[@]}"; do
+  [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
+done
+
+# The guest side (C3): guest/ and setup.env (from this conf: the mode, the repos, RC_CAPACITY, QRUN_SLOTS, SANDBOX_ALLOW_GITHUB;
+# and the fetch key's public half) go whole to /usr/local/lib/claude-vm in the VM,
+# and guest-setup.sh runs there, when their sha differs from the stamp its last good run left. A failed
+# run leaves the old stamp, so the next install runs it again.
+GDIR=/usr/local/lib/claude-vm
+mkdir "$W/g"
+cp -R "$SRC/guest/." "$W/g/"
+fpub="$(cut -d' ' -f1,2 "$FKEY.pub" 2>/dev/null)" || fpub=""
+[ -n "$fpub" ] || fpub="ssh-ed25519 (made at install)"
+printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" >"$W/g/setup.env"
+gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
+gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
+GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"
+if [ "$DRY" = 1 ] && [ "$(domstate)" != running ]; then
+  echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR; it diverts /usr/bin/git to /usr/bin/git.distrib with dpkg-divert --local and puts the git wrapper at /usr/bin/git and /usr/local/bin/git)"
+else
+  [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME), so its guest side cannot be checked"
+  cur="$("${SSHVM[@]}" cat /var/lib/claude-vm/setup.sha </dev/null 2>/dev/null)" || cur=""
+  if [ "$cur" = "$gsha" ]; then :
+  elif [ "$DRY" = 1 ]; then
+    echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR; it diverts /usr/bin/git to /usr/bin/git.distrib with dpkg-divert --local and puts the git wrapper at /usr/bin/git and /usr/local/bin/git)"
+  else
+    CHANGED=1
+    # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
+    rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
+    gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
+      { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
+      fail "cannot copy the guest files to $GDIR in $VM_NAME"
+    "${SSHVM[@]}" "$GRUN" </dev/null || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+  fi
+fi
+
+if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"
+elif [ "$CHANGED" = 0 ]; then echo "$NAME: nothing to change"
+else echo "$NAME: stage 1 done, run verify"; fi

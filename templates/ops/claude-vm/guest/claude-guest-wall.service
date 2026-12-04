@@ -1,0 +1,17 @@
+# In the VM (A75 plan section 2): the guest wall loads before the network, and systemd-networkd needs
+# it, so a wall that fails to load leaves the VM offline rather than open.
+[Unit]
+Description=Claude VM guest wall (no private addresses but the host's DNS)
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target systemd-networkd.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/claude-vm/guest-wall.nft
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=systemd-networkd.service

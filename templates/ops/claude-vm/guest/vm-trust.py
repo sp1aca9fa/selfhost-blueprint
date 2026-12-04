@@ -1,0 +1,82 @@
+#!/usr/bin/python3 -I
+"""Folder trust for Claude's VM without a terminal (A75 plan section 6; permissions.md: a folder whose
+projects entry in ~/.claude.json has hasTrustDialogAccepted true is trusted).
+
+vm-trust.py --check <claude.json> <dir>...   exit 0: every dir trusted; 3: a change is needed
+vm-trust.py <claude.json> <dir>...           sets them, keeping every other key; prints "trusted <dir>"
+
+Exit 1 on anything unexpected, without writing: a file that is not JSON or not an object, a projects
+entry that is not an object, a link, a dir that is not an absolute plain path. Run while no Claude
+process of that user runs (it rewrites the whole file). A new file is mode 0600; an existing one keeps
+its mode and owner. The write is a rename of a complete file in the same folder.
+"""
+import json
+import os
+import re
+import sys
+
+DIR = re.compile(r"^/home/claude/code/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def die(msg):
+    print(f"vm-trust: FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main(argv):
+    check = len(argv) > 1 and argv[1] == "--check"
+    args = argv[2:] if check else argv[1:]
+    if len(args) < 2:
+        die("usage: vm-trust.py [--check] <claude.json> <dir>...")
+    path, dirs = args[0], args[1:]
+    for d in dirs:
+        if not DIR.match(d) or ".." in d:
+            die(f"'{d}' is not a repo folder under /home/claude/code")
+    if os.path.islink(path):
+        die(f"{path} is a link")
+    data, st = {}, None
+    if os.path.exists(path):
+        st = os.stat(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except ValueError as e:
+            die(f"{path} is not JSON ({e}): nothing written")
+        if not isinstance(data, dict):
+            die(f"{path} is not a JSON object: nothing written")
+    projects = data.setdefault("projects", {})
+    if not isinstance(projects, dict):
+        die(f"projects in {path} is not an object: nothing written")
+    todo = []
+    for d in dirs:
+        entry = projects.setdefault(d, {})
+        if not isinstance(entry, dict):
+            die(f"projects[{d}] in {path} is not an object: nothing written")
+        if entry.get("hasTrustDialogAccepted") is not True:
+            entry["hasTrustDialogAccepted"] = True
+            todo.append(d)
+    if check:
+        sys.exit(3 if todo else 0)
+    if not todo:
+        return
+    tmp = f"{path}.vm-trust.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if st is None else st.st_mode & 0o777)
+    try:
+        if st is not None:
+            os.fchown(fd, st.st_uid, st.st_gid)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    for d in todo:
+        print(f"trusted {d}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

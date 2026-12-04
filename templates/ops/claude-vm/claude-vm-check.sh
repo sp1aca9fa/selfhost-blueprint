@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# claude-vm-check: the host's watch over Claude's VM (A75 plan sections 1, 2, 6, 8, 10-12). Root;
+# claude-vm-check.timer runs it every minute. Alerts go through box-common (healthchecks /fail; most at most
+# once a day per kind). It pings success only to VM_HC_URL, a check of its own (fix 2 item 5): after an
+# hourly run (step 4) in which nothing alerted, not even an alert already sent today, and with no alert
+# queued, so a VM problem fixed lets that check go up and its next alert is seen; that check's period is 1 h.
+# The box's check never gets a success ping from here (it would hide a dead reboot window). Each run:
+#  1. The host wall: `claude-vm-wall verify`; a miss reloads it and alerts, and keeps the reload time for
+#     verify's 90 s drill; a reload that fails stops the VM (virsh destroy: fail closed). Skipped while the
+#     VM is not running (the libvirt hook loads the wall as it starts) and while verify tests the guest wall
+#     alone (its pause file, 5 min at most). An unknown VM state counts as running.
+#  2. The router's public address, every 10 min: a valid new one goes to `claude-vm-wall set-wan`; unknown
+#     keeps the last (never emptied) and alerts after an hour.
+#  3. The VM: qemu OOM-killed (machine.slice's memory.events oom_kill rose) with the VM down: one virsh start
+#     per 24 h and an alert; a second within 24 h only alerts. An unreadable counter alerts and never starts
+#     anything. Down 3 min otherwise (after the first 5 min of a boot): an alert.
+#  4. Hourly, from 10 min after a boot (so the first is the quick check after a boot, plan section 12):
+#     with the VM running, its own wall listed (`claude-vm guest-wall`), held while claude-vm verify runs
+#     (its mark under 30 min old) and in the VM's first 5 min, then checked by the first run after;
+#     once `claude-vm enable` ran, `claude-vm status` (sign-in or token, each unit active) and each unit's
+#     NRestarts (up 3 or more since the last hourly sample alerts); the bundles (newest over 36 h old, or
+#     the last run's FAIL, a branch it skipped); the other timers' last runs (wifi-watchdog 5 min,
+#     backups-check 26 h).
+#  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
+# Exits 0, or 1 when it cannot run at all (the unit takes 1 as success: boot-check reads a unit failing
+# after a reboot as the kernel's fault). A finished run writes its time to claude-vm-check.last in /run/selfhost-box,
+# which wifi-watchdog watches.
+set -Eeuo pipefail
+NAME=claude-vm-check
+trap 'echo "$NAME: FAIL: unexpected error (line $LINENO)"; exit 1' ERR
+SRC="$(dirname "$(readlink -f "$0")")"
+[ $# = 0 ] || { echo "usage: sudo claude-vm-check (no arguments; the timer runs it every minute)" >&2; exit 2; }
+if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
+. "$SRC/claude-vm-common.sh"
+P="$RUN/claude-vm-check" V=(virsh -c qemu:///system)
+EVENTS="$R/sys/fs/cgroup/machine.slice/memory.events" BUNDLES="$STATE/claude-vm-bundles"
+FIRST="$STATE/claude-vm-check.first" OOMSTART="$STATE/claude-vm-check.oom-start" NRS="$STATE/claude-vm-check.nrestarts"
+num() { [[ "${1:-}" =~ ^[0-9]{1,12}$ ]]; }
+val() { local v; v="$(head -c 40 "$1" 2>/dev/null)" && num "$v" && echo "$v"; } # a number file, else fails
+put() { printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
+ago() { echo "$((($1 + 30) / 60)) min"; }
+last_line() { grep -v '^[[:space:]]*$' <<<"$1" | tail -1 | head -c 300; }
+
+need_root
+load_conf || exit 1
+mkdir -p "$RUN" "$STATE"
+exec 9>"$P.lock"
+flock -n 9 || exit 0
+load_vm_conf || { alert_once vm-conf "$VMWHY: the VM is unchecked"; exit 1; }
+# VM_HC_URL (optional, fix 1b item 19): the VM's alerts go to a check of their own, so one stuck VM alert
+# does not hold the box's check down; their queue apart from the box's, so each goes where it was meant.
+[ -z "$VM_HC_URL" ] || BOX_HC_UPDATES_URL="$VM_HC_URL" OUTBOX="$STATE/claude-vm-alerts-pending"
+# Fix 2 item 5: RAISED=1 once anything alerts in this run, sent or already sent today; it holds the ping.
+RAISED=0 HOURLY=0
+eval "box_$(declare -f alert)"
+eval "box_$(declare -f alert_once)"
+alert() { RAISED=1; box_alert "$@"; }
+alert_once() { RAISED=1; box_alert_once "$@"; }
+# Alerts queued by an earlier run go first (else they wait for the next alert); a run that sends or still
+# holds one does not ping, so the check is not marked up over the alert it just got.
+if [ -n "$(ls -A "$OUTBOX" 2>/dev/null)" ]; then
+  RAISED=1
+  flush || echo "$NAME: queued alerts not sent yet (healthchecks did not answer)"
+fi
+NOW="$(date +%s)"
+read -r UP _ 2>/dev/null <"$R/proc/uptime" || UP=0
+UP="${UP%%.*}"
+num "$UP" || UP=0
+[ -s "$FIRST" ] || put "$FIRST" "$NOW"
+ST="$(timeout 30 "${V[@]}" domstate "$VM_NAME" 2>/dev/null | head -1)" || ST=""
+
+# 1. the host wall
+if [ "$ST" != "shut off" ] && [ "$ST" != crashed ] && ! out="$(timeout 60 claude-vm-wall verify 2>&1)"; then
+  m="$(stat -c %Y "$CHECKPAUSE" 2>/dev/null)" || m=""
+  if num "$m" && [ $((NOW - m)) -le 300 ] && [ "$NOW" -ge "$m" ]; then
+    echo "$NAME: the host wall differs while verify tests the guest wall alone: left to verify"
+  elif o2="$(timeout 60 claude-vm-wall load 2>&1)" && timeout 60 claude-vm-wall verify >/dev/null 2>&1; then
+    put "$CHECKRELOADED" "$(date +%s)"
+    # During verify's drill (its mark under 120 s old) the reload is expected: its own key, so the day's
+    # alert for a real reload is not used up (fix 1b item 15). A mark from the future counts as no drill.
+    k=wall-reloaded
+    d="$(stat -c %Y "$CHECKDRILL" 2>/dev/null)" || d=""
+    if num "$d" && [ "$NOW" -ge "$d" ] && [ $((NOW - d)) -le 120 ]; then k=wall-reloaded-drill; fi
+    alert_once "$k" "the host wall was not as loaded ($(last_line "$out" | sed 's/^claude-vm-wall: FAIL: //')): reloaded"
+  else
+    timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
+    alert_once wall-down "the host wall did not load again ($(last_line "${o2:-$out}")): $VM_NAME stopped (virsh destroy)"
+    ST="shut off"
+  fi
+fi
+
+# 2. the router's public address
+x="$(val "$P.wan-at")" || x=""
+if ! num "$x" || [ $((NOW - x)) -ge 600 ] || [ "$NOW" -lt "$x" ]; then
+  put "$P.wan-at" "$NOW"
+  ip="$(timeout 30 dig +short +time=5 +tries=2 myip.opendns.com @resolver1.opendns.com 2>/dev/null | tail -1)" || ip=""
+  if valid_ip4 "$ip"; then
+    rm -f "$P.wan-unknown"
+    if [ "$(cat "$WAN4" 2>/dev/null)" != "$ip" ]; then
+      o="$(timeout 60 claude-vm-wall set-wan "$ip" 2>&1)" && echo "$o" || alert_once wan-set "the router's public address is now $ip, but the wall did not take it: $(last_line "$o")"
+    fi
+  else
+    s="$(val "$P.wan-unknown")" || { s="$NOW"; put "$P.wan-unknown" "$NOW"; }
+    [ $((NOW - s)) -lt 3600 ] || alert_once wan-unknown "the router's public address has been unknown for $(ago $((NOW - s))) (dig gave '${ip:0:60}'): the wall keeps $(cat "$WAN4" 2>/dev/null || echo none)"
+  fi
+fi
+
+# 3. the VM: OOM kills of qemu, then up or down
+STARTED=0
+k="$(awk '$1 == "oom_kill" { print $2 }' "$EVENTS" 2>/dev/null)" || k=""
+if ! num "$k"; then
+  # The slice exists once a VM ran since boot; before that, a stopped VM is reported below.
+  [ ! -e "$EVENTS" ] && [ "$ST" != running ] ||
+    alert_once oom-unknown "cannot read oom_kill in $EVENTS: an OOM kill of the VM would go unseen (no restart)"
+else
+  base="$(val "$P.oom")" || base=0 # the slice starts at 0 each boot, and so does this file
+  put "$P.oom" "$k"
+  if [ "$k" -gt "$base" ]; then
+    put "$P.oom-pending" "$NOW $base $k"
+    [ "$ST" = "shut off" ] || [ "$ST" = crashed ] || alert "an OOM kill in machine.slice (oom_kill $base -> $k) while $VM_NAME is ${ST:-unknown}"
+  fi
+fi
+# libvirt may see qemu gone a little after the kill: a rise is acted on while it is under 10 min old.
+if read -r t b2 k2 2>/dev/null <"$P.oom-pending" && num "$t" && [ $((NOW - t)) -le 600 ]; then
+  if [ "$ST" = "shut off" ] || [ "$ST" = crashed ]; then
+    rm -f "$P.oom-pending"
+    l="$(val "$OOMSTART")" || l=""
+    if num "$l" && [ $((NOW - l)) -lt 86400 ] && [ "$NOW" -ge "$l" ]; then
+      alert "qemu was OOM-killed again within 24 h (oom_kill $b2 -> $k2): $VM_NAME stays stopped (sudo virsh start $VM_NAME once its load is understood)"
+    else
+      put "$OOMSTART" "$NOW"
+      if o="$(timeout 120 "${V[@]}" start "$VM_NAME" 2>&1)"; then
+        STARTED=1
+        alert "qemu was OOM-killed (oom_kill $b2 -> $k2): $VM_NAME started again (once per 24 h; a second kill leaves it stopped)"
+      else
+        alert "qemu was OOM-killed (oom_kill $b2 -> $k2) and $VM_NAME did not start again: $(last_line "$o")"
+      fi
+    fi
+  fi
+else
+  rm -f "$P.oom-pending"
+fi
+if [ "$ST" = running ] || [ "$STARTED" = 1 ]; then
+  rm -f "$P.down"
+elif [ "$UP" -ge 300 ]; then
+  s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }
+  [ $((NOW - s)) -lt 180 ] || alert_once vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo virsh start $VM_NAME"
+fi
+
+# 4. hourly
+x="$(val "$P.hourly")" || x=""
+if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -lt "$x" ]; }; then
+  put "$P.hourly" "$NOW"
+  HOURLY=1
+  # The VM's own wall: due now, checked below.
+  [ "$ST" != running ] || : >"$P.guest-wall-due"
+  if [ -e "$VMENABLED" ] && [ "$ST" = running ]; then
+    o="$(timeout 300 claude-vm status 2>&1)" && rc=0 || rc=$?
+    [ "$rc" = 0 ] || alert_once vm-status "claude-vm status (exit $rc): $(grep -v '^vm: running$' <<<"$o" | head -c 600 | paste -sd ';' | sed 's/;/; /g')"
+    # NRestarts: against the last sample when it is 30 to 120 min old; a lower count (a VM reboot) is a new base.
+    cur="$(sed -nE 's/^(claude-(rc|tmux)@[A-Za-z0-9._-]+): .*, restarts ([0-9]+)$/\1 \3/p' <<<"$o")"
+    pt="$(head -1 "$NRS" 2>/dev/null)" || pt=""
+    if [[ "$pt" =~ ^time=([0-9]{1,12})$ ]] && [ $((NOW - BASH_REMATCH[1])) -ge 1800 ] && [ $((NOW - BASH_REMATCH[1])) -le 7200 ]; then
+      rise=()
+      while read -r u n; do
+        [ -n "$u" ] || continue
+        p="$(awk -v u="$u" '$1 == u { print $2 }' "$NRS")"
+        num "$p" && [ "$n" -ge $((p + 3)) ] && rise+=("$u $p -> $n")
+      done <<<"$cur"
+      [ ${#rise[@]} = 0 ] || alert_once vm-restarts "session units restarting (NRestarts up 3 or more in an hour): ${rise[*]}"
+    fi
+    { echo "time=$NOW"; [ -z "$cur" ] || echo "$cur"; } >"$NRS.new" && mv -f "$NRS.new" "$NRS"
+  fi
+  # The bundles: the newest file's age; none yet counts from this check's first run.
+  newest=0
+  for f in "$BUNDLES"/????-??-??/*.bundle; do
+    [ -f "$f" ] || continue
+    m="$(stat -c %Y "$f")"
+    [ "$m" -le "$newest" ] || newest="$m"
+  done
+  f0="$(val "$FIRST")" || f0="$NOW"
+  if [ "$newest" -gt 0 ]; then
+    [ $((NOW - newest)) -le $((36 * 3600)) ] || alert_once bundles-old "the newest bundle in $BUNDLES is $(((NOW - newest) / 3600)) h old (over 36 h): see its last-run file"
+  elif [ $((NOW - f0)) -gt $((36 * 3600)) ]; then
+    alert_once bundles-none "no bundle in $BUNDLES after 36 h: see its last-run file and claude-vm-bundle.timer"
+  fi
+  l="$(tail -1 "$BUNDLES/last-run" 2>/dev/null | head -c 600)" || l=""
+  [[ "$l" != *" claude-vm-bundle: FAIL: "* ]] || alert_once bundles-fail "the last bundle run failed: ${l#* claude-vm-bundle: FAIL: }"
+  # Fix 2 item 6: a skipped branch is in none of that day's bundles (an OK run all the same).
+  if [[ "$l" == *" branch(es) skipped (over twice PUSH_MAX_MB): "* ]]; then
+    s="${l#* branch(es) skipped (over twice PUSH_MAX_MB): }"
+    alert_once bundles-skipped "the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles (push or delete them in the VM): ${s%%;*}"
+  fi
+  # The other timers: each one's last finished run, once enabled. wifi-watchdog's time is lost at each boot.
+  stale() { # <timer> <stamp> <max s> <grace start>
+    local t
+    [ "$(systemctl is-enabled "$1" 2>/dev/null)" = enabled ] || return 0
+    if t="$(val "$2")"; then
+      [ $((NOW - t)) -le "$3" ] || alert_once "$1" "${1%.timer} last finished a run $(ago $((NOW - t))) ago (over $(ago "$3"))"
+    elif [ "$4" -gt "$3" ]; then
+      alert_once "$1" "${1%.timer} has not finished a run (over $(ago "$3") waited)"
+    fi
+  }
+  stale wifi-watchdog.timer "$RUN/wifi-watchdog.last" 300 "$UP"
+  stale backups-check.timer "$STATE/backups-check.last" $((26 * 3600)) $((NOW - f0))
+fi
+
+# The VM's own wall, whenever it runs (fix 1b item 9): an interrupted verify, or anything else, may leave
+# it unloaded, and then the host wall alone stands between the VM and the LAN. Fix 2 item 7: while verify
+# runs (its mark under 30 min old: it removes this wall for a step) or in the VM's first 5 min (its wall
+# loads as it boots), the check waits, due, for the first run after. A mark or a start from the future
+# counts as none; no start time (a VM started before the hook wrote one) holds nothing.
+if [ -e "$P.guest-wall-due" ]; then
+  vm_m="$(stat -c %Y "$CHECKVERIFY" 2>/dev/null)" || vm_m=""
+  vs="$(val "$VMSTARTED")" || vs=""
+  if [ "$ST" != running ]; then
+    rm -f "$P.guest-wall-due"
+  elif num "$vm_m" && [ "$NOW" -ge "$vm_m" ] && [ $((NOW - vm_m)) -lt 1800 ]; then
+    echo "$NAME: the VM's own wall is checked once claude-vm verify ends"
+  elif num "$vs" && [ "$NOW" -ge "$vs" ] && [ $((NOW - vs)) -lt 300 ]; then
+    echo "$NAME: the VM's own wall is checked once the VM is up 5 min"
+  else
+    rm -f "$P.guest-wall-due"
+    o="$(timeout 120 claude-vm guest-wall 2>&1)" ||
+      alert_once guest-wall "the VM's own wall is not loaded ($(last_line "$o")): claude-vm wall-check shows what the VM reaches; a guest reboot loads it"
+  fi
+fi
+
+# 5. the quick check after a boot (the walls from inside the VM; status ran above)
+b="$(boot_id 2>/dev/null)" || b=""
+if [ -n "$b" ] && [ "$UP" -ge 600 ] && [ "$ST" = running ] && [ "$(cat "$P.boot" 2>/dev/null)" != "$b" ]; then
+  put "$P.boot" "$b"
+  if o="$(timeout 300 claude-vm wall-check 2>&1)"; then
+    echo "$NAME: after the boot: $(last_line "$o")"
+  else
+    alert_once boot-wall-check "after the boot, claude-vm wall-check failed: $(last_line "$o")"
+  fi
+fi
+
+# Fix 2 item 5: the hourly success ping, VM_HC_URL only (ping_ok also waits while an alert is queued).
+[ -z "$VM_HC_URL" ] || [ "$HOURLY" = 0 ] || [ "$RAISED" = 1 ] || ping_ok "$NAME: OK: nothing to alert in the hourly run"
+put "$P.last" "$(date +%s)"

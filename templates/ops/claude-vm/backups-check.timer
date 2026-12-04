@@ -1,0 +1,7 @@
+[Unit]
+Description=The apps' local backups, checked daily at 12:30 (after Tora's and Saku's daily runs)
+[Timer]
+OnCalendar=*-*-* 12:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target

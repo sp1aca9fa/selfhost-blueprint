@@ -1,0 +1,379 @@
+// Tests for templates/ops/claude-vm, chunk C1 of the A75 plan (walls and caps). The scripts run under
+// bash with a fake nft and id; BOX_ROOT prefixes their paths. Real: sha256sum, flock, pgrep, coreutils.
+// The nft files are also parsed by the real nft (grammar only without privileges) and, where user
+// namespaces work, loaded for real in a private network namespace (else skipped, never passed).
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+const ALLOWED = 'bash sh env cat sed cut mkdir rm mv flock pgrep sha256sum readlink dirname grep cp'.split(' ');
+const ST = 'var/lib/selfhost-box', RN = 'run/selfhost-box';
+const TBL = 'inet claude_vm_wall';
+// nft: "-f -" loads stdin as the whole table (nft-fail: the transaction fails, the old table stays);
+// list/delete act on it; nft-nochain names a chain missing after load; nft-extra is a rule added later.
+const FAKES = {
+  nft: `echo "nft $*" >>"$FAKE/log"
+t="$FAKE/nft-table"
+case "$*" in
+  "-f -") cat >"$FAKE/nft-in"; [ ! -f "$FAKE/nft-fail" ] || exit 1; cp "$FAKE/nft-in" "$t" ;;
+  "list table ${TBL}") [ -f "$t" ] ;;
+  "-j list table ${TBL}") [ -f "$t" ] || exit 1; cat "$t"; cat "$FAKE/nft-extra" 2>/dev/null || true ;;
+  "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" && ! grep -qx "$5" "$FAKE/nft-nochain" 2>/dev/null ;;
+  "delete table ${TBL}") rm "$t" ;;
+  *) exit 1 ;;
+esac`,
+  id: 'echo "${FAKE_UID:-0}"',
+};
+const CONF = {
+  SIGNIN_MODE: 'login', VM_NAME: 'claude-vm', VM_RAM_MB: '6144', VM_VCPUS: '3', VM_DISK_GB: '40',
+  VM_DIR: '/var/lib/libvirt/images/claude-vm', VM_NET: 'claude-vm', VM_BRIDGE: 'virbr-claude', VM_SUBNET: '192.168.123',
+  VM_MAC: '52:54:00:c1:a7:10', SLICE_CPU_WEIGHT: '25', SLICE_IO_WEIGHT: '25', SLICE_MEMORY_HIGH: '7G', SLICE_MEMORY_MAX: '7500M',
+  RC_CAPACITY: '2', QRUN_SLOTS: '2',
+};
+
+let T, ROOT, FAKE, BIN, ALLOW;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const conf = (over = {}) => w(r('etc/selfhost-box/claude-vm.conf'),
+  Object.entries({ ...CONF, ...over }).map(([k, v]) => `${k}='${v}'`).join('\n') + '\n');
+const nftLog = () => read(f('log')).split('\n').filter(Boolean);
+const loaded = () => read(f('nft-table'));
+const hash = () => read(r(`${RN}/claude-vm-wall.sha256`)).trim();
+const wan = () => read(r(`${ST}/claude-vm-wan4`)).trim();
+
+function fresh() {
+  if (T) fs.rmSync(T, { recursive: true, force: true });
+  T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-'));
+  [ROOT, FAKE, BIN, ALLOW] = ['root', 'fake', 'bin', 'allow'].map((d) => join(T, d));
+  for (const [n, body] of Object.entries(FAKES)) exe(join(BIN, n), body);
+  fs.mkdirSync(ALLOW);
+  for (const c of ALLOWED) fs.symlinkSync(which(c), join(ALLOW, c));
+  fs.mkdirSync(FAKE, { recursive: true });
+  w(r('.box-test-root'));
+  fs.mkdirSync(r('usr/local/sbin'), { recursive: true });
+  fs.symlinkSync(join(VM, 'claude-vm-wall.sh'), r('usr/local/sbin/claude-vm-wall'));
+  conf();
+}
+beforeEach(fresh);
+afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
+
+const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, TZ: 'UTC', LC_ALL: 'C', ...extra });
+function run(args, { input = '', env = {} } = {}) {
+  const p = spawnSync(r('usr/local/sbin/claude-vm-wall'), args, { encoding: 'utf8', input, env: ENV(env), timeout: 60000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+const hook = (args, input = '<domain/>\n') => {
+  const p = spawnSync(join(ALLOW, 'sh'), [join(VM, 'qemu-hook'), ...args], { encoding: 'utf8', input, env: ENV(), timeout: 60000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+// load_vm_conf then render <template> through the scripts' own functions.
+function render(tpl) {
+  const p = spawnSync(join(ALLOW, 'bash'), ['-c', `NAME=t; . "${OPS}/box/box-common.sh" && . "${VM}/claude-vm-common.sh" && { load_vm_conf || { echo "$VMWHY"; exit 1; }; } && render "$1"`, '_', tpl],
+    { encoding: 'utf8', env: ENV(), timeout: 60000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+
+// load
+test('load renders the conf values, adds the known WAN address in the same transaction and saves the hash', () => {
+  w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  const a = run(['load']);
+  assert.deepEqual(a, { code: 0, out: 'claude-vm-wall: OK: loaded (wan4 203.0.113.7)\n' });
+  const t = loaded();
+  assert.match(t, /^table inet claude_vm_wall\ndelete table inet claude_vm_wall\n/m);
+  assert.match(t, /iifname "virbr-claude" ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept/);
+  assert.match(t, /\nadd element inet claude_vm_wall wan4 \{ 203\.0\.113\.7 \}\n$/);
+  assert.doesNotMatch(t, /@[A-Z_]+@/);
+  assert.equal(nftLog().filter((l) => l === 'nft -f -').length, 1); // one transaction: no moment without wan4
+  const h = spawnSync('sha256sum', { input: t, encoding: 'utf8' }).stdout.split(' ')[0];
+  assert.equal(hash(), h);
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  assert.equal(run(['load']).code, 0);
+  assert.equal(hash(), h); // the same table, the same hash
+});
+
+test('load with the WAN address unknown says so and loads an empty wan4; a state file without an address stops it', () => {
+  const a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /router's public address is unknown: wan4 stays empty[\s\S]*OK: loaded \(wan4 unknown\)/);
+  assert.doesNotMatch(loaded(), /add element/);
+  for (const bad of ['', 'garbage\n', '203.0.113.7\n198.51.100.1\n', '256.1.1.1\n', '203.0.113\n', '203.0.113.07\n']) {
+    fresh();
+    w(r(`${ST}/claude-vm-wan4`), bad);
+    const b = run(['load']);
+    assert.equal(b.code, 1, JSON.stringify(bad));
+    assert.match(b.out, /holds no valid IPv4 address: wall not loaded/);
+    assert.deepEqual(nftLog(), []);
+    assert.equal(hash(), '');
+  }
+});
+
+test('a failed load leaves no hash behind, so verify fails; a chain missing after the load fails it too', () => {
+  assert.equal(run(['load']).code, 0);
+  assert.notEqual(hash(), '');
+  w(f('nft-fail'));
+  const a = run(['load']);
+  assert.deepEqual(a, { code: 1, out: 'claude-vm-wall: the router\'s public address is unknown: wan4 stays empty until the check learns it\nclaude-vm-wall: FAIL: nft did not load the wall\n' });
+  assert.equal(hash(), '');
+  assert.match(run(['verify']).out, /FAIL: no saved hash/);
+  fs.rmSync(f('nft-fail'));
+  for (const c of ['input', 'forward']) {
+    w(f('nft-nochain'), `${c}\n`);
+    const b = run(['load']);
+    assert.equal(b.code, 1);
+    assert.match(b.out, new RegExp(`FAIL: chain ${c} of inet claude_vm_wall is missing`));
+    assert.equal(hash(), '');
+  }
+});
+
+test('verify fails when a rule was added, the table is gone, or a chain is missing', () => {
+  assert.equal(run(['load']).code, 0);
+  w(f('nft-extra'), 'iifname "virbr-claude" accept\n');
+  assert.deepEqual(run(['verify']), { code: 1, out: 'claude-vm-wall: FAIL: table inet claude_vm_wall differs from the one loaded\n' });
+  fs.rmSync(f('nft-extra'));
+  assert.equal(run(['verify']).code, 0);
+  w(f('nft-nochain'), 'forward\n');
+  assert.match(run(['verify']).out, /FAIL: chain forward of inet claude_vm_wall is missing/);
+  fs.rmSync(f('nft-table'));
+  assert.deepEqual(run(['verify']), { code: 1, out: 'claude-vm-wall: FAIL: table inet claude_vm_wall is missing\n' });
+});
+
+// set-wan
+test('set-wan: a new valid address replaces the kept one and reloads; the same one changes nothing', () => {
+  w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  assert.equal(run(['load']).code, 0);
+  const h0 = hash();
+  const a = run(['set-wan', '198.51.100.20']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /wan4 203\.0\.113\.7 -> 198\.51\.100\.20\n.*OK: loaded \(wan4 198\.51\.100\.20\)/);
+  assert.equal(wan(), '198.51.100.20');
+  assert.match(loaded(), /wan4 \{ 198\.51\.100\.20 \}\n$/);
+  assert.notEqual(hash(), h0);
+  fs.rmSync(f('log'));
+  assert.deepEqual(run(['set-wan', '198.51.100.20']), { code: 0, out: 'claude-vm-wall: OK: wan4 unchanged (198.51.100.20)\n' });
+  assert.deepEqual(nftLog(), []);
+});
+
+test('set-wan: an unknown or invalid answer keeps the kept address and the loaded set (never emptied)', () => {
+  w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  assert.equal(run(['load']).code, 0);
+  const h0 = hash(), t0 = loaded();
+  fs.rmSync(f('log'));
+  for (const bad of ['', ';; connection timed out; no servers could be reached', '1.2.3', '256.1.1.1', '1.2.3.4 }; flush ruleset', '01.2.3.4']) {
+    const a = run(['set-wan', bad]);
+    assert.equal(a.code, 1, bad);
+    assert.match(a.out, /is not an IPv4 address: wan4 keeps 203\.0\.113\.7/);
+  }
+  assert.equal(wan(), '203.0.113.7');
+  assert.equal(loaded(), t0);
+  assert.equal(hash(), h0);
+  assert.deepEqual(nftLog(), []);
+});
+
+// qemu hook
+test('the qemu hook loads the wall for the VM on prepare and reconnect, and passes every other operation and domain', () => {
+  const big = `<domain>${'x'.repeat(200000)}</domain>\n`; // read whole: libvirt must not see a broken pipe
+  for (const op of [['prepare', 'begin'], ['reconnect', 'begin']]) {
+    fresh();
+    const a = hook(['claude-vm', ...op, '-'], big);
+    assert.deepEqual(a, { code: 0, out: 'claude-vm-wall: the router\'s public address is unknown: wan4 stays empty until the check learns it\nclaude-vm-wall: OK: loaded (wan4 unknown)\n' });
+    assert.notEqual(hash(), '');
+    // fix 2 item 7: a start (prepare) leaves its time for claude-vm-check; a reconnect is no start
+    const st = read(r('run/selfhost-box/claude-vm.started'));
+    if (op[0] === 'prepare') assert.ok(/^\d+\n$/.test(st) && Math.abs(Number(st) - Date.now() / 1000) < 60, st);
+    else assert.equal(st, '');
+  }
+  fresh();
+  for (const args of [['claude-vm', 'start', 'begin', '-'], ['claude-vm', 'stopped', 'end', '-'], ['claude-vm', 'release', 'end', '-'],
+    ['claude-vm', 'prepare', 'end', '-'], ['other', 'prepare', 'begin', '-'], ['other', 'reconnect', 'begin', '-']]) {
+    assert.deepEqual(hook(args, big), { code: 0, out: '' }, args.join(' '));
+  }
+  assert.deepEqual(nftLog(), []);
+});
+
+test('the qemu hook fails closed: non-zero when nft fails, a chain is missing, the WAN state is bad or the conf is', () => {
+  const cases = [
+    () => w(f('nft-fail')),
+    () => w(f('nft-nochain'), 'input\n'),
+    () => w(r(`${ST}/claude-vm-wan4`), 'x\n'),
+    () => conf({ VM_BRIDGE: 'eth0' }),
+    () => fs.rmSync(r('etc/selfhost-box/claude-vm.conf')),
+  ];
+  for (const setup of cases) {
+    fresh();
+    setup();
+    for (const op of ['prepare', 'reconnect']) {
+      const a = hook(['claude-vm', op, 'begin', '-']);
+      assert.equal(a.code, 1, a.out);
+      assert.match(a.out, /claude-vm-wall: FAIL: /);
+      assert.equal(hash(), '');
+    }
+  }
+});
+
+// conf
+test('every value is checked before use: a bad one stops the script before nft runs', () => {
+  const cases = [
+    [{ SIGNIN_MODE: 'both' }, /SIGNIN_MODE='both' .* is not valid/],
+    [{ SIGNIN_MODE: '' }, /SIGNIN_MODE='' .* is not valid/],
+    [{ SANDBOX_ALLOW_GITHUB: 'true' }, /SANDBOX_ALLOW_GITHUB='true' .* is not valid/], // G51: no or yes, absent is no
+    [{ VM_NAME: 'Claude VM' }, /VM_NAME='Claude VM'/],
+    [{ VM_BRIDGE: '"virbr-claude" accept #' }, /VM_BRIDGE=/],
+    [{ VM_BRIDGE: 'virbr-claudeclaude' }, /VM_BRIDGE='virbr-claudeclaude'/], // over the 15-byte interface name limit
+    [{ VM_SUBNET: '192.168.123.0' }, /VM_SUBNET='192.168.123.0'/],
+    [{ VM_SUBNET: '203.0.113' }, /VM_SUBNET='203.0.113' is not a private range/],
+    [{ VM_SUBNET: '172.32.1' }, /VM_SUBNET='172.32.1' is not a private range/],
+    [{ VM_MAC: '52:54:00:C1:A7:10' }, /VM_MAC=/],
+    [{ VM_DIR: '/var/lib/../../etc' }, /VM_DIR='\/var\/lib\/..\/..\/etc' holds '..'/],
+    [{ VM_DIR: 'images' }, /VM_DIR='images'/],
+    [{ SLICE_CPU_WEIGHT: '0' }, /SLICE_CPU_WEIGHT='0'/],
+    [{ SLICE_MEMORY_MAX: '7G' }, /SLICE_MEMORY_HIGH \(7G\) must be below SLICE_MEMORY_MAX \(7G\)/],
+    [{ SLICE_MEMORY_HIGH: '8G' }, /SLICE_MEMORY_HIGH \(8G\) must be below SLICE_MEMORY_MAX \(7500M\)/],
+    [{ SLICE_MEMORY_HIGH: '6600M' }, /SLICE_MEMORY_HIGH \(6600M\) is under VM_RAM_MB plus 512M/],
+    [{ SLICE_MEMORY_HIGH: '7 G' }, /SLICE_MEMORY_HIGH='7 G'/],
+  ];
+  for (const [over, re] of cases) {
+    fresh();
+    conf(over);
+    const a = run(['load']);
+    assert.equal(a.code, 1, JSON.stringify(over));
+    assert.match(a.out, re);
+    assert.deepEqual(nftLog(), []);
+  }
+  fresh();
+  conf({ SLICE_MEMORY_HIGH: '6656M' }); // exactly 6144 + 512 MiB
+  assert.equal(run(['load']).code, 0);
+  fresh();
+  fs.rmSync(r('etc/selfhost-box/claude-vm.conf'));
+  assert.match(run(['load']).out, /FAIL: cannot read .*claude-vm\.conf/);
+});
+
+test('the conf example passes its own checks and sets the login mode', () => {
+  const ex = read(join(VM, 'claude-vm.conf.example'));
+  assert.match(ex, /^SIGNIN_MODE=login$/m);
+  for (const [k, v] of Object.entries(CONF)) assert.match(ex, new RegExp(`^${k}=${v}$`, 'm'), k); // the tests run on the example's values
+  w(r('etc/selfhost-box/claude-vm.conf'), ex);
+  assert.equal(run(['load']).code, 0);
+});
+
+test('not root, a test root without its marker, or a wrong call: refused before anything runs', () => {
+  assert.deepEqual(run(['load'], { env: { FAKE_UID: '1000' } }), { code: 1, out: 'claude-vm-wall: FAIL: run as root (sudo)\n' });
+  assert.equal(run([]).code, 2);
+  assert.equal(run(['load', 'x']).code, 2);
+  assert.equal(run(['set-wan']).code, 2);
+  assert.equal(run(['hook', 'claude-vm', 'prepare']).code, 2);
+  fs.rmSync(r('.box-test-root'));
+  assert.match(run(['load']).out, /BOX_ROOT is set but .*\.box-test-root is missing/);
+  assert.deepEqual(nftLog(), []);
+});
+
+// unload
+test('unload deletes the table and the hash, and refuses while the VM\'s qemu runs', async () => {
+  assert.equal(run(['load']).code, 0);
+  const q = spawn('bash', ['-c', 'exec -a "qemu-system-x86_64 -name guest=claude-vm,debug-threads=on" sleep 30'], { stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 50 && !read(`/proc/${q.pid}/cmdline`).includes('guest=claude-vm'); i++) await new Promise((res) => setTimeout(res, 20));
+    assert.deepEqual(run(['unload']), { code: 1, out: 'claude-vm-wall: FAIL: the VM claude-vm still runs: shut it down first\n' });
+    assert.notEqual(loaded(), '');
+  } finally {
+    q.kill('SIGKILL');
+  }
+  await new Promise((res) => (q.exitCode !== null || q.signalCode ? res() : q.once('exit', res)));
+  assert.deepEqual(run(['unload']), { code: 0, out: 'claude-vm-wall: OK: unloaded\n' });
+  assert.equal(loaded(), '');
+  assert.equal(hash(), '');
+  assert.deepEqual(run(['unload']), { code: 0, out: 'claude-vm-wall: OK: unloaded\n' }); // nothing left: still fine
+});
+
+// templates
+test('the network, slice and guest wall templates render with the conf values and nothing left unfilled', () => {
+  const net = render(join(VM, 'claude-vm-net.xml'));
+  assert.equal(net.code, 0, net.out);
+  for (const s of ['<name>claude-vm</name>', "<forward mode='nat'/>", "<bridge name='virbr-claude'", "<forwarder addr='9.9.9.9'/>",
+    "<forwarder addr='1.1.1.1'/>", "<ip address='192.168.123.1' netmask='255.255.255.0'>",
+    "<host mac='52:54:00:c1:a7:10' name='claude-vm' ip='192.168.123.10'/>"]) assert.ok(net.out.includes(s), s);
+  assert.doesNotMatch(net.out, /ipv6|family=|<range/); // IPv4 only; DHCP for the VM's MAC only
+  const slice = render(join(VM, 'machine-slice.conf'));
+  assert.equal(slice.code, 0, slice.out);
+  assert.match(slice.out, /\[Slice\]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n$/);
+  const g = render(join(VM, 'guest/guest-wall.nft'));
+  assert.equal(g.code, 0, g.out);
+  assert.match(g.out, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept\n\s*meta nfproto ipv6 drop\n\s*ip daddr @private4 drop/);
+  // Fix 1a item 14: DHCP (udp 67) goes only to the broadcast address and the host, never to any LAN host.
+  assert.match(g.out, /^\s*ip daddr \{ 255\.255\.255\.255, 192\.168\.123\.1 \} udp dport 67 accept$/m);
+  assert.doesNotMatch(g.out, /^\s*udp dport 67 accept$/m);
+  for (const out of [net.out, slice.out, g.out]) assert.doesNotMatch(out, /@[A-Z0-9_]+@/);
+  w(join(T, 'bad.tpl'), 'x=@NOT_A_KEY@\n');
+  assert.match(render(join(T, 'bad.tpl')).out, /FAIL: @NOT_A_KEY@ left unfilled/);
+});
+
+test('both walls drop the same private ranges; the host wall drops before libvirt and the guest wall needs networkd', () => {
+  const set = (s) => s.match(/set private4 \{[\s\S]*?elements = \{([\s\S]*?)\}/)[1].split(',').map((x) => x.trim());
+  const host = read(join(VM, 'claude-vm-wall.nft')), guest = read(join(VM, 'guest/guest-wall.nft'));
+  assert.deepEqual(set(guest), set(host));
+  for (const n of ['10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4'])
+    assert.ok(set(host).includes(n), n);
+  assert.equal((host.match(/hook (input|forward) priority -10; policy accept;/g) || []).length, 2);
+  assert.ok(host.includes('    iifname "@VM_BRIDGE@" drop\n  }\n  # Out of the VM'), 'the last input rule drops the rest');
+  const u = read(join(VM, 'guest/claude-guest-wall.service'));
+  assert.match(u, /^Before=network-pre\.target systemd-networkd\.service$/m);
+  assert.match(u, /^RequiredBy=systemd-networkd\.service$/m);
+  assert.match(u, /^ExecStart=\/usr\/sbin\/nft -f \/etc\/claude-vm\/guest-wall\.nft$/m);
+});
+
+// Real nft. Without privileges `nft -c` still runs its parser, then stops at the netlink cache: a
+// grammar error shows as "syntax error" before that line. A user namespace lets it load for real.
+const NFT = which('nft');
+const rendered = () => {
+  const host = render(join(VM, 'claude-vm-wall.nft')), guest = render(join(VM, 'guest/guest-wall.nft'));
+  assert.equal(host.code + guest.code, 0);
+  w(join(T, 'host.nft'), `${host.out}add element ${TBL} wan4 { 203.0.113.7 }\n`);
+  w(join(T, 'guest.nft'), guest.out);
+};
+test('the rendered walls pass the real nft parser', (t) => {
+  if (!NFT) return t.skip('skipped: no nft');
+  rendered();
+  for (const file of ['host.nft', 'guest.nft']) {
+    const p = spawnSync(NFT, ['-c', '-f', join(T, file)], { encoding: 'utf8' });
+    if (p.status !== 0) assert.equal(p.stderr, 'netlink: Error: cache initialization failed: Operation not permitted\n', file);
+  }
+});
+
+test('in a user namespace the real nft loads both walls, verify passes, and an added rule fails it', (t) => {
+  if (!NFT) return t.skip('skipped: no nft');
+  if (spawnSync('unshare', ['-rn', 'true']).status !== 0) return t.skip('skipped: no userns');
+  rendered();
+  w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  const script = `set -e
+nft -f "$T/guest.nft"; nft list chain inet claude_guest_wall output >/dev/null
+w=$BOX_ROOT/usr/local/sbin/claude-vm-wall
+"$w" load; "$w" load; "$w" verify
+nft list set ${TBL} wan4 | grep -q 203.0.113.7
+nft add rule ${TBL} forward iifname "virbr-claude" accept
+! "$w" verify
+"$w" load; "$w" verify; "$w" unload
+! nft list table ${TBL} 2>/dev/null
+echo REAL-PASS`;
+  const p = spawnSync('unshare', ['-rn', 'bash', '-c', script], { encoding: 'utf8', timeout: 60000,
+    env: { PATH: `${dirname(NFT)}:/usr/bin:/bin`, BOX_ROOT: ROOT, T, LC_ALL: 'C' } });
+  assert.match(p.stdout, /REAL-PASS/, p.stdout + p.stderr);
+});
+
+test('every claude-vm script passes bash -n (sh -n for the hook) and shellcheck when installed', (t) => {
+  const sh = fs.readdirSync(VM, { recursive: true }).filter((n) => n.endsWith('.sh')).map((n) => join(VM, n));
+  assert.ok(sh.length >= 2);
+  for (const s of sh) assert.equal(spawnSync('bash', ['-n', s]).status, 0, s);
+  assert.equal(spawnSync('sh', ['-n', join(VM, 'qemu-hook')]).status, 0);
+  const sc = which('shellcheck');
+  if (!sc) return t.skip('skipped: no shellcheck');
+  const p = spawnSync(sc, ['-x', '-e', 'SC1090,SC1091', ...sh, join(VM, 'qemu-hook')], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stdout);
+});

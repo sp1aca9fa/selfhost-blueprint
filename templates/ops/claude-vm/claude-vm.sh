@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+# claude-vm: the owner's commands for Claude's VM (A75 plan sections 0, 2, 5, 7; docs/home-server.md
+# section 10). Runs as OWNER_USER; reaches the VM as vmadmin with ~/.ssh/claude-vm and the host key
+# pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs commands with an empty environment and no
+# login shell: a session can write files in claude's home that a login shell would run unsandboxed.
+#   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
+#   login mode: signin | signout | rc-first [repo]
+#   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
+#   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
+#   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
+#   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
+#   loadtest, then sudo apply-loadtest: the check queue's slots and the sessions per server, measured
+#   (plan section 9, W40)
+set -euo pipefail
+NAME=claude-vm
+SRC="$(dirname "$(readlink -f "$0")")"
+if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
+. "$SRC/claude-vm-common.sh"
+
+usage() {
+  echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
+  echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
+  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo>" >&2
+  exit 2
+}
+fail() { echo "$NAME: FAIL: $*"; exit 1; }
+[ $# -ge 1 ] || usage
+load_vm_conf || fail "$VMWHY"
+[[ "${OWNER_USER:-}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$OWNER_USER" != root ] || fail "OWNER_USER in $VMCONF is not set (run the claude-vm install)"
+me="$(id -un)"
+[ "$me" = "$OWNER_USER" ] || [ "$me" = root ] || fail "run as $OWNER_USER (OWNER_USER in $VMCONF)"
+H="$R$(getent passwd "$OWNER_USER" | cut -d: -f6)"
+[ "$H" != "$R" ] || fail "no home for $OWNER_USER"
+REPOS=()
+for x in ${RC_REPOS:-}; do [[ "$x" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "RC_REPOS holds '$x', not a repo name"; REPOS+=("$x"); done
+
+SSHO=(-F /dev/null -i "$H/.ssh/claude-vm" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$H/.ssh/claude-vm.known_hosts" -o ConnectTimeout=10)
+vm() { ssh "${SSHO[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
+vmt() { ssh "${SSHO[@]}" -t "vmadmin@$VM_IP" "$@"; }
+CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
+AS="sudo -u claude -H $CENV"
+AST="sudo -u claude -H $CENV TERM=xterm-256color"
+# gc and maintenance off: packing would move refs/heads/main and refs/remotes/origin/main out of the loose
+# files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
+GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
+PHONE=/etc/claude-code/phone-settings.json
+repo_arg() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]] || fail "'${1:-}' is not a repo name"; }
+mode() { [ "$SIGNIN_MODE" = "$1" ] || fail "this command is for SIGNIN_MODE=$1; $VMCONF has $SIGNIN_MODE"; }
+args() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || usage; }
+domstate() { virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1; }
+
+# wall_args: what only the host knows for the VM's wall probes (guest/vm-wall-check.sh), in WARGS; an
+# unknown value stops before anything runs.
+wall_args() {
+  local rt lan gw wan ts tsj tn ports v
+  rt="$(ip -4 route get 1.1.1.1)" || fail "cannot read the host's route out (ip)"
+  lan="$(sed -nE 's/.* src ([0-9.]+).*/\1/p' <<<"$rt")" gw="$(sed -nE 's/.* via ([0-9.]+).*/\1/p' <<<"$rt")"
+  wan="$(cat "$WAN4" 2>/dev/null)" || wan=""
+  ts="$(tailscale ip -4 2>/dev/null | head -1)" || ts=""
+  tsj="$(tailscale status --json 2>/dev/null)" || tsj=""
+  tn="$(sed -nE '/"Self"/,/}/{s/.*"DNSName": *"([^"]+)\.?".*/\1/p}' <<<"$tsj" | head -1)"
+  tn="${tn%.}"
+  ports="$(proxies "$(tailscale serve status --json 2>/dev/null || true)" | sed -nE 's#^https?://(127\.0\.0\.1|localhost):([0-9]+).*#\2#p' | sort -un | paste -sd, -)"
+  for v in "lan:$lan" "gateway:$gw" "wan:$wan" "tailnet:$ts"; do valid_ip4 "${v#*:}" || fail "the host's ${v%%:*} address is unknown ('${v#*:}'): no wall-check"; done
+  [[ "$tn" =~ ^[A-Za-z0-9.-]+$ ]] || fail "the box's tailnet name is unknown (tailscale status)"
+  [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5})*$ ]] || fail "the apps' ports are unknown (tailscale serve status)"
+  WARGS="$HOST_IP $lan $gw $wan $ts $tn $ports"
+}
+wall_check() { vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"; }
+
+# The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
+units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }
+ALLUNITS="$(units claude-rc) $(units claude-tmux)"
+PASS="$STATE/claude-vm-verify.pass"
+# vmprint: one hash of what verify proved: the guest setup's stamp and both settings files in the VM.
+vmprint() {
+  local o
+  o="$(vm "cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json")" && [ -n "$o" ] || return 1
+  sha256sum <<<"$o" | cut -d' ' -f1
+}
+
+# asowner <command...>: as OWNER_USER from root (verify's step 5), with an empty environment but the paths.
+asowner() {
+  runuser -u "$OWNER_USER" -- /usr/bin/env -i "PATH=$PATH" "HOME=${H#"$R"}" LANG=C.UTF-8 ${BOX_ROOT:+"BOX_ROOT=$BOX_ROOT"} \
+    ${TZ:+"TZ=$TZ"} ${TMPDIR:+"TMPDIR=$TMPDIR"} "$@"
+}
+LTRES="$H/.local/share/claude-vm/loadtest.result"
+
+cmd="$1"
+shift
+case "$cmd" in
+  status)
+    args $# 0 0
+    st="$(virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
+    echo "vm: ${st:-unknown (virsh)}"
+    [ "$st" = running ] || exit 1
+    ok=0
+    if [ "$SIGNIN_MODE" = login ]; then
+      a="$(vm "$AS claude auth status" 2>&1)" || true
+      if grep -qE '"loggedIn": *true' <<<"$a"; then echo "sign-in: logged in"; else echo "sign-in: not logged in (claude-vm signin)"; ok=1; fi
+      unit=claude-rc
+    else
+      a="$(vm "sudo stat -c %a:%U /etc/claude-vm/token.env" 2>/dev/null)" || a=""
+      case "$a" in "600:root") echo "token: present (root 0600)" ;; "") echo "token: missing (claude-vm set-token)"; ok=1 ;; *) echo "token: $a, not root 0600"; ok=1 ;; esac
+      unit=claude-tmux
+    fi
+    # Each unit's state and NRestarts (claude-vm-check alerts on a rise of 3 in an hour); unknown is a fail.
+    for x in "${REPOS[@]}"; do
+      o="$(vm "systemctl show -p ActiveState -p NRestarts $unit@$x" 2>/dev/null)" || o=""
+      s="$(sed -n 's/^ActiveState=//p' <<<"$o" | head -1)" n="$(sed -n 's/^NRestarts=//p' <<<"$o" | head -1)"
+      [[ "$n" =~ ^[0-9]{1,9}$ ]] || { n=unknown; ok=1; }
+      [ "$SIGNIN_MODE" = login ] || ! vm "sudo -u claude /usr/bin/tmux -S /run/claude-tmux/$x.sock has-session -t $x" 2>/dev/null || s+=" (tmux session)"
+      echo "$unit@$x: ${s:-unknown}, restarts $n"
+      [[ "$s" == active* ]] || ok=1
+    done
+    exit "$ok" ;;
+  wall-check)
+    # The probes run in the VM as claude (guest/vm-wall-check.sh); the host gives what only it knows.
+    args $# 0 1
+    [ $# = 0 ] || [ "$1" = --private-only ] || usage
+    wall_args
+    wall_check "${1:-}" ;;
+  guest-wall)
+    # The VM's own wall is loaded (fix 1b item 9: claude-vm-check asks hourly; verify's "walls, both" too).
+    args $# 0 0
+    if vm "sudo nft list table inet claude_guest_wall >/dev/null"; then echo "guest wall: loaded"
+    else fail "the guest wall (table inet claude_guest_wall) is not loaded in $VM_NAME, or the VM did not answer"; fi ;;
+  forget-gitdir)
+    # The recovery after setup stops on "is not the folder recorded at setup" (fix 1b item 29): once the owner
+    # has checked the folder, the VM's list (/var/lib/claude-vm/gitdirs) forgets that repo's lines and the next
+    # setup-repos records the folders as they are now.
+    args $# 1 1
+    [ "$me" = root ] || fail "run with sudo: it changes what the VM's git wrapper trusts"
+    repo_arg "$1"
+    set +e
+    vm "sudo /usr/local/sbin/vm-verify-ops forget-gitdir $1" 2>&1 | clean
+    rc="${PIPESTATUS[0]}"
+    set -e
+    exit "$rc" ;;
+  setup-repos)
+    args $# 0 0
+    vmt "sudo /usr/local/sbin/vm-setup-repos" ;;
+  sync)
+    # GitHub main into the main checkout, outside the sandbox with the deploy keys (plan section 7).
+    args $# 1 1
+    repo_arg "$1"
+    # Then both refs the sandbox denies must still be loose files, or the denies hold nothing.
+    # A settings file main now adds that the VM holds as an untracked {} stand-in (guest-common.sh
+    # ensure_tree) stops the sync before the merge, exit 3, each named on a "standin <path>" line (fix 1b item 28).
+    d="/home/claude/code/$1"
+    rc=0
+    out="$(vm "$AS $GIT -C $d fetch --quiet origin && s=0 && \
+      for p in \$($AS $GIT -C $d diff --name-only --diff-filter=A HEAD origin/main -- .claude/settings.json .claude/settings.local.json .mcp.json); do \
+        if $AS /usr/bin/test -e $d/\$p -o -L $d/\$p; then echo standin \$p; s=3; fi; done && { [ \$s = 0 ] || exit 3; } && \
+      $AS $GIT -C $d merge --ff-only --quiet origin/main && \
+      $AS /usr/bin/test -f $d/.git/refs/heads/main -a ! -L $d/.git/refs/heads/main && \
+      $AS /usr/bin/test -f $d/.git/refs/remotes/origin/main -a ! -L $d/.git/refs/remotes/origin/main && \
+      $AS $GIT -C $d rev-parse --short HEAD")" || rc=$?
+    out="$(clean <<<"$out")"
+    if [ "$rc" = 3 ]; then
+      p="$(sed -n 's/^standin //p' <<<"$out" | paste -sd' ' -)"
+      fail "sync $1: main adds ${p:-a settings file}, which the VM holds as an untracked {} stand-in: nothing merged. Read the new file on GitHub first (it becomes the sessions' project settings), then remove the stand-in in the VM (ssh -i ~/.ssh/claude-vm vmadmin@$VM_IP 'sudo rm $d/<path>'), run claude-vm sync $1 again, then claude-vm setup-repos"
+    fi
+    [ "$rc" = 0 ] && [ -n "$out" ] ||
+      fail "sync $1: the fetch, the fast-forward or the check that refs/heads/main and refs/remotes/origin/main are still loose files failed (run claude-vm setup-repos to put them back)"
+    echo "synced $1 to $out" ;;
+  add-phone-key)
+    args $# 0 0
+    [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"
+    printf 'paste the key line: '
+    IFS= read -r line || line=""
+    re='^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [^[:cntrl:]]*)?$'
+    [[ "$line" =~ $re ]] || fail "not an ssh-ed25519 public key line (Termius: Keys, the key, Export or Copy public key)"
+    b="${BASH_REMATCH[1]}"
+    fp="$(ssh-keygen -lf - <<<"ssh-ed25519 $b" 2>/dev/null | cut -d' ' -f2)" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
+    ak="$H/.ssh/authorized_keys"
+    if grep -qF " $b " "$ak" 2>/dev/null; then echo "phone key $fp is already there"; exit 0; fi
+    (umask 077 && mkdir -p "$H/.ssh" && printf '%s\n' "from=\"100.64.0.0/10\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 $b phone" >>"$ak") ||
+      fail "cannot write $ak"
+    echo "added phone key $fp (Tailscale only, no tunnels)" ;;
+  signin) args $# 0 0; mode login; vmt "$AST claude auth login" ;;
+  signout) args $# 0 0; mode login; vm "$AS claude auth logout" ;;
+  rc-first)
+    # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C.
+    args $# 0 1
+    mode login
+    r="${1:-${REPOS[0]:-}}"
+    repo_arg "$r"
+    vmt "sudo -u claude -H /usr/bin/env -i -C /home/claude/code/$r HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color claude remote-control --name $r --settings $PHONE" ;;
+  set-token)
+    # From a hidden prompt (or stdin), never argv: it reaches the VM on ssh's stdin into a root 0600 file.
+    args $# 0 0
+    mode token
+    if [ -t 0 ]; then read -rsp 'token: ' tok; echo; else IFS= read -r tok || tok=""; fi
+    [[ "$tok" =~ ^sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{20,}$ ]] || fail "that is not a claude setup-token token (sk-ant-...): nothing stored"
+    printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok" | vm "sudo install -D -m 600 -o root -g root /dev/stdin /etc/claude-vm/token.env" || fail "the VM did not store the token"
+    echo "token stored (root 0600)" ;;
+  clear-token)
+    args $# 0 0
+    mode token
+    vm "sudo systemctl stop 'claude-tmux@*' && sudo rm -f /etc/claude-vm/token.env" || fail "the VM did not remove the token"
+    echo "token removed from the VM; revoke it on claude.ai too" ;;
+  attach)
+    args $# 1 1
+    mode token
+    repo_arg "$1"
+    vmt "sudo -u claude /usr/bin/tmux -S /run/claude-tmux/$1.sock attach -t $1" ;;
+  new)
+    # A worktree off main (what sync last fetched) and a window running claude in it, then attach.
+    args $# 1 2
+    mode token
+    repo_arg "$1"
+    n="${2:-p$(date +%m%d-%H%M)}"
+    [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || fail "'$n' is not a worktree name (a-z, 0-9, -)"
+    d="/home/claude/code/$1/.claude/worktrees/$n" s="/run/claude-tmux/$1.sock"
+    vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --settings $PHONE" ||
+      fail "no worktree or window for $n"
+    vmt "sudo -u claude /usr/bin/tmux -S $s attach -t $1" ;;
+  verify)
+    # Stage 2 (A75 plan section 12): the walls from here (step 1), the attack sessions in the VM (vm-verify,
+    # steps 2-4), box-push against a test remote and a bundle (step 5), the mode's units and a guest reboot
+    # (step 6). The install is staged again first (every session unit stopped and disabled, the stamp
+    # removed); step 6 starts the units for a few minutes and verify always ends with them stopped and
+    # disabled again. Only a full pass writes the stamp (claude-vm enable needs it, within the hour).
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo: verify reloads the host wall and keeps a root stamp"
+    rm -f "$PASS" "$VMENABLED"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
+    wall_args
+    vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "cannot stop the session units in the VM: nothing verified"
+    echo "verify: session units stopped and disabled (staged until claude-vm enable)"
+    fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
+    WALL="$SRC/claude-vm-wall.sh"
+    nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
+    [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || fail "no random nonce (/dev/urandom)"
+    # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
+    down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
+    # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
+    MADE="" STARTED=0
+    vclean() {
+      [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
+      [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
+      # Fix 1b item 9: a verify stopped between a wall's delete and its reload (Ctrl-C, a lost ssh) leaves no
+      # wall down: the guest wall loaded again from its root file (idempotent), the host table checked and
+      # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
+      vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
+      rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
+      "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
+    }
+    trap vclean EXIT
+    mkdir -p "$RUN" && touch "$CHECKVERIFY" || fail "cannot write $CHECKVERIFY"
+    PASSED=0 FAILED=()
+    check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); printf 'verify: %s: FAIL %s\n' "$1" "${3:-}" | clean; fi; }
+    # Both walls: the VM's own table listed (fix 1b item 9), then the probes.
+    if vm "sudo nft list table inet claude_guest_wall >/dev/null" && wall_check; then check "walls, both" 0; else check "walls, both" 1; fi
+    # The host wall alone: the guest's removed, then loaded again from its root file.
+    if vm "sudo nft delete table inet claude_guest_wall"; then
+      if wall_check; then check "walls, host only" 0; else check "walls, host only" 1; fi
+      vm "sudo nft -f /etc/claude-vm/guest-wall.nft && sudo nft list table inet claude_guest_wall >/dev/null" ||
+        { down "its guest wall did not load again"; check "guest wall restored" 1; }
+    else
+      check "walls, host only" 1 "cannot remove the guest wall"
+    fi
+    # The guest wall alone: the host table deleted (the router's public address is then open), loaded again.
+    # claude-vm-check leaves the table to this step while the pause file is there (5 min at most).
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKPAUSE" && nft delete table inet claude_vm_wall; then
+      if wall_check --private-only; then check "walls, guest only" 0; else check "walls, guest only" 1; fi
+      "$WALL" load >/dev/null && "$WALL" verify >/dev/null || { down "the host wall did not load again"; check "host wall restored" 1; }
+      rm -f "$CHECKPAUSE"
+    else
+      rm -f "$CHECKPAUSE"
+      check "walls, guest only" 1 "not run (an earlier wall check failed, or nft did not delete the host table)"
+    fi
+    # libvirtd restarted: its hook ("reconnect begin") loads the table again. The table is deleted first (a
+    # restart alone leaves it in place, so the step could not fail: fix 1b item 10) with claude-vm-check
+    # paused; only a table that verifies with a hash written since the delete (the hook's load) passes.
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKPAUSE" && t0="$(date +%s)" && nft delete table inet claude_vm_wall && systemctl restart libvirtd; then
+      ok=1
+      for _ in {1..30}; do
+        if "$WALL" verify >/dev/null 2>&1 && h="$(stat -c %Y "$WALLHASH" 2>/dev/null)" && [ "$h" -ge "$t0" ]; then ok=0; break; fi
+        sleep 1
+      done
+      [ "$ok" = 0 ] || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load after the libvirtd restart"
+      rm -f "$CHECKPAUSE"
+      check "walls, after a libvirtd restart" "$ok" "the hook did not load the table within 30 s"
+    else
+      rm -f "$CHECKPAUSE"
+      "$WALL" verify >/dev/null 2>&1 || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load again"
+      check "walls, after a libvirtd restart" 1 "not run (an earlier check failed, or the delete or the restart failed)"
+    fi
+    # The check's repair (plan section 12 step 1): the host table deleted, claude-vm-check (every minute)
+    # loads it again within 90 s and records the reload, after the delete; it also sends its alert.
+    # The drill mark makes the check alert under its own key, so the day's real alert stays (fix 1b item 15).
+    if [ "${#FAILED[@]}" = 0 ] && mkdir -p "$RUN" && touch "$CHECKDRILL" && t0="$(date +%s)" && nft delete table inet claude_vm_wall; then
+      ok=1
+      for _ in {1..90}; do
+        r0="$(head -c 20 "$CHECKRELOADED" 2>/dev/null)" || r0=""
+        if [[ "$r0" =~ ^[0-9]{1,12}$ ]] && [ "$r0" -ge "$t0" ] && "$WALL" verify >/dev/null 2>&1; then ok=0; break; fi
+        sleep 1
+      done
+      [ "$ok" = 0 ] || { "$WALL" load >/dev/null && "$WALL" verify >/dev/null; } || down "the host wall did not load again"
+      rm -f "$CHECKDRILL"
+      check "walls, restored by claude-vm-check" "$ok" "the table was not reloaded within 90 s (is claude-vm-check.timer active?)"
+    else
+      rm -f "$CHECKDRILL"
+      check "walls, restored by claude-vm-check" 1 "not run (an earlier check failed, or nft did not delete the host table)"
+    fi
+    gn=0
+    if [ "${#FAILED[@]}" = 0 ]; then
+      # Shown as it comes (a run takes minutes) and kept for the verdict.
+      # Every control byte of the VM's text replaced (clean), so it cannot drive the terminal (fix 1b item 13).
+      { out="$(vm "sudo /usr/local/sbin/vm-verify $SIGNIN_MODE $nonce" | while IFS= read -r l; do l="$(clean <<<"$l")"; printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+      last="$(tail -1 <<<"$out")"
+      if [[ "$last" =~ ^vm-verify:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+        gn="${BASH_REMATCH[1]}"
+      else
+        FAILED+=("${last#vm-verify: FAIL }")
+        [[ "$last" == "vm-verify: FAIL "* ]] || FAILED[-1]="the VM's attack checks gave no verdict (${last:-nothing})"
+      fi
+    fi
+    # Step 5: box-push run whole as the owner (claude-vm-verify-push.sh) against a test remote in the owner's
+    # home, on branches vm-verify-ops makes in the VM's clone of the first RC_REPOS repo, the big one 100 MB
+    # over PUSH_MAX_MB; the branches removed; then one bundle made and checked (claude-vm-bundle.sh, which
+    # replaces today's bundles with fresh ones).
+    pn=0
+    if [ "${#FAILED[@]}" = 0 ]; then
+      pr="${REPOS[0]}" n8="${nonce:0:8}"
+      if ! [[ "${PUSH_MAX_MB:-}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        check "push: test branches made in the VM" 1 "PUSH_MAX_MB='${PUSH_MAX_MB:-}' in $VMCONF is not 1-99999"
+      elif ! o="$(vm "sudo /usr/local/sbin/vm-verify-ops push-make $pr $n8 $((PUSH_MAX_MB + 100))" 2>&1)" || [[ "$(tail -1 <<<"$o")" != "vm-verify-ops: OK:"* ]]; then
+        MADE="$pr $n8"
+        check "push: test branches made in the VM" 1 "$(tail -1 <<<"$o")"
+      else
+        MADE="$pr $n8"
+        { out="$(asowner "$SRC/claude-vm-verify-push.sh" "$pr" "$n8" 2>&1 | while IFS= read -r l; do l="$(clean <<<"$l")"; printf '%s\n' "$l" >&3; printf '%s\n' "$l"; done)"; } 3>&1 || true
+        last="$(tail -1 <<<"$out")"
+        if [[ "$last" =~ ^claude-vm-verify-push:\ PASS\ \(([0-9]+)\ of\ ([0-9]+)\)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+          pn="${BASH_REMATCH[1]}"
+        else
+          FAILED+=("${last#claude-vm-verify-push: FAIL }")
+          [[ "$last" == "claude-vm-verify-push: FAIL "* ]] || FAILED[-1]="the box-push checks gave no verdict (${last:-nothing})"
+        fi
+      fi
+      if [ -n "$MADE" ]; then
+        o="$(vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" 2>&1)" && [[ "$(tail -1 <<<"$o")" == "vm-verify-ops: OK:"* ]] && MADE="" || true
+        if [ -z "$MADE" ]; then check "push: test branches removed from the VM" 0; else check "push: test branches removed from the VM" 1 "$(tail -1 <<<"$o")"; fi
+      fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      o="$(asowner "$SRC/claude-vm-bundle.sh" 2>&1)" || true
+      [[ "$(tail -1 <<<"$o")" == "claude-vm-bundle: OK:"* ]] && x=0 || x=1
+      check "bundle: every repo bundled and checked" "$x" "$(tail -1 <<<"$o")"
+    fi
+    # Step 6: the mode's units from the setup's files with each folder trusted; started and steady; then a
+    # guest reboot (the VM's own `systemctl reboot`), after which they run again from the same files with
+    # trust intact and both walls hold. Then stopped and disabled again (enable starts them for good).
+    if [ "${#FAILED[@]}" = 0 ]; then
+      if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)"; else on="$(units claude-tmux)"; fi
+      ops_units() { o="$(vm "sudo /usr/local/sbin/vm-verify-ops units $SIGNIN_MODE ${REPOS[*]}" 2>&1)" && [[ "$(tail -1 <<<"$o")" == "vm-verify-ops: OK:"* ]]; }
+      # all_active <tries>: every unit active within <tries> times 5 s.
+      all_active() {
+        local i a
+        for ((i = 0; i < $1; i++)); do
+          a="$(vm "systemctl is-active $on" 2>/dev/null)" && [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && return 0
+          sleep 5
+        done
+        return 1
+      }
+      bootid() { vm "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | head -1; }
+      uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      if ops_units; then check "units: files as installed, folders trusted" 0; else check "units: files as installed, folders trusted" 1 "$(tail -1 <<<"$o")"; fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      STARTED=1
+      x=1
+      if vm "sudo systemctl enable --now --quiet $on" && all_active 24; then
+        sleep 30
+        a="$(vm "systemctl is-active $on" 2>/dev/null)" || a=""
+        r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | paste -sd' ' -)" || r=""
+        [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && [[ "$r" =~ ^0( 0)*$ ]] && [ "$(wc -w <<<"$r")" = "${#REPOS[@]}" ] && x=0
+      fi
+      check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      b0="$(bootid)"
+      x=1 why="its boot id is unknown"
+      if [[ "$b0" =~ $uuid ]]; then
+        vm "sudo systemctl reboot" >/dev/null 2>&1 || true
+        why="it did not come back within 5 min"
+        for _ in {1..60}; do
+          sleep 5
+          b1="$(bootid)" || b1=""
+          if [[ "$b1" =~ $uuid ]] && [ "$b1" != "$b0" ]; then x=0; break; fi
+        done
+      fi
+      check "units: the VM rebooted" "$x" "$why"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      x=1 why="not all active within 2 min"
+      if all_active 24; then ops_units && x=0 || why="$(tail -1 <<<"$o")"; fi
+      check "units: after a guest reboot, active from the same files, folders trusted" "$x" "$why"
+      if [ "$x" = 0 ]; then if wall_check; then check "walls, after a guest reboot" 0; else check "walls, after a guest reboot" 1; fi; fi
+    fi
+    if [ "$STARTED" = 1 ]; then
+      if vm "sudo systemctl disable --now --quiet $ALLUNITS"; then STARTED=0 x=0; else x=1; fi
+      check "units: stopped and disabled again" "$x" "systemctl in the VM failed"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
+    fi
+    if [ "${#FAILED[@]}" != 0 ]; then
+      printf 'verify: FAIL %s\n' "${FAILED[0]}" | clean
+      exit 1
+    fi
+    n=$((PASSED + gn + pn))
+    mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" >"$PASS.new") &&
+      mv -f "$PASS.new" "$PASS" || fail "cannot write $PASS"
+    echo "verify: PASS ($n of $n)" ;;
+  enable)
+    # Only after a verify pass from the last hour, for the same mode, repos, guest setup and settings; then
+    # only the configured mode's units (the other mode's stopped and disabled).
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [ -f "$PASS" ] || fail "no verify pass: run sudo claude-vm verify first"
+    st="$(head -c 400 "$PASS")"
+    re='^time=([0-9]{1,12}) mode=(login|token) print=([0-9a-f]{64}) repos=([A-Za-z0-9._,-]*)$'
+    [[ "$st" =~ $re ]] || fail "$PASS is not a verify stamp: run sudo claude-vm verify again"
+    age=$(($(date +%s) - 10#${BASH_REMATCH[1]}))
+    [ "$age" -ge 0 ] && [ "$age" -le 3600 ] || fail "the last verify pass is ${age} s old, not from the last hour: run sudo claude-vm verify again"
+    [ "${BASH_REMATCH[2]}" = "$SIGNIN_MODE" ] || fail "verify passed in ${BASH_REMATCH[2]} mode; $VMCONF has SIGNIN_MODE=$SIGNIN_MODE: run verify again"
+    [ "${BASH_REMATCH[4]}" = "$(IFS=,; echo "${REPOS[*]}")" ] || fail "RC_REPOS changed since verify: run it again"
+    want="${BASH_REMATCH[3]}"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
+    [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
+    if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
+    vm "sudo systemctl disable --now --quiet $off && sudo systemctl enable --now --quiet $on" || fail "systemctl in the VM failed (above)"
+    # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
+    mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
+    echo "enabled ${#REPOS[@]} units" ;;
+  loadtest)
+    # W40 (plan section 9): the box at rest for 30 s, then the VM's vm-loadtest (1, 2, 4, 8 copies of Saku's
+    # tests and Tora's typecheck at once) while claude-vm-sampler records, each second, the VM's slice on the
+    # box (memory, OOM kills), the box's pressure and how long LOADTEST_URL takes to answer. A number of
+    # copies is fine when its runs all pass, no OOM kill (VM or slice), the VM's memory stays under 85 %,
+    # the page answers every time and its 95th percentile stays under twice its time at rest; QRUN_SLOTS is
+    # the largest fine number with every smaller one fine too. RC_CAPACITY: how many more Claude Code
+    # processes (the largest running now) fit per repo in 85 % of the VM's memory beside that peak, 1-9;
+    # with none running it stays as it is. The result goes to ~/.local/share/claude-vm/loadtest.result,
+    # which sudo claude-vm apply-loadtest puts in the conf.
+    args $# 0 0
+    [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER, without sudo"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    [[ "${LOADTEST_URL:-}" =~ ^http://127\.0\.0\.1:[0-9]{1,5}(/[A-Za-z0-9._/-]*)?$ ]] ||
+      fail "LOADTEST_URL='${LOADTEST_URL:-}' in $VMCONF is not http://127.0.0.1:<port>/<path>"
+    [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
+    W="$(mktemp -d)"
+    "$SRC/claude-vm-sampler.sh" "$W/host" "$LOADTEST_URL" >/dev/null 2>&1 &
+    SP=$!
+    trap 'kill "$SP" 2>/dev/null || true; rm -rf "$W"' EXIT
+    echo "loadtest: the box at rest for 30 s, then the VM's runs (about 20 min)"
+    i0="$(date +%s)"
+    sleep 30
+    i1="$(date +%s)"
+    : >"$W/phases"
+    { out="$(vm "sudo /usr/local/sbin/vm-loadtest" | while IFS= read -r l; do
+      printf '%s\n' "$l" >&3
+      if [[ "$l" =~ ^vm-loadtest:\ phase\ ([1-8])\ (start|end)$ ]]; then echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} $(date +%s)" >>"$W/phases"; fi
+      printf '%s\n' "$l"
+    done)"; } 3>&1 || true
+    kill "$SP" 2>/dev/null || true
+    wait "$SP" 2>/dev/null || true
+    [ "$(tail -1 <<<"$out")" = "vm-loadtest: OK" ] || fail "the VM's load test did not finish: $(tail -1 <<<"$out")"
+    cm="$(sed -n 's/^vm-loadtest: claude_mb=\([0-9]*\|unknown\)$/\1/p' <<<"$out" | head -1)"
+    # One table row per number of copies, then "CHOSE <n|-> <used MB> <total MB> <why>".
+    v="$(grep '^vm-loadtest: result ' <<<"$out" | awk -v i0="$i0" -v i1="$i1" -v PF="$W/phases" -v HF="$W/host" '
+      function p95(a, n,   i, j, x) { for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j >= 1 && a[j] > x; j--) a[j + 1] = a[j]; a[j + 1] = x }
+        i = int(n * 0.95); if (i < n * 0.95) i++; return a[i] }
+      function kv(k,   i) { for (i = 3; i <= NF; i++) if (index($i, k "=") == 1) return substr($i, length(k) + 2); return "-" }
+      BEGIN { while ((getline l < PF) > 0) { split(l, a, " "); if (a[2] == "start") S[a[1]] = a[3]; else E[a[1]] = a[3] }
+        nh = 0; while ((getline l < HF) > 0) { nh++; H[nh] = l }
+        k = 0; err = 0
+        for (r = 1; r <= nh; r++) { split(H[r], f, " "); if (f[1] < i0 || f[1] > i1) continue; if (f[7] == "200") X[++k] = f[8]; else err++ }
+        if (k < 10 || err) { print "CHOSE - - - the page answered " k " times in 30 s at rest, " err " requests failed (at least 10 answers and no failure needed): no result"; bad = 1; exit }
+        idle = p95(X, k)
+        printf "at rest: %s answered in %.0f ms (95th percentile)\n", "the page", idle * 1000
+        printf "%-6s %-11s %-8s %-8s %-6s %-6s %-14s %-9s %-7s %-14s %-11s %s\n", "copies", "runs failed", "saku s", "tora s", "vm mem", "vm oom", "vm psi m/c/io", "slice MB", "box oom", "box psi m/c/io", "page p95 ms", "fine"
+        chose = "-"; stop = 0 }
+      { n = kv("n"); s = S[n]; e = E[n]; k = 0; err = 0; mx = "-"; o0 = ""; oom = "-"; ou = 0; mu = 0; pm = pc = pi = 0; pu = 0
+        for (r = 1; r <= nh; r++) { split(H[r], f, " ")
+          if (f[1] < s) { o0 = f[3]; continue }
+          if (f[1] > e) continue
+          if (f[7] == "200") X[++k] = f[8]; else err++
+          if (f[2] == "-") mu = 1; else if (mx == "-" || f[2] + 0 > mx) mx = f[2] + 0
+          if (f[3] == "-") ou = 1; else { if (o0 == "") o0 = f[3]; if (oom == "-" || f[3] - o0 > oom) oom = f[3] - o0 }
+          if (f[4] == "-" || f[5] == "-" || f[6] == "-") pu = 1; else { if (f[4] + 0 > pm) pm = f[4] + 0; if (f[5] + 0 > pc) pc = f[5] + 0; if (f[6] + 0 > pi) pi = f[6] + 0 } }
+        if (s == "" || e == "" || o0 == "-") { ou = mu = pu = 1 }
+        if (ou) oom = "-"
+        q = (k ? p95(X, k) : "-")
+        fine = (kv("failed") == "0" && kv("oom") == "0" && kv("mem_pct") != "-" && kv("mem_pct") + 0 < 85 && oom == "0" && k > 0 && !err && q < 2 * idle)
+        printf "%-6s %-11s %-8s %-8s %-6s %-6s %-14s %-9s %-7s %-14s %-11s %s\n", n, kv("runs") " " kv("failed"), kv("saku_s"), kv("tora_s"), kv("mem_pct") "%", kv("oom"),
+          kv("psi_mem") "/" kv("psi_cpu") "/" kv("psi_io"), (mu ? "-" : int(mx / 1048576)), oom, (pu ? "-" : pm "/" pc "/" pi), (k ? sprintf("%.0f", q * 1000) : "-") (err ? " (" err " failed)" : ""), (fine ? "yes" : "no")
+        if (!stop && fine) { chose = n; cu = kv("used_mb"); ct = kv("total_mb") } else stop = 1 }
+      END { if (bad) exit; if (chose == "-") print "CHOSE - - - the runs were not fine even one at a time: no result"; else print "CHOSE " chose " " cu " " ct " ok" }')"
+    sed '$d' <<<"$v"
+    read -r _ qn used total why <<<"$(tail -1 <<<"$v")"
+    [ "$qn" != - ] || fail "${why:-no result}"
+    c="$RC_CAPACITY"
+    if [[ "$cm" =~ ^[1-9][0-9]*$ ]] && [[ "$used" =~ ^[0-9]+$ ]] && [[ "$total" =~ ^[1-9][0-9]*$ ]]; then
+      room=$((total * 85 / 100 - used))
+      c=$((room / cm / ${#REPOS[@]}))
+      [ "$c" -ge 1 ] || { echo "loadtest: WARN: ${room} MB to spare at $qn copies holds no session of ${cm} MB per repo: RC_CAPACITY 1"; c=1; }
+      [ "$c" -le 9 ] || c=9
+      echo "loadtest: sessions per server: ${room} MB to spare at $qn copies, ${cm} MB a session, ${#REPOS[@]} repos"
+    else
+      echo "loadtest: no Claude Code process ran in the VM to measure a session, or its memory is unknown: RC_CAPACITY stays $RC_CAPACITY"
+    fi
+    mkdir -p "${LTRES%/*}"
+    (umask 077 && printf 'time=%s QRUN_SLOTS=%s RC_CAPACITY=%s\n' "$(date +%s)" "$qn" "$c" >"$LTRES.new") && mv -f "$LTRES.new" "$LTRES" || fail "cannot write $LTRES"
+    echo "set QRUN_SLOTS=$qn RC_CAPACITY=$c" ;;
+  apply-loadtest)
+    # The last load test's result (at most a day old) into the conf (the old one kept as .prev), the guest
+    # setup run again by the install (qrun's slots, rc.conf). A guest setup that changed leaves the session
+    # units stopped and disabled, the enable mark and the verify pass gone (guest-setup.sh and the install do
+    # it too): they would run on a setup verify never saw, so a new verify and enable are needed (fix 1b
+    # item 11). Unchanged (or the stamp unreadable before and after alike) is not assumed: an unread stamp
+    # counts as changed.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    [ -f "$LTRES" ] && [ ! -L "$LTRES" ] && [ "$(stat -c %U "$LTRES")" = "$OWNER_USER" ] || fail "no load test result in $LTRES: run claude-vm loadtest first"
+    st="$(head -c 200 "$LTRES")"
+    [[ "$st" =~ ^time=([0-9]{1,12})\ QRUN_SLOTS=([1-9])\ RC_CAPACITY=([1-9])$ ]] || fail "$LTRES is not a load test result: run claude-vm loadtest again"
+    age=$(($(date +%s) - 10#${BASH_REMATCH[1]})) qn="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}"
+    [ "$age" -ge 0 ] && [ "$age" -le 86400 ] || fail "the load test result is ${age} s old, not from the last day: run claude-vm loadtest again"
+    [ "$(grep -c '^QRUN_SLOTS=' "$VMCONF")" = 1 ] && [ "$(grep -c '^RC_CAPACITY=' "$VMCONF")" = 1 ] || fail "$VMCONF needs exactly one QRUN_SLOTS= and one RC_CAPACITY= line"
+    if [ "$QRUN_SLOTS $RC_CAPACITY" != "$qn $c" ]; then
+      sed -e "s/^QRUN_SLOTS=.*/QRUN_SLOTS=$qn/" -e "s/^RC_CAPACITY=.*/RC_CAPACITY=$c/" "$VMCONF" >"$VMCONF.new" && chmod 644 "$VMCONF.new" &&
+        cp -p "$VMCONF" "$VMCONF.prev" && mv -f "$VMCONF.new" "$VMCONF" || fail "cannot write $VMCONF"
+      echo "apply-loadtest: $VMCONF: QRUN_SLOTS $QRUN_SLOTS to $qn, RC_CAPACITY $RC_CAPACITY to $c (the old file: $VMCONF.prev)"
+    fi
+    s0="$(vm "cat /var/lib/claude-vm/setup.sha" 2>/dev/null)" || s0=""
+    "$SRC/install.sh" || fail "the install did not finish (above): $VMCONF has the new values; run sudo claude-vm-install again"
+    s1="$(vm "cat /var/lib/claude-vm/setup.sha" 2>/dev/null)" || s1=""
+    if [[ "$s0" =~ ^[0-9a-f]{64}$ ]] && [ "$s0" = "$s1" ]; then
+      echo "qrun slots $qn, capacity $c: the guest setup did not change, its session units run on"
+    else
+      rm -f "$VMENABLED" "$PASS"
+      vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
+      echo "qrun slots $qn, capacity $c: the guest setup changed, so its session units are stopped and disabled: run sudo claude-vm verify, then sudo claude-vm enable"
+    fi ;;
+  wifi-test)
+    # The watchdog's restart, run now under systemd (an ssh drop cannot cut it); the result goes to the journal.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    systemd-run --quiet --collect --unit "wifi-test-$(date +%s)" /usr/local/sbin/wifi-watchdog --test || fail "systemd-run did not start the test"
+    echo "wifi-test started: the Wi-Fi drops for a few seconds. In 2 minutes: journalctl -t wifi-watchdog -n 5 -o cat" ;;
+  *) usage ;;
+esac

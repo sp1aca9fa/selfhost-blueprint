@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# The host wall for the Claude VM (A75 plan section 2; docs/home-server.md section 10). Root only.
+#   load            renders claude-vm-wall.nft, adds the router's last known public address to wan4 in
+#                   the same nft transaction, checks both chains, saves the hash of `nft -j list table`
+#   verify          0 when the table, both chains and the saved hash match the live table; else 1, why
+#   set-wan <ipv4>  a new valid address replaces the kept one and reloads; anything else keeps the old
+#   hook <domain> <op> <sub> ...  libvirt's qemu hook (qemu.d/50-claude-vm-wall): loads for the VM on
+#                   "prepare begin" and "reconnect begin"; non-zero stops or kills the guest (fails closed)
+#   unload          deletes the table and the hash (uninstall), refused while the VM's qemu runs
+set -euo pipefail
+NAME=claude-vm-wall
+SRC="$(dirname "$(readlink -f "$0")")"
+# box-common sits beside this folder once installed (/usr/local/lib/selfhost-box), in box/ in the blueprint.
+if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
+. "$SRC/claude-vm-common.sh"
+TABLE=(inet claude_vm_wall)
+
+usage() { echo "usage: sudo claude-vm-wall load | verify | set-wan <ipv4> | unload | hook <domain> <op> <sub> [extra]" >&2; exit 2; }
+fail() { echo "$NAME: FAIL: $*"; exit 1; }
+conf() { load_vm_conf || fail "$VMWHY"; }
+lock() { mkdir -p "$RUN" && exec 9>"$WALLLOCK" && flock -w 30 9 || fail "another claude-vm-wall held $WALLLOCK for 30 s"; }
+table_hash() { local j; j="$(nft -j list table "${TABLE[@]}")" && [ -n "$j" ] && sha256sum <<<"$j" | cut -d' ' -f1; }
+chains_ok() {
+  local c
+  for c in input forward; do nft list chain "${TABLE[@]}" "$c" >/dev/null 2>&1 || { echo "$NAME: FAIL: chain $c of ${TABLE[*]} is missing"; return 1; }; done
+}
+
+# The hash goes first, so a failed load never leaves a stale one for verify to match (nft keeps the old
+# table when a transaction fails). wan4: a missing state file is unknown (empty set, said aloud); a state
+# file that holds no address stops the load, since loading without it would open the router's pages.
+load() {
+  local ip="" rules h
+  rm -f "$WALLHASH"
+  if [ -e "$WAN4" ]; then
+    ip="$(<"$WAN4")" || fail "cannot read $WAN4"
+    valid_ip4 "$ip" || fail "$WAN4 holds no valid IPv4 address: wall not loaded"
+  else
+    echo "$NAME: the router's public address is unknown: wan4 stays empty until the check learns it"
+  fi
+  rules="$(render "$SRC/claude-vm-wall.nft")" || fail "cannot render $SRC/claude-vm-wall.nft"
+  [ -z "$ip" ] || rules+=$'\n'"add element ${TABLE[*]} wan4 { $ip }"
+  nft -f - <<<"$rules" || fail "nft did not load the wall"
+  chains_ok || exit 1
+  h="$(table_hash)" || fail "cannot list ${TABLE[*]} after loading it"
+  printf '%s\n' "$h" >"$WALLHASH.new" && mv "$WALLHASH.new" "$WALLHASH" || fail "cannot write $WALLHASH"
+  echo "$NAME: OK: loaded (wan4 ${ip:-unknown})"
+}
+
+verify() {
+  local h
+  nft list table "${TABLE[@]}" >/dev/null 2>&1 || fail "table ${TABLE[*]} is missing"
+  chains_ok || exit 1
+  [ -s "$WALLHASH" ] || fail "no saved hash in $WALLHASH (not loaded since boot, or the last load failed)"
+  h="$(table_hash)" || fail "cannot list ${TABLE[*]}"
+  [ "$h" = "$(<"$WALLHASH")" ] || fail "table ${TABLE[*]} differs from the one loaded"
+  echo "$NAME: OK"
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  hook) # libvirt writes the domain XML on stdin; every other operation and domain passes untouched.
+    [ $# -ge 4 ] || usage
+    [ -t 0 ] || cat >/dev/null
+    case "$3 $4" in "prepare begin" | "reconnect begin") ;; *) exit 0 ;; esac
+    need_root; conf
+    [ "$2" = "$VM_NAME" ] || exit 0
+    lock; load
+    # Fix 2 item 7: the start's time for claude-vm-check (never a reason to stop the VM).
+    [ "$3" != prepare ] || { mkdir -p "$RUN" && printf '%(%s)T\n' -1 >"$VMSTARTED.new" && mv -f "$VMSTARTED.new" "$VMSTARTED"; } 2>/dev/null || true ;;
+  load | verify) [ $# = 1 ] || usage; need_root; conf; lock; "$1" ;;
+  set-wan)
+    [ $# = 2 ] || usage
+    need_root; conf; lock
+    old="$(cat "$WAN4" 2>/dev/null || true)"
+    valid_ip4 "$2" || fail "'$2' is not an IPv4 address: wan4 keeps ${old:-unknown}"
+    [ "$old" != "$2" ] || { echo "$NAME: OK: wan4 unchanged ($2)"; exit 0; }
+    mkdir -p "$STATE" && printf '%s\n' "$2" >"$WAN4.new" && mv "$WAN4.new" "$WAN4" || fail "cannot write $WAN4"
+    echo "$NAME: wan4 ${old:-unknown} -> $2"
+    load ;;
+  unload)
+    [ $# = 1 ] || usage
+    need_root; conf; lock
+    ! pgrep -f -- "qemu.*-name guest=$VM_NAME(,| |$)" >/dev/null || fail "the VM $VM_NAME still runs: shut it down first"
+    if nft list table "${TABLE[@]}" >/dev/null 2>&1; then nft delete table "${TABLE[@]}" || fail "nft did not delete ${TABLE[*]}"; fi
+    rm -f "$WALLHASH"
+    echo "$NAME: OK: unloaded" ;;
+  *) usage ;;
+esac

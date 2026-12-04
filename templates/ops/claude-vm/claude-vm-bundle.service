@@ -1,0 +1,21 @@
+[Unit]
+Description=Claude's VM: daily git bundles of its repos (A75 plan section 8)
+After=network-online.target libvirt-guests.service
+Wants=network-online.target
+# Not an app (listed in /etc/selfhost-box/not-apps): box-stop does not wait for it; a cut run leaves only
+# .part files, removed by the next run.
+[Service]
+Type=oneshot
+User=@OWNER_USER@
+ExecStart=/usr/local/sbin/claude-vm-bundle
+# A failed run is reported by its last line, the folder's last-run file and claude-vm-check (bundles over
+# 36 h old), not as a failed unit: boot-check reads a unit failing after a reboot as the kernel's fault.
+SuccessExitStatus=1
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/selfhost-box/claude-vm-bundles

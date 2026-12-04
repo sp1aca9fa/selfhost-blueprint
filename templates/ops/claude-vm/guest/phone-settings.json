@@ -1,0 +1,14 @@
+{
+  "sandbox": {
+    "autoAllowBashIfSandboxed": true,
+    "filesystem": {
+      "allowRead": ["~/.nvm", "~/.gitconfig", "~/.config/git"]
+    }
+  },
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "blockReadsOutsideWorkingDirectories": true,
+    "disableBypassPermissionsMode": "disable"
+  },
+  "autoCompactEnabled": true
+}
