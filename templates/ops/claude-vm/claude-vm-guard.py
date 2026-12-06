@@ -536,7 +536,8 @@ def follow(g, cmd, parse):
                         g.feed(ev)
                 except Exception as e:
                     record({'time': time.time(), 'reader': cmd[0], 'error': f'{type(e).__name__}: {e}', 'line': l[:200]})
-            p.wait()
+            # a follower that ended (conntrack's module gone, journald restarted) is in the record, never silent
+            record({'time': time.time(), 'reader': cmd[0], 'error': f'ended with code {p.wait()}'})
         except Exception as e:  # OSError: the follower starts again
             record({'time': time.time(), 'reader': cmd[0], 'error': f'{type(e).__name__}: {e}'})
         finally:  # never a stray follower left running, its pipe full

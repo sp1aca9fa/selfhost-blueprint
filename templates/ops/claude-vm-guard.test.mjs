@@ -381,7 +381,7 @@ print(json.dumps([len(n), sent]))
   assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), [2, ['\0/org/systemd/notify', 'WATCHDOG=1']]);
 });
 
-test('G52 guard follower: bytes that are not UTF-8 and a line its parser cannot take never drop the lines after them', () => {
+test('G52 guard follower: bytes that are not UTF-8 and a line its parser cannot take never drop the lines after them; its end is recorded', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-fo-'));
   const py = `
 import importlib.util, json, sys, threading, time
@@ -401,6 +401,7 @@ print(json.dumps(fed))
   assert.equal(p.status, 0, p.stderr);
   assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['\ufffd a', 'ok']);
   assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ValueError: a parser bug","line":"boom/);
+  assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ended with code 0"/);
 });
 
 test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) or nested too deep is only recorded as garbage; the reader survives a guard bug', () => {
