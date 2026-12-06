@@ -146,7 +146,17 @@ else
 fi
 # G52: the guard runs whenever the VM may (the hook refuses a start without it, but a running VM outlives a
 # guard that stopped); a trip stands until the owner's reset, so the VM is down on purpose, said once a day.
-systemctl is-active claude-vm-guard.service >/dev/null 2>&1 ||
+# Three looks 2 s apart: a guard caught between a crash or a watchdog kill and its restart (RestartSec=2) is
+# not down; one restarting for good still fails all three.
+guard_up() {
+  local i
+  for i in 1 2 3; do
+    systemctl is-active claude-vm-guard.service >/dev/null 2>&1 && return 0
+    [ "$i" = 3 ] || sleep 2
+  done
+  return 1
+}
+guard_up ||
   alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched (journalctl -u claude-vm-guard; sudo systemctl start claude-vm-guard)"
 if [ "$ST" = running ] || [ "$STARTED" = 1 ]; then
   rm -f "$P.down"
@@ -259,6 +269,6 @@ fi
 # G52: the trips' check gets the hourly success ping too, while the guard runs and nothing tripped (its queue
 # empty): its period stays an hour, so a guard dead for good shows there, and a reset is not its only ping.
 [ -z "$GUARD_HC_URL" ] || [ "$HOURLY" = 0 ] || [ -e "$STATE/claude-vm-guard.tripped" ] ||
-  ! systemctl is-active claude-vm-guard.service >/dev/null 2>&1 ||
+  ! guard_up ||
   ( BOX_HC_UPDATES_URL="$GUARD_HC_URL" OUTBOX="$GQ"; ping_ok "$NAME: OK: the guard runs, no trip" )
 put "$P.last" "$(date +%s)"

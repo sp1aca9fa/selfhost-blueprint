@@ -25,7 +25,8 @@ const FAKES = {
   id: 'case "${1:-}" in -un) echo root ;; *) echo "${FAKE_UID:-0}" ;; esac',
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
   date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
-  sleep: 'echo $(($(cat "$FAKE/clock") + ${1%%[!0-9]*})) >"$FAKE/clock"',
+  sleep: `echo $(($(cat "$FAKE/clock") + \${1%%[!0-9]*})) >"$FAKE/clock"
+[ ! -f "$FAKE/up-after-sleep" ] || { rm -f "$FAKE/up-after-sleep"; echo active >"$FAKE/sd/claude-vm-guard.service.state"; }`,
   pgrep: '[ -f "$FAKE/rsync" ]',
   logger: 'shift 2; [ "$1" != -- ] || shift; echo "$*" >>"$FAKE/journal"',
   curl: `echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7
@@ -952,6 +953,11 @@ test('backups-check: a copy dated within 30 days that the last run saw is gone: 
 
 test('G52: a guard not running alerts once a day; a VM stopped by a trip alerts the reset steps, not the down alert, and is not started', () => {
   w(f('vmstate'), 'running\n');
+  // a guard caught between a crash and its restart (RestartSec=2) is not down: no alert
+  unit('claude-vm-guard.service', { state: 'activating' });
+  w(f('up-after-sleep'));
+  check();
+  assert.doesNotMatch(sent(), /is not running/);
   unit('claude-vm-guard.service', { state: 'failed' });
   check();
   assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm is unwatched/);
