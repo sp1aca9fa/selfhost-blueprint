@@ -322,6 +322,8 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.equal(o.tripped, '');
   assert.doesNotMatch(o.log, /destroy/);
   assert.match(o.log, /^alert\|-\|Claude VM tripwire \(GUARD_ACT=alert: the VM keeps running\)/m);
+  o = run([beat(1, 1), bad], { GUARD_ACT: 'Alert ' });
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m, 'a value that is not exactly alert stops the VM');
   // the plug pulled though virsh fails: the qemu pid gone or unknown says to stop it by hand
   w(join(T, 'no-destroy'));
   o = run([beat(1, 1), bad]);

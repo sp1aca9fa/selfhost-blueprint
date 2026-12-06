@@ -356,7 +356,7 @@ def act(actions, ev):
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'alert':
             alert(a[1], a[2])
-        elif ACT != 'stop':
+        elif ACT == 'alert':  # only that word keeps the VM running; any other value stops it
             alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
         else:
             how = pull_plug(a[1], now)
@@ -503,7 +503,7 @@ def ticker(g):
             except (OSError, ValueError):
                 started = 0
             g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED),
-                    'kept': ACT != 'stop' or os.path.exists(TRIPPED)})
+                    'kept': ACT == 'alert' or os.path.exists(TRIPPED)})
         except Exception as e:
             record({'time': time.time(), 'reader': 'ticker', 'error': f'{type(e).__name__}: {e}'})
         time.sleep(2)
