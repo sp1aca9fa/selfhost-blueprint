@@ -5,7 +5,7 @@
 // apt-get, chown, sleep, pgrep, id. Real: sha256sum, ssh-keygen, coreutils. BOX_ROOT prefixes every path.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -1242,6 +1242,10 @@ case "$c" in
   "systemctl show -p NRestarts --value "*) for u in \${c#systemctl show -p NRestarts --value }; do cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
   # each session's core limit (fix 1 item 2; $FAKE/core-on: one may dump)
   "for p in \\$(systemctl show -p MainPID --value "*prlimit*) for u in 1 2 3; do echo "0 0"; done; [ ! -f "$FAKE/core-on" ] || echo "0 unlimited" ;;
+  # claude's processes' environments, as claude (fix 1 item 6): $FAKE/env-<what> adds that variable's name;
+  # $FAKE/env-unread: none read
+  "sudo -u claude /usr/bin/python3 -I -") cat >"$FAKE/env-script"; [ -f "$FAKE/env-unread" ] && echo "read 0 0" || echo "read 7 1"
+    for v in "$FAKE"/env-var-*; do [ ! -e "$v" ] || echo "var \${v##*/env-var-}"; done ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
@@ -1293,15 +1297,27 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (44 of 44)');
+  assert.equal(tail(a.out), 'verify: PASS (45 of 45)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
-    'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)", 'units: the VM rebooted',
+    'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
+    "units: no token in a claude process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
     "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
+  // fix 1 item 6: the environment script itself, run here as this user: a process of this uid holding a token-like
+  // variable is named, its value never printed
+  const kid = spawn('sleep', ['30'], { env: { PATH: process.env.PATH, VERIFY_X_TOKEN: 'v1', VERIFY_Y: 'a-sk-ant-zzz' } });
+  try {
+    for (let i = 0; i < 50 && !fs.existsSync(`/proc/${kid.pid}/environ`); i++) spawnSync('sleep', ['0.1']);
+    const o = spawnSync('python3', ['-I', '-'], { input: read(f('env-script')), encoding: 'utf8' });
+    assert.match(o.stdout, /^read [1-9]\d* \d+$/m, o.stdout + o.stderr);
+    assert.match(o.stdout, /^var VERIFY_X_TOKEN$/m);
+    assert.match(o.stdout, /^var VERIFY_Y$/m);
+    assert.ok(!/v1|zzz/.test(o.stdout), o.stdout);
+  } finally { kid.kill(); }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
   const steps = [/^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
     /^ssh .* sudo nft list table inet claude_guest_wall >\/dev\/null$/, /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
@@ -1319,7 +1335,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
     new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
     /^ssh .* for p in \$\(systemctl show -p MainPID --value claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service\); do \[ "\$p" -gt 0 \] && sudo prlimit --pid "\$p" --core -o SOFT,HARD --raw --noheadings; done$/,
-    /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
+    /^ssh .* sudo -u claude \/usr\/bin\/python3 -I -$/, /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
     /^ssh .* sudo needrestart -r a -q$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
@@ -1356,6 +1372,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   // token mode: its own verify, then the tmux units only
   setMode('token');
   assert.match(cli(['enable'], root).out, /verify passed in login mode; \S+ has SIGNIN_MODE=token/);
+  w(f('env-var-CLAUDE_CODE_OAUTH_TOKEN')); // the tmux sessions' token (G55's accepted limit) passes in token mode only
   { const v = cli(["verify"], root); assert.equal(v.code, 0, v.out); }
   assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify token [0-9a-f]{32}$/.test(l)));
   assert.match(read(PASSF()), / mode=token /);
@@ -1526,6 +1543,10 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     [() => w(f('inactive')), "units: login mode's 3 units active, no restart in 30 s", true],
     [() => w(f('nrestarts'), '1\n'), "units: login mode's 3 units active, no restart in 30 s", true],
     [() => w(f('core-on')), "units: no core dump (each session's core limit 0)", true],
+    // fix 1 item 6: a token-like variable in a claude process's environment, or none read
+    [() => w(f('env-var-ANTHROPIC_AUTH_TOKEN')), "units: no token in a claude process's environment", true],
+    [() => w(f('env-var-CLAUDE_CODE_OAUTH_TOKEN')), "units: no token in a claude process's environment", true],
+    [() => w(f('env-unread')), "units: no token in a claude process's environment", true],
     [() => w(f('no-reboot')), 'units: the VM rebooted', true],
     [() => w(f('units-fail-rebooted')), 'units: after a guest reboot, active from the same files, folders trusted', true],
   ];

@@ -401,6 +401,47 @@ case "$cmd" in
       if [ "$(grep -cxE ' *0 +0 *' <<<"$c")" = "${#REPOS[@]}" ] && [ "$(grep -c . <<<"$c")" = "${#REPOS[@]}" ]; then x=0; else x=1; fi
       check "units: no core dump (each session's core limit 0)" "$x" "prlimit gave: $(paste -sd' ' - <<<"$c")"
     fi
+    # fix 1 item 6: no process of claude's holds a token in its environment (Yama blocks only attach, so a tool
+    # outside the sandbox could read one there). Read as claude, the variables' names only leave the VM; an
+    # environment closed to claude counts as checked. Token mode's CLAUDE_CODE_OAUTH_TOKEN is G55's accepted limit.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      e="$(vm "sudo -u claude /usr/bin/python3 -I -" 2>/dev/null <<'PY'
+import os
+me, n, shut, hit = str(os.getuid()), 0, 0, set()
+for p in os.listdir('/proc'):
+    if not p.isdigit() or int(p) == os.getpid():
+        continue
+    try:
+        u = next((l.split()[1] for l in open(f'/proc/{p}/status') if l.startswith('Uid:')), None)
+    except OSError:
+        continue
+    if u != me:
+        continue
+    try:
+        env = open(f'/proc/{p}/environ', 'rb').read()
+    except PermissionError:
+        shut += 1
+        continue
+    except OSError:
+        continue
+    n += 1
+    for v in env.split(b'\0'):
+        k = v.partition(b'=')[0]
+        if k.endswith(b'_TOKEN') or b'sk-ant-' in v:
+            hit.add(k.decode(errors='replace'))
+print('read', n, shut)
+for k in sorted(hit):
+    print('var', k)
+PY
+)" || e=""
+      [ "$SIGNIN_MODE" = login ] || e="$(grep -vx 'var CLAUDE_CODE_OAUTH_TOKEN' <<<"$e" || true)"
+      v="$({ grep '^var ' <<<"$e" || true; } | cut -d' ' -f2 | paste -sd' ' -)" rn="" rs=""
+      read -r _ rn rs < <(grep -m1 -E '^read [0-9]+ [0-9]+$' <<<"$e") || true
+      x=1 why="${#REPOS[@]} sessions, but their environments were not read (read ${rn:-none}, closed ${rs:-none})"
+      if [ -n "$v" ]; then why="a token-like variable: $v (G55 decides; tell Claude)"
+      elif [ -n "$rn" ] && [ $((rn + rs)) -ge "${#REPOS[@]}" ]; then x=0; fi
+      check "units: no token in a claude process's environment" "$x" "$why"
+    fi
     # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
     # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
     # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently.
