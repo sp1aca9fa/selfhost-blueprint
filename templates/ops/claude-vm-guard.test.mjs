@@ -288,6 +288,13 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   w(join(T, 'no-destroy'));
   o = run([beat(1, 1), bad]);
   assert.match(o.log, /STOP THE VM BY HAND/);
+  fs.rmSync(join(T, 'no-destroy'));
+  // a slow healthchecks on a weak alert does not hold the trip behind it: the plug is pulled first
+  w(join(bin, 'alert'), '#!/bin/sh\n[ "$2" = - ] || sleep 2\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
+  o = run([beat(1, 1), ev(5, 2, ['g52-mod'], [{ pid: 7, ppid: 1, exe: '/usr/sbin/modprobe', uid: 0, unit: 'x.service' }, SYSD]), { ...bad, seq: 3 }]);
+  const L = o.log.trim().split('\n');
+  assert.match(L[0], /^virsh .*destroy claude-vm$/, o.log);
+  assert.match(L[L.length - 1], /^alert\|mod\|/, 'the weak alert lands last, sent while the trip went on');
   // the wall missing trips, except under maintenance (verify deletes it on purpose)
   assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
   assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);
@@ -298,4 +305,36 @@ test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs
   const x = u.match(/^ExecStart=(.*)$/m)[1];
   assert.match(x, /^\/usr\/bin\/tmux .* new-session -d -s %i \/home\/claude\/\.local\/bin\/claude --settings \S+$/);
   assert.doesNotMatch(x, /["']|sh -c/);
+});
+
+test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) is never judged, only recorded as garbage', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-rd-'));
+  const py = `
+import importlib.util, json, os, socket, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+a, c = socket.socketpair()  # the sandbox refuses a bound unix socket: the reader gets one end of a pair
+class S:
+    def __init__(self, *x): self.s = a
+    def connect(self, p): pass
+    def recv(self, n): return self.s.recv(n)
+    def close(self): pass
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_STREAM': 1})
+g.channel_path = lambda: 'pair'
+fed = []
+class G:
+    lock = threading.Lock(); st = {}
+    def feed(self, ev): fed.append(ev.get('t'))
+threading.Thread(target=g.stream_reader, args=(G(),), daemon=True).start()
+for l in ({'t': 'beat', 'seq': 1}, {'t': 'tick', 'state': 'shut off'}, {'t': 'dns', 'name': 'x', 'from': '1'}, {'t': 'event', 'seq': 2}):
+    c.sendall((json.dumps(l) + '\\n').encode())
+time.sleep(0.5); c.close(); time.sleep(0.5)
+g.channel_path = lambda: None
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD, T], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event']);
+  const rec = fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8');
+  assert.match(rec, /"garbage":"\{\\"t\\": \\"tick\\"/);
+  assert.match(rec, /"garbage":"\{\\"t\\": \\"dns\\"/);
 });

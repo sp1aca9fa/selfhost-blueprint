@@ -20,6 +20,7 @@ MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
 PORT = 'org.selfhost.guard.0'
+STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines; tick, dns, drop, conn are the box's
 VIRSH = ['virsh', '-c', 'qemu:///system']
 
 GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown; missed beats (every 2 s)
@@ -133,7 +134,7 @@ def judge(st, ev):
                 weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
                 st['names'] = []
         return out
-    if t not in ('beat', 'event', 'audit', 'audit-lost', 'bye'):
+    if t not in STREAM_TYPES:
         return out
     # A line of the guard stream: one sequence each connection, the beats' baseline each boot.
     if not st['base']:
@@ -219,11 +220,24 @@ def record(obj):
         print(f'claude-vm-guard: cannot write the record: {e}', file=sys.stderr)
 
 
-def alert(key, text):
+SENDING = []  # the alert threads (replay waits for them before it exits)
+
+
+def _send(key, text):
     try:
         subprocess.run([ALERT, 'alert', key, text], timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f'claude-vm-guard: alert not sent ({e}): {text}', file=sys.stderr)
+
+
+def alert(key, text):
+    """In a thread of its own: a slow healthchecks (curl retries, up to 60 s) must not hold the lock, so a trip
+    behind a weak alert still pulls the plug within seconds. A guard killed mid-send loses it: claude-vm-check
+    then says the trip once a day."""
+    t = threading.Thread(target=_send, args=(key, text), daemon=True)
+    t.start()
+    SENDING.append(t)
+    SENDING[:] = [x for x in SENDING if x.is_alive()]
 
 
 def mark_age(path, now):
@@ -361,6 +375,9 @@ def stream_reader(g):
                     first = False
                     continue
                 first = False
+                if ev.get('t') not in STREAM_TYPES:  # a tick or lookup is the box's own: never taken from the VM
+                    record({'time': time.time(), 'garbage': l[:300].decode('utf-8', 'replace')})
+                    continue
                 ev.pop('now', None), ev.pop('maint', None), ev.pop('drill', None), ev.pop('test', None)
                 g.feed(ev)
         s.close()
@@ -427,6 +444,8 @@ def main():
                     print(json.dumps(list(a)), flush=True)
                 if do:
                     act(acts, ev)
+        for t in SENDING:
+            t.join(70)
         return
     if sys.argv[1:] != ['run'] or not VM_IP:
         sys.exit('usage: claude-vm-guard run (from claude-vm-guard.sh) | replay [--act]')
