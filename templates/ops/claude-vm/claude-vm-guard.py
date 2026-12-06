@@ -296,13 +296,31 @@ def judge(st, ev):
             trip(f'audit is not locked in the VM (enabled {ev["audit"]})', True)
         elif ev.get('audit') is None:
             weak('audit-unknown', 'the VM could not read its audit state (auditctl -s)')
+        # G52 fix 2 item 3c: a rise of the kernel's lost count within one boot (its audit queue was full: an event
+        # may be missing) trips as a fault, except under maintenance or in a reboot's grace (auditd stopping); a
+        # new boot's count is another counter, so a rise across one only alerts. Beats the stream could not send
+        # ('lost') only alert: every guard restart loses some.
         for k, kind, what in (('klost', 'klost', 'audit records the VM kernel lost'), ('lost', 'lost', 'guard lines the VM could not send')):
             if k in err:
                 continue  # the count before it stays the one compared
             v, p = ev.get(k), st.get('prev_' + k)
             if v is not None and p is not None and v > p:
-                weak(kind, f'{what}: {p} -> {v}')
+                if k == 'klost' and not maint and not rebooting and st.get('prev_klost_boot') == ev.get('boot'):
+                    trip(f'{what}: {p} -> {v} (its audit queue was full; an event may be missing)')
+                else:
+                    weak(kind, f'{what}: {p} -> {v}')
             st['prev_' + k] = v
+            if k == 'klost':
+                st['prev_klost_boot'] = ev.get('boot')
+        # Event lines the stream dropped from its full queue since its last beat the box took (told once): an
+        # event the box never judged, so a fault, except under maintenance (install, verify)
+        d = ev.get('dropped')
+        if type(d) is int and d > 0:
+            what = f"event lines the VM's stream dropped: {d} (its queue was full while the box read none; an event may be missing)"
+            if maint:
+                weak('dropped', what)
+            else:
+                trip(what)
         return out
     if t == 'bye':
         if ev.get('stopping'):

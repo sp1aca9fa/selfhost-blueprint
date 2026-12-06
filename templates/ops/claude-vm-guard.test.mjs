@@ -77,7 +77,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   const [b, e, a, e2, lost] = lines;
   assert.equal(b.boot, 'b00t-1d');
   assert.match(b.wall, /^[0-9a-f]{64}$/);
-  assert.deepEqual([b.audit, b.klost, b.rules, b.lost], [2, 7, 2, 0]);
+  assert.deepEqual([b.audit, b.klost, b.rules, b.lost, b.dropped], [2, 7, 2, 0, 0]);
   assert.deepEqual({ ...e, seq: 0 }, {
     t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900, ppid: 500,
     auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
@@ -220,7 +220,8 @@ test('G52 stream: an event names its login user; SIGTERM sends a bye saying whet
 });
 
 // fix 1 item 7: a line the box did not read (its guard restarting) is kept and sent once a write goes through,
-// with the next sequence number and 'late'; beats are not kept; a full queue loses its oldest, counted
+// with the next sequence number and 'late'; beats are not kept; a full queue loses its oldest, counted apart from
+// the lost beats and told once, in the next beat the box takes (fix 2 item 3c)
 test('G52 stream: an event the box could not take arrives once it can, in sequence; a full queue loses its oldest, counted', async () => {
   procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
   const B = join(T, 'bin');
@@ -245,7 +246,9 @@ test('G52 stream: an event the box could not take arrives once it can, in sequen
   // events 1 and 2 lost to the full queue (3 kept: events 3, 4 and the trail record), then the beats again
   assert.deepEqual(ls.slice(0, 4).map((l) => [l.t, l.serial ?? null, l.late ?? false]), [['event', '3', true], ['event', '4', true], ['audit', null, true], ['beat', null, false]]);
   assert.deepEqual(ls.map((l) => l.seq), ls.map((_, i) => ls[0].seq + i), 'no gap from the first line the box reads');
-  assert.ok(ls[3].lost >= 2 + 1, `the first beat and the two events lost: ${ls[3].lost}`);
+  assert.equal(ls[3].dropped, 2, 'the two events dropped, told once in the first beat the box takes');
+  assert.ok(ls[3].lost >= 1, `the first beat lost: ${ls[3].lost}`);
+  assert.ok(ls.slice(4).every((l) => l.t !== 'beat' || l.dropped === 0), 'told once');
 });
 
 // fix 2 item 5: a port that takes nothing (the box's guard down, its buffer full) costs one 2 s wait, then each
@@ -362,6 +365,35 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   // one trip until reset; a drill's trips are recorded but do not latch
   assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+// fix 2 item 3c: records the VM's kernel lost (its audit queue full: an event may be missing) trip within one boot,
+// except under maintenance or in a reboot's grace; event lines the stream dropped from its full queue trip; a lost
+// beat stays a weak alert (every guard restart loses some)
+test('G52 guard: audit records the kernel lost within one boot trip, as a fault; so do event lines the stream dropped; lost beats only alert', () => {
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1], a[2]]);
+  const al = (acts) => acts.filter((a) => a[0] === 'alert').map((a) => a[1]);
+  let a = judge([beat(1, 1, { klost: 3 }), beat(3, 2, { klost: 3 }), beat(5, 3, { klost: 5 })]);
+  assert.equal(tr(a).length, 1);
+  assert.match(tr(a)[0][0], /^audit records the VM kernel lost: 3 -> 5 /);
+  assert.equal(tr(a)[0][1], false, 'a fault, not the VM\'s own act');
+  const bye = { t: 'bye', now: 4, seq: 3, stopping: true };
+  for (const [what, evs] of [
+    ['under maintenance', [beat(1, 1, { klost: 3 }), beat(3, 2, { klost: 5, maint: true })]],
+    ['while the VM shuts down', [beat(1, 1, { klost: 3 }), beat(3, 2), bye, beat(5, 4, { klost: 5 })]],
+    ['across a reboot (a new boot\'s count)', [beat(1, 1, { klost: 3 }), beat(3, 2), bye, beat(50, 1, { boot: 'b2', klost: 9 })]],
+  ]) {
+    a = judge(evs);
+    assert.deepEqual(tr(a), [], what);
+    assert.deepEqual(al(a), ['klost'], what);
+  }
+  assert.deepEqual(tr(judge([beat(1, 1), beat(3, 2, { klost: 'error' }), beat(5, 3, { klost: 0 })])), [], 'an unread count is no rise');
+  a = judge([beat(1, 1), beat(3, 2, { dropped: 0 }), beat(5, 3, { dropped: 4 })]);
+  assert.deepEqual(tr(a), [["event lines the VM's stream dropped: 4 (its queue was full while the box read none; an event may be missing)", false]]);
+  a = judge([beat(1, 1), beat(3, 2, { dropped: 4, maint: true })]);
+  assert.deepEqual([tr(a), al(a)], [[], ['dropped']], 'under maintenance (install, verify) an alert');
+  a = judge([beat(1, 1), beat(3, 2, { lost: 6 })]);
+  assert.deepEqual([tr(a), al(a)], [[], ['lost']], 'beats the stream could not send: an alert');
 });
 
 // fix 1 item 10: a beat whose commands could not run is no value: alerted, never a baseline, never a change
