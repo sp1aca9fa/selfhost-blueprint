@@ -77,7 +77,8 @@ MAIN = {}  # unit -> its MainPID, read again only when a chain's top is another 
 
 def main_pid(unit, pid):
     if MAIN.get(unit) != pid:
-        m = (run('systemctl', 'show', '-p', 'MainPID', '--value', unit) or '').strip()
+        m = run(time.monotonic() + 6, 'systemctl', 'show', '-p', 'MainPID', '--value', unit)
+        m = '' if m in (None, 'error') else m.strip()
         MAIN[unit] = int(m) if m.isdigit() else None
     return MAIN[unit]
 
@@ -135,20 +136,33 @@ def user(uid):
         return None
 
 
-def run(*cmd):
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        return p.stdout if p.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+def run(end, *cmd):
+    """A beat's command, tried twice (fix 1 item 10), 3 s each and all by `end`: its output; None when it ran
+    and failed both times (what it lists is not there: the box trips on a wall gone); 'error' when it could not
+    run in time (a timeout, ENOMEM at fork): the box alerts, and trips only after 5 min of them."""
+    r = 'error'
+    for _ in range(2):
+        left = min(3, end - time.monotonic())
+        if left <= 0:
+            break
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=left)
+            if p.returncode == 0:
+                return p.stdout
+            r = None
+        except (OSError, subprocess.TimeoutExpired):
+            r = 'error'
+    return r
 
 
 def beat(out, boot, start):
-    wall, st, rules = run('nft', 'list', 'table', 'inet', 'claude_guest_wall'), run('auditctl', '-s'), run('auditctl', '-l')
-    num = lambda k: int(m[1]) if st and (m := re.search(rf'^{k} (\d+)$', st, re.M)) else None
+    end = time.monotonic() + 9  # a beat well within the box's 15 s of silence
+    wall, st, rules = run(end, 'nft', 'list', 'table', 'inet', 'claude_guest_wall'), run(end, 'auditctl', '-s'), run(end, 'auditctl', '-l')
+    num = lambda k: 'error' if st == 'error' else int(m[1]) if st and (m := re.search(rf'^{k} (\d+)$', st, re.M)) else None
     out.send({'t': 'beat', 'time': time.time(), 'boot': boot, 'start': start,
-              'wall': hashlib.sha256(wall.encode()).hexdigest() if wall else None, 'audit': num('enabled'),
-              'klost': num('lost'), 'rules': None if rules is None else len([l for l in rules.splitlines() if l.startswith('-')]),
+              'wall': wall if wall == 'error' else hashlib.sha256(wall.encode()).hexdigest() if wall else None,
+              'audit': num('enabled'), 'klost': num('lost'),
+              'rules': rules if rules in (None, 'error') else len([l for l in rules.splitlines() if l.startswith('-')]),
               'lost': out.lost})
 
 

@@ -24,6 +24,7 @@ PORT = 'org.selfhost.guard.0'
 STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines; tick, dns, drop, conn are the box's
 VIRSH = ['virsh', '-c', 'qemu:///system']
 
+ERR_MAX = 300                       # beats that say 'error' in a row, then a trip (fix 1 item 10)
 GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown; missed beats (every 2 s)
 # Fix 1 item 12: vm_drops counts packets, and a refused connection sends its SYN about 7 times (Linux's
 # tcp_syn_retries 6, plus the first), so the thresholds are 20 and 3 connections in packets.
@@ -239,7 +240,26 @@ def judge(st, ev):
     st['seq'] = seq
     if t == 'beat':
         b, keys = st['base'], ('boot', 'start', 'wall', 'rules')
-        if b is None or maint or (rebooting and ev.get('boot') != b['boot']):
+        # Fix 1 item 10: a value the VM could not read in time ('error': a command that timed out or could not
+        # start, twice) is no value: an alert, never a baseline, never compared; 5 min of them in a row trip as a
+        # fault (not the VM's own act). A command that ran and failed still sends None (the wall gone trips).
+        err = [k for k in ('wall', 'audit', 'klost', 'rules') if ev.get(k) == 'error']
+        if not err:
+            st['err_since'] = None
+        else:
+            st['err_since'] = mono if st.get('err_since') is None else st['err_since']
+            if mono - st['err_since'] >= ERR_MAX:
+                trip(f"the VM's beat checks failed for {int(mono - st['err_since'])} s in a row ({', '.join(err)})")
+            else:
+                weak('beat-error', f"the VM could not run its beat checks ({', '.join(err)}); the guard skips them until they work")
+        if err and (b is None or maint or (rebooting and ev.get('boot') != b['boot'])):
+            if maint and b:  # guest setup or verify: the values it could read
+                b.update({k: ev.get(k) for k in keys if k not in err})
+                if st.get('expect') is not None:
+                    st['expect'].update({k: ev.get(k) for k in ('wall', 'rules') if k not in err})
+            elif not maint:  # a new boot: the old one's baseline ends; the first good beat is held to the expect
+                st['base'] = None
+        elif b is None or maint or (rebooting and ev.get('boot') != b['boot']):
             if b and ev.get('boot') != b['boot']:
                 st['bye'] = None  # the reboot is over
             st['base'] = {k: ev.get(k) for k in keys}
@@ -256,15 +276,17 @@ def judge(st, ev):
         else:
             for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
-                if ev.get(k) != b[k]:
+                if ev.get(k) != b[k] and k not in err:
                     trip(f'{why} ({k} {b[k]} -> {ev.get(k)})', k in ('wall', 'rules'))
         if ev.get('wall') is None and not maint:
             trip("the VM's own wall is not loaded (nft list gave nothing)", True)
-        if ev.get('audit') is not None and ev['audit'] != 2:
+        if ev.get('audit') not in (None, 'error') and ev['audit'] != 2:
             trip(f'audit is not locked in the VM (enabled {ev["audit"]})', True)
         elif ev.get('audit') is None:
             weak('audit-unknown', 'the VM could not read its audit state (auditctl -s)')
         for k, kind, what in (('klost', 'klost', 'audit records the VM kernel lost'), ('lost', 'lost', 'guard lines the VM could not send')):
+            if k in err:
+                continue  # the count before it stays the one compared
             v, p = ev.get(k), st.get('prev_' + k)
             if v is not None and p is not None and v > p:
                 weak(kind, f'{what}: {p} -> {v}')

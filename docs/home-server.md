@@ -287,7 +287,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   for 15 s, 140 refused packets in 5 min (about 20 connections), the wall or the audit rules different after a VM
   restart) stops the VM within seconds and sends the alert "Claude
   VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (21 refused
-  packets in 10 min (about 3 connections), a name outside the list, a kernel module, a memory read the VM refused) alert at most once an hour. After
+  packets in 10 min (about 3 connections), a name outside the list, a kernel module, a memory read the VM refused, a check the VM could not run in time; 5 min of those
+  in a row trip) alert at most once an hour. After
   a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
   the record's last lines), then reset as the alert says. After a trip for the VM's own act (a
   read of the sign-in or of memory, a guard file or Claude Code's binaries written, the wall or the

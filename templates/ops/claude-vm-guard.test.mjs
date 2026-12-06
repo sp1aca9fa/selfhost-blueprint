@@ -117,6 +117,17 @@ test('G52 stream: a beat says what it cannot read (no nft table, no auditctl) in
   assert.equal(lines.at(-1).t, 'audit-lost');
 });
 
+// fix 1 item 10: a beat's command is tried twice (3 s each, 9 s a beat at most); one that could not run says
+// 'error' (the box alerts) instead of nothing (which trips as the wall gone)
+test('G52 stream: a beat command that fails once is tried again; one that cannot run in time says error', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const { lines } = stream('', {
+    nft: 'exec sleep 5',
+    auditctl: `[ -e "${T}/once-$1" ] || { touch "${T}/once-$1"; exit 1; }; case "$1" in -s) printf 'enabled 2\\nlost 0\\n' ;; -l) printf -- '-w /a -k x\\n' ;; esac`,
+  });
+  assert.deepEqual([lines[0].wall, lines[0].audit, lines[0].klost, lines[0].rules], ['error', 2, 0, 1]);
+});
+
 test('G52 stream: a port that cannot be opened loses the lines without a crash (the box sees the silence)', () => {
   procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
   const B = join(T, 'bin');
@@ -243,6 +254,28 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
 
 // fix 1 item 13: ptrace_scope 3 refuses every attach, so a refused try (strace in a session's Bash, a debugger)
 // is a weak alert; only an attach that went through trips, as the VM's own act.
+// fix 1 item 10: a beat whose commands could not run is no value: alerted, never a baseline, never a change
+test('G52 guard: a beat that says error alerts, sets no baseline and changes nothing; 5 min of errors in a row trip as a fault', () => {
+  const e = (now, seq, o = { wall: 'error' }) => beat(now, seq, o);
+  let a = judge([e(1, 1), beat(3, 2), beat(5, 3)]);
+  assert.deepEqual(a.map((x) => x.slice(0, 2)), [['arm'], ['alert', 'beat-error'], ['arm']], 'the first good beat is the baseline');
+  assert.match(a[1][2], /could not run its beat checks \(wall\)/);
+  a = judge([e(1, 1, { wall: 'error', rules: 'error' }), beat(3, 2, { wall: 'w2' }), beat(5, 3, { wall: 'w3' })]);
+  assert.match(trips(a)[0] ?? '', /wall w2 -> w3/, 'held to the good beat, not to the error');
+  a = judge([beat(1, 1), e(3, 2, { wall: 'error', audit: 'error', klost: 'error', rules: 'error' }), beat(5, 3, { klost: 0 })]);
+  assert.deepEqual(trips(a), [], 'a baseline kept through an error beat; klost and audit unknown for that beat');
+  a = judge([beat(1, 1), e(3, 2), e(200, 3), e(302, 4), e(303, 5), beat(310, 6), e(320, 7), e(600, 8)]);
+  assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => x.slice(1)), [["the VM's beat checks failed for 300 s in a row (wall)", false]]);
+  a = judge([beat(1, 1), e(3, 2, { audit: 'error', klost: 'error' }), e(400, 3, { audit: 'error', klost: 'error' })]);
+  assert.match(trips(a)[0] ?? '', /failed for 397 s in a row \(audit, klost\)/);
+  // a reboot whose first beats say error: the old boot's baseline ends; the next good beat is held to the wall kept
+  const bye = { t: 'bye', now: 10, seq: 2, stopping: true };
+  a = judge([beat(1, 1), bye, e(20, 1, { boot: 'b2', wall: 'error' }), beat(22, 2, { boot: 'b2', wall: 'evil' }), beat(24, 3, { boot: 'b2', wall: 'evil' })]);
+  assert.match(trips(a)[0] ?? '', /wall changed across a restart of the VM \(wall w -> evil\)/);
+  a = judge([beat(1, 1), bye, e(20, 1, { boot: 'b2', wall: 'error' }), beat(300, 2, { boot: 'b2' })]);
+  assert.deepEqual(trips(a), [], 'no "rebooted without a shutdown" once the good beat comes');
+});
+
 test('G52 guard: a refused memory read alerts; one that went through trips as the VM\'s own act', () => {
   const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/strace', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
   const no = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'no', syscall: '101' }), ev(3, 3, ['g52-mem'], sh, { success: null, syscall: '101' })]);
