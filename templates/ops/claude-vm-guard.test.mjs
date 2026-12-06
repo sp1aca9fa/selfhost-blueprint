@@ -355,6 +355,9 @@ test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs
 
 test('G52 guard watchdog: each tick that went through the judge tells systemd it lives; a stuck tick stops it, so systemd restarts the guard', () => {
   assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^WatchdogSec=60$/m);
+  // systemd takes the pings only from the unit's main pid (NotifyAccess=main): run must exec python, never fork it
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.sh'), 'utf8'), /^ {4}exec \/usr\/bin\/python3 -I "\$SRC\/claude-vm-guard\.py" run ;;$/m);
+  assert.doesNotMatch(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^NotifyAccess=/m);
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-wd-'));
   const py = `
 import importlib.util, json, sys, threading, time
