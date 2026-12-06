@@ -454,16 +454,24 @@ PY
     fi
     # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
     # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
-    # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently.
+    # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently. G52 fix 1 item 11: an
+    # allowed name the VM looks up twice (api.anthropic.com, which every session needs) has its addresses in
+    # allow4, and the set holds no timeout (a lookup does not renew one: an address in use would be dropped).
     if [ "${#FAILED[@]}" = 0 ]; then
       gsince() { { cat "$GREC.1" "$GREC" 2>/dev/null || true; } | grep -E "$1" | grep -oE '"now":[0-9]+' | cut -d: -f2 | awk -v t="$VT0" '$1 >= t { f = 1 } END { exit !f }'; }
       miss=""
       gsince '^\{"t":"tick",.*"drops":[1-9]' || miss+=", no fence drop"
       gsince "^\\{\"t\":\"dns\",\"name\":\"[^\"]*\",\"from\":\"${VM_IP//./\\.}\"" || miss+=", no lookup from $VM_IP"
       gsince '^\{"t":"conn",' || miss+=", no connection"
-      nft -j list set inet claude_vm_wall allow4 2>/dev/null | grep -q '"elem"' || miss+=", allow4 empty"
+      la=""
+      for _ in 1 2; do la="$(vm "getent ahostsv4 api.anthropic.com" 2>/dev/null | awk '{ print $1 }' | sort -u)" || la=""; done
+      a4="$(nft -j list set inet claude_vm_wall allow4 2>/dev/null)" || a4=""
+      grep -q '"elem"' <<<"$a4" || miss+=", allow4 empty"
+      [ -n "$la" ] || miss+=", the VM's lookup of api.anthropic.com failed"
+      for a in $la; do { valid_ip4 "$a" && grep -qF "\"$a\"" <<<"$a4"; } || miss+=", $a (api.anthropic.com, looked up twice) not in allow4"; done
+      ! grep -q '"timeout"' <<<"$a4" || miss+=", allow4 has a timeout"
       if [ -z "$miss" ]; then x=0; else x=1; fi
-      check "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled" "$x" "${miss#, } (in $GREC)"
+      check "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout" "$x" "${miss#, } (in $GREC)"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       b0="$(bootid)"

@@ -238,7 +238,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   writes and reads); `box-push` whole against a test remote in your home (one commit pushed; a
   rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
   the mode's units started, then a guest reboot, after which they run again with folder trust
-  intact; that the guard's record saw the fence's drops, the VM's lookups and connections, and that
+  intact; that the guard's record saw the fence's drops, the VM's lookups and connections, that an
+  address the VM looked up stays allowed (the fence's list has no timeout), and that
   needrestart restarts neither the guard's stream nor auditd; then the guard's drills and one real
   trip (below). It ends with the units stopped and
   `verify: PASS (n of n)` or `verify: FAIL <check>`.

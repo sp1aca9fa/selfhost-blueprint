@@ -35,17 +35,21 @@ chains_ok() {
 # The hash goes first, so a failed load never leaves a stale one for verify to match (nft keeps the old
 # table when a transaction fails). wan4: a missing state file is unknown (empty set, said aloud); a state
 # file that holds no address stops the load, since loading without it would open the router's pages.
-# G52 hole 7: a reload keeps the fence's set. allow4's addresses go back with the seconds each had left, in
-# the load's own transaction (a VM's cached answer is not dropped). A set that was not there (the first load
+# G52 hole 7: a reload keeps the fence's set. allow4's addresses go back in the load's own transaction (a VM's
+# cached answer is not dropped); an address the set held with a time left (a set made before G52 fix 1 item 11)
+# goes back without one. A set that was not there (the first load
 # after a boot) starts empty instead, and the network's dnsmasq is told to forget its cache (HUP), since a
 # cached answer never passes through nftset again: the VM's next lookups fill the set. libvirt's pid file
 # names that dnsmasq; with none, no dnsmasq runs and nothing is cached.
 keep_allow4() {
-  local j a s
+  local j a
   j="$(nft -j list set "${TABLE[@]}" allow4 2>/dev/null)" || return 1
-  while read -r a s; do
-    valid_ip4 "$a" && [ "$s" -gt 0 ] && KEEP+="${KEEP:+, }$a timeout ${s}s"
-  done < <(grep -oE '"val": *"[0-9.]+", *"timeout": *[0-9]+, *"expires": *[0-9]+' <<<"$j" | sed -E 's/^"val": *"([0-9.]+)".*"expires": *([0-9]+)$/\1 \2/')
+  [[ "$j" == *'"elem"'* ]] || return 0
+  j="${j#*\"elem\"}"  # the elements only: each a plain "a.b.c.d", or an object whose "val" is one
+  while read -r a; do
+    a="${a//\"/}"
+    valid_ip4 "$a" && [[ ", $KEEP, " != *", $a, "* ]] && KEEP+="${KEEP:+, }$a"
+  done < <(grep -oE '"[0-9]{1,3}(\.[0-9]{1,3}){3}"' <<<"$j")
   return 0
 }
 dns_forget() {

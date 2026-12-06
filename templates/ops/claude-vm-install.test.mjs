@@ -141,8 +141,13 @@ case "$*" in
   "list table ${TBL}") [ -f "$t" ] ;;
   "-j -t list table ${TBL}") [ -f "$t" ] && grep -v '^add element' "$t" ;;
   "-j list set ${TBL} wan4") [ -f "$t" ] && { grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; } ;;
-  # allow4 as dnsmasq fills it once the sessions run ($FAKE/allow4-filled, from the fake ssh)
-  "-j list set ${TBL} allow4") [ -f "$t" ] || exit 1; [ -f "$FAKE/allow4-filled" ] && echo '{"nftables": [{"set": {"name": "allow4", "elem": [{"elem": {"val": "104.18.32.47", "timeout": 86400, "expires": 86000}}]}}]}' || echo '{"nftables": [{"set": {"name": "allow4"}}]}' ;;
+  # allow4 as dnsmasq fills it once the sessions run ($FAKE/allow4-filled, from the fake ssh); G52 fix 1 item 11:
+  # $FAKE/allow4-timeout lists it as a set with a timeout, $FAKE/allow4-lost without the VM's lookup
+  "-j list set ${TBL} allow4") [ -f "$t" ] || exit 1
+    if [ ! -f "$FAKE/allow4-filled" ]; then echo '{"nftables": [{"set": {"name": "allow4"}}]}'
+    elif [ -f "$FAKE/allow4-timeout" ]; then echo '{"nftables": [{"set": {"name": "allow4", "timeout": 86400, "elem": [{"elem": {"val": "160.79.104.10", "timeout": 86400, "expires": 86000}}]}}]}'
+    elif [ -f "$FAKE/allow4-lost" ]; then echo '{"nftables": [{"set": {"name": "allow4", "elem": ["104.18.32.47"]}}]}'
+    else echo '{"nftables": [{"set": {"name": "allow4", "elem": ["104.18.32.47", "160.79.104.10"]}}]}'; fi ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -1251,6 +1256,8 @@ case "$c" in
   # $FAKE/env-unread: none read
   "sudo -u claude /usr/bin/python3 -I -") cat >"$FAKE/env-script"; [ -f "$FAKE/env-unread" ] && echo "read 0 0" || echo "read 7 1"
     for v in "$FAKE"/env-var-*; do [ ! -e "$v" ] || echo "var \${v##*/env-var-}"; done ;;
+  # G52 fix 1 item 11: an allowed name looked up from the VM ($FAKE/no-getent: no answer)
+  "getent ahostsv4 api.anthropic.com") [ ! -f "$FAKE/no-getent" ] || exit 2; printf '160.79.104.10   STREAM api.anthropic.com\n160.79.104.10   DGRAM\n' ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
@@ -1316,7 +1323,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
     "units: no token in a claude process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
-    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
+    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'guard drill: a sign-in read while the guard was down -> trip once it is back',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
@@ -1519,9 +1526,12 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     [() => w(f('test-not-own')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('nr-restarts')), 'guard: needrestart keeps the stream and auditd'],
     [() => w(f('nr-fail')), 'guard: needrestart keeps the stream and auditd'],
-    ...['drops', 'dns', 'conn', 'allow4'].map((k) => [() => w(f(`no-${k}`)), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled"]),
+    ...[['no-drops', /no fence drop/], ['no-dns', /no lookup from 192\.168\.123\.10/], ['no-conn', /no connection/], ['no-allow4', /allow4 empty/],
+      ['no-getent', /the VM's lookup of api\.anthropic\.com failed/], ['allow4-timeout', /allow4 has a timeout/],
+      ['allow4-lost', /160\.79\.104\.10 \(api\.anthropic\.com, looked up twice\) not in allow4/]].map(([k, why]) =>
+      [() => w(f(k)), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", why]),
   ];
-  for (const [arrange, first] of cases) {
+  for (const [arrange, first, why] of cases) {
     fresh();
     verifyReady();
     arrange();
@@ -1529,6 +1539,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     assert.equal(a.code, 1, a.out);
     const got = tail(a.out).replace(/^verify: FAIL /, '');
     if (first instanceof RegExp) assert.match(got, first, a.out); else assert.equal(got, first, a.out);
+    if (why) assert.match(a.out, why, a.out);
     assert.ok(!fs.existsSync(PASSF()));
     for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
     assert.ok(!fs.existsSync(f('guard-down')), `the guard started again: ${first}`);

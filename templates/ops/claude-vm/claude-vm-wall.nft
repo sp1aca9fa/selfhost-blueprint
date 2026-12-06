@@ -16,11 +16,12 @@ table inet claude_vm_wall {
     type ipv4_addr
   }
   # G52 fence: the addresses of the names in ALLOW_DOMAINS, put here by the VM network's dnsmasq as it
-  # answers the VM (24 h each, renewed by each lookup). claude-vm-wall verify leaves these out of its hash.
+  # answers the VM. No timeout (G52 fix 1 item 11): a lookup does not renew an element's time, so a timeout
+  # would drop an address the VM still uses, then count its packets as the fence's drops. An address stays
+  # until the host's next boot (an allowed service is a general exit already). claude-vm-wall verify leaves
+  # these out of its hash.
   set allow4 {
     type ipv4_addr
-    flags timeout
-    timeout 24h
   }
   # G52: every packet the fence drops, read by claude-vm-guard every few seconds.
   counter vm_drops {

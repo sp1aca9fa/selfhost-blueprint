@@ -106,9 +106,10 @@ test('load renders the conf values, adds the known WAN address in the same trans
   assert.equal(hash(), h); // the same table, the same hash
 });
 
-// G52 hole 7: allow4 (filled by dnsmasq as it answers the VM) survives a reload with each address's time
-// left; a first load (no set) has dnsmasq forget its cache instead, so the VM's next lookups fill the set.
-test('load keeps allow4 with the time each address had left; a first load tells dnsmasq to forget its cache', async () => {
+// G52 hole 7: allow4 (filled by dnsmasq as it answers the VM) survives a reload; a first load (no set) has
+// dnsmasq forget its cache instead, so the VM's next lookups fill the set. G52 fix 1 item 11: its addresses
+// have no timeout (a lookup does not renew one), and one a set made before held with a time goes back without.
+test('load keeps allow4\'s addresses, with no timeout; a first load tells dnsmasq to forget its cache', async () => {
   const pf = r('run/libvirt/network/claude-vm.pid');
   const dns = spawn('sleep', ['30']);
   const got = new Promise((res) => dns.on('exit', (c, sig) => res(sig)));
@@ -119,17 +120,26 @@ test('load keeps allow4 with the time each address had left; a first load tells 
     assert.equal(await got, 'SIGHUP', 'no set before: dnsmasq forgets its cache');
   } finally { dns.kill(); }
   assert.doesNotMatch(loaded(), /allow4 \{ /);
-  // the set there: its addresses back in the same transaction, the time left kept; an expired, a bad or a
-  // timeless one dropped; no HUP (a pid file whose process is not dnsmasq would warn)
+  // the set there: its plain addresses back in the same transaction, each once, a bad one dropped; no HUP (a
+  // pid file whose process is not dnsmasq would warn)
+  w(f('allow4'), JSON.stringify({ nftables: [{ metainfo: { version: '1.0.9', json_schema_version: 1 } }, { set: { family: 'inet', name: 'allow4', table: 'claude_vm_wall', type: 'ipv4_addr', handle: 3,
+    elem: ['104.18.32.47', '140.82.112.3', '1.2.3.999', '104.18.32.47'] } }] }));
+  w(pf, '1\n');
+  let before = nftLog().length;
+  let a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, /WARN/);
+  assert.match(loaded(), /\nadd element inet claude_vm_wall allow4 \{ 104\.18\.32\.47, 140\.82\.112\.3 \}\n$/);
+  assert.equal(nftLog().slice(before).filter((l) => l === 'nft -f -').length, 1);
+  // a set made before item 11 (each address with a time left): every valid one back, with no time
   w(f('allow4'), JSON.stringify({ nftables: [{ metainfo: {} }, { set: { family: 'inet', name: 'allow4', table: 'claude_vm_wall', type: 'ipv4_addr', timeout: 86400,
     elem: [{ elem: { val: '104.18.32.47', timeout: 86400, expires: 86000 } }, { elem: { val: '140.82.112.3', timeout: 86400, expires: 12 } },
       { elem: { val: '140.82.112.4', timeout: 86400, expires: 0 } }, { elem: { val: '1.2.3.999', timeout: 86400, expires: 50 } }, '9.9.9.9'] } }] }));
-  w(pf, '1\n');
-  const before = nftLog().length;
-  const a = run(['load']);
+  before = nftLog().length;
+  a = run(['load']);
   assert.equal(a.code, 0, a.out);
   assert.doesNotMatch(a.out, /WARN/);
-  assert.match(loaded(), /\nadd element inet claude_vm_wall allow4 \{ 104\.18\.32\.47 timeout 86000s, 140\.82\.112\.3 timeout 12s \}\n$/);
+  assert.match(loaded(), /\nadd element inet claude_vm_wall allow4 \{ 104\.18\.32\.47, 140\.82\.112\.3, 140\.82\.112\.4, 9\.9\.9\.9 \}\n$/);
   assert.equal(nftLog().slice(before).filter((l) => l === 'nft -f -').length, 1);
   assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' }); // the set's contents are not in the hash
   // no set, and the pid file names another process: loaded, with a warning, nothing signalled
@@ -406,7 +416,7 @@ test('both walls drop the same private ranges; the host wall drops before libvir
     'iifname "@VM_BRIDGE@" ip daddr @allow4 udp dport 123 accept',
     'iifname "@VM_BRIDGE@" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop',
     'iifname "@VM_BRIDGE@" counter name vm_drops drop']);
-  assert.match(host, /set allow4 \{\n\s*type ipv4_addr\n\s*flags timeout\n\s*timeout 24h\n\s*\}/);
+  assert.match(host, /set allow4 \{\n\s*type ipv4_addr\n\s*\}/); // G52 fix 1 item 11: no timeout
   const u = read(join(VM, 'guest/claude-guest-wall.service'));
   assert.match(u, /^Before=network-pre\.target systemd-networkd\.service$/m);
   assert.match(u, /^RequiredBy=systemd-networkd\.service$/m);
@@ -444,7 +454,10 @@ nft list set ${TBL} wan4 | grep -q 203.0.113.7
 nft add element ${TBL} allow4 { 198.51.100.1 }; "$w" verify  # G52: a lookup filling allow4 is no wall change
 nft add rule ${TBL} forward iifname "virbr-claude" accept
 ! "$w" verify
-"$w" load; "$w" verify; "$w" unload
+"$w" load; "$w" verify
+nft list set ${TBL} allow4 | grep -q 198.51.100.1  # G52 fix 1 item 11: kept by the reload
+! nft list set ${TBL} allow4 | grep -q timeout
+"$w" unload
 ! nft list table ${TBL} 2>/dev/null
 echo REAL-PASS`;
   const p = spawnSync('unshare', ['-rn', 'bash', '-c', script], { encoding: 'utf8', timeout: 60000,
