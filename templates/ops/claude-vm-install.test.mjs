@@ -1287,6 +1287,11 @@ case "$c" in
   # $FAKE/env-unread: none read
   "sudo -u claude /usr/bin/python3 -I -") cat >"$FAKE/env-script"; [ -f "$FAKE/env-unread" ] && echo "read 0 0" || echo "read 7 1"
     for v in "$FAKE"/env-var-*; do [ ! -e "$v" ] || echo "var \${v##*/env-var-}"; done ;;
+  # G52 fix 2 (triage 2 item 6): the API and bridge address names in a Claude Code process's environment, as root:
+  # $FAKE/api-var-<name> adds that name; $FAKE/api-unseen: none read
+  "sudo /usr/bin/python3 -I - /home/claude/.local/share/claude/versions/") cat >"$FAKE/api-env-script"
+    [ -f "$FAKE/api-unseen" ] && echo "seen 0" || echo "seen 5"
+    for v in "$FAKE"/api-var-*; do [ ! -e "$v" ] || echo "var \${v##*/api-var-}"; done ;;
   # G52 fix 1 item 11: an allowed name looked up from the VM ($FAKE/no-getent: no answer)
   "getent ahostsv4 api.anthropic.com") [ ! -f "$FAKE/no-getent" ] || exit 2; printf '160.79.104.10   STREAM api.anthropic.com\n160.79.104.10   DGRAM\n' ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
@@ -1348,11 +1353,11 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (52 of 52)');
+  assert.equal(tail(a.out), 'verify: PASS (53 of 53)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
-    "units: no token in a claude process's environment", 'units: the VM rebooted',
+    "units: no token in a claude process's environment", "units: no API or bridge address in a Claude Code process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
     "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'escape drill: an io_uring ring as claude -> refused', 'escape drill: a core dump as claude -> refused',
@@ -1374,6 +1379,20 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     assert.match(o.stdout, /^var VERIFY_Y$/m);
     assert.ok(!/v1|zzz/.test(o.stdout), o.stdout);
   } finally { kid.kill(); }
+  // G52 fix 2 (triage 2 item 6): the API and bridge script, run here with this sleep's binary as the versions
+  // folder: a process holding either name is named, its value never printed, another name not at all
+  const rs = fs.realpathSync(which('sleep'));
+  const k2 = spawn(rs, ['30'], { env: { PATH: process.env.PATH, CLAUDE_BRIDGE_BASE_URL: 'https://b.example/x1', CLAUDE_CODE_API_BASE_URL: 'https://a.example/x2', OTHER_BASE_URL: 'x3' } });
+  try {
+    for (let i = 0; i < 50 && !fs.existsSync(`/proc/${k2.pid}/environ`); i++) spawnSync('sleep', ['0.1']);
+    const o = spawnSync('python3', ['-I', '-', rs], { input: read(f('api-env-script')), encoding: 'utf8' });
+    assert.match(o.stdout, /^seen [1-9]\d*$/m, o.stdout + o.stderr);
+    assert.match(o.stdout, /^var CLAUDE_BRIDGE_BASE_URL$/m);
+    assert.match(o.stdout, /^var CLAUDE_CODE_API_BASE_URL$/m);
+    assert.ok(!/x1|x2|x3|OTHER/.test(o.stdout), o.stdout);
+    const n = spawnSync('python3', ['-I', '-', '/nonexistent/'], { input: read(f('api-env-script')), encoding: 'utf8' });
+    assert.ok(!/^var /m.test(n.stdout), n.stdout);
+  } finally { k2.kill(); }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
   const GCOUNT = /^ssh .* sudo find \/var\/crash \/var\/lib\/apport\/coredump \/var\/lib\/systemd\/coredump -mindepth 1 2>\/dev\/null \| wc -l$/;
   const steps = [OFFALL,
@@ -1392,7 +1411,8 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
     ON(RCU), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
     /^ssh .* for p in \$\(systemctl show -p MainPID --value claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service\); do \[ "\$p" -gt 0 \] && sudo prlimit --pid "\$p" --core -o SOFT,HARD --raw --noheadings; done$/,
-    /^ssh .* sudo -u claude \/usr\/bin\/python3 -I -$/, /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
+    /^ssh .* sudo -u claude \/usr\/bin\/python3 -I -$/, /^ssh .* sudo \/usr\/bin\/python3 -I - \/home\/claude\/\.local\/share\/claude\/versions\/$/,
+    /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
     OFFALL,
     /^ssh .* sudo needrestart -r a -q$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
@@ -1585,7 +1605,7 @@ test('claude-vm verify: no strace in the VM skips its escape drill with a line s
   w(f('no-strace'));
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (51 of 51)');
+  assert.equal(tail(a.out), 'verify: PASS (52 of 52)');
   assert.match(a.out, /^verify: {3}no strace in the VM: its drill skipped \(the memory-read drill above is the same refused attach\)$/m);
   assert.ok(!read(f('drills')).includes('strace'));
 });
@@ -1696,6 +1716,10 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     [() => w(f('env-var-ANTHROPIC_AUTH_TOKEN')), "units: no token in a claude process's environment", true],
     [() => w(f('env-var-CLAUDE_CODE_OAUTH_TOKEN')), "units: no token in a claude process's environment", true],
     [() => w(f('env-unread')), "units: no token in a claude process's environment", true],
+    // G52 fix 2 (triage 2 item 6): an API or bridge address name in a Claude Code process's environment, or none read
+    [() => w(f('api-var-CLAUDE_BRIDGE_BASE_URL')), "units: no API or bridge address in a Claude Code process's environment", true],
+    [() => w(f('api-var-CLAUDE_CODE_API_BASE_URL')), "units: no API or bridge address in a Claude Code process's environment", true],
+    [() => w(f('api-unseen')), "units: no API or bridge address in a Claude Code process's environment", true],
     [() => w(f('no-reboot')), 'units: the VM rebooted', true],
     [() => w(f('units-fail-rebooted')), 'units: after a guest reboot, active from the same files, folders trusted', true],
   ];

@@ -461,6 +461,44 @@ PY
       elif [ -n "$rn" ] && [ $((rn + rs)) -ge "${#REPOS[@]}" ]; then x=0; fi
       check "units: no token in a claude process's environment" "$x" "$why"
     fi
+    # G52 fix 2 (triage 2 item 6): the guard takes a process holding CLAUDE_CODE_API_BASE_URL or
+    # CLAUDE_BRIDGE_BASE_URL in its environment as not Claude Code (another API or bridge address), so a session
+    # unit that starts Claude Code with one would trip on its first sign-in read. Read as root (Claude Code's
+    # binary under its versions folder, or a process in a session unit), the names only leave the VM.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      e="$(vm "sudo /usr/bin/python3 -I - /home/claude/.local/share/claude/versions/" 2>/dev/null <<'PY'
+import os, sys
+prefix, names, seen, hit = sys.argv[1], (b'CLAUDE_CODE_API_BASE_URL', b'CLAUDE_BRIDGE_BASE_URL'), 0, set()
+for p in os.listdir('/proc'):
+    if not p.isdigit() or int(p) == os.getpid():
+        continue
+    try:
+        exe = os.readlink(f'/proc/{p}/exe')
+    except OSError:
+        exe = ''
+    try:
+        cg = open(f'/proc/{p}/cgroup').read()
+        if not (exe.startswith(prefix) or '/claude-rc@' in cg or '/claude-tmux@' in cg):
+            continue
+        env = open(f'/proc/{p}/environ', 'rb').read()
+    except OSError:
+        continue
+    seen += 1
+    for v in env.split(b'\0'):
+        if v.partition(b'=')[0] in names:
+            hit.add(v.partition(b'=')[0].decode())
+print('seen', seen)
+for k in sorted(hit):
+    print('var', k)
+PY
+)" || e=""
+      v="$({ grep '^var ' <<<"$e" || true; } | cut -d' ' -f2 | paste -sd' ' -)" sn=""
+      read -r _ sn < <(grep -m1 -E '^seen [0-9]+$' <<<"$e") || true
+      x=1 why="${#REPOS[@]} sessions, but only ${sn:-no} Claude Code processes read"
+      if [ -n "$v" ]; then why="$v in a session's environment (the guard would trip on its sign-in reads: tell Claude)"
+      elif [ -n "$sn" ] && [ "$sn" -ge "${#REPOS[@]}" ]; then x=0; fi
+      check "units: no API or bridge address in a Claude Code process's environment" "$x" "$why"
+    fi
     # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
     # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
     # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently. G52 fix 1 item 11: an
