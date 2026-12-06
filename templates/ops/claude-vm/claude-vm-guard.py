@@ -37,6 +37,7 @@ SYSTEMD, TMUX = '/usr/lib/systemd/systemd', '/usr/bin/tmux'
 UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-[a-z]+\.service')
 TMUX_UNIT = re.compile(r'claude-tmux@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-status\.service')
 ADMIN = 'vmadmin'
+SESSION = re.compile(r'0::/user\.slice/user-\d+\.slice/session-\d+\.scope')  # a login's scope: root makes it
 # verify's drill units (root-made, in system.slice): under the drill mark only their events are drills
 DRILL_UNIT = re.compile(r'claude-vm-drill-[0-9a-f]{8}\.service')
 
@@ -45,7 +46,8 @@ DRILL_UNIT = re.compile(r'claude-vm-drill-[0-9a-f]{8}\.service')
 
 def claude_chain(chain):
     """Every process up to pid 1 is Claude Code in a session unit (in token mode tmux's server may be the
-    top), under one non-root uid; pid 1 is systemd. A process gone before its chain was read fails."""
+    top), under one non-root uid; pid 1 is systemd; the top is its unit's MainPID (an orphan left in the unit,
+    a double fork's child, is not). A process gone before its chain was read fails."""
     if not chain or any(p.get('gone') for p in chain):
         return False
     *procs, init = chain
@@ -59,7 +61,26 @@ def claude_chain(chain):
         top = i == len(procs) - 1
         if not (exe.startswith(VERSIONS) or (top and exe == TMUX and TMUX_UNIT.fullmatch(unit) and p.get('ppid') == 1)):
             return False
+        if top and (p.get('main') is None or p.get('main') != p.get('pid')):
+            return False
     return True
+
+
+def admin_event(e):
+    """vmadmin's own command: its login id names vmadmin and its process sits in a login session's scope (made by
+    root: no unit's process can move into one). A process with no login id may set one without privilege, so the
+    id alone proves nothing. A process gone before its chain was read: its parent as the audit record names it
+    (a child is born in its parent's cgroup)."""
+    if e.get('auser') != ADMIN:
+        return False
+    c = [p for p in e.get('chain') or [] if isinstance(p, dict)]
+    if c and same_proc(e):
+        p = c[0]
+    elif len(c) > 1 and c[0].get('gone') and c[0].get('pid') == e.get('pid') and e.get('ppid') and c[1].get('pid') == e.get('ppid') and not c[1].get('gone'):
+        p = c[1]
+    else:
+        return False
+    return bool(SESSION.fullmatch(str(p.get('unit') or '')))
 
 
 def same_proc(e):
@@ -179,7 +200,6 @@ def judge(st, ev):
         if not ((maint or rebooting) and seq == 1):
             trip(f'guard stream line {st["seq"] + 1} missing (got {seq}): a line lost or the stream restarted')
     st['seq'] = seq
-    admin = ev.get('auser') == ADMIN
     if t == 'beat':
         b, keys = st['base'], ('boot', 'start', 'wall', 'rules')
         if b is None or maint or (rebooting and ev.get('boot') != b['boot']):
@@ -223,12 +243,12 @@ def judge(st, ev):
         if not maint and not rebooting:
             trip(f'the guard stream lost audit ({ev.get("why")})')
         return out
-    if t == 'audit':
-        if not admin and not maint and not rebooting:
+    if t == 'audit':  # a trail record (rules loaded, auditd's own): only root makes one, so the login id is enough
+        if ev.get('auser') != ADMIN and not maint and not rebooting:
             trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}')
         return out
     # t == 'event'
-    if admin:
+    if admin_event(ev):
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})

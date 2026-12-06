@@ -5,8 +5,10 @@
 # (never the network). A heartbeat at start and every 2 s: boot id, start time, the guest wall's hash,
 # audit's enabled flag, rule count and the kernel's lost count. Every line has a sequence number, so a line
 # lost on the way shows as a gap. This only reports: the box judges (claude-vm-guard).
-# An event names its login user (auser, from the audit login id): the box exempts only vmadmin, the owner's
-# ssh from the box; a session's processes have no login id (--loginuid-immutable keeps it so). A stop says
+# An event names its login user (auser, from the audit login id) and its parent's pid: the box exempts vmadmin,
+# the owner's ssh from the box, only for a process in a login session's scope (a process with no login id may
+# set one without privilege, so the id alone proves nothing). The chain's top process under pid 1 carries its
+# unit's MainPID ('main'): an orphan left in the unit is not the unit's own process. A stop says
 # whether the VM is shutting down ('bye'), so the box tells a reboot from a stream stopped by hand.
 # Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD and GUARD_BEAT.
 import hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
@@ -70,15 +72,32 @@ def proc(pid):
         return None
 
 
-def chain(pid):
+MAIN = {}  # unit -> its MainPID, read again only when a chain's top is another pid
+
+
+def main_pid(unit, pid):
+    if MAIN.get(unit) != pid:
+        m = (run('systemctl', 'show', '-p', 'MainPID', '--value', unit) or '').strip()
+        MAIN[unit] = int(m) if m.isdigit() else None
+    return MAIN[unit]
+
+
+def chain(pid, ppid=None):
+    """The process and its parents up to pid 1. One gone before it was read: then its parent as the audit
+    record names it (ppid), whose cgroup it was born in."""
     out = []
     while pid > 0 and len(out) < 64:
         p = proc(pid)
         if p is None:
             out.append({'pid': pid, 'gone': True})
+            if len(out) == 1 and ppid:
+                out += chain(ppid)
             break
         out.append(p)
         pid = 0 if pid == 1 else p['ppid']
+    top = out[-2] if len(out) > 1 and out[-1].get('pid') == 1 and not out[-1].get('gone') else None
+    if top and not top.get('gone') and '/' not in top['unit']:  # a system unit's own process, or an orphan in it
+        top['main'] = main_pid(top['unit'], top['pid'])
     return out
 
 
@@ -149,10 +168,11 @@ class Events:
                 keys = [k for k in f.get('key', '').split('\x01') if k.startswith('g52-')]
                 if keys:
                     pid = int(f['pid']) if f.get('pid', '').isdigit() else 0
+                    ppid = int(f['ppid']) if f.get('ppid', '').isdigit() else None
                     self.pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
-                                            'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid,
+                                            'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid, 'ppid': ppid,
                                             'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'exe': f.get('exe'),
-                                            'comm': f.get('comm'), 'paths': [], 'chain': chain(pid), 'seen': time.monotonic()}
+                                            'comm': f.get('comm'), 'paths': [], 'chain': chain(pid, ppid), 'seen': time.monotonic()}
             elif rtype == 'PATH' and serial in self.pending:
                 self.pending[serial]['paths'].append(f.get('name'))
             elif rtype == 'EOE' and serial in self.pending:

@@ -33,6 +33,7 @@ function stream(input, bin = {}) {
   const B = join(T, 'bin');
   const fakes = {
     nft: 'echo "table inet claude_guest_wall { }"',
+    systemctl: 'exit 1',
     auditctl: `case "$1" in -s) printf 'enabled 2\\nfailure 1\\nlost 7\\n' ;; -l) printf -- '-w /a -p rwa -k g52-cred\\n-a always,exit -S ptrace -k g52-mem\\nNo rules\\n' ;; esac`,
     ...bin,
   };
@@ -78,7 +79,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   assert.match(b.wall, /^[0-9a-f]{64}$/);
   assert.deepEqual([b.audit, b.klost, b.rules, b.lost], [2, 7, 2, 0]);
   assert.deepEqual({ ...e, seq: 0 }, {
-    t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900,
+    t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900, ppid: 500,
     auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
     chain: [
       { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service', env: ['BUN_BE_BUN', 'LD_PRELOAD'] },
@@ -90,6 +91,23 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   // the event without EOE went out at the end; its process already gone
   assert.deepEqual([e2.keys, e2.comm, e2.paths, e2.chain], [['g52-mem'], 'ga db', ['/tmp/a b'], [{ pid: 4242, gone: true }]]);
   assert.equal(lost.why, 'the audit socket closed');
+});
+
+test('G52 stream: the top process carries its unit\'s MainPID (read again only for another pid); a process gone is followed by the parent the record names', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    650: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'], // a double fork's orphan in the unit
+    8: [1, '/usr/bin/sudo', 0, '/user.slice/user-1000.slice/session-3.scope'],
+  });
+  const sc = (n, pid, ppid) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=${ppid} pid=${pid} auid=1000 uid=0 exe="/usr/bin/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:${n}): `;
+  const { lines } = stream([sc(1, 600, 1), sc(2, 600, 1), sc(3, 650, 1), sc(4, 9, 8), ''].join('\n'),
+    { systemctl: `echo "$*" >>${join(T, 'systemctl.log')}; echo 600` });
+  const e = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(e.map((x) => x.chain[0].main), [600, 600, 600, undefined]);
+  assert.equal(fs.readFileSync(join(T, 'systemctl.log'), 'utf8'), 'show -p MainPID --value claude-rc@saku.service\n'.repeat(2), 'cached for 600, read again for 650');
+  assert.deepEqual(e[3].chain.map((p) => [p.pid, !!p.gone, p.unit]), [[9, true, undefined], [8, false, '0::/user.slice/user-1000.slice/session-3.scope'], [1, false, 'init.scope']]);
+  assert.equal(e[3].ppid, 8);
 });
 
 test('G52 stream: a beat says what it cannot read (no nft table, no auditctl) instead of guessing', () => {
@@ -156,16 +174,16 @@ const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, cha
 const trips = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => a[1]);
 
 test('G52 guard: Claude Code in its session reads the sign-in quietly; anything else, a gap in the lines or a baseline change trips, once', () => {
-  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service', main: 600 }, SYSD];
   const child = [{ pid: 700, ppid: 600, exe: CC, uid: 1001, unit: 'claude-rc@saku.service' }, ...claude];
-  const tmux = [{ pid: 610, ppid: 605, exe: CC, uid: 1001, unit: 'claude-tmux@a.service' }, { pid: 605, ppid: 1, exe: '/usr/bin/tmux', uid: 1001, unit: 'claude-tmux@a.service' }, SYSD];
+  const tmux = [{ pid: 610, ppid: 605, exe: CC, uid: 1001, unit: 'claude-tmux@a.service' }, { pid: 605, ppid: 1, exe: '/usr/bin/tmux', uid: 1001, unit: 'claude-tmux@a.service', main: 605 }, SYSD];
   const quiet = judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude), ev(3, 3, ['g52-cred'], child), ev(4, 4, ['g52-cred'], tmux),
     ev(5, 5, ['g52-cred'], [SYSD], { paths: ['/etc/claude-vm/token.env'] }),
-    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: 'session-3.scope' }], { auser: 'vmadmin' }),
+    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: '0::/user.slice/user-1000.slice/session-3.scope' }], { auser: 'vmadmin' }),
     beat(7, 7)]);
   assert.deepEqual(quiet, [['arm']]);
   // claude-vm verify's sessions: transient units named by its nonce, the tmux one ('status') topped by tmux
-  const vv = [{ pid: 620, ppid: 1, exe: CC, uid: 1001, unit: 'claude-vm-verify-0a1b2c3d-attack.service' }, SYSD];
+  const vv = [{ pid: 620, ppid: 1, exe: CC, uid: 1001, unit: 'claude-vm-verify-0a1b2c3d-attack.service', main: 620 }, SYSD];
   const vt = [{ ...tmux[0], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, { ...tmux[1], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, SYSD];
   assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], vv), ev(3, 3, ['g52-cred'], vt)]), [['arm']]);
   const bad = {
@@ -180,6 +198,10 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
     'systemd reading the credentials file': [SYSD],
     'Claude Code started with BUN_BE_BUN (it runs any script)': [{ ...claude[0], env: ['BUN_BE_BUN'] }, SYSD],
     'a Claude Code parent started with LD_PRELOAD': [child[0], { ...claude[0], env: ['LD_PRELOAD'] }, SYSD],
+    // hole 3: a double fork's child left in the unit, the real binary under pid 1, not the unit's MainPID
+    'an orphan under the unit': [{ ...claude[0], pid: 650 }, SYSD],
+    'a top whose MainPID the stream could not read': [{ ...claude[0], main: null }, SYSD],
+    'tmux that is not the unit\'s MainPID': [tmux[0], { ...tmux[1], main: 999 }, SYSD],
   };
   for (const [what, chain] of Object.entries(bad)) {
     const acts = judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain), ev(3, 3, ['g52-mem'], chain)]);
@@ -217,6 +239,31 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   // one trip until reset; a drill's trips are recorded but do not latch
   assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+test('G52 guard: vmadmin is exempt only in a login session scope; a login id forged from a unit trips (hole 1)', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const own = { pid: 9, ppid: 8, exe: '/usr/bin/install', uid: 0, unit: S };
+  const sudo = { pid: 8, ppid: 7, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  const quiet = [
+    ev(2, 2, ['g52-cred'], [own, sudo, SYSD], { auser: 'vmadmin' }),
+    // set-token's install, gone before its chain was read: its parent (sudo) as the record names it
+    ev(3, 3, ['g52-cred'], [{ pid: 9, gone: true }, sudo, SYSD], { auser: 'vmadmin', exe: '/usr/bin/install', pid: 9, ppid: 8, uid: '0' }),
+  ];
+  assert.deepEqual(judge([beat(1, 1), ...quiet]), [['arm']]);
+  const unit = { pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' };
+  for (const [what, chain, o] of [
+    ['a forged login id from a session unit', [unit, SYSD], {}],
+    ['from the owner\'s user manager (delegated to the user)', [{ ...own, uid: 1000, unit: '0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope' }, SYSD], {}],
+    ['gone, its parent in a unit', [{ pid: 9, gone: true }, { ...unit, pid: 8 }, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
+    ['gone, no parent named', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9 }],
+    ['gone, another parent than the record names', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 4 }],
+    ['gone, its parent gone too', [{ pid: 9, gone: true }, { pid: 8, gone: true }], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
+    ['a pid taken again by a session process', [own], { exe: '/usr/bin/cat' }],
+    ['a scope only named like a session', [{ ...own, unit: '0::/system.slice/session-3.scope' }, SYSD], {}],
+  ]) assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain, { auser: 'vmadmin', ...o })]))[0] ?? '', /the sign-in read by/, what);
+  // a trail record (only root makes one) keeps the login id alone
+  assert.deepEqual(trips(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }])), []);
 });
 
 test('G52 guard: silence trips once the stream has run, except while the VM starts, reboots after a bye, is off, or under maintenance', () => {

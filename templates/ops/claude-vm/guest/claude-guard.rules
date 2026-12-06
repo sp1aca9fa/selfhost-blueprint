@@ -2,7 +2,8 @@
 ## /etc/audit/rules.d/99-claude-guard.rules (last, for -e 2); claude-guard-stream sends each g52-* event to
 ## the box with its process chain, and the box judges it (claude-vm-guard). A path watch follows the name,
 ## so a sign-in refreshed by rename stays watched; a watch on a file not made yet waits for it.
-## A login's uid (auid) is set once: no root process can pass itself off as the owner's ssh session.
+## A login's uid (auid), once set, never changes. A process with none may still set one without privilege, so
+## the box exempts vmadmin's id only for a process in a login session's scope (claude-vm-guard, admin_event).
 --loginuid-immutable
 ## The sign-in: Claude's (login mode) and the token file (token mode).
 -w /home/claude/.claude/.credentials.json -p rwa -k g52-cred
