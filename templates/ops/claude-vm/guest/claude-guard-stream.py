@@ -170,13 +170,16 @@ def main():
 
     threading.Thread(target=beats, daemon=True).start()
 
-    def bye(*_):
+    def bye_send():
         try:  # it exits non-zero in every state but running, so its text is read whatever the code
             st = subprocess.run(['systemctl', 'is-system-running'], capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             st = None
         out.send({'t': 'bye', 'stopping': st == 'stopping', 'state': st})
         os._exit(0)
+
+    def bye(*_):  # in a thread: the handler runs in the main thread, which may hold out's lock mid-send
+        threading.Thread(target=bye_send, daemon=True).start()
 
     signal.signal(signal.SIGTERM, bye)
     if AUDIT == '-':
