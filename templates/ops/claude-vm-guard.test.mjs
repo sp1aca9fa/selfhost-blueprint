@@ -299,6 +299,15 @@ test('G52 stream: while the port takes nothing, sends after the first failed one
   assert.ok(took < 10000, `the first beat's 2 s, then no wait for 20 events and the end: ${took} ms (2 s each before)`);
 });
 
+// fix 2 item 3b: auditd holds more events for the stream while it is slow (a flood of refused attempts filled
+// the default queue, and auditd dropped events with only a syslog line); its overflow action stays a syslog line
+test('G52 auditd piece: the plugin queue is 8192 deep or more; no overflow action is set (halt would stop a healthy VM)', () => {
+  const kv = Object.fromEntries(fs.readFileSync(join(HERE, 'claude-vm/guest/auditd-claude-guard.conf'), 'utf8').split('\n')
+    .filter((l) => l.trim() && !l.startsWith('#')).map((l) => { const m = l.match(/^(\w+) = (\S+)$/); assert.ok(m, `key = value: ${l}`); return [m[1], m[2]]; }));
+  assert.deepEqual(Object.keys(kv), ['q_depth']);
+  assert.ok(Number(kv.q_depth) >= 8192, kv.q_depth);
+});
+
 // --- the box's guard: judge() through `replay`, one event per line, its actions out ---
 const GUARD = join(HERE, 'claude-vm/claude-vm-guard.py');
 const VMIP = '192.168.123.10';
