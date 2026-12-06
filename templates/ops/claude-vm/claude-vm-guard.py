@@ -25,8 +25,11 @@ STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines
 VIRSH = ['virsh', '-c', 'qemu:///system']
 
 GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown; missed beats (every 2 s)
-TRIP_DROPS, TRIP_WIN = 20, 300      # fence drops that trip, in 5 min
-WEAK_DROPS, WEAK_WIN = 3, 600       # that alert, in 10 min
+# Fix 1 item 12: vm_drops counts packets, and a refused connection sends its SYN about 7 times (Linux's
+# tcp_syn_retries 6, plus the first), so the thresholds are 20 and 3 connections in packets.
+SYN_TRIES = 7
+TRIP_DROPS, TRIP_WIN = 140, 300     # fence drops (packets) that trip, in 5 min
+WEAK_DROPS, WEAK_WIN = 21, 600      # that alert, in 10 min
 EVERY, NAMES_EVERY = 3600, 86400    # one alert per kind an hour; refused names once a day
 NAMES_MAX = 100                     # refused names kept for that alert (the rest only counted)
 MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none (the test mark: DRILL_MAX)
@@ -180,9 +183,10 @@ def judge(st, ev):
             in5 = d - min(v for s, v in st['drops'] if mono - s <= TRIP_WIN)
             in10 = d - st['drops'][0][1]
             if in5 >= TRIP_DROPS:
-                trip(f'{in5} connections refused by the fence in 5 min')
+                trip(f'{in5} packets refused by the fence in 5 min (about {in5 // SYN_TRIES} connections)')
             elif in10 >= WEAK_DROPS:
-                weak('drops', f'{in10} connections refused by the fence in 10 min (claude-vm-guard record has them)')
+                weak('drops', f'{in10} packets refused by the fence in 10 min (about {in10 // SYN_TRIES} connections): '
+                     'claude-vm-guard record has them')
         if st['names'] and mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
             more = len(st['names']) - 20 + st.pop('names_more', 0)
             weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]) +

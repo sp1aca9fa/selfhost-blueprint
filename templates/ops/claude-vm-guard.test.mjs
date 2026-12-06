@@ -331,20 +331,24 @@ test('G52 guard: a tick that finds the guard not armed after the stream ran arms
   assert.deepEqual(judge([tick(1, false), tick(3, false)]), [], 'no stream yet: nothing to arm');
 });
 
-test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {
+test('G52 guard: fence drops (packets) alert past 21 in 10 min and trip at 140 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {
   const tick = (now, drops) => ({ t: 'tick', now, state: 'running', started: 0, drops, armed: false });
   assert.deepEqual(judge([tick(0, 5), tick(60, 7)]), []);
-  assert.deepEqual(judge([tick(0, 5), tick(60, 8), tick(120, 12)]).map((a) => a.slice(0, 2)), [['alert', 'drops']], 'one alert an hour');
-  assert.match(trips(judge([tick(0, 5), tick(200, 25)]))[0], /20 connections refused/);
-  assert.deepEqual(trips(judge([tick(0, 5), tick(200, 15), tick(400, 30)])), [], '25 in 400 s, but 15 in the last 5 min');
+  assert.deepEqual(judge([tick(0, 5), tick(60, 20), tick(120, 40)]).map((a) => a.slice(0, 2)), [['alert', 'drops']], 'one alert an hour');
+  // fix 1 item 12: vm_drops counts packets, and a refused connection sends its SYN about 7 times
+  const d21 = judge([tick(0, 0), tick(100, 10), tick(200, 21)]);
+  assert.deepEqual(trips(d21), [], '21 packets in 5 min: about 3 connections, no trip');
+  assert.match(d21.find((a) => a[1] === 'drops')?.[2] ?? '', /^21 packets refused by the fence in 10 min \(about 3 connections\)/);
+  assert.match(trips(judge([tick(0, 5), tick(200, 145)]))[0], /^140 packets refused by the fence in 5 min \(about 20 connections\)$/);
+  assert.deepEqual(trips(judge([tick(0, 5), tick(200, 100), tick(400, 200)])), [], '195 in 400 s, but 100 in the last 5 min');
   assert.deepEqual(judge([tick(0, 50), tick(10, 0), tick(20, 1)]), [], 'a reloaded wall restarts the counter');
   // maintenance (verify probes the fence on purpose): drops not judged, counted again after it
   const m = (x) => ({ ...x, maint: true });
   assert.deepEqual(judge([m(tick(0, 5)), m(tick(200, 40)), tick(260, 41)]), [], 'no trip or alert under maintenance, none for its drops after');
-  assert.deepEqual(judge([m(tick(0, 5)), tick(60, 40), tick(120, 60)]).map((x) => x[0]), ['trip'], 'counted from the first tick after');
+  assert.deepEqual(judge([m(tick(0, 5)), tick(60, 40), tick(120, 190)]).map((x) => x[0]), ['trip'], 'counted from the first tick after');
   // a weak alert under verify's drill mark is recorded only: it holds no hour, so a real one right after is sent
   const dr = (x) => ({ ...x, drill: true });
-  assert.deepEqual(judge([dr(tick(0, 5)), dr(tick(60, 9)), tick(120, 9), tick(180, 13)]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops']]);
+  assert.deepEqual(judge([dr(tick(0, 5)), dr(tick(60, 30)), tick(120, 30), tick(180, 60)]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops']]);
   const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
   const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
   assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
@@ -447,7 +451,7 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
     ['the stream restarted', [beat(1, 1), beat(3, 2, { start: 101 })], false],
     ['a reboot without a shutdown', [beat(1, 1), beat(3, 2, { boot: 'b2' })], false],
     ['silence', [{ ...t0, now: 0 }, beat(1, 1), { ...t0, now: 200 }], false],
-    ['the fence', [{ ...t0, now: 0 }, { ...t0, now: 60, drops: 40 }], false],
+    ['the fence', [{ ...t0, now: 0 }, { ...t0, now: 60, drops: 200 }], false],
   ]) assert.deepEqual(own(evs), [want], what);
   // the wall missing trips, except under maintenance (verify deletes it on purpose)
   assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
