@@ -62,6 +62,17 @@ def claude_chain(chain):
     return True
 
 
+def same_proc(e):
+    """The chain's first process is the one the audit record names (its pid, exe and uid at the read): a pid
+    freed and taken again by a Claude Code process before the chain was read does not pass as it."""
+    c = e.get('chain') or []
+    if not c or not isinstance(c[0], dict):
+        return False
+    bare = lambda x: str(x or '').removesuffix(' (deleted)')  # the updater may replace the binary meanwhile
+    return (c[0].get('pid') == e.get('pid') and bare(c[0].get('exe')) == bare(e.get('exe')) and c[0].get('exe') is not None
+            and str(c[0].get('uid')) == str(e.get('uid')))
+
+
 def systemd_env(e):
     """systemd itself reading token.env (EnvironmentFile= of claude-tmux@, or verify's transient units)."""
     c = e.get('chain') or []
@@ -213,7 +224,7 @@ def judge(st, ev):
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     paths = ', '.join(p for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
-        if k == 'g52-cred' and not (claude_chain(ev.get('chain')) or systemd_env(ev)):
+        if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):
             trip(f'the sign-in read by {who}: {paths}')
         elif k == 'g52-mem':
             trip(f'a memory read tried ({ev.get("syscall")}) by {who}')
@@ -222,7 +233,7 @@ def judge(st, ev):
                 weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')
             else:
                 trip(f'a guard file written by {who}: {paths}')
-        elif k == 'g52-bin' and not claude_chain(ev.get('chain')):
+        elif k == 'g52-bin' and not (same_proc(ev) and claude_chain(ev.get('chain'))):
             trip(f"Claude Code's binaries written by {who}: {paths}")
         elif k == 'g52-mod':
             weak('mod', f'a kernel module loaded or removed in the VM by {who}')

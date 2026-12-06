@@ -151,7 +151,7 @@ function judge(events, env = {}) {
 const SYSD = { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' };
 const CC = '/home/claude/.local/share/claude/versions/2.1.0';
 const beat = (now, seq, o = {}) => ({ t: 'beat', now, seq, boot: 'b1', start: 100, wall: 'w', audit: 2, klost: 0, rules: 30, lost: 0, ...o });
-const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, paths: ['/home/claude/.claude/.credentials.json'], auser: null, ...o });
+const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, uid: String(chain[0]?.uid), paths: ['/home/claude/.claude/.credentials.json'], auser: null, ...o });
 const trips = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => a[1]);
 
 test('G52 guard: Claude Code in its session reads the sign-in quietly; anything else, a gap in the lines or a baseline change trips, once', () => {
@@ -183,6 +183,12 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
     assert.equal(trips(acts).length, 1, what);
     assert.match(trips(acts)[0], /the sign-in read by/, what);
   }
+  // a pid freed and taken by Claude Code before the chain was read: the audit record's own exe or uid differ
+  for (const [what, o] of [['cat', { exe: '/usr/bin/cat' }], ['another uid', { uid: '1002' }], ['another pid', { pid: 601 }]]) {
+    assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude, o)]))[0] ?? '', /the sign-in read by/, what);
+    assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-bin'], claude, o)]))[0] ?? '', /binaries written/, what);
+  }
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ ...claude[0], exe: `${CC} (deleted)` }, SYSD], { exe: CC })]), [['arm']], 'an update replaced the binary meanwhile');
   for (const [what, evs, re] of [
     ['a memory read', [ev(2, 2, ['g52-mem'], claude)], /memory read/],
     ['a guard file write', [ev(2, 2, ['g52-guard'], claude, { paths: ['/etc/audit/rules.d/99-claude-guard.rules'] })], /guard file written/],
