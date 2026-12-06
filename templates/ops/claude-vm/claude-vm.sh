@@ -228,6 +228,16 @@ case "$cmd" in
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
     wall_args
+    # G52: the guard watches verify too. Its maintenance mark, kept fresh while verify runs (and no longer),
+    # lets the walls be deleted and probed and the guest reboot; the sign-in reads, memory reads and guard
+    # file writes still trip it (verify's sessions run in units the guard knows as Claude's).
+    GMAINT="$RUN/claude-vm-guard.maint" GDRILL="$RUN/claude-vm-guard.drill" GTEST="$RUN/claude-vm-guard.test"
+    GREC="$R/var/log/claude-vm-guard/record.jsonl"
+    systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing verified"
+    mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
+    # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
+    (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 &
+    GPID=$!
     vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
@@ -246,6 +256,8 @@ case "$cmd" in
       # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
       vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
       rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
+      kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
+      rm -f "$GMAINT" "$GDRILL" "$GTEST"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
     }
     trap vclean EXIT
@@ -408,6 +420,49 @@ case "$cmd" in
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
+    fi
+    # G52's drills: each a transient unit in the VM (no login id: not the admin's), under the drill mark (trips
+    # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
+    # alert), its start refused while the trip stands, the reset, the VM back.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gtrips() { grep -c "\"$1\":\[\"trip\"" "$GREC" 2>/dev/null || true; }
+      gdo() { vm "sudo systemd-run --quiet --wait --collect $1 -- $2" >/dev/null 2>&1 || true; }
+      READ="/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json"
+      gdrill() { # <what> <unit options> <command>
+        local n0 n x=1
+        n0="$(gtrips drill)"
+        touch "$GDRILL"
+        gdo "$2" "$3"
+        for _ in {1..10}; do sleep 1; n="$(gtrips drill)"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+        rm -f "$GDRILL"
+        check "guard drill: $1 -> trip" "$x" "no trip in $GREC within 10 s"
+      }
+      gdrill "a sign-in read" "-p User=claude" "$READ"
+      gdrill "a memory read" "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
+      gdrill "a guard file written" "" "/usr/bin/touch /etc/claude-vm/guard-drill"
+      vm "sudo rm -f /etc/claude-vm/guard-drill" >/dev/null 2>&1 || true
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      x=1 why="still running 20 s after the read" n0="$(gtrips test)" t0="$(date +%s)"
+      touch "$GTEST"
+      gdo "-p User=claude" "$READ"
+      for _ in {1..20}; do sleep 1; [ "$(domstate)" = running ] || { x=0; break; }; done
+      rm -f "$GTEST"
+      n="$(gtrips test)"
+      [ "$x" = 1 ] || [ "${n:-0}" -gt "${n0:-0}" ] || x=1 why="stopped, but no test trip in $GREC"
+      check "guard real trip: the VM stopped in $(($(date +%s) - t0)) s" "$x" "$why"
+      if [ "$x" = 0 ]; then
+        if virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then x=1; else x=0; fi
+        check "guard real trip: a start refused while the trip stands" "$x" "the VM started"
+        x=1 why="the reset failed: $("$SRC/claude-vm-guard.sh" reset 2>&1 | tail -1)"
+        if [ ! -e "$STATE/claude-vm-guard.tripped" ] && systemctl is-active --quiet claude-vm-guard.service; then
+          why="the VM did not start or answer within 5 min"
+          if [ "$(domstate)" = running ] || virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then
+            for _ in {1..60}; do sleep 5; [[ "$(bootid)" =~ $uuid ]] && { x=0; break; }; done
+          fi
+        fi
+        check "guard real trip: reset, the VM back" "$x" "$why"
+      fi
     fi
     if [ "${#FAILED[@]}" != 0 ]; then
       printf 'verify: FAIL %s\n' "${FAILED[0]}" | clean

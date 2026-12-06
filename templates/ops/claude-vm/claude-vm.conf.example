@@ -60,7 +60,8 @@ ALLOW_DOMAINS="anthropic.com claude.ai claude.com github.com githubusercontent.c
 # claude.ai, then `sudo claude-vm-guard reset`); alert only alerts, the VM keeps running.
 GUARD_ACT=stop
 # The trips' own healthchecks check (a URL like VM_HC_URL's), so an earlier weak alert that left the VM's check
-# down cannot hide a trip. Empty: VM_HC_URL's.
+# down cannot hide a trip; set its period to 1 hour and its grace to 30 minutes (claude-vm-check pings it each
+# hour the guard runs with no trip). Empty: VM_HC_URL's.
 GUARD_HC_URL=
 
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).

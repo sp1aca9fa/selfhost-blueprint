@@ -163,7 +163,13 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
     ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: 'session-3.scope' }], { auser: 'vmadmin' }),
     beat(7, 7)]);
   assert.deepEqual(quiet, [['arm']]);
+  // claude-vm verify's sessions: transient units named by its nonce, the tmux one ('status') topped by tmux
+  const vv = [{ pid: 620, ppid: 1, exe: CC, uid: 1001, unit: 'claude-vm-verify-0a1b2c3d-attack.service' }, SYSD];
+  const vt = [{ ...tmux[0], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, { ...tmux[1], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, SYSD];
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], vv), ev(3, 3, ['g52-cred'], vt)]), [['arm']]);
   const bad = {
+    'tmux atop a verify session that is not the status one': [{ ...vt[0], unit: 'claude-vm-verify-0a1b2c3d-pa.service' }, { ...vt[1], unit: 'claude-vm-verify-0a1b2c3d-pa.service' }, SYSD],
+    'a unit only named like verify': [{ ...vv[0], unit: 'claude-vm-verify-x.service' }, SYSD],
     'cat under Claude (a tool call)': [{ pid: 800, ppid: 600, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' }, ...claude],
     'Claude Code as root': [{ ...claude[0], uid: 0 }, SYSD],
     'Claude Code outside a session unit': [{ ...claude[0], unit: 'cron.service' }, SYSD],
@@ -228,10 +234,58 @@ test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; nam
   assert.match(trips(judge([tick(0, 5), tick(200, 25)]))[0], /20 connections refused/);
   assert.deepEqual(trips(judge([tick(0, 5), tick(200, 15), tick(400, 30)])), [], '25 in 400 s, but 15 in the last 5 min');
   assert.deepEqual(judge([tick(0, 50), tick(10, 0), tick(20, 1)]), [], 'a reloaded wall restarts the counter');
+  // maintenance (verify probes the fence on purpose): drops not judged, counted again after it
+  const m = (x) => ({ ...x, maint: true });
+  assert.deepEqual(judge([m(tick(0, 5)), m(tick(200, 40)), tick(260, 41)]), [], 'no trip or alert under maintenance, none for its drops after');
+  assert.deepEqual(judge([m(tick(0, 5)), tick(60, 40), tick(120, 60)]).map((x) => x[0]), ['trip'], 'counted from the first tick after');
   const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
   const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
   assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
   assert.match(a[0][2], /evil\.example/);
   assert.match(a[1][2], /other\.example/);
   assert.doesNotMatch(a[1][2], /x\.example|anthropic/);
+});
+
+test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sign out; a drill only records; verify\'s test trip stops the VM with a log line; GUARD_ACT=alert keeps it running', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-act-'));
+  const bin = join(T, 'bin');
+  w(join(bin, 'virsh'), '#!/bin/sh\necho "virsh $*" >>"$T/log"\n[ ! -f "$T/no-destroy" ]\n');
+  w(join(bin, 'alert'), '#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
+  fs.chmodSync(join(bin, 'virsh'), 0o755), fs.chmodSync(join(bin, 'alert'), 0o755);
+  const bad = ev(10, 2, ['g52-cred'], [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'x.service' }, SYSD]);
+  const run = (evs, env = {}) => {
+    for (const x of ['log', 'state/claude-vm-guard.tripped', 'rec/record.jsonl']) fs.rmSync(join(T, x), { force: true });
+    const p = spawnSync('python3', ['-I', GUARD, 'replay', '--act'], {
+      input: evs.map((e) => JSON.stringify(e)).join('\n') + '\n', encoding: 'utf8', timeout: 30000,
+      env: { PATH: `${bin}:/usr/bin:/bin`, T, VM_IP: VMIP, VM_NAME: 'claude-vm', GUARD_RUN: join(T, 'run'), GUARD_STATE: join(T, 'state'),
+        GUARD_LOG: join(T, 'rec'), GUARD_ALERT: join(bin, 'alert'), ALLOW_DOMAINS: 'claude.ai', ...env },
+    });
+    assert.equal(p.status, 0, p.stderr);
+    const rd = (x) => (fs.existsSync(join(T, x)) ? fs.readFileSync(join(T, x), 'utf8') : '');
+    return { log: rd('log'), tripped: rd('state/claude-vm-guard.tripped'), rec: rd('rec/record.jsonl') };
+  };
+  let o = run([beat(1, 1), bad]);
+  assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat/);
+  assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
+  assert.match(o.log, /^alert\|-\|Claude VM stopped: the sign-in read .*the VM was stopped \(virsh destroy\)\. Do now: claude\.ai, Settings, sign out of all devices\./m);
+  o = run([beat(1, 1), { ...bad, drill: true }]);
+  assert.equal(o.log, '');
+  assert.equal(o.tripped, '');
+  assert.match(o.rec, /"drill":\["trip","the sign-in read/);
+  o = run([beat(1, 1), { ...bad, test: true }]);
+  assert.match(o.tripped, /"why": "verify's test trip: the sign-in read/);
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m);
+  assert.match(o.log, /^alert\|\+\|Claude VM guard test \(claude-vm verify\): the sign-in read .*Nothing to do\.$/m);
+  assert.doesNotMatch(o.log, /sign out/);
+  o = run([beat(1, 1), bad], { GUARD_ACT: 'alert' });
+  assert.equal(o.tripped, '');
+  assert.doesNotMatch(o.log, /destroy/);
+  assert.match(o.log, /^alert\|-\|Claude VM tripwire \(GUARD_ACT=alert: the VM keeps running\)/m);
+  // the plug pulled though virsh fails: the qemu pid gone or unknown says to stop it by hand
+  w(join(T, 'no-destroy'));
+  o = run([beat(1, 1), bad]);
+  assert.match(o.log, /STOP THE VM BY HAND/);
+  // the wall missing trips, except under maintenance (verify deletes it on purpose)
+  assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
+  assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);
 });

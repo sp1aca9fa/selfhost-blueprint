@@ -967,3 +967,89 @@ test('G52: a guard not running alerts once a day; a VM stopped by a trip alerts 
   assert.doesNotMatch(sent(), /is shut off for/);
   assert.ok(!log().some((l) => / start /.test(l)));
 });
+
+test('G52: verify\'s own test trip is not alerted while verify runs (its mark under 30 min old), and is once that mark is stale', () => {
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"verify\'s test trip: the sign-in read by cat"}\n');
+  w(f('vmstate'), 'shut off\n');
+  w(r('run/selfhost-box/claude-vm-check.verify'));
+  fs.utimesSync(r('run/selfhost-box/claude-vm-check.verify'), T0, T0);
+  const a = check();
+  assert.match(a.out, /stopped by verify's test trip \(verify resets it\)/);
+  assert.doesNotMatch(sent(), /stays stopped/);
+  fs.utimesSync(r('run/selfhost-box/claude-vm-check.verify'), T0 - 1800, T0 - 1800);
+  check();
+  assert.match(sent(), /stays stopped after the guard tripped/);
+});
+
+test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else the box), weak signs to the VM\'s check (else the box), + a log line; reset marks the trips\' check up', () => {
+  const g = (args) => run('claude-vm-guard.sh', args);
+  const urls = () => log().filter((l) => /^curl /.test(l)).map((l) => l.split(' ').pop());
+  let a = g(['alert', '-', 'tripped']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/x/fail'], a.out);
+  fs.rmSync(f('log'), { force: true });
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  g(['alert', '-', 'tripped']);
+  g(['alert', 'drops', 'three drops']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/vm/fail', 'https://hc.example/ping/vm/fail']);
+  fs.rmSync(f('log'), { force: true });
+  conf('GUARD_HC_URL', 'https://hc.example/ping/guard');
+  g(['alert', '-', 'tripped']);
+  g(['alert', 'names', 'evil.example']);
+  a = g(['alert', '+', 'verify test']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/guard/fail', 'https://hc.example/ping/vm/fail', 'https://hc.example/ping/guard/log'], a.out);
+  fs.rmSync(f('log'), { force: true });
+  conf('VM_HC_URL', '');
+  g(['alert', 'mod', 'a module']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/x/fail'], 'a weak sign without VM_HC_URL: the box, never the trips\' check');
+  fs.rmSync(f('log'), { force: true });
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"x"}\n');
+  a = g(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.tripped')));
+  assert.deepEqual(urls(), ['https://hc.example/ping/guard']);
+  assert.ok(log().includes('systemctl restart claude-vm-guard.service'), log().join('\n'));
+  // without GUARD_HC_URL the reset pings nothing (the VM's check is claude-vm-check's to mark up)
+  fs.rmSync(f('log'), { force: true });
+  conf('GUARD_HC_URL', '');
+  g(['reset']);
+  assert.deepEqual(urls(), []);
+});
+
+test('G52: with GUARD_HC_URL the hourly run pings the trips\' check while the guard runs and nothing tripped; a queued trip is retried each minute and holds that ping', () => {
+  const gp = () => log().filter((l) => /^curl .*--data-raw claude-vm-check: OK: the guard runs, no trip https:\/\/hc\.example\/ping\/guard$/.test(l)).length;
+  conf('GUARD_HC_URL', 'https://hc.example/ping/guard');
+  unit('claude-vm-guard.service', { state: 'active' });
+  tick(3600);
+  check();
+  assert.equal(gp(), 1, log().join('\n'));
+  tick(60);
+  check();
+  assert.equal(gp(), 1); // hourly only
+  // the guard stopped: no ping (the check goes late, the guard-down alert says why)
+  unit('claude-vm-guard.service', { state: 'failed' });
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  unit('claude-vm-guard.service', { state: 'active' });
+  // a trip queued while healthchecks was down: retried each minute to /fail, no ping while it waits
+  w(r(`${ST}/claude-vm-guard-alerts-pending/1.x`), 'claude-vm-guard: Claude VM stopped\n');
+  w(f('hc-down'));
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  assert.ok(log().some((l) => /^curl .*@\S+claude-vm-guard-alerts-pending\/1\.x https:\/\/hc\.example\/ping\/guard\/fail$/.test(l)), log().join('\n'));
+  fs.rmSync(f('hc-down'));
+  tick(60);
+  check();
+  assert.match(sent(), /Claude VM stopped/);
+  assert.deepEqual(fs.readdirSync(r(`${ST}/claude-vm-guard-alerts-pending`)), []);
+  // a trip standing: no ping
+  w(r(`${ST}/claude-vm-guard.tripped`), '{"why":"x"}\n');
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  fs.rmSync(r(`${ST}/claude-vm-guard.tripped`));
+  tick(3600);
+  check();
+  assert.equal(gp(), 2);
+});

@@ -17,7 +17,8 @@ ALLOW = (E('ALLOW_DOMAINS') or '').split()
 RUN, STATE, LOGDIR = E('GUARD_RUN', '/run/selfhost-box'), E('GUARD_STATE', '/var/lib/selfhost-box'), E('GUARD_LOG', '/var/log/claude-vm-guard')
 TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.armed'
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
-ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-> <text>`
+TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
+ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
 PORT = 'org.selfhost.guard.0'
 VIRSH = ['virsh', '-c', 'qemu:///system']
 
@@ -25,11 +26,13 @@ GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown;
 TRIP_DROPS, TRIP_WIN = 20, 300      # fence drops that trip, in 5 min
 WEAK_DROPS, WEAK_WIN = 3, 600       # that alert, in 10 min
 EVERY, NAMES_EVERY = 3600, 86400    # one alert per kind an hour; refused names once a day
-MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none
+MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none (the test mark: DRILL_MAX)
 
 VERSIONS = '/home/claude/.local/share/claude/versions/'
 SYSTEMD, TMUX = '/usr/lib/systemd/systemd', '/usr/bin/tmux'
-UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service')
+# The session units, and verify's transient ones (claude-vm verify's vm-verify: real sessions, root-made)
+UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-[a-z]+\.service')
+TMUX_UNIT = re.compile(r'claude-tmux@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-status\.service')
 ADMIN = 'vmadmin'
 
 
@@ -49,7 +52,7 @@ def claude_chain(chain):
         if not UNIT.fullmatch(unit) or p.get('uid') != uid or uid in (0, None):
             return False
         top = i == len(procs) - 1
-        if not (exe.startswith(VERSIONS) or (top and exe == TMUX and unit.startswith('claude-tmux@') and p.get('ppid') == 1)):
+        if not (exe.startswith(VERSIONS) or (top and exe == TMUX and TMUX_UNIT.fullmatch(unit) and p.get('ppid') == 1)):
             return False
     return True
 
@@ -105,7 +108,9 @@ def judge(st, ev):
             if st['bye'] is None or now - st['bye'] > GRACE:
                 trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
         d = ev.get('drops')
-        if d is not None:
+        if d is not None and maint:
+            st['drops'] = []  # verify's wall probes and reloads: counted again after the mark
+        elif d is not None:
             if st['drops'] and d < st['drops'][-1][1]:
                 st['drops'] = []  # the wall was reloaded: the counter starts again
             st['drops'] = [x for x in st['drops'] if now - x[0] <= WEAK_WIN] + [(now, d)]
@@ -150,7 +155,7 @@ def judge(st, ev):
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
                 if ev.get(k) != b[k]:
                     trip(f'{why} ({k} {b[k]} -> {ev.get(k)})')
-        if ev.get('wall') is None:
+        if ev.get('wall') is None and not maint:
             trip("the VM's own wall is not loaded (nft list gave nothing)")
         if ev.get('audit') is not None and ev['audit'] != 2:
             trip(f'audit is not locked in the VM (enabled {ev["audit"]})')
@@ -259,6 +264,11 @@ def act(actions, ev):
         if drill:
             record({'time': now, 'drill': list(a)})
             continue
+        if ev.get('test'):  # verify's real trip: the plug pulled; healthchecks gets a log line, the owner no alert
+            record({'time': now, 'test': list(a)})
+            if a[0] == 'trip':
+                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {pull_plug("verify's test trip: " + a[1], now)}. Nothing to do.')
+            continue
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'alert':
             alert(a[1], a[2])
@@ -279,13 +289,14 @@ class Guard:
 
     def feed(self, ev):
         now = ev.setdefault('now', time.time())
-        m, d = mark_age(MAINT, now), mark_age(DRILL, now)
+        m, d, x = mark_age(MAINT, now), mark_age(DRILL, now), mark_age(TEST, now)
         ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
+        ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
         with self.lock:
             acts = judge(self.st, ev)
             act(acts, ev)
         if ev.get('t') != 'beat' or ev.get('seq', 0) % 30 == 1 or acts:
-            record({k: v for k, v in ev.items() if k not in ('maint', 'drill')} | {'maint': ev['maint']})
+            record({k: v for k, v in ev.items() if k not in ('maint', 'drill', 'test')} | {'maint': ev['maint']})
 
 
 def run_cmd(cmd, timeout=10):
@@ -349,7 +360,7 @@ def stream_reader(g):
                     first = False
                     continue
                 first = False
-                ev.pop('now', None), ev.pop('maint', None), ev.pop('drill', None)
+                ev.pop('now', None), ev.pop('maint', None), ev.pop('drill', None), ev.pop('test', None)
                 g.feed(ev)
         s.close()
         record({'time': time.time(), 'disconnected': p})

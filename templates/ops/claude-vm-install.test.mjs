@@ -95,6 +95,7 @@ case "$1" in
   autostart) echo enable >"$D/autostart" ;;
   change-media) sed -i "s#^file cdrom $3 .*#file cdrom $3 -#" "$D/blk" ;;
   shutdown | destroy) [ -f "$FAKE/no-shutdown" ] || echo "shut off" >"$D/state" ;;
+  start) [ -d "$D" ] && "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" "$2" prepare begin - </dev/null && echo running >"$D/state" ;;
   undefine) rm -r "$D" ;;
   # $3 the target, then --config alone (read), or the caps to set (--live only on a running domain)
   blkdeviotune) [ -d "$D" ] && [ "$3" = vda ] || exit 1
@@ -495,6 +496,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.match(a.out, /kept [^\n]*\S+\.ssh\/claude-vm-fetch, \S+home\/owner\/\.local\/share\/claude-vm \(the box-push mirrors\)/);
   assert.match(a.out, /kept \S+claude-vm\.conf, \S+claude-vm \(the VM's disk: it may hold unpushed work\)/);
   assert.match(a.out, /to remove those too: sudo rm -rf \S+images\/claude-vm /);
+  assert.match(a.out, /var\/log\/claude-vm-guard \(the guard's record\)/); // G52: the record and a standing trip are kept
   assert.match(a.out, /and the packages: sudo apt remove qemu-kvm /);
   assert.equal(tail(a.out), 'claude-vm-install: OK: stage 1 uninstalled');
   // the installed copy uninstalls too (sudo claude-vm-install --uninstall), and a second time has nothing to do
@@ -1138,6 +1140,15 @@ test('the guest wall probes refuse bad arguments before probing anything', () =>
 const VMSSH = `echo "ssh $*" >>"$FAKE/log"
 c="\${*: -1}"
 case "$c" in
+  # G52's drills as the guard answers them: the drill mark, a recorded trip ($FAKE/drill-miss: none); the test
+  # mark, the plug pulled (the trip's state file, the VM shut off; $FAKE/test-miss: nothing happens)
+  "sudo systemd-run --quiet --wait --collect "*)
+    g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
+    if [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":["trip","x"]}' >>"$g/record.jsonl"
+    elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
+      echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; echo "verify's test trip: x" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
+      for d in "$FAKE"/dom/*; do echo "shut off" >"$d/state"; done
+    fi ;;
   *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
   *vm-wall-check*)
     # $FAKE/kill-at-<n>: the n-th wall check kills verify (fix 1b item 9), as a Ctrl-C or a lost ssh would
@@ -1195,11 +1206,13 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (35 of 35)');
+  assert.equal(tail(a.out), 'verify: PASS (41 of 41)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", 'units: the VM rebooted',
-    'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again']) {
+    'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
+    'guard drill: a sign-in read -> trip', 'guard drill: a memory read -> trip', 'guard drill: a guard file written -> trip',
+    'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
@@ -1219,7 +1232,13 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
     new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
     /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
-    /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/];
+    /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
+    // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
+    /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/bin\/cat /, /^virsh .*start claude-vm$/,
+    /^systemctl restart claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
   let last = -1;
   for (const re of steps) {
     const i = L.findIndex((l, k) => k > last && re.test(l));
@@ -1227,6 +1246,9 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     last = i;
   }
   assert.ok(at(/^virsh .*destroy/) < 0);
+  // the marks gone, the test trip reset, the VM running again
+  for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-guard.tripped`)));
   // the nonce's first 8 hex name the branches made and removed
   const n8 = L.find((l) => /\/vm-verify login /.test(l)).slice(-32, -24);
   assert.ok(L.some((l) => l.endsWith(`push-clean selfhost-blueprint ${n8}`)), n8);
@@ -1363,6 +1385,39 @@ test('claude-vm enable: refuses a stamp over an hour old, from the future, of ot
   w(PASSF(), good);
   w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
   assert.equal(cli(['enable'], root).code, 0);
+});
+
+test('claude-vm verify, G52: a drill or the real trip that misses fails verify; the marks go whatever happens; no guard, no verify', () => {
+  // [arrange, first failure]
+  const cases = [
+    [() => w(f('drill-miss')), 'guard drill: a sign-in read -> trip'],
+    [() => w(f('test-miss')), /^guard real trip: the VM stopped in \d+ s$/],
+  ];
+  for (const [arrange, first] of cases) {
+    fresh();
+    verifyReady();
+    arrange();
+    const a = cli(['verify'], root);
+    assert.equal(a.code, 1, a.out);
+    const got = tail(a.out).replace(/^verify: FAIL /, '');
+    if (first instanceof RegExp) assert.match(got, first, a.out); else assert.equal(got, first, a.out);
+    assert.ok(!fs.existsSync(PASSF()));
+    for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
+  }
+  // a start that is not refused while the trip stands
+  fresh();
+  verifyReady();
+  exe(join(BIN, 'virsh-real'), read(join(BIN, 'virsh')));
+  exe(join(BIN, 'virsh'), `case " $* " in *" start "*) echo "virsh $*" >>"$FAKE/log"; for d in "$FAKE"/dom/*; do echo running >"$d/state"; done ;; *) exec "$(dirname "$0")/virsh-real" "$@" ;; esac`);
+  let a = cli(['verify'], root);
+  assert.equal(tail(a.out), 'verify: FAIL guard real trip: a start refused while the trip stands', a.out);
+  // the guard not running: nothing verified, nothing in the VM touched
+  fresh();
+  verifyReady();
+  fs.writeFileSync(f('active'), read(f('active')).split('\n').filter((l) => l !== 'claude-vm-guard.service').join('\n'));
+  a = cli(['verify'], root);
+  assert.match(a.out, /the guard is not running \(systemctl status claude-vm-guard\): nothing verified/);
+  assert.ok(!log().some((l) => /^ssh /.test(l)));
 });
 
 test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the test branches removed; started units stopped again', () => {

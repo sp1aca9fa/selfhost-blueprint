@@ -219,7 +219,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   the repos, the VM's size and caps (`VM_IO_BYTES_SEC` and `VM_IO_IOPS` cap its disk), `RC_CAPACITY`,
   `QRUN_SLOTS`, the push limits, `LOADTEST_URL`, and `VM_HC_URL`: a separate healthchecks check for
   the VM's alerts, empty to use the box's; set that check's period to 1 hour and its grace to 30
-  minutes, since it gets a success ping each hour nothing alerts). Every value is checked against
+  minutes, since it gets a success ping each hour nothing alerts; `ALLOW_DOMAINS`, the only names
+  the VM may reach; `GUARD_ACT` and `GUARD_HC_URL`, the guard's below). Every value is checked against
   its pattern; a bad one stops the script. A changed `VM_IO_BYTES_SEC` or `VM_IO_IOPS` reaches the
   VM when the install runs again (set in place, no new VM).
 - **Install, stage 1.** `sudo install.sh --dry-run`, then `sudo install.sh`: packages, walls, the
@@ -237,7 +238,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   writes and reads); `box-push` whole against a test remote in your home (one commit pushed; a
   rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
   the mode's units started, then a guest reboot, after which they run again with folder trust
-  intact. It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`.
+  intact; then the guard's drills and one real trip (below). It ends with the units stopped and
+  `verify: PASS (n of n)` or `verify: FAIL <check>`.
   The wall drill's alert is its own ("wall reloaded" in drill), so a real reload the same day still
   alerts. A verify stopped part way puts both walls back on its way out. A FAIL that says "tell
   Claude" (Claude Code applied a planted branch's settings env, or its Bash could not read its shell
@@ -274,7 +276,26 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   7 min without the router and reboots the box after 17 min (`sudo claude-vm wifi-test` tries
   it). `backups-check` (12:30) alerts on the apps' backups (a backup folder others can
   read comes with the `chmod 700` line that closes it).
+- **The guard.** The VM reaches only the names in `ALLOW_DOMAINS` (Anthropic, claude.ai, GitHub,
+  npm); everything else is refused and counted. Inside the VM, root watches who reads the sign-in
+  (the Claude account's login or token), any try to read another program's memory, and changes to
+  the wall or the watch itself, and streams it to the box. On the box, `claude-vm-guard` (always
+  running; the VM does not start without it) judges each line. A tripwire (the sign-in read by
+  anything but Claude Code in its session, a memory read, a guard file changed, the stream silent
+  for 15 s, 20 refused connections in 5 min) stops the VM within seconds and sends the alert "Claude
+  VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (3 refused
+  connections in 10 min, a name outside the list, a kernel module) alert at most once an hour. After
+  a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
+  the record's last lines), then `sudo claude-vm-guard reset` and `sudo virsh start <vm>`; sign in
+  again as at install. `GUARD_HC_URL` (a healthchecks check of its own, recommended) gets the trips,
+  so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
+  `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
+  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only). Verify drills each tripwire
+  (recorded, not acted on), then trips it for real once: the VM stops, its start is refused, the
+  reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
+  The record is `/var/log/claude-vm-guard/record.jsonl`.
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped
-  part way); it keeps the conf, the VM's disk, the bundles and the state, and prints what it kept.
+  part way, the guard stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles,
+  the state (a standing guard trip included) and the guard's record, and prints what it kept.
