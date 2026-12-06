@@ -210,6 +210,37 @@ test('G52 stream: an event the box could not take arrives once it can, in sequen
   assert.ok(ls[3].lost >= 2 + 1, `the first beat and the two events lost: ${ls[3].lost}`);
 });
 
+// fix 2 item 5: a port that takes nothing (the box's guard down, its buffer full) costs one 2 s wait, then each
+// send tries it without waiting until a write goes through: the reader thread does not fall behind the events
+test('G52 stream: while the port takes nothing, sends after the first failed one do not wait on it', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'port');
+  assert.equal(spawnSync('mkfifo', [port]).status, 0);
+  const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+  const r = fs.openSync(port, O_RDONLY | O_NONBLOCK); // a reader that never reads: the stream's open works
+  const wr = fs.openSync(port, O_WRONLY | O_NONBLOCK);
+  try { for (;;) fs.writeSync(wr, Buffer.alloc(4096)); } catch (e) { assert.equal(e.code, 'EAGAIN'); } // the pipe full
+  fs.closeSync(wr);
+  let input = '';
+  for (let n = 1; n <= 20; n++) {
+    input += `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes pid=77 auid=4294967295 uid=1001 exe="/usr/bin/cat" key="g52-cred"\n`
+      + `type=EOE msg=audit(1765000000.1:${n}): \n`;
+  }
+  const t0 = Date.now();
+  const p = spawnSync('python3', ['-I', STREAM], {
+    input, encoding: 'utf8', timeout: 90000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60' },
+  });
+  const took = Date.now() - t0;
+  fs.closeSync(r);
+  assert.equal(p.status, 1, p.stderr); // the audit socket closed at the input's end
+  assert.ok(took < 10000, `the first beat's 2 s, then no wait for 20 events and the end: ${took} ms (2 s each before)`);
+});
+
 // --- the box's guard: judge() through `replay`, one event per line, its actions out ---
 const GUARD = join(HERE, 'claude-vm/claude-vm-guard.py');
 const VMIP = '192.168.123.10';

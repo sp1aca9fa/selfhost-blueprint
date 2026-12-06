@@ -111,26 +111,31 @@ def chain(pid, ppid=None):
 class Out:
     def __init__(self):
         self.lock, self.fd, self.seq, self.lost, self.queue = threading.Lock(), None, 0, 0, collections.deque()
+        self.down = False  # the last write did not go through
 
     def write(self, obj):
         """One line with the next sequence number; False when it did not go through (the seq stays used, so a
-        reader that missed it sees the gap)."""
+        reader that missed it sees the gap). It waits up to 2 s for the port, except after a write that did not
+        go through: then not at all until one does (G52 fix 2 item 5), so a guard that is down costs one wait,
+        not 2 s per send, and the reader thread keeps up with the events. Once part of a line is written, the
+        rest gets the 2 s, so a line is not cut short for want of a wait."""
         self.seq += 1
         obj['seq'] = self.seq
         b = (json.dumps(obj, separators=(',', ':')) + '\n').encode()
         try:
             if self.fd is None:
                 self.fd = os.open(PORT, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
-            end = time.monotonic() + 2
+            end, wait = time.monotonic() + 2, 0 if self.down else None
             while b:
-                if not select.select([], [self.fd], [], max(0, end - time.monotonic()))[1]:
+                if not select.select([], [self.fd], [], wait if wait is not None else max(0, end - time.monotonic()))[1]:
                     raise TimeoutError
-                b = b[os.write(self.fd, b):]
+                b, wait = b[os.write(self.fd, b):], None
+            self.down = False
             return True
         except (OSError, TimeoutError):
             if self.fd is not None:
                 os.close(self.fd)
-            self.fd = None
+            self.fd, self.down = None, True
             return False
 
     def send(self, obj):
