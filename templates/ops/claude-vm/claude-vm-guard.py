@@ -392,7 +392,7 @@ def act(actions, ev):
         if ev.get('test'):  # verify's real trip: the plug pulled; healthchecks gets a log line, the owner no alert
             record({'time': now, 'test': list(a)})
             if a[0] == 'trip':
-                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {pull_plug("verify's test trip: " + a[1], now)}. Nothing to do.')
+                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2])}. Nothing to do.')
             continue
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'alert':

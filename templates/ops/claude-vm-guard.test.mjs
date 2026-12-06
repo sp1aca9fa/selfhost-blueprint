@@ -376,6 +376,8 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.match(o.log, /sign out of all devices/);
   o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), test: true }]);
   assert.match(o.tripped, /"why": "verify's test trip: the sign-in read/);
+  // fix 1 item 9: the test trip is the VM's own act like the real one (verify then checks the rebuild mark)
+  assert.equal(JSON.parse(o.tripped).rebuild, true);
   assert.match(o.log, /^virsh .*destroy claude-vm$/m);
   assert.match(o.log, /^alert\|\+\|Claude VM guard test \(claude-vm verify\): the sign-in read .*Nothing to do\.$/m);
   assert.doesNotMatch(o.log, /sign out/);
