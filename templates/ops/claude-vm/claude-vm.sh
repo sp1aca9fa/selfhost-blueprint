@@ -250,8 +250,8 @@ case "$cmd" in
     systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing verified"
     mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
     # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
-    grefresh() { (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 & GPID=$!; }
-    grefresh
+    (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 &
+    GPID=$!
     vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
@@ -273,10 +273,8 @@ case "$cmd" in
       # fix 1 item 7: a verify stopped while its drill had the guard down starts it again, or stops the VM
       [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service >/dev/null 2>&1 || down "the guard did not start again"
       # G52 fix 2: a verify stopped during the moved-folder drill keeps the drill mark until the folder is back (the
-      # drill's own move back, judged without it, would trip for real), the maint mark on again first
-      if [ "$GMOVE" = 1 ]; then
-        touch "$GMAINT"; gback || echo "verify: Claude Code's launcher folder may be left at $LB.drill in the VM"; sleep 3
-      fi
+      # drill's own move back, judged without it, would trip for real)
+      [ "$GMOVE" = 0 ] || { gback || echo "verify: Claude Code's launcher folder may be left at $LB.drill in the VM"; sleep 3; }
       kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
       rm -f "$GMAINT" "$GDRILL" "$GTEST"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
@@ -600,11 +598,11 @@ EOF
       gdrill "a write to Claude Code's launcher folder as claude" trip "-p User=claude" \
         "/bin/sh -c 'touch /home/claude/.local/bin/claude-vm-drill && rm -f /home/claude/.local/bin/claude-vm-drill; sleep 2'" "escape drill"
       # G52 fix 2 (triage 2 item 1): a watched folder moved away as claude (a -w watch follows the folder, not its
-      # name, so a fake put in its place would pass unseen) trips by the folder ids the VM's beat sends. The guard
-      # holds a beat to its baseline only outside the maint mark (under it, the baseline is set again), so the
-      # mark is lifted for this drill alone, the drill mark on (a beat's trip is then only recorded). The drill's
-      # trap moves the folder back after 5 s, even when the unit is stopped; verify waits for that (and moves it
-      # back as claude, under the maint mark, if the unit could not), the drill mark kept until then.
+      # name, so a fake put in its place would pass unseen) trips by the folder ids the VM's beat sends. Under the
+      # maint mark the guard sets its baseline anew, but holds the folder ids while the drill mark is on too, so the
+      # beat's trip is only recorded. The drill's trap moves the folder back after 5 s, even when the unit is
+      # stopped; verify waits for that (and moves it back as claude if the unit could not), the drill mark kept
+      # until then: the move back's own lines are the drill's.
       LB=/home/claude/.local/bin
       gback() {
         local i
@@ -614,15 +612,12 @@ EOF
       }
       x=1 why="no trip for a moved folder in $GREC within 15 s" pat='"drill":\["trip","[^"]*a watched folder was moved or replaced'
       n0="$(gcount "$pat")"
-      kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
-      touch "$GDRILL" && GMOVE=1 && rm -f "$GMAINT"
+      touch "$GDRILL" && GMOVE=1
       gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$(cat <<'EOF'
 /bin/sh -c 'b=/home/claude/.local/bin; trap "[ -e $b ] || mv -T $b.drill $b; sleep 3" EXIT; trap "exit 1" TERM INT HUP; mv -T $b $b.drill; sleep 5'
 EOF
 )"
       for _ in {1..15}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
-      touch "$GMAINT"
-      grefresh
       gback || x=1 why="the folder is not back at $LB in the VM (look for $LB.drill)"
       sleep 3 # the move back's own lines judged under the drill mark
       rm -f "$GDRILL"

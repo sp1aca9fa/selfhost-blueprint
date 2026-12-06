@@ -1230,16 +1230,15 @@ case "$c" in
       *"syscall(425, "*) [ ! -f "$FAKE/uring-open" ] || exit 3; exit 0 ;;
       *"kill -SEGV "*) [ ! -f "$FAKE/core-report" ] || echo 1 >"$FAKE/cores"; [ ! -f "$FAKE/core-left" ] || exit 3
         [ ! -f "$FAKE/core-no-crash" ] || exit 4; exit 0 ;;
-      # $FAKE/<what>-miss: that drill leaves no line in the record. The moved launcher folder (G52 fix 2) trips by
-      # the beat, held to its baseline only outside the maint mark: no line while that mark is there
-      *'mv -T $b $b.drill'*) [ ! -f "$FAKE/kill-in-move" ] || kill -TERM "$PPID"
-        [ ! -f "$FAKE/moved-miss" ] && [ ! -e "$r/claude-vm-guard.maint" ] || exit 0 ;;
+      # $FAKE/<what>-miss: that drill leaves no line in the record ($FAKE/kill-in-move: verify stopped by the
+      # moved launcher folder's drill, G52 fix 2)
+      *'mv -T $b $b.drill'*) [ ! -f "$FAKE/kill-in-move" ] || kill -TERM "$PPID"; [ ! -f "$FAKE/moved-miss" ] || exit 0 ;;
       *setsid*) [ ! -f "$FAKE/flood-miss" ] || exit 0 ;;
       *strace*) [ ! -f "$FAKE/strace-miss" ] || exit 0 ;;
       *.local/bin*) [ ! -f "$FAKE/launcher-miss" ] || exit 0 ;;
     esac
-    # every other drill runs under the maint mark too ($FAKE/maint-off: one did not)
-    case "$c" in *'mv -T $b $b.drill'*) ;; *) [ -e "$r/claude-vm-guard.maint" ] || echo "$c" >>"$FAKE/maint-off" ;; esac
+    # every drill runs under the maint mark ($FAKE/maint-off: one did not)
+    [ -e "$r/claude-vm-guard.maint" ] || echo "$c" >>"$FAKE/maint-off"
     # a refused memory read (fix 1 item 13) and strace's attach are a weak alert, the rest trips (the flood's by
     # its sign-in read, after its attaches' alerts)
     k='"trip","x"'; case "$c" in
@@ -1433,7 +1432,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   for (const c of recorded) {
     assert.match(c, /^sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} .*-- (\/bin\/sh -c '.*; sleep [1-9]\d*'|\/usr\/bin\/python3 -c '.*; time\.sleep\([1-9]\d*\)')$/, c);
   }
-  // the maint mark lifted for the moved-folder drill alone, and the folder found back without verify's own move
+  // every drill under the maint mark; the folder found back without verify's own move, both marks still on
   assert.ok(!fs.existsSync(f('maint-off')), 'a drill ran outside the maint mark');
   assert.ok(!L.some((l) => / mv -T \/home\/claude\/\.local\/bin\.drill /.test(l)));
   assert.equal(read(f('marks-at-back')), 'maint drill\n');
@@ -1631,7 +1630,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
     assert.ok(!fs.existsSync(f('guard-down')), `the guard started again: ${first}`);
   }
-  // G52 fix 2: a folder left moved is moved back by verify, as claude under the maint mark (a live parent shell)
+  // G52 fix 2: a folder left moved is moved back by verify, as claude (a live parent shell)
   fresh();
   verifyReady();
   w(f('bin-left'));
@@ -1641,7 +1640,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     const j = L.findIndex((l, k) => k > i && /^ssh .* test ! -e \/home\/claude\/\.local\/bin && sudo -u claude -H \/usr\/bin\/env -i .* \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ mv -T \/home\/claude\/\.local\/bin\.drill \/home\/claude\/\.local\/bin$/.test(l));
     assert.ok(i >= 0 && j > i, L.join('\n'));
   }
-  // a verify stopped while the folder is moved keeps the drill mark until it is back, the maint mark on again
+  // a verify stopped while the folder is moved keeps the drill mark until it is back
   fresh();
   verifyReady();
   w(f('kill-in-move'));
