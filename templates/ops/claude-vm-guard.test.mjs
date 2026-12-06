@@ -322,6 +322,12 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   o = run([beat(1, 1), bad]);
   assert.match(o.log, /STOP THE VM BY HAND/);
   fs.rmSync(join(T, 'no-destroy'));
+  // a state folder that cannot be written (here a file) holds back neither the arm nor the destroy
+  w(join(T, 'state-file'));
+  o = run([beat(1, 1), bad], { GUARD_STATE: join(T, 'state-file') });
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m);
+  assert.match(o.log, /the VM was stopped \(virsh destroy\) \(the trip could not be kept, .*: the VM could be started again\)/);
+  assert.match(o.rec, /"error":"cannot write .*state-file\/claude-vm-guard.armed/);
   // a slow healthchecks on a weak alert does not hold the trip behind it: the plug is pulled first
   w(join(bin, 'alert'), '#!/bin/sh\n[ "$2" = - ] || sleep 2\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
   o = run([beat(1, 1), ev(5, 2, ['g52-mod'], [{ pid: 7, ppid: 1, exe: '/usr/sbin/modprobe', uid: 0, unit: 'x.service' }, SYSD]), { ...bad, seq: 3 }]);

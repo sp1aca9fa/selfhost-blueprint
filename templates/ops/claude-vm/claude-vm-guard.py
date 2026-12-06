@@ -301,10 +301,20 @@ def mark_age(path, now):
 
 
 def pull_plug(why, now):
-    """The state file first (the hook then refuses a start), then destroy; qemu killed if virsh fails."""
-    with open(TRIPPED + '.new', 'w') as f:
-        f.write(json.dumps({'time': now, 'why': why}) + '\n')
-    os.replace(TRIPPED + '.new', TRIPPED)
+    """The state file first (the hook then refuses a start), then destroy; qemu killed if virsh fails. A state
+    file that cannot be written (disk full) never holds back the destroy."""
+    kept = ''
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(TRIPPED + '.new', 'w') as f:
+            f.write(json.dumps({'time': now, 'why': why}) + '\n')
+        os.replace(TRIPPED + '.new', TRIPPED)
+    except OSError as e:
+        kept = f' (the trip could not be kept, {e}: the VM could be started again)'
+    return _destroy() + kept
+
+
+def _destroy():
     r = None
     try:
         r = subprocess.run(VIRSH + ['destroy', VM_NAME], capture_output=True, text=True, timeout=10)
@@ -324,9 +334,12 @@ def act(actions, ev):
     now, drill = ev['now'], ev.get('drill', False)
     for a in actions:
         if a[0] == 'arm':
-            if not os.path.exists(ARMED):
-                os.makedirs(STATE, exist_ok=True)
-                open(ARMED, 'w').close()
+            try:
+                if not os.path.exists(ARMED):
+                    os.makedirs(STATE, exist_ok=True)
+                    open(ARMED, 'w').close()
+            except OSError as e:  # never holds back a trip in the same line
+                record({'time': now, 'error': f'cannot write {ARMED}: {e}'})
             continue
         if drill:
             record({'time': now, 'drill': list(a)})
