@@ -91,7 +91,8 @@ that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
 project's row, except a tool that only reads and reports and whose output no gate, rule, count
-limit or start decision acts on, which is Tier 1 (in doubt, Tier 2).
+limit or start decision acts on, which is Tier 1 (in doubt, Tier 2; `log.md`:
+`tier 1: tool <file> reads and reports`).
 CHECKS for any blueprint edit: `node --test` on `tools/*.test.mjs`,
 `templates/ops/*.test.mjs`, `templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` in the
 checkout that holds the edit, never on `$B` (the live base, at `main`: it would test `main`'s code,
@@ -120,7 +121,8 @@ The strongest automated layer, before anything reaches the owner.
    `triage` to merge, only when trigger a, c, d or e applies, or the built change touches auth, access,
    secrets, money, stored-data writes, backups, a data check, health grading or alert whose failure is
    silent, a guard (a hook, a sandbox or permission file, the push guard, the stop gate, the seed
-   guard), rule or agent text that decides where files are written or pushed, or a file on the profile's Security paths (in
+   guard), a tool whose output a gate, count limit or start decision acts on (`usage.mjs`,
+   `setup-view.mjs`, `settings-tighten.mjs`), rule or agent text that decides where files are written or pushed, or a file on the profile's Security paths (in
    doubt, it runs) (`log.md`: `adversarial: <trigger or what it touches>` or
    `adversarial: none (b only, <why>)`);
    with one reviewer the main session triages (section 5, step 7).
@@ -223,7 +225,7 @@ On this route commits carry `Ship-Tier: 2`, and the task's last commit adds
 `Ship-Reviews: code-reviewer`. A condition found false before the real run, by a finding a test does
 not disprove, restarts the task at step 1 of this section's first list (Tier 3's own steps, not this
 route's), at Tier 3 efforts; earlier reviews do not count, and its last commit carries `Ship-Tier: 3`
-and `Ship-Reviews: code-reviewer, triage`. Found false after the real run: an owner item with the
+and the `Ship-Reviews:` that section 5, step 8 gives for Tier 3. Found false after the real run: an owner item with the
 undo.
 
 ## 3. Models and efforts
@@ -328,7 +330,8 @@ Then:
 
 1. Read the current stage or phase and the requirement sections the task touches.
 2. Tier (section 1). Read `<ledger folder>/trims-off.txt` (an A90 trim it names is off, section 7)
-   and `system-review.txt` (its last line over 14 days old: section 10 runs before any other task).
+   and `system-review.txt` (its last line over 14 days old and `origin/main` has commits past that sha: section 10 runs
+   before any other task; no file: section 10 creates it).
 3. Tier 1-3: spec in `.agent-runs/<date>-<slug>/spec.md` from the profile's spec template: goal,
    acceptance criteria, user tasks (visible changes), the requirement sections it rests on (point,
    don't copy), pages touched, the files each builder may edit (a limit, not a reading list), tier.
@@ -738,8 +741,12 @@ owner stops are read from the run ledger directly. Triggers:
     An accepted finding in a trimmed task, from the weekly system review (section 10) or anyone,
     goes into `escapes.csv` as an `escape_of` it when accepted (`fixed_by` pending), not when fixed.
     On the first one rated `severe`, the session appends `<date> <trim> <slug>` to
-    `<ledger folder>/trims-off.txt`; section 5 step 2 reads that file and the trim it names is off
-    from the next task on. Only a back-check, at a setup review, removes the line. A project adopts
+    `<ledger folder>/trims-off.txt` (`<trim>` one of `tier1-no-review`, `adversarial-none`,
+    `l3-skip`, `re-review-fixes-only`, `tools-tier1`); section 5 step 2 reads that file and the trim
+    it names is off from the next task on. Off means the rule before A90: Tier 1 gets
+    `code-reviewer-light` (+ `ux-reviewer`, `acceptance-tester` if visible); every Tier 3 gets the
+    adversarial pass and triage; level 3 always adds examples and source; re-reviews check the whole
+    change; blueprint tools are Tier 2. Only a back-check, at a setup review, removes the line. A project adopts
     `reviews.1 = []` and `reviews.3 = ["code-reviewer"]` in `ops/process-check.json` in a push
     holding no Tier 1 or Tier 3 task (the check judges a config change by the old and new config).
 - Doc commits since the last review and after adoption, on the profile's doc paths, by task
@@ -1045,20 +1052,22 @@ the main session checks the whole system from beginning to end, instead of revie
 change on its own:
 1. Full CHECKS, the full E2E suite when the profile names one, and the page crawler on every page.
 2. One `code-reviewer` at the profile's `code-reviewer` row. Range: from the sha on the last line
-   of `<ledger folder>/system-review.txt` (committed; the first run starts at the A90 adoption
-   commit) to `origin/main`, and in each submodule and nested repo between the ids those two parent
-   commits record (section 1's form). Its change: the Tier 1 tasks' commits (`Ship-Tier: 1` in the
-   range), with the full range for context. It is told to read the parts that changed together and look for what
+   of `<ledger folder>/system-review.txt` (committed; with no file, the session first writes `<date> <sha>`
+   there: the last `origin/main` commit whose `Ship-Reviews` names `code-reviewer-light`, else
+   `origin/main` 7 days back) to `origin/main`, and in each submodule and nested repo between the ids those two parent
+   commits record (section 1's form). Its change: the commits of Tier 0 and 1 tasks (`Ship-Tier: 0`
+   or `1`) and any commit with no `Ship-Task`, with the full range for context. The reviewer is also
+   asked, for each Tier 1 task in the range, whether section 1 puts it at Tier 2 or higher; a yes is
+   a `severe` finding and an escape (section 7). It is told to read the parts that changed together and look for what
    breaks between them: a caller and its callee out of step, a page and its data, a job and its
    schedule, a script and its install line. At most 12 findings, `severe` marked. Tier 2 and 3
    tasks' own reviews are not redone; it reads their code only where a Tier 0 or 1 change touches it.
 3. Pages changed by Tier 1 tasks since the last review: one `ux-reviewer` batch (and `trust-reviewer` for pages in
    trust territory) as section 5, step 6 sends them.
-4. `acceptance-tester` on the profile's core user tasks, when it names an acceptance file.
+4. `acceptance-tester` on the profile's core user tasks and the user tasks of each Tier 1 spec in
+   the range, when it names an acceptance file.
 5. Findings take section 5's triage, fixed as a normal task at the tier of the fix. A finding in a
    change that had no per-task review is logged as an escape of it (section 7's A90 line).
 Log: `.agent-runs/<date>-system-review/log.md` with the range, the gates' results and the counts;
 one agent-ledger row per reviewer (step 2: reviewer `system-review`, `tier` 1), one run-ledger row
-at tier 0; the run appends `<date> <origin/main sha>` to `system-review.txt`. The section 1 tier of
-each Tier 1 task in the range is also checked: one that belonged in Tier 2 or higher is a severe
-escape (section 7).
+at tier 0; the run appends `<date> <origin/main sha>` to `system-review.txt`.
