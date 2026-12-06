@@ -16,6 +16,7 @@ VM_NAME, VM_IP, ACT = E('VM_NAME', 'claude-vm'), E('VM_IP', ''), E('GUARD_ACT', 
 ALLOW = (E('ALLOW_DOMAINS') or '').split()
 RUN, STATE, LOGDIR = E('GUARD_RUN', '/run/selfhost-box'), E('GUARD_STATE', '/var/lib/selfhost-box'), E('GUARD_LOG', '/var/log/claude-vm-guard')
 TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.armed'
+EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall and rules every VM restart must keep (kept across guard restarts)
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
@@ -311,6 +312,13 @@ class Guard:
     def __init__(self):
         self.lock, self.st = threading.Lock(), new_state()
         self.st['tripped'] = os.path.exists(TRIPPED)
+        try:  # a box reboot or a guard restart keeps what the VM's wall and rules must be; reset removes it
+            with open(EXPECT) as f:
+                x = json.load(f)
+            if isinstance(x, dict) and set(x) == {'wall', 'rules'}:
+                self.st['expect'] = x
+        except (OSError, ValueError):
+            pass
 
     def feed(self, ev):
         now = ev.setdefault('now', time.time())
@@ -318,7 +326,16 @@ class Guard:
         ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
         ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
         with self.lock:
+            x0 = self.st['expect']
             acts = judge(self.st, ev)
+            if self.st['expect'] != x0:
+                try:
+                    os.makedirs(STATE, exist_ok=True)
+                    with open(EXPECT + '.new', 'w') as f:
+                        json.dump(self.st['expect'], f)
+                    os.replace(EXPECT + '.new', EXPECT)
+                except OSError as e:
+                    record({'time': now, 'error': f'cannot keep {EXPECT}: {e}'})
             act(acts, ev)
         if ev.get('t') != 'beat' or ev.get('seq', 0) % 30 == 1 or acts:
             record({k: v for k, v in ev.items() if k not in ('maint', 'drill', 'test')} | {'maint': ev['maint']})

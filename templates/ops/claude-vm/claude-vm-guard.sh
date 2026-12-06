@@ -51,6 +51,8 @@ case "$1" in
     load_vm_conf || fail "$VMWHY"
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
+    # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
+    rm -f "$STATE/claude-vm-guard.expect"
     # healthchecks notifies only on a change: the trips' check marked up again (an alert still queued waits)
     load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: reset" || true
     systemctl restart claude-vm-guard.service || fail "the guard did not restart (systemctl status claude-vm-guard)"

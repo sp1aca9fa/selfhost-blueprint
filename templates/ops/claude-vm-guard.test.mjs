@@ -347,3 +347,29 @@ print(json.dumps(fed))
   assert.match(rec, /"garbage":"\{\\"t\\": \\"tick\\"/);
   assert.match(rec, /"garbage":"\{\\"t\\": \\"dns\\"/);
 });
+
+test('G52 guard: the wall and rules a restart must keep survive a guard restart (a box reboot); a bad file is ignored', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-ex-'));
+  const py = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+out = []
+g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
+beat = lambda now, seq, **o: {'t': 'beat', 'now': now, 'seq': seq, 'boot': 'b1', 'start': 1, 'wall': 'w', 'rules': 30, **o}
+open(g.MAINT, 'w').close(); os.utime(g.MAINT, (1000, 1000))
+a = g.Guard(); a.feed(beat(1001, 1, rules=31)); os.remove(g.MAINT)
+print(json.dumps(json.load(open(g.EXPECT))))
+b = g.Guard(); b.feed(beat(5000, 1, boot='b2', rules=31)); print(json.dumps(out))
+c = g.Guard(); c.feed(beat(6000, 1, boot='b3', rules=29)); print(json.dumps(out))
+open(g.EXPECT, 'w').write('[1]'); d = g.Guard(); d.feed(beat(7000, 1, boot='b4', rules=5)); print(json.dumps(out))
+`;
+  const env = { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') };
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env });
+  assert.equal(p.status, 0, p.stderr);
+  const L = p.stdout.trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(L[0], { wall: 'w', rules: 31 }, 'set under maintenance and kept on disk');
+  assert.deepEqual(L[1], [], 'a guard started again holds the kept ones: the same rules pass');
+  assert.equal(L[2].length, 1);
+  assert.match(L[2][0], /^trip:the audit rules changed across a restart of the VM \(rules 31 -> 29\)/);
+  assert.equal(L[3].length, 1, 'a file not holding wall and rules is ignored: the first beat sets them');
+});

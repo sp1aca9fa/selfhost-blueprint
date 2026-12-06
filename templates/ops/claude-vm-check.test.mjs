@@ -1003,9 +1003,11 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   assert.deepEqual(urls(), ['https://hc.example/ping/x/fail'], 'a weak sign without VM_HC_URL: the box, never the trips\' check');
   fs.rmSync(f('log'), { force: true });
   w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"x"}\n');
+  w(r('var/lib/selfhost-box/claude-vm-guard.expect'), '{"wall":"w","rules":30}');
   a = g(['reset']);
   assert.equal(a.code, 0, a.out);
   assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.tripped')));
+  assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.expect')), 'the reset takes the VM as it is');
   assert.deepEqual(urls(), ['https://hc.example/ping/guard']);
   assert.ok(log().includes('systemctl restart claude-vm-guard.service'), log().join('\n'));
   // without GUARD_HC_URL the reset pings nothing (the VM's check is claude-vm-check's to mark up)

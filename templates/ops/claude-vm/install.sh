@@ -445,6 +445,7 @@ if [ "$HAVE_DOM" = 0 ]; then
   [ ! -x "$WALL" ] && [ "$DRY" = 0 ] || change "$WALL" unload
   # A new VM has no guard stream until its guest setup: the guard waits for its first line again (G52).
   [ ! -e "$STATE/claude-vm-guard.armed" ] || change rm -f "$STATE/claude-vm-guard.armed"
+  [ ! -e "$STATE/claude-vm-guard.expect" ] || change rm -f "$STATE/claude-vm-guard.expect"
   # The disk's I/O capped by libvirt's iotune (fix 1b item 21: the slice's io.weight does nothing under the
   # none or mq-deadline schedulers). A failed start is most often the hook refused (fix 1b item 18).
   if ! change virt-install --connect qemu:///system --import --name "$VM_NAME" --memory "$VM_RAM_MB" --vcpus "$VM_VCPUS" --cpu host-passthrough \
