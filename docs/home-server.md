@@ -293,7 +293,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   changes the audit rules reboots the VM to load them. `GUARD_HC_URL` (a healthchecks check of its own, recommended) gets the trips,
   so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
   `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
-  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only). Verify drills each tripwire
+  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only). A fault of the guard itself (a line it
+  cannot read) trips too, so its reason may name the guard rather than the VM. Verify drills each tripwire
   (recorded, not acted on), then trips it for real once: the VM stops, its start is refused, the
   reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
   The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
