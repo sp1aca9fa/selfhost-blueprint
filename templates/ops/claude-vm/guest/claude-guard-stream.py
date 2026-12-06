@@ -78,15 +78,37 @@ def proc(pid):
         return None
 
 
-MAIN = {}  # unit -> its MainPID, read again only when a chain's top is another pid
+HZ = os.sysconf('SC_CLK_TCK')
+MAIN = {}  # unit -> (its MainPID, the boot clock just before systemctl gave it)
+
+
+def born(pid):
+    """When the process started, in s on the boot clock (/proc/<pid>/stat field 22, in clock ticks since boot);
+    None when it cannot be read."""
+    try:
+        with open(f'{PROC}/{pid}/stat') as f:
+            t = f.read().rsplit(')', 1)[1].split()[19]
+        return int(t) / HZ if t.isdigit() else None
+    except (OSError, IndexError):
+        return None
 
 
 def main_pid(unit, pid):
-    if MAIN.get(unit) != pid:
-        m = run(time.monotonic() + 6, 'systemctl', 'show', '-p', 'MainPID', '--value', unit)
-        m = '' if m in (None, 'error') else m.strip()
-        MAIN[unit] = int(m) if m.isdigit() else None
-    return MAIN[unit]
+    """The unit's MainPID for a chain's top process (G52 fix 2 item 3a). A cached answer serves only a process
+    that already ran when it was asked (its start, 2 ticks of rounding aside, before the ask): the main then,
+    for as long as it lives; another (an orphan left in the unit), for 1 s, after which it is asked again. So
+    a flood of an orphan's events asks systemctl once a second, not once an event, and a main started after the
+    answer (the unit restarted, its old main gone) is always asked about afresh. An ask that fails is not kept."""
+    c, b = MAIN.get(unit), born(pid)
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    if c and b is not None and b + 2 / HZ < c[1] and (pid == c[0] or now - c[1] < 1):
+        return c[0]
+    m = run(time.monotonic() + 6, 'systemctl', 'show', '-p', 'MainPID', '--value', unit)
+    if m in (None, 'error'):
+        return None
+    m = m.strip()
+    MAIN[unit] = (int(m) if m.isdigit() else None, now)
+    return MAIN[unit][0]
 
 
 def chain(pid, ppid=None):

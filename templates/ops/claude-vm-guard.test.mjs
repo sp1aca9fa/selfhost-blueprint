@@ -16,13 +16,13 @@ const hex = (s) => Buffer.from(s).toString('hex').toUpperCase();
 beforeEach(() => { T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'claude-vm-guard-'))); });
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 
-// pid: [ppid, exe, uid, cgroup, environ]
+// pid: [ppid, exe, uid, cgroup, environ, start in clock ticks since boot (1: long before the test)]
 function procTree(tree) {
   w(join(T, 'proc/sys/kernel/random/boot_id'), 'b00t-1d\n');
-  for (const [pid, [ppid, exe, uid, cg, env]] of Object.entries(tree)) {
+  for (const [pid, [ppid, exe, uid, cg, env, born = 1]] of Object.entries(tree)) {
     if (env !== undefined) w(join(T, 'proc', pid, 'environ'), env);
     const d = join(T, 'proc', pid);
-    w(join(d, 'stat'), `${pid} (a (b) c) S ${ppid} 1 1 0\n`); // a comm with ") " in it
+    w(join(d, 'stat'), `${pid} (a (b) c) S ${ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${born} 0 0\n`); // a comm with ") " in it
     if (exe) fs.symlinkSync(exe, join(d, 'exe'));
     w(join(d, 'status'), `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
     w(join(d, 'cgroup'), `0::${cg}\n`);
@@ -93,7 +93,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   assert.equal(lost.why, 'the audit socket closed');
 });
 
-test('G52 stream: the top process carries its unit\'s MainPID (read again only for another pid); a process gone is followed by the parent the record names', () => {
+test('G52 stream: the top process carries its unit\'s MainPID (asked once for the main and an orphan within the second); a process gone is followed by the parent the record names', () => {
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
     600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
@@ -105,9 +105,47 @@ test('G52 stream: the top process carries its unit\'s MainPID (read again only f
     { systemctl: `echo "$*" >>${join(T, 'systemctl.log')}; echo 600` });
   const e = lines.filter((l) => l.t === 'event');
   assert.deepEqual(e.map((x) => x.chain[0].main), [600, 600, 600, undefined]);
-  assert.equal(fs.readFileSync(join(T, 'systemctl.log'), 'utf8'), 'show -p MainPID --value claude-rc@saku.service\n'.repeat(2), 'cached for 600, read again for 650');
+  assert.equal(fs.readFileSync(join(T, 'systemctl.log'), 'utf8'), 'show -p MainPID --value claude-rc@saku.service\n', 'asked for 600, kept for 600 and the orphan 650');
   assert.deepEqual(e[3].chain.map((p) => [p.pid, !!p.gone, p.unit]), [[9, true, undefined], [8, false, '0::/user.slice/user-1000.slice/session-3.scope'], [1, false, 'init.scope']]);
   assert.equal(e[3].ppid, 8);
+});
+
+// fix 2 item 3a: an orphan's flood of events asks systemctl once a second, not once an event (each ask held the
+// reader up, so auditd's queue could fill and drop events); a main started after the answer is asked afresh
+test('G52 stream: 1000 events of an orphan left in a unit whose main lives ask systemctl for its MainPID about once a second', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    650: [1, '/usr/bin/python3', 1001, '/system.slice/claude-rc@saku.service'],
+  });
+  let input = '';
+  for (let n = 1; n <= 1000; n++) input += `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=101 success=no ppid=1 pid=650 auid=4294967295 uid=1001 exe="/usr/bin/python3" key="g52-mem"\ntype=EOE msg=audit(1765000000.1:${n}): \n`;
+  const t0 = Date.now();
+  const { lines } = stream(input, { systemctl: `echo "$*" >>${join(T, 'systemctl.log')}; echo 600` });
+  const took = Date.now() - t0;
+  const e = lines.filter((l) => l.t === 'event');
+  assert.equal(e.length, 1000);
+  assert.ok(e.every((x) => x.chain[0].main === 600));
+  const asks = fs.readFileSync(join(T, 'systemctl.log'), 'utf8').split('\n').filter(Boolean).length;
+  assert.ok(asks >= 1 && asks <= 1 + Math.floor(took / 1000), `${asks} asks in ${took} ms (one an event before)`);
+});
+
+test('G52 stream: a main started after the cached answer (its unit restarted) is asked about afresh, at once; a failed ask is not kept', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    // the restarted main: started after the stream asked (a start far past the boot clock now)
+    700: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', undefined, 1e15],
+    800: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-tmux@saku.service'],
+  });
+  const sc = (n, pid) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=${pid} auid=4294967295 uid=1001 exe="/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:${n}): `;
+  const log = join(T, 'systemctl.log');
+  // asks answer 600, then 700; the tmux unit's first ask fails, its second answers 800
+  const fake = `echo "$*" >>${log}; n=$(grep -c . ${log}); case $n in 1) echo 600 ;; 2) echo 700 ;; 3|4) exit 1 ;; *) echo 800 ;; esac`;
+  const { lines } = stream([sc(1, 600), sc(2, 700), sc(3, 800), sc(4, 800), sc(5, 800), ''].join('\n'), { systemctl: fake });
+  const e = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(e.map((x) => x.chain[0].main), [600, 700, null, 800, 800]);
+  assert.equal(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length, 5, 'two asks failed (run tries twice), then kept for 800');
 });
 
 // fix 2 item 6: the two address variables a managed setting does not pin (the sign-in's API and Remote
