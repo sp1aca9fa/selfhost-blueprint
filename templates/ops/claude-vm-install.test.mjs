@@ -16,7 +16,7 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock sha256sum readlink dirname grep cp awk stat cmp install ln ' +
-  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch').split(' ');
+  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch tee').split(' ');
 const IMG = 'noble-server-cloudimg-amd64.img';
 const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
@@ -123,7 +123,11 @@ case "$c" in
   *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] ;;
   *"/usr/local/lib/claude-vm/guest-setup.sh --stamp "*)
     [ ! -f "$FAKE/gs-fail" ] || { echo "guest-setup: FAIL: bwrap still cannot make a user namespace as claude"; exit 1; }
+    [ ! -f "$FAKE/gs-locked" ] || echo "guest-setup: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
     echo "\${c##* }" >"$FAKE/setup-sha"; echo "deploy key for kanri: ssh-ed25519 AAAAtest  add at https://github.com/o/kanri/settings/keys/new"; echo "guest-setup: OK" ;;
+  *"cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot-id" 2>/dev/null || echo b0 ;;
+  *"sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || echo b1 >"$FAKE/boot-id"; [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot" ;;
+  *"systemctl is-active --quiet claude-guard-stream.service") true ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....\\nstatus: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
@@ -384,6 +388,34 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   fs.writeFileSync(conf, `${read(conf)}SANDBOX_ALLOW_GITHUB=yes\n`);
   assert.equal(tail(install().out), 'claude-vm-install: stage 1 done, run verify');
   assert.match(read(join(guestTar(), 'setup.env')), /^SANDBOX_ALLOW_GITHUB=yes$/m);
+});
+
+test('G52: audit rules changed while locked: install reboots the VM under the guard mark and waits for its stream', () => {
+  install();
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
+  w(f('gs-locked'));
+  w(f('maint-at-reboot'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify');
+  assert.ok(log().some((l) => /sudo systemctl reboot$/.test(l)));
+  assert.match(read(f('maint-at-reboot')), /claude-vm-guard\.maint/, 'the mark stood at the reboot');
+  assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-guard.maint')), 'and is gone after');
+  // the VM never comes back with a new boot: install fails, the mark goes with the exit
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=3$/m, 'RC_CAPACITY=2'));
+  w(f('no-reboot'));
+  const b = install();
+  assert.equal(b.code, 1);
+  assert.match(b.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules\n$/);
+  assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-guard.maint')));
+  // unlocked rules (no such line): no reboot
+  fs.rmSync(f('gs-locked'));
+  fs.rmSync(f('no-reboot'));
+  fs.rmSync(f('log'));
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=4'));
+  assert.equal(tail(install().out), 'claude-vm-install: stage 1 done, run verify');
+  assert.ok(!log().some((l) => /systemctl reboot/.test(l)));
 });
 
 test('a failed guest setup stops install and keeps the old stamp, so the next install runs it again; a stopped VM is refused', () => {

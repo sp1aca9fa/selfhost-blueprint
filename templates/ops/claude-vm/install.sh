@@ -546,7 +546,23 @@ else
     gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
       { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
       fail "cannot copy the guest files to $GDIR in $VM_NAME"
-    "${SSHVM[@]}" "$GRUN" </dev/null || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+    "${SSHVM[@]}" "$GRUN" </dev/null | tee "$W/gout" || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+    # G52: audit rules changed while the loaded ones were locked take effect only at a boot. The VM reboots
+    # now, under the mark, so the guard takes the new rule count as the one every later restart must keep
+    # (else the next reboot, the daily one included, would trip it).
+    if grep -qF "take effect at the VM's next boot" "$W/gout"; then
+      bid() { "${SSHVM[@]}" cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null; }
+      b0="$(bid)" || b0=""
+      "${SSHVM[@]}" "sudo systemctl reboot" </dev/null >/dev/null 2>&1 || true
+      ok=0
+      for _ in {1..60}; do
+        sleep 5
+        b1="$(bid)" || b1=""
+        if [ -n "$b1" ] && [ "$b1" != "$b0" ] && "${SSHVM[@]}" "systemctl is-active --quiet claude-guard-stream.service" </dev/null 2>/dev/null; then ok=1; break; fi
+      done
+      [ "$ok" = 1 ] || fail "$VM_NAME did not come back with its guard stream within 5 min of the reboot for its new audit rules"
+      sleep 10 # some beats of the new boot reach the guard while the mark stands
+    fi
     rm -f "$RUN/claude-vm-guard.maint"
   fi
 fi

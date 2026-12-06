@@ -227,7 +227,7 @@ put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
 put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
 if [ "$CHANGED" = 1 ]; then
   if auditctl -s | grep -qx 'enabled 2'; then
-    echo "$NAME: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot"
+    echo "$NAME: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
   else
     augenrules --load >/dev/null || fail "augenrules could not load the audit rules"
     # auditd's unit refuses a manual stop or restart; a HUP re-reads its config and starts the socket plugin
