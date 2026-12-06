@@ -10,14 +10,17 @@
 # set one without privilege, so the id alone proves nothing). The chain's top process under pid 1 carries its
 # unit's MainPID ('main'): an orphan left in the unit is not the unit's own process. A stop says
 # whether the VM is shutting down ('bye'), so the box tells a reboot from a stream stopped by hand.
-# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD and GUARD_BEAT.
-import hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
+# An event or trail line the box did not read (its guard restarting) is kept, 500 at most, and sent first once
+# a write goes through again, with a new sequence number and 'late' (G52 fix 1 item 7); a beat is not kept.
+# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD, GUARD_BEAT and GUARD_QUEUE.
+import collections, hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
 PORT = os.environ.get('GUARD_PORT', '/dev/virtio-ports/org.selfhost.guard.0')
 AUDIT = os.environ.get('GUARD_AUDIT', '/var/run/audispd_events')
 PROC = os.environ.get('GUARD_PROC', '/proc')
 BEAT = float(os.environ.get('GUARD_BEAT', '2'))
 PASSWD = os.environ.get('GUARD_PASSWD', '/etc/passwd')
+QUEUE = int(os.environ.get('GUARD_QUEUE', '500'))
 REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
 FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
 HEXF = {'exe', 'comm', 'name', 'key', 'cwd'}
@@ -104,26 +107,44 @@ def chain(pid, ppid=None):
 
 class Out:
     def __init__(self):
-        self.lock, self.fd, self.seq, self.lost = threading.Lock(), None, 0, 0
+        self.lock, self.fd, self.seq, self.lost, self.queue = threading.Lock(), None, 0, 0, collections.deque()
+
+    def write(self, obj):
+        """One line with the next sequence number; False when it did not go through (the seq stays used, so a
+        reader that missed it sees the gap)."""
+        self.seq += 1
+        obj['seq'] = self.seq
+        b = (json.dumps(obj, separators=(',', ':')) + '\n').encode()
+        try:
+            if self.fd is None:
+                self.fd = os.open(PORT, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
+            end = time.monotonic() + 2
+            while b:
+                if not select.select([], [self.fd], [], max(0, end - time.monotonic()))[1]:
+                    raise TimeoutError
+                b = b[os.write(self.fd, b):]
+            return True
+        except (OSError, TimeoutError):
+            if self.fd is not None:
+                os.close(self.fd)
+            self.fd = None
+            return False
 
     def send(self, obj):
         with self.lock:
-            self.seq += 1
-            obj['seq'] = self.seq
-            b = (json.dumps(obj, separators=(',', ':')) + '\n').encode()
-            try:
-                if self.fd is None:
-                    self.fd = os.open(PORT, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
-                end = time.monotonic() + 2
-                while b:
-                    if not select.select([], [self.fd], [], max(0, end - time.monotonic()))[1]:
-                        raise TimeoutError
-                    b = b[os.write(self.fd, b):]
-            except (OSError, TimeoutError):  # the box not reading: the line is lost, the next seq shows the gap
+            # fix 1 item 7: the kept lines first, oldest first; while one still fails, this one is not tried
+            while self.queue and self.write(self.queue[0]):
+                self.queue.popleft()
+            if not self.queue and self.write(obj):
+                return
+            if obj.get('t') in ('event', 'audit'):  # kept for the next write that goes through
+                obj['late'] = True
+                if len(self.queue) >= QUEUE:  # full: the oldest is lost, counted (a weak alert at the box)
+                    self.queue.popleft()
+                    self.lost += 1
+                self.queue.append(obj)
+            else:  # the box not reading: the line is lost, the next seq shows the gap
                 self.lost += 1
-                if self.fd is not None:
-                    os.close(self.fd)
-                self.fd = None
 
 
 def user(uid):

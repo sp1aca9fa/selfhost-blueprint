@@ -247,7 +247,7 @@ case "$cmd" in
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
     down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
-    MADE="" STARTED=0
+    MADE="" STARTED=0 GSTOP=0
     vclean() {
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
       [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
@@ -256,6 +256,8 @@ case "$cmd" in
       # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
       vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
       rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
+      # fix 1 item 7: a verify stopped while its drill had the guard down starts it again, or stops the VM
+      [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service >/dev/null 2>&1 || down "the guard did not start again"
       kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
       rm -f "$GMAINT" "$GDRILL" "$GTEST"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
@@ -521,6 +523,26 @@ PY
       gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
       gdrill "a guard file written" trip "" "/usr/bin/touch /etc/claude-vm/guard-drill"
       vm "sudo rm -f /etc/claude-vm/guard-drill" >/dev/null 2>&1 || true
+      # fix 1 item 7: a line made while the guard is down (as an install's restart has it) reaches it once it is
+      # back: the VM's stream keeps it. The guard stopped under the maint mark, a sign-in read as a drill, the
+      # guard started; its record must show the drill's trip.
+      if [ "${#FAILED[@]}" = 0 ]; then
+        x=1 why="the guard did not stop" n0="$(gcount '"drill":\["trip"')"
+        GSTOP=1
+        if systemctl stop claude-vm-guard.service; then
+          touch "$GDRILL"
+          gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
+          why="the guard did not start again"
+          if systemctl start claude-vm-guard.service; then
+            GSTOP=0 why="no drill trip in $GREC within 30 s of the guard's start (a line made while it was down is lost)"
+            for _ in {1..30}; do sleep 1; n="$(gcount '"drill":\["trip"')"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+          fi
+          rm -f "$GDRILL"
+        fi
+        [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service || down "the guard did not start again"
+        GSTOP=0
+        check "guard drill: a sign-in read while the guard was down -> trip once it is back" "$x" "$why"
+      fi
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       x=1 why="still running 20 s after the read" n0="$(gtrips test)" t0="$(date +%s)"

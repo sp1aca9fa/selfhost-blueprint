@@ -47,6 +47,9 @@ case "$1" in
   disable) grep -vx "$3" "$FAKE/enabled" >"$FAKE/enabled.new" || true; mv "$FAKE/enabled.new" "$FAKE/enabled"
     grep -vx "$3" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null || true; mv "$FAKE/active.new" "$FAKE/active" ;;
   # as libvirtd: its restart runs the hook's "reconnect begin" for a running guest ($FAKE/restart-no-hook: not)
+  # the guard stopped by verify's drill (fix 1 item 7): $FAKE/guard-down while it is
+  stop) [ "$2" != claude-vm-guard.service ] || : >"$FAKE/guard-down" ;;
+  start) [ "$2" != claude-vm-guard.service ] || { [ ! -f "$FAKE/guard-no-start" ] && rm -f "$FAKE/guard-down"; } ;;
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
     "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
 esac`,
@@ -1215,7 +1218,9 @@ case "$c" in
     g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
     # a refused memory read is a weak alert (fix 1 item 13), the rest trips
     k='"trip"'; case "$c" in *ptrace*) k='"alert","mem"' ;; esac
-    if [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"',"x"]}' >>"$g/record.jsonl"
+    # a line made while the guard is down ($FAKE/guard-down): $FAKE/late-lost loses it
+    if [ -e "$FAKE/guard-down" ] && [ -f "$FAKE/late-lost" ]; then :
+    elif [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"',"x"]}' >>"$g/record.jsonl"
     elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
       echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
       printf '{"time": 1, "why": "the test trip: x", "rebuild": %s}\\n' "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
@@ -1297,13 +1302,14 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (45 of 45)');
+  assert.equal(tail(a.out), 'verify: PASS (46 of 46)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
     "units: no token in a claude process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
     "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
+    'guard drill: a sign-in read while the guard was down -> trip once it is back',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
@@ -1342,6 +1348,9 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8}  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
+    // fix 1 item 7: the guard stopped, a sign-in read, the guard started
+    /^systemctl stop claude-vm-guard\.service$/, /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat /,
+    /^systemctl start claude-vm-guard\.service$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat /, /^virsh .*start claude-vm$/,
     /^systemctl restart claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
   let last = -1;
@@ -1497,6 +1506,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
   // [arrange, first failure]
   const cases = [
     [() => w(f('drill-miss')), 'guard drill: a sign-in read -> trip'],
+    [() => w(f('late-lost')), 'guard drill: a sign-in read while the guard was down -> trip once it is back'],
     [() => w(f('test-miss')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('test-not-own')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('nr-restarts')), 'guard: needrestart keeps the stream and auditd'],
@@ -1513,6 +1523,18 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     if (first instanceof RegExp) assert.match(got, first, a.out); else assert.equal(got, first, a.out);
     assert.ok(!fs.existsSync(PASSF()));
     for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
+    assert.ok(!fs.existsSync(f('guard-down')), `the guard started again: ${first}`);
+  }
+  // fix 1 item 7: a guard that does not start again after its drill: the VM is stopped (fail closed)
+  fresh();
+  verifyReady();
+  w(f('guard-no-start'));
+  {
+    const a = cli(['verify'], root);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /^verify: claude-vm stopped: the guard did not start again$/m);
+    assert.match(a.out, /^verify: FAIL guard drill: a sign-in read while the guard was down -> trip once it is back$/m);
+    assert.ok(log().some((l) => /^virsh .*destroy claude-vm$/.test(l)));
   }
   // a start that is not refused while the trip stands
   fresh();

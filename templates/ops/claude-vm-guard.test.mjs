@@ -167,6 +167,35 @@ test('G52 stream: an event names its login user; SIGTERM sends a bye saying whet
   assert.deepEqual([ls[3].stopping, ls[3].state], [true, 'stopping']);
 });
 
+// fix 1 item 7: a line the box did not read (its guard restarting) is kept and sent once a write goes through,
+// with the next sequence number and 'late'; beats are not kept; a full queue loses its oldest, counted
+test('G52 stream: an event the box could not take arrives once it can, in sequence; a full queue loses its oldest, counted', async () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'later/port'); // not there yet: no write goes through, as while the box reads none
+  const { spawn } = await import('node:child_process');
+  const p = spawn('python3', ['-I', STREAM], {
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '0.2', GUARD_QUEUE: '3' },
+  });
+  const sys = (n) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes pid=77 auid=4294967295 uid=1001 exe="/usr/bin/cat" key="g52-cred"\n`
+    + `type=EOE msg=audit(1765000000.1:${n}): \n`;
+  p.stdin.write(sys(1) + sys(2) + sys(3) + sys(4) + 'type=CONFIG_CHANGE msg=audit(1765000001.0:5): auid=4294967295 op=add_rule key="x" res=1\n');
+  await new Promise((r) => setTimeout(r, 1500));
+  w(port);
+  const lines = () => fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  for (let i = 0; i < 100 && !lines().some((l) => l.t === 'beat'); i++) await new Promise((r) => setTimeout(r, 50));
+  p.kill('SIGTERM');
+  await new Promise((r) => p.on('exit', r));
+  const ls = lines();
+  // events 1 and 2 lost to the full queue (3 kept: events 3, 4 and the trail record), then the beats again
+  assert.deepEqual(ls.slice(0, 4).map((l) => [l.t, l.serial ?? null, l.late ?? false]), [['event', '3', true], ['event', '4', true], ['audit', null, true], ['beat', null, false]]);
+  assert.deepEqual(ls.map((l) => l.seq), ls.map((_, i) => ls[0].seq + i), 'no gap from the first line the box reads');
+  assert.ok(ls[3].lost >= 2 + 1, `the first beat and the two events lost: ${ls[3].lost}`);
+});
+
 // --- the box's guard: judge() through `replay`, one event per line, its actions out ---
 const GUARD = join(HERE, 'claude-vm/claude-vm-guard.py');
 const VMIP = '192.168.123.10';

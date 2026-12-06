@@ -308,7 +308,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   cannot read) trips too, so its reason may name the guard rather than the VM; a guard stuck
   for a minute is killed and restarted by systemd's watchdog, and installing again restarts it when its
   code or unit changed. Verify drills each tripwire
-  (recorded, not acted on), then trips it for real once: the VM stops, its start is refused, the
+  (recorded, not acted on), stops the guard for a moment to check that a sign-in read made meanwhile
+  still reaches it once it is back (the VM keeps up to 500 such lines), then trips it for real once: the VM stops, its start is refused, the
   reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
   The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
   In the VM, kernel modules and kexec are switched off once boot is done (a new module needs a
