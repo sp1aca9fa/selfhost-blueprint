@@ -315,7 +315,18 @@ def pull_plug(why, now):
         os.replace(TRIPPED + '.new', TRIPPED)
     except OSError as e:
         kept = f' (the trip could not be kept, {e}: the VM could be started again)'
-    return _destroy() + kept
+    done = _destroy()
+    if not kept:  # to disk only after the destroy (a sick disk's fsync never delays it): a power cut keeps the trip
+        try:
+            for path, flags in ((TRIPPED, os.O_RDONLY), (STATE, os.O_RDONLY | os.O_DIRECTORY)):
+                fd = os.open(path, flags)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+    return done + kept
 
 
 def _destroy():

@@ -353,6 +353,25 @@ test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs
   assert.doesNotMatch(x, /["']|sh -c/);
 });
 
+test('G52 guard pull_plug: the trip file goes to disk (fsync, file then folder) only after the destroy', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-fs-'));
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+seen, real = [], g.os.fsync
+g._destroy = lambda: seen.append('destroy') or 'stopped'
+def fs(fd):
+    seen.append('fsync ' + ('dir' if g.os.path.isdir(g.os.readlink(f'/proc/self/fd/{fd}')) else g.os.path.basename(g.os.readlink(f'/proc/self/fd/{fd}'))))
+    real(fd)
+g.os.fsync = fs
+print(json.dumps([g.pull_plug('why', 1), seen]))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_STATE: join(T, 'st') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['stopped', ['destroy', 'fsync claude-vm-guard.tripped', 'fsync dir']]);
+  assert.match(fs.readFileSync(join(T, 'st/claude-vm-guard.tripped'), 'utf8'), /"why": "why"/);
+});
+
 test('G52 guard watchdog: each tick that went through the judge tells systemd it lives; a stuck tick stops it, so systemd restarts the guard', () => {
   assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^WatchdogSec=60$/m);
   // systemd takes the pings only from the unit's main pid (NotifyAccess=main): run must exec python, never fork it
