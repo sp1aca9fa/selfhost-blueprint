@@ -1,0 +1,3 @@
+# G52 part 2: no process may attach to another (ptrace, /proc/<pid>/mem), not even root; it cannot be
+# lowered without a reboot. guest-setup installs this as /etc/sysctl.d/60-claude-guard.conf.
+kernel.yama.ptrace_scope = 3

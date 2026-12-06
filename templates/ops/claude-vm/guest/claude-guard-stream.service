@@ -1,0 +1,13 @@
+# G52 part 2: Claude VM's watch, streamed to the box over the virtio-serial port org.selfhost.guard.0
+# (no network). Never restarted: the box stops the VM when the stream goes silent, so a stop is never quiet.
+[Unit]
+Description=Claude VM guard stream to the box (G52)
+After=auditd.service
+Requires=auditd.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/claude-guard-stream
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

@@ -70,7 +70,7 @@ cp "$FAKE/www/\${1##*/}" "$o" 2>/dev/null || exit 22`,
   'virt-install': `[ "$1" != --osinfo ] || { cat "$FAKE/osinfo" 2>/dev/null || echo "ubuntu24.04, ubuntunoble"; exit 0; }
 echo "virt-install $*" >>"$FAKE/log"
 [ ! -f "$FAKE/vi-fail" ] || { echo "ERROR    internal error: Hook script execution failed: exit status 126" >&2; exit 1; }
-while [ $# -gt 0 ]; do case "$1" in --name) n="$2" ;; --memory) m="$2" ;; --vcpus) c="$2" ;; --disk) d+=("$2") ;; --network) net="$2" ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in --name) n="$2" ;; --memory) m="$2" ;; --vcpus) c="$2" ;; --disk) d+=("$2") ;; --network) net="$2" ;; --channel) ch+=("$2") ;; esac; shift; done
 D="$FAKE/dom/$n"; mkdir -p "$D"
 printf 'Name:           %s\\nCPU(s):         %s\\nMax memory:     %s KiB\\n' "$n" "$c" $((m * 1024)) >"$D/info"
 echo disable >"$D/autostart"
@@ -78,17 +78,19 @@ echo disable >"$D/autostart"
 for x in "\${d[@]}"; do p="\${x#path=}"; p="\${p%%,*}"; case "$x" in *device=cdrom*) echo "file cdrom sda $p" ;; *) echo "file disk vda $p" ;; esac >>"$D/blk"; done
 for x in "\${d[@]}"; do case "$x" in *iotune.*) b="\${x#*iotune.total_bytes_sec=}"; i="\${x#*iotune.total_iops_sec=}"; printf 'total_bytes_sec: %s\\nread_bytes_sec : 0\\ntotal_iops_sec : %s\\n' "\${b%%,*}" "\${i%%,*}" >"$D/iotune" ;; esac; done
 IFS=, read -r a b mac <<<"$net"; echo "vnet0 network \${a#network=} \${b#model=} \${mac#mac=}" >"$D/ifl"
+: >"$D/chan"; for x in "\${ch[@]}"; do x="\${x#*target.type=}"; echo "\${x%%,*} \${x#*target.name=}" >>"$D/chan"; done
 [ -f "$FAKE/no-hook" ] || "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" "$n" prepare begin - </dev/null || { rm -r "$D"; exit 1; }
 echo running >"$D/state"`,
   virsh: `while [ "\${1:-}" = -c ] || [ "\${1:-}" = -r ]; do [ "$1" = -r ] && shift || shift 2; done
 D="$FAKE/dom/\${2:-}" N="$FAKE/net/\${2:-}"
-case "$1" in list | dom* | net-info | net-dumpxml) ;; blkdeviotune) [ $# = 4 ] || echo "virsh $*" >>"$FAKE/log" ;; *) echo "virsh $*" >>"$FAKE/log" ;; esac
+case "$1" in list | dom* | dumpxml | net-info | net-dumpxml) ;; blkdeviotune) [ $# = 4 ] || echo "virsh $*" >>"$FAKE/log" ;; *) echo "virsh $*" >>"$FAKE/log" ;; esac
 case "$1" in
   list) ls "$FAKE/dom" 2>/dev/null; echo ;;
   dominfo) [ -d "$D" ] && cat "$D/info" && printf 'Autostart:      %s\\n' "$(cat "$D/autostart")" ;;
   domblklist) [ -d "$D" ] && printf ' Type   Device   Target   Source\\n----\\n' && cat "$D/blk" ;;
   domiflist) [ -d "$D" ] && printf ' Interface   Type   Source   Model   MAC\\n----\\n' && cat "$D/ifl" ;;
   domstate) [ -d "$D" ] && cat "$D/state" ;;
+  dumpxml) [ -d "$D" ] && { echo "<domain>"; while read -r t n; do echo "  <channel type='unix'><target type='$t' name='$n'/></channel>"; done <"$D/chan"; echo "</domain>"; } ;;
   autostart) echo enable >"$D/autostart" ;;
   change-media) sed -i "s#^file cdrom $3 .*#file cdrom $3 -#" "$D/blk" ;;
   shutdown | destroy) [ -f "$FAKE/no-shutdown" ] || echo "shut off" >"$D/state" ;;
@@ -231,7 +233,7 @@ test('a dry run on a fresh box changes nothing under the root and says what it w
     /would run: systemctl restart libvirtd/, /would run: cp -p \S+libvirt-guests \S+libvirt-guests\.orig/, /would run: virsh -c qemu:\/\/\/system net-define /,
     /would run: ssh-keygen -q -t ed25519 -N {2}-C claude-vm -f \S+home\/owner\/\.ssh\/claude-vm\n/, /would run: curl .* https:\/\/cloud-images\.ubuntu\.com\/noble\/current\/SHA256SUMS\.gpg/,
     /would run: gpgv --keyring \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg/, /would run: qemu-img resize \S+disk\.qcow2\.part 40G/,
-    /would run: virt-install --connect qemu:\/\/\/system --import --name claude-vm --memory 6144 --vcpus 3 --cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04 --graphics none --noautoconsole/,
+    /would run: virt-install --connect qemu:\/\/\/system --import --name claude-vm --memory 6144 --vcpus 3 --cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --channel unix,target\.type=virtio,target\.name=org\.selfhost\.guard\.0 --os-variant ubuntu24\.04 --graphics none --noautoconsole/,
     // fix 1b item 18: the wall script may run from libvirtd's AppArmor profile
     /would run: install -D -m 644 \S+ \S+\/etc\/apparmor\.d\/local\/usr\.sbin\.libvirtd\nwould run: apparmor_parser -r \S+\/etc\/apparmor\.d\/usr\.sbin\.libvirtd\n/,
     /would run: virsh -c qemu:\/\/\/system autostart claude-vm/, /would run: ssh .*vmadmin@192\.168\.123\.10 cloud-init status --wait/, /would run: rm -f \S+seed\.iso/]) {
@@ -279,7 +281,7 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
     /^ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64}$/];
   let last = -1;
   for (const re of steps) { const i = at(re); assert.ok(i > last, `${re} out of order`); last = i; }
-  assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --os-variant ubuntu24\.04/);
+  assert.match(L[at(/^virt-install /)], /--cpu host-passthrough --disk path=\S+\/disk\.qcow2,bus=virtio,cache=none,io=native,iotune\.total_bytes_sec=157286400,iotune\.total_iops_sec=3000 --disk path=\S+\/seed\.iso,device=cdrom --network network=claude-vm,model=virtio,mac=52:54:00:c1:a7:10 --channel unix,target\.type=virtio,target\.name=org\.selfhost\.guard\.0 --os-variant ubuntu24\.04/);
   // the hook loaded the wall as the VM started (the table was unloaded just before)
   assert.ok(L.lastIndexOf('nft -f -') > at(/^virt-install /));
   assert.equal(read(r(`${ST}/claude-vm-wan4`)), '203.0.113.7\n');
@@ -447,7 +449,7 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   assert.equal(y.disable_root, true);
   assert.equal(y.ssh_pwauth, false);
   assert.equal(y.ssh_keys.ed25519_private.trimEnd(), priv);
-  assert.deepEqual(y.packages, ['git', 'bubblewrap', 'socat', 'ripgrep', 'python3', 'tmux', 'unattended-upgrades', 'nftables']);
+  assert.deepEqual(y.packages, ['git', 'bubblewrap', 'socat', 'ripgrep', 'python3', 'tmux', 'unattended-upgrades', 'nftables', 'auditd']);
   const wf = Object.fromEntries(y.write_files.map((x) => [x.path, x.content]));
   assert.equal(wf['/etc/claude-vm/guest-wall.nft'].trimEnd(), read(join(VM, 'guest/guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.123.1').trimEnd());
   assert.equal(wf['/etc/systemd/system/claude-guest-wall.service'].trimEnd(), read(join(VM, 'guest/claude-guest-wall.service')).trimEnd());
@@ -626,6 +628,12 @@ test('refuses another libvirt domain, a claude-vm unlike the conf (prints the di
   a = install();
   assert.match(a.out, /- vcpus 3\n\+ vcpus 4\n$/);
   w(dom('claude-vm/info'), read(dom('claude-vm/info')).replace('CPU(s):         4', 'CPU(s):         3'));
+  const chan = read(dom('claude-vm/chan'));
+  w(dom('claude-vm/chan'), ''); // G52: a VM without the guard's private line
+  a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /- channel virtio org\.selfhost\.guard\.0\n$/);
+  w(dom('claude-vm/chan'), chan);
   assert.equal(install().code, 0);
   const xml = read(f('net/claude-vm/xml'));
   for (const bad of [xml.replace("    <dnsmasq:option value='address=/#/'/>\n", ''), xml.replace('<dhcp>', "<dhcp><range start='192.168.123.100' end='192.168.123.200'/>"),

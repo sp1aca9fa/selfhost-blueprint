@@ -30,7 +30,7 @@ ssh_keys:
     @HOSTKEY_PRIV@
   ed25519_public: @HOSTKEY_PUB@
 package_update: true
-packages: [git, bubblewrap, socat, ripgrep, python3, tmux, unattended-upgrades, nftables]
+packages: [git, bubblewrap, socat, ripgrep, python3, tmux, unattended-upgrades, nftables, auditd]
 write_files:
   - path: /etc/ssh/sshd_config.d/10-claude-vm.conf
     permissions: '0644'

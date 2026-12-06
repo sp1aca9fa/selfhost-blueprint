@@ -56,6 +56,7 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
 case "$1" in
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
   stop) [ ! -f "$FAKE/stop-fail" ] ;;
+  restart) [ ! -f "$FAKE/restart-fail" ] && echo "$2" >>"$FAKE/active" ;;
   show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
 esac`,
   // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
@@ -102,6 +103,10 @@ case " $* " in
   *" list-panes "*) if [ -f "$FAKE/tmux-dead" ]; then echo "1 claude"; else echo "0 claude"; fi ;;
   *" capture-pane "*) echo "> status" ;;
 esac`,
+  // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent); a load locks it as -e 2 does.
+  auditctl: `echo "auditctl $*" >>"$FAKE/log"; [ "$1" != -s ] || echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"`,
+  augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
+  sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"`,
   // vm-verify's waits for the interactive session (10 s, 20 s) are skipped; short ones are real.
   sleep: `case "$1" in 10 | 20) exit 0 ;; esac; exec ${which('sleep')} "$@"`,
 };
@@ -238,8 +243,12 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   assert.match(tm, /^EnvironmentFile=\/etc\/claude-vm\/token\.env$/m);
   assert.match(tm, /^ExecStart=\/usr\/bin\/tmux -S \/run\/claude-tmux\/%i\.sock new-session -d -s %i /m);
   assert.match(read(join(GUEST, 'claude-tmux.tmpfiles')), /^d \/run\/claude-tmux 0700 claude claude -$/m);
-  // nothing in the guest enables a unit: only `claude-vm enable`, after verify
-  for (const s of ['guest-setup.sh', 'vm-setup-repos.sh', 'guest-common.sh']) assert.doesNotMatch(read(join(GUEST, s)), /systemctl[^\n]*\benable\b/, s);
+  // nothing in the guest enables a session unit: only `claude-vm enable`, after verify (G52's guard stream
+  // runs from setup on, the one unit guest-setup enables)
+  for (const s of ['guest-setup.sh', 'vm-setup-repos.sh', 'guest-common.sh']) {
+    const en = read(join(GUEST, s)).split('\n').filter((l) => /systemctl[^\n]*\benable\b/.test(l));
+    assert.deepEqual(en.filter((l) => !/ claude-guard-stream\.service /.test(l)), [], s);
+  }
   // the hook copy is tora-v2's guard as committed
   assert.match(read(join(GUEST, 'hooks/tora-v2/no-turso.py')), /DATABASE_AUTH_TOKEN/);
 });
@@ -582,7 +591,13 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.ok(L.includes('systemctl daemon-reload'));
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf'));
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf'));
-  assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l)));
+  assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l) && !l.includes('claude-guard-stream')));
+  // G52 part 2: auditd's rules loaded (then locked), ptrace closed, the stream enabled and started
+  for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
+    ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
+    ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+  for (const l of ['sysctl -q -w kernel.yama.ptrace_scope=3', 'augenrules --load', 'systemctl kill -s HUP auditd.service',
+    'systemctl enable --quiet claude-guard-stream.service', 'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
   // claude's home: rc and git files root's, ssh root's with the pinned GitHub key and one name per key
   for (const x of ['.bash_profile', '.bash_login', '.bash_logout', '.profile', '.bashrc', '.gitconfig']) {
@@ -667,7 +682,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(tail(b.out), 'guest-setup: nothing to change');
   assert.match(b.out, KEYLINE('kanri', 'kanri'));
   assert.deepEqual(snap(), s1);
-  assert.ok(!log().some((l) => /^(chown|systemctl|systemd-tmpfiles|apparmor_parser)/.test(l)), log().join('\n'));
+  assert.ok(!log().some((l) => /^(chown|systemctl (?!is-active )|systemd-tmpfiles|apparmor_parser|augenrules|sysctl)/.test(l)), log().join('\n'));
   // fix 1a item 1: the git wrapper installed; each public clone's .git and .claude recorded with its inode
   assert.equal(read(r('opt/claude-vm/bin/git')), read(join(GUEST, 'git-wrapper.sh')));
   assert.equal(fs.statSync(r('opt/claude-vm/bin/git')).mode & 0o777, 0o755);
@@ -696,6 +711,26 @@ test('guest-setup: a missing Claude Code is installed from its downloaded instal
   assert.match(a.out, /added the AppArmor profile for bwrap/);
   assert.equal(read(r('etc/apparmor.d/bwrap')), read(join(GUEST, 'apparmor-bwrap')));
   assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/bwrap')}`));
+});
+
+test('G52 guest watch: a rule change while audit is locked waits for the next boot; a stream that does not run stops setup', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(f('audit-enabled')), '2\n'); // the load locked it (-e 2)
+  w(join(LIBD, 'claude-guard.rules'), `${read(join(LIBD, 'claude-guard.rules'))}-w /etc/hosts -p wa -k g52-guard\n`);
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot/);
+  assert.match(read(r('etc/audit/rules.d/99-claude-guard.rules')), /g52-guard\n$/);
+  assert.ok(!log().some((l) => /^(augenrules|systemctl kill)/.test(l)), log().join('\n'));
+  // the stream dies: setup says so and writes no stamp
+  w(f('active'), '');
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-guard-stream is not running \(journalctl -u claude-guard-stream\)/);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
 });
 
 test('guest-setup refuses, writing no stamp: sudo for claude, another group, a credential file, a bad setup.env, wrong nvm, bwrap still blocked, a link, an unlisted or misnamed submodule, a planted commondir', () => {

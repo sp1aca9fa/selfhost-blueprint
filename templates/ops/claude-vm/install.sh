@@ -218,13 +218,17 @@ x="$("$SRC/wifi-watchdog.sh" --check "$VMCONF" 2>&1)" || fail "the Wi-Fi watchdo
 
 # libvirt: one guest only, and an existing claude-vm or network must be the conf's.
 HAVE_DOM=0
-want_facts() { printf '%s\n' "vcpus $VM_VCPUS" "memory $((VM_RAM_MB * 1024)) KiB" "disk file $VD/disk.qcow2" "nic network $VM_NET virtio $VM_MAC" | sort; }
+# G52 part 3: the virtio-serial channel the guard stream reaches the box by (no network).
+GUARDPORT=org.selfhost.guard.0
+want_facts() { printf '%s\n' "vcpus $VM_VCPUS" "memory $((VM_RAM_MB * 1024)) KiB" "disk file $VD/disk.qcow2" "nic network $VM_NET virtio $VM_MAC" "channel virtio $GUARDPORT" | sort; }
 dom_facts() {
-  local i b f
-  i="$("${V[@]}" dominfo "$VM_NAME")" && b="$("${V[@]}" domblklist "$VM_NAME" --details)" && f="$("${V[@]}" domiflist "$VM_NAME")" || return 1
+  local i b f x
+  i="$("${V[@]}" dominfo "$VM_NAME")" && b="$("${V[@]}" domblklist "$VM_NAME" --details)" && f="$("${V[@]}" domiflist "$VM_NAME")" &&
+    x="$("${V[@]}" dumpxml "$VM_NAME" --inactive)" || return 1
   { sed -nE 's/^Max memory: +([0-9]+) KiB$/memory \1 KiB/p; s/^CPU\(s\): +([0-9]+)$/vcpus \1/p' <<<"$i"
     awk 'NR > 2 && $2 == "disk" { print "disk", $1, $4 }' <<<"$b"
-    awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"; } | sort
+    awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"
+    sed -nE "s/.*<target type='virtio' name='([^']*)'.*/channel virtio \1/p" <<<"$x"; } | sort
 }
 # The disk's caps (fix 2 item 11): libvirt's iotune of the domain's disk, in its saved config, as
 # "total_bytes_sec <n> total_iops_sec <n>" (virsh prints "name : value", spaced unevenly). Fails when unread.
@@ -425,7 +429,8 @@ if [ "$HAVE_DOM" = 0 ]; then
   if ! change virt-install --connect qemu:///system --import --name "$VM_NAME" --memory "$VM_RAM_MB" --vcpus "$VM_VCPUS" --cpu host-passthrough \
     --disk "path=$VD/disk.qcow2,bus=virtio,cache=none,io=native,iotune.total_bytes_sec=$VM_IO_BYTES_SEC,iotune.total_iops_sec=$VM_IO_IOPS" \
     --disk "path=$VD/seed.iso,device=cdrom" \
-    --network "network=$VM_NET,model=virtio,mac=$VM_MAC" --os-variant "$osv" --graphics none --noautoconsole; then
+    --network "network=$VM_NET,model=virtio,mac=$VM_MAC" --channel "unix,target.type=virtio,target.name=$GUARDPORT" \
+    --os-variant "$osv" --graphics none --noautoconsole; then
     "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
     fail "virt-install did not start $VM_NAME (above): if it names the hook script, the libvirt hook did not load the wall (AppArmor: ${AAL#"$R"} needs the line $AALINE; journalctl -u libvirtd)"
   fi

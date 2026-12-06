@@ -1,0 +1,28 @@
+## G52 part 2 (plan section 2): Claude's VM's tripwires. guest-setup installs this as
+## /etc/audit/rules.d/99-claude-guard.rules (last, for -e 2); claude-guard-stream sends each g52-* event to
+## the box with its process chain, and the box judges it (claude-vm-guard). A path watch follows the name,
+## so a sign-in refreshed by rename stays watched; a watch on a file not made yet waits for it.
+## A login's uid (auid) is set once: no root process can pass itself off as the owner's ssh session.
+--loginuid-immutable
+## The sign-in: Claude's (login mode) and the token file (token mode).
+-w /home/claude/.claude/.credentials.json -p rwa -k g52-cred
+-w /etc/claude-vm/token.env -p rwa -k g52-cred
+## Another process's memory (ptrace_scope 3 refuses it; the try is logged).
+-a always,exit -F arch=b64 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
+-a always,exit -F arch=b32 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
+## The guards themselves: setup files, sandbox settings and hooks, audit, sysctl, the session and guard units.
+-w /etc/claude-vm -p wa -k g52-guard
+-w /etc/claude-code -p wa -k g52-guard
+-w /etc/audit -p wa -k g52-guard
+-w /etc/sysctl.d -p wa -k g52-guard
+-w /usr/local/lib/claude-vm -p wa -k g52-guard
+-w /etc/systemd/system/claude-rc@.service -p wa -k g52-guard
+-w /etc/systemd/system/claude-tmux@.service -p wa -k g52-guard
+-w /etc/systemd/system/claude-guest-wall.service -p wa -k g52-guard
+-w /etc/systemd/system/claude-guard-stream.service -p wa -k g52-guard
+## A kernel module loaded or removed (the kernel loads some on its own: an alert, never a trip).
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k g52-mod
+## Claude Code's own binaries (its updater writes them; anything else is a trip).
+-w /home/claude/.local/share/claude -p wa -k g52-bin
+## Locked until the next boot: no rule can be removed or added, auditing cannot be turned off.
+-e 2

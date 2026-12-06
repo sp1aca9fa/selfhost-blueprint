@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+# G52 part 2 (plan section 2): root in Claude's VM (claude-guard-stream.service). Reads auditd's events from
+# its af_unix plugin; for each event of a g52-* key it walks /proc from the pid up to pid 1 at once (a short
+# reader is gone a moment later), then sends one JSON line per event to the box over the virtio-serial port
+# (never the network). A heartbeat at start and every 2 s: boot id, start time, the guest wall's hash,
+# audit's enabled flag, rule count and the kernel's lost count. Every line has a sequence number, so a line
+# lost on the way shows as a gap. This only reports: the box judges (claude-vm-guard).
+# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC and GUARD_BEAT.
+import hashlib, json, os, re, select, socket, subprocess, sys, threading, time
+
+PORT = os.environ.get('GUARD_PORT', '/dev/virtio-ports/org.selfhost.guard.0')
+AUDIT = os.environ.get('GUARD_AUDIT', '/var/run/audispd_events')
+PROC = os.environ.get('GUARD_PROC', '/proc')
+BEAT = float(os.environ.get('GUARD_BEAT', '2'))
+REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
+FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
+HEXF = {'exe', 'comm', 'name', 'key', 'cwd'}
+TRAIL = {'CONFIG_CHANGE', 'DAEMON_END', 'DAEMON_ABORT', 'DAEMON_ERR', 'DAEMON_CONFIG'}
+
+
+def val(k, v):
+    if v.startswith('"'):
+        return v[1:-1]
+    if k in HEXF and re.fullmatch(r'(?:[0-9A-F]{2})+', v):  # auditd's hex for odd text and joined keys
+        return bytes.fromhex(v).decode('utf-8', 'replace')
+    return v
+
+
+def parse(line):
+    m = REC.match(line)
+    if not m:
+        return None
+    return m[1], m[3], float(m[2]), {k: val(k, v) for k, v in FIELD.findall(m[4])}
+
+
+def proc(pid):
+    try:
+        with open(f'{PROC}/{pid}/stat') as f:
+            ppid = int(f.read().rsplit(')', 1)[1].split()[1])
+        try:
+            exe = os.readlink(f'{PROC}/{pid}/exe')
+        except OSError:
+            exe = None  # a kernel thread
+        with open(f'{PROC}/{pid}/status') as f:
+            uid = next(int(l.split()[1]) for l in f if l.startswith('Uid:'))
+        with open(f'{PROC}/{pid}/cgroup') as f:
+            unit = f.read().strip().rsplit('/', 1)[-1]
+        return {'pid': pid, 'ppid': ppid, 'exe': exe, 'uid': uid, 'unit': unit}
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def chain(pid):
+    out = []
+    while pid > 0 and len(out) < 64:
+        p = proc(pid)
+        if p is None:
+            out.append({'pid': pid, 'gone': True})
+            break
+        out.append(p)
+        pid = 0 if pid == 1 else p['ppid']
+    return out
+
+
+class Out:
+    def __init__(self):
+        self.lock, self.fd, self.seq, self.lost = threading.Lock(), None, 0, 0
+
+    def send(self, obj):
+        with self.lock:
+            self.seq += 1
+            obj['seq'] = self.seq
+            b = (json.dumps(obj, separators=(',', ':')) + '\n').encode()
+            try:
+                if self.fd is None:
+                    self.fd = os.open(PORT, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
+                end = time.monotonic() + 2
+                while b:
+                    if not select.select([], [self.fd], [], max(0, end - time.monotonic()))[1]:
+                        raise TimeoutError
+                    b = b[os.write(self.fd, b):]
+            except (OSError, TimeoutError):  # the box not reading: the line is lost, the next seq shows the gap
+                self.lost += 1
+                if self.fd is not None:
+                    os.close(self.fd)
+                self.fd = None
+
+
+def run(*cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return p.stdout if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def beat(out, boot, start):
+    wall, st, rules = run('nft', 'list', 'table', 'inet', 'claude_guest_wall'), run('auditctl', '-s'), run('auditctl', '-l')
+    num = lambda k: int(m[1]) if st and (m := re.search(rf'^{k} (\d+)$', st, re.M)) else None
+    out.send({'t': 'beat', 'time': time.time(), 'boot': boot, 'start': start,
+              'wall': hashlib.sha256(wall.encode()).hexdigest() if wall else None, 'audit': num('enabled'),
+              'klost': num('lost'), 'rules': None if rules is None else len([l for l in rules.splitlines() if l.startswith('-')]),
+              'lost': out.lost})
+
+
+class Events:
+    """Gathers one audit event's records (SYSCALL, then PATH and the rest, then EOE) into one line."""
+
+    def __init__(self, out):
+        self.out, self.pending, self.lock = out, {}, threading.Lock()
+
+    def record(self, line):
+        r = parse(line)
+        if not r:
+            return
+        rtype, serial, ts, f = r
+        with self.lock:
+            if rtype == 'SYSCALL':
+                keys = [k for k in f.get('key', '').split('\x01') if k.startswith('g52-')]
+                if keys:
+                    pid = int(f['pid']) if f.get('pid', '').isdigit() else 0
+                    self.pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
+                                            'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid,
+                                            'auid': f.get('auid'), 'uid': f.get('uid'), 'exe': f.get('exe'),
+                                            'comm': f.get('comm'), 'paths': [], 'chain': chain(pid), 'seen': time.monotonic()}
+            elif rtype == 'PATH' and serial in self.pending:
+                self.pending[serial]['paths'].append(f.get('name'))
+            elif rtype == 'EOE' and serial in self.pending:
+                self.flush(serial)
+            elif rtype in TRAIL:
+                self.out.send({'t': 'audit', 'type': rtype, 'time': ts, 'fields': f})
+
+    def flush(self, serial):
+        e = self.pending.pop(serial)
+        del e['seen']
+        self.out.send(e)
+
+    def stale(self, age=1.0):  # an event whose EOE never came goes out anyway
+        with self.lock:
+            for s in [s for s, e in self.pending.items() if time.monotonic() - e['seen'] > age]:
+                self.flush(s)
+
+
+def main():
+    with open(f'{PROC}/sys/kernel/random/boot_id') as f:
+        boot = f.read().strip()
+    start, out = time.time(), Out()
+    ev = Events(out)
+    beat(out, boot, start)
+
+    def beats():
+        while True:
+            time.sleep(BEAT)
+            ev.stale()
+            beat(out, boot, start)
+
+    threading.Thread(target=beats, daemon=True).start()
+    if AUDIT == '-':
+        src = sys.stdin.buffer
+        read = lambda: src.readline()
+    else:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        for _ in range(30):  # auditd makes the socket as it starts
+            try:
+                s.connect(AUDIT)
+                break
+            except OSError:
+                time.sleep(1)
+        else:
+            out.send({'t': 'audit-lost', 'why': f'cannot connect to {AUDIT}'})
+            sys.exit(1)
+        read = lambda: s.recv(65536)
+    buf = b''
+    while d := read():
+        buf += d
+        *lines, buf = buf.split(b'\n')
+        for l in lines:
+            ev.record(l.decode('utf-8', 'replace'))
+    ev.stale(0)
+    out.send({'t': 'audit-lost', 'why': 'the audit socket closed'})
+    sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

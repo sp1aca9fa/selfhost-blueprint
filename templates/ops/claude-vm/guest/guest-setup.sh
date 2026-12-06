@@ -211,6 +211,40 @@ c0="$CHANGED"; CHANGED=0; put "$t" "$R/etc/tmpfiles.d/claude-qrun.conf" 644
 CHANGED=$((c0 | CHANGED))
 rm -f "$t"
 [ "$(readlink "$R/usr/local/bin/qrun" 2>/dev/null)" = "$GLIB/qrun.sh" ] || { CHANGED=1; ln -sfn "$GLIB/qrun.sh" "$R/usr/local/bin/qrun"; }
+# --- G52 part 2: the watch. auditd with the tripwire rules (locked until a boot), no ptrace, and the stream
+# to the box. A rule change while the loaded rules are locked takes effect at the VM's next boot. ---
+if ! command -v auditctl >/dev/null; then
+  CHANGED=1
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q auditd >/dev/null || fail "apt-get could not install auditd"
+fi
+put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
+if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ]; then
+  CHANGED=1
+  sysctl -q -w kernel.yama.ptrace_scope=3 || fail "could not set kernel.yama.ptrace_scope=3"
+fi
+c0="$CHANGED"; CHANGED=0
+put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
+put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
+if [ "$CHANGED" = 1 ]; then
+  if auditctl -s | grep -qx 'enabled 2'; then
+    echo "$NAME: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot"
+  else
+    augenrules --load >/dev/null || fail "augenrules could not load the audit rules"
+    # auditd's unit refuses a manual stop or restart; a HUP re-reads its config and starts the socket plugin
+    systemctl kill -s HUP auditd.service || fail "auditd did not re-read its config (the stream's socket)"
+  fi
+fi
+CHANGED=$((c0 | CHANGED))
+c0="$CHANGED"; CHANGED=0
+put "$GLIB/claude-guard-stream.py" "$R/usr/local/sbin/claude-guard-stream" 755
+put "$GLIB/claude-guard-stream.service" "$R/etc/systemd/system/claude-guard-stream.service" 644
+if [ "$CHANGED" = 1 ]; then
+  systemctl daemon-reload
+  systemctl enable --quiet claude-guard-stream.service || fail "could not enable claude-guard-stream"
+  systemctl restart claude-guard-stream.service || fail "claude-guard-stream did not start"
+fi
+CHANGED=$((c0 | CHANGED))
+systemctl is-active --quiet claude-guard-stream.service || fail "claude-guard-stream is not running (journalctl -u claude-guard-stream)"
 # The host's fetch key (box-push, bundles): as vmfetch it runs vm-git-serve and nothing else (plan section 8).
 t="$(mktemp)"
 printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"$t"
