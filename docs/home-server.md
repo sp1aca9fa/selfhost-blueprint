@@ -282,12 +282,15 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   the wall or the watch itself, and streams it to the box. On the box, `claude-vm-guard` (always
   running; the VM does not start without it) judges each line. A tripwire (the sign-in read by
   anything but Claude Code in its session, a memory read, a guard file changed, the stream silent
-  for 15 s, 20 refused connections in 5 min) stops the VM within seconds and sends the alert "Claude
+  for 15 s, 20 refused connections in 5 min, the wall or the audit rules different after a VM
+  restart) stops the VM within seconds and sends the alert "Claude
   VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (3 refused
   connections in 10 min, a name outside the list, a kernel module) alert at most once an hour. After
   a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
   the record's last lines), then `sudo claude-vm-guard reset` and `sudo virsh start <vm>`; sign in
-  again as at install. `GUARD_HC_URL` (a healthchecks check of its own, recommended) gets the trips,
+  again as at install. The reset takes the VM as it is (its next boot sets the wall and rules later
+  restarts must keep); after a trip you cannot explain, a new VM is the safe choice. An install that
+  changes the audit rules reboots the VM to load them. `GUARD_HC_URL` (a healthchecks check of its own, recommended) gets the trips,
   so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
   `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
   `GUARD_ACT=alert` keeps the VM running on a trip (alerts only). Verify drills each tripwire
