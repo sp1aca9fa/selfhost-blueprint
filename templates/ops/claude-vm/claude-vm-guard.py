@@ -91,9 +91,10 @@ def judge(st, ev):
             out.append(('trip', why))
             st['tripped'] = not ev.get('drill', False)
 
-    def weak(kind, text, every=EVERY):
+    def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held
         if now - st['sent'].get(kind, -1e12) >= every:
-            st['sent'][kind] = now
+            if not (ev.get('drill') or ev.get('test')):
+                st['sent'][kind] = now
             out.append(('alert', kind, text))
 
     t = ev.get('t')

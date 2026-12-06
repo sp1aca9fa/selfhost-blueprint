@@ -10,7 +10,17 @@ ExecStart=/usr/local/sbin/claude-vm-guard run
 # A crash restarts it (its record says so); the trip itself stands in the state file the hook reads.
 Restart=always
 RestartSec=2
+# Light hardening only (G52 chunk 5): what cannot keep it from stopping the VM. It writes only
+# /var/lib/selfhost-box, /run/selfhost-box and /var/log/claude-vm-guard, runs virsh, nft, conntrack, journalctl
+# and the alert helper (curl), and may SIGKILL qemu. No ProtectKernelModules or capability drops: conntrack -E
+# may need its netlink module loaded, and an untested limit could fail the one thing the guard is for.
 ProtectHome=yes
 PrivateTmp=yes
+ProtectSystem=full
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectClock=yes
+ProtectHostname=yes
 [Install]
 WantedBy=multi-user.target

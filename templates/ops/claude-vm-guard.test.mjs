@@ -238,6 +238,9 @@ test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; nam
   const m = (x) => ({ ...x, maint: true });
   assert.deepEqual(judge([m(tick(0, 5)), m(tick(200, 40)), tick(260, 41)]), [], 'no trip or alert under maintenance, none for its drops after');
   assert.deepEqual(judge([m(tick(0, 5)), tick(60, 40), tick(120, 60)]).map((x) => x[0]), ['trip'], 'counted from the first tick after');
+  // a weak alert under verify's drill mark is recorded only: it holds no hour, so a real one right after is sent
+  const dr = (x) => ({ ...x, drill: true });
+  assert.deepEqual(judge([dr(tick(0, 5)), dr(tick(60, 9)), tick(120, 9), tick(180, 13)]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops']]);
   const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
   const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
   assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
@@ -288,4 +291,11 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   // the wall missing trips, except under maintenance (verify deletes it on purpose)
   assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
   assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);
+});
+
+test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs it without sh -c, so the chain is claude <- tmux)', () => {
+  const u = fs.readFileSync(join(HERE, 'claude-vm/guest/claude-tmux@.service'), 'utf8');
+  const x = u.match(/^ExecStart=(.*)$/m)[1];
+  assert.match(x, /^\/usr\/bin\/tmux .* new-session -d -s %i \/home\/claude\/\.local\/bin\/claude --settings \S+$/);
+  assert.doesNotMatch(x, /["']|sh -c/);
 });
