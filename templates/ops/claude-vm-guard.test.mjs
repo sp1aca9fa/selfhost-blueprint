@@ -353,6 +353,34 @@ test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs
   assert.doesNotMatch(x, /["']|sh -c/);
 });
 
+test('G52 guard watchdog: each tick that went through the judge tells systemd it lives; a stuck tick stops it, so systemd restarts the guard', () => {
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^WatchdogSec=60$/m);
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-wd-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+sent = []
+class S:  # the sandbox refuses a unix socket's address: record what would be sent
+    def __init__(self, *x): pass
+    def __enter__(self): return self
+    def __exit__(self, *x): pass
+    def connect(self, a): sent.append(a)
+    def sendall(self, m): sent.append(m.decode())
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_DGRAM': 2})
+n = []
+class G:
+    def feed(self, ev):
+        n.append(1)
+        if len(n) > 1: threading.Event().wait()  # the second tick hangs, as on a lock never freed
+threading.Thread(target=g.ticker, args=(G(),), daemon=True).start()
+time.sleep(5)
+print(json.dumps([len(n), sent]))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), NOTIFY_SOCKET: '@/org/systemd/notify' } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), [2, ['\0/org/systemd/notify', 'WATCHDOG=1']]);
+});
+
 test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) or nested too deep is only recorded as garbage; the reader survives a guard bug', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-rd-'));
   const py = `

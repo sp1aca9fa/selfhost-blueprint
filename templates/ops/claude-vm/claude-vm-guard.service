@@ -10,6 +10,9 @@ ExecStart=/usr/local/sbin/claude-vm-guard run
 # A crash restarts it (its record says so); the trip itself stands in the state file the hook reads.
 Restart=always
 RestartSec=2
+# Each tick (2 s) that went through the judge tells systemd it lives; none for 60 s (stuck on a lock or a
+# hung call) and systemd kills and restarts it, so a stuck guard never passes for a running one.
+WatchdogSec=60
 # Light hardening only (G52 chunk 5): what cannot keep it from stopping the VM. It writes only
 # /var/lib/selfhost-box, /run/selfhost-box and /var/log/claude-vm-guard, runs virsh, nft, conntrack, journalctl
 # and the alert helper (curl), and may SIGKILL qemu. No ProtectKernelModules or capability drops: conntrack -E

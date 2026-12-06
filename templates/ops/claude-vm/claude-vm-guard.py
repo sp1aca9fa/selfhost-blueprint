@@ -488,6 +488,20 @@ def read_stream(g, keep=False):
         time.sleep(1)
 
 
+def notify(msg):
+    """systemd's watchdog (the unit's WatchdogSec): a guard stuck alive, on a lock or a hung call, is killed
+    and restarted, never left looking active to the hook and the hourly ping."""
+    a = os.environ.get('NOTIFY_SOCKET', '')
+    if not a:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + a[1:] if a[0] == '@' else a)
+            s.sendall(msg)
+    except OSError:
+        pass
+
+
 def ticker(g):
     while True:
         try:  # the silence watch lives here: no error may end it
@@ -504,6 +518,7 @@ def ticker(g):
                 started = 0
             g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED),
                     'kept': ACT == 'alert' or os.path.exists(TRIPPED)})
+            notify(b'WATCHDOG=1')  # only once a tick went through the judge and its acts
         except Exception as e:
             record({'time': time.time(), 'reader': 'ticker', 'error': f'{type(e).__name__}: {e}'})
         time.sleep(2)
