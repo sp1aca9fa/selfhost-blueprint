@@ -283,11 +283,11 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   (the Claude account's login or token), any try to read another program's memory, and changes to
   the wall or the watch itself, and streams it to the box. On the box, `claude-vm-guard` (always
   running; the VM does not start without it) judges each line. A tripwire (the sign-in read by
-  anything but Claude Code in its session, a memory read, a guard file changed, the stream silent
+  anything but Claude Code in its session, a memory read that went through, a guard file changed, the stream silent
   for 15 s, 20 refused connections in 5 min, the wall or the audit rules different after a VM
   restart) stops the VM within seconds and sends the alert "Claude
   VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (3 refused
-  connections in 10 min, a name outside the list, a kernel module) alert at most once an hour. After
+  connections in 10 min, a name outside the list, a kernel module, a memory read the VM refused) alert at most once an hour. After
   a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
   the record's last lines), then reset as the alert says. After a trip for the VM's own act (a
   read of the sign-in or of memory, a guard file or Claude Code's binaries written, the wall or the

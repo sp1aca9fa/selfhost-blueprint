@@ -1213,7 +1213,9 @@ case "$c" in
   # happens; $FAKE/test-not-own: not marked)
   "sudo systemd-run --quiet --wait --collect "*)
     g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
-    if [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":["trip","x"]}' >>"$g/record.jsonl"
+    # a refused memory read is a weak alert (fix 1 item 13), the rest trips
+    k='"trip"'; case "$c" in *ptrace*) k='"alert","mem"' ;; esac
+    if [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"',"x"]}' >>"$g/record.jsonl"
     elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
       echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
       printf '{"time": 1, "why": "the test trip: x", "rebuild": %s}\\n' "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
@@ -1294,7 +1296,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
-    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read -> trip', 'guard drill: a guard file written -> trip',
+    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }

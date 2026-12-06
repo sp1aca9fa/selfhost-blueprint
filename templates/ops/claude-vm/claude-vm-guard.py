@@ -267,7 +267,10 @@ def judge(st, ev):
         if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):
             trip(f'the sign-in read by {who}: {paths}', True)
         elif k == 'g52-mem':
-            trip(f'a memory read tried ({ev.get("syscall")}) by {who}', True)
+            if ev.get('success') == 'yes':
+                trip(f'a memory read done ({ev.get("syscall")}) by {who}', True)
+            else:  # fix 1 item 13: ptrace_scope 3 refused it (strace or a debugger in a session tries it): no harm done
+                weak('mem', f'a memory read tried and refused ({ev.get("syscall")}) by {who}')
         elif k == 'g52-guard':
             if dpkg_chain(ev):
                 weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')

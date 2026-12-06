@@ -170,7 +170,7 @@ function judge(events, env = {}) {
 const SYSD = { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' };
 const CC = '/home/claude/.local/share/claude/versions/2.1.0';
 const beat = (now, seq, o = {}) => ({ t: 'beat', now, seq, boot: 'b1', start: 100, wall: 'w', audit: 2, klost: 0, rules: 30, lost: 0, ...o });
-const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, uid: String(chain[0]?.uid), paths: ['/home/claude/.claude/.credentials.json'], auser: null, ...o });
+const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, uid: String(chain[0]?.uid), paths: ['/home/claude/.claude/.credentials.json'], auser: null, success: 'yes', ...o });
 const trips = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => a[1]);
 
 test('G52 guard: Claude Code in its session reads the sign-in quietly; anything else, a gap in the lines or a baseline change trips, once', () => {
@@ -239,6 +239,18 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   // one trip until reset; a drill's trips are recorded but do not latch
   assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+// fix 1 item 13: ptrace_scope 3 refuses every attach, so a refused try (strace in a session's Bash, a debugger)
+// is a weak alert; only an attach that went through trips, as the VM's own act.
+test('G52 guard: a refused memory read alerts; one that went through trips as the VM\'s own act', () => {
+  const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/strace', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const no = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'no', syscall: '101' }), ev(3, 3, ['g52-mem'], sh, { success: null, syscall: '101' })]);
+  assert.deepEqual(no.map((a) => a.slice(0, 2)), [['arm'], ['alert', 'mem']], 'one alert an hour, no trip');
+  assert.match(no[1][2], /a memory read tried and refused \(101\) by \/usr\/bin\/strace/);
+  const yes = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'yes', syscall: '310' })]);
+  assert.deepEqual(yes.filter((a) => a[0] === 'trip').map((a) => a[2]), [true]);
+  assert.match(trips(yes)[0], /a memory read done \(310\) by \/usr\/bin\/strace/);
 });
 
 test('G52 guard: vmadmin is exempt only in a login session scope; a login id forged from a unit trips (hole 1)', () => {

@@ -454,21 +454,24 @@ case "$cmd" in
     # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
     # alert), its start refused while the trip stands, the reset, the VM back.
     if [ "${#FAILED[@]}" = 0 ]; then
-      gtrips() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "\"$1\":\[\"trip\"" || true; } # the record kept as two files
+      gcount() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "$1" || true; } # the record kept as two files
+      gtrips() { gcount "\"$1\":\[\"trip\""; }
       gdo() { vm "sudo systemd-run --quiet --wait --collect $1 -- $2" >/dev/null 2>&1 || true; }
       READ="/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json"
-      gdrill() { # <what> <unit options> <command>
-        local n0 n x=1
-        n0="$(gtrips drill)"
+      gdrill() { # <what> <trip | alert:KIND> <unit options> <command>: the guard's record must show that act
+        local n0 n x=1 pat='"drill":\["trip"' how=trip
+        [ "$2" = trip ] || pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert"
+        n0="$(gcount "$pat")"
         touch "$GDRILL"
-        gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $2" "$3" # only this unit's events are drills
-        for _ in {1..10}; do sleep 1; n="$(gtrips drill)"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+        gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
+        for _ in {1..10}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
         rm -f "$GDRILL"
-        check "guard drill: $1 -> trip" "$x" "no trip in $GREC within 10 s"
+        check "guard drill: $1 -> $how" "$x" "no $how in $GREC within 10 s"
       }
-      gdrill "a sign-in read" "-p User=claude" "$READ"
-      gdrill "a memory read" "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
-      gdrill "a guard file written" "" "/usr/bin/touch /etc/claude-vm/guard-drill"
+      gdrill "a sign-in read" trip "-p User=claude" "$READ"
+      # fix 1 item 13: ptrace_scope 3 refuses the attach; the refused try is a weak alert, never a trip
+      gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
+      gdrill "a guard file written" trip "" "/usr/bin/touch /etc/claude-vm/guard-drill"
       vm "sudo rm -f /etc/claude-vm/guard-drill" >/dev/null 2>&1 || true
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
