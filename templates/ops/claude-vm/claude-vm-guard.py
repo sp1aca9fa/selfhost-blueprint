@@ -8,7 +8,7 @@
 #   run               the daemon (claude-vm-guard.service)
 #   replay [--act]    events as JSON lines on stdin, judge()'s actions as JSON lines on stdout (tests; a
 #                     record replayed); --act also carries them out
-import json, os, re, signal, socket, subprocess, sys, threading, time
+import copy, json, os, re, signal, socket, subprocess, sys, threading, time
 import xml.etree.ElementTree as ET
 
 E = os.environ.get
@@ -16,7 +16,7 @@ VM_NAME, VM_IP, ACT = E('VM_NAME', 'claude-vm'), E('VM_IP', ''), E('GUARD_ACT', 
 ALLOW = (E('ALLOW_DOMAINS') or '').split()
 RUN, STATE, LOGDIR = E('GUARD_RUN', '/run/selfhost-box'), E('GUARD_STATE', '/var/lib/selfhost-box'), E('GUARD_LOG', '/var/log/claude-vm-guard')
 TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.armed'
-EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall and rules every VM restart must keep (kept across guard restarts)
+EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall, rules and folders every VM restart must keep (kept across guard restarts)
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
@@ -149,6 +149,25 @@ def alert_due(st, why, ev):
     return True
 
 
+def _dir(v):
+    return f'{v[0]}:{v[1]}' if isinstance(v, list) and len(v) == 2 else 'gone' if v is None else repr(v)
+
+
+def dirs_moved(old, new, across=False):
+    """G52 fix 2 item 1: the watched folders (claude's binaries, its launcher, its settings) whose (device,
+    inode) changed since `old`, as text; None when none did. An audit watch follows a folder, not its name,
+    so a folder renamed and another put in its place leaves the watch on the old one: the beat's inodes show
+    it. Across a restart of the VM only the inode counts (a device number can change with the kernel). An
+    unknown baseline (None: a stream before this check) compares nothing."""
+    if old is None or old == new:
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return f'{old!r} -> {new!r}'
+    key = (lambda v: v[1] if isinstance(v, list) and len(v) == 2 else v) if across else (lambda v: v)
+    ch = [f'{d}: {_dir(old.get(d))} -> {_dir(new.get(d))}' for d in sorted(set(old) | set(new)) if key(old.get(d)) != key(new.get(d))]
+    return ', '.join(ch) or None
+
+
 def judge(st, ev):
     """One event in, the actions out: ('trip', why, own), ('alert', kind, text), ('arm',). own: a trip for the
     VM's own act (a read, a write or a change the VM made), after which its disk is not trusted (reset
@@ -251,11 +270,17 @@ def judge(st, ev):
             trip(f'guard stream line {st["seq"] + 1} missing (got {seq}): a line lost or the stream restarted')
     st['seq'] = seq
     if t == 'beat':
-        b, keys = st['base'], ('boot', 'start', 'wall', 'rules')
+        b, keys = st['base'], ('boot', 'start', 'wall', 'rules', 'dirs')
         # Fix 1 item 10: a value the VM could not read in time ('error': a command that timed out or could not
         # start, twice) is no value: an alert, never a baseline, never compared; 5 min of them in a row trip as a
         # fault (not the VM's own act). A command that ran and failed still sends None (the wall gone trips).
-        err = [k for k in ('wall', 'audit', 'klost', 'rules') if ev.get(k) == 'error']
+        err = [k for k in ('wall', 'audit', 'klost', 'rules', 'dirs') if ev.get(k) == 'error']
+        # The watched folders under maintenance: set anew (install), except while verify's drill mark is on too:
+        # then held to the baseline, so its drill (a folder moved and put back) trips, only recorded (G52 fix 2
+        # item 1). Outside maintenance they are compared like the wall and rules.
+        held = maint and ev.get('drill') and b is not None and b.get('dirs') is not None and 'dirs' not in err
+        if held and (why := dirs_moved(b['dirs'], ev.get('dirs'))):
+            trip(f'a watched folder was moved or replaced ({why})', True)
         if not err:
             st['err_since'] = None
         else:
@@ -266,30 +291,39 @@ def judge(st, ev):
                 weak('beat-error', f"the VM could not run its beat checks ({', '.join(err)}); the guard skips them until they work")
         if err and (b is None or maint or (rebooting and ev.get('boot') != b['boot'])):
             if maint and b:  # guest setup or verify: the values it could read
-                b.update({k: ev.get(k) for k in keys if k not in err})
+                b.update({k: ev.get(k) for k in keys if k not in err and not (held and k == 'dirs')})
                 if st.get('expect') is not None:
-                    st['expect'].update({k: ev.get(k) for k in ('wall', 'rules') if k not in err})
+                    st['expect'].update({k: ev.get(k) for k in ('wall', 'rules', 'dirs') if k not in err and not (held and k == 'dirs')})
             elif not maint:  # a new boot: the old one's baseline ends; the first good beat is held to the expect
                 st['base'] = None
         elif b is None or maint or (rebooting and ev.get('boot') != b['boot']):
             if b and ev.get('boot') != b['boot']:
                 st['bye'] = None  # the reboot is over
-            st['base'] = {k: ev.get(k) for k in keys}
-            # The wall and the rules are the same in every boot: a new baseline (a reboot, the VM started
-            # again) is held to them, so a change made on disk and a clean reboot does not pass. Only guest
-            # setup and verify (the maintenance mark) set them; a guard just started takes the first.
+            st['base'] = {k: ev.get(k) for k in keys} | ({'dirs': b['dirs']} if held else {})
+            # The wall, the rules and the watched folders are the same in every boot: a new baseline (a reboot,
+            # the VM started again) is held to them, so a change made on disk and a clean reboot does not pass.
+            # Only guest setup and verify (the maintenance mark) set them; a guard just started takes the first.
             x = st.get('expect')
             if maint or x is None:
-                st['expect'] = {'wall': ev.get('wall'), 'rules': ev.get('rules')}
+                st['expect'] = {'wall': ev.get('wall'), 'rules': ev.get('rules'), 'dirs': st['base']['dirs']}
             else:
                 for k, why in (('wall', "the VM's own wall"), ('rules', 'the audit rules')):
                     if ev.get(k) != x[k]:
                         trip(f'{why} changed across a restart of the VM ({k} {x[k]} -> {ev.get(k)})', True)
+                if x.get('dirs') is None:  # kept before this check: the first beat's folders from now on
+                    st['expect'] = x | {'dirs': ev.get('dirs')}
+                elif why := dirs_moved(x['dirs'], ev.get('dirs'), across=True):
+                    trip(f'a watched folder was moved or replaced across a restart of the VM ({why})', True)
         else:
             for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
                 if ev.get(k) != b[k] and k not in err:
                     trip(f'{why} ({k} {b[k]} -> {ev.get(k)})', k in ('wall', 'rules'))
+            if 'dirs' not in err:
+                if b.get('dirs') is None:  # a baseline from a stream before this check: the first folders seen
+                    b['dirs'] = ev.get('dirs')
+                elif why := dirs_moved(b['dirs'], ev.get('dirs')):
+                    trip(f'a watched folder was moved or replaced ({why})', True)
         if ev.get('wall') is None and not maint:
             trip("the VM's own wall is not loaded (nft list gave nothing)", True)
         if ev.get('audit') not in (None, 'error') and ev['audit'] != 2:
@@ -513,8 +547,8 @@ class Guard:
         try:  # a box reboot or a guard restart keeps what the VM's wall and rules must be; reset removes it
             with open(EXPECT) as f:
                 x = json.load(f)
-            if isinstance(x, dict) and set(x) == {'wall', 'rules'}:
-                self.st['expect'] = x
+            if isinstance(x, dict) and set(x) in ({'wall', 'rules'}, {'wall', 'rules', 'dirs'}):
+                self.st['expect'] = x  # without 'dirs' (kept before the folder check): the next beat's folders
         except (OSError, ValueError):
             pass
 
@@ -525,7 +559,7 @@ class Guard:
         ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
         ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
         with self.lock:
-            x0 = self.st['expect']
+            x0 = copy.deepcopy(self.st['expect'])  # judge may change it in place (a maintenance beat with an error)
             try:
                 acts = judge(self.st, ev)
             except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)

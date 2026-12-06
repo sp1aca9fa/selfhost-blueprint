@@ -13,8 +13,9 @@
 # An event or trail line the box did not read (its guard restarting) is kept, 500 at most, and sent first once
 # a write goes through again, with a new sequence number and 'late' (G52 fix 1 item 7); a beat is not kept. Lines
 # dropped from a full queue are told once, as 'dropped' in the next beat the box takes (G52 fix 2 item 3c).
-# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD, GUARD_BEAT and GUARD_QUEUE.
-import collections, hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
+# A beat also sends the watched folders' inodes (G52 fix 2 item 1).
+# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD, GUARD_BEAT, GUARD_QUEUE and GUARD_HOME.
+import collections, errno, hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
 PORT = os.environ.get('GUARD_PORT', '/dev/virtio-ports/org.selfhost.guard.0')
 AUDIT = os.environ.get('GUARD_AUDIT', '/var/run/audispd_events')
@@ -22,6 +23,9 @@ PROC = os.environ.get('GUARD_PROC', '/proc')
 BEAT = float(os.environ.get('GUARD_BEAT', '2'))
 PASSWD = os.environ.get('GUARD_PASSWD', '/etc/passwd')
 QUEUE = int(os.environ.get('GUARD_QUEUE', '500'))
+HOME = os.environ.get('GUARD_HOME', '/home/claude')
+# The folders the audit rules watch by name (G52 fix 2 item 1): claude's binaries, its launcher, its settings
+DIRS = ('.local/share/claude', '.local/bin', '.claude')
 REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
 FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
 HEXF = {'exe', 'comm', 'name', 'key', 'cwd'}
@@ -213,6 +217,23 @@ def run(end, *cmd):
     return r
 
 
+def dirs():
+    """Each watched folder's [device, inode], following links as a path is followed, or None when it is not
+    there (gone, a link to nothing, a file in its path); 'error' when one cannot be read for another reason.
+    An audit watch follows a folder, not its name: a folder renamed and another put in its place leaves the
+    watch on the old one, so the box compares these with its baseline (G52 fix 2 item 1)."""
+    out = {}
+    for d in DIRS:
+        try:
+            s = os.stat(f'{HOME}/{d}')
+            out[d] = [s.st_dev, s.st_ino]
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return 'error'
+            out[d] = None
+    return out
+
+
 def beat(out, boot, start):
     end = time.monotonic() + 9  # a beat well within the box's 15 s of silence
     wall, st, rules = run(end, 'nft', 'list', 'table', 'inet', 'claude_guest_wall'), run(end, 'auditctl', '-s'), run(end, 'auditctl', '-l')
@@ -221,7 +242,7 @@ def beat(out, boot, start):
               'wall': wall if wall == 'error' else hashlib.sha256(wall.encode()).hexdigest() if wall else None,
               'audit': num('enabled'), 'klost': num('lost'),
               'rules': rules if rules in (None, 'error') else len([l for l in rules.splitlines() if l.startswith('-')]),
-              'lost': out.lost})
+              'dirs': dirs(), 'lost': out.lost})
 
 
 class Events:

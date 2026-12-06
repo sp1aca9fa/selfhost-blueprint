@@ -42,7 +42,7 @@ function stream(input, bin = {}) {
   w(port);
   const p = spawnSync('python3', ['-I', STREAM], {
     input, encoding: 'utf8', timeout: 30000,
-    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60' },
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60', GUARD_HOME: join(T, 'home') },
   });
   return { code: p.status, err: p.stderr, lines: fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) };
 }
@@ -160,6 +160,23 @@ test('G52 stream: a process started with CLAUDE_CODE_API_BASE_URL or CLAUDE_BRID
     { systemctl: 'echo 600' });
   const e = lines.find((l) => l.t === 'event');
   assert.deepEqual(e.chain.slice(0, 2).map((p) => p.env), [['CLAUDE_CODE_API_BASE_URL'], ['CLAUDE_BRIDGE_BASE_URL']]);
+});
+
+// fix 2 item 1: each beat carries the watched folders' device and inode, a link followed, None for one not there
+test('G52 stream: a beat carries the watched folders\' device and inode (a link followed; null when missing; error when unreadable)', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const H = join(T, 'home');
+  fs.mkdirSync(join(H, '.local/share/claude'), { recursive: true });
+  fs.mkdirSync(join(H, 'bin2'));
+  fs.symlinkSync(join(H, 'bin2'), join(H, '.local/bin'));
+  const id = (p) => { const s = fs.statSync(p, { bigint: true }); return [Number(s.dev), Number(s.ino)]; };
+  let b = stream('').lines[0];
+  assert.deepEqual(b.dirs, { '.local/share/claude': id(join(H, '.local/share/claude')), '.local/bin': id(join(H, 'bin2')), '.claude': null });
+  if (process.getuid() !== 0) { // a folder its owner cannot search: unreadable, not missing
+    fs.chmodSync(join(H, '.local/share'), 0o000);
+    try { b = stream('').lines[0]; } finally { fs.chmodSync(join(H, '.local/share'), 0o755); }
+    assert.equal(b.dirs, 'error');
+  }
 });
 
 test('G52 stream: a beat says what it cannot read (no nft table, no auditctl) instead of guessing', () => {
@@ -365,6 +382,32 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   // one trip until reset; a drill's trips are recorded but do not latch
   assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+// fix 2 item 1: an audit watch follows a folder, not its name: claude renaming its launcher's folder and putting
+// another in its place would blind the watch; the beat's inodes show it, compared like the wall (the VM's own act)
+test('G52 guard: a watched folder moved or replaced trips as the VM\'s own act; maintenance sets them anew, except under verify\'s drill mark', () => {
+  const D = { '.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13] };
+  const mv = { ...D, '.local/bin': [2049, 99] };
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1], a[2]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: D }), beat(5, 3, { dirs: mv })])),
+    [['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: { ...D, '.claude': null } })])),
+    [['a watched folder was moved or replaced (.claude: 2049:13 -> gone)', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: { ...D, '.claude': [2051, 13] } })])).length, 1, 'another device within a boot (a mount)');
+  // install (maintenance): the new folders are the baseline from then on
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: mv, maint: true }), beat(5, 3, { dirs: mv })])), []);
+  // verify's drill (maintenance and the drill mark): held to the baseline, the trip only recorded, the folder put back passes
+  const dr = { maint: true, drill: true };
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: mv, ...dr }), beat(5, 3, { dirs: D, ...dr }), beat(7, 4, { dirs: D }), beat(9, 5, { dirs: mv })])),
+    [['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true], ['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true]],
+    'the drill\'s trip does not latch: the real one after it trips');
+  // a beat that could not read them: an alert, not compared, not a baseline
+  const a = judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: 'error' }), beat(5, 3, { dirs: D })]);
+  assert.deepEqual([tr(a), a.filter((x) => x[0] === 'alert').map((x) => x[2])], [[], ['the VM could not run its beat checks (dirs); the guard skips them until they work']]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: 'error', maint: true }), beat(5, 3, { dirs: mv })])).length, 1, 'an error under maintenance sets nothing');
+  // a baseline from a stream before this check: the first folders seen, then compared
+  assert.deepEqual(tr(judge([beat(1, 1), beat(3, 2, { dirs: D }), beat(5, 3, { dirs: mv })])).length, 1);
 });
 
 // fix 2 item 3c: records the VM's kernel lost (its audit queue full: an event may be missing) trip within one boot,
@@ -878,30 +921,43 @@ print(json.dumps(fed))
   assert.match(rec, /"garbage":"\{\\"t\\": \\"dns\\"/);
 });
 
-test('G52 guard: the wall and rules a restart must keep survive a guard restart (a box reboot); a bad file is ignored', () => {
+test('G52 guard: the wall, rules and watched folders a restart must keep survive a guard restart (a box reboot); a bad file is ignored', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-ex-'));
   const py = `
 import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
 out = []
 g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
-beat = lambda now, seq, **o: {'t': 'beat', 'now': now, 'seq': seq, 'boot': 'b1', 'start': 1, 'wall': 'w', 'rules': 30, **o}
+D = {'.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13]}
+beat = lambda now, seq, **o: {'t': 'beat', 'now': now, 'seq': seq, 'boot': 'b1', 'start': 1, 'wall': 'w', 'rules': 30, 'dirs': D, **o}
 open(g.MAINT, 'w').close(); os.utime(g.MAINT, (1000, 1000))
 a = g.Guard(); a.feed(beat(1001, 1, rules=31)); os.remove(g.MAINT)
 print(json.dumps(json.load(open(g.EXPECT))))
-b = g.Guard(); b.feed(beat(5000, 1, boot='b2', rules=31)); print(json.dumps(out))
+dev = {k: [2050, v[1]] for k, v in D.items()}  # a new kernel numbered the disk anew: the same folders
+b = g.Guard(); b.feed(beat(5000, 1, boot='b2', rules=31, dirs=dev)); print(json.dumps(out))
 c = g.Guard(); c.feed(beat(6000, 1, boot='b3', rules=29)); print(json.dumps(out))
+open(g.EXPECT, 'w').write('{"wall": "w", "rules": 30}')  # kept before the folder check: the first beat's are taken
+e = g.Guard(); e.feed(beat(6500, 1, boot='b5')); print(json.dumps(json.load(open(g.EXPECT))))
+f = g.Guard(); f.feed(beat(6600, 1, boot='b6', dirs={**D, '.local/bin': [2049, 99]})); print(json.dumps(out))
+open(g.MAINT, 'w').close(); os.utime(g.MAINT, (6700, 6700))  # under maintenance a beat with an error keeps what it read
+h = g.Guard(); h.feed(beat(6701, 1, boot='b7')); h.feed(beat(6702, 2, boot='b7', wall='error', rules=40)); os.remove(g.MAINT)
+print(json.dumps(json.load(open(g.EXPECT))))
 open(g.EXPECT, 'w').write('[1]'); d = g.Guard(); d.feed(beat(7000, 1, boot='b4', rules=5)); print(json.dumps(out))
 `;
   const env = { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') };
   const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env });
   assert.equal(p.status, 0, p.stderr);
   const L = p.stdout.trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(L[0], { wall: 'w', rules: 31 }, 'set under maintenance and kept on disk');
-  assert.deepEqual(L[1], [], 'a guard started again holds the kept ones: the same rules pass');
+  const D = { '.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13] };
+  assert.deepEqual(L[0], { wall: 'w', rules: 31, dirs: D }, 'set under maintenance and kept on disk');
+  assert.deepEqual(L[1], [], 'a guard started again holds the kept ones: the same rules and folders pass (a device number aside)');
   assert.equal(L[2].length, 1);
   assert.match(L[2][0], /^trip:the audit rules changed across a restart of the VM \(rules 31 -> 29\)/);
-  assert.equal(L[3].length, 1, 'a file not holding wall and rules is ignored: the first beat sets them');
+  assert.deepEqual(L[3], { wall: 'w', rules: 30, dirs: D }, 'a file from before the folder check: no trip, the first beat\'s folders kept');
+  assert.equal(L[4].length, 2);
+  assert.equal(L[4][1], 'trip:a watched folder was moved or replaced across a restart of the VM (.local/bin: 2049:12 -> 2049:99)');
+  assert.deepEqual(L[5], { wall: 'w', rules: 40, dirs: D }, 'what a maintenance beat with an error could read is kept on disk');
+  assert.equal(L[6].length, 2, 'a file not holding wall and rules is ignored: the first beat sets them');
 });
 
 test('G52 guard: lookups of new names without end keep 100 for the day\'s alert, the rest counted; the record stays within two files', () => {
