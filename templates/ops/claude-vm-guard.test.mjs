@@ -198,6 +198,8 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
     ['a guard file write', [ev(2, 2, ['g52-guard'], claude, { paths: ['/etc/audit/rules.d/99-claude-guard.rules'] })], /guard file written/],
     ['a binary write by cat', [ev(2, 2, ['g52-bin'], [{ pid: 5, ppid: 1, exe: '/usr/bin/cp', uid: 1001, unit: 'claude-rc@a.service' }, SYSD])], /binaries written/],
     ['a lost line', [beat(2, 3)], /line 2 missing/],
+    ['a line without a sequence', [beat(2, null), beat(3, 7)], /without a sequence number \(got None\)/],
+    ['a sequence that is not a whole number', [beat(2, true)], /without a sequence number \(got True\)/],
     ['a stream restart', [beat(2, 2, { start: 200 })], /stream restarted/],
     ['a reboot without a shutdown', [beat(2, 2, { boot: 'b2' })], /rebooted without a shutdown/],
     ['the wall changed', [beat(2, 2, { wall: 'x' })], /wall changed/],
@@ -426,8 +428,8 @@ spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.u
 out = []
 g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
 a = g.Guard()
-a.feed({'t': 'event', 'now': 10, 'key': 'g52-cred', 'chain': 'x'})
-a.feed({'t': 'event', 'now': 11, 'key': 'g52-cred', 'chain': 1e308})
+a.feed({'t': 'event', 'now': 10, 'seq': 1, 'key': 'g52-cred', 'chain': 'x'})
+a.feed({'t': 'event', 'now': 11, 'seq': 2, 'key': 'g52-cred', 'chain': 1e308})
 print(json.dumps(out))
 `;
   const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });

@@ -166,7 +166,10 @@ def judge(st, ev):
         out.append(('arm',))
     st['last'] = now
     seq, rebooting = ev.get('seq'), st['bye'] is not None and now - st['bye'] <= GRACE
-    if st['seq'] is not None and seq != st['seq'] + 1:
+    if type(seq) is not int or seq < 1:  # else a line without one would turn the next line's check off
+        trip(f'guard stream line without a sequence number (got {seq!r})')
+        seq = None
+    elif st['seq'] is not None and seq != st['seq'] + 1:
         if not ((maint or rebooting) and seq == 1):
             trip(f'guard stream line {st["seq"] + 1} missing (got {seq}): a line lost or the stream restarted')
     st['seq'] = seq
@@ -380,7 +383,7 @@ class Guard:
                 except OSError as e:
                     record({'time': now, 'error': f'cannot keep {EXPECT}: {e}'})
             act(acts, ev)
-        if ev.get('t') != 'beat' or ev.get('seq', 0) % 30 == 1 or acts:
+        if ev.get('t') != 'beat' or type(ev.get('seq')) is not int or ev['seq'] % 30 == 1 or acts:
             record({k: v for k, v in ev.items() if k not in ('maint', 'drill', 'test')} | {'maint': ev['maint']})
 
 
