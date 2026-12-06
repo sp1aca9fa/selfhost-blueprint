@@ -42,8 +42,11 @@ def parse(line):
     return m[1], m[3], float(m[2]), {k: val(k, v) for k, v in FIELD.findall(m[4])}
 
 
+# Variables that load other code into a process, or point Claude Code's sign-in API (CLAUDE_CODE_API_BASE_URL)
+# or Remote Control's bridge (CLAUDE_BRIDGE_BASE_URL) elsewhere, which no managed setting pins (G52 fix 2 item 6):
+# a session never starts with any of them, so a chain carrying one is not Claude's.
 LOADERS = {'LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'BUN_BE_BUN', 'BUN_OPTIONS', 'BUN_INSPECT', 'BUN_INSPECT_CONNECT_TO',
-           'NODE_OPTIONS'}
+           'NODE_OPTIONS', 'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_BRIDGE_BASE_URL'}
 
 
 def proc(pid):

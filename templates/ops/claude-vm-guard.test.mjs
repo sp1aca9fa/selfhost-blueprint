@@ -110,6 +110,20 @@ test('G52 stream: the top process carries its unit\'s MainPID (read again only f
   assert.equal(e[3].ppid, 8);
 });
 
+// fix 2 item 6: the two address variables a managed setting does not pin (the sign-in's API and Remote
+// Control's bridge) mark the process like a loader: a chain carrying them is not Claude's
+test('G52 stream: a process started with CLAUDE_CODE_API_BASE_URL or CLAUDE_BRIDGE_BASE_URL is sent with them as env', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', 'HOME=/h\0CLAUDE_BRIDGE_BASE_URL=http://127.0.0.1:9\0'],
+    700: [600, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', 'CLAUDE_CODE_API_BASE_URL=http://127.0.0.1:9\0PATH=/bin\0'],
+  });
+  const { lines } = stream(`type=SYSCALL msg=audit(1765000000.1:1): syscall=257 success=yes ppid=600 pid=700 auid=4294967295 uid=1001 exe="/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:1): \n`,
+    { systemctl: 'echo 600' });
+  const e = lines.find((l) => l.t === 'event');
+  assert.deepEqual(e.chain.slice(0, 2).map((p) => p.env), [['CLAUDE_CODE_API_BASE_URL'], ['CLAUDE_BRIDGE_BASE_URL']]);
+});
+
 test('G52 stream: a beat says what it cannot read (no nft table, no auditctl) instead of guessing', () => {
   procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
   const { lines } = stream('', { nft: 'exit 1', auditctl: 'exit 1' });
