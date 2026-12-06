@@ -16,10 +16,11 @@ const hex = (s) => Buffer.from(s).toString('hex').toUpperCase();
 beforeEach(() => { T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'claude-vm-guard-'))); });
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 
-// pid: [ppid, exe, uid, cgroup]
+// pid: [ppid, exe, uid, cgroup, environ]
 function procTree(tree) {
   w(join(T, 'proc/sys/kernel/random/boot_id'), 'b00t-1d\n');
-  for (const [pid, [ppid, exe, uid, cg]] of Object.entries(tree)) {
+  for (const [pid, [ppid, exe, uid, cg, env]] of Object.entries(tree)) {
+    if (env !== undefined) w(join(T, 'proc', pid, 'environ'), env);
     const d = join(T, 'proc', pid);
     w(join(d, 'stat'), `${pid} (a (b) c) S ${ppid} 1 1 0\n`); // a comm with ") " in it
     if (exe) fs.symlinkSync(exe, join(d, 'exe'));
@@ -49,7 +50,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
     500: [1, '/usr/bin/bash', 1001, '/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service'], // a cgroup the user named under their own manager
-    900: [500, '/usr/bin/cat', 1001, '/system.slice/claude-rc@saku.service'],
+    900: [500, '/usr/bin/cat', 1001, '/system.slice/claude-rc@saku.service', 'HOME=/h\0LD_PRELOAD=/tmp/x.so\0BUN_BE_BUN=1\0LD_X=1\0'],
   });
   const at = 'msg=audit(1765000000.123:41):';
   const input = [
@@ -80,7 +81,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
     t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900,
     auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
     chain: [
-      { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' },
+      { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service', env: ['BUN_BE_BUN', 'LD_PRELOAD'] },
       { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service' }, // sent whole: no unit rule matches it
       { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' },
     ],
@@ -177,12 +178,15 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
     'a chain without pid 1': [claude[0]],
     'tmux in an rc unit': [{ ...tmux[0], unit: 'claude-rc@a.service' }, { ...tmux[1], unit: 'claude-rc@a.service' }, SYSD],
     'systemd reading the credentials file': [SYSD],
+    'Claude Code started with BUN_BE_BUN (it runs any script)': [{ ...claude[0], env: ['BUN_BE_BUN'] }, SYSD],
+    'a Claude Code parent started with LD_PRELOAD': [child[0], { ...claude[0], env: ['LD_PRELOAD'] }, SYSD],
   };
   for (const [what, chain] of Object.entries(bad)) {
     const acts = judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain), ev(3, 3, ['g52-mem'], chain)]);
     assert.equal(trips(acts).length, 1, what);
     assert.match(trips(acts)[0], /the sign-in read by/, what);
   }
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ ...claude[0], env: ['BUN_BE_BUN'] }, SYSD])]))[0], /by \S+ \(pid 600, .*\), started with BUN_BE_BUN:/);
   // a pid freed and taken by Claude Code before the chain was read: the audit record's own exe or uid differ
   for (const [what, o] of [['cat', { exe: '/usr/bin/cat' }], ['another uid', { uid: '1002' }], ['another pid', { pid: 601 }]]) {
     assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude, o)]))[0] ?? '', /the sign-in read by/, what);

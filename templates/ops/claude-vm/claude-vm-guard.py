@@ -54,8 +54,8 @@ def claude_chain(chain):
     uid = procs[0].get('uid')
     for i, p in enumerate(procs):
         unit, exe = p.get('unit') or '', p.get('exe') or ''
-        if not UNIT.fullmatch(unit) or p.get('uid') != uid or uid in (0, None):
-            return False
+        if not UNIT.fullmatch(unit) or p.get('uid') != uid or uid in (0, None) or p.get('env'):
+            return False  # 'env': started with a variable that loads other code (LD_PRELOAD, BUN_BE_BUN...)
         top = i == len(procs) - 1
         if not (exe.startswith(VERSIONS) or (top and exe == TMUX and TMUX_UNIT.fullmatch(unit) and p.get('ppid') == 1)):
             return False
@@ -222,6 +222,9 @@ def judge(st, ev):
     if admin:
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
+    loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
+    if loaders:
+        who += f', started with {" ".join(loaders)}'
     paths = ', '.join(p for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
         if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):

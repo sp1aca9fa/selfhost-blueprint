@@ -37,6 +37,10 @@ def parse(line):
     return m[1], m[3], float(m[2]), {k: val(k, v) for k, v in FIELD.findall(m[4])}
 
 
+LOADERS = {'LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'BUN_BE_BUN', 'BUN_OPTIONS', 'BUN_INSPECT', 'BUN_INSPECT_CONNECT_TO',
+           'NODE_OPTIONS'}
+
+
 def proc(pid):
     try:
         with open(f'{PROC}/{pid}/stat') as f:
@@ -53,7 +57,15 @@ def proc(pid):
         # manager could take any name, so its full path is sent and no unit rule matches it
         m = re.fullmatch(r'0::/(?:system\.slice/)?([^/\s]+)', cg)  # a system unit, or init.scope
         unit = m[1] if m else cg
-        return {'pid': pid, 'ppid': ppid, 'exe': exe, 'uid': uid, 'unit': unit}
+        out = {'pid': pid, 'ppid': ppid, 'exe': exe, 'uid': uid, 'unit': unit}
+        try:  # the environment it was started with: a variable that loads other code into it (never in a session)
+            with open(f'{PROC}/{pid}/environ', 'rb') as f:
+                env = sorted({v.split(b'=', 1)[0].decode('utf-8', 'replace') for v in f.read().split(b'\0') if v} & LOADERS)
+            if env:
+                out['env'] = env
+        except OSError:
+            pass
+        return out
     except (OSError, ValueError, IndexError, StopIteration):
         return None
 
