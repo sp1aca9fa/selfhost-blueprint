@@ -8,6 +8,10 @@ Requires=auditd.service
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/claude-guard-stream
 Restart=no
+# The last to go when memory runs out (G52 plan review 7): an OOM kill of the stream reads on the box as
+# tampering and stops the VM. auditd gets the same (claude-guard-auditd.conf).
+OOMScoreAdjust=-1000
+MemoryMin=64M
 
 [Install]
 WantedBy=multi-user.target

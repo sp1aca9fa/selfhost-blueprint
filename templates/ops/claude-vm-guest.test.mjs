@@ -233,6 +233,9 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
     assert.match(s, /COREPACK_HOME=\/opt\/claude-vm\/corepack/);
     // fix 1a item 1: Claude Code's own git (outside the sandbox) is the root-owned wrapper
     assert.match(s, /^Environment=HOME=\/home\/claude \S+ PATH=\/opt\/claude-vm\/bin:\/home\/claude\/\.local\/bin:/m, u);
+    // G52 hole 12: no crash reports or telemetry (each lookup a refused name); the auto-update still runs
+    assert.match(s, /^Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1$/m, u);
+    assert.doesNotMatch(s, /^Environment=.*NONESSENTIAL_TRAFFIC/m, u);
   }
   const rc = read(join(GUEST, 'claude-rc@.service'));
   assert.match(rc, /^UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN$/m);
@@ -251,6 +254,17 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   }
   // the hook copy is tora-v2's guard as committed
   assert.match(read(join(GUEST, 'hooks/tora-v2/no-turso.py')), /DATABASE_AUTH_TOKEN/);
+});
+
+test('guest-setup: snapd purged where it is installed (its own updates read as tampering, G52)', () => {
+  exe(join(BIN, 'snap'), 'exit 0');
+  exe(join(BIN, 'apt-get'), `echo "apt-get $*" >>"$FAKE/log"; [ ! -f "$FAKE/apt-fail" ] && rm -f "$BIN/snap"`);
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd'), log().join('\n'));
+  exe(join(BIN, 'snap'), 'exit 0');
+  w(f('apt-fail'));
+  assert.match(setup().out, /FAIL: apt-get could not purge snapd/);
 });
 
 // fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;
@@ -538,6 +552,11 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   assert.ok(m.permissions.deny.includes('Edit(~/code/**/.claude/hooks/**)'));
   for (const k of ['allowManagedPermissionRulesOnly', 'allowManagedHooksOnly', 'allowManagedMcpServersOnly']) assert.equal(m[k], true, k);
   assert.deepEqual(m.allowedMcpServers, []);
+  // G52 hole 2: the keys that would send claude's traffic (and its token) elsewhere, pinned over any user or
+  // project settings' env (precedence per key: unverified without a VM; verify's pb session plants them)
+  assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',
+    NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com' });
   // fix 1a item 2: the hook runs outside the sandbox, so with an empty environment (no BASH_ENV or PATH a
   // project's env could set) and the project folder passed by name
   assert.deepEqual(m.hooks.PreToolUse, [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/env -i PATH=/usr/bin:/bin "CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py' }] }]);
@@ -601,7 +620,26 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
     ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service'],
     // upgrades restart neither auditd nor the stream (either stops the VM)
-    ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+    ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf'],
+    // auditd kept from the OOM killer; no module loads or kexec after boot (holes 5 and 6)
+    ['claude-guard-auditd.conf', 'etc/systemd/system/auditd.service.d/claude-guard.conf'],
+    ['claude-guard-lockdown.service', 'etc/systemd/system/claude-guard-lockdown.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+  // the lockdown linked by guest-setup itself, not enabled through pid 1 (whose write would trip the guard)
+  assert.equal(fs.readlinkSync(r('etc/systemd/system/multi-user.target.wants/claude-guard-lockdown.service')), '/etc/systemd/system/claude-guard-lockdown.service');
+  const ld = read(join(GUEST, 'claude-guard-lockdown.service'));
+  assert.match(ld, /^ExecStart=\/usr\/sbin\/sysctl -q -w kernel\.kexec_load_disabled=1 kernel\.modules_disabled=1$/m);
+  assert.match(ld, /^After=multi-user\.target claude-guest-wall\.service auditd\.service claude-guard-stream\.service$/m);
+  assert.match(ld, /^WantedBy=multi-user\.target$/m);
+  assert.ok(!L.some((l) => /lockdown/.test(l)), 'not started during setup: from the next boot');
+  for (const u of [read(join(GUEST, 'claude-guard-auditd.conf')), read(join(GUEST, 'claude-guard-stream.service'))]) {
+    assert.match(u, /^OOMScoreAdjust=-1000$/m);
+    assert.match(u, /^MemoryMin=64M$/m);
+  }
+  // hole 2: cron for no user; no snapd here, so nothing purged
+  assert.equal(read(r('etc/cron.allow')), '');
+  assert.equal(fs.statSync(r('etc/cron.allow')).mode & 0o777, 0o644);
+  assert.ok(!L.some((l) => /purge/.test(l)));
+  assert.deepEqual(managed().env, json(join(GUEST, 'managed-settings.json')).env, 'the generated settings keep the pins');
   assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
   for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
   for (const l of ['sysctl -q -w kernel.yama.ptrace_scope=3', 'augenrules --load', 'systemctl kill -s HUP auditd.service',

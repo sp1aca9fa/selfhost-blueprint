@@ -217,7 +217,17 @@ if ! command -v auditctl >/dev/null; then
   CHANGED=1
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q auditd >/dev/null || fail "apt-get could not install auditd"
 fi
+# snapd's own updates replace mounts and binaries on its schedule, reading on the box as tampering (G52 plan
+# review 7): a VM has no snaps.
+if command -v snap >/dev/null; then
+  CHANGED=1
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd >/dev/null || fail "apt-get could not purge snapd"
+fi
 put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
+# G52 hole 2: cron for no user (root's own cron.d is root's); an escaped process may not leave a job behind.
+t="$(mktemp)"
+put "$t" "$R/etc/cron.allow" 644
+rm -f "$t"
 # Unattended upgrades restart neither auditd (its package also rewrites a watched unit) nor the stream: either
 # reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
 put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
@@ -242,6 +252,12 @@ CHANGED=$((c0 | CHANGED))
 c0="$CHANGED"; CHANGED=0
 put "$GLIB/claude-guard-stream.py" "$R/usr/local/sbin/claude-guard-stream" 755
 put "$GLIB/claude-guard-stream.service" "$R/etc/systemd/system/claude-guard-stream.service" 644
+# auditd kept from the OOM killer, and the lockdown oneshot (holes 5 and 6): both from the next boot. The
+# lockdown's link is made here, not through pid 1 (whose write in the unit folder would trip the guard).
+put "$GLIB/claude-guard-auditd.conf" "$R/etc/systemd/system/auditd.service.d/claude-guard.conf" 644
+put "$GLIB/claude-guard-lockdown.service" "$R/etc/systemd/system/claude-guard-lockdown.service" 644
+w="$R/etc/systemd/system/multi-user.target.wants/claude-guard-lockdown.service"
+[ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-guard-lockdown.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-guard-lockdown.service "$w"; }
 if [ "$CHANGED" = 1 ]; then
   systemctl daemon-reload
   systemctl enable --quiet claude-guard-stream.service || fail "could not enable claude-guard-stream"
