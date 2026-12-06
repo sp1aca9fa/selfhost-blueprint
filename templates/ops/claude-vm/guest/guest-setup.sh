@@ -218,6 +218,10 @@ if ! command -v auditctl >/dev/null; then
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q auditd >/dev/null || fail "apt-get could not install auditd"
 fi
 put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
+# Unattended upgrades restart neither auditd (its package also rewrites a watched unit) nor the stream: either
+# reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
+put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
+put "$GLIB/claude-guard-needrestart.conf" "$R/etc/needrestart/conf.d/claude-guard.conf" 644
 if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ]; then
   CHANGED=1
   sysctl -q -w kernel.yama.ptrace_scope=3 || fail "could not set kernel.yama.ptrace_scope=3"

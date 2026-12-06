@@ -599,7 +599,11 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
     ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
-    ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+    ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service'],
+    // upgrades restart neither auditd nor the stream (either stops the VM)
+    ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+  assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
+  for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
   for (const l of ['sysctl -q -w kernel.yama.ptrace_scope=3', 'augenrules --load', 'systemctl kill -s HUP auditd.service',
     'systemctl enable --quiet claude-guard-stream.service', 'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
