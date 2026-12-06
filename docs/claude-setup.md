@@ -74,7 +74,7 @@ repeating it, so a session loads it only when it does agent work. It holds:
 - **Tier 3**: the strongest automated layer before the owner, for what the normal loop cannot
   verify (irreversible actions on real data, the safety net's own code, including the loop's review
   steps and a reviewer's text, integrity formats, changes across repos or the server, a Tier 2 bug
-  open after 2 rounds): a reviewed plan, a rehearsal on a copy, a second adversarial review, one
+  open after 2 rounds): a reviewed plan, a rehearsal on a copy, an adversarial review when `/build` section 2 step 5 calls for it, one
   different approach before the owner.
 - **Models and efforts** exactly from the profile's table (set once from the risk class,
   [claude/README.md](../claude/README.md)).

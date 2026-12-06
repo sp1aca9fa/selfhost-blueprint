@@ -108,7 +108,7 @@ and `effort` when it starts an agent, and never goes below them.
 |---|---|---|
 | builder | Sonnet, medium | Tier 1 chunks: glue, texts, docs, tests, UI without risky logic |
 | builder-heavy | Opus, high | Tier 2 and 3, design, an ambiguous spec, after the builder failed; Tier 3 plans |
-| code-reviewer-light | Sonnet, medium | Tier 1 review |
+| code-reviewer-light | Sonnet, medium | Tier 1 is not reviewed per task; `Mode: actions`; acceptance script check |
 | code-reviewer | Opus, high | Tier 2 review; Tier 3 plan, normal and adversarial reviews |
 | ux-reviewer | Sonnet, medium | visible changes, from screenshots only |
 | trust-reviewer | Sonnet, medium | visible changes showing numbers, money or risk (projects that need it) |

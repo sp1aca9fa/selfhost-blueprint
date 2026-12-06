@@ -117,7 +117,8 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 | builder-heavy | opus | high | |
 | code-reviewer-light | sonnet | medium | |
 | code-reviewer | opus | high | |
-| Tier 3: builder-heavy, code-reviewer | opus | xhigh | plan, build, normal and adversarial review |
+| Tier 3: builder-heavy | opus | high | plan, build |
+| Tier 3: code-reviewer | opus | xhigh | plan, normal and adversarial review |
 | ux-reviewer | sonnet | medium | visible changes |
 | trust-reviewer | - | - | <used or not, and why> |
 | acceptance-tester | sonnet | high | visible changes, with `docs/acceptance.md` |
@@ -133,13 +134,13 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 
 ## Reviews used
 
-- Tier 0: none. Tier 1: code-reviewer-light (+ ux-reviewer, acceptance-tester if visible). Tier 2:
+- Tier 0: none. Tier 1: none per task (the weekly system review, `/build` section 10). Tier 2:
   code-reviewer (+ ux-reviewer, trust-reviewer, acceptance-tester if visible; + security-reviewer
   on Security paths).
 - Doc review (`/build` section 9), in any tier, Tier 0 included: doc level 1 consistency; level 2
-  consistency and clarity; level 3 consistency, source, examples and adversarial; triage
+  consistency and clarity; level 3 consistency and adversarial, examples and source as `/build` section 9 says; triage
   (`Mode: docs`) when two or more ran.
-- Tier 3: code-reviewer on the plan, then code-reviewer normal and adversarial, triage
+- Tier 3: code-reviewer on the plan, then code-reviewer normal; adversarial and triage only as `/build` section 2, step 5 says
   (+ ux-reviewer, trust-reviewer, acceptance-tester if visible; + security-reviewer on Security
   paths).
 - Owner's actions file: code-reviewer-light with `Mode: actions`, once per task, when items with
