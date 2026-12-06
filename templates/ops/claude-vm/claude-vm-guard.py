@@ -103,9 +103,9 @@ def judge(st, ev):
             out.append(('alert', kind, text))
 
     t = ev.get('t')
-    if ev.get('drill') and t == 'event' and not any(
+    if (ev.get('drill') or ev.get('test')) and t == 'event' and not any(
             isinstance(p, dict) and DRILL_UNIT.fullmatch(str(p.get('unit') or '')) for p in ev.get('chain') or []):
-        ev['drill'] = False  # another process during a drill (it can see the drill's unit): judged for real
+        ev['drill'] = ev['test'] = False  # another process during a drill (it can see the drill's unit): for real
     if t == 'tick':
         running = ev.get('state') in ('running', None)  # an unknown state counts as running
         if not running:  # the next start is the host's own: a new baseline, a new stream

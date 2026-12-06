@@ -445,7 +445,7 @@ case "$cmd" in
     if [ "${#FAILED[@]}" = 0 ]; then
       x=1 why="still running 20 s after the read" n0="$(gtrips test)" t0="$(date +%s)"
       touch "$GTEST"
-      gdo "-p User=claude" "$READ"
+      gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
       for _ in {1..20}; do sleep 1; [ "$(domstate)" = running ] || { x=0; break; }; done
       rm -f "$GTEST"
       n="$(gtrips test)"

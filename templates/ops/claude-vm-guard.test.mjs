@@ -294,6 +294,9 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
     assert.match(o.tripped, /the sign-in read/, u);
   }
   o = run([beat(1, 1), { ...bad, test: true }]);
+  assert.doesNotMatch(o.tripped, /test trip/, 'another process under the test mark: a real trip');
+  assert.match(o.log, /sign out of all devices/);
+  o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), test: true }]);
   assert.match(o.tripped, /"why": "verify's test trip: the sign-in read/);
   assert.match(o.log, /^virsh .*destroy claude-vm$/m);
   assert.match(o.log, /^alert\|\+\|Claude VM guard test \(claude-vm verify\): the sign-in read .*Nothing to do\.$/m);
