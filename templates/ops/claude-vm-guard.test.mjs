@@ -413,9 +413,13 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.equal(o.tripped, '');
   assert.doesNotMatch(o.log, /destroy/);
   assert.match(o.log, /^alert\|-\|Claude VM tripwire \(GUARD_ACT=alert: the VM keeps running\)/m);
-  // the VM keeps running, so no latch: a later trip alerts too, at most one a minute (plan review 11)
-  o = run([beat(1, 1), bad, { ...bad, seq: 3, now: 40 }, { ...bad, seq: 4, now: 71 }], { GUARD_ACT: 'alert' });
-  assert.equal(o.log.match(/GUARD_ACT=alert: the VM keeps running/g).length, 2, o.log);
+  // the VM keeps running, so no latch (plan review 11); fix 1 item 15: each kind of trip alerts once a day
+  // (its details aside: who, counts, values), so a wall that stays changed does not alert every beat
+  const wl = (now, seq) => beat(now, seq, { wall: `w${seq}` });
+  o = run([beat(1, 1), wl(120, 2), wl(240, 3), wl(360, 4)], { GUARD_ACT: 'alert' });
+  assert.equal(o.log.match(/GUARD_ACT=alert: the VM keeps running/g).length, 1, o.log);
+  o = run([beat(1, 1), bad, { ...bad, seq: 3, now: 40 }, wl(100, 4), { ...bad, seq: 5, now: 86409 }, { ...bad, seq: 6, now: 86420 }], { GUARD_ACT: 'alert' });
+  assert.deepEqual(o.log.match(/keeps running\): [^(]*/g), ['keeps running): the sign-in read by /usr/bin/cat ', "keeps running): the VM's own wall changed ", 'keeps running): the sign-in read by /usr/bin/cat '], o.log);
   o = run([beat(1, 1), bad], { GUARD_ACT: 'Alert ' });
   assert.match(o.log, /^virsh .*destroy claude-vm$/m, 'a value that is not exactly alert stops the VM');
   // the plug pulled though virsh fails: the qemu pid gone or unknown says to stop it by hand
@@ -679,4 +683,10 @@ print(json.dumps(out))
   const out = JSON.parse(p.stdout.trim());
   assert.equal(out.length, 1, out.join('\n'));
   assert.match(out[0], /^trip:the guard could not judge a line \(AttributeError: .*"chain": "x"/);
+  // fix 1 item 15: in alert mode the VM runs on, so a line it cannot judge alerts once a day, not on every line
+  const q = spawnSync('python3', ['-I', '-c', py.replace("a.feed({'t': 'event', 'now': 10, 'seq': 1, 'key': 'g52-cred', 'chain': 'x'})",
+    "[a.feed({'t': 'event', 'now': n, 'mono': n, 'seq': n, 'key': 'g52-cred', 'chain': 'x'}) for n in (10, 20, 200)]"), GUARD],
+  { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_ACT: 'alert', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
+  assert.equal(q.status, 0, q.stderr);
+  assert.equal(JSON.parse(q.stdout.trim()).length, 1, q.stdout);
 });

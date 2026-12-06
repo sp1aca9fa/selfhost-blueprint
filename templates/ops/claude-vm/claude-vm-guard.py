@@ -118,6 +118,28 @@ def new_state():
     return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False}
 
 
+ALERT_TRIP_EVERY = 86400  # GUARD_ACT=alert: each kind of trip alerts once a day (fix 1 item 15)
+
+
+def trip_kind(why):
+    """A trip's reason without its details: the text before ' by ', ' (' or ': ', its numbers as '#'
+    ('the sign-in read by X', '# packets refused', "the VM's own wall changed (wall a -> b)")."""
+    return re.sub(r'\d+', '#', re.split(r' by | \(|: ', why, maxsplit=1)[0])
+
+
+def alert_due(st, why, ev):
+    """In alert mode the VM keeps running, so no latch (plan review 11): a trip alerts once a day per kind
+    (fix 1 item 15), or a wall left changed would alert every beat. Any other mode, a drill and the test trip:
+    always due (the latch, or only a record)."""
+    if ACT != 'alert' or ev.get('drill') or ev.get('test'):
+        return True
+    k, mono = 'trip:' + trip_kind(why), ev.get('mono', ev['now'])
+    if mono - st['sent'].get(k, -1e12) < ALERT_TRIP_EVERY:
+        return False
+    st['sent'][k] = mono
+    return True
+
+
 def judge(st, ev):
     """One event in, the actions out: ('trip', why, own), ('alert', kind, text), ('arm',). own: a trip for the
     VM's own act (a read, a write or a change the VM made), after which its disk is not trusted (reset
@@ -131,13 +153,8 @@ def judge(st, ev):
         st['since'] = mono  # silence counts from the guard's start at the earliest
 
     def trip(why, own=False):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
-        if st['tripped']:
+        if st['tripped'] or not alert_due(st, why, ev):
             return
-        if ACT == 'alert' and not (ev.get('drill') or ev.get('test')):
-            # the VM keeps running, so no latch (plan review 11): each trip alerts, at most one a minute
-            if mono - st['sent'].get('trip', -1e12) < 60:
-                return
-            st['sent']['trip'] = mono
         out.append(('trip', why, own))
         st['tripped'] = not ev.get('drill', False) and ACT != 'alert'
 
@@ -451,7 +468,7 @@ class Guard:
                 acts = judge(self.st, ev)
             except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)
                 why = f'the guard could not judge a line ({type(e).__name__}: {e}): {json.dumps(ev, default=str)[:200]}'
-                acts = [] if self.st['tripped'] else [('trip', why)]
+                acts = [] if self.st['tripped'] or not alert_due(self.st, why, ev) else [('trip', why)]
                 self.st['tripped'] = self.st['tripped'] or (not ev.get('drill', False) and ACT != 'alert')
             if self.st['expect'] != x0:
                 try:

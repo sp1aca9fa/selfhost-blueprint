@@ -303,7 +303,7 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   own; the install refuses an empty one) gets the trips,
   so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
   `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
-  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, every trip, at most one a minute). A fault of the guard itself (a line it
+  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day for each kind of trip). A fault of the guard itself (a line it
   cannot read) trips too, so its reason may name the guard rather than the VM; a guard stuck
   for a minute is killed and restarted by systemd's watchdog, and installing again restarts it when its
   code or unit changed. Verify drills each tripwire
