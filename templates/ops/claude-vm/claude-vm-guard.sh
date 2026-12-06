@@ -61,7 +61,9 @@ case "$1" in
     [ $# = 1 ] || usage
     if [ -e "$TRIPPED" ]; then echo "tripped: $(clean <"$TRIPPED")"; else echo "tripped: no"; fi
     echo "guard: $(systemctl is-active claude-vm-guard.service 2>/dev/null || true)"
-    tail -n 20 "$RECORD" 2>/dev/null | clean || echo "no record yet ($RECORD)" ;;
+    # the older file too: just after a rotation the current one holds only a few lines
+    if [ -e "$RECORD" ] || [ -e "$RECORD.1" ]; then cat "$RECORD.1" "$RECORD" 2>/dev/null | tail -n 20 | clean || true
+    else echo "no record yet ($RECORD)"; fi ;;
   maint)
     [ $# = 2 ] || usage
     case "$2" in on) mark "$MAINT" ;; off) rm -f "$MAINT" ;; *) usage ;; esac ;;

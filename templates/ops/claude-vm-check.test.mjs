@@ -1015,6 +1015,14 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   conf('GUARD_HC_URL', '');
   g(['reset']);
   assert.deepEqual(urls(), []);
+  // status: the last 20 record lines across both files (just after a rotation the current one is short)
+  assert.match(g(['status']).out, /no record yet/);
+  w(r('var/log/claude-vm-guard/record.jsonl.1'), Array.from({ length: 30 }, (_, i) => `{"n":${i}}`).join('\n') + '\n');
+  w(r('var/log/claude-vm-guard/record.jsonl'), '{"n":30}\n');
+  a = g(['status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /\{"n":11\}[^]*\{"n":29\}\n\{"n":30\}/);
+  assert.doesNotMatch(a.out, /\{"n":10\}/);
 });
 
 test('G52: with GUARD_HC_URL the hourly run pings the trips\' check while the guard runs and nothing tripped; a queued trip is retried each minute and holds that ping', () => {
