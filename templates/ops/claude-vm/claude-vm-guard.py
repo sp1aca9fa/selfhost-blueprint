@@ -410,15 +410,17 @@ def channel_path():
 
 
 def stream_reader(g):
+    keep = False
     while True:
         try:
-            read_stream(g)
-        except Exception as e:  # a guard bug: the reader starts again (the gap check sees lost lines)
+            read_stream(g, keep)
+        except Exception as e:  # a guard bug: the reader starts again, keeping the sequence (lines lost meanwhile trip)
             record({'time': time.time(), 'reader': 'stream', 'error': f'{type(e).__name__}: {e}'})
+            keep = True
             time.sleep(2)
 
 
-def read_stream(g):
+def read_stream(g, keep=False):
     while True:
         p = channel_path()
         if not p:
@@ -431,8 +433,10 @@ def read_stream(g):
             s.close()
             time.sleep(2)
             continue
-        with g.lock:
-            g.st['seq'] = None  # a new connection: lines sent while none was open are lost by design
+        if not keep:
+            with g.lock:
+                g.st['seq'] = None  # a new connection: lines sent while none was open are lost by design
+        keep = False
         record({'time': time.time(), 'connected': p})
         buf, first = b'', True
         while True:

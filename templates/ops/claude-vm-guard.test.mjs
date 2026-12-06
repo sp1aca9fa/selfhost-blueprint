@@ -355,9 +355,10 @@ g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_STREAM': 1})
 g.channel_path = lambda: 'pair'
 fed = []
 class G:
-    lock = threading.Lock(); st = {}
+    lock = threading.Lock(); st = {'seq': None}
     def feed(self, ev):
-        fed.append(ev.get('t'))
+        fed.append(ev.get('t') if ev.get('seq') != 5 else ['event', self.st['seq']])  # the sequence seen when line 5 comes
+        self.st['seq'] = ev.get('seq')
         if ev.get('t') == 'bye': raise RuntimeError('a guard bug')
 threading.Thread(target=g.stream_reader, args=(G(),), daemon=True).start()
 for l in ({'t': 'beat', 'seq': 1}, {'t': 'tick', 'state': 'shut off'}, {'t': 'dns', 'name': 'x', 'from': '1'}, {'t': 'event', 'seq': 2}):
@@ -372,7 +373,8 @@ print(json.dumps(fed))
 `;
   const p = spawnSync('python3', ['-I', '-c', py, GUARD, T], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
   assert.equal(p.status, 0, p.stderr);
-  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'audit', 'bye', 'event']);
+  // line 5 is read after the restart with line 4's sequence kept (a new connection without a bug clears it)
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'audit', 'bye', ['event', 4]]);
   const rec = fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8');
   assert.match(rec, /"garbage":"\[\[\[/);
   assert.match(rec, /"reader":"stream","error":"RuntimeError: a guard bug"/);
