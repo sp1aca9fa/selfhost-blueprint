@@ -104,6 +104,7 @@ function fresh() {
   w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
   w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=.*$/m, 'OWNER_USER=owner'));
   w(f('clock'), `${T0}\n`);
+  unit('claude-vm-guard.service', { state: 'active' });
   setUp(3600);
   w(r('proc/sys/kernel/random/boot_id'), 'boot-1\n');
   // the Wi-Fi: wlp1s0 under NetworkManager; the router 192.168.1.1
@@ -947,4 +948,22 @@ test('backups-check: a copy dated within 30 days that the last run saw is gone: 
   assert.match(a.out, /tora: newest 2026-12-04, 32 copies in \S+\/srv-tora\n/);
   assert.equal(run('backups-check.sh', ['x']).code, 2);
   assert.match(backups({ FAKE_UID: '1000' }).out, /run as root/);
+});
+
+test('G52: a guard not running alerts once a day; a VM stopped by a trip alerts the reset steps, not the down alert, and is not started', () => {
+  w(f('vmstate'), 'running\n');
+  unit('claude-vm-guard.service', { state: 'failed' });
+  check();
+  assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm is unwatched/);
+  fs.rmSync(f('sent'), { force: true });
+  tick(60);
+  check();
+  assert.doesNotMatch(read(f('sent')) ?? '', /not running/);
+  unit('claude-vm-guard.service', { state: 'active' });
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"the sign-in read by cat"}\n');
+  w(f('vmstate'), 'shut off\n');
+  for (let i = 0; i < 6; i++) { tick(60); check(); }
+  assert.match(sent(), /claude-vm stays stopped after the guard tripped \(\{"why":"the sign-in read by cat"\} \): sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/);
+  assert.doesNotMatch(sent(), /is shut off for/);
+  assert.ok(!log().some((l) => / start /.test(l)));
 });

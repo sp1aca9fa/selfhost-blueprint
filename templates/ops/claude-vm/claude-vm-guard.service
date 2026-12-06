@@ -1,0 +1,16 @@
+[Unit]
+Description=Claude's VM: the guard (G52: reads the VM's guard stream, the fence's drops and lookups; pulls the plug on a tripwire)
+# Up before libvirtd, so the VM's autostart finds it (the qemu hook refuses a start without it); stopped
+# after libvirt-guests at shutdown, so it watches the VM until the VM is down.
+Before=libvirtd.service libvirt-guests.service
+# Not an app (listed in /etc/selfhost-box/not-apps): box-stop leaves it running with the VM.
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/claude-vm-guard run
+# A crash restarts it (its record says so); the trip itself stands in the state file the hook reads.
+Restart=always
+RestartSec=2
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

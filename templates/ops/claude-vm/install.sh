@@ -26,18 +26,19 @@ WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed255
 LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
   "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
   "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
-  "backups-check.sh:$R/usr/local/sbin/backups-check")
+  "backups-check.sh:$R/usr/local/sbin/backups-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard")
 # The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
-# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only.
+# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only. G52: the
+# guard (claude-vm-guard.service), enabled before the VM is made or started: the hook refuses a start without it.
 UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service claude-vm-check.timer
-  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer)
+  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer claude-vm-guard.service)
 TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 # Ubuntu confines libvirtd with AppArmor; its hook execs the wall script, which the profile may not allow:
 # one line in the profile's local include lets it (fix 1b item 18). Only that line is ever added or removed.
 AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
 AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
-PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
+PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack)
 TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
 V=(virsh -c qemu:///system)
@@ -113,6 +114,8 @@ if [ "$UN" = 1 ]; then
     fi
     change "${V[@]}" undefine "$VM_NAME" # its disk stays: it may hold unpushed work
   fi
+  # The guard only once the VM is gone (G52): until then it watches the VM's shutdown.
+  [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-guard.service
   [ ! -x "$WALL" ] || change "$WALL" unload
   # The AppArmor line goes whether or not the hook is still there (fix 2 item 8): a run stopped between the
   # two would otherwise keep the PUx line for good.
@@ -310,6 +313,22 @@ for l in "${LINKS[@]}"; do
 done
 put "$SRC/qemu-hook" "$HOOK" 755
 HOOKNEW="$PUT"
+# All the units: not-apps lines first (box-stop refuses a unit it cannot place), the units with the owner
+# filled in; the guard started now, before any VM start (the hook refuses one without it).
+for u in "${UNITS[@]}"; do
+  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
+  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
+  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
+done
+UP=0
+for u in "${UNITS[@]}"; do
+  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
+  put "$W/$u" "$SD/$u" 644
+  UP=$((UP | PUT))
+done
+[ "$UP" = 0 ] || change systemctl daemon-reload
+[ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-guard.service
+[ "$DRY" = 1 ] || systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service does not run (journalctl -u claude-vm-guard): no VM starts without it"
 if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
   { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
   change install -D -m 644 "$W/aa-local" "$AAL"
@@ -424,6 +443,8 @@ if [ "$HAVE_DOM" = 0 ]; then
     echo "$NAME: virt-install does not know ubuntu24.04: using linux2022"
   fi
   [ ! -x "$WALL" ] && [ "$DRY" = 0 ] || change "$WALL" unload
+  # A new VM has no guard stream until its guest setup: the guard waits for its first line again (G52).
+  [ ! -e "$STATE/claude-vm-guard.armed" ] || change rm -f "$STATE/claude-vm-guard.armed"
   # The disk's I/O capped by libvirt's iotune (fix 1b item 21: the slice's io.weight does nothing under the
   # none or mq-deadline schedulers). A failed start is most often the hook refused (fix 1b item 18).
   if ! change virt-install --connect qemu:///system --import --name "$VM_NAME" --memory "$VM_RAM_MB" --vcpus "$VM_VCPUS" --cpu host-passthrough \
@@ -481,8 +502,7 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
   change rm -f "$VD/seed.iso"
 fi
 
-# The daily bundles' folder (owner-only); then all the units: not-apps lines first (box-stop refuses a unit
-# it cannot place), the units with the owner filled in, the timers enabled.
+# The daily bundles' folder (owner-only); then the timers enabled (the units went in with the hook).
 if [ ! -d "$BD" ]; then
   change mkdir -p "$BD"
   change chmod 700 "$BD"
@@ -490,18 +510,6 @@ if [ ! -d "$BD" ]; then
 elif [ "$(stat -c %a "$BD")" != 700 ]; then
   change chmod 700 "$BD"
 fi
-for u in "${UNITS[@]}"; do
-  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
-  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
-  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
-done
-UP=0
-for u in "${UNITS[@]}"; do
-  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
-  put "$W/$u" "$SD/$u" 644
-  UP=$((UP | PUT))
-done
-[ "$UP" = 0 ] || change systemctl daemon-reload
 for u in "${TIMERS[@]}"; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
 done
@@ -531,10 +539,15 @@ else
     CHANGED=1
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
+    # G52: the guard's maintenance mark while the guest setup restarts its stream and changes its baseline
+    # (30 min at most; removed at the end, or by the exit trap on a failure).
+    mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
+    trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
     gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
       { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
       fail "cannot copy the guest files to $GDIR in $VM_NAME"
     "${SSHVM[@]}" "$GRUN" </dev/null || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+    rm -f "$RUN/claude-vm-guard.maint"
   fi
 fi
 

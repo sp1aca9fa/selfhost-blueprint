@@ -31,6 +31,7 @@ case "$*" in
   *) exit 1 ;;
 esac`,
   id: 'echo "${FAKE_UID:-0}"',
+  systemctl: '[ "$*" = "is-active --quiet claude-vm-guard.service" ] && [ ! -f "$FAKE/guard-down" ]',
 };
 const CONF = {
   SIGNIN_MODE: 'login', VM_NAME: 'claude-vm', VM_RAM_MB: '6144', VM_VCPUS: '3', VM_DISK_GB: '40',
@@ -200,6 +201,21 @@ test('the qemu hook loads the wall for the VM on prepare and reconnect, and pass
     assert.deepEqual(hook(args, big), { code: 0, out: '' }, args.join(' '));
   }
   assert.deepEqual(nftLog(), []);
+});
+
+test('G52: the qemu hook refuses a start while a trip stands or the guard is down; a running VM\'s reconnect still loads', () => {
+  for (const [what, setup, re] of [
+    ['a trip', () => w(r(`${ST}/claude-vm-guard.tripped`), '{"why":"the sign-in read by cat"}\n'), /the guard tripped \(\{"why":"the sign-in read by cat"\}.*sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/],
+    ['the guard down', () => w(f('guard-down')), /claude-vm-guard\.service is not running/],
+  ]) {
+    fresh();
+    setup();
+    const a = hook(['claude-vm', 'prepare', 'begin', '-']);
+    assert.equal(a.code, 1, what);
+    assert.match(a.out, re, what);
+    assert.equal(hash(), '', what);
+    assert.equal(hook(['claude-vm', 'reconnect', 'begin', '-']).code, 0, what);
+  }
 });
 
 test('the qemu hook fails closed: non-zero when nft fails, a chain is missing, the WAN state is bad or the conf is', () => {

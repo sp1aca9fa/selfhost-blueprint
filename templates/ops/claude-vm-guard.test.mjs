@@ -78,7 +78,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   assert.deepEqual([b.audit, b.klost, b.rules, b.lost], [2, 7, 2, 0]);
   assert.deepEqual({ ...e, seq: 0 }, {
     t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900,
-    auid: '4294967295', uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
+    auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
     chain: [
       { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' },
       { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: 'claude-rc@saku.service' },
@@ -108,4 +108,130 @@ test('G52 stream: a port that cannot be opened loses the lines without a crash (
   });
   assert.equal(p.status, 1, p.stderr);
   assert.equal(p.stderr, '');
+});
+
+test('G52 stream: an event names its login user; SIGTERM sends a bye saying whether the VM is stopping', async () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  w(join(T, 'passwd'), 'root:x:0:0::/root:/bin/bash\nvmadmin:x:1000:1000::/home/vmadmin:/bin/bash\n');
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'echo stopping; exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'port');
+  w(port);
+  const { spawn } = await import('node:child_process');
+  const p = spawn('python3', ['-I', STREAM], {
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60', GUARD_PASSWD: join(T, 'passwd') },
+  });
+  p.stdin.write('type=SYSCALL msg=audit(1765000000.1:7): syscall=257 success=yes pid=77 auid=1000 uid=0 exe="/usr/bin/cat" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:7): \n'
+    + 'type=CONFIG_CHANGE msg=audit(1765000001.0:8): auid=4294967295 op=add_rule key="x" res=1\n');
+  const lines = () => fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  for (let i = 0; i < 100 && lines().length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+  p.kill('SIGTERM');
+  const code = await new Promise((r) => p.on('exit', r));
+  const ls = lines();
+  assert.equal(code, 0);
+  assert.deepEqual(ls.map((l) => l.t), ['beat', 'event', 'audit', 'bye']);
+  assert.equal(ls[1].auser, 'vmadmin');
+  assert.equal(ls[2].auser, null);
+  assert.deepEqual([ls[3].stopping, ls[3].state], [true, 'stopping']);
+});
+
+// --- the box's guard: judge() through `replay`, one event per line, its actions out ---
+const GUARD = join(HERE, 'claude-vm/claude-vm-guard.py');
+const VMIP = '192.168.123.10';
+function judge(events, env = {}) {
+  const p = spawnSync('python3', ['-I', GUARD, 'replay'], {
+    input: events.map((e) => JSON.stringify(e)).join('\n') + '\n', encoding: 'utf8', timeout: 30000,
+    env: { PATH: '/usr/bin:/bin', VM_IP: VMIP, ALLOW_DOMAINS: 'anthropic.com claude.ai github.com npmjs.org', ...env },
+  });
+  assert.equal(p.status, 0, p.stderr);
+  return p.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+const SYSD = { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' };
+const CC = '/home/claude/.local/share/claude/versions/2.1.0';
+const beat = (now, seq, o = {}) => ({ t: 'beat', now, seq, boot: 'b1', start: 100, wall: 'w', audit: 2, klost: 0, rules: 30, lost: 0, ...o });
+const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, paths: ['/home/claude/.claude/.credentials.json'], auser: null, ...o });
+const trips = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => a[1]);
+
+test('G52 guard: Claude Code in its session reads the sign-in quietly; anything else, a gap in the lines or a baseline change trips, once', () => {
+  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const child = [{ pid: 700, ppid: 600, exe: CC, uid: 1001, unit: 'claude-rc@saku.service' }, ...claude];
+  const tmux = [{ pid: 610, ppid: 605, exe: CC, uid: 1001, unit: 'claude-tmux@a.service' }, { pid: 605, ppid: 1, exe: '/usr/bin/tmux', uid: 1001, unit: 'claude-tmux@a.service' }, SYSD];
+  const quiet = judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude), ev(3, 3, ['g52-cred'], child), ev(4, 4, ['g52-cred'], tmux),
+    ev(5, 5, ['g52-cred'], [SYSD], { paths: ['/etc/claude-vm/token.env'] }),
+    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: 'session-3.scope' }], { auser: 'vmadmin' }),
+    beat(7, 7)]);
+  assert.deepEqual(quiet, [['arm']]);
+  const bad = {
+    'cat under Claude (a tool call)': [{ pid: 800, ppid: 600, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' }, ...claude],
+    'Claude Code as root': [{ ...claude[0], uid: 0 }, SYSD],
+    'Claude Code outside a session unit': [{ ...claude[0], unit: 'cron.service' }, SYSD],
+    'a process already gone': [{ pid: 800, gone: true }],
+    'a chain without pid 1': [claude[0]],
+    'tmux in an rc unit': [{ ...tmux[0], unit: 'claude-rc@a.service' }, { ...tmux[1], unit: 'claude-rc@a.service' }, SYSD],
+    'systemd reading the credentials file': [SYSD],
+  };
+  for (const [what, chain] of Object.entries(bad)) {
+    const acts = judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain), ev(3, 3, ['g52-mem'], chain)]);
+    assert.equal(trips(acts).length, 1, what);
+    assert.match(trips(acts)[0], /the sign-in read by/, what);
+  }
+  for (const [what, evs, re] of [
+    ['a memory read', [ev(2, 2, ['g52-mem'], claude)], /memory read/],
+    ['a guard file write', [ev(2, 2, ['g52-guard'], claude, { paths: ['/etc/audit/rules.d/99-claude-guard.rules'] })], /guard file written/],
+    ['a binary write by cat', [ev(2, 2, ['g52-bin'], [{ pid: 5, ppid: 1, exe: '/usr/bin/cp', uid: 1001, unit: 'claude-rc@a.service' }, SYSD])], /binaries written/],
+    ['a lost line', [beat(2, 3)], /line 2 missing/],
+    ['a stream restart', [beat(2, 2, { start: 200 })], /stream restarted/],
+    ['a reboot without a shutdown', [beat(2, 2, { boot: 'b2' })], /rebooted without a shutdown/],
+    ['the wall changed', [beat(2, 2, { wall: 'x' })], /wall changed/],
+    ['the wall gone', [beat(2, 2, { wall: null })], /wall changed/],
+    ['audit unlocked', [beat(2, 2, { audit: 1 })], /not locked/],
+    ['rules changed', [beat(2, 2, { rules: 29 })], /audit rules changed/],
+    ['a rule change by root', [{ t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: { op: 'remove_rule' } }], /audit CONFIG_CHANGE/],
+    ['audit lost', [{ t: 'audit-lost', now: 2, seq: 2, why: 'the audit socket closed' }], /lost audit/],
+    ['the stream stopped by hand', [{ t: 'bye', now: 2, seq: 2, stopping: false }], /stopped while the VM runs/],
+  ]) assert.match(trips(judge([beat(1, 1), ...evs]))[0] ?? '', re, what);
+  // vmadmin's rule change (install's guest step) is not a trip; a package upgrade writing a guard file alerts
+  const up = [{ pid: 50, ppid: 40, exe: '/usr/bin/dpkg', uid: 0, unit: 'unattended-upgrades.service' }, SYSD];
+  assert.deepEqual(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }, ev(3, 3, ['g52-guard'], up), ev(4, 4, ['g52-mod'], up)]).map((a) => a.slice(0, 2)),
+    [['arm'], ['alert', 'guard-dpkg'], ['alert', 'mod']]);
+  // one trip until reset; a drill's trips are recorded but do not latch
+  assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
+  assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+test('G52 guard: silence trips once the stream has run, except while the VM starts, reboots after a bye, is off, or under maintenance', () => {
+  const tick = (now, o = {}) => ({ t: 'tick', now, state: 'running', started: 0, drops: 0, armed: true, ...o });
+  assert.deepEqual(trips(judge([tick(1000), beat(1001, 1), tick(1010), tick(1016)])), []);
+  assert.match(trips(judge([tick(1000), beat(1001, 1), tick(1017)]))[0], /no word from the VM for 16 s/);
+  assert.match(trips(judge([tick(1000), tick(1016)]))[0], /no word/, 'a guard that never heard the stream after arming');
+  assert.deepEqual(trips(judge([tick(1000, { armed: false }), tick(1100, { armed: false })])), [], 'never armed: the guest is not set up yet');
+  assert.deepEqual(trips(judge([tick(1000, { started: 900 }), tick(1079, { started: 900 })])), [], 'within 180 s of a VM start');
+  assert.match(trips(judge([tick(1000, { started: 900 }), tick(1081, { started: 900 })]))[0], /no word/);
+  assert.deepEqual(trips(judge([tick(1000), tick(1100, { state: 'shut off' }), tick(1200, { state: 'shut off' })])), []);
+  assert.deepEqual(trips(judge([tick(1000), tick(1100, { maint: true })])), []);
+  // a reboot: bye with stopping, quiet, then a new boot's stream from line 1 and a new baseline
+  const reboot = [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100), beat(1150, 1, { boot: 'b2', start: 300 }), beat(1152, 2, { boot: 'b2', start: 300 })];
+  assert.deepEqual(trips(judge(reboot)), []);
+  assert.match(trips(judge([...reboot, beat(1154, 3, { boot: 'b2', start: 301 })]))[0], /stream restarted/, 'the new baseline holds');
+  assert.match(trips(judge([beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1182)]))[0], /no word/, 'no new boot within 180 s');
+  assert.match(trips(judge([beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, beat(1050, 3, { boot: 'b2' }), beat(1300, 4, { boot: 'b2', start: 1 })]))[0], /stream restarted/);
+  // maintenance: a stream restart from line 1 and a new baseline are accepted
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 1, { start: 5, rules: 31, maint: true }), beat(3, 2, { start: 5, rules: 31 })])), []);
+});
+
+test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {
+  const tick = (now, drops) => ({ t: 'tick', now, state: 'running', started: 0, drops, armed: false });
+  assert.deepEqual(judge([tick(0, 5), tick(60, 7)]), []);
+  assert.deepEqual(judge([tick(0, 5), tick(60, 8), tick(120, 12)]).map((a) => a.slice(0, 2)), [['alert', 'drops']], 'one alert an hour');
+  assert.match(trips(judge([tick(0, 5), tick(200, 25)]))[0], /20 connections refused/);
+  assert.deepEqual(trips(judge([tick(0, 5), tick(200, 15), tick(400, 30)])), [], '25 in 400 s, but 15 in the last 5 min');
+  assert.deepEqual(judge([tick(0, 50), tick(10, 0), tick(20, 1)]), [], 'a reloaded wall restarts the counter');
+  const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
+  const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
+  assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
+  assert.match(a[0][2], /evil\.example/);
+  assert.match(a[1][2], /other\.example/);
+  assert.doesNotMatch(a[1][2], /x\.example|anthropic/);
 });

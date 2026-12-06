@@ -5,13 +5,17 @@
 # (never the network). A heartbeat at start and every 2 s: boot id, start time, the guest wall's hash,
 # audit's enabled flag, rule count and the kernel's lost count. Every line has a sequence number, so a line
 # lost on the way shows as a gap. This only reports: the box judges (claude-vm-guard).
-# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC and GUARD_BEAT.
-import hashlib, json, os, re, select, socket, subprocess, sys, threading, time
+# An event names its login user (auser, from the audit login id): the box exempts only vmadmin, the owner's
+# ssh from the box; a session's processes have no login id (--loginuid-immutable keeps it so). A stop says
+# whether the VM is shutting down ('bye'), so the box tells a reboot from a stream stopped by hand.
+# Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD and GUARD_BEAT.
+import hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
 PORT = os.environ.get('GUARD_PORT', '/dev/virtio-ports/org.selfhost.guard.0')
 AUDIT = os.environ.get('GUARD_AUDIT', '/var/run/audispd_events')
 PROC = os.environ.get('GUARD_PROC', '/proc')
 BEAT = float(os.environ.get('GUARD_BEAT', '2'))
+PASSWD = os.environ.get('GUARD_PASSWD', '/etc/passwd')
 REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
 FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
 HEXF = {'exe', 'comm', 'name', 'key', 'cwd'}
@@ -86,6 +90,16 @@ class Out:
                 self.fd = None
 
 
+def user(uid):
+    if not uid or not uid.isdigit() or uid == '4294967295':
+        return None
+    try:
+        with open(PASSWD) as f:
+            return next((l.split(':')[0] for l in f if l.split(':')[2:3] == [uid]), None)
+    except OSError:
+        return None
+
+
 def run(*cmd):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
@@ -121,14 +135,14 @@ class Events:
                     pid = int(f['pid']) if f.get('pid', '').isdigit() else 0
                     self.pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
                                             'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid,
-                                            'auid': f.get('auid'), 'uid': f.get('uid'), 'exe': f.get('exe'),
+                                            'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'exe': f.get('exe'),
                                             'comm': f.get('comm'), 'paths': [], 'chain': chain(pid), 'seen': time.monotonic()}
             elif rtype == 'PATH' and serial in self.pending:
                 self.pending[serial]['paths'].append(f.get('name'))
             elif rtype == 'EOE' and serial in self.pending:
                 self.flush(serial)
             elif rtype in TRAIL:
-                self.out.send({'t': 'audit', 'type': rtype, 'time': ts, 'fields': f})
+                self.out.send({'t': 'audit', 'type': rtype, 'time': ts, 'auser': user(f.get('auid')), 'fields': f})
 
     def flush(self, serial):
         e = self.pending.pop(serial)
@@ -155,6 +169,16 @@ def main():
             beat(out, boot, start)
 
     threading.Thread(target=beats, daemon=True).start()
+
+    def bye(*_):
+        try:  # it exits non-zero in every state but running, so its text is read whatever the code
+            st = subprocess.run(['systemctl', 'is-system-running'], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            st = None
+        out.send({'t': 'bye', 'stopping': st == 'stopping', 'state': st})
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
     if AUDIT == '-':
         src = sys.stdin.buffer
         read = lambda: src.readline()

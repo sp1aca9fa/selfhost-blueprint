@@ -43,8 +43,9 @@ case "$1" in
   show) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
   is-active) if grep -qx -- "\${@: -1}" "$FAKE/active" 2>/dev/null; then [ "$2" = --quiet ] || echo active; else [ "$2" = --quiet ] || echo inactive; exit 3; fi ;;
   is-enabled) if grep -qx "$2" "$FAKE/enabled" 2>/dev/null; then echo enabled; else echo disabled; exit 1; fi ;;
-  enable) echo "$3" >>"$FAKE/enabled" ;;
-  disable) grep -vx "$3" "$FAKE/enabled" >"$FAKE/enabled.new" || true; mv "$FAKE/enabled.new" "$FAKE/enabled" ;;
+  enable) echo "$3" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$3" >>"$FAKE/active" ;;
+  disable) grep -vx "$3" "$FAKE/enabled" >"$FAKE/enabled.new" || true; mv "$FAKE/enabled.new" "$FAKE/enabled"
+    grep -vx "$3" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null || true; mv "$FAKE/active.new" "$FAKE/active" ;;
   # as libvirtd: its restart runs the hook's "reconnect begin" for a running guest ($FAKE/restart-no-hook: not)
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
     "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
@@ -148,7 +149,7 @@ const changes = () => log().filter((l) => MUTATING.test(l));
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const IMGDATA = 'a fake cloud image\n';
 const TIMERS = ['claude-vm-bundle.timer', 'claude-vm-check.timer', 'wifi-watchdog.timer', 'backups-check.timer'];
-const UNITS = TIMERS.flatMap((t) => [t.replace('.timer', '.service'), t]);
+const UNITS = [...TIMERS.flatMap((t) => [t.replace('.timer', '.service'), t]), 'claude-vm-guard.service'];
 const ADDR = `1: lo    inet 127.0.0.1/8 scope host lo
 2: wlp1s0    inet 192.168.1.20/24 brd 192.168.1.255 scope global dynamic wlp1s0
 3: tailscale0    inet 100.101.102.103/32 scope global tailscale0
@@ -242,7 +243,7 @@ test('a dry run on a fresh box changes nothing under the root and says what it w
   assert.doesNotMatch(a.out, /apt-get/); // every tool and the keyring are there
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   const b = install(['--dry-run']);
-  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
+  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack/);
   assert.equal(tail(b.out), 'claude-vm-install: dry run, nothing changed');
 });
 
@@ -323,6 +324,9 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.match(read(r('etc/systemd/system/claude-vm-bundle.service')), /^User=owner$/m);
   assert.equal(read(r('etc/systemd/system/claude-vm-bundle.timer')), read(join(VM, 'claude-vm-bundle.timer')));
   assert.ok(at(/^systemctl enable --now claude-vm-bundle\.timer$/) > L.lastIndexOf('systemctl daemon-reload'));
+  // G52: the guard runs before the VM is made (the hook refuses a start without it)
+  assert.ok(at(/^systemctl enable --now claude-vm-guard\.service$/) < at(/^virt-install --connect/), L.join('\n'));
+  assert.ok(fs.readlinkSync(r('usr/local/sbin/claude-vm-guard')).endsWith('/claude-vm/claude-vm-guard.sh'));
   assert.match(L[at(/cloud-init status --wait/)], /-i \S+home\/owner\/\.ssh\/claude-vm .*-o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+claude-vm\.known_hosts vmadmin@192\.168\.123\.10/);
   assert.doesNotMatch(a.out, /FAIL/);
   // a re-run
@@ -860,7 +864,7 @@ test('apt-get runs with needrestart suspended and a lock timeout; a half-configu
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   let a = install();
   assert.equal(a.code, 1);
-  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables NEEDRESTART_SUSPEND=1'), log().join('\n'));
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack NEEDRESTART_SUSPEND=1'), log().join('\n'));
   fresh();
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   w(f('dpkg-audit'), 'The following packages are only half configured:\n libfoo1 a library\n');

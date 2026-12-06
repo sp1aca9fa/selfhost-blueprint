@@ -56,6 +56,13 @@ SANDBOX_ALLOW_GITHUB=no
 # time) and nodejs.org (nvm at setup) serve the VM itself.
 ALLOW_DOMAINS="anthropic.com claude.ai claude.com github.com githubusercontent.com npmjs.org nodejs.org ubuntu.com"
 
+# G52 guard: what a tripwire does. stop pulls the VM's plug at once and alerts (sign out of all devices at
+# claude.ai, then `sudo claude-vm-guard reset`); alert only alerts, the VM keeps running.
+GUARD_ACT=stop
+# The trips' own healthchecks check (a URL like VM_HC_URL's), so an earlier weak alert that left the VM's check
+# down cannot hide a trip. Empty: VM_HC_URL's.
+GUARD_HC_URL=
+
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=
 

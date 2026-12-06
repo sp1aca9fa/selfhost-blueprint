@@ -1,0 +1,432 @@
+#!/usr/bin/python3 -I
+# G52 parts 3 and 4 (plan sections 3 and 4): the box's guard over Claude's VM. Root, started by
+# claude-vm-guard.sh (`run`), which checks the conf and passes it in the environment. It reads the VM's
+# guard stream (virtio-serial, no network), the fence's drop counter, dnsmasq's queries and the kernel's
+# drop lines and the VM's new connections, writes them all to its record, and judges each with judge(),
+# a pure function: a tripwire pulls the VM's plug (virsh destroy, then a state file the qemu hook honors)
+# and alerts; a weak sign alerts at most once an hour per kind.
+#   run               the daemon (claude-vm-guard.service)
+#   replay [--act]    events as JSON lines on stdin, judge()'s actions as JSON lines on stdout (tests; a
+#                     record replayed); --act also carries them out
+import json, os, re, signal, socket, subprocess, sys, threading, time
+import xml.etree.ElementTree as ET
+
+E = os.environ.get
+VM_NAME, VM_IP, ACT = E('VM_NAME', 'claude-vm'), E('VM_IP', ''), E('GUARD_ACT', 'stop')
+ALLOW = (E('ALLOW_DOMAINS') or '').split()
+RUN, STATE, LOGDIR = E('GUARD_RUN', '/run/selfhost-box'), E('GUARD_STATE', '/var/lib/selfhost-box'), E('GUARD_LOG', '/var/log/claude-vm-guard')
+TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.armed'
+MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
+ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-> <text>`
+PORT = 'org.selfhost.guard.0'
+VIRSH = ['virsh', '-c', 'qemu:///system']
+
+GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown; missed beats (every 2 s)
+TRIP_DROPS, TRIP_WIN = 20, 300      # fence drops that trip, in 5 min
+WEAK_DROPS, WEAK_WIN = 3, 600       # that alert, in 10 min
+EVERY, NAMES_EVERY = 3600, 86400    # one alert per kind an hour; refused names once a day
+MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none
+
+VERSIONS = '/home/claude/.local/share/claude/versions/'
+SYSTEMD, TMUX = '/usr/lib/systemd/systemd', '/usr/bin/tmux'
+UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service')
+ADMIN = 'vmadmin'
+
+
+# --- the rules (no I/O) ---
+
+def claude_chain(chain):
+    """Every process up to pid 1 is Claude Code in a session unit (in token mode tmux's server may be the
+    top), under one non-root uid; pid 1 is systemd. A process gone before its chain was read fails."""
+    if not chain or any(p.get('gone') for p in chain):
+        return False
+    *procs, init = chain
+    if not procs or init.get('pid') != 1 or init.get('exe') != SYSTEMD:
+        return False
+    uid = procs[0].get('uid')
+    for i, p in enumerate(procs):
+        unit, exe = p.get('unit') or '', p.get('exe') or ''
+        if not UNIT.fullmatch(unit) or p.get('uid') != uid or uid in (0, None):
+            return False
+        top = i == len(procs) - 1
+        if not (exe.startswith(VERSIONS) or (top and exe == TMUX and unit.startswith('claude-tmux@') and p.get('ppid') == 1)):
+            return False
+    return True
+
+
+def systemd_env(e):
+    """systemd itself reading token.env (EnvironmentFile= of claude-tmux@, or verify's transient units)."""
+    c = e.get('chain') or []
+    return len(c) == 1 and c[0].get('pid') == 1 and c[0].get('exe') == SYSTEMD and all(p.startswith('/etc/claude-vm/token.env') for p in e.get('paths') or ['-'])
+
+
+def dpkg_chain(e):
+    """A package upgrade by unattended-upgrades (dpkg in its unit's chain)."""
+    c = e.get('chain') or []
+    return any(p.get('exe') == '/usr/bin/dpkg' for p in c) and any(p.get('unit') in ('unattended-upgrades.service', 'apt-daily-upgrade.service') for p in c)
+
+
+def allowed_name(n):
+    n = n.rstrip('.').lower()
+    return any(n == d or n.endswith('.' + d) for d in ALLOW)
+
+
+def new_state():
+    return {'base': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False}
+
+
+def judge(st, ev):
+    """One event in, the actions out: ('trip', why), ('alert', kind, text), ('arm',). ev['now'] is its time,
+    ev['maint'] and ev['drill'] the marks; a tick also has 'state' (virsh domstate), 'started' (the VM's
+    start) and 'drops' (the vm_drops counter), and 'armed'."""
+    now, maint, out = ev['now'], ev.get('maint', False), []
+    if st['since'] is None:
+        st['since'] = now  # silence counts from the guard's start at the earliest
+
+    def trip(why):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
+        if not st['tripped']:
+            out.append(('trip', why))
+            st['tripped'] = not ev.get('drill', False)
+
+    def weak(kind, text, every=EVERY):
+        if now - st['sent'].get(kind, -1e12) >= every:
+            st['sent'][kind] = now
+            out.append(('alert', kind, text))
+
+    t = ev.get('t')
+    if t == 'tick':
+        running = ev.get('state') in ('running', None)  # an unknown state counts as running
+        if not running:  # the next start is the host's own: a new baseline, a new stream
+            st['seq'] = st['last'] = st['base'] = st['bye'] = None
+            st['since'] = now
+        started = ev.get('started') or 0
+        quiet = now - (st['last'] or st['since'])
+        if running and ev.get('armed') and not maint and now - started > GRACE and quiet > SILENCE:
+            if st['bye'] is None or now - st['bye'] > GRACE:
+                trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
+        d = ev.get('drops')
+        if d is not None:
+            if st['drops'] and d < st['drops'][-1][1]:
+                st['drops'] = []  # the wall was reloaded: the counter starts again
+            st['drops'] = [x for x in st['drops'] if now - x[0] <= WEAK_WIN] + [(now, d)]
+            in5 = d - min(v for s, v in st['drops'] if now - s <= TRIP_WIN)
+            in10 = d - st['drops'][0][1]
+            if in5 >= TRIP_DROPS:
+                trip(f'{in5} connections refused by the fence in 5 min')
+            elif in10 >= WEAK_DROPS:
+                weak('drops', f'{in10} connections refused by the fence in 10 min (claude-vm-guard record has them)')
+        if st['names'] and now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
+            weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]), NAMES_EVERY)
+            st['names'] = []
+        return out
+    if t == 'dns':
+        n = ev.get('name', '')
+        if ev.get('from') == VM_IP and n and not allowed_name(n) and n not in st['names']:
+            st['names'].append(n)
+            if now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
+                weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
+                st['names'] = []
+        return out
+    if t not in ('beat', 'event', 'audit', 'audit-lost', 'bye'):
+        return out
+    # A line of the guard stream: one sequence each connection, the beats' baseline each boot.
+    if not st['base']:
+        out.append(('arm',))
+    st['last'] = now
+    seq, rebooting = ev.get('seq'), st['bye'] is not None and now - st['bye'] <= GRACE
+    if st['seq'] is not None and seq != st['seq'] + 1:
+        if not ((maint or rebooting) and seq == 1):
+            trip(f'guard stream line {st["seq"] + 1} missing (got {seq}): a line lost or the stream restarted')
+    st['seq'] = seq
+    admin = ev.get('auser') == ADMIN
+    if t == 'beat':
+        b, keys = st['base'], ('boot', 'start', 'wall', 'rules')
+        if b is None or maint or (rebooting and ev.get('boot') != b['boot']):
+            if b and ev.get('boot') != b['boot']:
+                st['bye'] = None  # the reboot is over
+            st['base'] = {k: ev.get(k) for k in keys}
+        else:
+            for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
+                           ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
+                if ev.get(k) != b[k]:
+                    trip(f'{why} ({k} {b[k]} -> {ev.get(k)})')
+        if ev.get('wall') is None:
+            trip("the VM's own wall is not loaded (nft list gave nothing)")
+        if ev.get('audit') is not None and ev['audit'] != 2:
+            trip(f'audit is not locked in the VM (enabled {ev["audit"]})')
+        elif ev.get('audit') is None:
+            weak('audit-unknown', 'the VM could not read its audit state (auditctl -s)')
+        for k, kind, what in (('klost', 'klost', 'audit records the VM kernel lost'), ('lost', 'lost', 'guard lines the VM could not send')):
+            v, p = ev.get(k), st.get('prev_' + k)
+            if v is not None and p is not None and v > p:
+                weak(kind, f'{what}: {p} -> {v}')
+            st['prev_' + k] = v
+        return out
+    if t == 'bye':
+        if ev.get('stopping'):
+            st['bye'] = now
+        elif not maint:
+            trip('the guard stream was stopped while the VM runs')
+        return out
+    if t == 'audit-lost':
+        if not maint and not rebooting:
+            trip(f'the guard stream lost audit ({ev.get("why")})')
+        return out
+    if t == 'audit':
+        if not admin and not maint and not rebooting:
+            trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}')
+        return out
+    # t == 'event'
+    if admin:
+        return out
+    who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
+    paths = ', '.join(p for p in ev.get('paths') or [] if p)
+    for k in ev.get('keys') or []:
+        if k == 'g52-cred' and not (claude_chain(ev.get('chain')) or systemd_env(ev)):
+            trip(f'the sign-in read by {who}: {paths}')
+        elif k == 'g52-mem':
+            trip(f'a memory read tried ({ev.get("syscall")}) by {who}')
+        elif k == 'g52-guard':
+            if dpkg_chain(ev):
+                weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')
+            else:
+                trip(f'a guard file written by {who}: {paths}')
+        elif k == 'g52-bin' and not claude_chain(ev.get('chain')):
+            trip(f"Claude Code's binaries written by {who}: {paths}")
+        elif k == 'g52-mod':
+            weak('mod', f'a kernel module loaded or removed in the VM by {who}')
+    return out
+
+
+def _fields(ev):
+    return ' '.join(f'{k}={v}' for k, v in list(ev.get('fields', {}).items())[:8])[:300]
+
+
+# --- acting ---
+
+def record(obj):
+    try:
+        os.makedirs(LOGDIR, mode=0o750, exist_ok=True)
+        with open(f'{LOGDIR}/record.jsonl', 'a') as f:
+            f.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    except OSError as e:
+        print(f'claude-vm-guard: cannot write the record: {e}', file=sys.stderr)
+
+
+def alert(key, text):
+    try:
+        subprocess.run([ALERT, 'alert', key, text], timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f'claude-vm-guard: alert not sent ({e}): {text}', file=sys.stderr)
+
+
+def mark_age(path, now):
+    try:
+        m = os.stat(path).st_mtime
+    except OSError:
+        return None
+    return now - m if now >= m else None  # a mark from the future counts as none
+
+
+def pull_plug(why, now):
+    """The state file first (the hook then refuses a start), then destroy; qemu killed if virsh fails."""
+    with open(TRIPPED + '.new', 'w') as f:
+        f.write(json.dumps({'time': now, 'why': why}) + '\n')
+    os.replace(TRIPPED + '.new', TRIPPED)
+    r = None
+    try:
+        r = subprocess.run(VIRSH + ['destroy', VM_NAME], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if r is not None and r.returncode == 0:
+        return 'the VM was stopped (virsh destroy)'
+    try:
+        with open(f'/run/libvirt/qemu/{VM_NAME}.pid') as f:
+            os.kill(int(f.read().strip()), signal.SIGKILL)
+        return 'virsh destroy failed: the VM qemu was killed'
+    except (OSError, ValueError):
+        return 'virsh destroy failed and qemu could not be killed: STOP THE VM BY HAND (sudo virsh destroy ' + VM_NAME + ')'
+
+
+def act(actions, ev):
+    now, drill = ev['now'], ev.get('drill', False)
+    for a in actions:
+        if a[0] == 'arm':
+            if not os.path.exists(ARMED):
+                os.makedirs(STATE, exist_ok=True)
+                open(ARMED, 'w').close()
+            continue
+        if drill:
+            record({'time': now, 'drill': list(a)})
+            continue
+        record({'time': now, 'act': list(a), 'mode': ACT})
+        if a[0] == 'alert':
+            alert(a[1], a[2])
+        elif ACT != 'stop':
+            alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
+        else:
+            how = pull_plug(a[1], now)
+            alert('-', f'Claude VM stopped: {a[1]}; {how}. Do now: claude.ai, Settings, sign out of all devices. '
+                       'Then, at the PC: ssh box \'sudo claude-vm-guard reset\'')
+
+
+# --- reading ---
+
+class Guard:
+    def __init__(self):
+        self.lock, self.st = threading.Lock(), new_state()
+        self.st['tripped'] = os.path.exists(TRIPPED)
+
+    def feed(self, ev):
+        now = ev.setdefault('now', time.time())
+        m, d = mark_age(MAINT, now), mark_age(DRILL, now)
+        ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
+        with self.lock:
+            acts = judge(self.st, ev)
+            act(acts, ev)
+        if ev.get('t') != 'beat' or ev.get('seq', 0) % 30 == 1 or acts:
+            record({k: v for k, v in ev.items() if k not in ('maint', 'drill')} | {'maint': ev['maint']})
+
+
+def run_cmd(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def channel_path():
+    x = run_cmd(VIRSH + ['dumpxml', VM_NAME])
+    if not x:
+        return None
+    try:
+        for c in ET.fromstring(x).iter('channel'):
+            t, s = c.find('target'), c.find('source')
+            if t is not None and t.get('name') == PORT and s is not None:
+                return s.get('path')
+    except ET.ParseError:
+        pass
+    return None
+
+
+def stream_reader(g):
+    while True:
+        p = channel_path()
+        if not p:
+            time.sleep(2)
+            continue
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(p)
+        except OSError:
+            s.close()
+            time.sleep(2)
+            continue
+        with g.lock:
+            g.st['seq'] = None  # a new connection: lines sent while none was open are lost by design
+        record({'time': time.time(), 'connected': p})
+        buf, first = b'', True
+        while True:
+            try:
+                d = s.recv(65536)
+            except OSError:
+                d = b''
+            if not d:
+                break
+            buf += d
+            if len(buf) > 1 << 20:
+                buf, first = b'', True
+                g.feed({'t': 'garbage', 'why': 'a line over 1 MiB'})
+            *lines, buf = buf.split(b'\n')
+            for l in lines:
+                try:
+                    ev = json.loads(l)
+                    assert isinstance(ev, dict)
+                except (ValueError, AssertionError):
+                    if not first:  # the first line of a connection may be cut
+                        record({'time': time.time(), 'garbage': l[:300].decode('utf-8', 'replace')})
+                    first = False
+                    continue
+                first = False
+                ev.pop('now', None), ev.pop('maint', None), ev.pop('drill', None)
+                g.feed(ev)
+        s.close()
+        record({'time': time.time(), 'disconnected': p})
+        time.sleep(1)
+
+
+def ticker(g):
+    while True:
+        st = run_cmd(VIRSH + ['domstate', VM_NAME])
+        st = st.splitlines()[0].strip() if st else None
+        j = run_cmd(['nft', '-j', 'list', 'counter', 'inet', 'claude_vm_wall', 'vm_drops'])
+        drops = None
+        if j:
+            m = re.search(r'"packets":\s*(\d+)', j)
+            drops = int(m[1]) if m else None
+        try:
+            started = int(open(STARTED).read().strip())
+        except (OSError, ValueError):
+            started = 0
+        g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED)})
+        time.sleep(2)
+
+
+def follow(g, cmd, parse):
+    while True:
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for l in p.stdout:
+                ev = parse(l.rstrip('\n'))
+                if ev:
+                    g.feed(ev)
+            p.wait()
+        except OSError as e:
+            record({'time': time.time(), 'reader': cmd[0], 'error': str(e)})
+        time.sleep(5)
+
+
+QUERY = re.compile(r'query\[\w+\] (\S+) from (\S+)')
+
+
+def parse_dnsmasq(l):
+    m = QUERY.search(l)
+    return {'t': 'dns', 'name': m[1], 'from': m[2]} if m else None
+
+
+def parse_kernel(l):
+    return {'t': 'drop', 'line': l[:400]} if 'claude-vm-drop ' in l else None
+
+
+def parse_conn(l):
+    return {'t': 'conn', 'line': l[:400]} if l else None
+
+
+def main():
+    if sys.argv[1:2] == ['replay']:
+        st, do = new_state(), '--act' in sys.argv
+        for l in sys.stdin:
+            if l.strip():
+                ev = json.loads(l)
+                ev.setdefault('maint', False), ev.setdefault('drill', False)
+                acts = judge(st, ev)
+                for a in acts:
+                    print(json.dumps(list(a)), flush=True)
+                if do:
+                    act(acts, ev)
+        return
+    if sys.argv[1:] != ['run'] or not VM_IP:
+        sys.exit('usage: claude-vm-guard run (from claude-vm-guard.sh) | replay [--act]')
+    g = Guard()
+    record({'time': time.time(), 'guard': 'started', 'act': ACT, 'tripped': g.st['tripped']})
+    for target, args in ((stream_reader, ()), (ticker, ()),
+                         (follow, (['journalctl', '-f', '-n', '0', '-o', 'cat', '-t', 'dnsmasq'], parse_dnsmasq)),
+                         (follow, (['journalctl', '-k', '-f', '-n', '0', '-o', 'cat'], parse_kernel)),
+                         (follow, (['conntrack', '-E', '-e', 'NEW', '-s', VM_IP, '-o', 'timestamp'], parse_conn))):
+        threading.Thread(target=target, args=(g, *args), daemon=True).start()
+    threading.Event().wait()
+
+
+if __name__ == '__main__':
+    main()

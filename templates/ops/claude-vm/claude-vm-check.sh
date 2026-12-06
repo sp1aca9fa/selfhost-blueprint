@@ -140,8 +140,15 @@ if read -r t b2 k2 2>/dev/null <"$P.oom-pending" && num "$t" && [ $((NOW - t)) -
 else
   rm -f "$P.oom-pending"
 fi
+# G52: the guard runs whenever the VM may (the hook refuses a start without it, but a running VM outlives a
+# guard that stopped); a trip stands until the owner's reset, so the VM is down on purpose, said once a day.
+systemctl is-active claude-vm-guard.service >/dev/null 2>&1 ||
+  alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched (journalctl -u claude-vm-guard; sudo systemctl start claude-vm-guard)"
 if [ "$ST" = running ] || [ "$STARTED" = 1 ]; then
   rm -f "$P.down"
+elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
+  rm -f "$P.down"
+  alert_once guard-tripped "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$STATE/claude-vm-guard.tripped" | clean | tr '\n' ' ')): sign out of all devices at claude.ai, then sudo claude-vm-guard reset"
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }
   [ $((NOW - s)) -lt 180 ] || alert_once vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo virsh start $VM_NAME"

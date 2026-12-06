@@ -71,6 +71,12 @@ case "$1" in
     case "$3 $4" in "prepare begin" | "reconnect begin") ;; *) exit 0 ;; esac
     need_root; conf
     [ "$2" = "$VM_NAME" ] || exit 0
+    # G52 part 4: a start (never a reconnect of a running VM) waits for the guard: refused while a trip
+    # stands (the owner signs out of all devices first, then `claude-vm-guard reset`) or the guard is down.
+    if [ "$3" = prepare ]; then
+      [ ! -e "$STATE/claude-vm-guard.tripped" ] || { why="$(<"$STATE/claude-vm-guard.tripped")" || true; fail "the guard tripped (${why:0:300}): sign out of all devices at claude.ai, then sudo claude-vm-guard reset"; }
+      systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service is not running: the VM starts only under its guard"
+    fi
     lock; load
     # Fix 2 item 7: the start's time for claude-vm-check (never a reason to stop the VM).
     [ "$3" != prepare ] || { mkdir -p "$RUN" && printf '%(%s)T\n' -1 >"$VMSTARTED.new" && mv -f "$VMSTARTED.new" "$VMSTARTED"; } 2>/dev/null || true ;;
