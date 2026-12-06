@@ -230,6 +230,10 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { state: 'shut off' }), tick(1200, { state: 'shut off' })])), []);
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { maint: true })])), []);
   // silence is timed on the monotonic clock: a wall clock step (NTP at boot) neither trips nor hides it
+  const names = (acts) => acts.filter((x) => x[0] === 'alert' && x[1] === 'names').length;
+  const dn = (now, mono, name) => ({ t: 'dns', now, mono, name, from: '192.168.123.10' });
+  assert.equal(names(judge([dn(100000, 10, 'a.example'), dn(10, 86411, 'b.example')])), 2, 'a step back holds no alert past its day');
+  assert.equal(names(judge([dn(10, 10, 'a.example'), dn(100000, 20, 'b.example')])), 1, 'a step forward sends none early');
   assert.deepEqual(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(1301, { mono: 55 })])), [], 'a step forward');
   assert.match(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(700, { mono: 68 })]))[0], /no word from the VM for 17 s/, 'a step back');
   // a reboot: bye with stopping, quiet, then a new boot's stream from line 1 and a new baseline

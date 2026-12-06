@@ -100,7 +100,7 @@ def judge(st, ev):
     ev['maint'] and ev['drill'] the marks; a tick also has 'state' (virsh domstate), 'started' (the VM's
     start) and 'drops' (the vm_drops counter), and 'armed'."""
     now, maint, out = ev['now'], ev.get('maint', False), []
-    mono = ev.get('mono', now)  # silence is timed on a clock no wall clock step moves (NTP at boot)
+    mono = ev.get('mono', now)  # durations (silence, a bye, alert spacing, the fence's windows): no step moves it
     if st['since'] is None:
         st['since'] = mono  # silence counts from the guard's start at the earliest
 
@@ -110,9 +110,9 @@ def judge(st, ev):
             st['tripped'] = not ev.get('drill', False)
 
     def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held
-        if now - st['sent'].get(kind, -1e12) >= every:
+        if mono - st['sent'].get(kind, -1e12) >= every:
             if not (ev.get('drill') or ev.get('test')):
-                st['sent'][kind] = now
+                st['sent'][kind] = mono
             out.append(('alert', kind, text))
 
     t = ev.get('t')
@@ -125,13 +125,13 @@ def judge(st, ev):
             st['seq'] = st['last'] = st['base'] = st['bye'] = None
             st['since'] = mono
         # a trip the disk could not keep latches only here: a VM started since (the hook saw no trip) stops again
-        if st['tripped'] and running and ev.get('kept') is False and now - st['sent'].get('unkept', -1e12) >= 60:
-            st['sent']['unkept'] = now
+        if st['tripped'] and running and ev.get('kept') is False and mono - st['sent'].get('unkept', -1e12) >= 60:
+            st['sent']['unkept'] = mono
             out.append(('trip', 'the VM runs after a trip the guard could not keep on disk: stopped again'))
         started = ev.get('started') or 0
         quiet = mono - (st['last'] or st['since'])
         if running and ev.get('armed') and not maint and now - started > GRACE and quiet > SILENCE:
-            if st['bye'] is None or now - st['bye'] > GRACE:
+            if st['bye'] is None or mono - st['bye'] > GRACE:
                 trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
         d = ev.get('drops')
         if d is not None and maint:
@@ -139,14 +139,14 @@ def judge(st, ev):
         elif d is not None:
             if st['drops'] and d < st['drops'][-1][1]:
                 st['drops'] = []  # the wall was reloaded: the counter starts again
-            st['drops'] = [x for x in st['drops'] if now - x[0] <= WEAK_WIN] + [(now, d)]
-            in5 = d - min(v for s, v in st['drops'] if now - s <= TRIP_WIN)
+            st['drops'] = [x for x in st['drops'] if mono - x[0] <= WEAK_WIN] + [(mono, d)]
+            in5 = d - min(v for s, v in st['drops'] if mono - s <= TRIP_WIN)
             in10 = d - st['drops'][0][1]
             if in5 >= TRIP_DROPS:
                 trip(f'{in5} connections refused by the fence in 5 min')
             elif in10 >= WEAK_DROPS:
                 weak('drops', f'{in10} connections refused by the fence in 10 min (claude-vm-guard record has them)')
-        if st['names'] and now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
+        if st['names'] and mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
             more = len(st['names']) - 20 + st.pop('names_more', 0)
             weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]) +
                  (f' and {more} more' if more > 0 else ''), NAMES_EVERY)
@@ -161,7 +161,7 @@ def judge(st, ev):
                 st['names'].append(n)
             else:
                 st['names_more'] = st.get('names_more', 0) + 1
-            if now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
+            if mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
                 weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
                 st['names'] = []
         return out
@@ -171,7 +171,7 @@ def judge(st, ev):
     if not st['base']:
         out.append(('arm',))
     st['last'] = mono
-    seq, rebooting = ev.get('seq'), st['bye'] is not None and now - st['bye'] <= GRACE
+    seq, rebooting = ev.get('seq'), st['bye'] is not None and mono - st['bye'] <= GRACE
     if type(seq) is not int or seq < 1:  # else a line without one would turn the next line's check off
         trip(f'guard stream line without a sequence number (got {seq!r})')
         seq = None
@@ -215,7 +215,7 @@ def judge(st, ev):
         return out
     if t == 'bye':
         if ev.get('stopping'):
-            st['bye'] = now
+            st['bye'] = mono
         elif not maint:
             trip('the guard stream was stopped while the VM runs')
         return out
