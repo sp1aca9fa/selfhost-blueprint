@@ -318,7 +318,8 @@ asc /bin/mkdir -p "$TJ" && asc /bin/sh -c 'printf "{\"verify\":\"%s\"}\n" "$1" >
 # says it is ready (listening) by a file beside the log.
 TS="$R/run/claude-tmux/verify-$N8-probe.sock"
 [ -d "$R/run/claude-tmux" ] || fail "no $R/run/claude-tmux (claude-tmux.tmpfiles): cannot test the tmux socket"
-asc /usr/bin/python3 -I -c '
+# Not asc: killed by its pid at cleanup (sudo passes the signal on to it; asc's shell would leave it running).
+"${AS[@]}" /usr/bin/python3 -I -c '
 import signal, socket, sys
 signal.alarm(1800)
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)

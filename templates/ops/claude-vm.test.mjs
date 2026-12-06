@@ -475,3 +475,34 @@ test('every claude-vm script passes bash -n (sh -n for the hook) and shellcheck 
   const p = spawnSync(sc, ['-x', '-e', 'SC1090,SC1091', ...sh, join(VM, 'qemu-hook')], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stdout);
 });
+
+// G52 fix 2 (triage 2 item 4): the guard's stream walks an act's parents 1-5 ms after it and climbs only one level
+// past a gone process. A command run as claude or as root in vmadmin's session runs under a shell that lives on
+// past it, so no act of the admin's own leaves a chain of gone processes (judged as no one's: a false trip).
+test('commands as claude or root in the VM run under a shell that outlives them; no bare sudo writes a watched path', () => {
+  const WRAP = `/bin/sh -c '"$@"; s=$?; sleep 1; exit $s' _`;
+  const cv = read(join(VM, 'claude-vm.sh')), ins = read(join(VM, 'install.sh'));
+  const defs = cv.split('\n').filter((l) => /^(CENV|LIVE|AS|AST|SUW)=/.test(l)).join('\n');
+  const p = spawnSync('bash', ['-c', `${defs}\nprintf '%s\\n' "$AS" "$AST" "$SUW"`], { encoding: 'utf8' });
+  const [as, ast, suw] = p.stdout.split('\n');
+  assert.ok(as.startsWith('sudo -u claude -H /usr/bin/env -i ') && as.endsWith(` ${WRAP}`), as);
+  assert.ok(ast.startsWith('sudo -u claude -H /usr/bin/env -i ') && ast.endsWith(` TERM=xterm-256color ${WRAP}`), ast);
+  assert.equal(suw, `sudo ${WRAP}`);
+  // the guest's asc (every write vm-verify makes as claude, and gitc)
+  assert.match(read(join(VM, 'guest/guest-common.sh')), /^asc\(\) \{ "\$\{AS\[@\]\}" \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ "\$@"; \}$/m);
+  // the wrapper as the VM's sh runs it: the command's exit kept, its shell still there after the command ended
+  const T = fs.mkdtempSync(join(tmpdir(), 'live-')), F = join(T, 'ppid');
+  try {
+    const q = spawnSync('bash', ['-c', `${WRAP} /bin/sh -c 'echo $PPID >"$0"; exit 7' "$1" & w=$!
+for i in $(seq 100); do [ -s "$1" ] && break; sleep 0.05; done; sleep 0.3
+[ "$(cat "$1")" = "$w" ] && kill -0 "$w" && echo ALIVE; wait "$w"; echo "rc=$?"`, '_', F], { encoding: 'utf8' });
+    assert.equal(q.stdout, 'ALIVE\nrc=7\n', q.stderr);
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  // root's or claude's write in the guard's, claude's or the guest files' folders: only through a wrapper
+  for (const [n, t] of [['claude-vm.sh', cv], ['install.sh', ins]]) {
+    const bare = t.split('\n').filter((l) => !/^\s*#/.test(l) && /\bsudo (?:-\S+ \S+ )*(?:install|rm|mv|cp|tee)\b[^'"]*(?:\/etc\/claude-vm|\$GDIR|\/home\/claude)/.test(l));
+    assert.deepEqual(bare, [], n);
+  }
+  // install.sh's copy of the guest files: one root shell over the whole chain, living 2 s past it
+  assert.match(ins, /"sudo \/bin\/sh -c 'rm -rf \$GDIR\.new \$GDIR\.old && [^']*; s=\\\$\?; sleep 2; exit \\\$s'"/);
+});

@@ -38,8 +38,14 @@ SSHO=(-F /dev/null -i "$H/.ssh/claude-vm" -o IdentitiesOnly=yes -o StrictHostKey
 vm() { ssh "${SSHO[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
 vmt() { ssh "${SSHO[@]}" -t "vmadmin@$VM_IP" "$@"; }
 CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
-AS="sudo -u claude -H $CENV"
-AST="sudo -u claude -H $CENV TERM=xterm-256color"
+# G52 fix 2 (triage 2 item 4): a command in the VM that touches a watched path runs under a shell that lives on
+# past it (its exit code kept). The guard's stream walks the act's parents 1-5 ms after it and climbs only one
+# level past a gone process: a short command whose sudo is gone too has no live parent in vmadmin's session,
+# so the act would be judged as no one's (a false trip, the hourly status's sign-in read among them).
+LIVE="/bin/sh -c '\"\$@\"; s=\$?; sleep 1; exit \$s' _"
+AS="sudo -u claude -H $CENV $LIVE"
+AST="sudo -u claude -H $CENV TERM=xterm-256color $LIVE"
+SUW="sudo $LIVE" # the same, as root
 # gc and maintenance off: packing would move refs/heads/main and refs/remotes/origin/main out of the loose
 # files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
 GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
@@ -201,12 +207,12 @@ case "$cmd" in
     mode token
     if [ -t 0 ]; then read -rsp 'token: ' tok; echo; else IFS= read -r tok || tok=""; fi
     [[ "$tok" =~ ^sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{20,}$ ]] || fail "that is not a claude setup-token token (sk-ant-...): nothing stored"
-    printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok" | vm "sudo install -D -m 600 -o root -g root /dev/stdin /etc/claude-vm/token.env" || fail "the VM did not store the token"
+    printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok" | vm "$SUW install -D -m 600 -o root -g root /dev/stdin /etc/claude-vm/token.env" || fail "the VM did not store the token"
     echo "token stored (root 0600)" ;;
   clear-token)
     args $# 0 0
     mode token
-    vm "sudo systemctl stop 'claude-tmux@*' && sudo rm -f /etc/claude-vm/token.env" || fail "the VM did not remove the token"
+    vm "sudo systemctl stop 'claude-tmux@*' && $SUW rm -f /etc/claude-vm/token.env" || fail "the VM did not remove the token"
     echo "token removed from the VM; revoke it on claude.ai too" ;;
   attach)
     args $# 1 1
@@ -522,8 +528,12 @@ PY
     if [ "${#FAILED[@]}" = 0 ]; then
       gcount() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "$1" || true; } # the record kept as two files
       gtrips() { gcount "\"$1\":\[\"trip\""; }
-      gdo() { vm "sudo systemd-run --quiet --wait --collect $1 -- $2" >/dev/null 2>&1 || true; }
-      READ="/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json"
+      # G52 fix 2 (triage 2 item 4): each drill's command lives on a few seconds past its act (sleep), so the
+      # stream finds the drill's unit in a live parent; the act alone, gone with its parent, would be judged for
+      # real. Not waited for: the test trip stops the VM under ssh's feet, and the guard-down drill would keep the
+      # guard down past claude-vm-check's window.
+      gdo() { vm "sudo systemd-run --quiet --collect $1 -- $2" >/dev/null 2>&1 || true; }
+      READ="/bin/sh -c '/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json >/dev/null 2>&1; sleep 5'"
       gdrill() { # <what> <trip | alert:KIND> <unit options> <command> [<label>]: the guard's record must show that act
         local n0 n x=1 pat='"drill":\["trip"' how=trip
         [ "$2" = trip ] || pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert"
@@ -536,9 +546,9 @@ PY
       }
       gdrill "a sign-in read" trip "-p User=claude" "$READ"
       # fix 1 item 13: ptrace_scope 3 refuses the attach; the refused try is a weak alert, never a trip
-      gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
-      gdrill "a guard file written" trip "" "/usr/bin/touch /etc/claude-vm/guard-drill"
-      vm "sudo rm -f /etc/claude-vm/guard-drill" >/dev/null 2>&1 || true
+      gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0); import time; time.sleep(3)'"
+      # written and removed in the one unit (a removal by vmadmin's own command would be another act to judge)
+      gdrill "a guard file written" trip "" "/bin/sh -c 'touch /etc/claude-vm/guard-drill; rm -f /etc/claude-vm/guard-drill; sleep 5'"
       # The escape drill (G52 fix 1): what a session could try as claude outside the sandbox, each in a drill unit.
       # Refused: an io_uring ring (item 1: its reads pass no watch) and a core dump under the session units'
       # LimitCORE=0 (item 2): no raised limit, and a crash of a binary no package owns (as Claude Code) leaves no
@@ -583,6 +593,7 @@ EOF
         if systemctl stop claude-vm-guard.service; then
           touch "$GDRILL"
           gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
+          sleep 1 # gdo does not wait: the read is made while the guard is down
           why="the guard did not start again"
           if systemctl start claude-vm-guard.service; then
             GSTOP=0 why="no drill trip in $GREC within 30 s of the guard's start (a line made while it was down is lost)"

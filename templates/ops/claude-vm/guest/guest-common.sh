@@ -21,7 +21,11 @@ fail() { echo "$NAME: FAIL: $*"; exit 1; }
 # login shell would run); git without repo hooks or fsmonitor, and never asking for a password.
 AS=(sudo -u claude -H /usr/bin/env -i "HOME=$CH" "PATH=$CH/.local/bin:$NODEDIR/bin:/usr/bin:/bin" LANG=C.UTF-8
   COREPACK_HOME=/opt/claude-vm/corepack GIT_TERMINAL_PROMPT=0)
-asc() { "${AS[@]}" "$@"; }
+# G52 fix 2 (triage 2 item 4): each command under a shell that lives 1 s past it. The guard's stream walks a
+# watched act's parents 1-5 ms after it and climbs only one level past a gone process: a short command whose
+# sudo is gone too leaves no live parent, so root's act as claude would be judged as no one's (a false trip).
+# Its exit code is kept. A long-lived one killed by its pid (a listener) runs as "${AS[@]}" instead.
+asc() { "${AS[@]}" /bin/sh -c '"$@"; s=$?; sleep 1; exit $s' _ "$@"; }
 # gc and maintenance off: packing would empty the loose refs the sandbox denies (fix 1a item 12).
 # Root's scripts run the package's git: /usr/bin/git.distrib once guest-setup diverted it for the wrapper (fix
 # 1b item 25), /usr/bin/git before. A path only root can write: no session can plant it.

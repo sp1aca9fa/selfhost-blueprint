@@ -31,6 +31,8 @@ fi
 shift 5
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
+# asc's live-parent shell (G52 fix 2): taken off, so its second costs no test time; the command runs as before
+if [ "$1 $2 $4" = "/bin/sh -c _" ] && [ "$3" = '"$@"; s=$?; sleep 1; exit $s' ]; then shift 4; fi
 case "$1" in /usr/bin/curl | /usr/bin/bwrap | /usr/bin/tmux) c="$BIN/\${1##*/}" ;; /opt/claude-vm/bin/git) c="$FAKE/wrapper" ;; *) c="$1" ;; esac
 shift
 a=" $* "

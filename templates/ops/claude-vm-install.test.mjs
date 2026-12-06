@@ -316,7 +316,7 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   const steps = [/^systemctl daemon-reload/, /^nft -f -/, /^systemctl restart libvirtd/, /^virsh net-define/, /^virsh net-autostart claude-vm/, /^virsh net-start claude-vm/,
     /^curl .*SHA256SUMS /, /^gpgv --keyring \S+ubuntu-cloudimage-keyring\.gpg \S+SHA256SUMS\.gpg \S+SHA256SUMS$/, /^qemu-img convert -O qcow2 \S+noble-server-cloudimg-amd64\.img \S+disk\.qcow2\.part$/,
     /^qemu-img resize \S+disk\.qcow2\.part 40G$/, /^cloud-localds /, /^nft delete table/, /^virt-install /, /^virsh autostart claude-vm/, /^ssh .*cloud-init status --wait/, /^virsh change-media claude-vm sda --eject --config --live/,
-    /^ssh .*vmadmin@192\.168\.123\.10 cat \/var\/lib\/claude-vm\/setup\.sha$/, /^ssh .*vmadmin@192\.168\.123\.10 sudo rm -rf \/usr\/local\/lib\/claude-vm\.new /,
+    /^ssh .*vmadmin@192\.168\.123\.10 cat \/var\/lib\/claude-vm\/setup\.sha$/, /^ssh .*vmadmin@192\.168\.123\.10 sudo \/bin\/sh -c 'rm -rf \/usr\/local\/lib\/claude-vm\.new .*; s=\$\?; sleep 2; exit \$s'$/,
     /^ssh .*vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --stamp [0-9a-f]{64}$/];
   let last = -1;
   for (const re of steps) { const i = at(re); assert.ok(i > last, `${re} out of order`); last = i; }
@@ -1013,7 +1013,7 @@ test('claude-vm sync: git with gc and maintenance off; it fails when main or ori
   g(T, 'init', '-q', '-b', 'main', seed);
   g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one');
   g(seed, 'push', '-q', origin, 'main');
-  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('/home/claude/code/saku', dir)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('s=$?; sleep 1; exit', 's=$?; exit').replaceAll('/home/claude/code/saku', dir)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
   const loose = join(T, 'loose'), packed = join(T, 'packed');
   g(T, 'clone', '-q', origin, loose);
   g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'two');
@@ -1075,12 +1075,12 @@ test('claude-vm: commands as claude run with an empty environment and no login s
   w(f('ssh-out'), 'abc1234\n');
   assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
   const s = sshLog()[0];
-  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
+  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
   assert.match(s, /-i \S+home\/owner\/\.ssh\/claude-vm .*StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+home\/owner\/\.ssh\/claude-vm\.known_hosts/);
   for (const bad of ['../etc', '-x', 'a b', 'a;b', '', '.hidden', 'a..b']) assert.equal(cli(['sync', bad]).code, 1, bad);
   fs.rmSync(f('log'));
   cli(['signin']);
-  assert.match(sshLog()[0], / -t vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i .*TERM=xterm-256color claude auth login$/);
+  assert.match(sshLog()[0], / -t vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i .*TERM=xterm-256color \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ claude auth login$/);
   assert.ok(!sshLog().some((l) => /sudo -i|sudo -iu|bash -l/.test(l)));
   cli(['rc-first']);
   assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --settings \/etc\/claude-code\/phone-settings\.json$/);
@@ -1099,7 +1099,7 @@ test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, ne
   assert.deepEqual(cli(['set-token'], { input: `${tok}\n` }), { code: 0, out: 'token stored (root 0600)\n' });
   assert.ok(!log().some((l) => l.includes(tok)));
   assert.equal(read(f('ssh-stdin')), `CLAUDE_CODE_OAUTH_TOKEN=${tok}\n`);
-  assert.match(sshLog()[0], / sudo install -D -m 600 -o root -g root \/dev\/stdin \/etc\/claude-vm\/token\.env$/);
+  assert.match(sshLog()[0], / sudo \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ install -D -m 600 -o root -g root \/dev\/stdin \/etc\/claude-vm\/token\.env$/);
   fs.rmSync(f('log'));
   for (const bad of ['', 'hello', 'sk-ant-oat01-short', `${tok} extra`, `${tok}\nX=1`.split('\n')[0] + '$(id)']) {
     const a = cli(['set-token'], { input: `${bad}\n` });
@@ -1114,6 +1114,8 @@ test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, ne
   assert.equal(cli(['new', 'saku', 'Bad Name']).code, 1);
   assert.match(cli(['signin']).out, /for SIGNIN_MODE=login/);
   assert.match(cli(['clear-token']).out, /token removed from the VM/);
+  // G52 fix 2 (triage 2 item 4): root's removal under a shell that outlives it
+  assert.match(sshLog().at(-1), / sudo systemctl stop 'claude-tmux@\*' && sudo \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ rm -f \/etc\/claude-vm\/token\.env$/);
 });
 
 test('claude-vm add-phone-key: only a valid ed25519 line, added with the Tailscale-only options, once', () => {
@@ -1219,7 +1221,7 @@ case "$c" in
   # G52's drills as the guard answers them: the drill mark, a recorded trip ($FAKE/drill-miss: none); the test
   # mark, the plug pulled (the trip's state file marked for a rebuild, the VM shut off; $FAKE/test-miss: nothing
   # happens; $FAKE/test-not-own: not marked)
-  "sudo systemd-run --quiet --wait --collect "*)
+  "sudo systemd-run --quiet "*)
     g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
     # the escape drill's refused tries (G52 fix 1) leave no line, only their exit: 3 went through
     # ($FAKE/uring-open; $FAKE/core-left: a core file in its folder), 4 no answer ($FAKE/core-no-crash);
@@ -1377,21 +1379,22 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     OFFALL,
     /^ssh .* sudo needrestart -r a -q$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8}  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
+    // G52 fix 2 (triage 2 item 4): not waited for; each act's process or its shell lives on past it
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c '\/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json >\/dev\/null 2>&1; sleep 5'$/,
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\); import time; time\.sleep\(3\)'$/,
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8}  -- \/bin\/sh -c 'touch \/etc\/claude-vm\/guard-drill; rm -f \/etc\/claude-vm\/guard-drill; sleep 5'$/,
     // the escape drill as claude: an io_uring ring and a core dump refused (root counts crash files around it),
     // strace's attach, a write to the launcher folder (each with its parent still in the unit)
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -I -c 'import ctypes, sys; .*\.syscall\(425, 1, .*sys\.exit\(3 if fd >= 0 else 0 if ctypes\.get_errno\(\) in \(1, 38\) else 4\)'$/,
     GCOUNT,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -p LimitCORE=0 -- \/bin\/sh -c 'ulimit -c unlimited 2>\/dev\/null && exit 3; .* cp \/bin\/sh x \|\| exit 4; \.\/x -c "kill -SEGV \\\$\\\$"; s=\$\?; .*\[ "\$s" = 139 \] \|\| exit 4; \[ -z "\$l" \] \|\| exit 3'$/,
     GCOUNT, /^ssh .* test -x \/usr\/bin\/strace$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'sleep 3 & \/usr\/bin\/strace -o \/dev\/null -p \$!; sleep 2'$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'touch \/home\/claude\/\.local\/bin\/claude-vm-drill && rm -f \/home\/claude\/\.local\/bin\/claude-vm-drill; sleep 2'$/,
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'sleep 3 & \/usr\/bin\/strace -o \/dev\/null -p \$!; sleep 2'$/,
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'touch \/home\/claude\/\.local\/bin\/claude-vm-drill && rm -f \/home\/claude\/\.local\/bin\/claude-vm-drill; sleep 2'$/,
     // fix 1 item 7: the guard stopped, a sign-in read, the guard started
-    /^systemctl stop claude-vm-guard\.service$/, /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat /,
+    /^systemctl stop claude-vm-guard\.service$/, /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c '\/bin\/cat /,
     /^systemctl start claude-vm-guard\.service$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat /, /^virsh .*start claude-vm$/,
+    /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c '\/bin\/cat /, /^virsh .*start claude-vm$/,
     /^systemctl restart claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
   let last = -1;
   for (const re of steps) {
@@ -1400,6 +1403,13 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     last = i;
   }
   assert.ok(at(/^virsh .*destroy/) < 0);
+  // G52 fix 2 (triage 2 item 4): each drill the record must show is not waited for, and its act's process, or a
+  // shell over it, lives seconds past the act, so the stream finds the drill's unit in a live process
+  const drills = read(f('drills')).trim().split('\n'), recorded = drills.filter((c) => !c.includes(' --wait '));
+  assert.equal(recorded.length, 7, drills.join('\n'));
+  for (const c of recorded) {
+    assert.match(c, /^sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} .*-- (\/bin\/sh -c '.*; sleep [1-9]\d*'|\/usr\/bin\/python3 -c '.*; time\.sleep\([1-9]\d*\)')$/, c);
+  }
   // the marks gone, the test trip reset, the VM running again
   for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
   assert.ok(!fs.existsSync(r(`${ST}/claude-vm-guard.tripped`)));

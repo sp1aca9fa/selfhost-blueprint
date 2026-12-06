@@ -557,8 +557,10 @@ else
     # (30 min at most; removed at the end, or by the exit trap on a failure).
     mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
     trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
-    gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
-      { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
+    # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it, so each rm, tar and
+    # mv in the guard's folder has a live parent in vmadmin's session when the stream walks it.
+    gtar | "${SSHVM[@]}" "sudo /bin/sh -c 'rm -rf $GDIR.new $GDIR.old && install -d -m 755 $GDIR.new && tar -xf - -C $GDIR.new && chmod 755 $GDIR.new && \
+{ [ ! -e $GDIR ] || mv $GDIR $GDIR.old; } && mv $GDIR.new $GDIR && rm -rf $GDIR.old; s=\$?; sleep 2; exit \$s'" ||
       fail "cannot copy the guest files to $GDIR in $VM_NAME"
     "${SSHVM[@]}" "$GRUN" </dev/null | tee "$W/gout" || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
     # G52: audit rules changed while the loaded ones were locked take effect only at a boot. The VM reboots
