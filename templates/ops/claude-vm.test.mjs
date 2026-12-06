@@ -26,6 +26,7 @@ case "$*" in
   "list table ${TBL}") [ -f "$t" ] ;;
   "-j -t list table ${TBL}") [ -f "$t" ] || exit 1; grep -v '^add element' "$t"; cat "$FAKE/nft-extra" 2>/dev/null || true ;;
   "-j list set ${TBL} wan4") [ -f "$t" ] || exit 1; grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; cat "$FAKE/nft-wan-extra" 2>/dev/null || true ;;
+  "-j list set ${TBL} allow4") [ -f "$t" ] || exit 1; cat "$FAKE/allow4" 2>/dev/null || echo '{"nftables": []}' ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" && ! grep -qx "$5" "$FAKE/nft-nochain" 2>/dev/null ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -103,6 +104,40 @@ test('load renders the conf values, adds the known WAN address in the same trans
   assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
   assert.equal(run(['load']).code, 0);
   assert.equal(hash(), h); // the same table, the same hash
+});
+
+// G52 hole 7: allow4 (filled by dnsmasq as it answers the VM) survives a reload with each address's time
+// left; a first load (no set) has dnsmasq forget its cache instead, so the VM's next lookups fill the set.
+test('load keeps allow4 with the time each address had left; a first load tells dnsmasq to forget its cache', async () => {
+  const pf = r('run/libvirt/network/claude-vm.pid');
+  const dns = spawn('sleep', ['30']);
+  const got = new Promise((res) => dns.on('exit', (c, sig) => res(sig)));
+  w(pf, `${dns.pid}\n`);
+  w(r(`proc/${dns.pid}/comm`), 'dnsmasq\n');
+  try {
+    assert.deepEqual(run(['load']), { code: 0, out: "claude-vm-wall: the router's public address is unknown: wan4 stays empty until the check learns it\nclaude-vm-wall: OK: loaded (wan4 unknown)\n" });
+    assert.equal(await got, 'SIGHUP', 'no set before: dnsmasq forgets its cache');
+  } finally { dns.kill(); }
+  assert.doesNotMatch(loaded(), /allow4 \{ /);
+  // the set there: its addresses back in the same transaction, the time left kept; an expired, a bad or a
+  // timeless one dropped; no HUP (a pid file whose process is not dnsmasq would warn)
+  w(f('allow4'), JSON.stringify({ nftables: [{ metainfo: {} }, { set: { family: 'inet', name: 'allow4', table: 'claude_vm_wall', type: 'ipv4_addr', timeout: 86400,
+    elem: [{ elem: { val: '104.18.32.47', timeout: 86400, expires: 86000 } }, { elem: { val: '140.82.112.3', timeout: 86400, expires: 12 } },
+      { elem: { val: '140.82.112.4', timeout: 86400, expires: 0 } }, { elem: { val: '1.2.3.999', timeout: 86400, expires: 50 } }, '9.9.9.9'] } }] }));
+  w(pf, '1\n');
+  const before = nftLog().length;
+  const a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, /WARN/);
+  assert.match(loaded(), /\nadd element inet claude_vm_wall allow4 \{ 104\.18\.32\.47 timeout 86000s, 140\.82\.112\.3 timeout 12s \}\n$/);
+  assert.equal(nftLog().slice(before).filter((l) => l === 'nft -f -').length, 1);
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' }); // the set's contents are not in the hash
+  // no set, and the pid file names another process: loaded, with a warning, nothing signalled
+  fs.rmSync(f('nft-table'));
+  w(r('proc/1/comm'), 'systemd\n');
+  const b = run(['load']);
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /WARN: could not tell the network's dnsmasq \(\S+claude-vm\.pid\) to forget its cache/);
 });
 
 test('load with the WAN address unknown says so and loads an empty wan4; a state file without an address stops it', () => {
@@ -334,6 +369,7 @@ test('the network, slice and guest wall templates render with the conf values an
   for (const s of ['<name>claude-vm</name>', "<forward mode='nat'/>", "<bridge name='virbr-claude'",
     "xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'", "<dnsmasq:option value='server=/claude.ai/9.9.9.9'/>",
     "<dnsmasq:option value='server=/claude.ai/1.1.1.1'/>", "<dnsmasq:option value='address=/#/'/>", "<dnsmasq:option value='log-queries'/>",
+    "<dnsmasq:option value='max-cache-ttl=3600'/>", // G52 hole 7: a cached answer never refills allow4
     "<dnsmasq:option value='nftset=/anthropic.com/claude.ai/claude.com/github.com/githubusercontent.com/npmjs.org/nodejs.org/ubuntu.com/4#inet#claude_vm_wall#allow4'/>",
     "<ip address='192.168.123.1' netmask='255.255.255.0'>",
     "<host mac='52:54:00:c1:a7:10' name='claude-vm' ip='192.168.123.10'/>"]) assert.ok(net.out.includes(s), s);

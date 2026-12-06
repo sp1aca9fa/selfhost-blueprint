@@ -71,7 +71,9 @@ load_vm_conf() {
   # Every other name gets no answer (the longest match wins in dnsmasq); each answer for a listed name goes
   # into the wall's allow4 set before the VM gets it; every query goes to the journal for the guard.
   DNS_OPTIONS+="    <dnsmasq:option value='address=/#/'/>"$'\n'"    <dnsmasq:option value='nftset=$names/4#inet#claude_vm_wall#allow4'/>"$'\n'
-  DNS_OPTIONS+="    <dnsmasq:option value='log-queries'/>"
+  # G52 hole 7: an answer stays in dnsmasq's cache at most an hour, so a set emptied by a reboot or a failed
+  # read fills again within the hour (a cached answer never passes through nftset).
+  DNS_OPTIONS+="    <dnsmasq:option value='max-cache-ttl=3600'/>"$'\n'"    <dnsmasq:option value='log-queries'/>"
   [[ "$VM_DIR" != *..* ]] || { VMWHY="VM_DIR='$VM_DIR' holds '..'"; return 1; }
   # 10.x, 172.16-31.x or 192.168.x only, so the walls drop it beyond the bridge like every private range.
   [[ "$VM_SUBNET" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] || { VMWHY="VM_SUBNET='$VM_SUBNET' is not a private range"; return 1; }

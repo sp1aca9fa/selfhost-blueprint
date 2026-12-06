@@ -35,8 +35,29 @@ chains_ok() {
 # The hash goes first, so a failed load never leaves a stale one for verify to match (nft keeps the old
 # table when a transaction fails). wan4: a missing state file is unknown (empty set, said aloud); a state
 # file that holds no address stops the load, since loading without it would open the router's pages.
+# G52 hole 7: a reload keeps the fence's set. allow4's addresses go back with the seconds each had left, in
+# the load's own transaction (a VM's cached answer is not dropped). A set that was not there (the first load
+# after a boot) starts empty instead, and the network's dnsmasq is told to forget its cache (HUP), since a
+# cached answer never passes through nftset again: the VM's next lookups fill the set. libvirt's pid file
+# names that dnsmasq; with none, no dnsmasq runs and nothing is cached.
+keep_allow4() {
+  local j a s
+  j="$(nft -j list set "${TABLE[@]}" allow4 2>/dev/null)" || return 1
+  while read -r a s; do
+    valid_ip4 "$a" && [ "$s" -gt 0 ] && KEEP+="${KEEP:+, }$a timeout ${s}s"
+  done < <(grep -oE '"val": *"[0-9.]+", *"timeout": *[0-9]+, *"expires": *[0-9]+' <<<"$j" | sed -E 's/^"val": *"([0-9.]+)".*"expires": *([0-9]+)$/\1 \2/')
+  return 0
+}
+dns_forget() {
+  local pf="$R/run/libvirt/network/$VM_NET.pid" pid
+  [ -e "$pf" ] || return 0
+  pid="$(<"$pf")" || pid=""
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$(cat "$R/proc/$pid/comm" 2>/dev/null)" = dnsmasq ] && kill -HUP "$pid" 2>/dev/null; then return 0; fi
+  echo "$NAME: WARN: could not tell the network's dnsmasq ($pf) to forget its cache: the VM's cached names are dropped until they expire (at most an hour)"
+}
+
 load() {
-  local ip="" rules h
+  local ip="" rules h new=0
   rm -f "$WALLHASH"
   if [ -e "$WAN4" ]; then
     ip="$(<"$WAN4")" || fail "cannot read $WAN4"
@@ -44,9 +65,13 @@ load() {
   else
     echo "$NAME: the router's public address is unknown: wan4 stays empty until the check learns it"
   fi
+  KEEP=""
+  keep_allow4 || new=1
   rules="$(render "$SRC/claude-vm-wall.nft")" || fail "cannot render $SRC/claude-vm-wall.nft"
   [ -z "$ip" ] || rules+=$'\n'"add element ${TABLE[*]} wan4 { $ip }"
+  [ -z "$KEEP" ] || rules+=$'\n'"add element ${TABLE[*]} allow4 { $KEEP }"
   nft -f - <<<"$rules" || fail "nft did not load the wall"
+  [ "$new" = 0 ] || dns_forget
   chains_ok || exit 1
   h="$(table_hash)" || fail "cannot list ${TABLE[*]} after loading it"
   printf '%s\n' "$h" >"$WALLHASH.new" && mv "$WALLHASH.new" "$WALLHASH" || fail "cannot write $WALLHASH"
