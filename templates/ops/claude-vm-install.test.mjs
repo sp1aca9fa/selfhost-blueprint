@@ -341,6 +341,15 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.deepEqual(b, { code: 0, out: 'claude-vm-install: nothing to change\n' });
   assert.deepEqual(changes(), []);
   assert.deepEqual(snap(), s1);
+  // G52: an install again after the guard's code or unit changed restarts the running guard (else it keeps
+  // the old ones until a reboot); never when neither changed (above)
+  for (const [what, file] of [['its code', 'var/lib/selfhost-box/claude-vm-guard.code'], ['its unit', 'etc/systemd/system/claude-vm-guard.service']]) {
+    fs.writeFileSync(r(file), 'older\n');
+    fs.rmSync(f('log'));
+    install();
+    assert.ok(log().includes('systemctl restart claude-vm-guard.service'), `${what}: ${log().join('\n')}`);
+    assert.ok(!log().includes('systemctl enable --now claude-vm-guard.service'), what);
+  }
 });
 
 // The guest files as the VM gets them: guest/ whole, its hooks folder, and setup.env from the conf.

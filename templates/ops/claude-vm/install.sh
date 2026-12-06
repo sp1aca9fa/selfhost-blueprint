@@ -320,14 +320,22 @@ for u in "${UNITS[@]}"; do
   { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
   change install -D -m 644 "$W/not-apps" "$NOTAPPS"
 done
-UP=0
+UP=0 GUP=0
 for u in "${UNITS[@]}"; do
   sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
   put "$W/$u" "$SD/$u" 644
   UP=$((UP | PUT))
+  [ "$u" != claude-vm-guard.service ] || GUP=$PUT
 done
 [ "$UP" = 0 ] || change systemctl daemon-reload
-[ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-guard.service
+# An install again is the update: a running guard keeps its unit and code until it restarts, so a change to
+# either (its code by this hash) restarts it now, never at the next reboot. The VM keeps running; the
+# guard's baseline is kept in its expect file.
+cat "$SRC/claude-vm-guard.py" "$SRC/claude-vm-guard.sh" "$SRC/claude-vm-common.sh" | sha256sum | cut -d' ' -f1 >"$W/guard-code"
+put "$W/guard-code" "$STATE/claude-vm-guard.code" 644
+GUP=$((GUP | PUT))
+if [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-guard.service
+elif [ "$GUP" = 1 ]; then change systemctl restart claude-vm-guard.service; fi
 [ "$DRY" = 1 ] || systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service does not run (journalctl -u claude-vm-guard): no VM starts without it"
 if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
   { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
