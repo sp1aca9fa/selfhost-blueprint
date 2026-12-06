@@ -340,7 +340,7 @@ test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs
   assert.doesNotMatch(x, /["']|sh -c/);
 });
 
-test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) is never judged, only recorded as garbage', () => {
+test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) or nested too deep is only recorded as garbage; the reader survives a guard bug', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-rd-'));
   const py = `
 import importlib.util, json, os, socket, sys, threading, time
@@ -356,18 +356,26 @@ g.channel_path = lambda: 'pair'
 fed = []
 class G:
     lock = threading.Lock(); st = {}
-    def feed(self, ev): fed.append(ev.get('t'))
+    def feed(self, ev):
+        fed.append(ev.get('t'))
+        if ev.get('t') == 'bye': raise RuntimeError('a guard bug')
 threading.Thread(target=g.stream_reader, args=(G(),), daemon=True).start()
 for l in ({'t': 'beat', 'seq': 1}, {'t': 'tick', 'state': 'shut off'}, {'t': 'dns', 'name': 'x', 'from': '1'}, {'t': 'event', 'seq': 2}):
     c.sendall((json.dumps(l) + '\\n').encode())
-time.sleep(0.5); c.close(); time.sleep(0.5)
+c.sendall(b'[' * 200000 + b'\\n')  # nested too deep for the parser: garbage, the reader goes on
+c.sendall(b'{"t": "audit", "seq": 3}\\n{"t": "bye", "seq": 4}\\n')
+time.sleep(0.5)
+c.sendall(b'{"t": "event", "seq": 5}\\n')  # read after the reader restarts from the bug
+time.sleep(3); c.close(); time.sleep(0.5)
 g.channel_path = lambda: None
 print(json.dumps(fed))
 `;
   const p = spawnSync('python3', ['-I', '-c', py, GUARD, T], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
   assert.equal(p.status, 0, p.stderr);
-  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event']);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'audit', 'bye', 'event']);
   const rec = fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8');
+  assert.match(rec, /"garbage":"\[\[\[/);
+  assert.match(rec, /"reader":"stream","error":"RuntimeError: a guard bug"/);
   assert.match(rec, /"garbage":"\{\\"t\\": \\"tick\\"/);
   assert.match(rec, /"garbage":"\{\\"t\\": \\"dns\\"/);
 });

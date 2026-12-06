@@ -411,6 +411,15 @@ def channel_path():
 
 def stream_reader(g):
     while True:
+        try:
+            read_stream(g)
+        except Exception as e:  # a guard bug: the reader starts again (the gap check sees lost lines)
+            record({'time': time.time(), 'reader': 'stream', 'error': f'{type(e).__name__}: {e}'})
+            time.sleep(2)
+
+
+def read_stream(g):
+    while True:
         p = channel_path()
         if not p:
             time.sleep(2)
@@ -442,7 +451,7 @@ def stream_reader(g):
                 try:
                     ev = json.loads(l)
                     assert isinstance(ev, dict)
-                except (ValueError, AssertionError):
+                except (ValueError, AssertionError, RecursionError):  # RecursionError: brackets nested too deep
                     if not first:  # the first line of a connection may be cut
                         record({'time': time.time(), 'garbage': l[:300].decode('utf-8', 'replace')})
                     first = False
