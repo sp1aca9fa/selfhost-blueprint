@@ -2,7 +2,8 @@
   "env": {
     "HTTPS_PROXY": "", "HTTP_PROXY": "", "ALL_PROXY": "", "https_proxy": "", "http_proxy": "", "all_proxy": "",
     "NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/ca-certificates.crt", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
-    "NODE_TLS_REJECT_UNAUTHORIZED": "1", "ANTHROPIC_BASE_URL": "https://api.anthropic.com"
+    "NODE_TLS_REJECT_UNAUTHORIZED": "1", "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+    "BUN_CONFIG_VERBOSE_FETCH": "", "SSLKEYLOGFILE": ""
   },
   "sandbox": {
     "enabled": true,
@@ -42,6 +43,10 @@
       "Edit(~/code/**/.claude/commands/**)",
       "Edit(~/code/**/.claude/skills/**)",
       "Edit(~/code/**/.mcp.json)",
+      "Edit(~/.claude/settings*.json)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.claude.json)",
+      "Read(//etc/claude-vm/**)",
       "Read(//proc/**)"
     ]
   },

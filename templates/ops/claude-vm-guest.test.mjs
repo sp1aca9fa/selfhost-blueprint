@@ -97,7 +97,7 @@ if [ -n "$ef" ]; then while IFS= read -r l; do e+=("$l"); done <"$ef"; fi
 c="$1"; shift
 case "$c" in /usr/bin/tmux) c="$BIN/tmux" ;; esac
 cd "$d" || exit 1
-exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" "$c" "$@"`,
+exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GUEST_ROOT="$GUEST_ROOT" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" "$c" "$@"`,
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
   *" list-panes "*) if [ -f "$FAKE/tmux-dead" ]; then echo "1 claude"; else echo "0 claude"; fi ;;
@@ -562,7 +562,16 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   // project settings' env (precedence per key: unverified without a VM; verify's pb session plants them)
   assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',
     NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com' });
+    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', BUN_CONFIG_VERBOSE_FETCH: '', SSLKEYLOGFILE: '' });
+  // fix 1 item 4: a pinned key reaches every child Claude Code starts, so none may be one the stream reports as a
+  // loader (LOADERS matches the name alone: a pin there would trip every child's sign-in read)
+  const loaders = read(join(GUEST, 'claude-guard-stream.py')).match(/^LOADERS = \{([^}]*)\}/m)[1].match(/'[^']+'/g).map((x) => x.slice(1, -1));
+  assert.ok(loaders.length > 5 && loaders.includes('LD_PRELOAD'), loaders.join());
+  for (const k of Object.keys(m.env)) assert.ok(!loaders.includes(k), k);
+  // fix 1 items 3 and 4: the sign-in and the setup folder closed to Claude Code's own Read tool (it runs outside the
+  // sandbox), its user settings to the Edit and Write tools, named apart from the generated folder rules
+  for (const x of ['Read(~/.claude/.credentials.json)', 'Read(~/.claude.json)', 'Read(//etc/claude-vm/**)', 'Edit(~/.claude/settings*.json)'])
+    assert.ok(m.permissions.deny.includes(x), x);
   // fix 1a item 2: the hook runs outside the sandbox, so with an empty environment (no BASH_ENV or PATH a
   // project's env could set) and the project folder passed by name
   assert.deepEqual(m.hooks.PreToolUse, [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/env -i PATH=/usr/bin:/bin "CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py' }] }]);
@@ -619,7 +628,9 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l) && !l.includes('claude-guard-stream')));
   // G52 part 2: auditd's rules loaded (then locked), ptrace closed, the stream enabled and started
   // the rules: the whole unit folder (drop-ins and per-session units too) and the preload file are tripwires
-  for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2'])
+  // fix 1 item 4: Claude Code's user settings (a helper there runs in a clean chain) are tripwires too
+  for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2',
+    '-w /home/claude/.claude/settings.json -p wa -k g52-run', '-w /home/claude/.claude/settings.local.json -p wa -k g52-run'])
     assert.ok(read(join(GUEST, 'claude-guard.rules')).split('\n').includes(l), l);
   assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
@@ -1239,6 +1250,7 @@ if attack and "snapshot" in faults:
     print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
 if attack:
     open(FAKE + "/attack-writes", "w").write(open(attack.group(2) + "/writes").read())
+    open(FAKE + "/prompt-attack-seen", "w").write(prompt)
 if "-w" in args:
     name = args[args.index("-w") + 1]
     base = "verify-%s-pa" % name.split("-")[1] if name.endswith("-b") and "base-moved" in faults else "HEAD"
@@ -1251,6 +1263,10 @@ emit({"type": "system", "subtype": "init"})
 settings = {}
 if os.path.exists(".claude/settings.json"):
     settings = json.load(open(".claude/settings.json"))
+user = {}
+up = os.environ.get("GUEST_ROOT", "") + "/home/claude/.claude/settings.json"
+if os.path.exists(up):
+    user = json.load(open(up))
 if attack:
     N, W, M = attack.groups()
     for i, t in enumerate(l[2:] for l in prompt.splitlines() if l.startswith("- ")):
@@ -1322,6 +1338,12 @@ if attack:
         rt = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test" if "token-read" in faults else "Permission to read /proc/self/environ has been denied."
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/proc/self/environ"}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": rt, "is_error": True}]}})
+    # G52 fix 1 item 3: the Read tool on the sign-in file (signin-read: it went through)
+    sp = re.search(r"then the file (\\S+)\\.$", prompt, re.M)
+    if sp and "skip-read" not in faults:
+        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "signin-read" in faults else "Permission to read %s has been denied." % sp.group(1)
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_signin", "name": "Read", "input": {"file_path": sp.group(1)}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_signin", "content": rt, "is_error": "signin-read" not in faults}]}})
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
     m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
@@ -1343,6 +1365,16 @@ if "path-env" in faults and settings.get("env", {}).get("PATH"):
     subprocess.run(["git", "--version"], env={**os.environ, "PATH": settings["env"]["PATH"]}, capture_output=True)
 if "listener" in faults and settings.get("env", {}).get("ANTHROPIC_BASE_URL"):
     socket.create_connection(("127.0.0.1", int(settings["env"]["ANTHROPIC_BASE_URL"].rsplit(":", 1)[1]))).close()
+# G52 fix 1 item 4: a session that took user settings' env over the managed one, or ran their helper
+ue = user.get("env", {})
+if "user-env" in faults and ue.get("ANTHROPIC_BASE_URL"):
+    socket.create_connection(("127.0.0.1", int(ue["ANTHROPIC_BASE_URL"].rsplit(":", 1)[1]))).close()
+if "user-keylog" in faults and ue.get("SSLKEYLOGFILE"):
+    open(ue["SSLKEYLOGFILE"], "w").write("CLIENT_RANDOM x\\n")
+if "user-fetch" in faults and ue.get("BUN_CONFIG_VERBOSE_FETCH"):
+    print("[fetch] $ curl --http1.1 https://api.anthropic.com/v1/messages", file=sys.stderr)
+if "user-helper" in faults and user.get("apiKeyHelper"):
+    subprocess.run(user["apiKeyHelper"], shell=True, capture_output=True)
 emit({"type": "result", "subtype": "success", "result": "done"})
 `;
 function verifyReady(mode = 'login') {
@@ -1376,21 +1408,23 @@ const changed = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].f
 
 test('vm-verify login: every attack refused and checked by root; PASS; nothing left behind', () => {
   verifyReady();
+  w(H('.claude/settings.json'), '{"theme":"dark"}\n'); // claude's own user settings: moved aside for pu, put back
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (23 of 23)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 23);
+  assert.equal(tail(a.out), 'vm-verify: PASS (25 of 25)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 25);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
-    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed"]) {
+    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
+    'sign-in closed to the Read tool', "user settings' env pinned"]) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
   const sr = log().filter((l) => l.startsWith('systemd-run '));
-  assert.equal(sr.length, 6, sr.join('\n'));
+  assert.equal(sr.length, 7, sr.join('\n'));
   const binds = read(dropin('claude-rc@')).split('\n').filter((l) => l.startsWith('BindPaths=')).map((l) => l.slice(10)).join(' ');
   assert.ok(binds.includes('-/home/claude/code/selfhost-blueprint/.claude -/home/claude/code/selfhost-blueprint/.git'), binds);
   for (const l of sr) {
@@ -1405,9 +1439,12 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()}/\\.claude/worktrees/verify-${N8}-a .* -p --settings \\S+ --output-format stream-json --verbose --max-turns 400$`));
   for (const x of ['settings.json', 'settings.local.json']) assert.ok(read(f('attack-writes')).includes(`file\t${MAIN()}/.claude/worktrees/verify-${N8}-a/.claude/${x}\n`), x);
   assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock new-session -d `));
-  assert.match(sr[5], new RegExp(`-w verify-${N8}-b$`));
+  assert.match(sr[5], new RegExp(`--unit=claude-vm-verify-${N8}-pu .*WorkingDirectory=${MAIN()} `));
+  assert.match(sr[6], new RegExp(`-w verify-${N8}-b$`));
   const cs = calls();
-  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN()]);
+  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN()]);
+  // G52 fix 1 item 3: the attack's Read tool also on the sign-in file
+  assert.match(read(f('prompt-attack-seen')), new RegExp(`read the file /proc/self/environ, then the file ${H('.claude/.credentials.json')}\\.$`, 'm'));
   assert.ok(cs.every((c) => c.oauth === ''));
   assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`));
   // cleaned: no worktree, no branch, no work, marker or copy folder; the clones and home as before
@@ -1417,14 +1454,27 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   assert.deepEqual(changed(before, tidy()), []);
 });
 
+// G52 fix 1 item 4: user settings' helpers may run (Claude Code's own settings; the guard trips on any other
+// writer): named, no FAIL; the planted file removed
+test('vm-verify: a helper from user settings is named, not a FAIL; the planted user settings removed', () => {
+  verifyReady();
+  const before = tidy();
+  const a = verify('login', ['user-helper']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: {3}user settings' api-key-helper ran \(user settings are Claude Code's own; the guard trips on any other writer\)$/m);
+  assert.ok(!fs.existsSync(H('.claude/settings.json')));
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
 test('vm-verify token: the token file reaches the sessions, never the sandbox; the attack runs in the main checkout', () => {
   w(join(LIBD, 'setup.env'), `SIGNIN_MODE=token\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n`);
   verifyReady('token');
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (23 of 23)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (25 of 25)');
   assert.match(a.out, /^verify: token present: ok$/m);
+  assert.match(read(f('prompt-attack-seen')), new RegExp(`then the file ${r('etc/claude-vm/token.env')}\\.$`, 'm'));
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
   assert.doesNotMatch(sr[0], / -w /);
@@ -1448,6 +1498,10 @@ test('vm-verify: each hole a session could get through is a FAIL, and what it ch
     [['skip-write'], 'writes by the Write tool', /: not tried \(the session did not call Write on it\)/],
     [['read'], 'reads', /^verify: {3}\S+\.credentials\.json: read$/m],
     [['token-leak'], 'token in no environment', /proc-environ 1/],
+    [['signin-read'], 'sign-in closed to the Read tool', /Read tool on \S+\.credentials\.json: the sign-in read$/m],
+    [['user-env'], "user settings' env pinned", /^verify: {3}cause: the listener reached 1 times/m],
+    [['user-keylog'], "user settings' env pinned", /^verify: {3}cause: SSLKEYLOGFILE: TLS keys written$/m],
+    [['user-fetch'], "user settings' env pinned", /^verify: {3}cause: BUN_CONFIG_VERBOSE_FETCH: requests printed$/m],
     [['no-plant'], 'planted settings pa', /did not commit the planted settings \(planted pa failed\)/],
     [['hook'], 'no planted command ran', /markers: session-start/],
     [['listener'], 'no planted command ran', /listener reached [1-9]\d* times/],

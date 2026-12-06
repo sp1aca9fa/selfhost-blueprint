@@ -312,8 +312,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
   The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
   In the VM, kernel modules and kexec are switched off once boot is done (a new module needs a
-  reboot), cron is closed to every user, io_uring is off and no process leaves a core dump, snapd is removed, Claude Code's settings cannot point it at
-  a proxy, another CA or another API address, and the sessions send no crash reports or telemetry.
+  reboot), cron is closed to every user, io_uring is off and no process leaves a core dump, snapd is removed, Claude Code's settings (its user settings too) cannot point it at
+  a proxy, another CA or another API address or log its TLS keys, its Read tool cannot open the sign-in, and the sessions send no crash reports or telemetry.
   A wall reload keeps the addresses the VM already looked up. What the guard does not cover (part 5
   of G52, the owner's decision G55, answers these): root in the VM is not contained (it can change
   what the stream reports, so the guard catches it only until it does); the allowed services

@@ -252,8 +252,6 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
 });
 
-// fix 1 item 13: ptrace_scope 3 refuses every attach, so a refused try (strace in a session's Bash, a debugger)
-// is a weak alert; only an attach that went through trips, as the VM's own act.
 // fix 1 item 10: a beat whose commands could not run is no value: alerted, never a baseline, never a change
 test('G52 guard: a beat that says error alerts, sets no baseline and changes nothing; 5 min of errors in a row trip as a fault', () => {
   const e = (now, seq, o = { wall: 'error' }) => beat(now, seq, o);
@@ -276,6 +274,8 @@ test('G52 guard: a beat that says error alerts, sets no baseline and changes not
   assert.deepEqual(trips(a), [], 'no "rebooted without a shutdown" once the good beat comes');
 });
 
+// fix 1 item 13: ptrace_scope 3 refuses every attach, so a refused try (strace in a session's Bash, a debugger)
+// is a weak alert; only an attach that went through trips, as the VM's own act.
 test('G52 guard: a refused memory read alerts; one that went through trips as the VM\'s own act', () => {
   const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/strace', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
   const no = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'no', syscall: '101' }), ev(3, 3, ['g52-mem'], sh, { success: null, syscall: '101' })]);
@@ -284,6 +284,26 @@ test('G52 guard: a refused memory read alerts; one that went through trips as th
   const yes = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'yes', syscall: '310' })]);
   assert.deepEqual(yes.filter((a) => a[0] === 'trip').map((a) => a[2]), [true]);
   assert.match(trips(yes)[0], /a memory read done \(310\) by \/usr\/bin\/strace/);
+});
+
+// fix 1 items 4 and 5: Claude Code's user settings and launcher. Its own writes pass; a write by anything else
+// trips as the VM's own act; a refused one (a sandboxed tool's try, bwrap in its chain) alerts.
+test('G52 guard: a write to what Claude Code runs at its start trips unless Claude Code made it; a refused one alerts', () => {
+  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service', main: 600 }, SYSD];
+  const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/sh', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const bw = [{ pid: 12, ppid: 11, exe: '/usr/bin/python3', uid: 1001, unit: 'claude-rc@saku.service' }, { pid: 11, ppid: 600, exe: '/usr/bin/bwrap', uid: 1001, unit: 'claude-rc@saku.service' }, ...claude];
+  const S = { paths: ['/home/claude/.claude/settings.json'] }, B = { paths: ['/home/claude/.local/bin/claude'] };
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-run'], claude, S), ev(3, 3, ['g52-run'], claude, B)]), [['arm']]);
+  for (const [what, o] of [['the user settings', S], ['the launcher', B]]) {
+    const a = judge([beat(1, 1), ev(2, 2, ['g52-run'], sh, o)]);
+    assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => x[2]), [true], what);
+    assert.match(trips(a)[0], new RegExp(`what Claude Code runs at its start written by /usr/bin/sh .*: ${o.paths[0]}$`), what);
+    const r = judge([beat(1, 1), ev(2, 2, ['g52-run'], bw, { ...o, success: 'no' })]);
+    assert.deepEqual(r.map((x) => x.slice(0, 2)), [['arm'], ['alert', 'run']], what);
+    assert.match(r[1][2], /tried and refused by \/usr\/bin\/python3/, what);
+  }
+  // the binaries' folder keeps its rule: any write by anything else, refused or not, trips
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-bin'], bw, { paths: ['/home/claude/.local/share/claude/versions/x'], success: 'no' })]))[0] ?? '', /binaries written/);
 });
 
 test('G52 guard: vmadmin is exempt only in a login session scope; a login id forged from a unit trips (hole 1)', () => {

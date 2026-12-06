@@ -333,6 +333,13 @@ def judge(st, ev):
                 trip(f'a guard file written by {who}: {paths}', True)
         elif k == 'g52-bin' and not (same_proc(ev) and claude_chain(ev.get('chain'))):
             trip(f"Claude Code's binaries written by {who}: {paths}", True)
+        elif k == 'g52-run' and not (same_proc(ev) and claude_chain(ev.get('chain'))):
+            # fix 1 items 4 and 5: its user settings and launcher. A refused write (a sandboxed tool's try: bwrap
+            # in its chain) changed nothing: an alert; one that went through is the VM's own act
+            if ev.get('success') == 'yes':
+                trip(f'what Claude Code runs at its start written by {who}: {paths}', True)
+            else:
+                weak('run', f'a write to what Claude Code runs at its start tried and refused by {who}: {paths}')
         elif k == 'g52-mod':
             weak('mod', f'a kernel module loaded or removed in the VM by {who}')
     return out

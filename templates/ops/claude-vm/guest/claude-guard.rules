@@ -30,5 +30,10 @@
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k g52-mod
 ## Claude Code's own binaries (its updater writes them; anything else is a trip).
 -w /home/claude/.local/share/claude -p wa -k g52-bin
+## What Claude Code runs at its start (fix 1 items 4 and 5): its user settings (a helper or env there runs in
+## a clean chain) and the launcher. Claude Code's own writes pass; a write by anything else trips, a refused
+## one (a sandboxed tool's try) is an alert.
+-w /home/claude/.claude/settings.json -p wa -k g52-run
+-w /home/claude/.claude/settings.local.json -p wa -k g52-run
 ## Locked until the next boot: no rule can be removed or added, auditing cannot be turned off.
 -e 2
