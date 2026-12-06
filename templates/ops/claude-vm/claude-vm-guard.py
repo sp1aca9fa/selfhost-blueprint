@@ -526,15 +526,23 @@ def ticker(g):
 
 def follow(g, cmd, parse):
     while True:
-        try:
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        p = None
+        try:  # bytes that are not UTF-8 are replaced, never an error that drops the lines after them
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace')
             for l in p.stdout:
-                ev = parse(l.rstrip('\n'))
-                if ev:
-                    g.feed(ev)
+                try:  # a line its parser cannot take is recorded; the next lines are still read
+                    ev = parse(l.rstrip('\n'))
+                    if ev:
+                        g.feed(ev)
+                except Exception as e:
+                    record({'time': time.time(), 'reader': cmd[0], 'error': f'{type(e).__name__}: {e}', 'line': l[:200]})
             p.wait()
-        except Exception as e:  # OSError, or a line its parser could not take: the follower starts again
+        except Exception as e:  # OSError: the follower starts again
             record({'time': time.time(), 'reader': cmd[0], 'error': f'{type(e).__name__}: {e}'})
+        finally:  # never a stray follower left running, its pipe full
+            if p and p.poll() is None:
+                p.kill()
+                p.wait()
         time.sleep(5)
 
 
