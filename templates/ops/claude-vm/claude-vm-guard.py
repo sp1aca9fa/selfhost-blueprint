@@ -385,7 +385,7 @@ def judge(st, ev):
     # t == 'event'
     adm = admin_event(ev)
     skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev) else set())) if adm else set()
-    if not set(ev.get('keys') or []) - skip:
+    if adm and not set(ev.get('keys') or []) - skip:
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
