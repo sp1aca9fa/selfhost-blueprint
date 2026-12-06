@@ -157,9 +157,17 @@ def judge(st, ev):
         if st['tripped'] and running and ev.get('kept') is False and mono - st['sent'].get('unkept', -1e12) >= 60:
             st['sent']['unkept'] = mono
             out.append(('trip', 'the VM runs after a trip the guard could not keep on disk: stopped again'))
+        # fix 1 item 16: the start's age is read off the wall clock once, when the guard first sees that start,
+        # and timed on the monotonic one after (a clock stepped back never holds the silence check off); a
+        # start stamped in the future counts from the moment it was seen
         started = ev.get('started') or 0
+        if started != st.get('started'):
+            st['started'], st['started_mono'] = started, mono - max(0, now - started)
         quiet = mono - (st['last'] or st['since'])
-        if running and ev.get('armed') and not maint and now - started > GRACE and quiet > SILENCE:
+        if st['base'] and ev.get('armed') is False and mono - st['sent'].get('arm', -1e12) >= 60:
+            st['sent']['arm'] = mono  # fix 1 item 17: the armed file's write failed: tried again, once a minute
+            out.append(('arm',))
+        if running and ev.get('armed') and not maint and mono - st['started_mono'] > GRACE and quiet > SILENCE:
             if st['bye'] is None or mono - st['bye'] > GRACE:
                 trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
         d = ev.get('drops')

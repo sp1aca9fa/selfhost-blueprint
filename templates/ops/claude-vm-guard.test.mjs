@@ -286,6 +286,11 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.deepEqual(trips(judge([tick(1000, { armed: false }), tick(1100, { armed: false })])), [], 'never armed: the guest is not set up yet');
   assert.deepEqual(trips(judge([tick(1000, { started: 900 }), tick(1079, { started: 900 })])), [], 'within 180 s of a VM start');
   assert.match(trips(judge([tick(1000, { started: 900 }), tick(1081, { started: 900 })]))[0], /no word/);
+  // fix 1 item 16: the start's grace is timed on the monotonic clock from when the guard saw it: a start
+  // stamped in the future (the clock stepped back since) holds no silence check off past its 180 s
+  assert.match(trips(judge([tick(1000, { started: 5000 }), tick(1200, { started: 5000 })]))[0] ?? '', /no word from the VM for 200 s/);
+  assert.deepEqual(trips(judge([tick(1000, { started: 5000 }), tick(1179, { started: 5000 })])), [], 'within 180 s of seeing it');
+  assert.deepEqual(trips(judge([tick(1000), beat(1001, 1), tick(1100, { started: 1095 }), tick(1200, { started: 1095 })])), [], 'a new start seen: its grace');
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { state: 'shut off' }), tick(1200, { state: 'shut off' })])), []);
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { maint: true })])), []);
   // silence is timed on the monotonic clock: a wall clock step (NTP at boot) neither trips nor hides it
@@ -317,6 +322,13 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.deepEqual(trips(judge([beat(1, 1), beat(2, 3), tick(10, un), tick(30, un), tick(71, un), tick(140, { ...un, state: 'shut off' }), tick(150, { armed: false })])).map((x) => x.slice(0, 13)),
     ['guard stream ', 'the VM runs a', 'the VM runs a']);
   assert.deepEqual(trips(judge([beat(1, 1), tick(10, un)])), [], 'no trip latched: nothing to stop');
+});
+
+// fix 1 item 17: a failed write of the armed file is tried again (at most once a minute) while the stream runs
+test('G52 guard: a tick that finds the guard not armed after the stream ran arms it again', () => {
+  const tick = (now, armed) => ({ t: 'tick', now, state: 'running', started: 0, drops: 0, armed });
+  assert.deepEqual(judge([beat(1, 1), tick(2, false), tick(4, false), tick(70, false), tick(72, true)]), [['arm'], ['arm'], ['arm']]);
+  assert.deepEqual(judge([tick(1, false), tick(3, false)]), [], 'no stream yet: nothing to arm');
 });
 
 test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {
