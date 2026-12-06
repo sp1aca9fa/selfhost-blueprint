@@ -19,7 +19,14 @@ usage() { echo "usage: sudo claude-vm-wall load | verify | set-wan <ipv4> | unlo
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 conf() { load_vm_conf || fail "$VMWHY"; }
 lock() { mkdir -p "$RUN" && exec 9>"$WALLLOCK" && flock -w 30 9 || fail "another claude-vm-wall held $WALLLOCK for 30 s"; }
-table_hash() { local j; j="$(nft -j list table "${TABLE[@]}")" && [ -n "$j" ] && sha256sum <<<"$j" | cut -d' ' -f1; }
+# G52: the table without set contents (-t: allow4 changes with every lookup the VM makes, the counter with
+# every drop), then wan4's contents, which only a load sets. The counter's value is left out (-t keeps the
+# counter's definition); the hash still covers every rule, both sets' definitions and the router address.
+table_hash() {
+  local j k
+  j="$(nft -j -t list table "${TABLE[@]}")" && [ -n "$j" ] && k="$(nft -j list set "${TABLE[@]}" wan4)" && [ -n "$k" ] || return 1
+  sed -E 's/"packets": *[0-9]+, *"bytes": *[0-9]+/"packets": 0, "bytes": 0/g' <<<"$j$k" | sha256sum | cut -d' ' -f1
+}
 chains_ok() {
   local c
   for c in input forward; do nft list chain "${TABLE[@]}" "$c" >/dev/null 2>&1 || { echo "$NAME: FAIL: chain $c of ${TABLE[*]} is missing"; return 1; }; done

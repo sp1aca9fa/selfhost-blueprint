@@ -37,8 +37,8 @@ NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 # one line in the profile's local include lets it (fix 1b item 18). Only that line is ever added or removed.
 AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
 AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
-PKGS=(qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
-TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen)
+PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
+TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
 V=(virsh -c qemu:///system)
 CHANGED=0
@@ -238,10 +238,13 @@ iot_got() {
 net_bad() {
   local x p
   x="$("${V[@]}" net-dumpxml --inactive "$VM_NET")" || { echo "cannot read network $VM_NET"; return 0; }
-  for p in "<forward mode='nat'" "<bridge name='$VM_BRIDGE'" "<forwarder addr='9.9.9.9'/>" "<forwarder addr='1.1.1.1'/>" \
+  for p in "<forward mode='nat'" "<bridge name='$VM_BRIDGE'" \
     "<ip address='$HOST_IP' netmask='255.255.255.0'>" "<host mac='$VM_MAC' name='$VM_NAME' ip='$VM_IP'/>"; do
     grep -qF -- "$p" <<<"$x" || { echo "network $VM_NET lacks $p"; return 0; }
   done
+  # G52 fence: the DNS allowlist exactly as the conf renders it (a changed ALLOW_DOMAINS redefines it).
+  diff -q <(grep -F '<dnsmasq:option ' <<<"$x" | sed 's/^ *//') <(sed 's/^ *//' <<<"$DNS_OPTIONS") >/dev/null ||
+    { echo "network $VM_NET does not hold the DNS allowlist of ALLOW_DOMAINS"; return 0; }
   [ "$(grep -c '<ip ' <<<"$x")" = 1 ] || { echo "network $VM_NET has more than one address"; return 0; }
   ! grep -q '<range ' <<<"$x" || echo "network $VM_NET hands out a DHCP range"
 }
@@ -283,6 +286,11 @@ if [ -n "$missing" ]; then
     for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
     [ -r "$KEYRING" ] || fail "${KEYRING#"$R"} is still missing after apt-get install"
   fi
+fi
+# G52 fence: libvirt's dnsmasq must fill the wall's allow4 set (nftset); one built without it would leave
+# the VM with no reachable address at all.
+if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
+  dnsmasq --version 2>/dev/null | grep -qw nftset || fail "dnsmasq on this box has no nftset support (dnsmasq --version): the G52 fence cannot work"
 fi
 
 # This folder, the commands and the hook.

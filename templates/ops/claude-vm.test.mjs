@@ -24,7 +24,8 @@ t="$FAKE/nft-table"
 case "$*" in
   "-f -") cat >"$FAKE/nft-in"; [ ! -f "$FAKE/nft-fail" ] || exit 1; cp "$FAKE/nft-in" "$t" ;;
   "list table ${TBL}") [ -f "$t" ] ;;
-  "-j list table ${TBL}") [ -f "$t" ] || exit 1; cat "$t"; cat "$FAKE/nft-extra" 2>/dev/null || true ;;
+  "-j -t list table ${TBL}") [ -f "$t" ] || exit 1; grep -v '^add element' "$t"; cat "$FAKE/nft-extra" 2>/dev/null || true ;;
+  "-j list set ${TBL} wan4") [ -f "$t" ] || exit 1; grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; cat "$FAKE/nft-wan-extra" 2>/dev/null || true ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" && ! grep -qx "$5" "$FAKE/nft-nochain" 2>/dev/null ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -93,7 +94,9 @@ test('load renders the conf values, adds the known WAN address in the same trans
   assert.match(t, /\nadd element inet claude_vm_wall wan4 \{ 203\.0\.113\.7 \}\n$/);
   assert.doesNotMatch(t, /@[A-Z_]+@/);
   assert.equal(nftLog().filter((l) => l === 'nft -f -').length, 1); // one transaction: no moment without wan4
-  const h = spawnSync('sha256sum', { input: t, encoding: 'utf8' }).stdout.split(' ')[0];
+  const lines = t.split('\n'), wan = lines.filter((l) => /^add element .* wan4 /.test(l));
+  const j = lines.filter((l) => !l.startsWith('add element')).join('\n').replace(/\n+$/, '');
+  const h = spawnSync('sha256sum', { input: `${j}${wan.join('\n') || 'wan4 empty'}\n`, encoding: 'utf8' }).stdout.split(' ')[0];
   assert.equal(hash(), h);
   assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
   assert.equal(run(['load']).code, 0);
@@ -239,6 +242,13 @@ test('every value is checked before use: a bad one stops the script before nft r
     [{ SLICE_MEMORY_HIGH: '8G' }, /SLICE_MEMORY_HIGH \(8G\) must be below SLICE_MEMORY_MAX \(7500M\)/],
     [{ SLICE_MEMORY_HIGH: '6600M' }, /SLICE_MEMORY_HIGH \(6600M\) is under VM_RAM_MB plus 512M/],
     [{ SLICE_MEMORY_HIGH: '7 G' }, /SLICE_MEMORY_HIGH='7 G'/],
+    // G52 fence: each allowlisted name is a plain host name (it goes into dnsmasq's options), 1 to 30 of them.
+    [{ ALLOW_DOMAINS: 'github.com evil.com/1.2.3.4' }, /ALLOW_DOMAINS: 'evil\.com\/1\.2\.3\.4' .* is not a host name/],
+    [{ ALLOW_DOMAINS: 'localhost' }, /ALLOW_DOMAINS: 'localhost' .* is not a host name/],
+    [{ ALLOW_DOMAINS: 'GitHub.com' }, /ALLOW_DOMAINS: 'GitHub\.com' .* is not a host name/],
+    [{ ALLOW_DOMAINS: '#.com' }, /ALLOW_DOMAINS: '#\.com' .* is not a host name/],
+    [{ ALLOW_DOMAINS: '' }, /ALLOW_DOMAINS in .* names 0 hosts \(1 to 30\)/],
+    [{ ALLOW_DOMAINS: Array.from({ length: 31 }, (_, i) => `h${i}.example.com`).join(' ') }, /names 31 hosts/],
   ];
   for (const [over, re] of cases) {
     fresh();
@@ -297,10 +307,14 @@ test('unload deletes the table and the hash, and refuses while the VM\'s qemu ru
 test('the network, slice and guest wall templates render with the conf values and nothing left unfilled', () => {
   const net = render(join(VM, 'claude-vm-net.xml'));
   assert.equal(net.code, 0, net.out);
-  for (const s of ['<name>claude-vm</name>', "<forward mode='nat'/>", "<bridge name='virbr-claude'", "<forwarder addr='9.9.9.9'/>",
-    "<forwarder addr='1.1.1.1'/>", "<ip address='192.168.123.1' netmask='255.255.255.0'>",
+  for (const s of ['<name>claude-vm</name>', "<forward mode='nat'/>", "<bridge name='virbr-claude'",
+    "xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'", "<dnsmasq:option value='server=/claude.ai/9.9.9.9'/>",
+    "<dnsmasq:option value='server=/claude.ai/1.1.1.1'/>", "<dnsmasq:option value='address=/#/'/>", "<dnsmasq:option value='log-queries'/>",
+    "<dnsmasq:option value='nftset=/anthropic.com/claude.ai/claude.com/github.com/githubusercontent.com/npmjs.org/nodejs.org/ubuntu.com/4#inet#claude_vm_wall#allow4'/>",
+    "<ip address='192.168.123.1' netmask='255.255.255.0'>",
     "<host mac='52:54:00:c1:a7:10' name='claude-vm' ip='192.168.123.10'/>"]) assert.ok(net.out.includes(s), s);
-  assert.doesNotMatch(net.out, /ipv6|family=|<range/); // IPv4 only; DHCP for the VM's MAC only
+  assert.doesNotMatch(net.out, /ipv6|family=|<range|<forwarder/); // IPv4 only; DHCP for the VM's MAC only; no catch-all resolver
+  assert.equal(net.out.match(/server=\//g).length, 16); // two resolvers per allowed name, none for the rest
   const slice = render(join(VM, 'machine-slice.conf'));
   assert.equal(slice.code, 0, slice.out);
   assert.match(slice.out, /\[Slice\]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n$/);
@@ -323,6 +337,16 @@ test('both walls drop the same private ranges; the host wall drops before libvir
     assert.ok(set(host).includes(n), n);
   assert.equal((host.match(/hook (input|forward) priority -10; policy accept;/g) || []).length, 2);
   assert.ok(host.includes('    iifname "@VM_BRIDGE@" drop\n  }\n  # Out of the VM'), 'the last input rule drops the rest');
+  // G52 fence: out of the VM only to addresses the DNS allowlist put in allow4; the rest counted (the guard
+  // reads vm_drops), logged at most 20 a second, dropped; the private and WAN drops come first.
+  const fwd = host.slice(host.indexOf('hook forward')).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('iifname') || l.startsWith('oifname'));
+  assert.deepEqual(fwd, ['iifname "@VM_BRIDGE@" meta nfproto ipv6 drop', 'iifname "@VM_BRIDGE@" ip daddr @private4 counter name vm_drops drop',
+    'iifname "@VM_BRIDGE@" ip daddr @wan4 counter name vm_drops drop', 'oifname "@VM_BRIDGE@" ct state new drop',
+    'iifname "@VM_BRIDGE@" ct state established,related accept', 'iifname "@VM_BRIDGE@" ip daddr @allow4 tcp dport { 80, 443 } accept',
+    'iifname "@VM_BRIDGE@" ip daddr @allow4 udp dport 123 accept',
+    'iifname "@VM_BRIDGE@" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop',
+    'iifname "@VM_BRIDGE@" counter name vm_drops drop']);
+  assert.match(host, /set allow4 \{\n\s*type ipv4_addr\n\s*flags timeout\n\s*timeout 24h\n\s*\}/);
   const u = read(join(VM, 'guest/claude-guest-wall.service'));
   assert.match(u, /^Before=network-pre\.target systemd-networkd\.service$/m);
   assert.match(u, /^RequiredBy=systemd-networkd\.service$/m);
@@ -357,6 +381,7 @@ nft -f "$T/guest.nft"; nft list chain inet claude_guest_wall output >/dev/null
 w=$BOX_ROOT/usr/local/sbin/claude-vm-wall
 "$w" load; "$w" load; "$w" verify
 nft list set ${TBL} wan4 | grep -q 203.0.113.7
+nft add element ${TBL} allow4 { 198.51.100.1 }; "$w" verify  # G52: a lookup filling allow4 is no wall change
 nft add rule ${TBL} forward iifname "virbr-claude" accept
 ! "$w" verify
 "$w" load; "$w" verify; "$w" unload

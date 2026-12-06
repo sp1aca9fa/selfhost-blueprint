@@ -15,6 +15,16 @@ table inet claude_vm_wall {
   set wan4 {
     type ipv4_addr
   }
+  # G52 fence: the addresses of the names in ALLOW_DOMAINS, put here by the VM network's dnsmasq as it
+  # answers the VM (24 h each, renewed by each lookup). claude-vm-wall verify leaves these out of its hash.
+  set allow4 {
+    type ipv4_addr
+    flags timeout
+    timeout 24h
+  }
+  # G52: every packet the fence drops, read by claude-vm-guard every few seconds.
+  counter vm_drops {
+  }
   # The VM reaches the host only for dnsmasq's DNS and DHCP, and replies to the host's ssh.
   chain input {
     type filter hook input priority -10; policy accept;
@@ -23,12 +33,18 @@ table inet claude_vm_wall {
     iifname "@VM_BRIDGE@" ct state established,related accept
     iifname "@VM_BRIDGE@" drop
   }
-  # Out of the VM: the internet only; into it: nothing that starts outside.
+  # Out of the VM: only the allowed names' addresses, on web and time ports; into it: nothing that starts
+  # outside. Every other try is counted (once) and logged (up to 20 a second), then dropped; claude-vm-guard reads both.
   chain forward {
     type filter hook forward priority -10; policy accept;
     iifname "@VM_BRIDGE@" meta nfproto ipv6 drop
-    iifname "@VM_BRIDGE@" ip daddr @private4 drop
-    iifname "@VM_BRIDGE@" ip daddr @wan4 drop
+    iifname "@VM_BRIDGE@" ip daddr @private4 counter name vm_drops drop
+    iifname "@VM_BRIDGE@" ip daddr @wan4 counter name vm_drops drop
     oifname "@VM_BRIDGE@" ct state new drop
+    iifname "@VM_BRIDGE@" ct state established,related accept
+    iifname "@VM_BRIDGE@" ip daddr @allow4 tcp dport { 80, 443 } accept
+    iifname "@VM_BRIDGE@" ip daddr @allow4 udp dport 123 accept
+    iifname "@VM_BRIDGE@" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop
+    iifname "@VM_BRIDGE@" counter name vm_drops drop
   }
 }

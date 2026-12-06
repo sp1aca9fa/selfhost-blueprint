@@ -63,6 +63,7 @@ esac`,
 while [ $# -gt 1 ]; do [ "$1" = -o ] && o="$2"; shift; done
 cp "$FAKE/www/\${1##*/}" "$o" 2>/dev/null || exit 22`,
   gpgv: 'echo "gpgv $*" >>"$FAKE/log"; [ ! -f "$FAKE/gpgv-fail" ]',
+  dnsmasq: '[ ! -f "$FAKE/dnsmasq-no-nftset" ] && echo "Compile time options: IPv6 GNU-getopt DBus no-UBus i18n IDN2 DHCP DHCPv6 no-Lua TFTP conntrack ipset nftset auth cryptohash DNSSEC loop-detect inotify dumpfile" || echo "Compile time options: IPv6 ipset"',
   'qemu-img': 'echo "qemu-img $*" >>"$FAKE/log"; [ "$1" != convert ] || cp "$4" "$5"',
   'cloud-localds': 'echo "cloud-localds $*" >>"$FAKE/log"; cp "$2" "$FAKE/user-data"; cp "$3" "$FAKE/meta-data"; cp "$2" "$1"',
   // As libvirt: the qemu hook runs on prepare; non-zero and the guest never starts.
@@ -127,7 +128,8 @@ t="$FAKE/nft-table"
 case "$*" in
   "-f -") cat >"$t" ;;
   "list table ${TBL}") [ -f "$t" ] ;;
-  "-j list table ${TBL}") [ -f "$t" ] && cat "$t" ;;
+  "-j -t list table ${TBL}") [ -f "$t" ] && grep -v '^add element' "$t" ;;
+  "-j list set ${TBL} wan4") [ -f "$t" ] && { grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; } ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -238,7 +240,7 @@ test('a dry run on a fresh box changes nothing under the root and says what it w
   assert.doesNotMatch(a.out, /apt-get/); // every tool and the keyring are there
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   const b = install(['--dry-run']);
-  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
+  assert.match(b.out, /missing: \/usr\/share\/keyrings\/ubuntu-cloudimage-keyring\.gpg\nwould run: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables/);
   assert.equal(tail(b.out), 'claude-vm-install: dry run, nothing changed');
 });
 
@@ -626,17 +628,27 @@ test('refuses another libvirt domain, a claude-vm unlike the conf (prints the di
   w(dom('claude-vm/info'), read(dom('claude-vm/info')).replace('CPU(s):         4', 'CPU(s):         3'));
   assert.equal(install().code, 0);
   const xml = read(f('net/claude-vm/xml'));
-  for (const bad of [xml.replace("<forwarder addr='9.9.9.9'/>", ''), xml.replace('<dhcp>', "<dhcp><range start='192.168.123.100' end='192.168.123.200'/>"),
+  for (const bad of [xml.replace("    <dnsmasq:option value='address=/#/'/>\n", ''), xml.replace('<dhcp>', "<dhcp><range start='192.168.123.100' end='192.168.123.200'/>"),
     xml.replace("<forward mode='nat'/>", "<forward mode='bridge'/>")]) {
     w(f('net/claude-vm/xml'), bad);
     a = install();
     assert.equal(a.code, 1);
-    assert.match(a.out, /network claude-vm (lacks|hands out)[^\n]*\(not claude-vm-net\.xml\); nothing changed/);
+    assert.match(a.out, /network claude-vm (lacks|hands out|does not hold)[^\n]*\(not claude-vm-net\.xml\); nothing changed/);
   }
   w(f('net/claude-vm/xml'), xml);
   fs.rmSync(f('log'));
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   assert.deepEqual(Object.keys(snap()).sort(), Object.keys(s0).sort());
+});
+
+test('G52: a dnsmasq built without nftset stops the install before the network and the VM', () => {
+  fresh();
+  w(f('dnsmasq-no-nftset'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /dnsmasq on this box has no nftset support \(dnsmasq --version\): the G52 fence cannot work/);
+  assert.ok(!log().some((l) => /^(virsh net-define|qemu-img|virt-install)/.test(l)), log().join('\n'));
+  fs.rmSync(f('dnsmasq-no-nftset'));
 });
 
 // --- image, first boot ---
@@ -840,7 +852,7 @@ test('apt-get runs with needrestart suspended and a lock timeout; a half-configu
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   let a = install();
   assert.equal(a.code, 1);
-  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables NEEDRESTART_SUSPEND=1'), log().join('\n'));
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 install -y qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables NEEDRESTART_SUSPEND=1'), log().join('\n'));
   fresh();
   fs.rmSync(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'));
   w(f('dpkg-audit'), 'The following packages are only half configured:\n libfoo1 a library\n');

@@ -51,6 +51,11 @@ LOADTEST_URL=http://127.0.0.1:3000/login
 # pages on github.com). npm and raw.githubusercontent.com stay open either way.
 SANDBOX_ALLOW_GITHUB=no
 
+# G52 fence: the only names the VM can look up (each with its subdomains); the box's wall lets the VM reach
+# only the addresses those lookups returned. Lower-case host names, space-separated, 1 to 30. Ubuntu (updates,
+# time) and nodejs.org (nvm at setup) serve the VM itself.
+ALLOW_DOMAINS="anthropic.com claude.ai claude.com github.com githubusercontent.com npmjs.org nodejs.org ubuntu.com"
+
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=
 

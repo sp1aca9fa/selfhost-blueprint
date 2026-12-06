@@ -54,6 +54,20 @@ load_vm_conf() {
     k="${v%%:*}"
     [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }
   done
+  # G52 fence: the DNS allowlist, checked name by name (it goes into the network XML and dnsmasq's options).
+  ALLOW_DOMAINS="${ALLOW_DOMAINS-anthropic.com claude.ai claude.com github.com githubusercontent.com npmjs.org nodejs.org ubuntu.com}"
+  local d n=0 names="" lab='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  DNS_OPTIONS=""
+  for d in $ALLOW_DOMAINS; do
+    [[ "$d" =~ ^$lab(\.$lab)+$ ]] && [ ${#d} -le 253 ] || { VMWHY="ALLOW_DOMAINS: '$d' in $VMCONF is not a host name"; return 1; }
+    n=$((n + 1)) names+="/$d"
+    DNS_OPTIONS+="    <dnsmasq:option value='server=/$d/9.9.9.9'/>"$'\n'"    <dnsmasq:option value='server=/$d/1.1.1.1'/>"$'\n'
+  done
+  [ "$n" -ge 1 ] && [ "$n" -le 30 ] || { VMWHY="ALLOW_DOMAINS in $VMCONF names $n hosts (1 to 30)"; return 1; }
+  # Every other name gets no answer (the longest match wins in dnsmasq); each answer for a listed name goes
+  # into the wall's allow4 set before the VM gets it; every query goes to the journal for the guard.
+  DNS_OPTIONS+="    <dnsmasq:option value='address=/#/'/>"$'\n'"    <dnsmasq:option value='nftset=$names/4#inet#claude_vm_wall#allow4'/>"$'\n'
+  DNS_OPTIONS+="    <dnsmasq:option value='log-queries'/>"
   [[ "$VM_DIR" != *..* ]] || { VMWHY="VM_DIR='$VM_DIR' holds '..'"; return 1; }
   # 10.x, 172.16-31.x or 192.168.x only, so the walls drop it beyond the bridge like every private range.
   [[ "$VM_SUBNET" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] || { VMWHY="VM_SUBNET='$VM_SUBNET' is not a private range"; return 1; }
@@ -67,7 +81,7 @@ load_vm_conf() {
 render() {
   local out k
   out="$(<"$1")" || return 1
-  for k in VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
+  for k in DNS_OPTIONS VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
     out="${out//@$k@/${!k}}"
   done
   ! [[ "$out" =~ @[A-Z0-9_]+@ ]] || { echo "$NAME: FAIL: ${BASH_REMATCH[0]} left unfilled in $1" >&2; return 1; }
