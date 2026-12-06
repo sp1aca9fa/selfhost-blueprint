@@ -90,9 +90,21 @@ def admin_event(e):
 def admin_cred(e):
     """fix 1 item 5: in vmadmin's session the sign-in is read by root (sudo's tools, the installer), by vmadmin, or
     by Claude Code itself run as claude (`claude auth status`, signin, rc-first). Any other uid there (a shell run
-    as claude by sudo -u) is not vmadmin's act."""
+    as claude by sudo -u) is not vmadmin's act. G52 fix 2 item 2: Claude Code's binary counts only as the process
+    read at the event (not gone, the same pid, exe and uid) started with no variable that loads other code
+    (BUN_BE_BUN=1 makes it a plain JavaScript runtime that would run anything, say from a git filter in a sync)."""
     u = str(e.get('uid') or '')
-    return (u.isdigit() and u in ('0', str(e.get('auid') or ''))) or str(e.get('exe') or '').startswith(VERSIONS)
+    if u.isdigit() and u in ('0', str(e.get('auid') or '')):
+        return True
+    c = e.get('chain') or []
+    return (str(e.get('exe') or '').startswith(VERSIONS) and same_proc(e) and not c[0].get('gone') and not c[0].get('env'))
+
+
+# G52 fix 2 item 2: what vmadmin's session may do as another user without a trip. Root's installers write the
+# guard's files (g52-guard); memory reads and modules are only alerted anyway. Claude's binaries and what it runs
+# at its start (g52-bin, g52-run) only under the maintenance mark (install's guest setup runs Claude Code's
+# installer) or as admin_cred allows: a git filter planted in a checkout runs as claude in `claude-vm sync`.
+ADMIN_SKIP = {'g52-guard', 'g52-mem', 'g52-mod'}
 
 
 def same_proc(e):
@@ -372,7 +384,8 @@ def judge(st, ev):
         return out
     # t == 'event'
     adm = admin_event(ev)
-    if adm and ('g52-cred' not in (ev.get('keys') or []) or admin_cred(ev)):
+    skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev) else set())) if adm else set()
+    if not set(ev.get('keys') or []) - skip:
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
@@ -380,7 +393,7 @@ def judge(st, ev):
         who += f', started with {" ".join(loaders)}'
     paths = ', '.join(p for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
-        if adm and k != 'g52-cred':
+        if k in skip:
             continue
         if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):
             trip(f'the sign-in read by {who}: {paths}', True)

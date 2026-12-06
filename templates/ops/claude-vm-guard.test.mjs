@@ -519,18 +519,32 @@ test('G52 guard: vmadmin is exempt only in a login session scope; a login id for
 });
 
 // fix 1 item 5: in vmadmin's session the sign-in is read only by root, by vmadmin or by Claude Code run as claude
-// (`claude auth status`); another uid there (sudo -u claude sh) is no admin act. Its other watches keep the session's
-// exemption (the installer's bash and curl write ~/.local/share/claude and ~/.local/bin from it)
-test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Claude Code itself', () => {
+// (`claude auth status`); another uid there (sudo -u claude sh) is no admin act. Fix 2 item 2: Claude Code counts only
+// as the live process started with no loader variable (BUN_BE_BUN=1 runs any script); its binaries and launcher are
+// written there by another uid only under maintenance (the installer's bash and curl in guest setup): a git filter
+// planted in a checkout, run as claude by `claude-vm sync`, trips
+test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Claude Code itself, and writes its binaries only under maintenance', () => {
   const S = '0::/user.slice/user-1000.slice/session-3.scope';
   const sudo = { pid: 8, ppid: 7, exe: '/usr/bin/sudo', uid: 0, unit: S };
-  const as = (exe, uid) => [{ pid: 9, ppid: 8, exe, uid, unit: S }, sudo, SYSD];
+  const as = (exe, uid, o = {}) => [{ pid: 9, ppid: 8, exe, uid, unit: S, ...o }, sudo, SYSD];
   const adm = { auser: 'vmadmin', auid: '1000' };
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/bin/sh', 1001), adm)]))[0] ?? '', /the sign-in read by \/bin\/sh/);
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/usr/bin/cat', 1001), { ...adm, auid: undefined })]))[0] ?? '', /the sign-in read by/);
+  const inst = ev(5, 5, ['g52-run', 'g52-bin'], as('/usr/bin/curl', 1001), { ...adm, paths: ['/home/claude/.local/bin/claude'] });
   assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001), adm), ev(3, 3, ['g52-cred'], as('/usr/bin/cat', 1000), adm),
-    ev(4, 4, ['g52-cred'], as('/usr/bin/install', 0), adm),
-    ev(5, 5, ['g52-run', 'g52-bin'], as('/usr/bin/curl', 1001), { ...adm, paths: ['/home/claude/.local/bin/claude'] })]), [['arm']]);
+    ev(4, 4, ['g52-cred'], as('/usr/bin/install', 0), adm), { ...inst, maint: true }]), [['arm']]);
+  // Claude Code's binary started with a loader, or gone before its chain was read: not Claude Code's own read
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001, { env: ['BUN_BE_BUN'] }), adm)]))[0] ?? '', /^the sign-in read by .* started with BUN_BE_BUN/);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ pid: 9, gone: true }, { pid: 8, ppid: 7, exe: '/bin/sh', uid: 1001, unit: S }, sudo, SYSD], { ...adm, exe: CC, pid: 9, ppid: 8, uid: '1001' })]))[0] ?? '', /the sign-in read by/);
+  // the binaries or launcher written as claude outside maintenance: the VM's own act
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1].replace(/ by .*/, ''), a[2]]);
+  assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2 }])), [['what Claude Code runs at its start written', true]], 'one trip: the first key');
+  assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2, keys: ['g52-bin'] }])), [["Claude Code's binaries written", true]]);
+  assert.deepEqual(tr(judge([beat(1, 1), ev(2, 2, ['g52-run'], as('/bin/sh', 1001), { ...adm, paths: ['/home/claude/.claude/settings.json'] })])), [['what Claude Code runs at its start written', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1), ev(2, 2, ['g52-bin'], as(CC, 1001, { env: ['NODE_OPTIONS'] }), adm)])), [["Claude Code's binaries written", true]]);
+  // root, vmadmin itself, Claude Code itself: no trip; a guard file by another uid keeps the session's exemption
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-bin'], as('/usr/bin/install', 0), adm), ev(3, 3, ['g52-run'], as('/usr/bin/cp', 1000), adm),
+    ev(4, 4, ['g52-bin', 'g52-run'], as(CC, 1001), adm), ev(5, 5, ['g52-guard'], as('/bin/sh', 1001), adm)]), [['arm']]);
 });
 
 // fix 1 item 8: a unit's link in /etc/systemd/system written by pid 1 (`systemctl enable` or `disable`) is the VM's
