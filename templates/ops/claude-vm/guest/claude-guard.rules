@@ -20,6 +20,14 @@
 -w /etc/systemd/system/claude-tmux@.service -p wa -k g52-guard
 -w /etc/systemd/system/claude-guest-wall.service -p wa -k g52-guard
 -w /etc/systemd/system/claude-guard-stream.service -p wa -k g52-guard
+## The stream itself, and drop-ins that would change how the watch, the wall or audit start (a change on disk
+## and a clean reboot otherwise pass; the box also holds the wall and rule count across restarts).
+-w /usr/local/sbin/claude-guard-stream -p wa -k g52-guard
+-w /etc/systemd/system/claude-guard-stream.service.d -p wa -k g52-guard
+-w /etc/systemd/system/claude-guest-wall.service.d -p wa -k g52-guard
+-w /etc/systemd/system/auditd.service.d -p wa -k g52-guard
+-w /etc/systemd/system/auditd.service -p wa -k g52-guard
+-w /usr/lib/systemd/system/auditd.service -p wa -k g52-guard
 ## A kernel module loaded or removed (the kernel loads some on its own: an alert, never a trip).
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k g52-mod
 ## Claude Code's own binaries (its updater writes them; anything else is a trip).

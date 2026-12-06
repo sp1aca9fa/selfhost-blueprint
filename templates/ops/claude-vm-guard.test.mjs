@@ -225,6 +225,15 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.match(trips(judge([beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, beat(1050, 3, { boot: 'b2' }), beat(1300, 4, { boot: 'b2', start: 1 })]))[0], /stream restarted/);
   // maintenance: a stream restart from line 1 and a new baseline are accepted
   assert.deepEqual(trips(judge([beat(1, 1), beat(2, 1, { start: 5, rules: 31, maint: true }), beat(3, 2, { start: 5, rules: 31 })])), []);
+  // a clean reboot or a VM started again keeps the wall and the rules: changed on disk, they trip
+  const rb = (o) => [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100), beat(1150, 1, { boot: 'b2', start: 300, ...o })];
+  assert.match(trips(judge(rb({ wall: 'w2' })))[0], /the VM's own wall changed across a restart of the VM \(wall w -> w2\)/);
+  assert.match(trips(judge(rb({ rules: 12 })))[0], /the audit rules changed across a restart/);
+  const off = [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100, { state: 'shut off' }), tick(5000, { started: 4990 }), beat(5010, 1, { boot: 'b3', start: 9 })];
+  assert.deepEqual(trips(judge(off)), [], 'stopped and started again, the same wall and rules');
+  assert.match(trips(judge([...off.slice(0, -1), beat(5010, 1, { boot: 'b3', start: 9, rules: 3 })]))[0], /audit rules changed across/);
+  // guest setup or verify (maintenance) sets them anew; a reboot after holds the new ones
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 2, { rules: 31, maint: true }), { t: 'bye', now: 3, seq: 3, stopping: true }, beat(50, 1, { boot: 'b2', rules: 31 })])), []);
 });
 
 test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {

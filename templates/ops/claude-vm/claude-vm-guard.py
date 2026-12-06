@@ -76,7 +76,7 @@ def allowed_name(n):
 
 
 def new_state():
-    return {'base': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False}
+    return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False}
 
 
 def judge(st, ev):
@@ -152,6 +152,16 @@ def judge(st, ev):
             if b and ev.get('boot') != b['boot']:
                 st['bye'] = None  # the reboot is over
             st['base'] = {k: ev.get(k) for k in keys}
+            # The wall and the rules are the same in every boot: a new baseline (a reboot, the VM started
+            # again) is held to them, so a change made on disk and a clean reboot does not pass. Only guest
+            # setup and verify (the maintenance mark) set them; a guard just started takes the first.
+            x = st.get('expect')
+            if maint or x is None:
+                st['expect'] = {'wall': ev.get('wall'), 'rules': ev.get('rules')}
+            else:
+                for k, why in (('wall', "the VM's own wall"), ('rules', 'the audit rules')):
+                    if ev.get(k) != x[k]:
+                        trip(f'{why} changed across a restart of the VM ({k} {x[k]} -> {ev.get(k)})')
         else:
             for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
