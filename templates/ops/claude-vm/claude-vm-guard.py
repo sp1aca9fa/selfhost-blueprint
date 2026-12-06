@@ -463,11 +463,10 @@ def read_stream(g, keep=False):
                 d = b''
             if not d:
                 break
-            buf += d
-            if len(buf) > 1 << 20:
+            *lines, buf = (buf + d).split(b'\n')
+            if len(buf) > 1 << 20:  # only the unfinished line: the whole lines that came with it are still read
                 buf, first = b'', True
                 g.feed({'t': 'garbage', 'why': 'a line over 1 MiB'})
-            *lines, buf = buf.split(b'\n')
             for l in lines:
                 try:
                     ev = json.loads(l)

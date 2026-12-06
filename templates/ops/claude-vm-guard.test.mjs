@@ -404,6 +404,38 @@ print(json.dumps(fed))
   assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ended with code 0"/);
 });
 
+test('G52 guard reader: a line over 1 MiB is cut as garbage, never the whole lines that came in the same read', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-big-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+import socket as so
+a, c = so.socketpair()
+class S:
+    def __init__(self, *x): self.s = a
+    def connect(self, p): pass
+    def recv(self, n): return self.s.recv(n)
+    def close(self): pass
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_STREAM': 1})
+g.channel_path = lambda: 'pair'
+fed = []
+class G:
+    lock = threading.Lock(); st = {'seq': None}
+    def feed(self, ev): fed.append(ev.get('t'))
+threading.Thread(target=g.read_stream, args=(G(),), daemon=True).start()
+c.sendall(b'{"t": "beat", "seq": 1}\\n' + b'x' * ((1 << 20) - 1000))
+time.sleep(1)  # the reader holds just under 1 MiB of an unfinished line
+c.sendall(b'\\n{"t": "event", "seq": 3}\\n' + b'y' * 2000)
+time.sleep(1)
+c.sendall(b'z' * (1 << 20))
+time.sleep(1)
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'garbage']);
+});
+
 test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) or nested too deep is only recorded as garbage; the reader survives a guard bug', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-rd-'));
   const py = `
