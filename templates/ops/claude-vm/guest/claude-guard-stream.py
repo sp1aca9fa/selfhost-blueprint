@@ -48,7 +48,11 @@ def proc(pid):
         with open(f'{PROC}/{pid}/status') as f:
             uid = next(int(l.split()[1]) for l in f if l.startswith('Uid:'))
         with open(f'{PROC}/{pid}/cgroup') as f:
-            unit = f.read().strip().rsplit('/', 1)[-1]
+            cg = f.read().strip()
+        # the unit's name only for a system unit (made by root); a cgroup a user made under their own
+        # manager could take any name, so its full path is sent and no unit rule matches it
+        m = re.fullmatch(r'0::/(?:system\.slice/)?([^/\s]+)', cg)  # a system unit, or init.scope
+        unit = m[1] if m else cg
         return {'pid': pid, 'ppid': ppid, 'exe': exe, 'uid': uid, 'unit': unit}
     except (OSError, ValueError, IndexError, StopIteration):
         return None

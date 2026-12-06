@@ -48,7 +48,7 @@ function stream(input, bin = {}) {
 test('G52 stream: a first beat, then one line per g52 event with its process chain, audit trail records, and audit-lost when the socket closes', () => {
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
-    500: [1, '/usr/bin/bash', 1001, '/system.slice/claude-rc@saku.service'],
+    500: [1, '/usr/bin/bash', 1001, '/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service'], // a cgroup the user named under their own manager
     900: [500, '/usr/bin/cat', 1001, '/system.slice/claude-rc@saku.service'],
   });
   const at = 'msg=audit(1765000000.123:41):';
@@ -81,7 +81,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
     auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
     chain: [
       { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' },
-      { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: 'claude-rc@saku.service' },
+      { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service' }, // sent whole: no unit rule matches it
       { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' },
     ],
   });
@@ -280,10 +280,19 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat/);
   assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
   assert.match(o.log, /^alert\|-\|Claude VM stopped: the sign-in read .*the VM was stopped \(virsh destroy\)\. Do now: claude\.ai, Settings, sign out of all devices\./m);
-  o = run([beat(1, 1), { ...bad, drill: true }]);
+  const drillUnit = [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD];
+  o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), drill: true }]);
   assert.equal(o.log, '');
   assert.equal(o.tripped, '');
   assert.match(o.rec, /"drill":\["trip","the sign-in read/);
+  // another process during the drill (it can see the drill's unit and time its read): a real trip
+  o = run([beat(1, 1), { ...bad, drill: true }, { ...ev(11, 3, ['g52-cred'], drillUnit), drill: true }]);
+  assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat \(pid 9, \/usr\/bin\/cat <- \/usr\/lib\/systemd\/systemd\)/);
+  assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
+  for (const u of ['claude-vm-drill-0a1b2c3d.service.d', '/user.slice/user-1001.slice/user@1001.service/claude-vm-drill-0a1b2c3d.service']) {
+    o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], [{ ...drillUnit[0], unit: u }, SYSD]), drill: true }]);
+    assert.match(o.tripped, /the sign-in read/, u);
+  }
   o = run([beat(1, 1), { ...bad, test: true }]);
   assert.match(o.tripped, /"why": "verify's test trip: the sign-in read/);
   assert.match(o.log, /^virsh .*destroy claude-vm$/m);

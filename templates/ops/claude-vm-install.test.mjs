@@ -1266,9 +1266,9 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
-    /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
-    /^ssh .* sudo systemd-run --quiet --wait --collect  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8}  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect -p User=claude -- \/bin\/cat /, /^virsh .*start claude-vm$/,
     /^systemctl restart claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
   let last = -1;

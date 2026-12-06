@@ -37,6 +37,8 @@ SYSTEMD, TMUX = '/usr/lib/systemd/systemd', '/usr/bin/tmux'
 UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-[a-z]+\.service')
 TMUX_UNIT = re.compile(r'claude-tmux@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-status\.service')
 ADMIN = 'vmadmin'
+# verify's drill units (root-made, in system.slice): under the drill mark only their events are drills
+DRILL_UNIT = re.compile(r'claude-vm-drill-[0-9a-f]{8}\.service')
 
 
 # --- the rules (no I/O) ---
@@ -101,6 +103,9 @@ def judge(st, ev):
             out.append(('alert', kind, text))
 
     t = ev.get('t')
+    if ev.get('drill') and t == 'event' and not any(
+            isinstance(p, dict) and DRILL_UNIT.fullmatch(str(p.get('unit') or '')) for p in ev.get('chain') or []):
+        ev['drill'] = False  # another process during a drill (it can see the drill's unit): judged for real
     if t == 'tick':
         running = ev.get('state') in ('running', None)  # an unknown state counts as running
         if not running:  # the next start is the host's own: a new baseline, a new stream

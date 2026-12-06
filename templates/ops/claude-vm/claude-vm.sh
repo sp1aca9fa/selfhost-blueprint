@@ -432,7 +432,7 @@ case "$cmd" in
         local n0 n x=1
         n0="$(gtrips drill)"
         touch "$GDRILL"
-        gdo "$2" "$3"
+        gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $2" "$3" # only this unit's events are drills
         for _ in {1..10}; do sleep 1; n="$(gtrips drill)"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
         rm -f "$GDRILL"
         check "guard drill: $1 -> trip" "$x" "no trip in $GREC within 10 s"
