@@ -577,6 +577,38 @@ print(json.dumps(fed))
   assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ended with code 0"/);
 });
 
+// fix 1 item 14: a follower that keeps ending (no run as long as the window, for the window) alerts, once an
+// hour per follower (the judge's weak); a short test clock here
+test('G52 guard follower: one that keeps ending tells the judge, one that stays up the window does not; the judge alerts once an hour each', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-fd-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+g.FOLLOW_DOWN, g.FOLLOW_WAIT = 0.6, 0.05
+fed = {'conn': [], 'kernel': []}
+class G:
+    def __init__(self, k): self.k = k
+    def feed(self, ev): fed[self.k].append(ev)
+def parse_conn(l): return None
+def parse_kernel(l): return None
+threading.Thread(target=g.follow, args=(G('conn'), ['true'], parse_conn), daemon=True).start()
+threading.Thread(target=g.follow, args=(G('kernel'), ['sleep', '0.7'], parse_kernel), daemon=True).start()
+time.sleep(2)
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  const fed = JSON.parse(p.stdout.trim().split('\n').pop());
+  assert.ok(fed.conn.length >= 1 && fed.conn.length <= 3, p.stdout);
+  assert.deepEqual([fed.conn[0].t, fed.conn[0].name, fed.conn[0].cmd], ['reader', 'conn', 'true']);
+  assert.ok(fed.conn[0].down >= 0.6, p.stdout);
+  assert.deepEqual(fed.kernel, [], 'each run lasted the window');
+  const a = judge([{ t: 'reader', now: 1, name: 'conn', cmd: 'conntrack -E -e', down: 600 }, { t: 'reader', now: 700, name: 'conn', cmd: 'conntrack -E -e', down: 1300 },
+    { t: 'reader', now: 701, name: 'dnsmasq', cmd: 'journalctl -f -n', down: 600 }]);
+  assert.deepEqual(a.map((x) => x.slice(0, 2)), [['alert', 'reader-conn'], ['alert', 'reader-dnsmasq']]);
+  assert.equal(a[0][2], "the guard's conn follower (conntrack -E -e) keeps ending: no run of 10 min for 10 min (claude-vm-guard record has its errors)");
+});
+
 test('G52 guard reader: a line over 1 MiB is cut as garbage, never the whole lines that came in the same read', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-big-'));
   const py = `

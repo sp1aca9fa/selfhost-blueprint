@@ -21,7 +21,7 @@ MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
 PORT = 'org.selfhost.guard.0'
-STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines; tick, dns, drop, conn are the box's
+STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines; tick, dns, drop, conn, reader are the box's
 VIRSH = ['virsh', '-c', 'qemu:///system']
 
 ERR_MAX = 300                       # beats that say 'error' in a row, then a trip (fix 1 item 10)
@@ -223,6 +223,10 @@ def judge(st, ev):
             if mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
                 weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
                 st['names'] = []
+        return out
+    if t == 'reader':  # the box's own (a VM line never has this type): a follower that keeps ending
+        weak(f'reader-{ev.get("name")}', f"the guard's {ev.get('name')} follower ({ev.get('cmd')}) keeps ending: no run of "
+             f"{FOLLOW_DOWN // 60} min for {int(ev.get('down') or 0) // 60} min (claude-vm-guard record has its errors)")
         return out
     if t not in STREAM_TYPES:
         return out
@@ -624,9 +628,16 @@ def ticker(g):
         time.sleep(2)
 
 
+FOLLOW_DOWN, FOLLOW_WAIT = 600, 5  # a follower with no run this long, for this long, tells the judge; restart wait
+
+
 def follow(g, cmd, parse):
+    # fix 1 item 14: a follower that keeps ending (journald or conntrack gone) is not only recorded: once it has
+    # had no run of FOLLOW_DOWN for FOLLOW_DOWN, the judge gets a 'reader' line (at most one each FOLLOW_DOWN)
+    # and alerts once an hour per follower
+    name, down, told = parse.__name__.removeprefix('parse_'), None, None
     while True:
-        p = None
+        p, t0 = None, time.monotonic()
         try:  # bytes that are not UTF-8 are replaced, never an error that drops the lines after them
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace')
             for l in p.stdout:
@@ -644,7 +655,12 @@ def follow(g, cmd, parse):
             if p and p.poll() is None:
                 p.kill()
                 p.wait()
-        time.sleep(5)
+        now = time.monotonic()
+        down = now if down is None or now - t0 >= FOLLOW_DOWN else down
+        if now - down >= FOLLOW_DOWN and (told is None or now - told >= FOLLOW_DOWN):
+            told = now
+            g.feed({'t': 'reader', 'name': name, 'cmd': ' '.join(cmd[:3]), 'down': round(now - down, 1)})
+        time.sleep(FOLLOW_WAIT)
 
 
 QUERY = re.compile(r'query\[\w+\] (\S+) from (\S+)')
