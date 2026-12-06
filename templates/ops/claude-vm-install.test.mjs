@@ -138,6 +138,8 @@ case "$*" in
   "list table ${TBL}") [ -f "$t" ] ;;
   "-j -t list table ${TBL}") [ -f "$t" ] && grep -v '^add element' "$t" ;;
   "-j list set ${TBL} wan4") [ -f "$t" ] && { grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; } ;;
+  # allow4 as dnsmasq fills it once the sessions run ($FAKE/allow4-filled, from the fake ssh)
+  "-j list set ${TBL} allow4") [ -f "$t" ] || exit 1; [ -f "$FAKE/allow4-filled" ] && echo '{"nftables": [{"set": {"name": "allow4", "elem": [{"elem": {"val": "104.18.32.47", "timeout": 86400, "expires": 86000}}]}}]}' || echo '{"nftables": [{"set": {"name": "allow4"}}]}' ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -1207,12 +1209,14 @@ const VMSSH = `echo "ssh $*" >>"$FAKE/log"
 c="\${*: -1}"
 case "$c" in
   # G52's drills as the guard answers them: the drill mark, a recorded trip ($FAKE/drill-miss: none); the test
-  # mark, the plug pulled (the trip's state file, the VM shut off; $FAKE/test-miss: nothing happens)
+  # mark, the plug pulled (the trip's state file marked for a rebuild, the VM shut off; $FAKE/test-miss: nothing
+  # happens; $FAKE/test-not-own: not marked)
   "sudo systemd-run --quiet --wait --collect "*)
     g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
     if [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":["trip","x"]}' >>"$g/record.jsonl"
     elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
-      echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; echo "verify's test trip: x" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
+      echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
+      printf '{"time": 1, "why": "the test trip: x", "rebuild": %s}\\n' "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
       for d in "$FAKE"/dom/*; do echo "shut off" >"$d/state"; done
     fi ;;
   *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
@@ -1221,6 +1225,9 @@ case "$c" in
     n=$(($(cat "$FAKE/wall-checks" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/wall-checks"
     [ ! -e "$BOX_ROOT/run/selfhost-box/claude-vm-check.verify" ] || echo "$n" >>"$FAKE/verify-mark"
     [ ! -f "$FAKE/kill-at-$n" ] || kill -TERM "$PPID"
+    # the guard's record: the fence's drops ($FAKE/no-drops: none)
+    mkdir -p "$BOX_ROOT/var/log/claude-vm-guard"
+    [ -f "$FAKE/no-drops" ] || printf '{"t":"tick","state":"running","started":0,"drops":3,"armed":true,"kept":false,"now":%s,"maint":true}\\n' "$(date +%s)" >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"
     case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
   "sudo nft list table inet claude_guest_wall >/dev/null") [ ! -f "$FAKE/no-guest-wall" ] ;;
   *"/usr/local/sbin/vm-verify "*) cat "$FAKE/vm-verify-out"; exit "$(cat "$FAKE/vm-verify-rc" 2>/dev/null || echo 0)" ;;
@@ -1234,6 +1241,16 @@ case "$c" in
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
+  # needrestart: $FAKE/nr-restarts restarts the stream (a new pid), $FAKE/nr-fail fails
+  "systemctl show -p MainPID --value claude-guard-stream.service auditd.service") cat "$FAKE/stream-pid" 2>/dev/null || echo 412; echo 388 ;;
+  "sudo needrestart -r a -q") [ ! -f "$FAKE/nr-restarts" ] || echo 999 >"$FAKE/stream-pid"; [ ! -f "$FAKE/nr-fail" ] ;;
+  # the sessions started: a lookup from the VM, a connection, allow4 filled ($FAKE/no-<what>: not that one)
+  "sudo systemctl enable --now --quiet "*)
+    g="$BOX_ROOT/var/log/claude-vm-guard"; mkdir -p "$g"
+    [ -f "$FAKE/no-dns" ] || printf '{"t":"dns","name":"api.anthropic.com","from":"192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
+    [ -f "$FAKE/no-conn" ] || printf '{"t":"conn","line":"[1765000000.1] [NEW] tcp 6 120 SYN_SENT src=192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
+    [ -f "$FAKE/no-allow4" ] || : >"$FAKE/allow4-filled"
+    [ ! -f "$FAKE/ssh-fail" ] ;;
   *) [ ! -f "$FAKE/ssh-fail" ] ;;
 esac`;
 // verify's step 5 as the owner: the box-push checks and the bundle answer from $FAKE (each has its own tests).
@@ -1272,12 +1289,12 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (41 of 41)');
+  assert.equal(tail(a.out), 'verify: PASS (43 of 43)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
-    'guard drill: a sign-in read -> trip', 'guard drill: a memory read -> trip', 'guard drill: a guard file written -> trip',
+    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read -> trip', 'guard drill: a guard file written -> trip',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
@@ -1299,6 +1316,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
     /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
+    /^ssh .* sudo needrestart -r a -q$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
@@ -1458,6 +1476,10 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
   const cases = [
     [() => w(f('drill-miss')), 'guard drill: a sign-in read -> trip'],
     [() => w(f('test-miss')), /^guard real trip: the VM stopped in \d+ s$/],
+    [() => w(f('test-not-own')), /^guard real trip: the VM stopped in \d+ s$/],
+    [() => w(f('nr-restarts')), 'guard: needrestart keeps the stream and auditd'],
+    [() => w(f('nr-fail')), 'guard: needrestart keeps the stream and auditd'],
+    ...['drops', 'dns', 'conn', 'allow4'].map((k) => [() => w(f(`no-${k}`)), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled"]),
   ];
   for (const [arrange, first] of cases) {
     fresh();

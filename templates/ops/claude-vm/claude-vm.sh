@@ -232,7 +232,7 @@ case "$cmd" in
     # lets the walls be deleted and probed and the guest reboot; the sign-in reads, memory reads and guard
     # file writes still trip it (verify's sessions run in units the guard knows as Claude's).
     GMAINT="$RUN/claude-vm-guard.maint" GDRILL="$RUN/claude-vm-guard.drill" GTEST="$RUN/claude-vm-guard.test"
-    GREC="$R/var/log/claude-vm-guard/record.jsonl"
+    GREC="$R/var/log/claude-vm-guard/record.jsonl" VT0="$(date +%s)"
     systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing verified"
     mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
     # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
@@ -394,6 +394,19 @@ case "$cmd" in
       fi
       check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
     fi
+    # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
+    # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
+    # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gsince() { { cat "$GREC.1" "$GREC" 2>/dev/null || true; } | grep -E "$1" | grep -oE '"now":[0-9]+' | cut -d: -f2 | awk -v t="$VT0" '$1 >= t { f = 1 } END { exit !f }'; }
+      miss=""
+      gsince '^\{"t":"tick",.*"drops":[1-9]' || miss+=", no fence drop"
+      gsince "^\\{\"t\":\"dns\",\"name\":\"[^\"]*\",\"from\":\"${VM_IP//./\\.}\"" || miss+=", no lookup from $VM_IP"
+      gsince '^\{"t":"conn",' || miss+=", no connection"
+      nft -j list set inet claude_vm_wall allow4 2>/dev/null | grep -q '"elem"' || miss+=", allow4 empty"
+      if [ -z "$miss" ]; then x=0; else x=1; fi
+      check "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled" "$x" "${miss#, } (in $GREC)"
+    fi
     if [ "${#FAILED[@]}" = 0 ]; then
       b0="$(bootid)"
       x=1 why="its boot id is unknown"
@@ -420,6 +433,22 @@ case "$cmd" in
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
+    fi
+    # G52 plan review 7: needrestart after an unattended upgrade keeps the guard's stream and auditd (a restart
+    # of either breaks the stream, which trips the guard); run as the upgrade runs it, under the maint mark.
+    # Only services on old libraries restart, so on a fresh boot this shows needrestart runs with the guard's
+    # conf and restarts neither, not the case of an upgrade that replaced their libraries.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gpids() { vm "systemctl show -p MainPID --value claude-guard-stream.service auditd.service" 2>/dev/null | paste -sd' ' -; }
+      x=1 why="no running claude-guard-stream and auditd" p0="$(gpids)"
+      if [[ "$p0" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+        why="needrestart -r a failed in the VM"
+        if vm "sudo needrestart -r a -q" >/dev/null 2>&1; then
+          p1="$(gpids)" why="restarted (pids $p0 -> $p1)"
+          [ "$p1" != "$p0" ] || x=0
+        fi
+      fi
+      check "guard: needrestart keeps the stream and auditd" "$x" "$why"
     fi
     # G52's drills: each a transient unit in the VM (no login id: not the admin's), under the drill mark (trips
     # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
@@ -450,11 +479,15 @@ case "$cmd" in
       rm -f "$GTEST"
       n="$(gtrips test)"
       [ "$x" = 1 ] || [ "${n:-0}" -gt "${n0:-0}" ] || x=1 why="stopped, but no test trip in $GREC"
+      # G52 hole 10: a read of the sign-in is the VM's own act, so its trip asks for a new VM at the reset
+      [ "$x" = 1 ] || grep -q '"rebuild": *true' "$STATE/claude-vm-guard.tripped" 2>/dev/null ||
+        x=1 why="stopped, but the trip is not marked as the VM's own act (a real one would not ask for a new VM)"
       check "guard real trip: the VM stopped in $(($(date +%s) - t0)) s" "$x" "$why"
       if [ "$x" = 0 ]; then
         if virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then x=1; else x=0; fi
         check "guard real trip: a start refused while the trip stands" "$x" "the VM started"
-        x=1 why="the reset failed: $("$SRC/claude-vm-guard.sh" reset 2>&1 | tail -1)"
+        # the test trip's VM is kept: verify's own read, not an attack's
+        x=1 why="the reset failed: $("$SRC/claude-vm-guard.sh" reset --keep-disk 2>&1 | tail -1)"
         if [ ! -e "$STATE/claude-vm-guard.tripped" ] && systemctl is-active --quiet claude-vm-guard.service; then
           why="the VM did not start or answer within 5 min"
           if [ "$(domstate)" = running ] || virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then
