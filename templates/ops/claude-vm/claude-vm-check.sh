@@ -179,7 +179,7 @@ elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
   if grep -q "verify's test trip" "$STATE/claude-vm-guard.tripped" 2>/dev/null && num "$vm_m" && [ "$NOW" -ge "$vm_m" ] && [ $((NOW - vm_m)) -lt 1800 ]; then
     echo "$NAME: $VM_NAME is stopped by verify's test trip (verify resets it)"
   else
-    alert_once guard-tripped "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$STATE/claude-vm-guard.tripped" | clean | tr '\n' ' ')): sign out of all devices at claude.ai, then sudo claude-vm-guard reset"
+    alert_once guard-tripped "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$STATE/claude-vm-guard.tripped" | clean | tr '\n' ' ')): $(trip_steps "$STATE/claude-vm-guard.tripped")"
   fi
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }

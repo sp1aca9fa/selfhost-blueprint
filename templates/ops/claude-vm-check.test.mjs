@@ -58,6 +58,9 @@ case "$1" in
   domstate) [ ! -f "$FAKE/virsh-fail" ] && cat "$FAKE/vmstate" ;;
   start) echo "virsh $*" >>"$FAKE/log"; [ ! -f "$FAKE/start-fail" ] || { echo "error: no memory"; exit 1; }; echo running >"$FAKE/vmstate" ;;
   destroy) echo "virsh $*" >>"$FAKE/log"; echo "shut off" >"$FAKE/vmstate" ;;
+  dominfo) [ ! -f "$FAKE/virsh-fail" ] && [ -f "$FAKE/vmstate" ] ;;
+  list) [ ! -f "$FAKE/virsh-fail" ] ;;
+  undefine) echo "virsh $*" >>"$FAKE/log"; rm -f "$FAKE/vmstate" ;;
   *) exit 1 ;;
 esac`,
   dig: 'echo "dig $*" >>"$FAKE/log"; cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
@@ -1040,6 +1043,86 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /\{"n":11\}[^]*\{"n":29\}\n\{"n":30\}/);
   assert.doesNotMatch(a.out, /\{"n":10\}/);
+});
+
+test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --rebuild (disk kept aside, a new VM through the install) or --keep-disk; each names the sign-in after', () => {
+  // a copy of the lib, so $SRC/install.sh is a fake that logs (the real one would build a VM)
+  const lib = join(T, 'lib'), TR = r('var/lib/selfhost-box/claude-vm-guard.tripped');
+  for (const n of ['claude-vm-guard.sh', 'claude-vm-common.sh']) w(join(lib, 'claude-vm', n), read(join(VM, n)));
+  w(join(lib, 'box', 'box-common.sh'), read(join(OPS, 'box', 'box-common.sh')));
+  exe(join(lib, 'claude-vm', 'install.sh'), 'echo "install $*" >>"$FAKE/log"; [ -e "$BOX_ROOT/var/lib/libvirt/images/claude-vm/disk.qcow2" ] && echo "disk there" >>"$FAKE/log"; [ ! -f "$FAKE/install-fail" ]');
+  const g = (args) => {
+    const p = spawnSync(join(ALLOW, 'bash'), [join(lib, 'claude-vm', 'claude-vm-guard.sh'), ...args], { encoding: 'utf8', env: ENV({}), timeout: 60000 });
+    return { code: p.status, out: p.stdout + p.stderr };
+  };
+  const disk = r('var/lib/libvirt/images/claude-vm/disk.qcow2'), own = '{"time": 1, "why": "the sign-in read by cat", "rebuild": true}\n';
+  w(disk, 'old disk');
+  w(f('vmstate'), 'shut off\n');
+  w(TR, own);
+  // a plain reset changes nothing and says why and what each choice costs
+  let a = g(['reset']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the trip was for the VM's own act .*reset --rebuild makes a new VM through the install .*about an hour.*--keep-disk keeps this VM as it is\. Nothing changed/);
+  assert.equal(read(TR), own);
+  assert.ok(!log().some((l) => /restart|install/.test(l)), log().join('\n'));
+  assert.equal(g(['reset', '--other']).code !== 0, true);
+  // the check's alert and the hook name the rebuild too
+  tick(3600);
+  check();
+  assert.match(sent(), /stays stopped after the guard tripped .*then sudo claude-vm-guard reset --rebuild \(a new VM: its disk is not trusted after its own act\), then claude-vm signin/);
+  // a running VM is not rebuilt; nor without libvirt; nothing moved
+  w(f('vmstate'), 'running\n');
+  a = g(['reset', '--rebuild']);
+  assert.match(a.out, /claude-vm is running: stop it first .*Nothing changed/);
+  w(f('vmstate'), 'shut off\n');
+  w(f('virsh-fail'));
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /cannot reach libvirt|unknown state/);
+  fs.rmSync(f('virsh-fail'));
+  assert.equal(read(disk), 'old disk');
+  assert.equal(read(TR), own);
+  // --rebuild: the disk kept aside (never deleted), the VM undefined, the trip cleared, the guard
+  // restarted, then the install (with no disk left, it makes a new VM), then the steps of a first install
+  fs.rmSync(f('log'), { force: true });
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(disk));
+  const kept = fs.readdirSync(dirname(disk)).filter((n) => /^disk\.tripped-\d{8}T\d{6}Z\.qcow2$/.test(n));
+  assert.equal(kept.length, 1);
+  assert.equal(read(join(dirname(disk), kept[0])), 'old disk');
+  assert.match(a.out, /the old disk is kept as .*disk\.tripped-.*delete it once you no longer need it/);
+  assert.ok(!fs.existsSync(TR));
+  assert.deepEqual(log().filter((l) => /^(virsh|systemctl|install|disk)/.test(l)),
+    ['virsh undefine claude-vm', 'systemctl restart claude-vm-guard.service', 'install ']);
+  assert.match(a.out, /OK: a new VM; then, as at the first install: .*claude-vm signin, sudo claude-vm verify, sudo claude-vm enable/);
+  // a failed install says to run it again (the trip is already cleared, the old disk aside)
+  w(f('install-fail'));
+  w(TR, own);
+  w(disk, 'disk 2');
+  w(f('vmstate'), 'shut off\n');
+  tick(1);
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the install stopped \(above\): run sudo .*install\.sh again once fixed/);
+  fs.rmSync(f('install-fail'));
+  // --keep-disk: the VM kept as it is
+  fs.rmSync(f('log'), { force: true });
+  w(TR, own);
+  w(disk, 'disk 3');
+  w(f('vmstate'), 'shut off\n');
+  a = g(['reset', '--keep-disk']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(TR));
+  assert.equal(read(disk), 'disk 3');
+  assert.ok(!log().some((l) => /undefine|install/.test(l)), log().join('\n'));
+  assert.match(a.out, /start the VM with: sudo virsh start claude-vm; then sign in again: claude-vm signin/);
+  // a trip not for its own act: the plain reset; token mode names a new token
+  w(TR, '{"time": 1, "why": "no word from the VM for 200 s", "rebuild": false}\n');
+  conf('SIGNIN_MODE', 'token');
+  a = g(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /then sign in again: claude-vm set-token \(a new token\)/);
 });
 
 test('G52: with GUARD_HC_URL the hourly run pings the trips\' check while the guard runs and nothing tripped; a queued trip is retried each minute and holds that ping', () => {

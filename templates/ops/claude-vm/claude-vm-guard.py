@@ -116,7 +116,9 @@ def new_state():
 
 
 def judge(st, ev):
-    """One event in, the actions out: ('trip', why), ('alert', kind, text), ('arm',). ev['now'] is its time
+    """One event in, the actions out: ('trip', why, own), ('alert', kind, text), ('arm',). own: a trip for the
+    VM's own act (a read, a write or a change the VM made), after which its disk is not trusted (reset
+    --rebuild); not for silence, the fence or a fault of the stream or the guard (G52 hole 10). ev['now'] is its time
     (ev['mono'] its monotonic one, for silence),
     ev['maint'] and ev['drill'] the marks; a tick also has 'state' (virsh domstate), 'started' (the VM's
     start) and 'drops' (the vm_drops counter), and 'armed'."""
@@ -125,10 +127,16 @@ def judge(st, ev):
     if st['since'] is None:
         st['since'] = mono  # silence counts from the guard's start at the earliest
 
-    def trip(why):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
-        if not st['tripped']:
-            out.append(('trip', why))
-            st['tripped'] = not ev.get('drill', False)
+    def trip(why, own=False):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
+        if st['tripped']:
+            return
+        if ACT == 'alert' and not (ev.get('drill') or ev.get('test')):
+            # the VM keeps running, so no latch (plan review 11): each trip alerts, at most one a minute
+            if mono - st['sent'].get('trip', -1e12) < 60:
+                return
+            st['sent']['trip'] = mono
+        out.append(('trip', why, own))
+        st['tripped'] = not ev.get('drill', False) and ACT != 'alert'
 
     def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held
         if mono - st['sent'].get(kind, -1e12) >= every:
@@ -215,16 +223,16 @@ def judge(st, ev):
             else:
                 for k, why in (('wall', "the VM's own wall"), ('rules', 'the audit rules')):
                     if ev.get(k) != x[k]:
-                        trip(f'{why} changed across a restart of the VM ({k} {x[k]} -> {ev.get(k)})')
+                        trip(f'{why} changed across a restart of the VM ({k} {x[k]} -> {ev.get(k)})', True)
         else:
             for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
                 if ev.get(k) != b[k]:
-                    trip(f'{why} ({k} {b[k]} -> {ev.get(k)})')
+                    trip(f'{why} ({k} {b[k]} -> {ev.get(k)})', k in ('wall', 'rules'))
         if ev.get('wall') is None and not maint:
-            trip("the VM's own wall is not loaded (nft list gave nothing)")
+            trip("the VM's own wall is not loaded (nft list gave nothing)", True)
         if ev.get('audit') is not None and ev['audit'] != 2:
-            trip(f'audit is not locked in the VM (enabled {ev["audit"]})')
+            trip(f'audit is not locked in the VM (enabled {ev["audit"]})', True)
         elif ev.get('audit') is None:
             weak('audit-unknown', 'the VM could not read its audit state (auditctl -s)')
         for k, kind, what in (('klost', 'klost', 'audit records the VM kernel lost'), ('lost', 'lost', 'guard lines the VM could not send')):
@@ -245,7 +253,7 @@ def judge(st, ev):
         return out
     if t == 'audit':  # a trail record (rules loaded, auditd's own): only root makes one, so the login id is enough
         if ev.get('auser') != ADMIN and not maint and not rebooting:
-            trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}')
+            trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}', True)
         return out
     # t == 'event'
     if admin_event(ev):
@@ -257,16 +265,16 @@ def judge(st, ev):
     paths = ', '.join(p for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
         if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):
-            trip(f'the sign-in read by {who}: {paths}')
+            trip(f'the sign-in read by {who}: {paths}', True)
         elif k == 'g52-mem':
-            trip(f'a memory read tried ({ev.get("syscall")}) by {who}')
+            trip(f'a memory read tried ({ev.get("syscall")}) by {who}', True)
         elif k == 'g52-guard':
             if dpkg_chain(ev):
                 weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')
             else:
-                trip(f'a guard file written by {who}: {paths}')
+                trip(f'a guard file written by {who}: {paths}', True)
         elif k == 'g52-bin' and not (same_proc(ev) and claude_chain(ev.get('chain'))):
-            trip(f"Claude Code's binaries written by {who}: {paths}")
+            trip(f"Claude Code's binaries written by {who}: {paths}", True)
         elif k == 'g52-mod':
             weak('mod', f'a kernel module loaded or removed in the VM by {who}')
     return out
@@ -326,14 +334,14 @@ def mark_age(path, now):
     return now - m if now >= m else None  # a mark from the future counts as none
 
 
-def pull_plug(why, now):
+def pull_plug(why, now, own=False):
     """The state file first (the hook then refuses a start), then destroy; qemu killed if virsh fails. A state
     file that cannot be written (disk full) never holds back the destroy."""
     kept = ''
     try:
         os.makedirs(STATE, exist_ok=True)
         with open(TRIPPED + '.new', 'w') as f:
-            f.write(json.dumps({'time': now, 'why': why}) + '\n')
+            f.write(json.dumps({'time': now, 'why': why, 'rebuild': bool(own)}) + '\n')
         os.replace(TRIPPED + '.new', TRIPPED)
     except OSError as e:
         kept = f' (the trip could not be kept, {e}: the VM could be started again)'
@@ -392,9 +400,14 @@ def act(actions, ev):
         elif ACT == 'alert':  # only that word keeps the VM running; any other value stops it
             alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
         else:
-            how = pull_plug(a[1], now)
-            alert('-', f'Claude VM stopped: {a[1]}; {how}. Do now: claude.ai, Settings, sign out of all devices. '
-                       'Then, at the PC: ssh box \'sudo claude-vm-guard reset\'')
+            own = len(a) > 2 and a[2]
+            how = pull_plug(a[1], now, own)
+            alert('-', f'Claude VM stopped: {a[1]}; {how}. Do now: claude.ai, Settings, sign out of all devices. ' + (
+                "Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' (the VM's disk is not trusted after "
+                'its own act: a new VM through the install, then deploy keys, sign-in, verify and enable as at the '
+                'first install, about an hour; work since the last bundle stays only in the old disk, kept aside)'
+                if own else "Then, at the PC: ssh box 'sudo claude-vm-guard reset'") +
+                ", then sign in again: ssh -t box 'claude-vm signin' (token mode: a new token, claude-vm set-token)")
 
 
 # --- reading ---
@@ -424,7 +437,7 @@ class Guard:
             except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)
                 why = f'the guard could not judge a line ({type(e).__name__}: {e}): {json.dumps(ev, default=str)[:200]}'
                 acts = [] if self.st['tripped'] else [('trip', why)]
-                self.st['tripped'] = self.st['tripped'] or not ev.get('drill', False)
+                self.st['tripped'] = self.st['tripped'] or (not ev.get('drill', False) and ACT != 'alert')
             if self.st['expect'] != x0:
                 try:
                     os.makedirs(STATE, exist_ok=True)

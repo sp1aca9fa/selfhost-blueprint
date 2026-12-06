@@ -99,7 +99,7 @@ case "$1" in
     # G52 part 4: a start (never a reconnect of a running VM) waits for the guard: refused while a trip
     # stands (the owner signs out of all devices first, then `claude-vm-guard reset`) or the guard is down.
     if [ "$3" = prepare ]; then
-      [ ! -e "$STATE/claude-vm-guard.tripped" ] || { why="$(<"$STATE/claude-vm-guard.tripped")" || true; fail "the guard tripped (${why:0:300}): sign out of all devices at claude.ai, then sudo claude-vm-guard reset"; }
+      [ ! -e "$STATE/claude-vm-guard.tripped" ] || { why="$(<"$STATE/claude-vm-guard.tripped")" || true; fail "the guard tripped (${why:0:300}): $(trip_steps "$STATE/claude-vm-guard.tripped")"; }
       # three looks 2 s apart: a guard between a crash and its restart (RestartSec=2) is not down
       for i in 1 2 3; do
         ! systemctl is-active --quiet claude-vm-guard.service || break

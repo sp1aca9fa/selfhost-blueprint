@@ -5,9 +5,12 @@
 #                     '+' a log line only (verify's test trip: proves the URL, changes no check state);
 #                     the trips go to GUARD_HC_URL when set (a check of their own, so a weak alert that left
 #                     the VM's check down does not swallow the trip's notice), else VM_HC_URL, else the box's
-#   reset             after a trip, once the owner signed out of all devices at claude.ai: clears the trip,
-#                     marks the trips' check up again (else the next trip would not notify), restarts the
-#                     guard; the VM starts again with `sudo virsh start <vm>`
+#   reset [--rebuild|--keep-disk]  after a trip, once the owner signed out of all devices at claude.ai:
+#                     clears the trip, marks the trips' check up again (else the next trip would not notify),
+#                     restarts the guard; the VM starts again with `sudo virsh start <vm>`. After a trip for
+#                     the VM's own act ("rebuild": true in the state file, G52 hole 10) only with --rebuild:
+#                     the VM undefined, its disk moved aside (kept, never deleted: work since the last bundle
+#                     is only there), then the install makes a new one; --keep-disk keeps the VM as it is
 #   status            the trip (if any) and the record's last lines
 #   maint on|off      install's mark around the guest setup (a stream restart and new baseline allowed,
 #                     at most 30 min); drill: verify's mark (trips only recorded, 2 min); test: verify's
@@ -19,7 +22,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 . "$SRC/claude-vm-common.sh"
 TRIPPED="$STATE/claude-vm-guard.tripped" MAINT="$RUN/claude-vm-guard.maint" DRILL="$RUN/claude-vm-guard.drill" TEST="$RUN/claude-vm-guard.test"
 RECORD="$R/var/log/claude-vm-guard/record.jsonl"
-usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset | status | maint on|off | drill | test" >&2; exit 2; }
+usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset [--rebuild|--keep-disk] | status | maint on|off | drill | test" >&2; exit 2; }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 mark() { mkdir -p "$RUN" && : >"$1.new" && mv -f "$1.new" "$1"; }
 # The trips' healthchecks URL and queue: GUARD_HC_URL, else VM_HC_URL, else the box's (the conf unread or bad:
@@ -47,8 +50,28 @@ case "$1" in
     [ "$2" = - ] || [ "$2" = + ] || { BOX_HC_UPDATES_URL="$BOXURL" OUTBOX="$BOXOUT"; [ -z "$VMURL" ] || BOX_HC_UPDATES_URL="$VMURL" OUTBOX="$STATE/claude-vm-alerts-pending"; }
     case "$2" in -) alert "$3" ;; +) echo "$NAME: $3"; [ "$DRY" = 1 ] || hc_log "$NAME: $3" ;; *) alert_once "guard-$2" "$3" ;; esac ;;
   reset)
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || { [ $# = 2 ] && { [ "$2" = --rebuild ] || [ "$2" = --keep-disk ]; }; } || usage
     load_vm_conf || fail "$VMWHY"
+    how="${2:-}" V=(virsh -c qemu:///system) VD="$R$VM_DIR"
+    if [ -z "$how" ] && grep -q '"rebuild": *true' "$TRIPPED" 2>/dev/null; then
+      fail "the trip was for the VM's own act ($(head -c 300 "$TRIPPED" | clean | tr '\n' ' ')), so its disk is not trusted. sudo claude-vm-guard reset --rebuild makes a new VM through the install (then deploy keys, sign-in, verify and enable as at the first install, about an hour; the old disk is kept aside for any work since the last bundle); --keep-disk keeps this VM as it is. Nothing changed"
+    fi
+    if [ "$how" = --rebuild ]; then
+      dom=0
+      if "${V[@]}" dominfo "$VM_NAME" >/dev/null 2>&1; then
+        dom=1 st="$("${V[@]}" domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
+        [ "$st" = "shut off" ] || fail "$VM_NAME is ${st:-in an unknown state}: stop it first (sudo virsh destroy $VM_NAME). Nothing changed"
+      else
+        "${V[@]}" list --all --name >/dev/null 2>&1 || fail "cannot reach libvirt (virsh list): nothing changed"
+      fi
+      [ -x "$SRC/install.sh" ] || fail "$SRC/install.sh is missing: nothing changed"
+      if [ -e "$VD/disk.qcow2" ]; then
+        old="$VD/disk.tripped-$(date -u +%Y%m%dT%H%M%SZ).qcow2"
+        mv -n "$VD/disk.qcow2" "$old" && [ ! -e "$VD/disk.qcow2" ] || fail "cannot move $VD/disk.qcow2 aside: nothing else changed"
+        echo "$NAME: the old disk is kept as $old (work since the last bundle is only there; delete it once you no longer need it)"
+      fi
+      [ "$dom" = 0 ] || "${V[@]}" undefine "$VM_NAME" >/dev/null || fail "virsh undefine $VM_NAME failed (its disk is kept aside): run this again"
+    fi
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
     # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
@@ -56,7 +79,14 @@ case "$1" in
     # healthchecks notifies only on a change: the trips' check marked up again (an alert still queued waits)
     load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: reset" || true
     systemctl restart claude-vm-guard.service || fail "the guard did not restart (systemctl status claude-vm-guard)"
-    echo "$NAME: OK: the guard runs again; start the VM with: sudo virsh start $VM_NAME" ;;
+    if [ "$SIGNIN_MODE" = login ]; then si="claude-vm signin"; else si="claude-vm set-token (a new token)"; fi
+    if [ "$how" = --rebuild ]; then
+      echo "$NAME: the guard runs again; a new VM through the install now"
+      "$SRC/install.sh" || fail "the install stopped (above): run sudo $SRC/install.sh again once fixed"
+      echo "$NAME: OK: a new VM; then, as at the first install: the deploy keys it printed on GitHub, claude-vm setup-repos, $si, sudo claude-vm verify, sudo claude-vm enable"
+    else
+      echo "$NAME: OK: the guard runs again; start the VM with: sudo virsh start $VM_NAME; then sign in again: $si"
+    fi ;;
   status)
     [ $# = 1 ] || usage
     if [ -e "$TRIPPED" ]; then echo "tripped: $(clean <"$TRIPPED")"; else echo "tripped: no"; fi

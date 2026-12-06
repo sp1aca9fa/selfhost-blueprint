@@ -351,6 +351,13 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat/);
   assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
   assert.match(o.log, /^alert\|-\|Claude VM stopped: the sign-in read .*the VM was stopped \(virsh destroy\)\. Do now: claude\.ai, Settings, sign out of all devices\./m);
+  // G52 holes 10 and 11: the VM's own act: its disk not trusted, the alert names the rebuild, its cost and
+  // the sign-in after; a fault of the stream: the plain reset
+  assert.equal(JSON.parse(o.tripped).rebuild, true);
+  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' \(.*about an hour; work since the last bundle stays only in the old disk, kept aside\), then sign in again: ssh -t box 'claude-vm signin'/);
+  o = run([beat(1, 1), beat(2, 3)]);
+  assert.equal(JSON.parse(o.tripped).rebuild, false);
+  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset', then sign in again: ssh -t box 'claude-vm signin'/);
   const drillUnit = [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD];
   o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), drill: true }]);
   assert.equal(o.log, '');
@@ -376,6 +383,9 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.equal(o.tripped, '');
   assert.doesNotMatch(o.log, /destroy/);
   assert.match(o.log, /^alert\|-\|Claude VM tripwire \(GUARD_ACT=alert: the VM keeps running\)/m);
+  // the VM keeps running, so no latch: a later trip alerts too, at most one a minute (plan review 11)
+  o = run([beat(1, 1), bad, { ...bad, seq: 3, now: 40 }, { ...bad, seq: 4, now: 71 }], { GUARD_ACT: 'alert' });
+  assert.equal(o.log.match(/GUARD_ACT=alert: the VM keeps running/g).length, 2, o.log);
   o = run([beat(1, 1), bad], { GUARD_ACT: 'Alert ' });
   assert.match(o.log, /^virsh .*destroy claude-vm$/m, 'a value that is not exactly alert stops the VM');
   // the plug pulled though virsh fails: the qemu pid gone or unknown says to stop it by hand
@@ -395,6 +405,24 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   const L = o.log.trim().split('\n');
   assert.match(L[0], /^virsh .*destroy claude-vm$/, o.log);
   assert.match(L[L.length - 1], /^alert\|mod\|/, 'the weak alert lands last, sent while the trip went on');
+  // hole 10: which trips mark the VM's own act (its disk not trusted) and which do not
+  const own = (evs) => judge(evs).filter((a) => a[0] === 'trip').map((a) => a[2]);
+  const t0 = { t: 'tick', state: 'running', started: 0, drops: 0, armed: true };
+  for (const [what, evs, want] of [
+    ['the sign-in read', [beat(1, 1), bad], true],
+    ['a memory read', [beat(1, 1), ev(10, 2, ['g52-mem'], bad.chain)], true],
+    ['a guard file', [beat(1, 1), ev(10, 2, ['g52-guard'], bad.chain)], true],
+    ['the binaries', [beat(1, 1), ev(10, 2, ['g52-bin'], bad.chain)], true],
+    ['the wall changed', [beat(1, 1), beat(3, 2, { wall: 'w2' })], true],
+    ['the rules changed', [beat(1, 1), beat(3, 2, { rules: 31 })], true],
+    ['audit unlocked', [beat(1, 1), beat(3, 2, { audit: 1 })], true],
+    ['a trail record', [beat(1, 1), { t: 'audit', now: 3, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: {} }], true],
+    ['a line missing', [beat(1, 1), beat(3, 3)], false],
+    ['the stream restarted', [beat(1, 1), beat(3, 2, { start: 101 })], false],
+    ['a reboot without a shutdown', [beat(1, 1), beat(3, 2, { boot: 'b2' })], false],
+    ['silence', [{ ...t0, now: 0 }, beat(1, 1), { ...t0, now: 200 }], false],
+    ['the fence', [{ ...t0, now: 0 }, { ...t0, now: 60, drops: 40 }], false],
+  ]) assert.deepEqual(own(evs), [want], what);
   // the wall missing trips, except under maintenance (verify deletes it on purpose)
   assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
   assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);

@@ -28,6 +28,14 @@ size_bytes() {
   case "${BASH_REMATCH[2]}" in K) echo $((n << 10)) ;; M) echo $((n << 20)) ;; G) echo $((n << 30)) ;; *) echo "$n" ;; esac
 }
 octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+# G52 holes 10 and 11: the owner's steps after a trip, read from its state file. A trip for the VM's own
+# act ("rebuild": true, written by claude-vm-guard) needs a new VM; after any, a new sign-in.
+trip_steps() {
+  local r="" si="claude-vm signin"
+  ! grep -q '"rebuild": *true' "$1" 2>/dev/null || r=" --rebuild (a new VM: its disk is not trusted after its own act)"
+  [ "${SIGNIN_MODE:-}" != token ] || si="claude-vm set-token (a new token)"
+  echo "sign out of all devices at claude.ai, then sudo claude-vm-guard reset$r, then $si"
+}
 valid_ip4() { [[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]]; }
 
 # Fails with VMWHY set to the first bad value. Plan section 1: the slice caps hold the VM below the
