@@ -246,6 +246,11 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.match(trips(judge([...off.slice(0, -1), beat(5010, 1, { boot: 'b3', start: 9, rules: 3 })]))[0], /audit rules changed across/);
   // guest setup or verify (maintenance) sets them anew; a reboot after holds the new ones
   assert.deepEqual(trips(judge([beat(1, 1), beat(2, 2, { rules: 31, maint: true }), { t: 'bye', now: 3, seq: 3, stopping: true }, beat(50, 1, { boot: 'b2', rules: 31 })])), []);
+  // a trip the disk could not keep: a VM running since stops again, at most once a minute; a kept one does not
+  const un = { kept: false, armed: false };
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 3), tick(10, un), tick(30, un), tick(71, un), tick(140, { ...un, state: 'shut off' }), tick(150, { armed: false })])).map((x) => x.slice(0, 13)),
+    ['guard stream ', 'the VM runs a', 'the VM runs a']);
+  assert.deepEqual(trips(judge([beat(1, 1), tick(10, un)])), [], 'no trip latched: nothing to stop');
 });
 
 test('G52 guard: fence drops alert past 3 in 10 min and trip at 20 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {

@@ -122,6 +122,10 @@ def judge(st, ev):
         if not running:  # the next start is the host's own: a new baseline, a new stream
             st['seq'] = st['last'] = st['base'] = st['bye'] = None
             st['since'] = now
+        # a trip the disk could not keep latches only here: a VM started since (the hook saw no trip) stops again
+        if st['tripped'] and running and ev.get('kept') is False and now - st['sent'].get('unkept', -1e12) >= 60:
+            st['sent']['unkept'] = now
+            out.append(('trip', 'the VM runs after a trip the guard could not keep on disk: stopped again'))
         started = ev.get('started') or 0
         quiet = now - (st['last'] or st['since'])
         if running and ev.get('armed') and not maint and now - started > GRACE and quiet > SILENCE:
@@ -498,7 +502,8 @@ def ticker(g):
                 started = int(open(STARTED).read().strip())
             except (OSError, ValueError):
                 started = 0
-            g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED)})
+            g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED),
+                    'kept': ACT != 'stop' or os.path.exists(TRIPPED)})
         except Exception as e:
             record({'time': time.time(), 'reader': 'ticker', 'error': f'{type(e).__name__}: {e}'})
         time.sleep(2)
