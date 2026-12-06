@@ -43,7 +43,7 @@ load_vm_conf() {
   # Fix 1b item 19: VM_HC_URL, a healthchecks check of its own for the VM's alerts; empty uses the box's.
   # Item 21: the VM disk's libvirt iotune caps; absent (a conf from before them) takes the example's values.
   # G52 part 4: what a tripwire does (stop pulls the VM's plug; alert only tells, for a first week of watching)
-  # and the trips' own healthchecks check (empty: VM_HC_URL's).
+  # and the trips' own healthchecks check (install refuses it empty; the guard then falls back to VM_HC_URL's).
   GUARD_ACT="${GUARD_ACT:-stop}" GUARD_HC_URL="${GUARD_HC_URL:-}"
   VM_HC_URL="${VM_HC_URL:-}" VM_IO_BYTES_SEC="${VM_IO_BYTES_SEC:-157286400}" VM_IO_IOPS="${VM_IO_IOPS:-3000}"
   local pats=("SIGNIN_MODE:^(login|token)$" "VM_NAME:^[a-z][a-z0-9-]{0,30}$" "VM_NET:^[a-z][a-z0-9-]{0,30}$"

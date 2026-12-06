@@ -3,6 +3,9 @@ Description=Claude's VM: the guard (G52: reads the VM's guard stream, the fence'
 # Up before libvirtd, so the VM's autostart finds it (the qemu hook refuses a start without it); stopped
 # after libvirt-guests at shutdown, so it watches the VM until the VM is down.
 Before=libvirtd.service libvirt-guests.service
+# Restarted without end (G52 hole 8): systemd's default start limit would leave it failed for good after 5
+# quick crashes; claude-vm-check stops a VM whose guard stays down.
+StartLimitIntervalSec=0
 # Not an app (listed in /etc/selfhost-box/not-apps): box-stop leaves it running with the VM.
 [Service]
 Type=simple

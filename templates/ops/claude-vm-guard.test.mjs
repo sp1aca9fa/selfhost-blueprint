@@ -428,6 +428,8 @@ print(json.dumps([g.pull_plug('why', 1), seen]))
 
 test('G52 guard watchdog: each tick that went through the judge tells systemd it lives; a stuck tick stops it, so systemd restarts the guard', () => {
   assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^WatchdogSec=60$/m);
+  // restarted without end (hole 8): no start limit in [Unit] leaves it failed for good
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^\[Unit\]\n(?:[^[\n].*\n|\n)*StartLimitIntervalSec=0\n(?:[^[\n].*\n|\n)*\[Service\]/m);
   // systemd takes the pings only from the unit's main pid (NotifyAccess=main): run must exec python, never fork it
   assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.sh'), 'utf8'), /^ {4}exec \/usr\/bin\/python3 -I "\$SRC\/claude-vm-guard\.py" run ;;$/m);
   assert.doesNotMatch(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^NotifyAccess=/m);

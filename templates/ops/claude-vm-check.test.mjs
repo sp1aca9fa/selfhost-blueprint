@@ -951,20 +951,31 @@ test('backups-check: a copy dated within 30 days that the last run saw is gone: 
   assert.match(backups({ FAKE_UID: '1000' }).out, /run as root/);
 });
 
-test('G52: a guard not running alerts once a day; a VM stopped by a trip alerts the reset steps, not the down alert, and is not started', () => {
+test('G52: a guard down at all three looks stops a running VM (not under install or verify\'s mark), else alerts once a day; a VM stopped by a trip alerts the reset steps, not the down alert, and is not started', () => {
   w(f('vmstate'), 'running\n');
   // a guard caught between a crash and its restart (RestartSec=2) is not down: no alert
   unit('claude-vm-guard.service', { state: 'activating' });
   w(f('up-after-sleep'));
   check();
   assert.doesNotMatch(sent(), /is not running/);
+  // install or verify under way (the guard's maint mark under 30 min old): the VM keeps running, an alert
   unit('claude-vm-guard.service', { state: 'failed' });
+  w(r('run/selfhost-box/claude-vm-guard.maint'));
+  fs.utimesSync(r('run/selfhost-box/claude-vm-guard.maint'), now() - 1700, now() - 1700);
   check();
+  assert.ok(!log().includes('virsh destroy claude-vm'), log().join('\n'));
   assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm is unwatched/);
+  fs.rmSync(f('sent'), { force: true });
+  // the mark gone stale: the VM stops, said each time (the hook keeps it down until the guard runs)
+  fs.utimesSync(r('run/selfhost-box/claude-vm-guard.maint'), now() - 1800, now() - 1800);
+  tick(60);
+  check();
+  assert.ok(log().includes('virsh destroy claude-vm'), log().join('\n'));
+  assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm was stopped \(virsh destroy\) rather than left unwatched/);
   fs.rmSync(f('sent'), { force: true });
   tick(60);
   check();
-  assert.doesNotMatch(read(f('sent')) ?? '', /not running/);
+  assert.doesNotMatch(read(f('sent')) ?? '', /not running/, 'stopped now: the day\'s down alert is already sent');
   unit('claude-vm-guard.service', { state: 'active' });
   w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"the sign-in read by cat"}\n');
   w(f('vmstate'), 'shut off\n');

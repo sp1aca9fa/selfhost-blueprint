@@ -189,6 +189,9 @@ function fresh() {
   w(f('ip-addr'), ADDR);
   w(f('ip-route'), ROUTES);
   w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
+  // the conf a first run put in place, its GUARD_HC_URL filled (G52 hole 8: required)
+  w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=.*$/m, 'OWNER_USER=owner')
+    .replace(/^GUARD_HC_URL=.*$/m, 'GUARD_HC_URL=https://hc.example/ping/guard'));
   w(f('active'), 'NetworkManager\n');
   w(r('sys/class/net/wlp1s0/wireless/.keep'));
   w(r('sys/class/net/lo/.keep'));
@@ -227,6 +230,26 @@ const installed = () => {
 };
 
 // --- dry runs ---
+test('a first run puts the conf in place from the example and stops until GUARD_HC_URL is set (G52 hole 8)', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  fs.rmSync(conf);
+  const s0 = snap();
+  const d = install(['--dry-run']);
+  assert.equal(d.code, 1, d.out);
+  assert.match(d.out, /would run: install -D -m 644 \S+ \S+\/etc\/selfhost-box\/claude-vm\.conf/);
+  assert.deepEqual(snap(), s0);
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), `claude-vm-install: FAIL: GUARD_HC_URL in ${conf} is empty: make a healthchecks check for the guard's trips alone (period 1 hour, grace 30 minutes), put its ping URL there and run this again`);
+  assert.match(read(conf), /^OWNER_USER=owner$/m);
+  assert.equal(fs.statSync(conf).mode & 0o777, 0o644);
+  assert.deepEqual(changes().filter((c) => !/claude-vm\.conf/.test(c)), [], 'nothing but the conf');
+  // the next run refuses before any change while it stays empty
+  const s1 = snap();
+  assert.equal(tail(install().out), tail(a.out));
+  assert.deepEqual(snap(), s1);
+});
+
 test('a dry run on a fresh box changes nothing under the root and says what it would run', () => {
   const s0 = snap();
   const a = install(['--dry-run']);
@@ -234,7 +257,7 @@ test('a dry run on a fresh box changes nothing under the root and says what it w
   assert.equal(tail(a.out), 'claude-vm-install: dry run, nothing changed');
   assert.deepEqual(snap(), s0);
   assert.deepEqual(changes(), []);
-  for (const re of [/would run: install -D -m 644 \S+ \S+\/etc\/selfhost-box\/claude-vm\.conf/, /would run: install -D -m 644 \S+ \S+machine\.slice\.d\/50-claude-vm\.conf/,
+  for (const re of [/would run: install -D -m 644 \S+ \S+machine\.slice\.d\/50-claude-vm\.conf/,
     /would run: install -D -m 755 \S+qemu-hook \S+\/etc\/libvirt\/hooks\/qemu\.d\/50-claude-vm-wall/, /would run: \S+claude-vm-wall set-wan 203\.0\.113\.7/,
     /would run: systemctl restart libvirtd/, /would run: cp -p \S+libvirt-guests \S+libvirt-guests\.orig/, /would run: virsh -c qemu:\/\/\/system net-define /,
     /would run: ssh-keygen -q -t ed25519 -N {2}-C claude-vm -f \S+home\/owner\/\.ssh\/claude-vm\n/, /would run: curl .* https:\/\/cloud-images\.ubuntu\.com\/noble\/current\/SHA256SUMS\.gpg/,
@@ -564,6 +587,7 @@ test('refusals change nothing: busy (75), trial kernel, no kvm, not root, unknow
     [() => w(f('tz'), 'Europe/../etc\n'), 1, /the host's time zone is unknown/],
     [() => w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace('OWNER_USER=', 'OWNER_USER=nobody2')), 1, /OWNER_USER='nobody2' .* is not a user on this box/],
     [() => w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace('VM_VCPUS=3', 'VM_VCPUS=12')), 1, /VM_VCPUS='12' .* is not valid/],
+    [() => w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace('OWNER_USER=', 'OWNER_USER=owner')), 1, /GUARD_HC_URL in \S+ is empty/],
   ];
   for (const [setup, code, re] of cases) {
     fresh();
@@ -576,6 +600,7 @@ test('refusals change nothing: busy (75), trial kernel, no kvm, not root, unknow
     assert.deepEqual(changes(), []);
   }
   fresh();
+  fs.rmSync(r('etc/selfhost-box/claude-vm.conf'));
   const s0 = snap();
   const b = install([], { env: { SUDO_USER: '' } }); // no owner to fill in
   assert.equal(b.code, 1);

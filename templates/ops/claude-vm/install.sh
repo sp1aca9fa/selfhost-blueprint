@@ -160,6 +160,10 @@ why="$(busy)"
 [ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
 [ -c "$R/dev/kvm" ] || fail "no /dev/kvm: turn on virtualization (VT-x) in the firmware settings"
 [ "$OWNER_OK" = 1 ] || fail "OWNER_USER='${OWNER_USER:-}' in ${VMCONF_REAL:-$VMCONF} is not a user on this box: set it to your box user (a first run with sudo from that user fills it)"
+# The guard is always on: its trips need a check of their own (G52 hole 8), never the shared VM_HC_URL one
+# that an earlier alert may hold down. A first run puts the conf in place (stage 1) and stops there.
+GHC="GUARD_HC_URL in ${VMCONF_REAL:-$VMCONF} is empty: make a healthchecks check for the guard's trips alone (period 1 hour, grace 30 minutes), put its ping URL there and run this again"
+[ "$NEWCONF" = 1 ] || [ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 TZONE="$(timedatectl show -p Timezone --value 2>/dev/null)" || TZONE=""
 [[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's 05:00 reboot needs it"
 
@@ -283,6 +287,7 @@ fi
 
 # --- stage 1 ---
 [ "$NEWCONF" = 0 ] || { change install -D -m 644 "$VMCONF" "$VMCONF_REAL"; VMCONF="$VMCONF_REAL"; [ "$DRY" = 1 ] || VMCONF_REAL=""; }
+[ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 
 # Packages (missing: above). needrestart suspended: Ubuntu's stock one may restart the apps' services when a
 # shared library upgrades; a held dpkg lock (unattended-upgrades) is waited for up to 10 min (fix 1b item 23).

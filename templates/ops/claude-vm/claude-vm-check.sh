@@ -156,8 +156,20 @@ guard_up() {
   done
   return 1
 }
-guard_up ||
-  alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched (journalctl -u claude-vm-guard; sudo systemctl start claude-vm-guard)"
+# Down at all three while the VM runs, no install or verify under way (the guard's maint mark under 30 min
+# old): the VM stops (G52 hole 8), never left running unwatched; the hook refuses its start until the guard runs.
+if ! guard_up; then
+  gm="$(stat -c %Y "$RUN/claude-vm-guard.maint" 2>/dev/null)" || gm=""
+  GFIX="journalctl -u claude-vm-guard; sudo systemctl start claude-vm-guard"
+  if [ "$ST" != running ] || { num "$gm" && [ "$NOW" -ge "$gm" ] && [ $((NOW - gm)) -lt 1800 ]; }; then
+    alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched ($GFIX)"
+  elif timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1; then
+    ST="shut off"
+    alert "claude-vm-guard.service is not running: $VM_NAME was stopped (virsh destroy) rather than left unwatched ($GFIX, then sudo virsh start $VM_NAME)"
+  else
+    alert_once guard-down "claude-vm-guard.service is not running and $VM_NAME could not be stopped (virsh destroy failed): it runs unwatched ($GFIX)"
+  fi
+fi
 if [ "$ST" = running ] || [ "$STARTED" = 1 ]; then
   rm -f "$P.down"
 elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
