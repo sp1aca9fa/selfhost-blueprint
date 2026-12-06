@@ -35,5 +35,6 @@
 ## one (a sandboxed tool's try) is an alert.
 -w /home/claude/.claude/settings.json -p wa -k g52-run
 -w /home/claude/.claude/settings.local.json -p wa -k g52-run
+-w /home/claude/.local/bin -p wa -k g52-run
 ## Locked until the next boot: no rule can be removed or added, auditing cannot be turned off.
 -e 2

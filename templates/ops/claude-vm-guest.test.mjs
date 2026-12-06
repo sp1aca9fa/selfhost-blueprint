@@ -628,9 +628,11 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l) && !l.includes('claude-guard-stream')));
   // G52 part 2: auditd's rules loaded (then locked), ptrace closed, the stream enabled and started
   // the rules: the whole unit folder (drop-ins and per-session units too) and the preload file are tripwires
-  // fix 1 item 4: Claude Code's user settings (a helper there runs in a clean chain) are tripwires too
+  // fix 1 items 4 and 5: Claude Code's user settings (a helper there runs in a clean chain) and its launcher's folder
+  // are tripwires too
   for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2',
-    '-w /home/claude/.claude/settings.json -p wa -k g52-run', '-w /home/claude/.claude/settings.local.json -p wa -k g52-run'])
+    '-w /home/claude/.claude/settings.json -p wa -k g52-run', '-w /home/claude/.claude/settings.local.json -p wa -k g52-run',
+    '-w /home/claude/.local/bin -p wa -k g52-run'])
     assert.ok(read(join(GUEST, 'claude-guard.rules')).split('\n').includes(l), l);
   assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],

@@ -190,7 +190,7 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   const tmux = [{ pid: 610, ppid: 605, exe: CC, uid: 1001, unit: 'claude-tmux@a.service' }, { pid: 605, ppid: 1, exe: '/usr/bin/tmux', uid: 1001, unit: 'claude-tmux@a.service', main: 605 }, SYSD];
   const quiet = judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude), ev(3, 3, ['g52-cred'], child), ev(4, 4, ['g52-cred'], tmux),
     ev(5, 5, ['g52-cred'], [SYSD], { paths: ['/etc/claude-vm/token.env'] }),
-    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: '0::/user.slice/user-1000.slice/session-3.scope' }], { auser: 'vmadmin' }),
+    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: '0::/user.slice/user-1000.slice/session-3.scope' }], { auser: 'vmadmin', auid: '1000' }),
     beat(7, 7)]);
   assert.deepEqual(quiet, [['arm']]);
   // claude-vm verify's sessions: transient units named by its nonce, the tmux one ('status') topped by tmux
@@ -329,6 +329,21 @@ test('G52 guard: vmadmin is exempt only in a login session scope; a login id for
   ]) assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain, { auser: 'vmadmin', ...o })]))[0] ?? '', /the sign-in read by/, what);
   // a trail record (only root makes one) keeps the login id alone
   assert.deepEqual(trips(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }])), []);
+});
+
+// fix 1 item 5: in vmadmin's session the sign-in is read only by root, by vmadmin or by Claude Code run as claude
+// (`claude auth status`); another uid there (sudo -u claude sh) is no admin act. Its other watches keep the session's
+// exemption (the installer's bash and curl write ~/.local/share/claude and ~/.local/bin from it)
+test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Claude Code itself', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const sudo = { pid: 8, ppid: 7, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  const as = (exe, uid) => [{ pid: 9, ppid: 8, exe, uid, unit: S }, sudo, SYSD];
+  const adm = { auser: 'vmadmin', auid: '1000' };
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/bin/sh', 1001), adm)]))[0] ?? '', /the sign-in read by \/bin\/sh/);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/usr/bin/cat', 1001), { ...adm, auid: undefined })]))[0] ?? '', /the sign-in read by/);
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001), adm), ev(3, 3, ['g52-cred'], as('/usr/bin/cat', 1000), adm),
+    ev(4, 4, ['g52-cred'], as('/usr/bin/install', 0), adm),
+    ev(5, 5, ['g52-run', 'g52-bin'], as('/usr/bin/curl', 1001), { ...adm, paths: ['/home/claude/.local/bin/claude'] })]), [['arm']]);
 });
 
 test('G52 guard: silence trips once the stream has run, except while the VM starts, reboots after a bye, is off, or under maintenance', () => {

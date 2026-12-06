@@ -87,6 +87,14 @@ def admin_event(e):
     return bool(SESSION.fullmatch(str(p.get('unit') or '')))
 
 
+def admin_cred(e):
+    """fix 1 item 5: in vmadmin's session the sign-in is read by root (sudo's tools, the installer), by vmadmin, or
+    by Claude Code itself run as claude (`claude auth status`, signin, rc-first). Any other uid there (a shell run
+    as claude by sudo -u) is not vmadmin's act."""
+    u = str(e.get('uid') or '')
+    return (u.isdigit() and u in ('0', str(e.get('auid') or ''))) or str(e.get('exe') or '').startswith(VERSIONS)
+
+
 def same_proc(e):
     """The chain's first process is the one the audit record names (its pid, exe and uid at the read): a pid
     freed and taken again by a Claude Code process before the chain was read does not pass as it."""
@@ -311,7 +319,8 @@ def judge(st, ev):
             trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}', True)
         return out
     # t == 'event'
-    if admin_event(ev):
+    adm = admin_event(ev)
+    if adm and ('g52-cred' not in (ev.get('keys') or []) or admin_cred(ev)):
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
@@ -319,6 +328,8 @@ def judge(st, ev):
         who += f', started with {" ".join(loaders)}'
     paths = ', '.join(p for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
+        if adm and k != 'g52-cred':
+            continue
         if k == 'g52-cred' and not (same_proc(ev) and (claude_chain(ev.get('chain')) or systemd_env(ev))):
             trip(f'the sign-in read by {who}: {paths}', True)
         elif k == 'g52-mem':
