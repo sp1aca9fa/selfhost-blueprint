@@ -32,6 +32,7 @@ case "$*" in
 esac`,
   id: 'echo "${FAKE_UID:-0}"',
   systemctl: '[ "$*" = "is-active --quiet claude-vm-guard.service" ] && [ ! -f "$FAKE/guard-down" ]',
+  sleep: 'echo "sleep $*" >>"$FAKE/slept"; [ ! -f "$FAKE/up-after-sleep" ] || rm -f "$FAKE/guard-down" "$FAKE/up-after-sleep"',
 };
 const CONF = {
   SIGNIN_MODE: 'login', VM_NAME: 'claude-vm', VM_RAM_MB: '6144', VM_VCPUS: '3', VM_DISK_GB: '40',
@@ -216,6 +217,13 @@ test('G52: the qemu hook refuses a start while a trip stands or the guard is dow
     assert.equal(hash(), '', what);
     assert.equal(hook(['claude-vm', 'reconnect', 'begin', '-']).code, 0, what);
   }
+  // a guard between a crash and its restart (2 s) is not down: the start goes on
+  fresh();
+  w(f('guard-down'));
+  w(f('up-after-sleep'));
+  const a = hook(['claude-vm', 'prepare', 'begin', '-']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(fs.readFileSync(f('slept'), 'utf8'), 'sleep 2\n');
 });
 
 test('the qemu hook fails closed: non-zero when nft fails, a chain is missing, the WAN state is bad or the conf is', () => {

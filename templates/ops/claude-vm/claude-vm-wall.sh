@@ -75,7 +75,12 @@ case "$1" in
     # stands (the owner signs out of all devices first, then `claude-vm-guard reset`) or the guard is down.
     if [ "$3" = prepare ]; then
       [ ! -e "$STATE/claude-vm-guard.tripped" ] || { why="$(<"$STATE/claude-vm-guard.tripped")" || true; fail "the guard tripped (${why:0:300}): sign out of all devices at claude.ai, then sudo claude-vm-guard reset"; }
-      systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service is not running: the VM starts only under its guard"
+      # three looks 2 s apart: a guard between a crash and its restart (RestartSec=2) is not down
+      for i in 1 2 3; do
+        ! systemctl is-active --quiet claude-vm-guard.service || break
+        [ "$i" != 3 ] || fail "claude-vm-guard.service is not running: the VM starts only under its guard"
+        sleep 2
+      done
     fi
     lock; load
     # Fix 2 item 7: the start's time for claude-vm-check (never a reason to stop the VM).
