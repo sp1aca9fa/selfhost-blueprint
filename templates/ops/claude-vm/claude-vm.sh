@@ -250,8 +250,8 @@ case "$cmd" in
     systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing verified"
     mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
     # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
-    (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 &
-    GPID=$!
+    grefresh() { (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 & GPID=$!; }
+    grefresh
     vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
@@ -261,7 +261,7 @@ case "$cmd" in
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
     down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
-    MADE="" STARTED=0 GSTOP=0
+    MADE="" STARTED=0 GSTOP=0 GMOVE=0
     vclean() {
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
       [ "$STARTED" = 0 ] || vm "$(uoff $ALLUNITS)" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
@@ -272,6 +272,11 @@ case "$cmd" in
       rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
       # fix 1 item 7: a verify stopped while its drill had the guard down starts it again, or stops the VM
       [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service >/dev/null 2>&1 || down "the guard did not start again"
+      # G52 fix 2: a verify stopped during the moved-folder drill keeps the drill mark until the folder is back (the
+      # drill's own move back, judged without it, would trip for real), the maint mark on again first
+      if [ "$GMOVE" = 1 ]; then
+        touch "$GMAINT"; gback || echo "verify: Claude Code's launcher folder may be left at $LB.drill in the VM"; sleep 3
+      fi
       kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
       rm -f "$GMAINT" "$GDRILL" "$GTEST"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
@@ -534,21 +539,31 @@ PY
       # guard down past claude-vm-check's window.
       gdo() { vm "sudo systemd-run --quiet --collect $1 -- $2" >/dev/null 2>&1 || true; }
       READ="/bin/sh -c '/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json >/dev/null 2>&1; sleep 5'"
-      gdrill() { # <what> <trip | alert:KIND> <unit options> <command> [<label>]: the guard's record must show that act
-        local n0 n x=1 pat='"drill":\["trip"' how=trip
-        [ "$2" = trip ] || pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert"
+      # <what> <trip | trip:TEXT (the trip's text begins so) | alert:KIND> <unit options> <command> [<label>]
+      # [<seconds> to wait, 10]: the guard's record must show that act
+      gdrill() {
+        local n0 n i x=1 pat='"drill":\["trip"' how=trip w="${6:-10}"
+        case "$2" in trip:*) pat+=",\"${2#trip:}" ;; alert:*) pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert" ;; esac
         n0="$(gcount "$pat")"
         touch "$GDRILL"
         gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
-        for _ in {1..10}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+        for ((i = 0; i < w; i++)); do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
         rm -f "$GDRILL"
-        check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within 10 s"
+        check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within $w s"
       }
       gdrill "a sign-in read" trip "-p User=claude" "$READ"
       # fix 1 item 13: ptrace_scope 3 refuses the attach; the refused try is a weak alert, never a trip
       gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0); import time; time.sleep(3)'"
       # written and removed in the one unit (a removal by vmadmin's own command would be another act to judge)
       gdrill "a guard file written" trip "" "/bin/sh -c 'touch /etc/claude-vm/guard-drill; rm -f /etc/claude-vm/guard-drill; sleep 5'"
+      # G52 fix 2 (triage 2 item 3d): a flood of refused attaches from an orphan (each of its events asks the
+      # stream for a unit's main process) loses no line: a sign-in read made after 2000 of them still trips. The
+      # orphan (setsid -f: its parent is pid 1, its cgroup still the drill's unit) lives 60 s past its read and the
+      # unit's first shell 90 s, so a stream that falls behind still finds the drill's unit.
+      gdrill "a sign-in read after 2000 refused attaches from an orphan" "trip:the sign-in read by " "-p User=claude" "$(cat <<'EOF'
+/bin/sh -c '/usr/bin/setsid -f /bin/sh -c "/usr/bin/python3 -I -c \"import ctypes; l = ctypes.CDLL(None); [l.ptrace(16, 1, 0, 0) for _ in range(2000)]\"; /bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json >/dev/null 2>&1; sleep 60"; sleep 90'
+EOF
+)" "guard drill" 60
       # The escape drill (G52 fix 1): what a session could try as claude outside the sandbox, each in a drill unit.
       # Refused: an io_uring ring (item 1: its reads pass no watch) and a core dump under the session units'
       # LimitCORE=0 (item 2): no raised limit, and a crash of a binary no package owns (as Claude Code) leaves no
@@ -584,6 +599,35 @@ EOF
       fi
       gdrill "a write to Claude Code's launcher folder as claude" trip "-p User=claude" \
         "/bin/sh -c 'touch /home/claude/.local/bin/claude-vm-drill && rm -f /home/claude/.local/bin/claude-vm-drill; sleep 2'" "escape drill"
+      # G52 fix 2 (triage 2 item 1): a watched folder moved away as claude (a -w watch follows the folder, not its
+      # name, so a fake put in its place would pass unseen) trips by the folder ids the VM's beat sends. The guard
+      # holds a beat to its baseline only outside the maint mark (under it, the baseline is set again), so the
+      # mark is lifted for this drill alone, the drill mark on (a beat's trip is then only recorded). The drill's
+      # trap moves the folder back after 5 s, even when the unit is stopped; verify waits for that (and moves it
+      # back as claude, under the maint mark, if the unit could not), the drill mark kept until then.
+      LB=/home/claude/.local/bin
+      gback() {
+        local i
+        for i in {1..20}; do vm "test -d $LB && test ! -e $LB.drill" >/dev/null 2>&1 && return 0; sleep 1; done
+        vm "test ! -e $LB && $AS mv -T $LB.drill $LB" >/dev/null 2>&1 || true
+        vm "test -d $LB && test ! -e $LB.drill" >/dev/null 2>&1
+      }
+      x=1 why="no trip for a moved folder in $GREC within 15 s" pat='"drill":\["trip","[^"]*a watched folder was moved or replaced'
+      n0="$(gcount "$pat")"
+      kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
+      touch "$GDRILL" && GMOVE=1 && rm -f "$GMAINT"
+      gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$(cat <<'EOF'
+/bin/sh -c 'b=/home/claude/.local/bin; trap "[ -e $b ] || mv -T $b.drill $b; sleep 3" EXIT; trap "exit 1" TERM INT HUP; mv -T $b $b.drill; sleep 5'
+EOF
+)"
+      for _ in {1..15}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+      touch "$GMAINT"
+      grefresh
+      gback || x=1 why="the folder is not back at $LB in the VM (look for $LB.drill)"
+      sleep 3 # the move back's own lines judged under the drill mark
+      rm -f "$GDRILL"
+      GMOVE=0
+      check "escape drill: Claude Code's launcher folder moved away as claude -> trip" "$x" "$why"
       # fix 1 item 7: a line made while the guard is down (as an install's restart has it) reaches it once it is
       # back: the VM's stream keeps it. The guard stopped under the maint mark, a sign-in read as a drill, the
       # guard started; its record must show the drill's trip.
