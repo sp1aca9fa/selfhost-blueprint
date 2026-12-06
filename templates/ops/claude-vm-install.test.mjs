@@ -1240,6 +1240,8 @@ case "$c" in
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
   "systemctl is-active "*) for u in \${c#systemctl is-active }; do [ -f "$FAKE/inactive" ] && echo inactive || echo active; done ;;
   "systemctl show -p NRestarts --value "*) for u in \${c#systemctl show -p NRestarts --value }; do cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
+  # each session's core limit (fix 1 item 2; $FAKE/core-on: one may dump)
+  "for p in \\$(systemctl show -p MainPID --value "*prlimit*) for u in 1 2 3; do echo "0 0"; done; [ ! -f "$FAKE/core-on" ] || echo "0 unlimited" ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
@@ -1291,10 +1293,10 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (43 of 43)');
+  assert.equal(tail(a.out), 'verify: PASS (44 of 44)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
-    'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", 'units: the VM rebooted',
+    'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
     "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
@@ -1316,6 +1318,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     // step 6: the units checked, started, steady; a guest reboot; checked again with the walls; stopped
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
     new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
+    /^ssh .* for p in \$\(systemctl show -p MainPID --value claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service\); do \[ "\$p" -gt 0 \] && sudo prlimit --pid "\$p" --core -o SOFT,HARD --raw --noheadings; done$/,
     /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
     /^ssh .* sudo needrestart -r a -q$/,
@@ -1522,6 +1525,7 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     [() => w(f('units-fail')), 'units: files as installed, folders trusted', false],
     [() => w(f('inactive')), "units: login mode's 3 units active, no restart in 30 s", true],
     [() => w(f('nrestarts'), '1\n'), "units: login mode's 3 units active, no restart in 30 s", true],
+    [() => w(f('core-on')), "units: no core dump (each session's core limit 0)", true],
     [() => w(f('no-reboot')), 'units: the VM rebooted', true],
     [() => w(f('units-fail-rebooted')), 'units: after a guest reboot, active from the same files, folders trusted', true],
   ];

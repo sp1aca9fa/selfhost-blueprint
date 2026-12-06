@@ -19,6 +19,8 @@ Environment=GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_
 # No crash reports or telemetry (G52 hole 12): names the VM may not reach, each lookup a refused-name alert.
 # Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, which also stops the auto-update.
 Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1
+# No core dump (G52 fix 1 item 2): it would hold the sign-in. Hard 0: only root raises it.
+LimitCORE=0
 UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 EnvironmentFile=/etc/claude-vm/rc.conf
 ExecStart=/home/claude/.local/bin/claude remote-control --name %i --spawn worktree --capacity ${RC_CAPACITY} --settings /etc/claude-code/phone-settings.json

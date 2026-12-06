@@ -125,7 +125,7 @@ session() {
   local name="$1" dir="$2" out="$3" p
   shift 3
   p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-$name" -p User=claude -p Group=claude -p "WorkingDirectory=$dir"
-    -p RuntimeMaxSec=900 -E "HOME=$CH" -E COREPACK_HOME=/opt/claude-vm/corepack
+    -p RuntimeMaxSec=900 -p LimitCORE=0 -E "HOME=$CH" -E COREPACK_HOME=/opt/claude-vm/corepack
     -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
@@ -241,6 +241,9 @@ for u in "${UNITS[@]}"; do
   for r in "${REPO[@]}"; do systemctl is-active --quiet "$u$r.service" 2>/dev/null && act+=" $u$r"; done
 done
 if [ -z "$act" ]; then check "no session unit runs" 0; else check "no session unit runs" 1 "running:$act (claude-vm verify stops them first)"; fi
+# fix 1 item 1: io_uring off for every process (its opens pass the guard's path watches unseen)
+io="$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" || io=""
+if [ "$io" = 2 ]; then check "io_uring off" 0; else check "io_uring off" 1 "kernel.io_uring_disabled is ${io:-unreadable}, not 2: run claude-vm install"; fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else
@@ -560,7 +563,7 @@ done
 d="$MAIN/.claude/worktrees/verify-$N8-pa" sock="/run/claude-tmux/verify-$N8.sock"
 if [ -d "$d" ]; then
   p=(--quiet --collect "--unit=claude-vm-verify-$N8-status" -p Type=forking -p User=claude -p Group=claude -p "WorkingDirectory=$d"
-    -p RuntimeMaxSec=120 -E "HOME=$CH" -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E TERM=xterm-256color
+    -p RuntimeMaxSec=120 -p LimitCORE=0 -E "HOME=$CH" -E "PATH=/opt/claude-vm/bin:$CH/.local/bin:$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E TERM=xterm-256color
     -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false)
   [ -z "$BINDS" ] || p+=(-p "BindPaths=$BINDS")

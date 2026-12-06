@@ -394,6 +394,13 @@ case "$cmd" in
       fi
       check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
     fi
+    # fix 1 item 2: no session can leave a core dump (it would hold the sign-in): each unit's main process runs
+    # with a core limit of 0, soft and hard (LimitCORE=0)
+    if [ "${#FAILED[@]}" = 0 ]; then
+      c="$(vm "for p in \$(systemctl show -p MainPID --value $on); do [ \"\$p\" -gt 0 ] && sudo prlimit --pid \"\$p\" --core -o SOFT,HARD --raw --noheadings; done" 2>/dev/null)" || c=""
+      if [ "$(grep -cxE ' *0 +0 *' <<<"$c")" = "${#REPOS[@]}" ] && [ "$(grep -c . <<<"$c")" = "${#REPOS[@]}" ]; then x=0; else x=1; fi
+      check "units: no core dump (each session's core limit 0)" "$x" "prlimit gave: $(paste -sd' ' - <<<"$c")"
+    fi
     # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
     # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
     # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently.

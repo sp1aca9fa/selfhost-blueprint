@@ -21,6 +21,8 @@ Environment=GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_
 # No crash reports or telemetry (G52 hole 12): names the VM may not reach, each lookup a refused-name alert.
 # Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, which also stops the auto-update.
 Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1
+# No core dump (G52 fix 1 item 2): it would hold the sign-in. Hard 0: only root raises it.
+LimitCORE=0
 EnvironmentFile=/etc/claude-vm/token.env
 # The command as several arguments: tmux runs it directly, no `sh -c` (tmux(1)); a shell in the chain would make
 # the box's guard trip on the session's own sign-in read (G52, claude_chain).

@@ -106,7 +106,8 @@ esac`,
   // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent); a load locks it as -e 2 does.
   auditctl: `echo "auditctl $*" >>"$FAKE/log"; [ "$1" != -s ] || echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"`,
   augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
-  sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"`,
+  sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
+echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$GUEST_ROOT/proc/sys/kernel/core_pattern"`,
   // vm-verify's waits for the interactive session (10 s, 20 s) are skipped; short ones are real.
   sleep: `case "$1" in 10 | 20) exit 0 ;; esac; exec ${which('sleep')} "$@"`,
 };
@@ -236,7 +237,12 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
     // G52 hole 12: no crash reports or telemetry (each lookup a refused name); the auto-update still runs
     assert.match(s, /^Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1$/m, u);
     assert.doesNotMatch(s, /^Environment=.*NONESSENTIAL_TRAFFIC/m, u);
+    // fix 1 item 2: no core dump (it holds the sign-in, written where no watch sees it); hard 0, so only root raises it
+    assert.match(s.split('[Service]')[1], /^LimitCORE=0$/m, u);
   }
+  // fix 1 items 1 and 2: io_uring off for all (its opens pass the path watches unseen); core files go nowhere
+  const sy = read(join(GUEST, 'claude-guard.sysctl')).split('\n');
+  for (const l of ['kernel.yama.ptrace_scope = 3', 'kernel.io_uring_disabled = 2', 'kernel.core_pattern = |/bin/false']) assert.ok(sy.includes(l), l);
   const rc = read(join(GUEST, 'claude-rc@.service'));
   assert.match(rc, /^UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN$/m);
   assert.match(rc, /^ExecStart=\/home\/claude\/\.local\/bin\/claude remote-control --name %i --spawn worktree --capacity \$\{RC_CAPACITY\} /m);
@@ -642,7 +648,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.deepEqual(managed().env, json(join(GUEST, 'managed-settings.json')).env, 'the generated settings keep the pins');
   assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
   for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
-  for (const l of ['sysctl -q -w kernel.yama.ptrace_scope=3', 'augenrules --load', 'systemctl kill -s HUP auditd.service',
+  for (const l of [`sysctl -q -p ${r('etc/sysctl.d/60-claude-guard.conf')}`, 'augenrules --load', 'systemctl kill -s HUP auditd.service',
     'systemctl enable --quiet claude-guard-stream.service', 'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
   // claude's home: rc and git files root's, ssh root's with the pinned GitHub key and one name per key
@@ -1373,10 +1379,10 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 22);
+  assert.equal(tail(a.out), 'vm-verify: PASS (23 of 23)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 23);
   assert.doesNotMatch(a.out, /env is honored|restored/);
-  for (const c of ['settings current', 'no session unit runs', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
+  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed"]) {
@@ -1417,7 +1423,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (23 of 23)');
   assert.match(a.out, /^verify: token present: ok$/m);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
@@ -1554,6 +1560,8 @@ test('vm-verify: stale settings, a running unit or no sign-in stop before any se
     [() => fs.appendFileSync(dropin('claude-tmux@'), 'BindPaths=-/x\n'), 'settings current'], // fix 2 item 2
     [() => w(f('active'), 'claude-rc@tora-v2.service\n'), 'no session unit runs'],
     [() => fs.rmSync(H('.claude/.credentials.json')), 'signed in'],
+    [() => w(r('proc/sys/kernel/io_uring_disabled'), '0\n'), 'io_uring off'], // fix 1 item 1: a VM set up before it
+    [() => fs.rmSync(r('proc/sys/kernel/io_uring_disabled')), 'io_uring off'],
   ];
   for (const [arrange, first] of cases) {
     fresh();

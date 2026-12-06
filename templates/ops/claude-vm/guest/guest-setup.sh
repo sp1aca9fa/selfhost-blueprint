@@ -232,9 +232,12 @@ rm -f "$t"
 # reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
 put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
 put "$GLIB/claude-guard-needrestart.conf" "$R/etc/needrestart/conf.d/claude-guard.conf" 644
-if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ]; then
+# The file's values live now too (fix 1 items 1 and 2: io_uring off, core files nowhere); ptrace_scope 3 cannot be
+# lowered, and setting it again to 3 is allowed.
+if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ] || [ "$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" != 2 ] ||
+  [ "$(cat "$R/proc/sys/kernel/core_pattern" 2>/dev/null)" != "|/bin/false" ]; then
   CHANGED=1
-  sysctl -q -w kernel.yama.ptrace_scope=3 || fail "could not set kernel.yama.ptrace_scope=3"
+  sysctl -q -p "$R/etc/sysctl.d/60-claude-guard.conf" || fail "could not set the values of /etc/sysctl.d/60-claude-guard.conf"
 fi
 c0="$CHANGED"; CHANGED=0
 put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
