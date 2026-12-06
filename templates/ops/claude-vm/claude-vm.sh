@@ -524,7 +524,7 @@ PY
       gtrips() { gcount "\"$1\":\[\"trip\""; }
       gdo() { vm "sudo systemd-run --quiet --wait --collect $1 -- $2" >/dev/null 2>&1 || true; }
       READ="/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json"
-      gdrill() { # <what> <trip | alert:KIND> <unit options> <command>: the guard's record must show that act
+      gdrill() { # <what> <trip | alert:KIND> <unit options> <command> [<label>]: the guard's record must show that act
         local n0 n x=1 pat='"drill":\["trip"' how=trip
         [ "$2" = trip ] || pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert"
         n0="$(gcount "$pat")"
@@ -532,13 +532,48 @@ PY
         gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
         for _ in {1..10}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
         rm -f "$GDRILL"
-        check "guard drill: $1 -> $how" "$x" "no $how in $GREC within 10 s"
+        check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within 10 s"
       }
       gdrill "a sign-in read" trip "-p User=claude" "$READ"
       # fix 1 item 13: ptrace_scope 3 refuses the attach; the refused try is a weak alert, never a trip
       gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0)'"
       gdrill "a guard file written" trip "" "/usr/bin/touch /etc/claude-vm/guard-drill"
       vm "sudo rm -f /etc/claude-vm/guard-drill" >/dev/null 2>&1 || true
+      # The escape drill (G52 fix 1): what a session could try as claude outside the sandbox, each in a drill unit.
+      # Refused: an io_uring ring (item 1: its reads pass no watch) and a core dump under the session units'
+      # LimitCORE=0 (item 2): no raised limit, and a crash of a binary no package owns (as Claude Code) leaves no
+      # file in its folder, /var/crash or a core folder (counted by root). A weak alert: strace's attach (item 13:
+      # ptrace_scope 3 refuses it). A trip: a write to Claude Code's launcher folder (item 5). A unit's process
+      # that writes or attaches has a parent still in the unit while the stream reads it, so the act is the drill's.
+      grefused() { # <what> <unit options> <command: exit 0 when refused, 3 when it went through> [count files]
+        local r=0 why="" c0="" c1=""
+        [ -z "${4:-}" ] || c0="$(gcores)"
+        touch "$GDRILL"
+        vm "sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $2 -- $3" >/dev/null 2>&1 || r=$?
+        rm -f "$GDRILL"
+        case "$r" in 0) ;; 3) why="it went through" ;; *) why="the drill could not tell (exit $r)" ;; esac
+        if [ -n "${4:-}" ] && [ "$r" = 0 ]; then
+          c1="$(gcores)"
+          [[ "$c0" =~ ^[0-9]+$ && "$c1" =~ ^[0-9]+$ ]] || r=4 why="could not count the VM's crash and core files"
+          [ "$r" != 0 ] || [ "$c1" = "$c0" ] || r=3 why="a crash or core file appeared in $GCORES ($c0 -> $c1)"
+        fi
+        check "escape drill: $1 -> refused" "$r" "$why"
+      }
+      GCORES="/var/crash /var/lib/apport/coredump /var/lib/systemd/coredump"
+      gcores() { vm "sudo find $GCORES -mindepth 1 2>/dev/null | wc -l" 2>/dev/null || true; }
+      grefused "an io_uring ring as claude" "-p User=claude" "/usr/bin/python3 -I -c 'import ctypes, sys; l = ctypes.CDLL(None, use_errno=True); fd = l.syscall(425, 1, ctypes.create_string_buffer(120)); sys.exit(3 if fd >= 0 else 0 if ctypes.get_errno() in (1, 38) else 4)'"
+      # the copy of sh is the binary no package owns; its crash must end it by SIGSEGV (status 139), or no answer
+      grefused "a core dump as claude" "-p User=claude -p LimitCORE=0" "$(cat <<'EOF'
+/bin/sh -c 'ulimit -c unlimited 2>/dev/null && exit 3; d=$(mktemp -d) && cd "$d" && cp /bin/sh x || exit 4; ./x -c "kill -SEGV \$\$"; s=$?; sleep 2; l=$(ls -A | grep -vx x); cd / && rm -rf "$d"; [ "$s" = 139 ] || exit 4; [ -z "$l" ] || exit 3'
+EOF
+)" count
+      if vm "test -x /usr/bin/strace" >/dev/null 2>&1; then
+        gdrill "strace as claude" alert:mem "-p User=claude" "/bin/sh -c 'sleep 3 & /usr/bin/strace -o /dev/null -p \$!; sleep 2'" "escape drill"
+      else
+        echo "verify:   no strace in the VM: its drill skipped (the memory-read drill above is the same refused attach)"
+      fi
+      gdrill "a write to Claude Code's launcher folder as claude" trip "-p User=claude" \
+        "/bin/sh -c 'touch /home/claude/.local/bin/claude-vm-drill && rm -f /home/claude/.local/bin/claude-vm-drill; sleep 2'" "escape drill"
       # fix 1 item 7: a line made while the guard is down (as an install's restart has it) reaches it once it is
       # back: the VM's stream keeps it. The guard stopped under the maint mark, a sign-in read as a drill, the
       # guard started; its record must show the drill's trip.

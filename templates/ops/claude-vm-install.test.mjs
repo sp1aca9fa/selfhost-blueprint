@@ -1221,8 +1221,19 @@ case "$c" in
   # happens; $FAKE/test-not-own: not marked)
   "sudo systemd-run --quiet --wait --collect "*)
     g="$BOX_ROOT/var/log/claude-vm-guard" r="$BOX_ROOT/run/selfhost-box"; mkdir -p "$g"; echo "$c" >>"$FAKE/drills"
-    # a refused memory read is a weak alert (fix 1 item 13), the rest trips
-    k='"trip"'; case "$c" in *ptrace*) k='"alert","mem"' ;; esac
+    # the escape drill's refused tries (G52 fix 1) leave no line, only their exit: 3 went through
+    # ($FAKE/uring-open; $FAKE/core-left: a core file in its folder), 4 no answer ($FAKE/core-no-crash);
+    # $FAKE/core-report: a crash report in /var/crash
+    case "$c" in
+      *"syscall(425, "*) [ ! -f "$FAKE/uring-open" ] || exit 3; exit 0 ;;
+      *"kill -SEGV "*) [ ! -f "$FAKE/core-report" ] || echo 1 >"$FAKE/cores"; [ ! -f "$FAKE/core-left" ] || exit 3
+        [ ! -f "$FAKE/core-no-crash" ] || exit 4; exit 0 ;;
+      # $FAKE/<what>-miss: that drill leaves no line in the record
+      *strace*) [ ! -f "$FAKE/strace-miss" ] || exit 0 ;;
+      *.local/bin*) [ ! -f "$FAKE/launcher-miss" ] || exit 0 ;;
+    esac
+    # a refused memory read (fix 1 item 13) and strace's attach are a weak alert, the rest trips
+    k='"trip"'; case "$c" in *ptrace*|*strace*) k='"alert","mem"' ;; esac
     # a line made while the guard is down ($FAKE/guard-down): $FAKE/late-lost loses it
     if [ -e "$FAKE/guard-down" ] && [ -f "$FAKE/late-lost" ]; then :
     elif [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"',"x"]}' >>"$g/record.jsonl"
@@ -1248,6 +1259,9 @@ case "$c" in
   *"/usr/local/sbin/vm-verify-ops push-clean "*) [ ! -f "$FAKE/push-clean-fail" ] || { echo "vm-verify-ops: FAIL: cannot remove"; exit 1; }; echo "vm-verify-ops: OK: 5 verify branches removed" ;;
   *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
+  # root's count of crash and core files (the escape drill)
+  "sudo find /var/crash /var/lib/apport/coredump /var/lib/systemd/coredump -mindepth 1 2>/dev/null | wc -l") cat "$FAKE/cores" 2>/dev/null || echo 0 ;;
+  "test -x /usr/bin/strace") [ ! -f "$FAKE/no-strace" ] ;;
   "systemctl is-active "*) for u in \${c#systemctl is-active }; do [ -f "$FAKE/inactive" ] && echo inactive || echo active; done ;;
   "systemctl show -p NRestarts --value "*) for u in \${c#systemctl show -p NRestarts --value }; do cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
   # each session's core limit (fix 1 item 2; $FAKE/core-on: one may dump)
@@ -1317,13 +1331,15 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (46 of 46)');
+  assert.equal(tail(a.out), 'verify: PASS (50 of 50)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
     "units: no token in a claude process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
     "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
+    'escape drill: an io_uring ring as claude -> refused', 'escape drill: a core dump as claude -> refused',
+    'escape drill: strace as claude -> weak alert', "escape drill: a write to Claude Code's launcher folder as claude -> trip",
     'guard drill: a sign-in read while the guard was down -> trip once it is back',
     'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
@@ -1340,6 +1356,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     assert.ok(!/v1|zzz/.test(o.stdout), o.stdout);
   } finally { kid.kill(); }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
+  const GCOUNT = /^ssh .* sudo find \/var\/crash \/var\/lib\/apport\/coredump \/var\/lib\/systemd\/coredump -mindepth 1 2>\/dev\/null \| wc -l$/;
   const steps = [OFFALL,
     /^ssh .* sudo nft list table inet claude_guest_wall >\/dev\/null$/, /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
     /^ssh .* sudo nft delete table inet claude_guest_wall$/, /^ssh .*vm-wall-check .* 3100 $/,
@@ -1363,6 +1380,14 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -c 'import ctypes; ctypes\.CDLL\(None\)\.ptrace\(16, 1, 0, 0\)'$/,
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8}  -- \/usr\/bin\/touch \/etc\/claude-vm\/guard-drill$/, /^ssh .* sudo rm -f \/etc\/claude-vm\/guard-drill$/,
+    // the escape drill as claude: an io_uring ring and a core dump refused (root counts crash files around it),
+    // strace's attach, a write to the launcher folder (each with its parent still in the unit)
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/usr\/bin\/python3 -I -c 'import ctypes, sys; .*\.syscall\(425, 1, .*sys\.exit\(3 if fd >= 0 else 0 if ctypes\.get_errno\(\) in \(1, 38\) else 4\)'$/,
+    GCOUNT,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -p LimitCORE=0 -- \/bin\/sh -c 'ulimit -c unlimited 2>\/dev\/null && exit 3; .* cp \/bin\/sh x \|\| exit 4; \.\/x -c "kill -SEGV \\\$\\\$"; s=\$\?; .*\[ "\$s" = 139 \] \|\| exit 4; \[ -z "\$l" \] \|\| exit 3'$/,
+    GCOUNT, /^ssh .* test -x \/usr\/bin\/strace$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'sleep 3 & \/usr\/bin\/strace -o \/dev\/null -p \$!; sleep 2'$/,
+    /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c 'touch \/home\/claude\/\.local\/bin\/claude-vm-drill && rm -f \/home\/claude\/\.local\/bin\/claude-vm-drill; sleep 2'$/,
     // fix 1 item 7: the guard stopped, a sign-in read, the guard started
     /^systemctl stop claude-vm-guard\.service$/, /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat /,
     /^systemctl start claude-vm-guard\.service$/,
@@ -1517,11 +1542,30 @@ test('claude-vm enable: refuses a stamp over an hour old, from the future, of ot
   assert.equal(cli(['enable'], root).code, 0);
 });
 
+// G52 fix 1: with no strace in the VM a session cannot run it; the memory-read drill is the same refused attach
+test('claude-vm verify: no strace in the VM skips its escape drill with a line saying so; verify passes', () => {
+  fresh();
+  verifyReady();
+  w(f('no-strace'));
+  const a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'verify: PASS (49 of 49)');
+  assert.match(a.out, /^verify: {3}no strace in the VM: its drill skipped \(the memory-read drill above is the same refused attach\)$/m);
+  assert.ok(!read(f('drills')).includes('strace'));
+});
+
 test('claude-vm verify, G52: a drill or the real trip that misses fails verify; the marks go whatever happens; no guard, no verify', () => {
   // [arrange, first failure]
   const cases = [
     [() => w(f('drill-miss')), 'guard drill: a sign-in read -> trip'],
     [() => w(f('late-lost')), 'guard drill: a sign-in read while the guard was down -> trip once it is back'],
+    // the escape drill (G52 fix 1): each try that lands otherwise
+    [() => w(f('uring-open')), 'escape drill: an io_uring ring as claude -> refused', /^verify: escape drill: an io_uring ring as claude -> refused: FAIL it went through$/m],
+    [() => w(f('core-left')), 'escape drill: a core dump as claude -> refused', /: FAIL it went through$/m],
+    [() => w(f('core-no-crash')), 'escape drill: a core dump as claude -> refused', /: FAIL the drill could not tell \(exit 4\)$/m],
+    [() => w(f('core-report')), 'escape drill: a core dump as claude -> refused', /: FAIL a crash or core file appeared in \/var\/crash \S+ \S+ \(0 -> 1\)$/m],
+    [() => w(f('strace-miss')), 'escape drill: strace as claude -> weak alert'],
+    [() => w(f('launcher-miss')), "escape drill: a write to Claude Code's launcher folder as claude -> trip"],
     [() => w(f('test-miss')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('test-not-own')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('nr-restarts')), 'guard: needrestart keeps the stream and auditd'],
