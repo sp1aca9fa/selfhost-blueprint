@@ -425,7 +425,7 @@ case "$cmd" in
     # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
     # alert), its start refused while the trip stands, the reset, the VM back.
     if [ "${#FAILED[@]}" = 0 ]; then
-      gtrips() { grep -c "\"$1\":\[\"trip\"" "$GREC" 2>/dev/null || true; }
+      gtrips() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "\"$1\":\[\"trip\"" || true; } # the record kept as two files
       gdo() { vm "sudo systemd-run --quiet --wait --collect $1 -- $2" >/dev/null 2>&1 || true; }
       READ="/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json"
       gdrill() { # <what> <unit options> <command>

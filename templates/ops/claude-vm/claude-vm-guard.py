@@ -28,6 +28,7 @@ GRACE, SILENCE = 180, 15            # after a VM start or an announced shutdown;
 TRIP_DROPS, TRIP_WIN = 20, 300      # fence drops that trip, in 5 min
 WEAK_DROPS, WEAK_WIN = 3, 600       # that alert, in 10 min
 EVERY, NAMES_EVERY = 3600, 86400    # one alert per kind an hour; refused names once a day
+NAMES_MAX = 100                     # refused names kept for that alert (the rest only counted)
 MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none (the test mark: DRILL_MAX)
 
 VERSIONS = '/home/claude/.local/share/claude/versions/'
@@ -124,13 +125,20 @@ def judge(st, ev):
             elif in10 >= WEAK_DROPS:
                 weak('drops', f'{in10} connections refused by the fence in 10 min (claude-vm-guard record has them)')
         if st['names'] and now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
-            weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]), NAMES_EVERY)
+            more = len(st['names']) - 20 + st.pop('names_more', 0)
+            weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]) +
+                 (f' and {more} more' if more > 0 else ''), NAMES_EVERY)
             st['names'] = []
         return out
     if t == 'dns':
         n = ev.get('name', '')
         if ev.get('from') == VM_IP and n and not allowed_name(n) and n not in st['names']:
-            st['names'].append(n)
+            # at most NAMES_MAX kept until the day's alert: lookups of new names without end (no root needed)
+            # must not slow the judging of the lines behind them
+            if len(st['names']) < NAMES_MAX:
+                st['names'].append(n)
+            else:
+                st['names_more'] = st.get('names_more', 0) + 1
             if now - st['sent'].get('names', -1e12) >= NAMES_EVERY:
                 weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
                 st['names'] = []
@@ -222,11 +230,22 @@ def _fields(ev):
 
 # --- acting ---
 
+RECORD_MAX = int(E('GUARD_RECORD_MAX', str(50 << 20)))  # then record.jsonl becomes record.jsonl.1: 2 x 50 MiB at most
+RECORD_LOCK = threading.Lock()
+
+
 def record(obj):
+    """One line in the record. Kept to two files of RECORD_MAX: a VM making lookups or connections without end
+    (no root needed) must not fill the box's disk."""
     try:
         os.makedirs(LOGDIR, mode=0o750, exist_ok=True)
-        with open(f'{LOGDIR}/record.jsonl', 'a') as f:
-            f.write(json.dumps(obj, separators=(',', ':')) + '\n')
+        p = f'{LOGDIR}/record.jsonl'
+        with RECORD_LOCK:
+            with open(p, 'a') as f:
+                f.write(json.dumps(obj, separators=(',', ':')) + '\n')
+                full = f.tell() > RECORD_MAX
+            if full:
+                os.replace(p, p + '.1')
     except OSError as e:
         print(f'claude-vm-guard: cannot write the record: {e}', file=sys.stderr)
 

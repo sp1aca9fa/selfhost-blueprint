@@ -296,7 +296,7 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   `GUARD_ACT=alert` keeps the VM running on a trip (alerts only). Verify drills each tripwire
   (recorded, not acted on), then trips it for real once: the VM stops, its start is refused, the
   reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
-  The record is `/var/log/claude-vm-guard/record.jsonl`.
+  The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped

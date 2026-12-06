@@ -373,3 +373,25 @@ open(g.EXPECT, 'w').write('[1]'); d = g.Guard(); d.feed(beat(7000, 1, boot='b4',
   assert.match(L[2][0], /^trip:the audit rules changed across a restart of the VM \(rules 31 -> 29\)/);
   assert.equal(L[3].length, 1, 'a file not holding wall and rules is ignored: the first beat sets them');
 });
+
+test('G52 guard: lookups of new names without end keep 100 for the day\'s alert, the rest counted; the record stays within two files', () => {
+  const dns = (now, name) => ({ t: 'dns', now, name, from: '192.168.123.10' });
+  const evs = [dns(1, 'a0.example')]; // the first alerts at once, then the list fills until the next day
+  for (let i = 1; i <= 150; i++) evs.push(dns(2 + i, `a${i}.example`));
+  evs.push({ t: 'tick', now: 90000, state: 'running', started: 0, drops: 0, armed: true });
+  const a = judge(evs).filter((x) => x[0] === 'alert' && x[1] === 'names').map((x) => x.slice(1));
+  assert.equal(a.length, 2);
+  assert.match(a[1][1], /^names the VM asked for and was refused: a1\.example, .*a20\.example and 130 more$/);
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-rec-'));
+  const py = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+for i in range(400): g.record({'i': i, 'pad': 'x' * 40})
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: T, GUARD_RECORD_MAX: '4000' } });
+  assert.equal(p.status, 0, p.stderr);
+  const cur = fs.readFileSync(join(T, 'record.jsonl'), 'utf8'), old = fs.readFileSync(join(T, 'record.jsonl.1'), 'utf8');
+  assert.ok(cur.length <= 4100 && old.length <= 4100, `${cur.length} ${old.length}`);
+  assert.match(cur.trim().split('\n').pop(), /"i":399/, 'the newest line is kept');
+  assert.deepEqual(fs.readdirSync(T).sort(), ['record.jsonl', 'record.jsonl.1']);
+});
