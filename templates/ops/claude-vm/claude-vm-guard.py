@@ -346,7 +346,12 @@ class Guard:
         ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
         with self.lock:
             x0 = self.st['expect']
-            acts = judge(self.st, ev)
+            try:
+                acts = judge(self.st, ev)
+            except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)
+                why = f'the guard could not judge a line ({type(e).__name__}: {e}): {json.dumps(ev, default=str)[:200]}'
+                acts = [] if self.st['tripped'] else [('trip', why)]
+                self.st['tripped'] = self.st['tripped'] or not ev.get('drill', False)
             if self.st['expect'] != x0:
                 try:
                     os.makedirs(STATE, exist_ok=True)
@@ -433,18 +438,21 @@ def stream_reader(g):
 
 def ticker(g):
     while True:
-        st = run_cmd(VIRSH + ['domstate', VM_NAME])
-        st = st.splitlines()[0].strip() if st else None
-        j = run_cmd(['nft', '-j', 'list', 'counter', 'inet', 'claude_vm_wall', 'vm_drops'])
-        drops = None
-        if j:
-            m = re.search(r'"packets":\s*(\d+)', j)
-            drops = int(m[1]) if m else None
-        try:
-            started = int(open(STARTED).read().strip())
-        except (OSError, ValueError):
-            started = 0
-        g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED)})
+        try:  # the silence watch lives here: no error may end it
+            st = run_cmd(VIRSH + ['domstate', VM_NAME])
+            st = st.splitlines()[0].strip() if st else None
+            j = run_cmd(['nft', '-j', 'list', 'counter', 'inet', 'claude_vm_wall', 'vm_drops'])
+            drops = None
+            if j:
+                m = re.search(r'"packets":\s*(\d+)', j)
+                drops = int(m[1]) if m else None
+            try:
+                started = int(open(STARTED).read().strip())
+            except (OSError, ValueError):
+                started = 0
+            g.feed({'t': 'tick', 'state': st, 'started': started, 'drops': drops, 'armed': os.path.exists(ARMED)})
+        except Exception as e:
+            record({'time': time.time(), 'reader': 'ticker', 'error': f'{type(e).__name__}: {e}'})
         time.sleep(2)
 
 
@@ -457,8 +465,8 @@ def follow(g, cmd, parse):
                 if ev:
                     g.feed(ev)
             p.wait()
-        except OSError as e:
-            record({'time': time.time(), 'reader': cmd[0], 'error': str(e)})
+        except Exception as e:  # OSError, or a line its parser could not take: the follower starts again
+            record({'time': time.time(), 'reader': cmd[0], 'error': f'{type(e).__name__}: {e}'})
         time.sleep(5)
 
 

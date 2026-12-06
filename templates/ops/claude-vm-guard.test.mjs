@@ -395,3 +395,22 @@ for i in range(400): g.record({'i': i, 'pad': 'x' * 40})
   assert.match(cur.trim().split('\n').pop(), /"i":399/, 'the newest line is kept');
   assert.deepEqual(fs.readdirSync(T).sort(), ['record.jsonl', 'record.jsonl.1']);
 });
+
+test('G52 guard: a line it cannot judge trips (once) instead of ending the stream reader', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-bad-'));
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+out = []
+g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
+a = g.Guard()
+a.feed({'t': 'event', 'now': 10, 'key': 'g52-cred', 'chain': 'x'})
+a.feed({'t': 'event', 'now': 11, 'key': 'g52-cred', 'chain': 1e308})
+print(json.dumps(out))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
+  assert.equal(p.status, 0, p.stderr);
+  const out = JSON.parse(p.stdout.trim());
+  assert.equal(out.length, 1, out.join('\n'));
+  assert.match(out[0], /^trip:the guard could not judge a line \(AttributeError: .*"chain": "x"/);
+});
