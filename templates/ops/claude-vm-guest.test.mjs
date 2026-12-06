@@ -593,6 +593,10 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf'));
   assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l) && !l.includes('claude-guard-stream')));
   // G52 part 2: auditd's rules loaded (then locked), ptrace closed, the stream enabled and started
+  // the rules: the whole unit folder (drop-ins and per-session units too) and the preload file are tripwires
+  for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2'])
+    assert.ok(read(join(GUEST, 'claude-guard.rules')).split('\n').includes(l), l);
+  assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
     ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
     ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
