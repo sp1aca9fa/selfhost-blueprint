@@ -95,12 +95,14 @@ def new_state():
 
 
 def judge(st, ev):
-    """One event in, the actions out: ('trip', why), ('alert', kind, text), ('arm',). ev['now'] is its time,
+    """One event in, the actions out: ('trip', why), ('alert', kind, text), ('arm',). ev['now'] is its time
+    (ev['mono'] its monotonic one, for silence),
     ev['maint'] and ev['drill'] the marks; a tick also has 'state' (virsh domstate), 'started' (the VM's
     start) and 'drops' (the vm_drops counter), and 'armed'."""
     now, maint, out = ev['now'], ev.get('maint', False), []
+    mono = ev.get('mono', now)  # silence is timed on a clock no wall clock step moves (NTP at boot)
     if st['since'] is None:
-        st['since'] = now  # silence counts from the guard's start at the earliest
+        st['since'] = mono  # silence counts from the guard's start at the earliest
 
     def trip(why):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
         if not st['tripped']:
@@ -121,13 +123,13 @@ def judge(st, ev):
         running = ev.get('state') in ('running', None)  # an unknown state counts as running
         if not running:  # the next start is the host's own: a new baseline, a new stream
             st['seq'] = st['last'] = st['base'] = st['bye'] = None
-            st['since'] = now
+            st['since'] = mono
         # a trip the disk could not keep latches only here: a VM started since (the hook saw no trip) stops again
         if st['tripped'] and running and ev.get('kept') is False and now - st['sent'].get('unkept', -1e12) >= 60:
             st['sent']['unkept'] = now
             out.append(('trip', 'the VM runs after a trip the guard could not keep on disk: stopped again'))
         started = ev.get('started') or 0
-        quiet = now - (st['last'] or st['since'])
+        quiet = mono - (st['last'] or st['since'])
         if running and ev.get('armed') and not maint and now - started > GRACE and quiet > SILENCE:
             if st['bye'] is None or now - st['bye'] > GRACE:
                 trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
@@ -168,7 +170,7 @@ def judge(st, ev):
     # A line of the guard stream: one sequence each connection, the beats' baseline each boot.
     if not st['base']:
         out.append(('arm',))
-    st['last'] = now
+    st['last'] = mono
     seq, rebooting = ev.get('seq'), st['bye'] is not None and now - st['bye'] <= GRACE
     if type(seq) is not int or seq < 1:  # else a line without one would turn the next line's check off
         trip(f'guard stream line without a sequence number (got {seq!r})')
@@ -391,6 +393,7 @@ class Guard:
 
     def feed(self, ev):
         now = ev.setdefault('now', time.time())
+        ev.setdefault('mono', time.monotonic())
         m, d, x = mark_age(MAINT, now), mark_age(DRILL, now), mark_age(TEST, now)
         ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
         ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
@@ -412,7 +415,7 @@ class Guard:
                     record({'time': now, 'error': f'cannot keep {EXPECT}: {e}'})
             act(acts, ev)
         if ev.get('t') != 'beat' or type(ev.get('seq')) is not int or ev['seq'] % 30 == 1 or acts:
-            record({k: v for k, v in ev.items() if k not in ('maint', 'drill', 'test')} | {'maint': ev['maint']})
+            record({k: v for k, v in ev.items() if k not in ('maint', 'drill', 'test', 'mono')} | {'maint': ev['maint']})
 
 
 def run_cmd(cmd, timeout=10):
@@ -491,7 +494,7 @@ def read_stream(g, keep=False):
                 if ev.get('t') not in STREAM_TYPES:  # a tick or lookup is the box's own: never taken from the VM
                     record({'time': time.time(), 'garbage': l[:300].decode('utf-8', 'replace')})
                     continue
-                ev.pop('now', None), ev.pop('maint', None), ev.pop('drill', None), ev.pop('test', None)
+                ev.pop('now', None), ev.pop('mono', None), ev.pop('maint', None), ev.pop('drill', None), ev.pop('test', None)
                 g.feed(ev)
         s.close()
         record({'time': time.time(), 'disconnected': p})

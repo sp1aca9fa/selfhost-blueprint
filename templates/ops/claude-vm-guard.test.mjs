@@ -229,6 +229,9 @@ test('G52 guard: silence trips once the stream has run, except while the VM star
   assert.match(trips(judge([tick(1000, { started: 900 }), tick(1081, { started: 900 })]))[0], /no word/);
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { state: 'shut off' }), tick(1200, { state: 'shut off' })])), []);
   assert.deepEqual(trips(judge([tick(1000), tick(1100, { maint: true })])), []);
+  // silence is timed on the monotonic clock: a wall clock step (NTP at boot) neither trips nor hides it
+  assert.deepEqual(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(1301, { mono: 55 })])), [], 'a step forward');
+  assert.match(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(700, { mono: 68 })]))[0], /no word from the VM for 17 s/, 'a step back');
   // a reboot: bye with stopping, quiet, then a new boot's stream from line 1 and a new baseline
   const reboot = [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100), beat(1150, 1, { boot: 'b2', start: 300 }), beat(1152, 2, { boot: 'b2', start: 300 })];
   assert.deepEqual(trips(judge(reboot)), []);
