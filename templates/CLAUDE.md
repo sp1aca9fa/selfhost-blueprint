@@ -138,7 +138,7 @@ Subagents cannot spawn subagents.
 | Tier | When | Review |
 |---|---|---|
 | 0 | Docs, comments, tests only, config with no behavior change | None; CHECKS only (a doc hunk at doc level 1-3 still gets its doc review, `/build` section 9) |
-| 1 | Behavior changes outside trust territory | `code-reviewer-light`; `ux-reviewer` if visible |
+| 1 | Behavior changes outside trust territory | none per task: the weekly system review (build.md section 10); new pages' `ux-reviewer` pass batched there |
 | 2 | A file on the trust-territory paths; any new page | `code-reviewer`; `ux-reviewer`, `trust-reviewer` if visible |
 | 3 | Tier 2 the normal loop cannot verify (`/build` section 1 triggers) | plan review, then normal and adversarial review |
 

@@ -146,7 +146,8 @@ table. Only the setup review (`commands/build.md` section 7) changes it; the cha
 | builder-heavy | Opus high | Opus medium (high for auth and access) | Sonnet high |
 | code-reviewer-light | Sonnet medium | Sonnet medium | Sonnet medium |
 | code-reviewer | Opus high | Opus medium (high for auth and access) | Sonnet high |
-| Tier 3: builder-heavy, code-reviewer | Opus xhigh | Opus xhigh | Opus high |
+| Tier 3: builder-heavy | Opus high | Opus high | Opus high |
+| Tier 3: code-reviewer | Opus xhigh | Opus xhigh | Opus high |
 | ux-reviewer, trust-reviewer | Sonnet medium | Sonnet medium | Sonnet medium |
 | acceptance-tester | Sonnet high | Sonnet medium | Sonnet medium |
 | security-reviewer | Opus high | Opus high | Sonnet high |

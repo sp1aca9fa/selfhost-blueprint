@@ -48,7 +48,7 @@ that decided it.
 | Tier | What | Examples | Handling |
 |---|---|---|---|
 | 0 | Nothing a user, a job or the data can notice | docs, notes, comments, tests only, a rename with unchanged tests, config with no behavior change | no spec; CHECKS only; never reviewed "to be safe" (exceptions: `Mode: actions`, section 6; doc review, section 9) |
-| 1 | Behavior changes, none in trust territory | CLI output and glue, dev tooling, ops scripts that write no stored data, UI that shows no numbers, signals or money, new texts | spec; `builder`; CHECKS; `code-reviewer-light` (+ `ux-reviewer` if visible) |
+| 1 | Behavior changes, none in trust territory | CLI output and glue, dev tooling, ops scripts that write no stored data, UI that shows no numbers, signals or money, new texts | spec; `builder`; CHECKS; no per-task review: the weekly system review covers it (section 10); new pages' `ux-reviewer` pass is batched there too |
 | 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy`; CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
 | 3 | Tier 2 that the normal loop cannot verify (triggers below) | a backfill on real data, a new hash-chain format, the self-update path, a check's own code | section 2 |
 
@@ -90,7 +90,10 @@ editing. Trigger b also takes a tools edit
 that changes how drills are scored,
 a hash, or what the setup view calls current (section 2, step 4 is shown by the tools' existing
 planted-miss tests). Any other edit to its tools alone is Tier 2, reviewed by `code-reviewer` at the
-project's row. CHECKS for any blueprint edit: `node --test` on `tools/*.test.mjs`,
+project's row, when the tool guards something (the push guard, the stop gate, `install.sh`, a hook,
+a sandbox or permission file, anything under `templates/ops/` that runs on the box); a tool that
+only reads and reports (a view, a counter, a report) is Tier 1.
+CHECKS for any blueprint edit: `node --test` on `tools/*.test.mjs`,
 `templates/ops/*.test.mjs`, `templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` in the
 checkout that holds the edit, never on `$B` (the live base, at `main`: it would test `main`'s code,
 a silent pass) (globs unquoted, so zsh fails on a missing folder; a run of 0 tests is a failure),
@@ -114,8 +117,10 @@ The strongest automated layer, before anything reaches the owner.
 4. Safety-net changes (trigger b): fault injection shows every fault caught before is still
    caught. For a profile edit narrowing the project's doc review, step 7's back-check stands in for
    it: the project session commits the patch once the back-check call is logged.
-5. Review in parallel: `code-reviewer` (normal) and `code-reviewer` with `Mode: adversarial`;
-   `triage` merges.
+5. Review: `code-reviewer` (normal). Add `code-reviewer` with `Mode: adversarial`, in parallel, and
+   `triage` to merge, only when trigger a, c or d applies or a built file is on the profile's
+   Security paths (`log.md`: `adversarial: <trigger or path>` or `adversarial: none (b/e only)`);
+   with one reviewer the main session triages (section 5, step 7).
 6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never in a second
    approach) only when each fix is the replacement its own finding proposes, quoted in that
    reviewer's report saved in full (never triage's text, never two merged), committed character for
@@ -394,7 +399,9 @@ Then:
    "Decisions for the owner" and `dependency:` lines are hints: each is sorted by section 4 first,
    those re-sorted as Claude's logged as decided; every builder `Assumptions:` and triage `ASSUMED:`
    line is logged as section 4 says. Fixes in one batch. Re-review only Tier 2 and 3 logic
-   fixes, by the reviewer that found them. At most 2 fix rounds (Tier 3: section 2 step 6).
+   fixes, by the reviewer that found them, given only its own findings and the fix range: it checks
+   each fix and the lines it touched, not the whole change again. A second full review only on
+   Security paths or under Tier 3 trigger a, c or d. At most 2 fix rounds (Tier 3: section 2 step 6).
    Before triage the tester's lines
    must match the spec's user tasks one to one, `Counts:` adding up to their number (a task with no
    line: cut off, rerun those alone); each `unclear` goes to `log.md` (`acceptance: unclear <task>`)
@@ -452,7 +459,7 @@ Then:
    with `Ship-Task: <slug>` (lowercase, digits and hyphens; public once pushed: no private names)
    and `Ship-Tier: <n>`, in one paragraph with the attribution, every line of it a trailer. Each
    task's last commit before a planned push adds `Ship-Reviews:` the reviewers that ran (Tier 3:
-   `code-reviewer, triage`); with nothing left to fix, an `--allow-empty` commit carries it. A
+   `code-reviewer`, plus `triage` when the adversarial pass ran; Tier 1: `none`); with nothing left to fix, an `--allow-empty` commit carries it. A
    Tier 0 change on a code path (comment only, a rename) carries the first two plus
    `Ship-Tier-Why: <reason>`. A task with a doc hunk at doc level
    1-3, or one taken as wording only, in any tier, adds `Doc-Level:` and `Doc-Reviews:` (section 9)
@@ -716,6 +723,11 @@ owner stops are read from the run ledger directly. Triggers:
   - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
   - `Source copy` (section 9): count; for one, find its quote in the committed file.
   - `Third round (G34)` (section 2, step 6): count; for one, compare each fix with its report.
+  - The A90 trims (2026-12-07): Tier 1 tasks with no per-task review, Tier 3 tasks with
+    `adversarial: none (b/e only)`, level 3 doc reviews without examples or source, fix-only
+    re-reviews, tools taken as Tier 1. Count each; every bug the weekly system review (section 10)
+    or anyone else finds in such a task is an `escape_of` it. One escape rated `severe`: that trim
+    ends for that kind of change (a setup change, logged), until a back-check says otherwise.
 - Doc commits since the last review and after adoption, on the profile's doc paths, by task
   (`Ship-Task`): each task whose last commit before its push has no `Doc-Level:`, and each doc
   commit with no task, is looked at; a hunk at doc level 1-3 in it is reviewed now (section 9).
@@ -838,7 +850,7 @@ section 7's noisy and redundant triggers apply to each.
 |---|---|
 | 1 | `doc-reviewer-consistency` |
 | 2 | `doc-reviewer-consistency`, `doc-reviewer-clarity` |
-| 3 | `doc-reviewer-consistency`, `doc-reviewer-source`, `doc-reviewer-examples`, `doc-reviewer-adversarial` |
+| 3 | `doc-reviewer-consistency`, `doc-reviewer-adversarial`; + `doc-reviewer-examples` when a level 3 hunk adds or changes a number, formula, worked example or expected value; + `doc-reviewer-source` when one rests on an outside authority (a law, standard, paper, provider or protocol doc) |
 
 `doc-reviewer-derive` is on trial: it runs only in doc drills until a drill shows it catches planted
 mistakes the level 3 set misses (then a setup change adds it to level 3 for formula and method
@@ -1009,3 +1021,24 @@ owner questions; those go to the actions file. Each assumption states its basis:
 - `log.md`: each hunk's level and its criterion (naming any exclusion that kept it below level 3),
   every `not read` source and quote not found, each hunk taken as wording only with its doc and
   line, and each question settled without the owner with its basis.
+
+## 10. Weekly system review (A90)
+
+Once a week per project with code changed that week (the first session after the weekly reset that
+has room for one agent by section 5's usage rule; a week skipped is logged and the next covers both),
+the main session checks the whole system from beginning to end, instead of reviewing every small
+change on its own:
+1. Full CHECKS, the full E2E suite when the profile names one, and the page crawler on every page.
+2. One `code-reviewer` at the profile's Tier 2 row over `git diff <last system review>..HEAD`
+   (the first time: the last 7 days), told to read the parts that changed together and look for what
+   breaks between them: a caller and its callee out of step, a page and its data, a job and its
+   schedule, a script and its install line. At most 12 findings, `severe` marked. Tier 2 and 3
+   tasks' own reviews are not redone; it reads their code only where a Tier 0 or 1 change touches it.
+3. New pages since the last review: one `ux-reviewer` batch (and `trust-reviewer` for pages in
+   trust territory) as section 5, step 6 sends them.
+4. `acceptance-tester` on the profile's core user tasks, when it names an acceptance file.
+5. Findings take section 5's triage, fixed as a normal task at the tier of the fix. A finding in a
+   change that had no per-task review is logged as an escape of it (section 7's A90 line).
+Log: `.agent-runs/<date>-system-review/log.md` with the range, the gates' results and the counts;
+one agent-ledger row per reviewer (reviewer `system-review` for step 2), one run-ledger row at
+tier 0. The commit it reviewed up to starts the next range.

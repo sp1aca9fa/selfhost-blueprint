@@ -34,7 +34,7 @@
   },
   "reviews": {
     "0": [],
-    "1": ["code-reviewer-light"],
+    "1": [],
     "2": ["code-reviewer"],
     "3": ["code-reviewer", "triage"]
   },
