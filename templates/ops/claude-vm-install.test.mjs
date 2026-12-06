@@ -1258,7 +1258,7 @@ case "$c" in
   "systemctl show -p MainPID --value claude-guard-stream.service auditd.service") cat "$FAKE/stream-pid" 2>/dev/null || echo 412; echo 388 ;;
   "sudo needrestart -r a -q") [ ! -f "$FAKE/nr-restarts" ] || echo 999 >"$FAKE/stream-pid"; [ ! -f "$FAKE/nr-fail" ] ;;
   # the sessions started: a lookup from the VM, a connection, allow4 filled ($FAKE/no-<what>: not that one)
-  "sudo systemctl enable --now --quiet "*)
+  "sudo sh -c 'mkdir -p /etc/systemd/system/multi-user.target.wants && "*)
     g="$BOX_ROOT/var/log/claude-vm-guard"; mkdir -p "$g"
     [ -f "$FAKE/no-dns" ] || printf '{"t":"dns","name":"api.anthropic.com","from":"192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
     [ -f "$FAKE/no-conn" ] || printf '{"t":"conn","line":"[1765000000.1] [NEW] tcp 6 120 SYN_SENT src=192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
@@ -1279,6 +1279,14 @@ const TS = `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") print
 const PASSF = () => r(`${ST}/claude-vm-verify.pass`);
 const RCU = 'claude-rc@selfhost-blueprint.service claude-rc@tora-v2.service claude-rc@saku.service';
 const TMU = 'claude-tmux@selfhost-blueprint.service claude-tmux@tora-v2.service claude-tmux@saku.service';
+// G52 fix 1 item 8: the session units' links made and removed by one root shell in vmadmin's session, never by
+// `systemctl enable` or `disable` (pid 1's write trips the guard); as a pattern ending the ssh line
+const WANTS = '/etc/systemd/system/multi-user.target.wants';
+const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const UON = (us) => `sudo sh -c 'mkdir -p ${WANTS} && ${us.split(' ').map((u) => `ln -sfn /etc/systemd/system/${u.split('@')[0]}@.service ${WANTS}/${u} && `).join('')}systemctl daemon-reload && systemctl start --quiet ${us}'`;
+const UOFF = (us) => `sudo sh -c 'rm -f ${us.split(' ').map((u) => `${WANTS}/${u}`).join(' ')} && systemctl daemon-reload && systemctl stop --quiet ${us}'`;
+const ON = (us) => new RegExp(`^ssh .* ${reEsc(UON(us))}$`), OFF = (us) => new RegExp(`^ssh .* ${reEsc(UOFF(us))}$`);
+const OFFALL = OFF(`${RCU} ${TMU}`);
 function verifyReady() {
   installed();
   exe(join(BIN, 'ssh'), VMSSH);
@@ -1325,7 +1333,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     assert.ok(!/v1|zzz/.test(o.stdout), o.stdout);
   } finally { kid.kill(); }
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
-  const steps = [/^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
+  const steps = [OFFALL,
     /^ssh .* sudo nft list table inet claude_guest_wall >\/dev\/null$/, /^ssh .*vm-wall-check 192\.168\.123\.1 192\.168\.1\.20 192\.168\.1\.1 203\.0\.113\.7 100\.101\.102\.103 box\.tail1234\.ts\.net 3100 $/,
     /^ssh .* sudo nft delete table inet claude_guest_wall$/, /^ssh .*vm-wall-check .* 3100 $/,
     /^ssh .* sudo nft -f \/etc\/claude-vm\/guest-wall\.nft && sudo nft list table inet claude_guest_wall >\/dev\/null$/,
@@ -1339,10 +1347,10 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-clean selfhost-blueprint [0-9a-f]{8}$/, /^runuser .*\/claude-vm-bundle\.sh$/,
     // step 6: the units checked, started, steady; a guest reboot; checked again with the walls; stopped
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
-    new RegExp(` sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
+    ON(RCU), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
     /^ssh .* for p in \$\(systemctl show -p MainPID --value claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service\); do \[ "\$p" -gt 0 \] && sudo prlimit --pid "\$p" --core -o SOFT,HARD --raw --noheadings; done$/,
     /^ssh .* sudo -u claude \/usr\/bin\/python3 -I -$/, /^ssh .* sudo systemctl reboot$/, /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login /, /^ssh .*vm-wall-check .* 3100 $/,
-    /^ssh .* sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/,
+    OFFALL,
     /^ssh .* sudo needrestart -r a -q$/,
     // G52: the drills as transient units (no login id), the real trip, the start refused, the reset, the start
     /^ssh .* sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/cat \/etc\/claude-vm\/token\.env \/home\/claude\/\.claude\/\.credentials\.json$/,
@@ -1377,7 +1385,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   assert.deepEqual(e, { code: 0, out: 'enabled 3 units\n' });
   // claude-vm-check's hourly sign-in and unit checks start now; the next verify stops them
   assert.match(read(r(`${ST}/claude-vm-enabled`)), /^time=\d+ mode=login\n$/);
-  assert.match(sshLog().at(-1), new RegExp(` sudo systemctl disable --now --quiet ${TMU.replaceAll('.', '\\.')} && sudo systemctl enable --now --quiet ${RCU.replaceAll('.', '\\.')}$`));
+  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(TMU)} && ${UON(RCU)}`), sshLog().at(-1));
   // token mode: its own verify, then the tmux units only
   setMode('token');
   assert.match(cli(['enable'], root).out, /verify passed in login mode; \S+ has SIGNIN_MODE=token/);
@@ -1386,7 +1394,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify token [0-9a-f]{32}$/.test(l)));
   assert.match(read(PASSF()), / mode=token /);
   assert.equal(cli(['enable'], root).code, 0);
-  assert.match(sshLog().at(-1), new RegExp(` sudo systemctl disable --now --quiet ${RCU.replaceAll('.', '\\.')} && sudo systemctl enable --now --quiet ${TMU.replaceAll('.', '\\.')}$`));
+  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(RCU)} && ${UON(TMU)}`), sshLog().at(-1));
 });
 
 test('claude-vm verify: any failure ends staged, with no stamp and no unit enabled', () => {
@@ -1417,8 +1425,8 @@ test('claude-vm verify: any failure ends staged, with no stamp and no unit enabl
     assert.ok(fs.existsSync(f('nft-table')), first); // the host wall is loaded again whatever failed
     assert.ok(!log().some((l) => /virsh .*destroy/.test(l)), first);
     assert.equal(log().some((l) => /vm-verify login/.test(l)), ran, first);
-    assert.ok(log().some((l) => /sudo systemctl disable --now --quiet claude-rc@/.test(l)), first);
-    assert.ok(!log().some((l) => /systemctl enable/.test(l)), first);
+    assert.ok(log().some((l) => OFFALL.test(l)), first);
+    assert.ok(!log().some((l) => /systemctl (enable|start)/.test(l)), first);
     assert.match(cli(['enable'], root).out, /no verify pass: run sudo claude-vm verify first/);
   }
   // the units cannot be stopped: nothing is verified
@@ -1586,9 +1594,9 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     const L = log();
     // branches made are removed whatever failed after (the clean is tried even when push-make failed half way)
     assert.equal(L.some((l) => / push-clean selfhost-blueprint [0-9a-f]{8}$/.test(l)), true, first);
-    assert.equal(L.some((l) => / sudo systemctl enable --now /.test(l)), started, first);
+    assert.equal(L.some((l) => ON(RCU).test(l)), started, first);
     // the last systemctl in the VM is the disable (on the way out the guest wall is loaded again: fix 1b item 9)
-    if (started) assert.match(L.filter((l) => /^ssh .* sudo systemctl /.test(l)).at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/, first);
+    if (started) assert.match(L.filter((l) => /^ssh .* sudo (sh -c '[^']*)?systemctl /.test(l)).at(-1), OFFALL, first);
     assert.match(L.filter((l) => l.startsWith('ssh ')).at(-1), / sudo nft -f \/etc\/claude-vm\/guest-wall\.nft$/, first);
     assert.ok(!L.some((l) => /virsh .*destroy/.test(l)), first);
   }
@@ -1701,7 +1709,7 @@ test('claude-vm apply-loadtest: a result from the last day into the conf (the ol
   const env = read(join(guestTar(), 'setup.env'));
   assert.match(env, /^QRUN_SLOTS=3$/m);
   assert.match(env, /^RC_CAPACITY=4$/m);
-  assert.match(sshLog().at(-1), / sudo systemctl disable --now --quiet claude-rc@selfhost-blueprint\.service .*claude-tmux@saku\.service$/);
+  assert.match(sshLog().at(-1), OFFALL);
   // the same values again: the conf and its .prev untouched, the install still run; the VM unchanged, the units run on
   fs.rmSync(`${conf}.prev`);
   w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');

@@ -18,6 +18,13 @@ NVM_TAG=v0.41.0 NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
 # GitHub's ssh host key (https://api.github.com/meta, checked 2026-12-03): no first-use trust.
 GH_HOSTKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 SHA=""
+# G52 fix 1 item 8: a unit is disabled by removing its links here, never by `systemctl disable` (pid 1 would write
+# in /etc/systemd/system, which the guard takes as the VM's own act; this script's rm is vmadmin's).
+unlink_units() {
+  local u x
+  for u in "$@"; do for x in "$R"/etc/systemd/system/*.wants/"$u"; do [ ! -e "$x" ] && [ ! -L "$x" ] || rm -f "$x" || return 1; done; done
+  systemctl daemon-reload
+}
 if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
   [ "$(id -u)" = 0 ] || fail "run as root"
   # The session units first (fix 3 item 6): a session running on would find the package's git with no wrapper.
@@ -28,7 +35,7 @@ if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
     [ -e "$x" ] || [ -L "$x" ] || continue
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
-  [ "${#units[@]}" = 0 ] || systemctl disable --quiet "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
+  [ "${#units[@]}" = 0 ] || unlink_units "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
   systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the git wrapper stays"
   rm -f "$STAMP"
   for p in "$R/usr/bin/git" "$R/usr/local/bin/git" "$OPT/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
@@ -74,7 +81,7 @@ if [ -n "$old" ] && [ "$old" != "$SHA" ]; then
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
   if [ "${#units[@]}" -gt 0 ]; then
-    systemctl disable --now --quiet "${units[@]}" || fail "could not stop and disable ${units[*]}: the old setup stays"
+    { unlink_units "${units[@]}" && systemctl stop --quiet "${units[@]}"; } || fail "could not stop and disable ${units[*]}: the old setup stays"
   fi
   rm -f "$STAMP"
   CHANGED=1
@@ -255,6 +262,8 @@ CHANGED=$((c0 | CHANGED))
 c0="$CHANGED"; CHANGED=0
 put "$GLIB/claude-guard-stream.py" "$R/usr/local/sbin/claude-guard-stream" 755
 put "$GLIB/claude-guard-stream.service" "$R/etc/systemd/system/claude-guard-stream.service" 644
+w="$R/etc/systemd/system/multi-user.target.wants/claude-guard-stream.service"  # its enable by link (G52 fix 1 item 8)
+[ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-guard-stream.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-guard-stream.service "$w"; }
 # auditd kept from the OOM killer, and the lockdown oneshot (holes 5 and 6): both from the next boot. The
 # lockdown's link is made here, not through pid 1 (whose write in the unit folder would trip the guard).
 put "$GLIB/claude-guard-auditd.conf" "$R/etc/systemd/system/auditd.service.d/claude-guard.conf" 644
@@ -263,7 +272,6 @@ w="$R/etc/systemd/system/multi-user.target.wants/claude-guard-lockdown.service"
 [ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-guard-lockdown.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-guard-lockdown.service "$w"; }
 if [ "$CHANGED" = 1 ]; then
   systemctl daemon-reload
-  systemctl enable --quiet claude-guard-stream.service || fail "could not enable claude-guard-stream"
   systemctl restart claude-guard-stream.service || fail "claude-guard-stream did not start"
 fi
 CHANGED=$((c0 | CHANGED))

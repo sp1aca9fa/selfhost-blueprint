@@ -71,6 +71,14 @@ wall_check() { vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"; 
 # The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
 units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }
 ALLUNITS="$(units claude-rc) $(units claude-tmux)"
+# G52 fix 1 item 8: a session unit is enabled or disabled by its link in multi-user.target.wants, made or removed
+# by vmadmin's own command; `systemctl enable` and `disable` have pid 1 write the link, which the guard takes as
+# the VM's own act. One root shell does it all: it lives on through the reload and the start or stop, so the guard
+# still finds vmadmin's session as the parent of the ln or rm, which is gone by then. Disabling removes the links
+# first: a stop that fails leaves no unit to start at the next boot.
+WANTS=/etc/systemd/system/multi-user.target.wants
+uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -c 'rm -f ${l[*]} && systemctl daemon-reload && systemctl stop --quiet $*'"; }
+uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*'"; }
 PASS="$STATE/claude-vm-verify.pass"
 # vmprint: one hash of what verify proved: the guest setup's stamp and both settings files in the VM.
 vmprint() {
@@ -238,7 +246,7 @@ case "$cmd" in
     # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
     (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 &
     GPID=$!
-    vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "cannot stop the session units in the VM: nothing verified"
+    vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
     WALL="$SRC/claude-vm-wall.sh"
@@ -250,7 +258,7 @@ case "$cmd" in
     MADE="" STARTED=0 GSTOP=0
     vclean() {
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
-      [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
+      [ "$STARTED" = 0 ] || vm "$(uoff $ALLUNITS)" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
       # Fix 1b item 9: a verify stopped between a wall's delete and its reload (Ctrl-C, a lost ssh) leaves no
       # wall down: the guest wall loaded again from its root file (idempotent), the host table checked and
       # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
@@ -388,7 +396,7 @@ case "$cmd" in
     if [ "${#FAILED[@]}" = 0 ]; then
       STARTED=1
       x=1
-      if vm "sudo systemctl enable --now --quiet $on" && all_active 24; then
+      if vm "$(uon $on)" && all_active 24; then
         sleep 30
         a="$(vm "systemctl is-active $on" 2>/dev/null)" || a=""
         r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | paste -sd' ' -)" || r=""
@@ -478,7 +486,7 @@ PY
       if [ "$x" = 0 ]; then if wall_check; then check "walls, after a guest reboot" 0; else check "walls, after a guest reboot" 1; fi; fi
     fi
     if [ "$STARTED" = 1 ]; then
-      if vm "sudo systemctl disable --now --quiet $ALLUNITS"; then STARTED=0 x=0; else x=1; fi
+      if vm "$(uoff $ALLUNITS)"; then STARTED=0 x=0; else x=1; fi
       check "units: stopped and disabled again" "$x" "systemctl in the VM failed"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
@@ -596,7 +604,7 @@ PY
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
     if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
-    vm "sudo systemctl disable --now --quiet $off && sudo systemctl enable --now --quiet $on" || fail "systemctl in the VM failed (above)"
+    vm "$(uoff $off) && $(uon $on)" || fail "systemctl in the VM failed (above)"
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
@@ -707,7 +715,7 @@ PY
       echo "qrun slots $qn, capacity $c: the guest setup did not change, its session units run on"
     else
       rm -f "$VMENABLED" "$PASS"
-      vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
+      vm "$(uoff $ALLUNITS)" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
       echo "qrun slots $qn, capacity $c: the guest setup changed, so its session units are stopped and disabled: run sudo claude-vm verify, then sudo claude-vm enable"
     fi ;;
   wifi-test)

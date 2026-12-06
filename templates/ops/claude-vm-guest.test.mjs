@@ -253,11 +253,20 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   assert.match(tm, /^ExecStart=\/usr\/bin\/tmux -S \/run\/claude-tmux\/%i\.sock new-session -d -s %i /m);
   assert.match(read(join(GUEST, 'claude-tmux.tmpfiles')), /^d \/run\/claude-tmux 0700 claude claude -$/m);
   // nothing in the guest enables a session unit: only `claude-vm enable`, after verify (G52's guard stream
-  // runs from setup on, the one unit guest-setup enables)
-  for (const s of ['guest-setup.sh', 'vm-setup-repos.sh', 'guest-common.sh']) {
-    const en = read(join(GUEST, s)).split('\n').filter((l) => /systemctl[^\n]*\benable\b/.test(l));
-    assert.deepEqual(en.filter((l) => !/ claude-guard-stream\.service /.test(l)), [], s);
+  // runs from setup on, the one unit guest-setup links). G52 fix 1 item 8: no script run in the VM enables or
+  // disables through systemctl (pid 1 would write the link, which trips the guard): guest-setup links and
+  // unlinks itself, and claude-vm's commands in the VM do the same from vmadmin's session
+  const SCTL = /\bsystemctl(\s+-\S+)*\s+(enable|disable)\b/;
+  const code = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l));
+  const scripts = fs.readdirSync(GUEST, { recursive: true }).filter((f) => /\.(sh|py)$/.test(f));
+  assert.ok(scripts.includes('guest-setup.sh') && scripts.length > 10, scripts.join(' '));
+  for (const s of scripts) {
+    const c = code(read(join(GUEST, s)));
+    assert.deepEqual(c.filter((l) => SCTL.test(l)), [], s);
+    assert.deepEqual(c.filter((l) => /\bln\b.*claude-(rc|tmux)@/.test(l)), [], s);
   }
+  const host = code(read(join(OPS, 'claude-vm', 'claude-vm.sh')));
+  assert.deepEqual(host.filter((l) => (/\bvm "/.test(l) || /^u(on|off)\(\)/.test(l)) && SCTL.test(l)), []);
   // the hook copy is tora-v2's guard as committed
   assert.match(read(join(GUEST, 'hooks/tora-v2/no-turso.py')), /DATABASE_AUTH_TOKEN/);
 });
@@ -308,8 +317,11 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   a = run('guest-setup.sh', ['--stamp', 'b'.repeat(64)]);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^guest-setup: the setup changed: its session units are stopped and disabled until claude-vm verify, then claude-vm enable$/m);
-  assert.equal(log().filter((l) => l.startsWith('systemctl ')).shift(),
-    'systemctl disable --now --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service');
+  // G52 fix 1 item 8: disabled by removing the link here, then stopped (no `systemctl disable`: pid 1's write trips)
+  const lk = (u) => fs.lstatSync(r(`etc/systemd/system/multi-user.target.wants/${u}`), { throwIfNoEntry: false });
+  assert.ok(!lk('claude-rc@saku.service'));
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl ')).slice(0, 2), ['systemctl daemon-reload',
+    'systemctl stop --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service']);
   assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${'b'.repeat(64)}\n`);
   // fix 3 item 6: units that will not stop keep the wrapper in place
   w(f('stop-fail'));
@@ -321,12 +333,14 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   // undo: the session units stopped and disabled first (fix 3 item 6), then the wrapper copies (the package's
   // git cannot come back over them; /opt/claude-vm/bin/git too: it would run a git.distrib no longer there),
   // then the diversion
+  fs.symlinkSync('/etc/systemd/system/claude-rc@.service', r('etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'));
   fs.rmSync(f('log'));
   a = run('guest-setup.sh', ['--remove-git-wrapper']);
   assert.equal(a.code, 0, a.out);
   assert.match(tail(a.out), /^guest-setup: OK: the git wrapper and its diversion removed/);
   assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')) && !fs.existsSync(r('opt/claude-vm/bin/git')) && !fs.existsSync(ex));
-  assert.deepEqual(log().slice(0, 3), ['systemctl disable --quiet claude-rc@saku.service', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
+  assert.deepEqual(log().slice(0, 3), ['systemctl daemon-reload', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
+  assert.ok(!lk('claude-rc@saku.service'), 'its link removed');
   assert.deepEqual(log().filter((l) => l.startsWith('dpkg-divert')), ['dpkg-divert --truename /usr/bin/git', 'dpkg-divert --quiet --local --rename --remove /usr/bin/git']);
   assert.ok(!fs.existsSync(f('diverted')) && !fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   // a /usr/bin/git that is not the wrapper keeps the diversion
@@ -662,7 +676,9 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
   for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
   for (const l of [`sysctl -q -p ${r('etc/sysctl.d/60-claude-guard.conf')}`, 'augenrules --load', 'systemctl kill -s HUP auditd.service',
-    'systemctl enable --quiet claude-guard-stream.service', 'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
+    'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
+  // the stream enabled by its link, made here (G52 fix 1 item 8), before the reload
+  assert.equal(fs.readlinkSync(r('etc/systemd/system/multi-user.target.wants/claude-guard-stream.service')), '/etc/systemd/system/claude-guard-stream.service');
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
   // claude's home: rc and git files root's, ssh root's with the pinned GitHub key and one name per key
   for (const x of ['.bash_profile', '.bash_login', '.bash_logout', '.profile', '.bashrc', '.gitconfig']) {

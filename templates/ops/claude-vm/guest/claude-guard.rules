@@ -19,7 +19,8 @@
 -w /usr/local/lib/claude-vm -p wa -k g52-guard
 ## All of /etc/systemd/system (a folder watch takes everything below it): the session, wall and stream
 ## units, a unit or drop-in made for one session (claude-rc@<repo>.service.d) and auditd's own overrides.
-## Only setup writes there, under the box's maintenance mark; a package's enable is an alert.
+## Only vmadmin's own commands write there (setup, and claude-vm's links of the session units, made with ln):
+## a `systemctl enable` or `disable` has pid 1 write the link, which trips. A package upgrade's write is an alert.
 -w /etc/systemd/system -p wa -k g52-guard
 ## The stream itself, auditd's packaged unit, and a library forced into every process (Claude Code too).
 ## A change on disk and a clean reboot otherwise pass; the box also holds the wall and rule count across restarts.

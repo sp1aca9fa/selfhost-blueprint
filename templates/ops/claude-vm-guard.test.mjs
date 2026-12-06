@@ -375,6 +375,22 @@ test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Cla
     ev(5, 5, ['g52-run', 'g52-bin'], as('/usr/bin/curl', 1001), { ...adm, paths: ['/home/claude/.local/bin/claude'] })]), [['arm']]);
 });
 
+// fix 1 item 8: a unit's link in /etc/systemd/system written by pid 1 (`systemctl enable` or `disable`) is the VM's
+// own act, maintenance or not; claude-vm's root shell in vmadmin's session makes it with ln, gone by the time its
+// chain is read, its shell still there
+test('G52 guard: a unit link written by pid 1 trips, maintenance or not; vmadmin\'s ln from its root shell does not', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const wants = { paths: ['/etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'] };
+  for (const m of [{}, { maint: true }]) {
+    const a = judge([beat(1, 1, m), ev(2, 2, ['g52-guard'], [SYSD], { ...wants, uid: '0', auser: 'vmadmin' })]);
+    assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => [x[1].startsWith('a guard file written by /usr/lib/systemd/systemd'), x[2]]), [[true, true]], JSON.stringify(m));
+  }
+  const sh = { pid: 8, ppid: 7, exe: '/usr/bin/dash', uid: 0, unit: S };
+  const sudo = { pid: 7, ppid: 6, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-guard'], [{ pid: 9, gone: true }, sh, sudo, SYSD], { ...wants, auser: 'vmadmin', exe: '/usr/bin/ln', pid: 9, ppid: 8, uid: '0' }),
+    ev(3, 3, ['g52-guard'], [{ pid: 10, ppid: 8, exe: '/usr/bin/rm', uid: 0, unit: S }, sh, sudo, SYSD], { ...wants, auser: 'vmadmin' })]), [['arm']]);
+});
+
 test('G52 guard: silence trips once the stream has run, except while the VM starts, reboots after a bye, is off, or under maintenance', () => {
   const tick = (now, o = {}) => ({ t: 'tick', now, state: 'running', started: 0, drops: 0, armed: true, ...o });
   assert.deepEqual(trips(judge([tick(1000), beat(1001, 1), tick(1010), tick(1016)])), []);
