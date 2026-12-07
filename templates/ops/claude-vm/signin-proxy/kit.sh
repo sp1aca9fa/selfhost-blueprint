@@ -22,7 +22,8 @@ die() { echo "$NAME: FAIL: $*"; exit 1; }
 say() { echo "$*"; [ ! -d "$W" ] || echo "$*" >>"$W/kit-out.txt"; }
 last() { grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -1 | tr -d '\t\r' | cut -c1-200; }
 nlog() { if [ -f "$LOG" ]; then wc -l <"$LOG"; else echo 0; fi; }
-lock() { mkdir -p "$(dirname "$LOCK")"; exec 9>"$LOCK"; flock -n 9 || { echo "$NAME: another kit run or cleanup is live; nothing done"; exit 1; }; }
+# Read-only (adversarial r2 fix 2): a child that inherits fd 9 cannot write the lock file.
+lock() { mkdir -p "$(dirname "$LOCK")"; : >>"$LOCK"; exec 9<"$LOCK"; flock -n 9 || { echo "$NAME: another kit run or cleanup is live; nothing done"; exit 1; }; }
 owner() {
   OWNER="${SUDO_USER:-}"
   [[ "$OWNER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$OWNER" != root ] || return 1
@@ -31,7 +32,8 @@ owner() {
 # The real side: the root-owned copy of Claude Code, its own HOME, nothing inherited, no proxy (it talks to Anthropic).
 real() { env -i HOME="$RH" PATH="$SYSPATH" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 "$@"; }
 # As sp-fake without the proxy: only for the installer, before the nft table exists.
-asf() { runuser -u "$FU" -- env -i HOME="$FH" PATH="$SYSPATH" LANG=C.UTF-8 TMPDIR="$FH/tmp" "$@"; }
+# Every sp-fake process starts without root's fds 7-9 (the FIFO, the RC FIFO, the lock: adversarial r2 fix 2).
+asf() { runuser -u "$FU" -- env -i HOME="$FH" PATH="$SYSPATH" LANG=C.UTF-8 TMPDIR="$FH/tmp" "$@" 7>&- 8>&- 9>&-; }
 # The fake side's whole environment (finding 6, K6): both cases of each proxy variable, no ALL_PROXY, the kit CA,
 # the fake setup-token in the token cases only, and the VM units' three switches.
 fenv() {
@@ -43,6 +45,11 @@ fenv() {
 # Root never writes through a path in $FH or the owner's home that its user could have replaced (review fix 4): install
 # -o (lchown, a new file) for files it hands over, runuser for edits in place.
 handover() { install -o "$1" -g "$(id -gn "$1")" -m "$2" "$3" "$4"; }
+# Into a directory sp-fake owns (it could be a symlink by then): sp-fake writes, root opens only the source
+# (adversarial r2 fix 1).
+fwrite() { runuser -u "$FU" -- bash -c 'umask 077; rm -f "$1"; cat >"$1"' _ "$1" <"$2" 7>&- 8>&- 9>&-; }
+# A pid from proxy.pid is ours only while its command line is the kit's serve (r2 fix 4: after a reboot it is any process).
+ourproxy() { [ -n "$1" ] && tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null | grep -qF "proxy.py serve --state-dir $REAL "; }
 start_proxy() {
   # The subshell undoes cleanup's ignored INT, TERM and HUP, so the kill below still stops it.
   (trap - INT TERM HUP; exec "${PY[@]}" serve --state-dir "$REAL" --ca-dir "$CA" --log "$LOG" --fake-lifetime 600) >"$W/proxy.out" 2>&1 9>&- &
@@ -72,7 +79,7 @@ def walk(o):
         elif isinstance(k, str) and "expir" in k.lower() and type(v) in (int, float): o[k] = int((time.time() - 60) * (1000 if v > 1e11 else 1)); n.append(k)
 walk(j)
 with open(p, "r+") as f: f.seek(0); f.write(json.dumps(j)); f.truncate()
-sys.exit(0 if n else 1)' "$1"
+sys.exit(0 if n else 1)' "$1" 7>&- 8>&- 9>&-
 }
 # Remote Control's questions as measured in the session (2.1.337), each answered once: trust the work dir, enable it,
 # and the spawn mode (Enter: the default, same-dir; --spawn should skip it). Claude's call, in place of the owner's y.
@@ -85,7 +92,8 @@ answer() {
 screen() { sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$W/rc.typescript" 2>/dev/null | tr '\r' '\n'; }
 # The owner's message in a transcript written since Remote Control started, and an assistant reply after it (F15).
 served() {
-  find "$FH/.claude/projects" -name '*.jsonl' -newer "$W/rc.start" -exec awk -v p="$PROMPT" \
+  # -type f and a time limit: a FIFO or a device sp-fake names *.jsonl never hangs root's awk (adversarial r2 fix 5).
+  timeout 20 find "$FH/.claude/projects" -type f -name '*.jsonl' -newer "$W/rc.start" -exec awk -v p="$PROMPT" \
     'index($0, p) && /"type":"user"/ { u = 1 } u && /"type":"assistant"/ && tolower($0) ~ /pong/ { f = 1 } END { exit !f }' {} \; -print 2>/dev/null | grep . >/dev/null
 }
 
@@ -114,7 +122,7 @@ run() {
   [[ "$FUID" =~ ^[1-9][0-9]*$ ]] && [ "$FUID" != "$OUID" ] || die "$FU has uid $FUID"
   # Cleanup deletes every file of this uid: refuse a uid that already owns files (review fix 5). fake.uid, which
   # cleanup's deletion needs, is written only after this check.
-  t="$(find "${MOUNTS[@]}" -xdev -path "$FH" -prune -o -uid "$FUID" -print -quit 2>/dev/null)"
+  t="$(find "${MOUNTS[@]}" -xdev -ignore_readdir_race -path "$FH" -prune -o -uid "$FUID" -print -quit 2>/dev/null || true)"    # only the path decides (r2 fix 5)
   [ -z "$t" ] || die "uid $FUID of the new user $FU already owns files ($t); nothing of them is touched"
   echo "$FUID" >"$K/fake.uid"
   mkdir -p "$FH/tmp" "$FH/work" "$FH/.claude"
@@ -123,6 +131,9 @@ run() {
   install -o root -m 644 "$CA/ca.pem" "$FH/kit-ca.pem" # before any $FU process runs
   asf curl -fsSL --proto '=https' -o "$FH/.claude-install.sh" https://claude.ai/install.sh || die "cannot download the Claude Code installer"
   asf bash "$FH/.claude-install.sh" >"$W/install.out" 2>&1 || die "the Claude Code installer failed: $(last "$W/install.out")"
+  # Nothing the installer left running can swap the binary the real side copies next (adversarial r2 fix 2, A6).
+  # The real side trusts what the installer wrote: the plan's chosen trust (plan section 6).
+  pkill -KILL -U "$FUID" || true
   t="$(readlink -f "$FH/.local/bin/claude")" && [ -x "$t" ] || die "no claude in $FH/.local/bin after the installer"
   install -m 755 "$t" "$K/bin/claude"
   VER="$(real "$K/bin/claude" --version 2>/dev/null | head -1)"
@@ -151,12 +162,12 @@ run() {
   say "token/intercept: claude -p, then one process answering at 0, 30 and 60 minutes (unattended)"
   fenv token
   s="$(nlog)"
-  if timeout 300 "${FENV[@]}" claude -p "$PROMPT" >"$W/token-p.out" 2>&1 && grep -qi pong "$W/token-p.out"; then rec token-p "$s" PASS pong
+  if timeout 300 "${FENV[@]}" claude -p "$PROMPT" >"$W/token-p.out" 2>&1 7>&- 8>&- 9>&- && grep -qi pong "$W/token-p.out"; then rec token-p "$s" PASS pong
   else rec token-p "$s" FAIL "claude: $(last "$W/token-p.out")"; fi
   mkfifo -m 600 "$W/in.fifo" # in root's work dir, opened by root only (review fix 3)
   exec 7<>"$W/in.fifo"
   s="$(nlog)"
-  "${FENV[@]}" claude -p --input-format stream-json --output-format stream-json --verbose <"$W/in.fifo" >"$W/token-1h.out" 2>&1 7>&- 9>&- &
+  "${FENV[@]}" claude -p --input-format stream-json --output-format stream-json --verbose <"$W/in.fifo" >"$W/token-1h.out" 2>&1 7>&- 8>&- 9>&- &
   pid=$! ok=PASS why="replies at 0, 30, 60 min, one process"
   for i in 1 2 3; do
     [ "$i" = 1 ] || sleep 1800
@@ -170,13 +181,13 @@ run() {
   rec token-1h "$s" "$ok" "$why"
   exec 7>&-
   sleep 5 && kill "$pid" 2>/dev/null || true
-  handover "$FU" 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json"
+  fwrite "$FH/.claude/.credentials.json" "$W/fake-creds.json"
   fenv login
   say "login/intercept: Remote Control as $FU (the kit answers its trust and enable questions)"
   mkfifo -m 600 "$W/rc.fifo" && exec 8<>"$W/rc.fifo" && : >"$W/rc.start"
   printf -v t '%q ' "${FENV[@]}" claude remote-control --name sp-kit-test --spawn same-dir
   s="$(nlog)"
-  script -qfec "$t" "$W/rc.typescript" <"$W/rc.fifo" >/dev/null 2>&1 7>&- 9>&- &
+  script -qfec "$t" "$W/rc.typescript" <"$W/rc.fifo" >/dev/null 2>&1 7>&- 8>&- 9>&- &
   RCPID=$!
   local asked=""
   say "3/3 on the phone: Claude app, Code, the session sp-kit-test; send: $PROMPT   (waiting up to 20 minutes)"
@@ -188,7 +199,7 @@ run() {
     [ "$i" = 1 ] || sleep 600
     expire "$FH/.claude/.credentials.json" || { rec "login-p$i" "$(nlog)" FAIL "no expiry field in the fake login"; continue; }
     s="$(nlog)"
-    if timeout 300 "${FENV[@]}" claude -p "$PROMPT" >"$W/login-p$i.out" 2>&1 && grep -qi pong "$W/login-p$i.out"; then rec "login-p$i" "$s" PASS pong
+    if timeout 300 "${FENV[@]}" claude -p "$PROMPT" >"$W/login-p$i.out" 2>&1 7>&- 8>&- 9>&- && grep -qi pong "$W/login-p$i.out"; then rec "login-p$i" "$s" PASS pong
     else rec "login-p$i" "$s" FAIL "claude: $(last "$W/login-p$i.out")"; fi
   done
   { nft list chain $TBL out 2>/dev/null | grep -o 'packets [0-9]*' || echo "packets unknown"
@@ -196,6 +207,9 @@ run() {
   say "leak scan: files of $FU on ${MOUNTS[*]}, its processes, the kit's files (a few minutes)"
   local args=(scan --state-dir "$REAL" --uid "$FUID" --secret-file "$CA/ca.key" --secret-file "$CA/leaf.key" --root "$FH")
   : >"$W/scan.txt"
+  # Stopped, sp-fake's processes cannot swap a file between the scan's check and its read (adversarial r2 fix 5);
+  # their /proc entries stay readable for --procs, and cleanup kills them.
+  pkill -STOP -U "$FUID" || true
   if pgrep -u "$FUID" >/dev/null; then args+=(--procs); else echo "procs: none alive" >"$W/scan.txt"; fi
   for m in "${MOUNTS[@]}"; do [ ! -d "$m" ] || args+=(--root "$m"); done
   while IFS= read -r m; do args+=(--extra "$m"); done < <(find "$W" -maxdepth 1 -type f)
@@ -214,12 +228,15 @@ cleanup_body() {
   owner || true
   [ ! -f "$K/proxy.py" ] || PY=(python3 -I -B "$K/proxy.py")
   fuid="$(cat "$K/fake.uid" 2>/dev/null)"
+  # r2 fix 8: an earlier cleanup removed $K (and fake.uid) but not the user. With $K still there and no fake.uid, the
+  # run refused the uid (it owned files before): never act on it.
+  [ -n "$fuid" ] || [ -d "$K" ] || fuid="$(id -u "$FU" 2>/dev/null)"
   [[ "$fuid" =~ ^[1-9][0-9]*$ ]] && [ "$fuid" != "${OUID:-}" ] || fuid=""
   # Act on the uid only while it is still sp-fake's or free (review fix 5): a later package may have taken it.
   n="$([ -z "$fuid" ] || getent passwd "$fuid" | cut -d: -f1)"
   if [ -n "$n" ] && [ "$n" != "$FU" ]; then note="uid $fuid now belongs to $n: not touched; "; echo "$note"; fuid=""; fi
   # A proxy left by an interrupted run (no PORT here): stopped before a new one starts for the logout.
-  if [ -z "$PORT" ] && [ -f "$K/proxy.pid" ]; then s="$(cat "$K/proxy.pid")"; ! kill -0 "$s" 2>/dev/null || { kill "$s"; for f in $(seq 50); do kill -0 "$s" 2>/dev/null || break; sleep 0.1; done; }; fi
+  if [ -z "$PORT" ] && [ -f "$K/proxy.pid" ]; then s="$(cat "$K/proxy.pid")"; ! ourproxy "$s" || { kill "$s"; for f in $(seq 50); do kill -0 "$s" 2>/dev/null || break; sleep 0.1; done; }; fi
   [ -z "$RCPID" ] || kill "$RCPID" 2>/dev/null
   [ -z "$fuid" ] || pkill -KILL -U "$fuid"
   # The test grant: revoked by the fake side's logout through the proxy, which swaps in the current real refresh
@@ -227,11 +244,20 @@ cleanup_body() {
   if [ -f "$REAL/state.json" ] && [ -f "$W/fake-creds.json" ] && [ -x "$FH/.local/bin/claude" ] && id -u "$FU" >/dev/null 2>&1; then
     [ -n "$PORT" ] && kill -0 "$(cat "$K/proxy.pid")" 2>/dev/null || start_proxy "$fuid"
     if [ -n "$PORT" ]; then
-      [ -f "$FH/.claude/.credentials.json" ] || handover "$FU" 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json"
+      runuser -u "$FU" -- test -f "$FH/.claude/.credentials.json" || fwrite "$FH/.claude/.credentials.json" "$W/fake-creds.json"
       s="$(nlog)"
       fenv login
-      (cd "$FH" && timeout -k 10 120 "${FENV[@]}" claude auth logout >"$W/logout.out" 2>&1 9>&-) || lo="logout exit $?: $(last "$W/logout.out"); "
-      rv="$(tail -n +"$((s + 1))" "$LOG" | grep '"host": "platform.claude.com"' | grep revoke | grep -oE '"status": [0-9]+' | tail -1 | grep -oE '[0-9]+$')"
+      (cd "$FH" && timeout -k 10 120 "${FENV[@]}" claude auth logout >"$W/logout.out" 2>&1 7>&- 8>&- 9>&-) || lo="logout exit $?: $(last "$W/logout.out"); "
+      # Only the swapped revoke POST itself, read from the JSON (adversarial r2 fix 3): never a token-path event
+      # or a path that merely holds "revoke".
+      rv="$(tail -n +"$((s + 1))" "$LOG" | python3 -I -c 'import json, sys
+st = ""
+for l in sys.stdin:
+    try: x = json.loads(l)
+    except ValueError: continue
+    if (isinstance(x, dict) and x.get("host") == "platform.claude.com" and x.get("method") == "POST" and x.get("path") == "/v1/oauth/token/revoke"
+            and x.get("swapped") == ["body"] and not x.get("local") and isinstance(x.get("status"), int)): st = str(x["status"])
+print(st)')"
     else lo="logout not run: the proxy did not start; "; fi
     # Only a 2xx revoke ends the test grant (review fix 11).
     rv="revoke via fake-side logout: $lo$([ -n "$rv" ] && echo "upstream $rv" || echo "no revoke request seen"); "
@@ -239,8 +265,8 @@ cleanup_body() {
   elif [ -e "$K" ]; then rv="no revoke (no test sign-in in the proxy's state; it ends at its own end date); "
   fi
   # Its last write done; KILL after 10 s.
-  [ ! -f "$K/proxy.pid" ] || { s="$(cat "$K/proxy.pid")"; kill "$s" && for f in $(seq 100); do kill -0 "$s" || break; sleep 0.1; done
-    ! kill -0 "$s" || kill -KILL "$s"; wait "$s"; } 2>/dev/null
+  [ ! -f "$K/proxy.pid" ] || { s="$(cat "$K/proxy.pid")"; ourproxy "$s" && kill "$s" && for f in $(seq 100); do kill -0 "$s" || break; sleep 0.1; done
+    ! ourproxy "$s" || kill -KILL "$s"; wait "$s"; } 2>/dev/null
   [ -z "$fuid" ] || pkill -KILL -U "$fuid"
   [ -z "$fuid" ] || for m in "${MOUNTS[@]}"; do [ ! -d "$m" ] || find "$m" -xdev -user "$fuid" -delete 2>/dev/null; done
   ! id -u "$FU" >/dev/null 2>&1 || userdel -r "$FU" 2>/dev/null
@@ -314,7 +340,8 @@ ref = 'PASS 2 forwarded by the kit\'s -p runs (rotated, stored, 2xx after each)'
 sc = rd('scan.txt').strip().splitlines()
 leak = ('PASS ' if sc and sc[-1].startswith('scan: OK') else 'FAIL ') + ('; '.join(sc[-6:]) if sc else 'no scan output')
 ns = collections.Counter(x['host'] for x in L if x.get('not_scanned'))
-bad = collections.Counter(e for x in L for e in ev(x) if e.startswith(('foreign', 'REAL ', 'real-in-reply not', 'real-in-reply-head', 'fake-unknown')))
+bad = collections.Counter(e for x in L for e in ev(x) if e.startswith(('foreign', 'REAL ', 'real-in-reply not', 'real-in-reply-head', 'fake-unknown', 'log-cap',
+    'fake-in-body', 'fake-refresh-in-auth', 'bad-request-shape', 'host-mismatch')))    # adversarial r2 fix 4: the proxy's own refusals
 print(f'signin-proxy-kit: claude {meta.get("version", "unknown")}, upstream {"stub, REHEARSAL" if reh else "real"}, fakes plain')
 print(f'token/intercept  -p:  {r["tp"]}\ntoken/intercept  1h:  {r["th"]}\nlogin/intercept  rc:  {r["rc"]}')
 print(f'login/intercept  refresh: {ref}; Remote Control\'s own: {own}\nleak scan:            {leak}')

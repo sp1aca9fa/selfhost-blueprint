@@ -584,6 +584,65 @@ test('R25 replies: Accept-Encoding br reaches the stub as gzip, deflate; a real 
   });
 });
 
+test('R26 a refresh with no definite outcome (empty 2xx, 504) keeps the inflight mark: the next refresh is a local 400, never resent (r2 fix 3)', async () => {
+  for (const [mode, code] of [['empty', 200], ['gateway', 504]]) {
+    await inWorld(PROXY, ['--replay-s', '0'], async (w) => {
+      w.stub.st.mode = mode;
+      assert.equal((await refresh(w, w.fake.refresh)).status, code, mode);
+      assert.ok(await until(() => w.events().includes('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')), mode);
+      const again = await refresh(w, w.fake.refresh);
+      assert.equal(again.status, 400, mode);
+      assert.equal(w.stub.st.refreshes, 1, `${mode}: the possibly spent real refresh token is never sent again`);
+    });
+  }
+});
+
+test('R27 the piece scan skips the known prefix: a reply holding the prefix plus 3 real characters passes; 16 of the random part give 502 (r2 fix 2)', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const guess = w.real.access.slice(0, 16);
+    const ok = await messages(w, w.fake.access, { model: guess, messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(ok.status, 200, 'no 502 oracle on prefix guesses');
+    const hit = await messages(w, w.fake.access, { model: core(w.real.access).slice(0, 16), messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(hit.status, 502);
+  });
+});
+
+test('R28 log cap: past it one log-cap line, then nothing; the kit verdict counts log-cap as bad (r2 fix 7)', async () => {
+  await inWorld(PROXY, ['--log-cap', '2000'], async (w) => {
+    for (let i = 0; i < 12; i += 1) assert.equal((await messages(w, w.fake.access)).status, 200);
+    await until(() => w.events().includes('log-cap'));
+    const log = fs.readFileSync(w.log, 'utf8');
+    assert.ok(log.length < 2600, `capped: ${log.length}`);
+    assert.equal(log.trim().split('\n').at(-1), '{"events": ["log-cap"]}');
+  });
+  assert.match(fs.readFileSync(join(dirname(PROXY), 'kit.sh'), 'utf8'), /'fake-unknown', 'log-cap',/);
+});
+
+test('R29 leaf cap: past --leaf-max a suffix name outside the swap list gets no leaf (tunnelled, logged unswapped)', async () => {
+  await inWorld(PROXY, ['--leaf-max', '0'], async (w) => {
+    await connect(w, 'docs.anthropic.com').catch(() => null);
+    assert.ok(await until(() => w.events().some((e) => e.startsWith('unswapped docs.anthropic.com'))), w.events().join('|'));
+    assert.equal(fs.readdirSync(KIT).some((n) => n.includes('docs.anthropic.com')), false, 'no leaf written');
+  });
+});
+
+test('R30 scan: --extra alone passes on its bytes (the kit\'s own checks); a directory removed mid-walk is no failure (r2 fix 1, fix 6d)', () => {
+  const w = initState();
+  const x = join(w.d, 'meta.json'); fs.writeFileSync(x, '{"a": 1}');
+  const p = py(['scan', '--state-dir', w.state, '--uid', '0', '--extra', x]);
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(p.stdout, /^scan: OK files=0 extras=1 /);
+  const root = join(w.d, 'walk'); fs.mkdirSync(join(root, 'a/b'), { recursive: true }); fs.writeFileSync(join(root, 'f'), 'x');
+  const src = fs.readFileSync(PROXY, 'utf8');
+  const anchor = "            dirs[:] = [x for x in dirs if same_fs(os.path.join(dp, x))]";
+  assert.equal(src.split(anchor).length, 2);
+  const f = join(w.d, 'proxy-race.py');
+  fs.writeFileSync(f, src.replace(anchor, `            if dp == ${JSON.stringify(root)}: __import__('shutil').rmtree(os.path.join(dp, 'a'))\n${anchor}`));
+  const r = py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root], f);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout + r.stderr, /UNREADABLE|Traceback/);
+});
+
 // ---- mutations: each on a copy of proxy.py; its anchor must occur exactly once, and its check must fail ----
 
 const MUTATIONS = [

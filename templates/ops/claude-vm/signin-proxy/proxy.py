@@ -17,7 +17,7 @@ Usage:
   proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P]
   proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
-      --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N
+      --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
   proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
@@ -162,7 +162,8 @@ class State:
     def holds_real(s, b, pieces=False):
         for v in s.allreals:
             if v.encode() in b: return True
-            if pieces and any(v[i:i + 16].encode() in b for i in range(len(v) - 15)): return True
+            c = core(v)    # r2 fix 2: windows over the random part only; a known prefix would make each 502 a 3-character oracle
+            if pieces and any(c[i:i + 16].encode() in b for i in range(len(c) - 15)): return True
         return False
 
     def mask(s, text):
@@ -388,10 +389,11 @@ def one(t, rf, host, head):
         elif has_body:
             if S.has_fake(dec.buf.decode('latin-1')): ev.append(f'fake-elsewhere {host}{rec["path"]} body')
             if S.holds_real(bytes(dec.buf)): ev.append('REAL VALUE FROM CLIENT')
-        return response(t, rf, u, method, rec, qclose, inference(target) or not swap)
+        return response(t, rf, u, method, rec, qclose, inference(target) or not swap, swap)
 
-def response(t, rf, u, method, rec, qclose, infer):
-    """infer: no value in the reply is recorded as upstream-issued (an inference path, or a host outside SWAP_HOSTS)."""
+def response(t, rf, u, method, rec, qclose, infer, cookies=True):
+    """infer: no body value is recorded as upstream-issued (an inference path, or a host outside SWAP_HOSTS).
+    cookies: Set-Cookie values are recorded (False only outside SWAP_HOSTS; the model cannot write reply headers, r2 fix 6)."""
     urf = u.makefile('rb')
     while True:
         head = read_head(urf)
@@ -400,7 +402,7 @@ def response(t, rf, u, method, rec, qclose, infer):
         line, rh = parse(head); status = rec['status'] = int(line.split(' ')[1])
         if not (100 <= status < 200 and status != 101): break
         t.sendall(head)
-    for h in rh if not infer else ():
+    for h in rh if cookies else ():
         if h[0].lower() == 'set-cookie':
             name, _, val = h[1].split(';')[0].partition('=')
             S.record(val.strip()); rec.setdefault('keys', []).append('set-cookie ' + S.mask(name.strip())[:40])
@@ -477,7 +479,9 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
         h2 = without(hdrs, 'content-length', 'transfer-encoding', 'accept-encoding') + [['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None]]
         rec['swapped'] = ['body']
         status, out = refresh(host, line, h2, body, rec)
-        if status != 502 and S.st.get('inflight'):    # an outcome without a rotation (a revoke, an error reply)
+        done = status in (400, 401) or (path == BODY_PATHS[1] and 200 <= status < 300)    # r2 fix 3: rotate() clears it on a stored refresh
+        if not done and status != 502 and S.st.get('inflight'): rec['events'].append('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')
+        if done and S.st.get('inflight'):    # a definite outcome without a rotation; any other reply keeps the mark
             try: S.mark(None)
             except OSError: status, out = 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'; rec['events'].append('REAL STATE NOT SAVED')
         S.replay[key] = (time.time(), out, status)
@@ -526,9 +530,9 @@ def check_perms(d, uid):
             fail(1, f'refused: {p} must be owned by uid {uid}, mode {"0700" if p == d else "0600"} or stricter')
 
 def serve(a):
-    global A, S, LOGFD, UPCTX, REPLAY_S
+    global A, S, LOGFD, UPCTX, REPLAY_S, LOG_CAP, LEAF_MAX
     A = a
-    if (a.upstream_map or a.replay_s is not None or a.upstream_ca or a.offline or a.expect_uid is not None or a.crash_after_state_write
+    if (a.upstream_map or a.replay_s is not None or a.log_cap is not None or a.leaf_max is not None or a.upstream_ca or a.offline or a.expect_uid is not None or a.crash_after_state_write
             or (a.fake_lifetime is not None and a.fake_lifetime < 60)) and not a.rehearsal:
         fail(2, 'refused: test-only options need --rehearsal')
     if a.rehearsal and (EUID == 0 or os.path.realpath(a.state_dir).startswith('/var/lib/')):
@@ -536,6 +540,8 @@ def serve(a):
     check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
     S = State(a.state_dir)
     if a.replay_s is not None: REPLAY_S = a.replay_s
+    if a.log_cap is not None: LOG_CAP = a.log_cap
+    if a.leaf_max is not None: LEAF_MAX = a.leaf_max
     for m in a.upstream_map or []:
         h, _, addr = m.partition('='); ip, _, port = addr.rpartition(':'); MAP[h.lower()] = (ip, int(port))
     UPCTX = ssl.create_default_context(cafile=a.upstream_ca); UPCTX.set_alpn_protocols(['http/1.1'])
@@ -603,6 +609,7 @@ def scan(a):
         except OSError: bad.append(label); return
         if found: out.append(f'HIT {label} {",".join(sorted(found))}')
 
+    seen = set()    # r2 fix 10: $FH under / is walked once
     for root in a.root or []:
         dev = os.lstat(root).st_dev
         def same_fs(x):
@@ -614,7 +621,8 @@ def scan(a):
                 p = os.path.join(dp, name)
                 try: s = os.lstat(p)
                 except OSError: continue
-                if stat.S_ISREG(s.st_mode) and s.st_uid == a.uid: tot['files'] += 1; scan_file(p, p)
+                if stat.S_ISREG(s.st_mode) and s.st_uid == a.uid and (s.st_dev, s.st_ino) not in seen:
+                    seen.add((s.st_dev, s.st_ino)); tot['files'] += 1; scan_file(p, p)
     for p in a.extra or []: tot['extras'] += 1; scan_file(p, p)    # never counted as scanned (review fix 6)
     pids = a.pid or ([int(x) for x in os.listdir('/proc') if x.isdigit()] if a.procs else [])
     for pid in pids:
@@ -625,7 +633,7 @@ def scan(a):
         for part in ('environ', 'cmdline'): scan_file(f'/proc/{pid}/{part}', f'pid {pid} {part}')
     for line in out + [f'UNREADABLE {b}' for b in bad]: print(line)
     why = ('real value found' if out else 'unreadable' if bad else
-           'nothing scanned' if not tot['files'] or not tot['bytes'] or ((a.procs or a.pid) and not tot['procs']) else '')
+           'nothing scanned' if (a.root and not tot['files']) or not tot['bytes'] or ((a.procs or a.pid) and not tot['procs']) else '')
     print(f'scan: {"FAIL " + why if why else "OK"} files={tot["files"]}' + (f' extras={tot["extras"]}' if a.extra else '') + f' bytes={tot["bytes"]} procs={tot["procs"]} hits={len(out)}')
     sys.exit(1 if why else 0)
 
@@ -641,7 +649,7 @@ def main():
     for o in ('--state-dir', '--ca-dir', '--log'): p.add_argument(o, required=True)
     p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int)
     p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca'); p.add_argument('--expect-uid', type=int)
-    p.add_argument('--replay-s', type=int)
+    p.add_argument('--replay-s', type=int); p.add_argument('--log-cap', type=int); p.add_argument('--leaf-max', type=int)
     for o in ('--rehearsal', '--offline', '--crash-after-state-write'): p.add_argument(o, action='store_true')
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)

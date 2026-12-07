@@ -8,7 +8,7 @@
 //   GET  /v1/sessions/new     issues a session credential in a JSON reply (Remote Control's kind, D22)
 //   GET  /v1/sessions/poll    needs that session credential as Authorization
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
-//                             st.mode 'reject' | 'nonjson' | 'brotli' changes the reply; st.delay holds it back
+//                             st.mode 'reject' | 'nonjson' | 'brotli' | 'empty' | 'gateway' (both after a rotation) changes the reply; st.delay holds it back
 //   POST /v1/oauth/revoke     platform (also /v1/oauth/token/revoke): records the token it was given, replies {}
 //   a WebSocket upgrade       needs a valid real access token; then echoes every byte
 // Every request is recorded in st.seen ({ host, method, path, headers, body }).
@@ -104,6 +104,8 @@ export async function startStub({ caDir, real }) {
         const reply = { token_type: 'Bearer', access_token: access, refresh_token: refresh, expires_in: 28800, scope: 'user:inference' };
         if (st.mode === 'nonjson') return send(res, 200, `access_token=${access}&refresh_token=${refresh}`, { 'content-type': 'text/plain' });
         if (st.mode === 'brotli') return send(res, 200, zlib.brotliCompressSync(JSON.stringify(reply)), { 'content-encoding': 'br' });
+        if (st.mode === 'empty') return send(res, 200, '');
+        if (st.mode === 'gateway') return send(res, 504, 'gateway timeout', { 'content-type': 'text/plain' });
         return send(res, 200, reply);
       }
     }

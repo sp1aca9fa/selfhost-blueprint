@@ -64,6 +64,7 @@ case "\${a[*]}" in *-delete*) echo "find \${a[*]}" >>${F}/log ;; esac; exec ${re
 // The fake Claude Code: logs as proxy.py would for each kind of call; $F/no-log: as if it ignored the proxy.
 const claude = () => sh(`F=${F}; LOG=${K}/work/log.jsonl; { printf claude; printf ' %s' "$@"; echo; } >>$F/log
 env >"$F/env.$$"
+for f in /proc/$$/fd/*; do echo "\${f##*/} \$(readlink $f)"; done >"$F/fds.$$"; echo "args \$*" >>"$F/fds.$$"; [ ! -f $F/fd9 ] || echo WRITTEN >&9 2>/dev/null || true
 lg() { [ -f $F/no-log ] || echo "$1" >>$LOG; }
 case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
@@ -71,7 +72,10 @@ case "$*" in
     printf '{"claudeAiOauth": {"accessToken": "${REALS[0]}", "refreshToken": "${REALS[1]}", "expiresAt": 1}}' >~/.claude/.credentials.json ;;
   "auth logout") [ ! -f $F/logout-slow ] || { echo slow >$F/logout-started; ${real('sleep')} 3; }
     [ ! -f $F/logout-fail ] || { echo 'logout: network error'; exit 1; }
-    lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "creds": "no-auth", "status": 200, "events": []}' ;;
+    [ ! -f $F/logout-mixed ] || { lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token", "swapped": ["body"], "status": 200, "events": ["revoke-or-other /v1/oauth/token 200"]}'
+      lg '{"host": "platform.claude.com", "method": "GET", "path": "/x-revoke", "status": 200, "events": []}'
+      lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "swapped": ["body"], "status": 400, "events": []}'; exit 0; }
+    lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "creds": "no-auth", "swapped": ["body"], "status": 200, "events": []}' ;;
   "-p --input-format"*) echo $$ >>$F/pids; while IFS= read -r l; do lg '${MSG}'; echo '{"type":"result","result":"pong","session_id":"s1"}'; done ;;
   "-p "*) e="$(grep -o '"expiresAt": [0-9]*' ~/.claude/.credentials.json 2>/dev/null | grep -o '[0-9]*$')"
     [ -z "$e" ] || [ "$e" -gt "$(date +%s%3N)" ] || lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token", "creds": "no-auth", "status": 200, "events": ["refresh rotated seq 2"]}'
@@ -149,11 +153,13 @@ test('K2 run: lock, prechecks, user, installer, CA, nft, hidden token, sign-in, 
   const full = fullRun(), out = full.stdout + full.stderr, log = flog();
   assert.match(out, /^verdict: login mode works through the intercepting proxy$/m, out);
   assert.match(out, /cleanup: OK \(revoke via fake-side logout: upstream 200; real files, CA, sp-fake and its files, nft table removed\)/);
-  const order = [/^useradd --system/, /^python3 proxy.py ca /, /^curl .*install\.sh/, /^nft -f -/, /^claude auth login/, /^python3 proxy.py init /,
+  const order = [/^useradd --system/, /^python3 proxy.py ca /, /^curl .*install\.sh/, /^pkill -KILL -U 991/, /^nft -f -/, /^claude auth login/, /^python3 proxy.py init /,
     /^shred -u .*real-home\/\.claude\/\.credentials\.json .*token\.in/, /^python3 proxy.py serve /, /^claude -p Reply/, /^claude -p --input-format/,
-    /^sleep 1800/, /^claude remote-control --name sp-kit-test/, /^sleep 600/, /^python3 proxy.py scan .*--uid 991 .*--procs/, /^pkill -KILL -U 991/,
+    /^sleep 1800/, /^claude remote-control --name sp-kit-test/, /^sleep 600/, /^pkill -STOP -U 991/, /^python3 proxy.py scan .*--uid 991 .*--procs/,
     /^claude auth logout/, /^proxy.py stopped/, /^find .*dev\/shm.*-delete/, /^userdel -r sp-fake/, /^nft delete table/].map((re) => at(log, re));
   assert.ok(order.every((i, k) => i >= 0 && (k === 0 || i > order[k - 1])), `order ${order}\n${log}`);
+  const kills = log.split('\n').map((l, i) => (/^pkill -KILL -U 991/.test(l) ? i : -1)).filter((i) => i >= 0);
+  assert.ok(kills.length >= 2 && kills.some((i) => i > at(log, /^python3 proxy.py scan /) && i < at(log, /^claude auth logout/)), `kills ${kills}`);
   assert.equal(at(log, /^shred -u .*credentials/), at(log, /^python3 proxy.py init /) + 1, 'shredded right after init');
   const res = fs.readFileSync(r('home/owner/signin-proxy-kit-result.txt'), 'utf8');
   assert.match(res, /^verdict: login mode works/m); assert.match(res, /^cleanup: OK/m); assert.doesNotMatch(res, /--- proxy log ---/);
@@ -164,7 +170,7 @@ test('K2 run: lock, prechecks, user, installer, CA, nft, hidden token, sign-in, 
   assert.deepEqual([...new Set(fs.readFileSync(join(F, 'pypath'), 'utf8').trim().split('\n'))], [join(K, 'proxy.py')]);
   assert.match(log, /^install -o root -m 700 \S*\/proxy.py \S*signin-proxy-kit\/proxy.py$/m);
   assert.match(log, /^nft add rule inet signin_proxy_kit out meta skuid != \{ 0, 991 \} oifname lo tcp dport 45678 reject$/m);
-  assert.match(log, /^install -o sp-fake -g \S+ -m 600 \S*fake-creds.json \S*\.claude\/\.credentials\.json$/m);
+  assert.match(log, /^runuser -u sp-fake -- bash -c umask 077; rm -f "\$1"; cat >"\$1" _ \S*\.claude\/\.credentials\.json$/m);
   assert.match(log, /^runuser -u sp-fake -- python3 -I -c /m, 'expire runs as sp-fake');
 });
 
@@ -287,4 +293,45 @@ test('K10 a failed logout is named and warns the grant is not revoked; no sp-fak
   assert.match(res, /WARN grant not revoked/); assert.match(res, /procs: none alive/);
   assert.doesNotMatch(flog(), /^python3 proxy.py scan .*--procs/m);
   assert.match(res, /leak scan: +PASS/);
+});
+
+test('K11 a stale proxy.pid naming another process is never killed; a cleanup after $K was removed still deletes sp-fake\'s files (r2 fixes 4, 8)', async () => {
+  const other = spawn('sleep', ['30']);
+  try {
+    w(join(K, 'proxy.pid'), `${other.pid}\n`); w(join(K, 'fake.uid'), '991\n');
+    kit(['cleanup']);
+    assert.equal(other.exitCode, null, 'the unrelated process lives');
+    assert.ok(other.kill(0));
+  } finally { other.kill(); }
+  fs.rmSync(K, { recursive: true, force: true });
+  w(join(F, 'users'), 'sp-fake\n'); w(r('tmp/spf.left'), 'x');
+  const c = kit(['cleanup']);
+  assert.ok(!fs.existsSync(r('tmp/spf.left')), c.stdout + flog());
+  assert.match(flog(), /^find .*-delete/m);
+});
+
+test('K12 adversarial r2 fixes 1, 2: no sp-fake process holds fds 7-9 or can write the lock; the credentials go in through runuser as sp-fake', () => {
+  w(join(F, 'fd9'), '');
+  const out = fullRun().stdout;
+  assert.match(out, /^verdict: login mode works/m, out);
+  const fds = fs.readdirSync(F).filter((n) => n.startsWith('fds.'));
+  const fake = fds.filter((n) => !/signin-proxy-kit\/bin\/claude$/m.test(fs.readFileSync(join(F, n), 'utf8')));
+  assert.ok(fake.length >= 4, fake.join());
+  for (const n of fake) assert.doesNotMatch(fs.readFileSync(join(F, n), 'utf8'), /^[789] /m, n + fs.readFileSync(join(F, n), 'utf8'));
+  assert.equal(fs.readFileSync(r('run/signin-proxy-kit.lock'), 'utf8'), '');
+  const log = flog();
+  assert.match(log, /^runuser -u sp-fake -- bash -c umask 077; rm -f "\$1"; cat >"\$1" _ \S*\/\.claude\/\.credentials\.json$/m);
+  assert.doesNotMatch(log, /^install .*\.credentials\.json/m);
+});
+
+test('K13 adversarial r2 fixes 3, 4, 5: only the swapped revoke POST counts; the proxy\'s refusals fail the verdict; served() reads regular files only', () => {
+  w(join(F, 'logout-mixed'), '');
+  const out = fullRun().stdout;
+  assert.match(out, /cleanup: .*upstream 400; WARN grant not revoked/, out);
+  for (const e of ['fake-in-body /api/x', 'fake-refresh-in-auth', 'bad-request-shape', 'host-mismatch']) {
+    const [l, c] = good(); l.push({ host: 'platform.claude.com', local: true, status: 400, events: [e] });
+    const v = verdictDir(l, c);
+    assert.doesNotMatch(v, /login mode works/, e); assert.match(v, new RegExp(`FAIL: +${e.split(' ')[0]}`), e);
+  }
+  assert.match(fs.readFileSync(KIT, 'utf8'), /timeout 20 find "\$FH\/\.claude\/projects" -type f -name '\*\.jsonl'/);
 });
