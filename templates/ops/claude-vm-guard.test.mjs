@@ -1014,7 +1014,7 @@ out = []
 g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
 a = g.Guard()
 a.feed({'t': 'event', 'now': 10, 'seq': 1, 'key': 'g52-cred', 'chain': 'x'})
-a.feed({'t': 'event', 'now': 11, 'seq': 2, 'key': 'g52-cred', 'chain': 1e308})
+a.feed({'t': 'event', 'now': 11, 'mono': 11, 'seq': 2, 'key': 'g52-cred', 'chain': 1e308})
 print(json.dumps(out))
 `;
   const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
