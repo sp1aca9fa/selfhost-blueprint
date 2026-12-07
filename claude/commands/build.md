@@ -49,7 +49,7 @@ that decided it.
 |---|---|---|---|
 | 0 | Nothing a user, a job or the data can notice | docs, notes, comments, tests only, a rename with unchanged tests, config with no behavior change | no spec; CHECKS only; never reviewed "to be safe" (exceptions: `Mode: actions`, section 6; doc review, section 9) |
 | 1 | Behavior changes, none in trust territory (a measure or report that feeds a money decision or a backup is Tier 2) | CLI output and glue, dev tooling, ops scripts that write no stored data, UI that shows no numbers, signals or money, new texts | spec; `builder`; CHECKS; no per-task review: the weekly system review covers its code and pages (section 10) |
-| 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy`; CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
+| 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy` (routine chunks `builder`, section 5 step 4); CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
 | 3 | Tier 2 that the normal loop cannot verify (triggers below) | a backfill on real data, a new hash-chain format, the self-update path, a check's own code | section 2 |
 
 Tier 3 triggers (only these, never mere doubt):
@@ -350,7 +350,7 @@ Then:
    and its session line: `$CLAUDE_CODE_SESSION_ID` if this grep succeeds, else `id unknown` with the
    folder and machine: `grep -qs '<date>-<slug>' ~/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl`.
 4. Build chunk by chunk: `builder` for Tier 1 and the routine chunks below, `builder-heavy` for the
-   rest of Tier 2 and 3, design, an ambiguous spec, or after a builder failed twice. Give the spec path, the chunk and CHECKS; never
+   rest of Tier 2, all of Tier 3, design, an ambiguous spec, or after a builder failed twice. Give the spec path, the chunk and CHECKS; never
    paste code. Small changes the project's `CLAUDE.md` names, the main session does itself (an
    agent starts cold). To keep builders cheap:
    - Each agent's description starts `<slug>: ` (the task's `Ship-Task` slug), so spend can be
@@ -373,11 +373,14 @@ Then:
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
-5. Gates: CHECKS (its output to `checks.txt` in the run folder, the file removed first:
-   `rm -f checks.txt; <CHECKS> > checks.txt 2>&1; echo "exit $?"`; the gate is that exit status, 0
-   passes and anything else or no file fails; the session reads only the counts and failure lines,
-   never the whole file: `node --test`: `grep -nE '^ℹ (tests|fail) |✖' checks.txt`, another runner
-   the pattern the profile's CHECKS names); on failure a small fix by the main session, otherwise back to a builder (step 4),
+5. Gates: CHECKS, its output to `<run folder>/checks.txt` (absolute path), the file removed first
+   and the whole line grouped so every command writes there and the first failure is the status:
+   `rm -f <file>; { <CHECKS>; } > <file> 2>&1; echo "exit $?"` (several commands joined with `&&`
+   inside the braces, never `;`). The gate passes only on `exit 0` with more than 0 tests run
+   (`node --test`: `ℹ tests 0` fails, as section 1's CHECKS line says); anything else, or no file,
+   fails. The session reads only the counts and failure lines, never the whole file: `node --test`:
+   `grep -nE '^ℹ (tests|fail) |✖' <file>`; another runner: the pattern the profile's CHECKS names,
+   with none named `tail -n 40 <file>`; on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
    names one; with an acceptance file, its E2E command (the crawler gate is one of its specs), run
    only once `cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to
