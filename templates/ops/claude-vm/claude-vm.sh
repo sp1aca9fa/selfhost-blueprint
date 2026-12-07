@@ -584,7 +584,7 @@ PY
         touch "$GDRILL"
         gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
         for ((i = 0; i < w; i++)); do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
-        rm -f "$GDRILL"
+        [ "$x" = 0 ] || { touch "$GDRILL"; sleep 60; }; rm -f "$GDRILL"
         check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within $w s"
       }
       gdrill "a sign-in read" trip "-p User=claude" "$READ"

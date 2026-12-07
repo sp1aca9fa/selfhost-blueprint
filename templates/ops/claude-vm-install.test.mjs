@@ -59,8 +59,10 @@ esac`,
   df: 'printf \' Avail\\n%s\\n\' "$(cat "$FAKE/df" 2>/dev/null || echo 1099511627776)"',
   apparmor_parser: 'echo "apparmor_parser $*" >>"$FAKE/log"',
   chown: 'echo "chown $*" >>"$FAKE/log"',
-  // claude-vm verify's 90 s drill waits on claude-vm-check: on-sleep plays its part
-  sleep: '[ ! -x "$FAKE/on-sleep" ] || "$FAKE/on-sleep"',
+  // claude-vm verify's 90 s drill waits on claude-vm-check: on-sleep plays its part; with $FAKE/sleeps there, each
+  // sleep's seconds and whether the drill mark is on ("drill" or "-") are added to it
+  sleep: `[ ! -e "$FAKE/sleeps" ] || echo "$* $([ -e "$BOX_ROOT/run/selfhost-box/claude-vm-guard.drill" ] && echo drill || echo -)" >>"$FAKE/sleeps"
+[ ! -x "$FAKE/on-sleep" ] || "$FAKE/on-sleep"`,
   // the real pgrep would see other test files' fake backup pulls running in parallel
   pgrep: '[ -f "$FAKE/rsync" ]',
   curl: `echo "curl $*" >>"$FAKE/log"
@@ -1611,9 +1613,20 @@ test('claude-vm verify: no strace in the VM skips its escape drill with a line s
 });
 
 test('claude-vm verify, G52: a drill or the real trip that misses fails verify; the marks go whatever happens; no guard, no verify', () => {
-  // [arrange, first failure]
+  // [arrange, first failure, why, then]
   const cases = [
-    [() => w(f('drill-miss')), 'guard drill: a sign-in read -> trip'],
+    // G52 third round (G34): after a missed drill the mark stays on 60 s more, so the drill's late lines are
+    // still judged as a drill; one sleep 60 under the mark per missed drill, none other (the loop below checks
+    // the mark is gone at the end)
+    [() => { w(f('drill-miss')); w(f('sleeps')); }, 'guard drill: a sign-in read -> trip', undefined, (out) => {
+      const S = read(f('sleeps')).trim().split('\n'), missed = out.match(/^verify: (guard|escape) drill: .* -> (trip|weak alert): FAIL no (trip|weak alert) in \S+ within \d+ s$/gm) || [];
+      assert.ok(missed.length >= 1, out);
+      assert.equal(S.filter((s) => s === '60 drill').length, missed.length, S.join('\n'));
+      assert.ok(!S.some((s) => /^60 /.test(s) && s !== '60 drill'), S.join('\n'));
+      // the first drill's 10 one-second waits under the mark, then its 60 s
+      const i = S.indexOf('60 drill');
+      assert.deepEqual(S.slice(i - 10, i + 1), [...Array(10).fill('1 drill'), '60 drill'], S.join('\n'));
+    }],
     [() => w(f('late-lost')), 'guard drill: a sign-in read while the guard was down -> trip once it is back'],
     // the escape drill (G52 fix 1): each try that lands otherwise
     [() => w(f('uring-open')), 'escape drill: an io_uring ring as claude -> refused', /^verify: escape drill: an io_uring ring as claude -> refused: FAIL it went through$/m],
@@ -1637,7 +1650,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
       ['allow4-lost', /160\.79\.104\.10 \(api\.anthropic\.com, looked up twice\) not in allow4/]].map(([k, why]) =>
       [() => w(f(k)), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", why]),
   ];
-  for (const [arrange, first, why] of cases) {
+  for (const [arrange, first, why, then] of cases) {
     fresh();
     verifyReady();
     arrange();
@@ -1649,6 +1662,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     assert.ok(!fs.existsSync(PASSF()));
     for (const m of ['maint', 'drill', 'test']) assert.ok(!fs.existsSync(r(`/run/selfhost-box/claude-vm-guard.${m}`)), m);
     assert.ok(!fs.existsSync(f('guard-down')), `the guard started again: ${first}`);
+    if (then) then(a.out);
   }
   // G52 fix 2: a folder left moved is moved back by verify, as claude (a live parent shell)
   fresh();
