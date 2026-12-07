@@ -96,7 +96,8 @@ repeating it, so a session loads it only when it does agent work. It holds:
   owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
   view, the process audit, a batch of drills only if the setup changed; proposals are Claude's call,
-  logged with their numbers, changes recorded in the profile. The setup is fixed between reviews, never frozen.
+  logged with their numbers, changes recorded in the profile. It also runs
+  `tools/directions-check.mjs` on every project (every-app directions, `docs/directions.md`). The setup is fixed between reviews, never frozen.
 
 ### Usage
 

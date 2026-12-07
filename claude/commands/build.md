@@ -258,6 +258,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    itself a category (2b's sending nothing private, 2d's cap, 4a), or (b) no alternative exists
    (asked as a want: "feature X carries this risk").
    Doubt on 1c, 3a, 4b or 5b goes to the owner.
+   Also the owner's (G46 narrowed, 2026-12-07, W100): a choice that departs from an every-app
+   direction (the blueprint's `docs/directions.md`) or from a choice the owner already made in another
+   project; Claude checks the other projects' answer before treating such a choice as its own.
 
    | Row | Who | When |
    |---|---|---|
@@ -329,6 +332,12 @@ Then:
 ## 5. The loop
 
 1. Read the current stage or phase and the requirement sections the task touches.
+   The first task of a stage, and any task choosing something an every-app direction covers (the
+   blueprint's `docs/directions.md`: sign-in, design, languages, repos, backups, updates, alerts, reach,
+   data, pages): read the profile's "Directions" answers and run
+   `node "$(readlink -f ~/.claude/commands)/../../tools/directions-check.mjs" .`; a choice that departs
+   from one, or from a choice the owner made in another project, is the owner's (section 4), never a
+   judgment call.
 2. Tier (section 1). Read `<ledger folder>/trims-off.txt` (an A90 trim it names is off, section 7)
    and `system-review.txt` (its last line over 14 days old and `origin/main` has commits past that sha: section 10 runs
    before any other task; no file: section 10 creates it).
@@ -715,7 +724,8 @@ heading (add it to the done file and `doneHeadings` first); after a stop past th
 
 Read the ledgers, the global view (`node "$T/setup-view.mjs"`, with
 `T=$(readlink -f ~/.claude/commands)/../../tools`) and the spend since the last review
-(`node "$T/spend-view.mjs" --since <date>`). When the project has the process check, also
+(`node "$T/spend-view.mjs" --since <date>`), and the directions check (`node "$T/directions-check.mjs"`; each
+failing project gets a step in its actions file). When the project has the process check, also
 `node ops/process-check.mjs --audit --reviewed <ledger folder>/process-reviewed.txt` and the
 process runs since the last review
 (`gh run list --workflow Process --limit 100`). Doc-only tasks (section 9) count toward neither the

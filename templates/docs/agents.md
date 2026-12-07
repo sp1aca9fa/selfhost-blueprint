@@ -97,6 +97,14 @@ What the doc reviewers check first here (the agents are generic; this is the pro
 Questions the owner settled once, applied without asking again (dated):
 - <2026-01-01: cosmetic reviewer asks: take the recommended option.>
 
+## Directions
+
+The blueprint's every-app directions (`docs/directions.md` in the blueprint), one line each:
+`EA<n>: adopted` (or a filed step that makes it so), `EA<n>: not applicable: <the false condition>`,
+or `EA<n>: departs: <decisions-log entry with the owner's OK>`. Checked by the blueprint's
+`tools/directions-check.mjs`; answered at project start, at each stage start, and when a direction is added.
+- EA1: <answer>
+
 ## Texts and time
 
 - User-facing text: <where it lives, e.g. `packages/content/en.json`; other languages may be

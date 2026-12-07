@@ -13,6 +13,10 @@ Write `docs/requirements/` first (templates in `templates/docs/requirements/`):
   private;
 - the plug-in contract (what a plug-in may and may not do).
 
+Answer every direction in [directions.md](directions.md) in the profile's "Directions" section
+(step 3); a departure only with the owner's OK, logged. Then
+`node <blueprint>/tools/directions-check.mjs <project>` passes.
+
 Ask the owner what is unclear; don't invent later-stage details.
 
 ## 2. Repos
