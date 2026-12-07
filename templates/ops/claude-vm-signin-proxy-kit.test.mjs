@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'claude-vm', 'signin-proxy', 'kit.sh');
 const real = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
-const ALLOWED = 'bash env cat sed cut mkdir rm mv flock readlink dirname grep cp awk install ln chmod tail head sort wc tr date timeout touch seq mkfifo uniq ls'.split(' ');
+const ALLOWED = 'bash env cat sed cut mkdir rm mv flock readlink dirname grep cp awk ln chmod tail head sort wc tr date timeout touch seq mkfifo uniq ls'.split(' ');
 const SETUP = 'sk-ant-oat01-SETUPTOKENsecret0123456789abcdefXYZ';
 const REALS = ['sk-ant-oat01-REALACCESSsecret0123456789abcdef', 'sk-ant-ort01-REALREFRESHsecret0123456789abcdef'];
 const MSG = '{"host": "api.anthropic.com", "method": "POST", "path": "/v1/messages?beta=true", "creds": {"authorization": "fake-current"}, "swapped": ["authorization"], "status": 200, "events": []}';
@@ -24,7 +24,7 @@ const sh = (b) => `#!/bin/bash\n${b}\n`;
 
 const fakes = () => ({
   python3: `case "$*" in *proxy.py*) ;; *) exec ${real('python3')} "$@" ;; esac
-shift 3; echo "python3 proxy.py $*" >>${F}/log; sub=$1; shift; A1="$1"
+echo "$3" >>${F}/pypath; shift 3; echo "python3 proxy.py $*" >>${F}/log; sub=$1; shift; A1="$1"
 while [ $# -gt 0 ]; do case "$1" in --state-dir) S=$2 ;; --fake-login) FL=$2 ;; --fake-token) FT=$2 ;; --log) L=$2 ;; esac; shift; done
 case $sub in
   ca) mkdir -p "$A1"; for f in ca.pem ca.key leaf.key; do echo "-----$f-----" >"$A1/$f"; done ;;
@@ -36,16 +36,21 @@ case $sub in
   scan) o="$(cat ${F}/scan-out 2>/dev/null || echo 'scan: OK files=3 bytes=100 procs=1 hits=0')"; echo "$o"; [ "\${o#scan: OK}" != "$o" ] ;;
 esac`,
   id: `case "$*" in
-  -u) echo "\${FAKE_UID:-0}" ;; "-u owner") echo 1000 ;; "-gn owner") echo owner ;;
+  -u) echo "\${FAKE_UID:-0}" ;; "-u owner") echo 1000 ;; "-gn owner") echo owner ;; "-gn sp-fake") echo sp-fake ;;
   "-u sp-fake") grep -qx sp-fake ${F}/users 2>/dev/null && echo 991 ;; *) exit 1 ;; esac`,
-  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
+  getent: `case "$2" in owner) echo "owner:x:1000:1000::/home/owner:/bin/bash" ;;
+  991) if [ -f ${F}/uid-owner ]; then echo "$(cat ${F}/uid-owner):x:991:991::/x:/bin/false"; else grep -qx sp-fake ${F}/users 2>/dev/null && echo "sp-fake:x:991:991::/x:/bin/false"; fi ;;
+  *) exit 2 ;; esac`,
+  install: `echo "install $*" >>${F}/log; a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; exec ${real('install')} "\${a[@]}"`,
+  pgrep: `case "$1" in -u) [ ! -f ${F}/no-procs ]; exit ;;
+  -f) exec ${real('pgrep')} -f "$2" ;; esac; exit 2`,
   useradd: `echo "useradd $*" >>${F}/log; echo sp-fake >>${F}/users; while [ $# -gt 1 ]; do [ "$1" != --home-dir ] || mkdir -p "$2"; shift; done`,
   userdel: `echo "userdel $*" >>${F}/log; : >${F}/users; rm -rf ${FH}`,
   runuser: `echo "runuser $*" >>${F}/log; while [ "$1" != -- ]; do shift; done; shift; exec "$@"`,
   nft: `echo "nft $*" >>${F}/log
 case "$*" in "-f -") cat >${F}/nft-table ;; "list table inet signin_proxy_kit") [ -f ${F}/nft-table ] ;;
   "list chain inet signin_proxy_kit out") [ -f ${F}/nft-table ] && echo "counter packets 2 bytes 120" ;;
-  "delete table inet signin_proxy_kit") rm ${F}/nft-table ;; *) exit 1 ;; esac`,
+  "delete table inet signin_proxy_kit") rm ${F}/nft-table ;; "add rule inet signin_proxy_kit out "*) echo "$*" >>${F}/nft-table ;; *) exit 1 ;; esac`,
   curl: `echo "curl $*" >>${F}/log; while [ $# -gt 1 ]; do [ "$1" != -o ] || cp ${F}/install.sh "$2"; shift; done`,
   script: `echo "script $1" >>${F}/log; bash -c "$2" >"$3" 2>&1`,
   shred: `echo "shred $*" >>${F}/log; for a; do [ "$a" = -u ] || rm -f "$a"; done`,
@@ -64,7 +69,9 @@ case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
   "auth login") mkdir -p ~/.claude; echo '{"oauthAccount": {"emailAddress": "owner@example.com"}}' >~/.claude.json
     printf '{"claudeAiOauth": {"accessToken": "${REALS[0]}", "refreshToken": "${REALS[1]}", "expiresAt": 1}}' >~/.claude/.credentials.json ;;
-  "auth logout") lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "creds": "no-auth", "status": 200, "events": []}' ;;
+  "auth logout") [ ! -f $F/logout-slow ] || { echo slow >$F/logout-started; ${real('sleep')} 3; }
+    [ ! -f $F/logout-fail ] || { echo 'logout: network error'; exit 1; }
+    lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "creds": "no-auth", "status": 200, "events": []}' ;;
   "-p --input-format"*) echo $$ >>$F/pids; while IFS= read -r l; do lg '${MSG}'; echo '{"type":"result","result":"pong","session_id":"s1"}'; done ;;
   "-p "*) e="$(grep -o '"expiresAt": [0-9]*' ~/.claude/.credentials.json 2>/dev/null | grep -o '[0-9]*$')"
     [ -z "$e" ] || [ "$e" -gt "$(date +%s%3N)" ] || lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token", "creds": "no-auth", "status": 200, "events": ["refresh rotated seq 2"]}'
@@ -84,7 +91,8 @@ beforeEach(() => {
   for (const c of ALLOWED) fs.symlinkSync(real(c), join(ALLOW, c));
   for (const [n, b] of Object.entries(fakes())) w(join(BIN, n), sh(b), 0o755);
   w(join(F, 'claude'), claude(), 0o755);
-  w(join(F, 'install.sh'), `mkdir -p ~/.local/bin ~/.local/share/claude/versions; cp ${F}/claude ~/.local/share/claude/versions/9.9.9\nln -s ~/.local/share/claude/versions/9.9.9 ~/.local/bin/claude\n`);
+  w(join(F, 'install.sh'), `[ ! -f ${F}/plant ] || { ln -s ${F}/marker ~/tmp/in.fifo; ln -s ${F}/marker ~/.claude/.credentials.json; }
+mkdir -p ~/.local/bin ~/.local/share/claude/versions; cp ${F}/claude ~/.local/share/claude/versions/9.9.9\nln -s ~/.local/share/claude/versions/9.9.9 ~/.local/bin/claude\n`);
 });
 afterEach(() => { spawnSync('bash', [join(BIN, 'pkill')]); fs.rmSync(T, { recursive: true, force: true }); });
 
@@ -126,7 +134,14 @@ test('K1 verdict on fixture logs: PASS lines, upstream-issued passes, fake-elsew
   // REAL REFRESH REJECTED fails all; a leak scan FAIL fails all; a REHEARSAL log never reads as a box result
   const [l3, c3] = good(); l3[7] = { ...ROT, events: ['REAL REFRESH REJECTED 400'] }; l3[0].mode = 'REHEARSAL';
   out = verdictDir(l3, c3, 'scan: FAIL hits=1 /tmp/x');
-  assert.match(out, /FAIL: +REAL REFRESH REJECTED 400/); assert.match(out, /leak scan: +FAIL scan: FAIL hits=1/); assert.match(out, /^verdict: REHEARSAL, not a box result: neither$/m);
+  assert.match(out, /FAIL: +REAL REFRESH REJECTED 400/);
+  assert.match(out, /leak scan: +FAIL scan: FAIL hits=1/); assert.match(out, /^verdict: REHEARSAL, not a box result: neither$/m);
+  // review fixes 10 and 12: fake-unknown fails all; an empty case window names its events
+  const [l4, c4] = good(); l4.push({ host: 'api.anthropic.com', events: ['fake-unknown authorization'] }); c4[0] = ['token-p', l4.length - 1, l4.length + 1, 'PASS', 'pong'];
+  l4.push({ host: 'api.anthropic.com', events: ['client-tls SSLError'] });
+  out = verdictDir(l4, c4);
+  assert.match(out, /FAIL: +fake-unknown authorization x1/); assert.match(out, /-p: {2}FAIL proxy saw no request; events: client-tls 1, fake-unknown 1/);
+  assert.doesNotMatch(out, /login mode works/);
 });
 
 const fullRun = (x) => kit(['run'], x);
@@ -134,9 +149,9 @@ test('K2 run: lock, prechecks, user, installer, CA, nft, hidden token, sign-in, 
   const full = fullRun(), out = full.stdout + full.stderr, log = flog();
   assert.match(out, /^verdict: login mode works through the intercepting proxy$/m, out);
   assert.match(out, /cleanup: OK \(revoke via fake-side logout: upstream 200; real files, CA, sp-fake and its files, nft table removed\)/);
-  const order = [/^useradd --system/, /^curl .*install\.sh/, /^python3 proxy.py ca /, /^nft -f -/, /^claude auth login/, /^python3 proxy.py init /,
+  const order = [/^useradd --system/, /^python3 proxy.py ca /, /^curl .*install\.sh/, /^nft -f -/, /^claude auth login/, /^python3 proxy.py init /,
     /^shred -u .*real-home\/\.claude\/\.credentials\.json .*token\.in/, /^python3 proxy.py serve /, /^claude -p Reply/, /^claude -p --input-format/,
-    /^sleep 1800/, /^claude remote-control --name sp-kit-test/, /^sleep 600/, /^python3 proxy.py scan .*--uid 991 --procs/, /^pkill -KILL -U 991/,
+    /^sleep 1800/, /^claude remote-control --name sp-kit-test/, /^sleep 600/, /^python3 proxy.py scan .*--uid 991 .*--procs/, /^pkill -KILL -U 991/,
     /^claude auth logout/, /^proxy.py stopped/, /^find .*dev\/shm.*-delete/, /^userdel -r sp-fake/, /^nft delete table/].map((re) => at(log, re));
   assert.ok(order.every((i, k) => i >= 0 && (k === 0 || i > order[k - 1])), `order ${order}\n${log}`);
   assert.equal(at(log, /^shred -u .*credentials/), at(log, /^python3 proxy.py init /) + 1, 'shredded right after init');
@@ -144,6 +159,13 @@ test('K2 run: lock, prechecks, user, installer, CA, nft, hidden token, sign-in, 
   assert.match(res, /^verdict: login mode works/m); assert.match(res, /^cleanup: OK/m); assert.doesNotMatch(res, /--- proxy log ---/);
   assert.ok(gone(), 'kit state left');
   assert.ok(fs.existsSync(join(T, 'root/.box-test-root')));
+  // review fixes 6-8: the fake HOME is a scan root; root's own copy of proxy.py; only root and sp-fake reach the port
+  assert.match(log, /^python3 proxy.py scan .* --root \S*signin-proxy-kit-fake /m);
+  assert.deepEqual([...new Set(fs.readFileSync(join(F, 'pypath'), 'utf8').trim().split('\n'))], [join(K, 'proxy.py')]);
+  assert.match(log, /^install -o root -m 700 \S*\/proxy.py \S*signin-proxy-kit\/proxy.py$/m);
+  assert.match(log, /^nft add rule inet signin_proxy_kit out meta skuid != \{ 0, 991 \} oifname lo tcp dport 45678 reject$/m);
+  assert.match(log, /^install -o sp-fake -g \S+ -m 600 \S*fake-creds.json \S*\.claude\/\.credentials\.json$/m);
+  assert.match(log, /^runuser -u sp-fake -- python3 -I -c /m, 'expire runs as sp-fake');
 });
 
 test('K3 refusals: earlier state, user, table, managed settings or a held lock: exit 1, the trap never set, nothing removed', async () => {
@@ -198,7 +220,7 @@ test('K5 no secret value in any argv, environment, kit output or result file; th
   assert.ok(lines.length >= 2 && lines.every((l) => /(^| )CLAUDE_CODE_OAUTH_TOKEN=fake-tok-1( |$)/.test(l) && !l.replace(/CLAUDE_CODE_OAUTH_TOKEN=fake-tok-1/g, '').includes('fake-tok-1')), lines.join('\n'));
 });
 
-test('K6 the fake side gets exactly the allowlist, both cases of each proxy variable, no ALL_PROXY; no proxy log: "proxy saw nothing"', () => {
+test('K6 the fake side gets exactly the allowlist, both cases of each proxy variable, no ALL_PROXY; no proxy log: "proxy saw no request"', () => {
   fullRun();
   const allow = 'DISABLE_AUTOUPDATER DISABLE_ERROR_REPORTING DISABLE_TELEMETRY HOME HTTPS_PROXY HTTP_PROXY LANG NODE_EXTRA_CA_CERTS NO_PROXY PATH TERM TMPDIR http_proxy https_proxy no_proxy';
   const side = envs().map((e) => Object.fromEntries(e.split('\n').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])))
@@ -216,7 +238,53 @@ test('K6 the fake side gets exactly the allowlist, both cases of each proxy vari
   for (const f of fs.readdirSync(F).filter((n) => n.startsWith('env.'))) fs.rmSync(join(F, f));
   fs.rmSync(join(F, 'log')); w(join(F, 'no-log'), ''); w(join(F, 'users'), '');
   const out = fullRun().stdout;
-  for (const c of ['-p:  FAIL proxy saw nothing', '1h:  FAIL proxy saw nothing', 'rc:  FAIL proxy saw nothing']) assert.ok(out.includes(c), out);
+  for (const c of ['-p:  FAIL proxy saw no request; events: none', '1h:  FAIL proxy saw no request', 'rc:  FAIL proxy saw no request']) assert.ok(out.includes(c), out);
   assert.match(out, /^verdict: neither$/m); assert.match(out, /cleanup: OK \(revoke via fake-side logout: no revoke request seen;/);
   assert.match(fs.readFileSync(r('home/owner/signin-proxy-kit-result.txt'), 'utf8'), /--- proxy log ---/);
+});
+
+test('K7 symlinks sp-fake plants at the FIFO and the credentials file are never followed by root (review fixes 3, 4)', () => {
+  w(join(F, 'plant'), ''); w(join(F, 'marker'), 'MARKER\n');
+  const out = fullRun().stdout;
+  assert.match(out, /^verdict: login mode works/m, out);
+  assert.equal(fs.readFileSync(join(F, 'marker'), 'utf8'), 'MARKER\n');
+  assert.doesNotMatch(fs.readFileSync(join(F, 'env.' + fs.readdirSync(F).find((n) => n.startsWith('env.')).slice(4)), 'utf8'), /MARKER/);
+});
+
+test('K8 uid safety: a uid owning files at useradd is refused, nothing deleted; cleanup leaves a uid now another user\'s', () => {
+  w(r('tmp/spf.old'), 'theirs');
+  const p = fullRun();
+  assert.equal(p.status, 1);
+  assert.match(p.stdout, /FAIL: uid 991 of the new user sp-fake already owns files \(\S*spf\.old\)/);
+  assert.ok(fs.existsSync(r('tmp/spf.old')), 'never deleted');
+  assert.doesNotMatch(flog(), /^find .*-delete/m);
+  w(join(K, 'fake.uid'), '991\n'); w(join(F, 'uid-owner'), 'postgres');
+  const c = kit(['cleanup']);
+  assert.match(c.stdout, /uid 991 now belongs to postgres: not touched/);
+  assert.ok(fs.existsSync(r('tmp/spf.old')));
+  assert.doesNotMatch(flog().split('\n').slice(-20).join('\n'), /pkill -KILL -U 991|-delete/);
+});
+
+test('K9 Ctrl-C during cleanup\'s logout: cleanup still finishes; a second cleanup is not refused', async () => {
+  w(join(F, 'logout-slow'), '');
+  const p = spawn(join(ALLOW, 'bash'), [KIT, 'run'], { env: ENV(), stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = ''; p.stdout.on('data', (d) => { out += d; }); p.stdin.end(`${SETUP}\n`);
+  for (let i = 0; i < 600 && !fs.existsSync(join(F, 'logout-started')); i++) await new Promise((res) => setTimeout(res, 50));
+  assert.ok(fs.existsSync(join(F, 'logout-started')), out);
+  p.kill('SIGINT');
+  const code = await new Promise((res) => p.on('exit', res));
+  assert.match(out, /cleanup: OK/, out); assert.ok(gone());
+  assert.notEqual(code, null);
+  const c = kit(['cleanup']);
+  assert.equal(c.status, 0, c.stdout); assert.equal(c.stdout.trim(), 'cleanup: OK (nothing left)');
+});
+
+test('K10 a failed logout is named and warns the grant is not revoked; no sp-fake process alive: the scan runs without --procs', () => {
+  w(join(F, 'logout-fail'), ''); w(join(F, 'no-procs'), '');
+  const p = fullRun();
+  assert.match(p.stdout, /cleanup: OK \(revoke via fake-side logout: logout exit 1: logout: network error; no revoke request seen; WARN grant not revoked/);
+  const res = fs.readFileSync(r('home/owner/signin-proxy-kit-result.txt'), 'utf8');
+  assert.match(res, /WARN grant not revoked/); assert.match(res, /procs: none alive/);
+  assert.doesNotMatch(flog(), /^python3 proxy.py scan .*--procs/m);
+  assert.match(res, /leak scan: +PASS/);
 });

@@ -25,7 +25,8 @@ const rand = (p) => p + crypto.randomBytes(24).toString('hex');
 export async function startStub({ caDir, real }) {
   const key = fs.readFileSync(join(caDir, 'leaf.key'));
   const ctx = {};
-  for (const h of ['api.anthropic.com', 'platform.claude.com']) {
+  for (const h of ['api.anthropic.com', 'platform.claude.com', 'status.anthropic.com']) {
+    if (!fs.existsSync(join(caDir, 'leaves', `${h}.pem`))) continue; // the third: a host outside the swap list (tests only)
     ctx[h] = tls.createSecureContext({ key, cert: fs.readFileSync(join(caDir, 'leaves', `${h}.pem`)) });
   }
   const st = {
@@ -54,7 +55,10 @@ export async function startStub({ caDir, real }) {
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     const path = req.url;
     st.seen.push({ host, method: req.method, path, headers: req.headers, body });
+    if (host === 'status.anthropic.com') return send(res, 200, {});
     if (host === 'api.anthropic.com') {
+      // a reply header carrying the Authorization it got (the head scan, review fix 2)
+      if (path === '/v1/echo-location') return send(res, 302, {}, { location: `https://x.example/?t=${bearer(req)}` });
       if (path.startsWith('/v1/messages') && req.method === 'POST') {
         if (!realOk(req)) return send(res, 401, { type: 'error', error: { type: 'authentication_error' } });
         let j = {};

@@ -17,7 +17,7 @@ Usage:
   proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P]
   proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
-      --expect-uid N, --fake-lifetime under 60, --crash-after-state-write
+      --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N
   proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
@@ -28,6 +28,9 @@ from urllib.parse import parse_qs, unquote
 
 SUFFIXES = ('anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com')
 PLATFORM = 'platform.claude.com'
+SWAP_HOSTS = ('api.anthropic.com', 'claude.ai', PLATFORM)    # the only hosts an Authorization fake is swapped for (review fix 2)
+BODY_PATHS = ('/v1/oauth/token', '/v1/oauth/token/revoke')    # the only platform paths a body is swapped on (U1, U8)
+LOG_CAP, LEAF_MAX = 50 << 20, 32
 LABEL = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 CRED_KEY = re.compile(r'token|jwt|secret|credential|key', re.I)    # response keys whose values are recorded
 SCAN_CAP, BODY_CAP, HEAD_CAP, REPLAY_S, MIN_ISSUED = 8 << 20, 64 << 10, 64 << 10, 60, 8
@@ -47,6 +50,7 @@ extendedKeyUsage=serverAuth
 authorityKeyIdentifier=keyid
 """
 A = S = LOGFD = UPCTX = None
+CAPPED = False
 MAP, CTXS = {}, {}
 LOG_LOCK, LEAF_LOCK = threading.Lock(), threading.Lock()
 
@@ -122,19 +126,29 @@ class State:
         st, m, r2f = s.st, {}, {}
         for cls, p in (('fake-previous', st['prev']), ('fake-current', st['cur'])):
             if p and st['real']:
-                for k in ('access', 'refresh'): m[p[k]], r2f[st['real'][k]] = (cls, st['real'][k]), p[k]
-        if st['token']: m[st['token']['fake']], r2f[st['token']['real']] = ('fake-current', st['token']['real']), st['token']['fake']
+                for k in ('access', 'refresh'): m[p[k]], r2f[st['real'][k]] = (cls, st['real'][k], k), p[k]
+        if st['token']: m[st['token']['fake']], r2f[st['token']['real']] = ('fake-current', st['token']['real'], 'token'), st['token']['fake']
         s.fmap, s.r2f, s.allreals = m, r2f, list(r2f) + [v for v in st['spent'] if v not in r2f]
 
-    def save(s):
-        tmp = s.path + '.tmp'
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
-            json.dump(s.st, f); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, s.path)
+    def save(s, st=None):    # st becomes the state only once it is on disk (review fix 1)
+        st, tmp = s.st if st is None else st, s.path + '.tmp'
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+                json.dump(st, f); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, s.path)
+        except BaseException:
+            if os.path.exists(tmp): os.unlink(tmp)
+            raise
         dfd = os.open(s.dir, os.O_RDONLY)
         try: os.fsync(dfd)
         finally: os.close(dfd)
-        s.remap()
+        s.st = st; s.remap()
+
+    def mark(s, path):    # review fix 1: on disk before a swapped token request leaves; cleared once its reply is handled
+        st = dict(s.st)
+        if path: st['inflight'] = {'seq': st['seq'], 'path': path}
+        else: st.pop('inflight', None)
+        s.save(st)
 
     def newfake(s): return s.st['prefix'] + secrets.token_urlsafe(32)
 
@@ -175,16 +189,20 @@ class State:
         return names
 
     def rotate(s, j):    # a 2xx refresh reply: written before anything is sent back (plan section 4)
-        st = s.st; old = st['real']
+        st = dict(s.st); st.pop('inflight', None); old = st['real']
         new = {'access': j['access_token'], 'refresh': j.get('refresh_token') or old['refresh'],
                'expires': int(time.time()) + int(j.get('expires_in') or 0)}
         cur = {'access': s.newfake(), 'refresh': s.newfake() if new['refresh'] != old['refresh'] else st['cur']['refresh']}
         st.update(real=new, prev=st['cur'], cur=cur, seq=st['seq'] + 1, spent=(st['spent'] + [old['access'], old['refresh']])[-20:])
-        s.save()
+        s.save(st)
 
 def log(**rec):
-    if LOGFD is None: return
-    with LOG_LOCK: os.write(LOGFD, (json.dumps({'t': round(time.time(), 3), **rec}) + '\n').encode())
+    global CAPPED
+    if LOGFD is None or CAPPED: return
+    line = (json.dumps({'t': round(time.time(), 3), **rec}) + '\n').encode()
+    with LOG_LOCK:
+        if os.fstat(LOGFD).st_size + len(line) > LOG_CAP: CAPPED, line = True, b'{"events": ["log-cap"]}\n'
+        os.write(LOGFD, line)
 
 def read_head(f):
     head = b''
@@ -298,7 +316,7 @@ class Handler(socketserver.BaseRequestHandler):
         host, _, port = target.rpartition(':'); host = host.lower()
         if method != 'CONNECT' or port != '443' or not valid_host(host):    # before any openssl call (F22)
             log(events=['bad-target'], length=len(target)); c.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'); return
-        if not intercepted(host): return tunnel(c, host)
+        if not intercepted(host) or (host not in SWAP_HOSTS and host not in CTXS and len(CTXS) >= LEAF_MAX): return tunnel(c, host)
         c.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
         try: t = server_ctx(host).wrap_socket(c, server_side=True)
         except (ssl.SSLError, OSError, subprocess.CalledProcessError) as e: return log(host=host, events=['client-tls ' + type(e).__name__])
@@ -327,6 +345,12 @@ def one(t, rf, host, head):
     rec = {'host': host, 'method': method[:16], 'path': elide(target), 'creds': {}, 'events': []}
     ev, qclose = rec['events'], 'close' in hget(hdrs, 'connection').lower()
     def refuse(code, event, body=b''): drain(rf, hdrs); return local(t, code, rec, event, body)
+    names = [h[0].lower() for h in hdrs]
+    if (not target.startswith('/') or names.count('host') != 1 or b'\n' in head.replace(b'\r\n', b'') or b'\r' in head.replace(b'\r\n', b'')
+            or any(h[2][:1] in (' ', '\t') for h in hdrs) or names.count('content-length') > 1
+            or ('content-length' in names and 'transfer-encoding' in names) or not re.fullmatch(r'\d*', hget(hdrs, 'content-length'))):
+        return local(t, 400, rec, 'bad-request-shape')    # review fix 2 (A5); the body is not read, the connection closes
+    swap = host in SWAP_HOSTS
     hh = hget(hdrs, 'host').lower()
     if (hh.rsplit(':', 1)[0] if ':' in hh else hh) != host: return refuse(421, 'host-mismatch')
     for h in hdrs:
@@ -342,11 +366,15 @@ def one(t, rf, host, head):
             rec['creds'][name] = f'{cls}:{i}' if i else cls
             if cls == 'foreign': return refuse(403, 'foreign ' + name)
             if cls == 'fake-unknown': return refuse(401, 'fake-unknown ' + name)
-            if cls.startswith('fake-') and ln == 'authorization':
+            if cls.startswith('fake-') and ln == 'authorization' and S.fmap[tok][2] == 'refresh': return refuse(403, 'fake-refresh-in-auth')
+            if cls.startswith('fake-') and ln == 'authorization' and swap:
                 h[1], h[2] = pre + S.fmap[tok][1], None
                 rec['swapped'] = ['authorization']
             elif cls.startswith('fake-'): ev.append(f'fake-elsewhere {host}{rec["path"]} {name}')
     if S.has_fake(target): ev.append(f'fake-elsewhere {host}{rec["path"]} url')
+    for h in hdrs:    # review fix 2 (N8): only encodings the scan can read
+        if h[0].lower() == 'accept-encoding' and {x.split(';')[0].strip().lower() for x in h[1].split(',')} - {'gzip', 'x-gzip', 'deflate', 'identity', ''}:
+            h[1], h[2] = 'gzip, deflate', None; ev.append('ae-narrowed')
     rec['creds'] = rec['creds'] or 'no-auth'
     te, cl = hget(hdrs, 'transfer-encoding').lower(), hget(hdrs, 'content-length')
     has_body = 'chunked' in te or cl not in ('', '0')
@@ -360,17 +388,19 @@ def one(t, rf, host, head):
         elif has_body:
             if S.has_fake(dec.buf.decode('latin-1')): ev.append(f'fake-elsewhere {host}{rec["path"]} body')
             if S.holds_real(bytes(dec.buf)): ev.append('REAL VALUE FROM CLIENT')
-        return response(t, rf, u, method, rec, qclose, inference(target))
+        return response(t, rf, u, method, rec, qclose, inference(target) or not swap)
 
 def response(t, rf, u, method, rec, qclose, infer):
+    """infer: no value in the reply is recorded as upstream-issued (an inference path, or a host outside SWAP_HOSTS)."""
     urf = u.makefile('rb')
     while True:
         head = read_head(urf)
         if not head: raise ConnectionError('no reply')
+        if S.holds_real(head, pieces=True): return local(t, 502, rec, 'real-in-reply-head')    # review fix 2 (A10)
         line, rh = parse(head); status = rec['status'] = int(line.split(' ')[1])
         if not (100 <= status < 200 and status != 101): break
         t.sendall(head)
-    for h in rh:
+    for h in rh if not infer else ():
         if h[0].lower() == 'set-cookie':
             name, _, val = h[1].split(';')[0].partition('=')
             S.record(val.strip()); rec.setdefault('keys', []).append('set-cookie ' + S.mask(name.strip())[:40])
@@ -397,9 +427,9 @@ def response(t, rf, u, method, rec, qclose, infer):
     keys = [] if infer else S.record_json(body)    # never from model output (inference())
     if keys: rec.setdefault('keys', []).extend(S.mask(k)[:40] for k in keys)
     out = head + b''.join(raw)
-    if S.holds_real(body):
+    if S.holds_real(body, pieces=True):
         for real, fake in S.r2f.items(): body = body.replace(real.encode(), fake.encode())
-        if enc.strip().lower() not in ('', 'identity') or S.holds_real(body):
+        if enc.strip().lower() not in ('', 'identity') or S.holds_real(body, pieces=True):
             return local(t, 502, rec, 'real-in-reply not replaceable')
         out = build(line, without(rh, 'content-length', 'transfer-encoding') + [['Content-Length', str(len(body)), None]]) + body
         rec['events'].append('real-in-reply replaced by fakes')
@@ -427,6 +457,8 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
     if any(m not in S.fmap for m in re.findall(re.escape(S.st['prefix']) + r'[A-Za-z0-9_-]+', txt)):
         return local(t, 400, rec, 'fake-unknown body', b'{"error":"invalid_grant"}')
     h2 = without(hdrs, 'content-length', 'transfer-encoding') + [['Content-Length', str(len(body)), None]]
+    path = line.split(' ')[1].partition('?')[0]
+    if found and path not in BODY_PATHS: return local(t, 400, rec, f'fake-in-body {S.mask(path)[:80]}')    # review fix 2 (N3)
     if not found:    # nothing to swap (for example a sign-in code exchange): forwarded as sent, reply scanned
         try: u = upstream(host)
         except OSError as e: return local(t, 502, rec, 'upstream ' + type(e).__name__)
@@ -436,11 +468,18 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
         hit = S.replay.get(key)
         if hit and time.time() - hit[0] < REPLAY_S:
             rec.update(status=hit[2]); rec['events'].append('refresh-replay'); log(**rec); t.sendall(hit[1]); return True
+        if S.st.get('inflight'):    # review fix 1: an earlier swapped token request has no stored outcome
+            return local(t, 400, rec, 'REAL REFRESH LOST: sign in again', b'{"error":"invalid_grant"}')
+        try: S.mark(path)
+        except OSError: return local(t, 503, rec, 'REAL STATE NOT SAVED')
         for f in found: txt = txt.replace(f, S.fmap[f][1])
         body = txt.encode('latin-1')
         h2 = without(hdrs, 'content-length', 'transfer-encoding', 'accept-encoding') + [['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None]]
         rec['swapped'] = ['body']
         status, out = refresh(host, line, h2, body, rec)
+        if status != 502 and S.st.get('inflight'):    # an outcome without a rotation (a revoke, an error reply)
+            try: S.mark(None)
+            except OSError: status, out = 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'; rec['events'].append('REAL STATE NOT SAVED')
         S.replay[key] = (time.time(), out, status)
     log(**rec); t.sendall(out)
     return status != 502
@@ -451,13 +490,14 @@ def refresh(host, line, hdrs, body, rec):
     try:
         with upstream(host) as u:
             u.sendall(build(line, hdrs) + body)
-            urf = u.makefile('rb'); rline, rh = parse(read_head(urf) or b'x')
+            urf = u.makefile('rb'); rhead = read_head(urf) or b'x'; rline, rh = parse(rhead)
             status, rbody = int(rline.split(' ')[1]), b''
             for _, d in body_pieces(urf, rh, True):
                 rbody += d
                 if len(rbody) > SCAN_CAP: return bad('REAL REFRESH UNREADABLE')
     except (OSError, ValueError, IndexError) as e: return bad('upstream ' + type(e).__name__)
     rec['status'] = status
+    if S.holds_real(rhead, pieces=True): return bad('real-in-reply-head')
     identity = hget(rh, 'content-encoding').strip().lower() in ('', 'identity')
     if rbody.strip() and not identity: return bad('REAL REFRESH UNREADABLE')
     if 200 <= status < 300 and rbody.strip():
@@ -473,6 +513,7 @@ def refresh(host, line, hdrs, body, rec):
                 rbody = json.dumps(j).encode(); ev.append(f'refresh rotated seq {S.st["seq"]}')
             else: ev.append(f'revoke-or-other {rec["path"]} {status}')
         except (ValueError, TypeError, KeyError): return bad('REAL REFRESH UNREADABLE')
+        except OSError: return bad('REAL STATE NOT SAVED')    # the mark stays set: the next refresh is answered locally
     elif 200 <= status < 300: ev.append(f'revoke-or-other {rec["path"]} {status}')
     elif status in (400, 401): ev.append('REAL REFRESH REJECTED: sign in again')
     if S.holds_real(rbody, pieces=True): return bad('REAL REFRESH UNREADABLE')    # nothing real leaves
@@ -485,15 +526,16 @@ def check_perms(d, uid):
             fail(1, f'refused: {p} must be owned by uid {uid}, mode {"0700" if p == d else "0600"} or stricter')
 
 def serve(a):
-    global A, S, LOGFD, UPCTX
+    global A, S, LOGFD, UPCTX, REPLAY_S
     A = a
-    if (a.upstream_map or a.upstream_ca or a.offline or a.expect_uid is not None or a.crash_after_state_write
+    if (a.upstream_map or a.replay_s is not None or a.upstream_ca or a.offline or a.expect_uid is not None or a.crash_after_state_write
             or (a.fake_lifetime is not None and a.fake_lifetime < 60)) and not a.rehearsal:
         fail(2, 'refused: test-only options need --rehearsal')
     if a.rehearsal and (EUID == 0 or os.path.realpath(a.state_dir).startswith('/var/lib/')):
         fail(2, 'refused: --rehearsal never runs as uid 0 or with its state under /var/lib (finding 5)')
     check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
     S = State(a.state_dir)
+    if a.replay_s is not None: REPLAY_S = a.replay_s
     for m in a.upstream_map or []:
         h, _, addr = m.partition('='); ip, _, port = addr.rpartition(':'); MAP[h.lower()] = (ip, int(port))
     UPCTX = ssl.create_default_context(cafile=a.upstream_ca); UPCTX.set_alpn_protocols(['http/1.1'])
@@ -545,7 +587,7 @@ def scan(a):
     pats = [(p.encode(), k) for v in vals for p, k in ((v, 'whole'), (core(v)[:16], 'first16'), (core(v)[-16:], 'last16'))]
     fakes = {p[k].encode() for p in (st['cur'], st['prev']) if p for k in ('access', 'refresh')} | ({st['token']['fake'].encode()} if st['token'] else set())
     skant = re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}')
-    out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0}
+    out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0, 'extras': 0}
 
     def scan_file(path, label):
         found, tail = set(), b''
@@ -563,14 +605,17 @@ def scan(a):
 
     for root in a.root or []:
         dev = os.lstat(root).st_dev
-        for dp, dirs, names in os.walk(root, onerror=lambda e: bad.append(e.filename)):
-            dirs[:] = [x for x in dirs if os.lstat(os.path.join(dp, x)).st_dev == dev]
+        def same_fs(x):
+            try: return os.lstat(x).st_dev == dev
+            except OSError: return False    # gone mid-walk
+        for dp, dirs, names in os.walk(root, onerror=lambda e: None if isinstance(e, FileNotFoundError) else bad.append(e.filename)):
+            dirs[:] = [x for x in dirs if same_fs(os.path.join(dp, x))]
             for name in names:
                 p = os.path.join(dp, name)
                 try: s = os.lstat(p)
                 except OSError: continue
                 if stat.S_ISREG(s.st_mode) and s.st_uid == a.uid: tot['files'] += 1; scan_file(p, p)
-    for p in a.extra or []: tot['files'] += 1; scan_file(p, p)
+    for p in a.extra or []: tot['extras'] += 1; scan_file(p, p)    # never counted as scanned (review fix 6)
     pids = a.pid or ([int(x) for x in os.listdir('/proc') if x.isdigit()] if a.procs else [])
     for pid in pids:
         try:
@@ -581,7 +626,7 @@ def scan(a):
     for line in out + [f'UNREADABLE {b}' for b in bad]: print(line)
     why = ('real value found' if out else 'unreadable' if bad else
            'nothing scanned' if not tot['files'] or not tot['bytes'] or ((a.procs or a.pid) and not tot['procs']) else '')
-    print(f'scan: {"FAIL " + why if why else "OK"} files={tot["files"]} bytes={tot["bytes"]} procs={tot["procs"]} hits={len(out)}')
+    print(f'scan: {"FAIL " + why if why else "OK"} files={tot["files"]}' + (f' extras={tot["extras"]}' if a.extra else '') + f' bytes={tot["bytes"]} procs={tot["procs"]} hits={len(out)}')
     sys.exit(1 if why else 0)
 
 def main():
@@ -596,6 +641,7 @@ def main():
     for o in ('--state-dir', '--ca-dir', '--log'): p.add_argument(o, required=True)
     p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int)
     p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca'); p.add_argument('--expect-uid', type=int)
+    p.add_argument('--replay-s', type=int)
     for o in ('--rehearsal', '--offline', '--crash-after-state-write'): p.add_argument(o, action='store_true')
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)

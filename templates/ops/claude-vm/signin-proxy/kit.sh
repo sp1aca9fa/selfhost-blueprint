@@ -15,7 +15,7 @@ REAL="$K/real" CA="$K/ca" RH="$K/real-home" W="$K/work" TBL="inet signin_proxy_k
 LOG="$W/log.jsonl" PROMPT='Reply with the single word pong' MOUNTS=("$R/" "$R/tmp" "$R/var/tmp" "$R/dev/shm" "$R/run")
 SYSPATH=/usr/local/bin:/usr/bin:/bin
 [ -z "$R" ] || SYSPATH="$PATH" # tests: the fakes' PATH (BOX_ROOT needs the marker above)
-PY=(python3 -I -B "$SRC/proxy.py")
+PY=(python3 -I -B "$SRC/proxy.py") # run and cleanup switch to root's copy in $K (review fix 7)
 PORT="" P="" RCPID="" RES=""
 
 die() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -40,8 +40,12 @@ fenv() {
     NODE_EXTRA_CA_CERTS="$FH/kit-ca.pem" DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1)
   [ "$1" != token ] || FENV+=("CLAUDE_CODE_OAUTH_TOKEN=$(cat "$W/fake-token")")
 }
+# Root never writes through a path in $FH or the owner's home that its user could have replaced (review fix 4): install
+# -o (lchown, a new file) for files it hands over, runuser for edits in place.
+handover() { install -o "$1" -g "$(id -gn "$1")" -m "$2" "$3" "$4"; }
 start_proxy() {
-  "${PY[@]}" serve --state-dir "$REAL" --ca-dir "$CA" --log "$LOG" --fake-lifetime 600 >"$W/proxy.out" 2>&1 &
+  # The subshell undoes cleanup's ignored INT, TERM and HUP, so the kill below still stops it.
+  (trap - INT TERM HUP; exec "${PY[@]}" serve --state-dir "$REAL" --ca-dir "$CA" --log "$LOG" --fake-lifetime 600) >"$W/proxy.out" 2>&1 9>&- &
   echo $! >"$K/proxy.pid"
   local i pid=$!
   for i in $(seq 300); do
@@ -51,13 +55,16 @@ start_proxy() {
   done
   [ -n "$PORT" ] || { echo "$NAME: the proxy did not start: $(last "$W/proxy.out")"; return 1; }
   P="http://127.0.0.1:$PORT"
+  # Only root and sp-fake reach the port (review fix 8): no other box account can use the real sign-in through it.
+  [ -z "${1:-}" ] || ! nft list table $TBL >/dev/null 2>&1 || nft add rule $TBL out meta skuid != { 0, "$1" } oifname lo tcp dport "$PORT" reject ||
+    { echo "$NAME: the nft rule for port $PORT failed"; return 1; }
 }
 # A case's record for the verdict: name, the log's line count at its start and end, the kit's own result, why.
 rec() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$(nlog)" "$3" "$(echo "$4" | tr -d '\t\n' | cut -c1-200)" >>"$W/cases.tsv"; say "  $1: $3 $4"; }
 # The fake login's expiry (any numeric key matching /expir/i, its unit kept) set a minute in the past, in place (owner
 # and mode kept), so the next claude must refresh through the proxy (F7; spec 1b "forced or waited for"). Prints nothing.
 expire() {
-  python3 -I -c 'import json, sys, time
+  runuser -u "$FU" -- python3 -I -c 'import json, sys, time
 p = sys.argv[1]; j = json.load(open(p)); n = []
 def walk(o):
     for k, v in (o.items() if isinstance(o, dict) else enumerate(o) if isinstance(o, list) else ()):
@@ -98,23 +105,28 @@ run() {
   trap 'exit 130' INT TERM HUP
   umask 077
   mkdir -p "$K" "$REAL" "$CA" "$RH" "$W" "$K/bin" && chmod 700 "$K" "$REAL" && : >"$W/kit-out.txt"
+  install -o root -m 700 "$SRC/proxy.py" "$K/proxy.py" && PY=(python3 -I -B "$K/proxy.py")
   local T0 FUID VER s i pid ok why
   T0="$(date +%s)"
   say "$NAME: setup (a few minutes): user $FU, Claude Code for it, the kit CA, the nft table"
   useradd --system --create-home --home-dir "$FH" --shell /usr/sbin/nologin "$FU"
   FUID="$(id -u "$FU")"
   [[ "$FUID" =~ ^[1-9][0-9]*$ ]] && [ "$FUID" != "$OUID" ] || die "$FU has uid $FUID"
+  # Cleanup deletes every file of this uid: refuse a uid that already owns files (review fix 5). fake.uid, which
+  # cleanup's deletion needs, is written only after this check.
+  t="$(find "${MOUNTS[@]}" -xdev -path "$FH" -prune -o -uid "$FUID" -print -quit 2>/dev/null)"
+  [ -z "$t" ] || die "uid $FUID of the new user $FU already owns files ($t); nothing of them is touched"
   echo "$FUID" >"$K/fake.uid"
   mkdir -p "$FH/tmp" "$FH/work" "$FH/.claude"
   chown -R "$FU:" "$FH"
+  "${PY[@]}" ca "$CA" || die "proxy.py ca failed"
+  install -o root -m 644 "$CA/ca.pem" "$FH/kit-ca.pem" # before any $FU process runs
   asf curl -fsSL --proto '=https' -o "$FH/.claude-install.sh" https://claude.ai/install.sh || die "cannot download the Claude Code installer"
   asf bash "$FH/.claude-install.sh" >"$W/install.out" 2>&1 || die "the Claude Code installer failed: $(last "$W/install.out")"
   t="$(readlink -f "$FH/.local/bin/claude")" && [ -x "$t" ] || die "no claude in $FH/.local/bin after the installer"
   install -m 755 "$t" "$K/bin/claude"
   VER="$(real "$K/bin/claude" --version 2>/dev/null | head -1)"
   printf 'version=%s\n' "$VER" >"$W/meta"
-  "${PY[@]}" ca "$CA" || die "proxy.py ca failed"
-  install -m 644 "$CA/ca.pem" "$FH/kit-ca.pem"
   printf 'table %s { chain out { type filter hook output priority 0; policy accept;\n meta skuid %s oifname != "lo" counter log prefix "spkit-reject " reject; }; }\n' \
     "$TBL" "$FUID" | nft -f -
   say "1/3 the setup-token: on the PC run 'claude setup-token' and paste the token here (hidden; never shown or stored outside this kit)"
@@ -131,20 +143,20 @@ run() {
   [ "$i" = 0 ] || die "proxy.py init failed"
   if [ -f "$RH/.claude.json" ]; then # account metadata Remote Control needs; copied only if it holds no real value
     "${PY[@]}" scan --state-dir "$REAL" --uid 0 --extra "$RH/.claude.json" >"$W/meta-scan.txt" 2>&1 || die ".claude.json not copied: $(last "$W/meta-scan.txt")"
-    install -m 600 "$RH/.claude.json" "$FH/.claude.json" && chown "$FU:" "$FH/.claude.json"
+    handover "$FU" 600 "$RH/.claude.json" "$FH/.claude.json"
   fi
   : >"$LOG" && chmod 640 "$LOG" && chgrp "$(id -gn "$OWNER")" "$LOG" # the owner reads it after the run
-  start_proxy || exit 1
+  start_proxy "$FUID" || exit 1
   cd "$FH/work"
   say "token/intercept: claude -p, then one process answering at 0, 30 and 60 minutes (unattended)"
   fenv token
   s="$(nlog)"
   if timeout 300 "${FENV[@]}" claude -p "$PROMPT" >"$W/token-p.out" 2>&1 && grep -qi pong "$W/token-p.out"; then rec token-p "$s" PASS pong
   else rec token-p "$s" FAIL "claude: $(last "$W/token-p.out")"; fi
-  mkfifo -m 600 "$FH/tmp/in.fifo" && chown "$FU:" "$FH/tmp/in.fifo"
-  exec 7<>"$FH/tmp/in.fifo"
+  mkfifo -m 600 "$W/in.fifo" # in root's work dir, opened by root only (review fix 3)
+  exec 7<>"$W/in.fifo"
   s="$(nlog)"
-  "${FENV[@]}" claude -p --input-format stream-json --output-format stream-json --verbose <"$FH/tmp/in.fifo" >"$W/token-1h.out" 2>&1 &
+  "${FENV[@]}" claude -p --input-format stream-json --output-format stream-json --verbose <"$W/in.fifo" >"$W/token-1h.out" 2>&1 7>&- 9>&- &
   pid=$! ok=PASS why="replies at 0, 30, 60 min, one process"
   for i in 1 2 3; do
     [ "$i" = 1 ] || sleep 1800
@@ -158,13 +170,13 @@ run() {
   rec token-1h "$s" "$ok" "$why"
   exec 7>&-
   sleep 5 && kill "$pid" 2>/dev/null || true
-  install -m 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json" && chown "$FU:" "$FH/.claude/.credentials.json"
+  handover "$FU" 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json"
   fenv login
   say "login/intercept: Remote Control as $FU (the kit answers its trust and enable questions)"
   mkfifo -m 600 "$W/rc.fifo" && exec 8<>"$W/rc.fifo" && : >"$W/rc.start"
   printf -v t '%q ' "${FENV[@]}" claude remote-control --name sp-kit-test --spawn same-dir
   s="$(nlog)"
-  script -qfec "$t" "$W/rc.typescript" <"$W/rc.fifo" >/dev/null 2>&1 &
+  script -qfec "$t" "$W/rc.typescript" <"$W/rc.fifo" >/dev/null 2>&1 7>&- 9>&- &
   RCPID=$!
   local asked=""
   say "3/3 on the phone: Claude app, Code, the session sp-kit-test; send: $PROMPT   (waiting up to 20 minutes)"
@@ -182,40 +194,53 @@ run() {
   { nft list chain $TBL out 2>/dev/null | grep -o 'packets [0-9]*' || echo "packets unknown"
     journalctl -k -o cat --since "@$T0" 2>/dev/null | grep 'spkit-reject' | sed -nE 's/.*DST=([^ ]+).*DPT=([0-9]+).*/\1:\2/p' | sort | uniq -c || true; } >"$W/nft.txt"
   say "leak scan: files of $FU on ${MOUNTS[*]}, its processes, the kit's files (a few minutes)"
-  local args=(scan --state-dir "$REAL" --uid "$FUID" --procs --secret-file "$CA/ca.key" --secret-file "$CA/leaf.key")
+  local args=(scan --state-dir "$REAL" --uid "$FUID" --secret-file "$CA/ca.key" --secret-file "$CA/leaf.key" --root "$FH")
+  : >"$W/scan.txt"
+  if pgrep -u "$FUID" >/dev/null; then args+=(--procs); else echo "procs: none alive" >"$W/scan.txt"; fi
   for m in "${MOUNTS[@]}"; do [ ! -d "$m" ] || args+=(--root "$m"); done
   while IFS= read -r m; do args+=(--extra "$m"); done < <(find "$W" -maxdepth 1 -type f)
-  "${PY[@]}" "${args[@]}" >"$W/scan.txt" 2>&1 || true
+  "${PY[@]}" "${args[@]}" >>"$W/scan.txt" 2>&1 || true
   verdict "$W" >"$W/verdict.txt" 2>&1 || true
   if ! grep -q '^verdict: login mode works' "$W/verdict.txt"; then { echo "--- proxy log ---"; cat "$LOG"; } >>"$W/verdict.txt"; fi
   "${PY[@]}" scan --state-dir "$REAL" --uid 0 --extra "$W/verdict.txt" >/dev/null 2>&1 || echo "verdict: not kept, it held a real value" >"$W/verdict.txt"
-  install -m 644 "$W/verdict.txt" "$RES" && chown "$OWNER:" "$RES"
+  handover "$OWNER" 644 "$W/verdict.txt" "$RES"
   sed '/^--- proxy log ---$/,$d' "$W/verdict.txt"
 }
 
 cleanup_body() {
+  trap '' INT TERM HUP # a second Ctrl-C never leaves the box half undone (review fix 9)
   set +e; cd /
-  local fuid="" rv="" s left=() m f
+  local fuid="" rv="" s left=() m f n note="" lo=""
   owner || true
-  fuid="$(cat "$K/fake.uid" 2>/dev/null || id -u "$FU" 2>/dev/null)"
+  [ ! -f "$K/proxy.py" ] || PY=(python3 -I -B "$K/proxy.py")
+  fuid="$(cat "$K/fake.uid" 2>/dev/null)"
   [[ "$fuid" =~ ^[1-9][0-9]*$ ]] && [ "$fuid" != "${OUID:-}" ] || fuid=""
+  # Act on the uid only while it is still sp-fake's or free (review fix 5): a later package may have taken it.
+  n="$([ -z "$fuid" ] || getent passwd "$fuid" | cut -d: -f1)"
+  if [ -n "$n" ] && [ "$n" != "$FU" ]; then note="uid $fuid now belongs to $n: not touched; "; echo "$note"; fuid=""; fi
+  # A proxy left by an interrupted run (no PORT here): stopped before a new one starts for the logout.
+  if [ -z "$PORT" ] && [ -f "$K/proxy.pid" ]; then s="$(cat "$K/proxy.pid")"; ! kill -0 "$s" 2>/dev/null || { kill "$s"; for f in $(seq 50); do kill -0 "$s" 2>/dev/null || break; sleep 0.1; done; }; fi
   [ -z "$RCPID" ] || kill "$RCPID" 2>/dev/null
   [ -z "$fuid" ] || pkill -KILL -U "$fuid"
   # The test grant: revoked by the fake side's logout through the proxy, which swaps in the current real refresh
   # token (plan section 6; rehearsal B: POST platform.claude.com/v1/oauth/token/revoke). Never a spent one.
   if [ -f "$REAL/state.json" ] && [ -f "$W/fake-creds.json" ] && [ -x "$FH/.local/bin/claude" ] && id -u "$FU" >/dev/null 2>&1; then
-    [ -n "$PORT" ] && kill -0 "$(cat "$K/proxy.pid")" 2>/dev/null || start_proxy
+    [ -n "$PORT" ] && kill -0 "$(cat "$K/proxy.pid")" 2>/dev/null || start_proxy "$fuid"
     if [ -n "$PORT" ]; then
-      [ -f "$FH/.claude/.credentials.json" ] || { install -m 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json" && chown "$FU:" "$FH/.claude/.credentials.json"; }
+      [ -f "$FH/.claude/.credentials.json" ] || handover "$FU" 600 "$W/fake-creds.json" "$FH/.claude/.credentials.json"
       s="$(nlog)"
       fenv login
-      (cd "$FH" && timeout 120 "${FENV[@]}" claude auth logout >"$W/logout.out" 2>&1)
+      (cd "$FH" && timeout -k 10 120 "${FENV[@]}" claude auth logout >"$W/logout.out" 2>&1 9>&-) || lo="logout exit $?: $(last "$W/logout.out"); "
       rv="$(tail -n +"$((s + 1))" "$LOG" | grep '"host": "platform.claude.com"' | grep revoke | grep -oE '"status": [0-9]+' | tail -1 | grep -oE '[0-9]+$')"
-    fi
-    rv="revoke via fake-side logout: $([ -n "$rv" ] && echo "upstream $rv" || echo "no revoke request seen"); "
+    else lo="logout not run: the proxy did not start; "; fi
+    # Only a 2xx revoke ends the test grant (review fix 11).
+    rv="revoke via fake-side logout: $lo$([ -n "$rv" ] && echo "upstream $rv" || echo "no revoke request seen"); "
+    [[ "$rv" == *"upstream 2"[0-9][0-9]";"* ]] || rv+="WARN grant not revoked (it ends at its own end date); "
   elif [ -e "$K" ]; then rv="no revoke (no test sign-in in the proxy's state; it ends at its own end date); "
   fi
-  [ ! -f "$K/proxy.pid" ] || { s="$(cat "$K/proxy.pid")"; kill "$s" && wait "$s"; } 2>/dev/null # its last write done
+  # Its last write done; KILL after 10 s.
+  [ ! -f "$K/proxy.pid" ] || { s="$(cat "$K/proxy.pid")"; kill "$s" && for f in $(seq 100); do kill -0 "$s" || break; sleep 0.1; done
+    ! kill -0 "$s" || kill -KILL "$s"; wait "$s"; } 2>/dev/null
   [ -z "$fuid" ] || pkill -KILL -U "$fuid"
   [ -z "$fuid" ] || for m in "${MOUNTS[@]}"; do [ ! -d "$m" ] || find "$m" -xdev -user "$fuid" -delete 2>/dev/null; done
   ! id -u "$FU" >/dev/null 2>&1 || userdel -r "$FU" 2>/dev/null
@@ -228,13 +253,14 @@ cleanup_body() {
   [ ! -e "$FH" ] || left+=("$FH")
   ! id -u "$FU" >/dev/null 2>&1 || left+=("user $FU")
   ! nft list table $TBL >/dev/null 2>&1 || left+=("nft table $TBL")
+  ! pgrep -f "proxy.py serve --state-dir $REAL" >/dev/null || left+=("a proxy.py serve process")
   [ -z "$fuid" ] || for m in "${MOUNTS[@]}"; do
     f="$([ ! -d "$m" ] || find "$m" -xdev -uid "$fuid" -print -quit 2>/dev/null)" && [ -z "$f" ] || left+=("$f"); done
   if [ ${#left[@]} -gt 0 ]; then f="cleanup: FAIL left: ${left[*]}"
-  elif [ -n "$fuid$rv" ]; then f="cleanup: OK (${rv}real files, CA, $FU and its files, nft table removed)"
+  elif [ -n "$fuid$rv" ]; then f="cleanup: OK (${note}${rv}real files, CA, $FU and its files, nft table removed)"
   else f="cleanup: OK (nothing left)"; fi
   echo "$f"
-  [ -z "$RES" ] || [ ! -f "$RES" ] || echo "$f" >>"$RES"
+  [ -z "$RES" ] || [ ! -f "$RES" ] || printf '%s\n' "$f" | runuser -u "$OWNER" -- bash -c 'cat >>"$1"' _ "$RES"
   [ ${#left[@]} = 0 ]
 }
 
@@ -262,7 +288,9 @@ def case(n, need):
     s, e, st, why = cases[n]
     w = [x for x in L[s:e] if 'method' in x]
     if st != 'PASS': return 'FAIL ' + why
-    if not w: return 'FAIL proxy saw nothing'
+    if not w:
+        c = collections.Counter(e.split(' ')[0] for x in L[s:e] for e in ev(x))
+        return 'FAIL proxy saw no request; events: ' + (', '.join(f'{k} {n}' for k, n in sorted(c.items())) or 'none')
     return need(w, L[s:e])
 def tok_p(w, a):
     un = sorted({e.split()[1].split(':')[0] for x in a for e in ev(x) if e.startswith('unswapped ')})
@@ -286,7 +314,7 @@ ref = 'PASS 2 forwarded by the kit\'s -p runs (rotated, stored, 2xx after each)'
 sc = rd('scan.txt').strip().splitlines()
 leak = ('PASS ' if sc and sc[-1].startswith('scan: OK') else 'FAIL ') + ('; '.join(sc[-6:]) if sc else 'no scan output')
 ns = collections.Counter(x['host'] for x in L if x.get('not_scanned'))
-bad = collections.Counter(e for x in L for e in ev(x) if e.startswith(('foreign', 'REAL ', 'real-in-reply not')))
+bad = collections.Counter(e for x in L for e in ev(x) if e.startswith(('foreign', 'REAL ', 'real-in-reply not', 'real-in-reply-head', 'fake-unknown')))
 print(f'signin-proxy-kit: claude {meta.get("version", "unknown")}, upstream {"stub, REHEARSAL" if reh else "real"}, fakes plain')
 print(f'token/intercept  -p:  {r["tp"]}\ntoken/intercept  1h:  {r["th"]}\nlogin/intercept  rc:  {r["rc"]}')
 print(f'login/intercept  refresh: {ref}; Remote Control\'s own: {own}\nleak scan:            {leak}')

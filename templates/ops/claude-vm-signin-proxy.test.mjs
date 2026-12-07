@@ -22,6 +22,7 @@ const ENV = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
 const UID = process.getuid();
 const API = 'api.anthropic.com';
 const PLAT = 'platform.claude.com';
+const STATUS = 'status.anthropic.com'; // intercepted (a suffix name), outside the swap list
 const LOGS = []; // { log, out } of every run of the unmutated proxy, for R9
 const REALS = new Set(); // every real value any stub knew, for R9
 let T, KIT, STUBCA, KITPEM;
@@ -48,7 +49,7 @@ before(() => {
   T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'signin-proxy-')));
   KIT = join(T, 'kit-ca');
   STUBCA = join(T, 'stub-ca');
-  for (const args of [['ca', KIT], ['ca', STUBCA], ['leaf', STUBCA, API], ['leaf', STUBCA, PLAT]]) {
+  for (const args of [['ca', KIT], ['ca', STUBCA], ['leaf', STUBCA, API], ['leaf', STUBCA, PLAT], ['leaf', STUBCA, STATUS]]) {
     const p = py(args);
     assert.equal(p.status, 0, p.stderr);
   }
@@ -81,7 +82,7 @@ async function world(file = PROXY, extra = []) {
   w.start = (more = extra) => new Promise((res, rej) => {
     const p = spawn('python3', ['-I', '-B', file, 'serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log,
       '--rehearsal', '--offline', '--expect-uid', String(UID), '--fake-lifetime', '30', '--upstream-ca', join(STUBCA, 'ca.pem'),
-      '--upstream-map', `${API}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`, ...more],
+      '--upstream-map', `${API}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${STATUS}=127.0.0.1:${w.stub.port}`, ...more],
     { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
     w.proc = p;
     w.exited = new Promise((r) => p.on('exit', (code, sig) => r({ code, sig })));
@@ -306,6 +307,8 @@ async function r8(file = PROXY) {
     assert.equal(other.status, 1);
     assert.match(other.stdout, /^scan: FAIL nothing scanned files=0 /, 'a file of another uid is not counted');
     assert.match(scan('--uid', String(UID), '--root', empty).stdout, /^scan: FAIL nothing scanned files=0 /);
+    assert.match(scan('--uid', String(UID), '--root', empty, '--extra', join(clean, 'ok')).stdout, /^scan: FAIL nothing scanned files=0 extras=1 /,
+      'extra files never count as scanned (review fix 6)');
   } finally { child.kill(); }
 }
 
@@ -400,9 +403,9 @@ test('R10 WebSocket: the stub sees the real token in the upgrade, frames echo un
 
 test('R11 upstream-issued: a session credential from a reply passes unchanged, also after a restart; one never issued is 403', () => r11());
 
-test('R12 an unreadable 2xx refresh reply (not JSON, brotli) gives 502 REAL REFRESH UNREADABLE and no real value', async () => {
+test('R12 an unreadable 2xx refresh reply (not JSON, brotli) gives 502 REAL REFRESH UNREADABLE and no real value; the next refresh is a local 400, never resent', async () => {
   for (const mode of ['nonjson', 'brotli']) {
-    await inWorld(PROXY, [], async (w) => {
+    await inWorld(PROXY, ['--replay-s', '0'], async (w) => {
       w.stub.st.mode = mode;
       const r = await refresh(w, w.fake.refresh);
       assert.equal(r.status, 502, mode);
@@ -410,6 +413,14 @@ test('R12 an unreadable 2xx refresh reply (not JSON, brotli) gives 502 REAL REFR
       assert.ok(!leaked(r.text, w.stub.st.issued), mode);
       assert.ok(await until(() => w.events().includes('REAL REFRESH UNREADABLE')), mode);
       assert.equal(w.st().seq, 0, 'nothing stored from an unreadable reply');
+      const again = await refresh(w, w.fake.refresh);
+      assert.equal(again.status, 400, mode);
+      assert.equal(again.body.toString(), '{"error":"invalid_grant"}');
+      assert.equal(w.stub.st.refreshes, 1, 'the possibly spent real refresh token is never sent again');
+      assert.ok(await until(() => w.events().includes('REAL REFRESH LOST: sign in again')), mode);
+      await w.stop(); await w.start(['--replay-s', '0']);
+      assert.equal((await refresh(w, w.fake.refresh)).status, 400, 'the mark survives a restart');
+      assert.equal(w.stub.st.refreshes, 1);
     });
   }
 });
@@ -473,11 +484,11 @@ test('R17 crash after the state write: restarted, the previous fake reaches the 
 test('R18 revoke after a rotation reaches the stub with the rotated real refresh token, never the spent one', async () => {
   await inWorld(PROXY, [], async (w) => {
     assert.equal((await refresh(w, w.fake.refresh)).status, 200);
-    const r = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/revoke', headers: json, body: { token: w.fake.refresh, token_type_hint: 'refresh_token' } });
+    const r = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/token/revoke', headers: json, body: { token: w.fake.refresh, token_type_hint: 'refresh_token' } });
     assert.equal(r.status, 200);
     assert.deepEqual(w.stub.st.revoked, [w.stub.st.refresh]);
     assert.notEqual(w.stub.st.revoked[0], w.real.refresh);
-    assert.ok(await until(() => w.events().includes('revoke-or-other /v1/oauth/revoke 200')));
+    assert.ok(await until(() => w.events().includes('revoke-or-other /v1/oauth/token/revoke 200')));
   });
 });
 
@@ -511,6 +522,68 @@ test('R20 an unknown fake gets 400 invalid_grant in a refresh body (nothing forw
 
 test('R21 a credential-like key in a /v1/messages reply is not recorded; a later request with it is foreign', () => r21());
 
+test('R22 a state write that fails: before the send, 503 and nothing sent; after the reply, 502 and the next refresh a local 400', async () => {
+  await inWorld(PROXY, ['--replay-s', '0'], async (w) => {
+    fs.chmodSync(w.state, 0o500);
+    try { assert.equal((await refresh(w, w.fake.refresh)).status, 503); } finally { fs.chmodSync(w.state, 0o700); }
+    assert.equal(w.stub.st.seen.length, 0);
+    assert.ok(await until(() => w.events().includes('REAL STATE NOT SAVED')));
+    w.stub.st.delay = 600;
+    const p = refresh(w, w.fake.refresh);
+    assert.ok(await until(() => w.stub.st.seen.length === 1), 'the request reached the stub');
+    fs.chmodSync(w.state, 0o500);
+    try { assert.equal((await p).status, 502); } finally { fs.chmodSync(w.state, 0o700); }
+    assert.equal(w.stub.st.refreshes, 1);
+    assert.equal(w.st().seq, 0);
+    assert.equal((await refresh(w, w.fake.refresh)).status, 400);
+    assert.equal(w.stub.st.refreshes, 1, 'the spent real refresh token is not sent again');
+    assert.equal(fs.existsSync(join(w.state, 'state.json.tmp')), false);
+  });
+});
+
+test('R23 swap list: a fake to a host outside it passes unchanged; a refresh fake as Authorization 403; a fake in another platform body 400', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, STATUS, { path: '/api/v2/status.json', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(lastSeen(w).headers.authorization, `Bearer ${w.fake.access}`, 'unchanged');
+    assert.ok(await until(() => w.events().includes(`fake-elsewhere ${STATUS}/api/v2/status.json authorization`)));
+    const n = w.stub.st.seen.length;
+    assert.equal((await messages(w, w.fake.refresh)).status, 403);
+    assert.ok(await until(() => w.events().includes('fake-refresh-in-auth')));
+    const b = await http(w, PLAT, { method: 'POST', path: '/api/organizations/x/workspaces', headers: json, body: { name: `note ${w.fake.refresh}` } });
+    assert.equal(b.status, 400);
+    assert.equal(w.stub.st.seen.length, n, 'nothing forwarded');
+    assert.ok(await until(() => w.events().includes('fake-in-body /api/organizations/x/workspaces')));
+  });
+});
+
+test('R24 request shape: absolute-form target, two Host headers, a bare LF each get 400 bad-request-shape; the stub sees nothing', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    for (const head of [`GET https://other.example/x HTTP/1.1\r\nHost: ${API}\r\nAuthorization: Bearer ${w.fake.access}\r\n\r\n`,
+      `GET /v1/models HTTP/1.1\r\nHost: ${API}\r\nHost: other.example\r\nAuthorization: Bearer ${w.fake.access}\r\n\r\n`,
+      `GET /v1/models HTTP/1.1\r\nHost: ${API}\r\nX-Junk: a\nAuthorization: Bearer k\r\n\r\n`,
+      `POST /v1/models HTTP/1.1\r\nHost: ${API}\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n`]) {
+      const c = await connect(w, API);
+      c.sock.write(head);
+      assert.equal(parseResp(await readAll(c.sock)).status, 400, JSON.stringify(head));
+    }
+    assert.equal(w.stub.st.seen.length, 0);
+    assert.ok(await until(() => w.events().filter((e) => e === 'bad-request-shape').length === 4));
+  });
+});
+
+test('R25 replies: Accept-Encoding br reaches the stub as gzip, deflate; a real value in a reply header gives 502', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    assert.equal((await messages(w, w.fake.access, undefined, { 'Accept-Encoding': 'br, gzip' })).status, 200);
+    assert.equal(lastSeen(w).headers['accept-encoding'], 'gzip, deflate');
+    assert.ok(await until(() => w.events().includes('ae-narrowed')));
+    const r = await http(w, API, { path: '/v1/echo-location', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 502);
+    assert.ok(!leaked(r.text, [w.real.access, w.real.refresh]));
+    assert.ok(await until(() => w.events().includes('real-in-reply-head')));
+  });
+});
+
 // ---- mutations: each on a copy of proxy.py; its anchor must occur exactly once, and its check must fail ----
 
 const MUTATIONS = [
@@ -521,7 +594,7 @@ const MUTATIONS = [
   ['M5 the scanner skips dot-files: R8 fails', r8, 'for name in names:', "for name in [n for n in names if not n.startswith('.')]:"],
   ['M6 body swap allowed on every host: R5 fails (the stub gets the real value)', r5, "host == PLATFORM and method == 'POST'", "method == 'POST'"],
   ['M7 issued values not recorded: R11 fails (403)', r11, 'names.append(k); s.record(v)', 'names.append(k)'],
-  ['M8 fakes left out of state.json: R17 fails (fake-unknown after the restart)', r17, 'json.dump(s.st, f)', "json.dump({**s.st, 'cur': None, 'prev': None}, f)"],
+  ['M8 fakes left out of state.json: R17 fails (fake-unknown after the restart)', r17, 'json.dump(st, f)', "json.dump({**st, 'cur': None, 'prev': None}, f)"],
   ['M9 inference replies recorded: R21 fails', r21, 'keys = [] if infer else S.record_json(body)', 'keys = S.record_json(body)'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
