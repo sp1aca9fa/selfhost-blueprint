@@ -36,6 +36,14 @@ test('missing section, unanswered, empty reason, placeholder, unknown, doubled',
   assert.deepEqual(check(D, prof('- EA1: departs: ')), ['EA1: departs without a decisions-log reference', 'EA2: unanswered', 'EA3: unanswered']);
 });
 
+test('adopted must stand alone; a reason may hold angle brackets', () => {
+  assert.deepEqual(check(D, prof('- EA1: adopted-not\n- EA2: adopted: no\n- EA3: not applicable: a < b and c > d')), [
+    'EA1: answer must be adopted, not applicable: <reason> or departs: <reference>',
+    'EA2: answer must be adopted, not applicable: <reason> or departs: <reference>',
+  ]);
+  assert.deepEqual(check(D, prof('- EA1: departs: <reference>\n- EA2: adopted\n- EA3: adopted')), ['EA1: placeholder left']);
+});
+
 test('lines after the next section do not count', () => {
   assert.deepEqual(check(D, prof('- EA1: adopted\n- EA2: adopted')), ['EA3: unanswered']);
 });

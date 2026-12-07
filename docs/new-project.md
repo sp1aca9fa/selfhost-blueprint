@@ -13,9 +13,8 @@ Write `docs/requirements/` first (templates in `templates/docs/requirements/`):
   private;
 - the plug-in contract (what a plug-in may and may not do).
 
-Answer every direction in [directions.md](directions.md) in the profile's "Directions" section
-(step 3); a departure only with the owner's OK, logged. Then
-`node <blueprint>/tools/directions-check.mjs <project>` passes.
+Decide the answer to every direction in [directions.md](directions.md) (a departure only with the
+owner's OK, logged); step 3 writes them in the profile.
 
 Ask the owner what is unclear; don't invent later-stage details.
 
@@ -68,6 +67,9 @@ the Acceptance line: `none yet` until the app has pages and a guarded seed, then
 `docs/acceptance.md` filled in from its template. Choose models with
 [claude/README.md](../claude/README.md), "Choosing per project": heavy where mistakes are silent and
 lasting, light where they are visible or recomputed.
+
+The profile's "Directions" section holds step 1's answers; then
+`node <blueprint>/tools/directions-check.mjs <project>` passes.
 
 ## 4. Tooling
 

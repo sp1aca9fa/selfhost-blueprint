@@ -2,7 +2,9 @@
 
 Directions the owner set for every app (asked one by one, 2026-12-07, W100). Every project, new or
 existing, answers each one in its `docs/agents.md`, section "Directions" (template:
-`templates/docs/agents.md`), and `tools/directions-check.mjs` fails while one is unanswered.
+`templates/docs/agents.md`), and `tools/directions-check.mjs` fails while one is unanswered. Its default scan sees the projects that
+have a profile (`<root>/*/docs/agents.md`, the `/build` projects); a project without one is not
+checked until `docs/new-project.md` step 3 gives it one.
 
 ## How a project answers
 
@@ -15,7 +17,7 @@ applicable: <reason>`, or `EA<n>: departs: <decisions-log reference>`.
   A departure is never a Claude judgment call: a choice that differs from one the owner made in
   another project is the owner's (the G46 narrowing the owner adopted, 2026-12-07).
 
-When to answer: at project start (`docs/new-project.md` step 1), at each stage start, and when this
+When to answer: at project start (`docs/new-project.md` steps 1 and 3), at each stage start, and when this
 file gains a direction (the setup review runs the check across projects).
 
 Adding or changing a direction: only from the owner's words or an owner-approved proposal, with its

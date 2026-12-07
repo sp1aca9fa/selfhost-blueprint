@@ -5,7 +5,8 @@
 //   node tools/directions-check.mjs [--root <folder>] [<project folder>...]
 //
 // - Directions: the `| EA<n> |` rows of docs/directions.md beside this tool.
-// - Projects: the folders named, else every `<root>/*/docs/agents.md` (root: this repo's parent).
+// - Projects: the folders named, else every `<root>/*/docs/agents.md` (root: this repo's parent);
+//   a folder with no profile is not a /build project and is not listed.
 // - A project answers in its docs/agents.md, section "## Directions", lines `- EA<n>: <answer>`:
 //   `adopted` (optionally followed by text), `not applicable: <reason>`, `departs: <reference>`.
 //   An empty reason or reference, a placeholder (`<...>`), any other answer, a missing or doubled id,
@@ -50,8 +51,8 @@ export function check(directionsText, profileText) {
     if (seen.has(id)) { problems.push(`${id}: answered twice`); continue; }
     seen.set(id, answer);
     if (!ids.includes(id)) { problems.push(`${id}: not a direction`); continue; }
-    if (/<[^>]*>/.test(answer)) { problems.push(`${id}: placeholder left`); continue; }
-    if (/^adopted\b/.test(answer)) continue;
+    if (/^<[^<>]*>$|: *<[^<>]*>$/.test(answer)) { problems.push(`${id}: placeholder left`); continue; }
+    if (/^adopted(\s|$)/.test(answer)) continue;
     const na = answer.match(/^not applicable *: *(.*)$/);
     if (na) { if (!na[1].trim()) problems.push(`${id}: not applicable without a reason`); continue; }
     const dep = answer.match(/^departs *: *(.*)$/);

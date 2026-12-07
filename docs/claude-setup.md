@@ -150,6 +150,8 @@ slug). It lets the call through on any error or bad input: it counts spend, it g
 
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
 `"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.
+Check it once after wiring (a renamed Agent tool would let every call through unseen):
+`echo '{"tool_name":"Agent","tool_input":{"description":"x"}}' | node <blueprint>/tools/agent-slug-gate.mjs; echo $?` prints the refusal and `2`.
 
 ### Brief first (one-week trial, I38)
 
