@@ -74,13 +74,14 @@ def admin_event(e):
     """vmadmin's own command: its login id names vmadmin and its process sits in a login session's scope (made by
     root: no unit's process can move into one). A process with no login id may set one without privilege, so the
     id alone proves nothing. A process gone before its chain was read: its parent as the audit record names it
-    (a child is born in its parent's cgroup)."""
+    (a child is born in its parent's cgroup). One read while exiting (its exe unreadable, a zombie) likewise: the
+    install's own write of the managed settings tripped that way (2026-12-08)."""
     if e.get('auser') != ADMIN:
         return False
     c = [p for p in e.get('chain') or [] if isinstance(p, dict)]
     if c and same_proc(e):
         p = c[0]
-    elif len(c) > 1 and c[0].get('gone') and c[0].get('pid') == e.get('pid') and e.get('ppid') and c[1].get('pid') == e.get('ppid') and not c[1].get('gone'):
+    elif len(c) > 1 and (c[0].get('gone') or c[0].get('exe') is None) and c[0].get('pid') == e.get('pid') and e.get('ppid') and c[1].get('pid') == e.get('ppid') and not c[1].get('gone'):
         p = c[1]
     else:
         return False

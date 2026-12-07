@@ -39,7 +39,7 @@ NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
 AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
 PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack)
-TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq)
+TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq conntrack)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
 V=(virsh -c qemu:///system)
 CHANGED=0

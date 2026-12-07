@@ -69,6 +69,7 @@ esac`,
 while [ $# -gt 1 ]; do [ "$1" = -o ] && o="$2"; shift; done
 cp "$FAKE/www/\${1##*/}" "$o" 2>/dev/null || exit 22`,
   gpgv: 'echo "gpgv $*" >>"$FAKE/log"; [ ! -f "$FAKE/gpgv-fail" ]',
+  conntrack: 'echo "conntrack $*" >>"$FAKE/log"',
   dnsmasq: '[ ! -f "$FAKE/dnsmasq-no-nftset" ] && echo "Compile time options: IPv6 GNU-getopt DBus no-UBus i18n IDN2 DHCP DHCPv6 no-Lua TFTP conntrack ipset nftset auth cryptohash DNSSEC loop-detect inotify dumpfile" || echo "Compile time options: IPv6 ipset"',
   'qemu-img': 'echo "qemu-img $*" >>"$FAKE/log"; [ "$1" != convert ] || cp "$4" "$5"',
   'cloud-localds': 'echo "cloud-localds $*" >>"$FAKE/log"; cp "$2" "$FAKE/user-data"; cp "$3" "$FAKE/meta-data"; cp "$2" "$1"',

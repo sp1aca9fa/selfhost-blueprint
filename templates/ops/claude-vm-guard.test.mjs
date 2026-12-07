@@ -510,6 +510,8 @@ test('G52 guard: vmadmin is exempt only in a login session scope; a login id for
     ev(2, 2, ['g52-cred'], [own, sudo, SYSD], { auser: 'vmadmin' }),
     // set-token's install, gone before its chain was read: its parent (sudo) as the record names it
     ev(3, 3, ['g52-cred'], [{ pid: 9, gone: true }, sudo, SYSD], { auser: 'vmadmin', exe: '/usr/bin/install', pid: 9, ppid: 8, uid: '0' }),
+    // guest setup's install read while exiting (exe unreadable): its parent likewise (2026-12-08 trip)
+    ev(4, 4, ['g52-guard'], [{ ...own, exe: null }, sudo, SYSD], { auser: 'vmadmin', exe: '/usr/bin/install', pid: 9, ppid: 8, uid: '0' }),
   ];
   assert.deepEqual(judge([beat(1, 1), ...quiet]), [['arm']]);
   const unit = { pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' };
@@ -519,6 +521,8 @@ test('G52 guard: vmadmin is exempt only in a login session scope; a login id for
     ['gone, its parent in a unit', [{ pid: 9, gone: true }, { ...unit, pid: 8 }, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
     ['gone, no parent named', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9 }],
     ['gone, another parent than the record names', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 4 }],
+    ['exe unreadable, its parent in a unit', [{ ...own, exe: null }, { ...unit, pid: 8 }, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
+    ['exe unreadable, no parent named', [{ ...own, exe: null }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: undefined }],
     ['gone, its parent gone too', [{ pid: 9, gone: true }, { pid: 8, gone: true }], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
     ['a pid taken again by a session process', [own], { exe: '/usr/bin/cat' }],
     ['a scope only named like a session', [{ ...own, unit: '0::/system.slice/session-3.scope' }, SYSD], {}],
