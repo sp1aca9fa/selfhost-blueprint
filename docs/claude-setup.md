@@ -140,6 +140,17 @@ with no file change) stays with the rule. A project whose rules name another han
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
 `"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
 
+### Agent slug gate
+
+`/build` asks every agent description to start `<slug>: ` so `tools/spend-view.mjs` can count spend
+per task; sessions skipped it (44 of 245 descriptions had it, 2026-11-30 to 12-07, W103).
+`tools/agent-slug-gate.mjs`, a PreToolUse hook on the Agent tool, refuses a start whose description
+does not match `^[a-z0-9][a-z0-9-]*: `, and Claude retries with one (outside `/build`, a short topic
+slug). It lets the call through on any error or bad input: it counts spend, it guards nothing.
+
+Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
+`"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.
+
 ### Brief first (one-week trial, I38)
 
 `/brief` (`claude/commands/brief.md`) has Claude write a short brief before acting on any request

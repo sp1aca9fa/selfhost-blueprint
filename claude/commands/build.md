@@ -364,7 +364,8 @@ Then:
    agent starts cold). To keep builders cheap:
    - Each agent's description starts `<slug>: ` (the task's `Ship-Task` slug), so spend can be
      counted per task; the main session checks the description against `^[a-z0-9][a-z0-9-]*: `
-     before each start.
+     before each start (where the agent slug gate is wired, `docs/claude-setup.md`, it refuses
+     a start without the prefix).
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
