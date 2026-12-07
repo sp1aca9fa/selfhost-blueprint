@@ -109,8 +109,8 @@ one), and an idle session's older reading never replaces a newer one (deleting t
 wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` starts an agent only while it can finish before a limit; when none fits it writes the
-hand-off and does the work itself until the reset (never a review), waiting only when nothing is
-left (section 5's usage rule). The line also shows the
+hand-off and keeps working alone (never a gate's review) until a limit stops it, never ending the
+run before the weekly limit; other sessions' agents are logged, not counted (section 5's usage rule, W101). The line also shows the
 session's `/build` task and its expected finish (`w62-eta ~14:00`, `late` once passed, or `paused`),
 from `<project_dir>/.agent-runs/*/eta.json` (format in `claude/commands/build.md`, "ETA (W62)").
 After rolling these tools back to an older commit, an older reader shows usage unknown until the next
@@ -345,7 +345,8 @@ which changes what a reviewer looks for:
   (cache misses, polling, builders before their first edit, context over 200k). Run it from the
   project's folder or with `--project`. It shows the shape of the spend, not a bill, and it says
   nothing about quality; only drills do that. Task rows start with tasks begun after 2026-11-07,
-  when agent descriptions began carrying the slug.
+  when agent descriptions began carrying the slug; a description without it counts under a leading
+item id, shown `<id> (id)` (W103).
 
 An edit to the loop or to a shared agent's text is Tier 3 trigger b when it changes reviewer inputs,
 gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance

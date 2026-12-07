@@ -49,7 +49,7 @@ that decided it.
 |---|---|---|---|
 | 0 | Nothing a user, a job or the data can notice | docs, notes, comments, tests only, a rename with unchanged tests, config with no behavior change | no spec; CHECKS only; never reviewed "to be safe" (exceptions: `Mode: actions`, section 6; doc review, section 9) |
 | 1 | Behavior changes, none in trust territory (a measure or report that feeds a money decision or a backup is Tier 2) | CLI output and glue, dev tooling, ops scripts that write no stored data, UI that shows no numbers, signals or money, new texts | spec; `builder`; CHECKS; no per-task review: the weekly system review covers its code and pages (section 10) |
-| 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy`; CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
+| 2 | Any file on the profile's trust-territory or Security paths, or a new page | data collection and parsing, checks, calculations, money, alerts, auth and access, migrations, backups and restore, imports, deletes, server scripts that deploy or write data | spec; `builder-heavy` (routine chunks `builder`, section 5 step 4); CHECKS; `code-reviewer` (+ `ux-reviewer`, `trust-reviewer` if visible); logic fixes re-reviewed |
 | 3 | Tier 2 that the normal loop cannot verify (triggers below) | a backfill on real data, a new hash-chain format, the self-update path, a check's own code | section 2 |
 
 Tier 3 triggers (only these, never mere doubt):
@@ -349,14 +349,22 @@ Then:
    (format: the blueprint's `docs/claude-setup.md`) with the spec's `Trigger:`, the expected result
    and its session line: `$CLAUDE_CODE_SESSION_ID` if this grep succeeds, else `id unknown` with the
    folder and machine: `grep -qs '<date>-<slug>' ~/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl`.
-4. Build chunk by chunk: `builder` for Tier 1, `builder-heavy` for Tier 2 and 3, design, an
-   ambiguous spec, or after a builder failed. Give the spec path, the chunk and CHECKS; never
+4. Build chunk by chunk: `builder` for Tier 1 and the routine chunks below, `builder-heavy` for the
+   rest of Tier 2, all of Tier 3, design, an ambiguous spec, or after a builder failed twice. Give the spec path, the chunk and CHECKS; never
    paste code. Small changes the project's `CLAUDE.md` names, the main session does itself (an
    agent starts cold). To keep builders cheap:
-   - Each agent's description starts `<slug>: `, so spend can be counted per task.
+   - Each agent's description starts `<slug>: ` (the task's `Ship-Task` slug), so spend can be
+     counted per task; the main session checks the description against `^[a-z0-9][a-z0-9-]*: `
+     before each start.
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
+   - Routine chunks of a Tier 1 or 2 task go to `builder` (G47 (2)) when the spec settles what to
+     build and the chunk touches no trust-territory or Security path: tests of code outside trust
+     territory, glue, docs, ops scripts that write no stored data, UI that shows no numbers, signals
+     or money. `builder-heavy` takes every other chunk: trust territory and its tests, judgment
+     calls, a builder's second failure (section 3) and every Tier 3 chunk, plan and build (the
+     profile's Tier 3 row). `log.md`: `builder: <chunk> routine|heavy (<why>)`.
    - Parallel builders: each brief names that builder's own scratch folder by absolute path,
      `<run folder>/scratch-<A|B|...>`.
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
@@ -365,7 +373,14 @@ Then:
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
-5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step 4),
+5. Gates: CHECKS, its output to `<run folder>/checks.txt` (absolute path), the file removed first
+   and the whole line grouped so every command writes there and the first failure is the status:
+   `rm -f <file>; { <CHECKS>; } > <file> 2>&1; echo "exit $?"` (several commands joined with `&&`
+   inside the braces, never `;`). The gate passes only on `exit 0` with more than 0 tests run
+   (`node --test`: `ℹ tests 0` fails, as section 1's CHECKS line says); anything else, or no file,
+   fails. The session reads only the counts and failure lines, never the whole file: `node --test`:
+   `grep -nE '^ℹ (tests|fail) |✖' <file>`; another runner: the pattern the profile's CHECKS names,
+   with none named `tail -n 40 <file>`; on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
    names one; with an acceptance file, its E2E command (the crawler gate is one of its specs), run
    only once `cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to
@@ -551,42 +566,46 @@ higher: it still counts as given, and never for the weekly ratio. A null window 
 check; no JSON line (logged `usage: unknown (no output)`) skips both, so agents start unchecked, as
 in a run with no status line (`claude -p`). `stale` and the top-level `ageSeconds` are for the log
 only. The check runs in a reply after the one that writes the
-hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
-(`agentsOther`, when not null) count among the agents already running, at 30 each (the highest
-expected cost, until usage.mjs reports what kind each is).
-5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of the agents already
-running plus its own stays under 100. Expected costs, in percent of the 5-hour window on the Max
-plan: a builder or builder-heavy chunk 30 (measured 2026-12-04 for a Tier 3 Opus builder at xhigh;
-high taken the same until measured); one Opus reviewer 10, a triage 5, any other agent 10, until
-measured (the Pro-plan figures were far too low); a drill batch counts as one reviewer (its runs are
-sequential and `--resume` keeps the finished ones). Give agents the work that can finish before 100.
-So fewer agents run at once as the window fills. Each time an agent returns, the main session reruns
-usage.mjs and the check. While any agents run (its own or other sessions'), the main session's own
-build work counts as one more builder (30) in the same check; when that does not fit, it does only
-light work (filing, specs, the check of a single reviewer's report) until they return. When the next
-agent does not fit but would without other sessions' agents, it holds (`hold`): light work only,
-rerunning usage.mjs and the check at each step boundary and at wakeups of at most 15 minutes; so
-too while other sessions' agents run and none fits. When it does not fit even with no agent
-running and no agent runs (its own or other sessions', `agentsOther` 0), it writes the hand-off
-first and takes the work itself until the reset: build work, specs, the check of a single
-reviewer's report (step 7), filing; never a review, a merged triage or builder-heavy's drill cases, which wait like any agent, keeping the
-hand-off current at each step boundary. Unattended, before it takes that work it schedules a `/loop`
-wakeup a few minutes after the reset, so a limit that stops it mid-turn does not end the run. Only
-with nothing left that it may do alone does it wait: unattended, with `/loop` wakeups of at most an
-hour, the last a few minutes after the reset; attended, it names the reset time and ends its turn.
-Then it continues.
+hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents (`agentsOther`) go in `log.md` only and are not counted: they show
+in `pct` as they spend (the owner, W101, 2026-12-07: "build normally.. then when it gets close to
+the 5-hour limit you stop spinning off agents").
+5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of this session's own
+agents already running plus its own stays under 100. Expected costs, in percent of the 5-hour
+window on the Max plan: a builder or builder-heavy chunk 30 (measured 2026-12-04 for a Tier 3 Opus
+builder at xhigh; high taken the same until measured); one Opus reviewer 10, a triage 5, any other
+agent 10, until measured (the Pro-plan figures were far too low); a drill batch counts as one
+reviewer (its runs are sequential and `--resume` keeps the finished ones). Give agents the work
+that can finish before 100. So fewer agents run at once as the window fills. Each time an agent
+returns, the main session reruns usage.mjs and the check. The main session's own work is never held back by the check; when it will build while the agent
+runs, its own build work counts as one more builder (30) in that agent's check, so an agent started
+beside it can still finish.
+When the next agent does not fit, the main session never ends its run by itself (W101): it writes
+the hand-off and keeps working alone until a limit stops it or the agent fits again, rerunning
+usage.mjs and the check at each step boundary. Alone it takes, in this order: build work, specs,
+the check of a single reviewer's report (step 7), filing, then the next task of the hand-off's plan or the project's to-do list that needs no owner answer,
+in its own run folder and its own checkout. While its own agents run, it never edits a file a
+running builder's brief lets it edit, nor the checkout a running reviewer reads. It may run its own self-review passes of a branch, each logged in `log.md` as
+`self-review: <what>`; they never count as or replace a gate's review, a merged triage or
+builder-heavy's drill cases, which wait like any agent, and never appear in `Ship-Reviews:` or the
+agent ledger. A fix one finds is part of the change: before the gate's review it is in the range
+that review gets; after it, in a Tier 2 or 3 task, it is a logic fix re-reviewed as in step 7 (one
+of its fix rounds). Unattended, before it takes that work it schedules `/loop` wakeups of at most an hour (Claude Code
+clamps one to 60-3600 s), the last a few minutes after the reset, so a limit that stops it mid-turn
+does not end the run. With nothing left it may do alone, it waits without ending the run:
+unattended on those wakeups, rerunning usage.mjs and the check at each; attended, it names the
+reset time and ends its turn. A wait is not a stop.
 Weekly: no throttle; the aim is the window used to 100% by its reset time, never by agents that
 would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with
 weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly `pct` rise divided by
 the 5-hour `pct` rise over the session's first full window, logged once in `log.md` as
 `weekly-ratio: <n> (<plan>)`); the ratio is account-wide, so until this session has measured it, the newest such line for the
 current plan in any project's run log (`~/code/<group>/*/.agent-runs/*/log.md`), and with none each
-5-hour cost divided by 5 (logged as an assumption). When nothing fits, the main session may build itself as above, then writes the
-hand-off, runs `/wrap` and waits for the weekly reset as for the 5-hour one.
+5-hour cost divided by 5 (logged as an assumption). When nothing fits, the main session works alone
+as above until the weekly limit stops it; it never stops before it (the owner, W101).
 A weekly window far from 100% near its reset is no reason to skip a gate or a review.
 Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
-output's `summary` and the action (`start`, `hold` while agents return, `wait 5h` and `wait weekly`
-while the main session works alone or waits)
+output's `summary` and the action (`start`, `alone 5h` and `alone weekly`
+while the main session works alone)
 at the task's first check and when the action changes, never the word "limit" (stops are counted
 by it).
 
@@ -595,6 +614,13 @@ git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents ru
 task, spec path and the files each may edit; while a task follows this file, the line "on resume:
 Read `~/.claude/commands/build.md` again"), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
+Context (G47 (1)): the main session's context past about 150k costs every later turn. The owner's
+auto-compact window of 150k (G47's step; `/autocompact` keeps it per model as
+`modelSettings.<model>.autoCompactWindow` in `~/.claude/settings.json`, or a top-level
+`autoCompactWindow`) makes Claude Code compact on its own near that size, at whatever point of a
+step it is reached; the hand-off, current at each step boundary above, makes that lose nothing.
+With neither key set, past about 150k the main session moves its next build chunk to an agent where
+one fits, never a small fix or a triage check (step 4).
 On resume after a compaction or in a new session it reads that file and compares it with
 `git status`, `git submodule foreach --recursive git status --porcelain` and, for each nested repo
 that is not a submodule and that the spec or hand-off names (the blueprint's `private/`),
