@@ -72,9 +72,9 @@ case "$*" in
     printf '{"claudeAiOauth": {"accessToken": "${REALS[0]}", "refreshToken": "${REALS[1]}", "expiresAt": 1}}' >~/.claude/.credentials.json ;;
   "auth logout") [ ! -f $F/logout-slow ] || { echo slow >$F/logout-started; ${real('sleep')} 3; }
     [ ! -f $F/logout-fail ] || { echo 'logout: network error'; exit 1; }
-    [ ! -f $F/logout-mixed ] || { lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token", "swapped": ["body"], "status": 200, "events": ["revoke-or-other /v1/oauth/token 200"]}'
-      lg '{"host": "platform.claude.com", "method": "GET", "path": "/x-revoke", "status": 200, "events": []}'
-      lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "swapped": ["body"], "status": 400, "events": []}'; exit 0; }
+    [ ! -f $F/logout-mixed ] || { lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "swapped": ["body"], "status": 400, "events": []}'
+      lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token", "swapped": ["body"], "status": 200, "events": ["revoke-or-other /v1/oauth/token 200"]}'
+      lg '{"host": "platform.claude.com", "method": "GET", "path": "/x-revoke", "status": 200, "events": []}'; exit 0; }
     lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "creds": "no-auth", "swapped": ["body"], "status": 200, "events": []}' ;;
   "-p --input-format"*) echo $$ >>$F/pids; while IFS= read -r l; do lg '${MSG}'; echo '{"type":"result","result":"pong","session_id":"s1"}'; done ;;
   "-p "*) e="$(grep -o '"expiresAt": [0-9]*' ~/.claude/.credentials.json 2>/dev/null | grep -o '[0-9]*$')"
