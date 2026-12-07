@@ -124,6 +124,11 @@ host="$1"; shift; cmd="$*"
 case "$host" in
   vmfetch@${VMIP})
     if [ -f "${f('size')}" ] && [[ "$cmd" == size\\ * ]]; then cat "${f('size')}"; exit 0; fi
+    # W98 fix 1: exit124 '<regex>': the VM's git timed out on that command (item 9); bigheads: a list of
+    # branches over 1 MiB (item 13; cut short by the box's head, it exits 141 as ssh would); linger: a process left behind, holding what this ssh was handed (item 11)
+    if [ -f "${f('exit124')}" ]; then read -r re <"${f('exit124')}"; [[ ! "$cmd" =~ $re ]] || exit 124; fi
+    if [ -f "${f('bigheads')}" ] && [[ "$cmd" == heads\\ * ]]; then yes "$(printf '0%.0s' {1..40}) $(printf 'b%.0s' {1..150})" | head -c 2000000; exit "\${PIPESTATUS[1]}"; fi
+    [ ! -f "${f('linger')}" ] || { sleep 8 </dev/null >/dev/null 2>&1 & }
     if [ -f "${f('slow')}" ]; then read -r re t <"${f('slow')}"; [[ ! "$cmd" =~ $re ]] || sleep "$t"; fi
     # W98: the bytes each answer moved, one line '<command>|<bytes>' in moved.log
     env -i "PATH=$PATH" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${SERVE}" | { n="$(set -o pipefail; tee /dev/fd/3 | wc -c)" || n="$n cut"; echo "$cmd|\${n% cut}" >>"${f('moved.log')}"; [ "$n" = "\${n% cut}" ]; } 3>&1
@@ -141,7 +146,7 @@ esac`);
   exe(join(BIN, 'id'), `u="$(cat "${f('uid')}" 2>/dev/null || echo 1000)"
 case "$1" in -u) echo "$u" ;; -un) if [ "$u" = 0 ]; then echo root; else echo owner; fi ;; *) echo "uid=$u" ;; esac`);
   exe(join(BIN, 'getent'), '[ "$1 $2" = "passwd owner" ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"');
-  exe(join(BIN, 'df'), `[ ! -f "${f('df-fail')}" ] || exit 1\nexec ${which('df')} "$@"`);
+  exe(join(BIN, 'df'), `[ ! -f "${f('df-fail')}" ] || exit 1\n[ ! -f "${f('df-slow')}" ] || { rm -f "${f('df-slow')}"; sleep 3; }\nexec ${which('df')} "$@"`);
   // the real pgrep would see other test files' processes
   exe(join(BIN, 'pgrep'), 'exit 1');
 
@@ -759,13 +764,127 @@ test('claude-vm-bundle: a same-day rerun keeps the earlier file when a branch wa
   assert.match(tail(s.out), new RegExp(`app fix2 \\(kept: ${day(0)}/app\\.bundle\\.040506\\); earlier today's kept: app\\.bundle\\.040506 \\(1 head\\(s\\) not in the new bundle\\);`));
 });
 
-test('claude-vm-bundle: a run while another holds the lock FAILs and touches nothing', () => {
+// W98 fix 1 item 11: one line on stderr, exit 1, and the running one's last-run left as it is.
+test('claude-vm-bundle: a run while another holds the lock exits 1 with one line and touches nothing, last-run included', () => {
   w(join(BD(), day(0), 'app.bundle.part'), 'the other run\'s');
+  w(join(BD(), 'last-run'), 'the other run\'s verdict\n');
   const p = spawnSync('flock', [join(BD(), '.lock'), 'bash', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 60000 });
   assert.equal(p.status, 1, p.stdout + p.stderr);
-  assert.match(tail(p.stdout), /^claude-vm-bundle: FAIL: another claude-vm-bundle is running/);
+  assert.equal(p.stdout, '');
+  assert.match(p.stderr, /^claude-vm-bundle: another claude-vm-bundle is running \(\S+\/\.lock held\); this run did nothing\n$/);
   assert.deepEqual(fs.readdirSync(join(BD(), day(0))), ['app.bundle.part']);
+  assert.equal(read(join(BD(), 'last-run')), 'the other run\'s verdict\n');
   assert.ok(!moved().length);
+});
+
+// --- W98 fix 1 ---
+// The host's git, with the test's flags: hslow (once): check()'s rev-list takes 30 s (item 8); linger: a
+// bundle verify leaves a process behind, holding what this git was handed (item 11).
+function hostGit() {
+  exe(join(BIN, 'git'), `if [ -f "${f('hslow')}" ] && [[ " $* " == *" rev-list --objects --quiet "* ]]; then rm -f "${f('hslow')}"; sleep 30 </dev/null >/dev/null 2>&1; fi
+if [ -f "${f('linger')}" ] && [[ " $* " == *" bundle verify "* ]]; then sleep 8 </dev/null >/dev/null 2>&1 & fi
+exec ${which('git')} "$@"`);
+}
+
+test('claude-vm-bundle W98 fix 1 item 1: a bundle cut by a .git/shallow planted in the VM does not check; older bundles stay; the next repo bundles', () => {
+  const app = vmdir('app');
+  commit(app, 'c3', { 'c3.txt': 'c3\n' });
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'main~1')}\n`); // c2's parent c1 left out of the VM's bundle
+  w(join(BD(), day(45), 'app.bundle'), 'old');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: the bundle did not check \([^)]*\); old bundles/);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.equal(read(join(BD(), day(45), 'app.bundle')), 'old');
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+test('claude-vm-bundle W98 fix 1 item 8: the host\'s git checking a bundle is cut at the time budget; the next repo bundles', () => {
+  hostGit();
+  w(f('hslow'));
+  const t0 = Date.now();
+  const a = bundleT('20 600 3');
+  assert.ok(Date.now() - t0 < 15000, 'not cut at the budget');
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: time budget [23] s reached; /);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+test('claude-vm-bundle W98 fix 1 item 9: the VM\'s git timing out (exit 124) before the deadline is named, never a time budget', () => {
+  w(f('exit124'), '^bundle app$\n');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: the VM's git timed out \(a FIFO or lock planted\?\); /);
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('exit124'), '^size app fix\n');
+  const b = bundle();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /; app: size of fix: the VM's git timed out \(a FIFO or lock planted\?\); partial: 1 of 3 branches bundled; /);
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 10: a branch that does not check, or a branch name it cannot take, still bundles what was taken; the repo FAILs naming it', () => {
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  const app = vmdir('app');
+  // orph: an orphan branch, its first commit cut from its bundle by a planted .git/shallow
+  g(app, 'checkout', '-q', '--orphan', 'orph');
+  commit(app, 'o1', { 'o.txt': 'o1\n' });
+  commit(app, 'o2', { 'o.txt': 'o2\n' });
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'orph')}\n`);
+  g(app, 'checkout', '-q', '-f', 'main');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /; app: branch orph: the bundle did not check \([^)]*\); partial: [12] of 4 branches bundled; /);
+  assert.ok(headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/main'));
+  assert.ok(!headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/orph'));
+  // a name git allows that the host does not take (feat+x): the others bundled, the repo FAILs naming it
+  fs.rmSync(join(app, '.git/shallow'));
+  g(app, 'branch', '-q', '-D', 'orph');
+  g(app, 'branch', '-q', 'feat+x', 'fix');
+  fs.rmSync(join(BD(), day(0)), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), new RegExp(`; app: 1 line\\(s\\) of its branches from the VM not '<sha> <plain name>', not bundled: '${g(app, 'rev-parse', 'fix')} feat\\+x'; partial: 2 of 3 branches bundled; `));
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 11: a process the VM\'s ssh or the host\'s git leaves behind never holds the next run\'s lock', () => {
+  hostGit();
+  w(f('linger'));
+  assert.equal(bundle().code, 0);
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /: OK: 2 repos bundled/);
+});
+
+test('claude-vm-bundle W98 fix 1 item 12: a skipped branch is kept by today\'s own file when this run bundled nothing of the repo', () => {
+  assert.equal(bundle().code, 0);
+  MAX1();
+  commit(vmdir('app'), 'big', { 'big.bin': randomBytes(3 << 20) });
+  w(f('slow'), '^size.app.fix 20\n');
+  const a = bundleT('20 600 3');
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: time budget [23] s reached`));
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 13: a list of branches over 1 MiB is named so; a budget already spent is 0 s, never negative', () => {
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('bigheads'));
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /; app: its list of branches is over 1 MiB; /);
+  fs.rmSync(f('bigheads'));
+  // app's df takes 3 s of a 2 s run: tool's share is spent
+  w(f('df-slow'));
+  const b = bundleT('20 2 600');
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /; tool: time budget 0 s reached/);
+  assert.doesNotMatch(b.out, /time budget -/);
 });
 
 test('vm-git-serve: a FIFO where git reads (packed-refs) makes heads time out (exit 124), never hang', () => {

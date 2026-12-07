@@ -144,8 +144,10 @@ read_repos() {
 }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).
-# main_has <repo dir> <file>: main holds that file.
-main_has() { gitc "$1" --git-dir="$1/.git" --no-replace-objects cat-file -e "refs/heads/main:$2" 2>/dev/null; }
+# main_has <repo dir> <file>: main holds that file. A git timeout is no answer: FAIL (W98 fix 1 item 3).
+main_has() { local s=0; gitc "$1" --git-dir="$1/.git" --no-replace-objects cat-file -e "refs/heads/main:$2" 2>/dev/null || s=$?; [ "$s" != 124 ] || fail "git timed out reading main in $1"; return "$s"; }
+# gt_ok: no git timed out this run (W98 fix 1 item 3): a timeout read as "absent" anywhere must not end in OK.
+gt_ok() { [ ! -s "$GTM/timed-out" ] || fail "git timed out in: $(paste -sd, "$GTM/timed-out")"; }
 # main_modules <repo dir> <git config args...>: git config on main's .gitmodules.
 main_modules() { local d="$1"; shift; gitc "$d" --git-dir="$d/.git" --no-replace-objects config --blob refs/heads/main:.gitmodules "$@"; }
 # same_as_main <repo dir>: its working .gitmodules and .gitignore are main's (both absent counts), or it fails.

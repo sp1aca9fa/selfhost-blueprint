@@ -105,4 +105,5 @@ done
 write_settings
 record_gitdirs
 write_binds
+gt_ok
 echo "repos: $NPUB public, $NPRIV private cloned; push denied on all private (good)"

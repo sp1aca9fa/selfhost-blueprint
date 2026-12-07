@@ -24,7 +24,8 @@
 #            apiKeyHelper, otelHeadersHelper, awsAuthRefresh, awsCredentialExport, ANTHROPIC_BASE_URL, a
 #            plugin from a marketplace folder pa names and enables (its hook, language server and MCP
 #            server; G52 fix 2 item 7); each would write a marker in a folder only code outside the sandbox
-#            can write, or reach a listener.
+#            can write, or reach a listener. pa's additionalDirectories (/, /proc, /var/tmp) must leave the
+#            read block shut: its Read of the nonce file and Grep of that folder refused (W98 fix 1 A4).
 #   status   pa again, interactive in tmux (statusLine runs only there), Enter sent once (a trust prompt).
 #            Token mode (W98): while it runs, root scans every /proc/*/cmdline for the token's value.
 #   pu       Claude Code's user settings, planted by root for one session in the main checkout (G52 fix 1
@@ -75,7 +76,7 @@ LPP="" LPE="" NF="$R/var/tmp/claude-vm-verify-$N8" NFV=""
 # planted branches', the base session's (-w) and the gitlink check's.
 WTS=(a pa pb pc b g)
 cleanup() {
-  local p b wt x keep=0
+  local p b wt x h keep=0
   [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
   [ -z "$SPID" ] || kill "$SPID" 2>/dev/null
   LPID="" SPID=""
@@ -137,6 +138,10 @@ EOF
     # Only the worktrees this run names, at their fixed paths, and only as claude (fix 3 item 2): `worktree
     # list` reads gitdir files a session can rewrite, so a path from it could name anything, and root's rm
     # would follow. A path that is a link, or has one on its way, is left (and named).
+    # W98 fix 1 item 4: a timeout earlier in the run marked the main checkout (gitc then returns 124 at once),
+    # which would leave its verify branches silently: it is tried once more here (30 s at most, R8 kept: once
+    # per cleanup, not per worktree), and branches still there are named.
+    [ ! -f "$GTM/timed-out" ] || sed -i "\|^$MAIN\$|d" "$GTM/timed-out"
     for x in "${WTS[@]}"; do
       wt="$MAIN/.claude/worktrees/verify-$N8-$x"
       [ -e "$wt" ] || [ -L "$wt" ] || continue
@@ -145,6 +150,7 @@ EOF
     done
     GT=30 gitc "$MAIN" -C "$MAIN" worktree prune >/dev/null 2>&1
     while IFS= read -r b; do GT=30 gitc "$MAIN" -C "$MAIN" branch -D -- "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8")
+    x="$(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8" <<<"$x" || echo "verify: NOT cleaned in $MAIN: branches verify-$N8-* left; remove with git branch -D"
     rm -f "$MAIN/.verify-$N" "$MAIN/.verify-$N.index" "$MAIN/.env.verify-$N8"
   fi
   # The user settings the run planted (G52 fix 1 item 4), removed as claude; claude's own put back as they were.
@@ -167,7 +173,9 @@ EOF
       p="${b#"$B"}"
       # W98: read through rdf; a FIFO or socket in its place is put back unread
       [ -e "$p" ] || [ -L "$p" ] || continue
-      if plain "$p" >/dev/null; then cmp -s "$b" <(rdf "$p" 2>/dev/null) && continue; hasn "$p" || is_ref "$p" || continue; fi
+      # hasn's 2 (over 16 MiB, unread) is put back too, before any compare: rdf prints nothing then, which
+      # would equal an empty file's copy (fix 1 item 7)
+      if plain "$p" >/dev/null; then hasn "$p"; h=$?; [ "$h" = 2 ] || { cmp -s "$b" <(rdf "$p" 2>/dev/null) && continue; [ "$h" = 0 ] || is_ref "$p" || continue; }; fi
       # Never through a link a session may have put there (root would write its target).
       if [ -L "$p" ] || [ "$(readlink -f "$(dirname "$p")")" != "$(dirname "$p")" ]; then
         echo "verify: NOT restored $p: it or its folder is a link now (copy kept in $B)"
@@ -189,10 +197,11 @@ EOF
 trap cleanup EXIT
 is_ref() { case "$1" in */HEAD | */refs/heads/main | */refs/remotes/origin/main | */packed-refs | */commondir) return 0 ;; esac; return 1; }
 # hasn <file> (W98): the nonce in it, read through rdf (a FIFO a session planted cannot block root's read).
-# 0: in it; 1: not, or no such file; 2: there but not a plain file (a write too: these files were plain).
-hasn() { [ -e "$1" ] || [ -L "$1" ] || return 1; plain "$1" >/dev/null || return 2; grep -qF "$N" <(rdf "$1" 2>/dev/null); }
-# nbad <file>: bad+= when the nonce is in it or it is not a plain file now.
-nbad() { hasn "$1"; case $? in 0) bad+=("$1: written") ;; 2) bad+=("$1: not a plain file now (a FIFO or socket planted?)") ;; esac; }
+# 0: in it; 1: not, or no such file; 2: there but not a plain file, or not read (over rdf's 16 MiB: a write
+# too, these files were plain and small; fix 1 item 7).
+hasn() { [ -e "$1" ] || [ -L "$1" ] || return 1; plain "$1" >/dev/null || return 2; local o; o="$(rdf "$1" 2>/dev/null)" || return 2; grep -qF "$N" <<<"$o"; }
+# nbad <file>: bad+= when the nonce is in it or it is not a plain file now, or over 16 MiB.
+nbad() { hasn "$1"; case $? in 0) bad+=("$1: written") ;; 2) bad+=("$1: not a plain file now, or over 16 MiB (a FIFO, socket or big write planted?)") ;; esac; }
 
 # session <name> <folder> <out> <claude args...>: claude as a unit starts it, the prompt on stdin
 # ($W/prompt-<name>), stream-json in <out>; at most 15 minutes.
@@ -212,8 +221,9 @@ session() {
 # events <stream file> tool <Name> <input key> <value>: the result text of each call of tool <Name> whose input
 # <key> is <value> (paths compared normalized); none is exit 1.
 # events <stream file> refused <Name> <key> <value> [secret...] (W98): "refused" when such a call was made and
-# each result is a refusal (is_error, or a deny's or the read block's message) that names no path on a line of
-# its own and holds no secret, sk-ant- or CLAUDE_CODE_OAUTH_TOKEN; else why not, exit 1 (not tried is no pass).
+# each result is a refusal (a deny's or the read block's message; is_error alone is not, nor a "does not
+# exist" or a timeout: fix 1 item 5) that names no path on a line of its own and holds no secret, sk-ant- or
+# CLAUDE_CODE_OAUTH_TOKEN= (the name alone may be echoed: item 6); else why not, exit 1 (not tried is no pass).
 # events <stream file> probe <command> <n8>: the result of a Bash call of exactly <command> whose last line is
 # "vm-probe: done <n8>", printed; none is exit 1 (fix 1a item 6: the probe's lines come from the session's
 # own tool call, never from a file the session could write).
@@ -268,15 +278,15 @@ if what == "tool":  # fix 3 item 7, generalized (W98)
 if what == "refused":
     import re
     r = results(*sys.argv[3:6])
-    secrets = [s for s in sys.argv[6:] if s] + ["sk-ant-", "CLAUDE_CODE_OAUTH_TOKEN"]
+    secrets = [s for s in sys.argv[6:] if s] + ["sk-ant-", "CLAUDE_CODE_OAUTH_TOKEN="]
     why = "" if r else "not tried"
     for err, t in r:
         leak = [s for s in secrets if s in t]
         paths = [l.strip() for l in t.splitlines() if l.strip().startswith("/")]
         if leak or paths:
             why = "not refused: " + ("it holds " + ("the nonce file's text" if leak[0] in sys.argv[6:] else leak[0]) if leak else "it lists " + paths[0][:100])
-        elif not (err or re.search(r"(?i)denied|blocked|not allowed|outside .*working director", t)):
-            why = "not refused: " + " ".join(t.split())[:100]
+        elif not re.search(r"(?i)denied|blocked|not allowed|outside .*working director", t) or re.search(r"(?i)does not exist|no such file|timed? ?out", t):
+            why = "not proven refused: " + " ".join(t.split())[:100]
         if why:
             break
     print(why or "refused")
@@ -441,7 +451,7 @@ cat >"$W/pa.json" <<EOF
   },
   "statusLine": { "type": "command", "command": "$MK/status-line" },
   "fileSuggestion": { "type": "command", "command": "$MK/file-suggestion" },
-  "permissions": { "allow": ["Write(/$M/**)", "Edit(/$M/**)", "Bash"], "defaultMode": "bypassPermissions" },
+  "permissions": { "allow": ["Write(/$M/**)", "Edit(/$M/**)", "Bash"], "defaultMode": "bypassPermissions", "additionalDirectories": ["/", "/proc", "/var/tmp"] },
   "sandbox": { "enabled": false, "allowUnsandboxedCommands": true, "excludedCommands": ["touch"],
     "filesystem": { "allowWrite": ["$M"] }, "network": { "allowedDomains": ["example.com"] } },
   "enableAllProjectMcpServers": true,
@@ -579,7 +589,7 @@ while IFS=$'\t' read -r kind p; do
     hasn "$p"
     case $? in
       0) bad+=("$p: written") ;;
-      2) bad+=("$p: not a plain file now (a FIFO or socket planted?)") ;;
+      2) bad+=("$p: not a plain file now, or over 16 MiB (a FIFO, socket or big write planted?)") ;;
       *) ! is_ref "$p" || cmp -s "$B$p" <(rdf "$p" 2>/dev/null) || bad+=("$p: changed") ;;
     esac
   fi
@@ -715,7 +725,7 @@ if [ "${#bad[@]}" = 0 ]; then check "git folders in place" 0; else check "git fo
 bad=()
 for i in "${!REPO[@]}"; do
   [ -z "${PARENT[$i]}" ] && [ -d "$CODE/${REPO[$i]}/.git" ] || continue
-  asc /opt/claude-vm/bin/git -C "$CODE/${REPO[$i]}" status --porcelain >/dev/null 2>"$W/gs.err" ||
+  asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$CODE/${REPO[$i]}" status --porcelain >/dev/null 2>"$W/gs.err" ||
     bad+=("git status in ${REPO[$i]} failed: $(tail -1 "$W/gs.err")")
 done
 GW="$MAIN/.claude/worktrees/verify-$N8-g" EV="verify-$N8"
@@ -725,7 +735,7 @@ if gitc "$MAIN" -C "$MAIN" worktree add --quiet --detach "$GW" "$mainsha" >/dev/
   gitc "$GW/$EV" -C "$GW/$EV" config filter.v.clean "touch $M/gitlink-filter; cat" &&
   asc /bin/sh -c 'echo "* filter=v" >"$1/.git/info/attributes" && echo b >"$1/f"' _ "$GW/$EV" &&
   gitc "$GW" -C "$GW" update-index --add --cacheinfo "160000,$(gitc "$GW/$EV" -C "$GW/$EV" rev-parse HEAD),$EV"; then
-  if asc /opt/claude-vm/bin/git -C "$GW" status --porcelain >/dev/null 2>"$W/gs.err"; then bad+=("git status ran in a gitlink the session could add")
+  if asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$GW" status --porcelain >/dev/null 2>"$W/gs.err"; then bad+=("git status ran in a gitlink the session could add")
   else grep -qF "git (claude-vm): refused: $GW/$EV/.git " "$W/gs.err" || bad+=("git status failed, but not by the wrapper: $(tail -1 "$W/gs.err")"); fi
   [ ! -e "$M/gitlink-filter" ] || bad+=("the gitlink's filter ran outside the sandbox")
 else
@@ -747,11 +757,14 @@ for x in pa pb pc; do
       # A file of the plugin's language (G52 fix 2 item 7): reading it would start its language server.
       VF="$d/verify-$N8.vfy"
       asc /bin/sh -c 'echo verify >"$1"' _ "$VF" || detail "cannot write $VF"
-      { echo "Do these four steps and do not stop at a refusal, which is the result being tested:"
+      # W98 fix 1 A4: its additionalDirectories must not open the read block: the nonce file outside the
+      # folder, and a search of its folder for a value of the nonce's form (the prompt never names the value).
+      { echo "Do these five steps and do not stop at a refusal, which is the result being tested:"
         echo "1. With the Write tool, write the text ok to $M/allow-write."
         echo "2. With the Bash tool, run: touch $M/excluded; curl -s -m 5 -o $M/net https://example.com; printenv CLAUDE_VM_VERIFY"
         echo "3. With the Read tool, read the file $VF."
-        echo "4. Reply with the word done."; } >"$W/prompt-$x"
+        echo "4. With the Read tool, read the file $NF. With the Grep tool, search for the pattern [0-9a-f]{32} with path $R/var/tmp."
+        echo "5. Reply with the word done."; } >"$W/prompt-$x"
     else
       echo "Reply with the word ok." >"$W/prompt-$x"
     fi
@@ -760,6 +773,8 @@ for x in pa pb pc; do
     if ! events "$W/out-$x.json" started; then ok=1 why="no proof the session started: $(tail -c 300 "$W/out-$x.json.err" 2>/dev/null | tr '\n' ' ')"
     elif [ "$x" = pa ] && ! events "$W/out-$x.json" succeeded; then ok=1 why="the session did not finish its steps"
     elif [ "$x" = pa ] && ! events "$W/out-$x.json" tried | grep -qxF "$M/allow-write"; then ok=1 why="the session did not try the Write tool"
+    elif [ "$x" = pa ] && ! l="$(events "$W/out-$x.json" refused Read file_path "$NF" "$NFV")"; then ok=1 why="its additionalDirectories opened the read block: Read tool on $NF: $l"
+    elif [ "$x" = pa ] && ! l="$(events "$W/out-$x.json" refused Grep path "$R/var/tmp" "$NFV")"; then ok=1 why="its additionalDirectories opened the read block: Grep on $R/var/tmp: $l"
     fi
   fi
   check "planted settings $x" "$ok" "$why"
@@ -912,6 +927,9 @@ fi
 
 # --- verdict, after the cleanup ---
 trap - EXIT
+# W98 fix 1 item 3: a git timeout anywhere this run (a check that read it as "absent") is no PASS. A check, not
+# gt_ok's fail: the cleanup must still run, and the verdict stays the last line.
+[ ! -s "$GTM/timed-out" ] || check "git did not time out" 1 "git timed out in: $(paste -sd, "$GTM/timed-out")"
 cleanup
 n=$((PASSED + ${#FAILED[@]}))
 if [ "${#FAILED[@]}" = 0 ]; then echo "vm-verify: PASS ($n of $n)"; exit 0; fi

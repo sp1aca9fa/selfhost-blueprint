@@ -15,3 +15,5 @@
 /.ripgreprc
 /.zprofile
 /.zshrc
+# Python byte code the tests leave beside the guard scripts.
+__pycache__/

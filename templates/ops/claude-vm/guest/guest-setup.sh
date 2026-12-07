@@ -409,11 +409,14 @@ done
 # Every submodule of a parent must be in repos.conf with its name (an empty one would fail setup-repos' check).
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = public ] && main_has "$CODE/${REPO[$i]}" .gitmodules || continue
+  # exit 1: no path in it (no submodule); any other failure (a git timeout) is no answer (W98 fix 1 item 3)
+  m="$(main_modules "$CODE/${REPO[$i]}" --get-regexp '^submodule\..*\.path$')" || [ $? = 1 ] || fail "cannot read main's .gitmodules in ${REPO[$i]}"
   while read -r key path; do
+    [ -n "$key" ] || continue
     ok=0 key="${key#submodule.}"
     for j in "${!REPO[@]}"; do [ "${PARENT[$j]}" != "${REPO[$i]}" ] || [ "${SUB[$j]}" != "$path" ] || [ "${MOD[$j]}" != "${key%.path}" ] || ok=1; done
     [ "$ok" = 1 ] || fail "${REPO[$i]} has a submodule '${key%.path}' at '$path' that repos.conf does not list with that name"
-  done < <(main_modules "$CODE/${REPO[$i]}" --get-regexp '^submodule\..*\.path$')
+  done <<<"$m"
 done
 t="$(mktemp)"
 printf '%s' "$cfg" >"$t"
@@ -443,6 +446,8 @@ fix claude 600 "$TR"
 write_settings
 record_gitdirs
 write_binds
+# a git timeout anywhere this run (a check read as "absent") leaves no stamp and no OK (W98 fix 1 item 3)
+gt_ok
 
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = private ] || continue

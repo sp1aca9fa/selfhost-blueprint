@@ -43,10 +43,11 @@ read_host_repos() {
 slug_of() { local i; for i in "${!ALLREPOS[@]}"; do [ "${ALLREPOS[$i]}" != "$1" ] || { echo "${ALLSLUGS[$i]}"; return 0; }; done; return 1; }
 
 # hgit <ssh command> <git args>: git as described at the top, with the given ssh for its one transport.
+# HGT (W98 fix 1 item 8, set only by claude-vm-bundle's hgd): seconds before git is killed (exit 124).
 hgit() {
   local s="$1"
   shift
-  env -i "PATH=$PATH" "HOME=$H" LANG=C LC_ALL=C ${SSH_AUTH_SOCK:+"SSH_AUTH_SOCK=$SSH_AUTH_SOCK"} "GIT_SSH_COMMAND=$s" GIT_SSH_VARIANT=ssh \
+  ${HGT:+timeout -k 10 "$HGT"} env -i "PATH=$PATH" "HOME=$H" LANG=C LC_ALL=C ${SSH_AUTH_SOCK:+"SSH_AUTH_SOCK=$SSH_AUTH_SOCK"} "GIT_SSH_COMMAND=$s" GIT_SSH_VARIANT=ssh \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_PROTOCOL_FROM_USER=0 \
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c protocol.ssh.allow=always "$@"
 }

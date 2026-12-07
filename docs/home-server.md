@@ -264,10 +264,13 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   `PUSH_MAX_MB` is skipped, named and alerted (push it or delete it in the VM), and the newest older
   bundle that still holds it is kept past 30 days. Each branch's size is asked before any transfer,
   and a branch is fetched without what the branches already taken hold; a repo stops at 20 transfers
-  still over the limit or at its time budget (20 min, or its share of 110 min), named in a FAIL, with
-  what it took still bundled and its older bundles kept. One run at a time; a second run the same day
-  keeps the earlier bundle beside the new one when the new one lacks any of its heads. Old bundles
-  are removed for every repo that bundled, even when another failed.
+  still over the limit, at its time budget (20 min, or its share of 110 min; the box's own check of
+  what came is cut there too) or at a branch that does not check, named in a FAIL, with what it took
+  still bundled and its older bundles kept. A bundle checks only when every object its branches reach
+  is in it; a branch name the box does not take (such as `feat+x`) is left out and named in a FAIL.
+  One run at a time: a second one while it runs exits with one line and touches nothing. A second run
+  the same day keeps the earlier bundle beside the new one when the new one lacks any of its heads.
+  Old bundles are removed for every repo that bundled, even when another failed.
 - **The check queue.** In the VM, sessions run tests, typecheck and builds through `qrun`, which
   lets `QRUN_SLOTS` run at once. `claude-vm loadtest` (about 20 min, as yourself) runs 1, 2, 4 and
   8 copies of Saku's tests and Tora's typecheck while timing Tora's page on the box, and prints a

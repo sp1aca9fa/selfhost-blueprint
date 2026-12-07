@@ -19,8 +19,12 @@
 # fetched without what the branches already taken reach (up to 64 of their tips). Per repo: 20 fetches
 # that still came over the limit (transfer skips), or its time budget (20 min or its share of 110 min,
 # the unit has 2 h), end its work with a FAIL naming why; what it took is still bundled ("partial") and
-# the repo stays failed, so none of its older bundles is pruned; the next repo is still tried. One run at
-# a time ($D/.lock). CLAUDE_VM_BUNDLE_TEST="<skips> <run s> <repo s>", with BOX_ROOT only, sets the caps.
+# the repo stays failed, so none of its older bundles is pruned; the next repo is still tried. W98 fix 1
+# item 10: any other end (a branch that did not check, a line of the VM's list that is not '<sha> <plain
+# name>', which only FAILs the repo) bundles what was taken the same way. Item 8: the host's own git on
+# the VM's data runs under the repo's deadline too (hgd); bundling what was taken gets at least 120 s past
+# it. One run at a time ($D/.lock): a second run exits 1 with one line on stderr, writes nothing, not even
+# last-run (item 11). CLAUDE_VM_BUNDLE_TEST="<skips> <run s> <repo s>", with BOX_ROOT only, sets the caps.
 # W98 same-day rerun: today's earlier bundle is kept as <repo>.bundle.<HHMMSS> (a hard link, made before
 # the new file takes the name) when the new one lacks any of its '<sha> <ref>' heads; the verdict says so.
 set -euo pipefail
@@ -47,7 +51,7 @@ read_host_repos
 
 # W98 R12: one run at a time; a second one touches nothing in $OUT.
 exec 9>>"$D/.lock"
-flock -n 9 || fail "another claude-vm-bundle is running ($D/.lock held)"
+flock -n 9 || { echo "$NAME: another claude-vm-bundle is running ($D/.lock held); this run did nothing" >&2; exit 1; }
 SKIP_MAX=20 RUN_MAX=6600 REPO_MAX=1200
 if [ -n "${CLAUDE_VM_BUNDLE_TEST:-}" ]; then
   [ -n "$R" ] || fail "CLAUDE_VM_BUNDLE_TEST is for tests only (BOX_ROOT is not set)"
@@ -62,8 +66,13 @@ chmod 700 "$OUT"
 rm -f "$OUT"/*.part
 LIMB=$((2 * MAXB / 1024 * 1024))
 DL=0
-# vmt <command>: the VM's answer, cut at the repo's deadline DL (exit 124 then).
-vmt() { local s=$((DL - SECONDS)); [ "$s" -gt 0 ] || return 124; timeout -k 10 "$s" $VMSSH "$VMURL" "$@"; }
+# vmt <command>: the VM's answer, cut at the repo's deadline DL (exit 124 then). Neither vmt nor hgd hands
+# the lock (fd 9) on: a process they leave behind never holds the next run's lock (fix 1 item 11).
+vmt() { local s=$((DL - SECONDS)); [ "$s" -gt 0 ] || return 124; timeout -k 10 "$s" $VMSSH "$VMURL" "$@" 9>&-; }
+# hgd <ssh command> <git args>: hgit on the VM's data, killed at the deadline DL (exit 124, also when past it).
+hgd() { local HGT=$((DL - SECONDS)); [ "$HGT" -gt 0 ] || return 124; hgit "$@" 9>&-; }
+# late <rc>: a host git that failed at or past the deadline (hgd's 124, or a KILL after it).
+late() { [ "$1" != 0 ] && { [ "$1" = 124 ] || [ "$SECONDS" -ge "$DL" ]; }; }
 tb() { if [ "$1" -ge 60 ]; then echo "time budget $(($1 / 60)) min reached"; else echo "time budget $1 s reached"; fi; }
 errl() { tail -1 "$T/err" | head -c 200 | clean; }
 # take <ssh command> <file>: the VM's answer into <file>, at most LIMB bytes. 0 ok, 2 over the limit, 3 past
@@ -73,12 +82,14 @@ take() {
   (ulimit -f $((LIMB / 1024)) && vmt "$1" </dev/null >"$2" 2>"$T/err") || rc=$?
   [ "$rc" != 0 ] || return 0
   [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -lt "$LIMB" ] || return 2
-  [ "$rc" != 124 ] && [ "$SECONDS" -lt "$DL" ] || return 3
+  [ "$SECONDS" -lt "$DL" ] || return 3; [ "$rc" != 124 ] || { echo "the VM's git timed out (a FIFO or lock planted?)" >>"$T/err"; return 1; }
   [ "$rc" != 4 ] || return 4
   return 1
 }
-# check <bundle>: into the scratch repo $T/s, the header (verify), then every object unpacked and hashed (unbundle).
-check() { hgit "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgit "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err"; }
+# check <bundle>: into the scratch repo $T/s, the header (verify), then every object unpacked and hashed
+# (unbundle), then every object the heads reach is there: a .git/shallow or info/grafts planted in the VM
+# cuts history, yet the bundle verifies and unbundles (fix 1 item 1). 124 at the deadline (item 8).
+check() { local t; hgd "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgd "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err" && t="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" | cut -d' ' -f1)" && [ -n "$t" ] && hgd "" --git-dir="$T/s" rev-list --objects --quiet $t --not --all 2>>"$T/err"; }
 newscratch() { rm -rf "$T/s" && hgit "" init -q --bare --template= "$T/s"; }
 # place <part> <repo>: <part> becomes $OUT/<repo>.bundle. Today's earlier file is kept first, by a hard link
 # <repo>.bundle.<HHMMSS of its mtime> (the plain name never missing), when any of its '<sha> <ref>' heads
@@ -87,7 +98,7 @@ newscratch() { rm -rf "$T/s" && hgit "" init -q --bare --template= "$T/s"; }
 place() {
   local f="$OUT/$2.bundle" o nw x="?" k
   if [ -e "$f" ] || [ -L "$f" ]; then
-    if o="$(hgit "" --git-dir="$T/s" bundle list-heads "$f" 2>/dev/null)" && nw="$(hgit "" --git-dir="$T/s" bundle list-heads "$1" 2>/dev/null)"; then
+    if o="$(hgd "" --git-dir="$T/s" bundle list-heads "$f" 2>/dev/null)" && nw="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" 2>/dev/null)"; then
       x="$(comm -23 <(sort -u <<<"$o") <(sort -u <<<"$nw") | grep -c . || true)"
     fi
     if [ "$x" != 0 ]; then
@@ -103,6 +114,7 @@ for r in "${ALLREPOS[@]}"; do
   # The repo's deadline: REPO_MAX, or less when its share of what is left of RUN_MAX is smaller.
   dl=$(((RUN_MAX - SECONDS) / (${#ALLREPOS[@]} - ir))) ir=$((ir + 1))
   [ "$dl" -le "$REPO_MAX" ] || dl=$REPO_MAX
+  [ "$dl" -gt 0 ] || dl=0
   DL=$((SECONDS + dl))
   f="$OUT/$r.bundle"
   free="$(free_bytes "$D")" || { BAD+=("$r: free space unknown (df)"); continue; }
@@ -110,7 +122,9 @@ for r in "${ALLREPOS[@]}"; do
   newscratch || { BAD+=("$r: no scratch repo in $T"); continue; }
   rc=0 && take "bundle $r" "$f.part" || rc=$?
   if [ "$rc" = 0 ]; then
-    if ! check "$f.part"; then rm -f "$f.part"; BAD+=("$r: the bundle did not check ($(errl))")
+    rc=0 && check "$f.part" || rc=$?
+    if late "$rc"; then rm -f "$f.part"; BAD+=("$r: $(tb "$dl")")
+    elif [ "$rc" != 0 ]; then rm -f "$f.part"; BAD+=("$r: the bundle did not check ($(errl))")
     elif place "$f.part" "$r"; then OK+=("$r")
     else rm -f "$f.part"; BAD+=("$r: $PWHY"); fi
     continue
@@ -121,13 +135,15 @@ for r in "${ALLREPOS[@]}"; do
   fi
   # Over the limit: branch by branch into the scratch repo, then one bundle of those taken.
   rm -f "$f.part"
-  why="" n=0 used=0 xs=0 btm="" bto=() HS=() HB=()
-  hl="$(vmt "heads $r" </dev/null 2>"$T/err" | head -c 1048577)" || why="its branches not listed ($(errl))"
+  why="" n=0 used=0 xs=0 btm="" bto=() HS=() HB=() ODD=()
+  hl="$(vmt "heads $r" </dev/null 2>"$T/err" | head -c 1048577)" || { [ "${#hl}" -le 1048576 ] && why="its branches not listed ($(errl))"; }
   [ "$SECONDS" -lt "$DL" ] || why="$(tb "$dl")"
   [ -n "$why" ] || [ "${#hl}" -le 1048576 ] || why="its list of branches is over 1 MiB"
   while [ -z "$why" ] && IFS= read -r l; do
     [ -n "$l" ] || continue
-    [[ "$l" =~ ^([0-9a-f]{40})\ ([A-Za-z0-9_][A-Za-z0-9._/-]{0,199})$ ]] || { why="a line of its branches from the VM is not '<sha> <plain name>' ('$(head -c 80 <<<"$l" | clean)')"; break; }
+    # A line that is not '<sha> <plain name>' (a name git allows, such as feat+x): that branch is not
+    # bundled and the repo FAILs naming it; the others are still bundled (fix 1 item 10).
+    [[ "$l" =~ ^([0-9a-f]{40})\ ([A-Za-z0-9_][A-Za-z0-9._/-]{0,199})$ ]] || { ODD+=("$r $(head -c 80 <<<"$l" | clean)"); continue; }
     if [ "${BASH_REMATCH[2]}" = main ]; then HS=("${BASH_REMATCH[1]}" "${HS[@]}") HB=(main "${HB[@]}"); else HS+=("${BASH_REMATCH[1]}") HB+=("${BASH_REMATCH[2]}"); fi
   done <<<"$hl"
   for i in "${!HB[@]}"; do
@@ -146,7 +162,7 @@ for r in "${ALLREPOS[@]}"; do
     tips=(${btm:+"$btm"} "${bto[@]:0:nt}")
     rc=0 && sz="$(vmt "size $r $b${tips[*]:+ ${tips[*]}}" </dev/null 2>"$T/err" | head -c 64)" || rc=$?
     if [ "$rc" = 4 ]; then echo "$NAME: $r: branch $b is gone from the VM since its list"; continue; fi
-    [ "$rc" != 124 ] && [ "$SECONDS" -lt "$DL" ] || { why="$(tb "$dl")"; break; }
+    [ "$SECONDS" -lt "$DL" ] || { why="$(tb "$dl")"; break; }; [ "$rc" != 124 ] || { why="size of $b: the VM's git timed out (a FIFO or lock planted?)"; break; }
     [ "$rc" = 0 ] || { why="size of $b unknown ($(errl))"; break; }
     [[ "$sz" =~ ^[0-9]{1,15}$ ]] || { why="size of $b unknown (the VM gave '$(head -c 80 <<<"$sz" | clean)')"; break; }
     if [ $((used + sz)) -gt "$LIMB" ]; then
@@ -164,19 +180,28 @@ for r in "${ALLREPOS[@]}"; do
       echo "$NAME: WARN: $r: branch $b skipped: over twice PUSH_MAX_MB ($(mb "$LIMB")) once fetched, though sized $(mb "$sz"); push it or delete it in the VM"
       continue
     elif [ "$rc" = 1 ]; then why="branch $b: $(errl)"; break
-    elif ! check "$T/b.part"; then why="branch $b: the bundle did not check ($(errl))"; break
     fi
-    h="$(hgit "" --git-dir="$T/s" bundle list-heads "$T/b.part" 2>/dev/null)" || h=""
+    rc=0 && check "$T/b.part" || rc=$?
+    if late "$rc"; then why="$(tb "$dl")"; break
+    elif [ "$rc" != 0 ]; then why="branch $b: the bundle did not check ($(errl))"; break
+    fi
+    rc=0 && h="$(hgd "" --git-dir="$T/s" bundle list-heads "$T/b.part" 2>/dev/null)" || rc=$?
+    if late "$rc"; then why="$(tb "$dl")"; break; fi
+    [ "$rc" = 0 ] || h=""
     [[ "$h" =~ ^([0-9a-f]{40})\ refs/heads/(.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$b" ] &&
       hgit "" --git-dir="$T/s" update-ref "refs/heads/$b" "${BASH_REMATCH[1]}" 2>"$T/err" || { why="branch $b: its bundle does not hold that one branch"; break; }
     used=$((used + $(stat -c %s "$T/b.part"))) n=$((n + 1))
     if [ "$b" = main ]; then btm="${BASH_REMATCH[1]}"; else bto=("${BASH_REMATCH[1]}" "${bto[@]}"); fi
   done
   rm -f "$T/b.part"
+  [ "${#ODD[@]}" = 0 ] || why="${why:+$why; }${#ODD[@]} line(s) of its branches from the VM not '<sha> <plain name>', not bundled: '${ODD[0]#"$r "}'${ODD[1]+ and more}"
   [ -n "$why" ] || [ "$n" -gt 0 ] || why="every branch is over twice PUSH_MAX_MB or gone"
-  # On a cap, what was taken is still bundled (partial), and the repo stays failed (R11b).
-  case "$why" in "" | "time budget "* | "skip cap "*) [ "$n" = 0 ] || {
-    if ! (ulimit -f $((LIMB / 1024)) && hgit "" --git-dir="$T/s" bundle create -q "$f.part" --branches 2>"$T/err"); then
+  # Whatever ended the loop, what was taken is still bundled (partial), and the repo stays failed (R11b,
+  # fix 1 item 10). That step gets at least 120 s past the deadline (local data, at most twice
+  # PUSH_MAX_MB): else a time budget would leave nothing bundled.
+  [ "$DL" -ge $((SECONDS + 120)) ] || DL=$((SECONDS + 120))
+  case "$why" in *) [ "$n" = 0 ] || {
+    if ! (ulimit -f $((LIMB / 1024)) && hgd "" --git-dir="$T/s" bundle create -q "$f.part" --branches 2>"$T/err"); then
       why="${why:+$why; }its branches together are over twice PUSH_MAX_MB or did not bundle ($(errl))"
     elif ! place "$f.part" "$r"; then why="${why:+$why; }$PWHY"
     elif [ -n "$why" ]; then why+="; partial: $n of ${#HB[@]} branches bundled"
@@ -195,8 +220,9 @@ if [ "${#SKIP[@]}" -gt 0 ]; then
     for ((i = ${#DS[@]} - 1; i >= 0 && ${#k} == 0; i--)); do
       x="${DS[i]}"
       [ -d "$x" ] && [ ! -L "$x" ] || continue
+      # today's own file too: a run that bundled nothing of the repo leaves the earlier one (fix 1 item 12)
       C=("$x/$r.bundle".[0-9][0-9][0-9][0-9][0-9][0-9])
-      [ "${x##*/}" = "$DAY" ] || C+=("$x/$r.bundle")
+      C+=("$x/$r.bundle")
       for ((j = ${#C[@]} - 1; j >= 0; j--)); do
         c="${C[j]}"
         [ -f "$c" ] && [ ! -L "$c" ] || continue
