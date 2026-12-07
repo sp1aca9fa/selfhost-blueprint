@@ -96,7 +96,8 @@ repeating it, so a session loads it only when it does agent work. It holds:
   owner decides only what a short closed list names.
 - **The setup review** every 10 tasks or every month: fixed triggers on the ledgers, the global
   view, the process audit, a batch of drills only if the setup changed; proposals are Claude's call,
-  logged with their numbers, changes recorded in the profile. The setup is fixed between reviews, never frozen.
+  logged with their numbers, changes recorded in the profile. It also runs
+  `tools/directions-check.mjs` on every project (every-app directions, `docs/directions.md`). The setup is fixed between reviews, never frozen.
 
 ### Usage
 
@@ -138,6 +139,19 @@ with no file change) stays with the rule. A project whose rules name another han
 
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
 `"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
+
+### Agent slug gate
+
+`/build` asks every agent description to start `<slug>: ` so `tools/spend-view.mjs` can count spend
+per task; sessions skipped it (44 of 245 descriptions had it, 2026-11-30 to 12-07, W103).
+`tools/agent-slug-gate.mjs`, a PreToolUse hook on the Agent tool, refuses a start whose description
+does not match `^[a-z0-9][a-z0-9-]*: `, and Claude retries with one (outside `/build`, a short topic
+slug). It lets the call through on any error or bad input: it counts spend, it guards nothing.
+
+Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
+`"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.
+Check it once after wiring (a renamed Agent tool would let every call through unseen):
+`echo '{"tool_name":"Agent","tool_input":{"description":"x"}}' | node <blueprint>/tools/agent-slug-gate.mjs; echo $?` prints the refusal and `2`.
 
 ### Brief first (one-week trial, I38)
 

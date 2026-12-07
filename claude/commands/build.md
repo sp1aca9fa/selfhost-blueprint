@@ -258,6 +258,9 @@ Every would-be question is one of four kinds; only the last stops anything.
    itself a category (2b's sending nothing private, 2d's cap, 4a), or (b) no alternative exists
    (asked as a want: "feature X carries this risk").
    Doubt on 1c, 3a, 4b or 5b goes to the owner.
+   Also the owner's (G46 narrowed, 2026-12-07, W100): a choice that departs from an every-app
+   direction (the blueprint's `docs/directions.md`) or from a choice the owner already made in another
+   project; Claude checks the other projects' answer before treating such a choice as its own.
 
    | Row | Who | When |
    |---|---|---|
@@ -329,6 +332,12 @@ Then:
 ## 5. The loop
 
 1. Read the current stage or phase and the requirement sections the task touches.
+   The first task of a stage, and any task choosing something an every-app direction covers (the
+   blueprint's `docs/directions.md`: sign-in, design, languages, repos, backups, updates, alerts, reach,
+   data, pages): read the profile's "Directions" answers and run
+   `node "$(readlink -f ~/.claude/commands)/../../tools/directions-check.mjs" .`; a choice that departs
+   from one, or from a choice the owner made in another project, is the owner's (section 4), never a
+   judgment call.
 2. Tier (section 1). Read `<ledger folder>/trims-off.txt` (an A90 trim it names is off, section 7)
    and `system-review.txt` (its last line over 14 days old and `origin/main` has commits past that sha: section 10 runs
    before any other task; no file: section 10 creates it).
@@ -355,7 +364,8 @@ Then:
    agent starts cold). To keep builders cheap:
    - Each agent's description starts `<slug>: ` (the task's `Ship-Task` slug), so spend can be
      counted per task; the main session checks the description against `^[a-z0-9][a-z0-9-]*: `
-     before each start.
+     before each start (where the agent slug gate is wired, `docs/claude-setup.md`, it refuses
+     a start without the prefix).
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
@@ -370,6 +380,17 @@ Then:
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
      with `run_in_background`, ends its turn and wakes on the exit notice. Never poll a log: each
      poll re-reads the whole context.
+   - Finished agents are stopped (W105): an agent's part is over when no resume is left for it: a
+     builder once its task's review and fix rounds are closed (the commit or report step), a reviewer
+     once triage of its last round is done. The main session then stops it with TaskStop as part of
+     handling that report, so a hung shell cannot wake it later in a worktree the task has moved past.
+     Never stopped: an agent with a fix round or re-check pending, one cut by a limit (a partial
+     report) or waiting for a resume. Before stopping: the report is filed (hand-off updated, findings
+     triaged, follow-ups recorded); `git status` in its worktree is clean or each file is committed or
+     named in the hand-off; any question for it is asked first. Only agents this session started,
+     taken from the hand-off's list of running agents. Never poll or list agents to find finished
+     ones: stopping happens only on a report received. The task's report names each stopped agent and
+     what its shells ran; a test or check whose result is still needed is rerun.
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
@@ -715,7 +736,8 @@ heading (add it to the done file and `doneHeadings` first); after a stop past th
 
 Read the ledgers, the global view (`node "$T/setup-view.mjs"`, with
 `T=$(readlink -f ~/.claude/commands)/../../tools`) and the spend since the last review
-(`node "$T/spend-view.mjs" --since <date>`). When the project has the process check, also
+(`node "$T/spend-view.mjs" --since <date>`), and the directions check (`node "$T/directions-check.mjs"`; each
+failing project gets a step in its actions file). When the project has the process check, also
 `node ops/process-check.mjs --audit --reviewed <ledger folder>/process-reviewed.txt` and the
 process runs since the last review
 (`gh run list --workflow Process --limit 100`). Doc-only tasks (section 9) count toward neither the
