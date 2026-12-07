@@ -783,6 +783,10 @@ test('claude-vm-bundle: a run while another holds the lock exits 1 with one line
 function hostGit() {
   exe(join(BIN, 'git'), `if [ -f "${f('hslow')}" ] && [[ " $* " == *" rev-list --objects --quiet "* ]]; then rm -f "${f('hslow')}"; sleep 30 </dev/null >/dev/null 2>&1; fi
 if [ -f "${f('linger')}" ] && [[ " $* " == *" bundle verify "* ]]; then sleep 8 </dev/null >/dev/null 2>&1 & fi
+# W98 fix 2: each file list-heads reads, logged (item 1: one whose text is "slow" takes 4 s); the host's bundle
+# of what was taken exits 124, as hgd's timeout does at the deadline (item 6)
+if [[ " $* " == *" bundle list-heads "* ]]; then printf '%s\\n' "\${@: -1}" >>"${f('lh.log')}"; [ "$(head -c 4 -- "\${@: -1}" 2>/dev/null)" != slow ] || sleep 4 </dev/null >/dev/null 2>&1; fi
+if [ -f "${f('bc124')}" ] && [[ " $* " == *"/s bundle create -q "* ]]; then exit 124; fi
 exec ${which('git')} "$@"`);
 }
 
@@ -865,9 +869,10 @@ test('claude-vm-bundle W98 fix 1 item 12: a skipped branch is kept by today\'s o
   MAX1();
   commit(vmdir('app'), 'big', { 'big.bin': randomBytes(3 << 20) });
   w(f('slow'), '^size.app.fix 20\n');
-  const a = bundleT('20 600 3');
+  // REPO_MAX 8 (W98 fix 2 item 1): the look-up after the repos has a quarter of it, 2 s (3 would give it 0 s)
+  const a = bundleT('20 600 8');
   assert.equal(a.code, 1, a.out);
-  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: time budget [23] s reached`));
+  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: time budget [78] s reached`));
   assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
 });
 
@@ -885,6 +890,67 @@ test('claude-vm-bundle W98 fix 1 item 13: a list of branches over 1 MiB is named
   assert.equal(b.code, 1, b.out);
   assert.match(tail(b.out), /; tool: time budget 0 s reached/);
   assert.doesNotMatch(b.out, /time budget -/);
+});
+
+// W98 fix 2 item 1: the look-up of skipped branches in older bundles reads each file's heads once, under a
+// budget of its own (a quarter of REPO_MAX): out of it, the run FAILs, every skip stays named, nothing pruned.
+test('claude-vm-bundle W98 fix 2 item 1: the skipped-branch look-up reads each file once; out of its time budget it FAILs, names the skips and prunes nothing', () => {
+  hostGit();
+  MAX1();
+  branches(['z0', 'z1', 'z2', 'z3', 'z4'], randomBytes((2 << 20) + 4096));
+  for (const d of [day(40), day(45)]) w(join(BD(), d, 'app.bundle'), 'old');
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /: OK: 2 repos bundled .*; 5 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d \(no older bundle holds it\)(, |; )){5}/);
+  const lh = read(f('lh.log')).split('\n').filter((l) => /\/\d{4}-\d\d-\d\d\/app\.bundle$/.test(l)).map((l) => l.split('/').slice(-2).join('/'));
+  assert.deepEqual(lh.sort(), [day(0), day(40), day(45)].map((d) => `${d}/app.bundle`).sort());
+  // a file whose heads take 4 s, past the look-up's 2 s (REPO_MAX 8)
+  w(join(BD(), day(45), 'app.bundle'), 'slow');
+  w(join(BD(), day(45), 'tool.bundle'), 'old');
+  const t0 = Date.now();
+  const b = bundleT('20 600 8');
+  assert.ok(Date.now() - t0 < 20000, 'not cut at the look-up budget');
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /: FAIL: 2 of 2 bundled in \S+; 5 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d \(look-up not done\)(, |; )){5}skipped branches: the look-up in older bundles ran out of time; nothing pruned; old bundles of the repos that bundled removed: 0$/);
+  assert.equal(read(join(BD(), day(45), 'app.bundle')), 'slow');
+  assert.equal(read(join(BD(), day(45), 'tool.bundle')), 'old');
+});
+
+// W98 fix 2 item 5: check hands the heads to rev-list on stdin, never as arguments: under ulimit -s 256 the
+// kernel's argument limit is 128 KiB, and 4000 heads are 164 KB. A history cut by .git/shallow still FAILs.
+test('claude-vm-bundle W98 fix 2 item 5: 4000 branches check under a small argument limit; a .git/shallow cut still does not check', () => {
+  const app = vmdir('app');
+  const sha = commit(app, 'c3', { 'c3.txt': 'c3\n' }); // a third commit: the cut below leaves c1 out
+  const u = spawnSync('git', ['-C', app, 'update-ref', '--stdin'], { encoding: 'utf8', env: GENV(), input: Array.from({ length: 4000 }, (_, i) => `create refs/heads/b${String(i).padStart(4, '0')} ${sha}\n`).join('') });
+  assert.equal(u.status, 0, u.stderr);
+  const small = () => {
+    const p = spawnSync('bash', ['-c', 'ulimit -s 256 && exec bash "$0"', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+    return { code: p.status, out: p.stderr + p.stdout };
+  };
+  const a = small();
+  assert.equal(a.code, 0, a.out);
+  const hs = headsOf(join(BD(), day(0), 'app.bundle'));
+  assert.equal(hs.length, 4002);
+  assert.ok(hs.includes('refs/heads/b3999') && hs.includes('refs/heads/main'));
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'main~1')}\n`);
+  const b = small();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /: FAIL: 1 of 2 bundled in \S+; app: the bundle did not check \([^)]*\); old bundles/);
+});
+
+// W98 fix 2 item 6: the host's bundle of what was taken, cut at its deadline (hgd's 124), is named a time
+// budget, never "over twice PUSH_MAX_MB".
+test('claude-vm-bundle W98 fix 2 item 6: the bundle of what was taken cut at its deadline is a time budget, never over the limit', () => {
+  hostGit();
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('bc124'));
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; .*app: time budget reached while bundling what was taken; old bundles/);
+  assert.doesNotMatch(a.out, /did not bundle/);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
 });
 
 test('vm-git-serve: a FIFO where git reads (packed-refs) makes heads time out (exit 124), never hang', () => {

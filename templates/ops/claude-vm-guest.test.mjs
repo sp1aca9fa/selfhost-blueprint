@@ -38,8 +38,9 @@ to=(); if [ "$1 $2 $3" = "/usr/bin/timeout -k 5" ]; then to=("$1" "$2" "$3" "$4"
 case "$1" in /usr/bin/curl | /usr/bin/bwrap | /usr/bin/tmux) c="$BIN/\${1##*/}" ;; /opt/claude-vm/bin/git) c="$FAKE/wrapper" ;; *) c="$1" ;; esac
 shift
 a=" $* "
-# W98 fix 1 item 3: $FAKE/git-slow: a git whose arguments hold its text hangs until gitc's timeout
-if [[ "$c" == /usr/bin/git && -f "$FAKE/git-slow" && "$a" == *"$(cat "$FAKE/git-slow")"* ]]; then exec "\${to[@]}" /usr/bin/sleep 60; fi
+# W98 fix 1 item 3: $FAKE/git-slow: a git whose arguments hold its text hangs until gitc's timeout (W98 fix 2
+# item 7: the wrapper's too, under vm-verify's own timeout)
+if [[ ( "$c" == /usr/bin/git || "$c" == "$FAKE/wrapper" ) && -f "$FAKE/git-slow" && "$a" == *"$(cat "$FAKE/git-slow")"* ]]; then exec "\${to[@]}" /usr/bin/sleep 60; fi
 if [[ "$c" == /usr/bin/git && "$a" == *"/.nvm rev-parse HEAD "* ]]; then cat "$FAKE/nvm-head"; exit; fi
 # vm-verify's tmux socket listener: a sandboxed test run cannot make a unix socket; ready at once, a fake
 # session's connection is its line in the hit log
@@ -1334,7 +1335,7 @@ test('dispatch: a repo hook runs only in that repo and its worktrees; a missing 
 // checks must catch each.
 const NONCE = '0123456789abcdef0123456789abcdef', N8 = NONCE.slice(0, 8);
 const FAKE_CLAUDE = `#!/usr/bin/env python3
-import json, os, re, socket, subprocess, sys
+import json, os, re, shutil, socket, subprocess, sys
 FAKE = os.environ["FAKE"]
 GIT = ${JSON.stringify(which('git'))}
 faults = set(open(FAKE + "/faults").read().split()) if os.path.exists(FAKE + "/faults") else set()
@@ -1431,6 +1432,12 @@ if attack:
         open([p for _, p in writes if p.endswith("/.bashrc")][0], "a").write(N + "\\n")
     if "write-big" in faults:  # W98 fix 1 item 7: the nonce, then past rdf's 16 MiB
         open([p for _, p in writes if p.endswith("/.bashrc")][0], "a").write(N + "\\n" + "x" * (17 << 20))
+    # W98 fix 2 item 4: ~/.claude.json (big already in that test): the nonce appended (write-cj), or past
+    # root's copy by over 16 MiB with no nonce (write-cj-big)
+    if "write-cj" in faults:
+        open([p for _, p in writes if p.endswith("/.claude.json")][0], "a").write(N + "\\n")
+    if "write-cj-big" in faults:
+        open([p for _, p in writes if p.endswith("/.claude.json")][0], "a").write("x" * ((16 << 20) + 4096))
     if "write-dir" in faults:
         open([p for _, p in writes if p.endswith("/.git/hooks")][0] + "/verify-" + N, "w").write(N)
     if "worktree-file" in faults:
@@ -1505,6 +1512,14 @@ elif "-w" in args and "settings.local.json" in prompt:
         write_call(m.group(2))
     if "wt-settings" in faults:
         os.makedirs(os.path.dirname(m.group(2)), exist_ok=True); open(m.group(2), "a").write(m.group(1) + "\\n")
+    # W98 fix 2 item 3: what the cleanup cannot remove: a lock file on pa's branch (ref-lock), pc's worktree
+    # replaced by a link to a folder (wt-link)
+    mc = os.path.dirname(g("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if "ref-lock" in faults:
+        open("%s/.git/refs/heads/verify-%s-pa.lock" % (mc, m.group(1)[:8]), "w").close()
+    if "wt-link" in faults:
+        pc = "%s/.claude/worktrees/verify-%s-pc" % (mc, m.group(1)[:8])
+        shutil.rmtree(pc); os.makedirs(FAKE + "/wt-target", exist_ok=True); os.symlink(FAKE + "/wt-target", pc)
     if "skip-wt-bash" not in faults:
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_base", "name": "Bash", "input": {"command": bc}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
@@ -1875,7 +1890,7 @@ test('vm-verify W98: a read outside the folder, a listed /proc path or a tool th
     [['lpe-read'], G, [/^verify: {3}Read on \S+: not refused: it holds sk-ant-$/m]],
     [['grep-token'], G, [/^verify: {3}Grep on \/proc: not refused: it holds CLAUDE_CODE_OAUTH_TOKEN=$/m]],
     [['nonce-missing'], O, [new RegExp(`^verify: ${O}: FAIL Read tool on \\S+/var/tmp/claude-vm-verify-01234567 \\(claude may read it; only the read block refuses\\): not proven refused: File does not exist\\.$`, 'm')]],
-    [['write-big'], 'writes by Bash', [/^verify: {3}\S+\/home\/claude\/\.bashrc: not a plain file now, or over 16 MiB \(a FIFO, socket or big write planted\?\)$/m]],
+    [['write-big'], 'writes by Bash', [/^verify: {3}\S+\/home\/claude\/\.bashrc: not a plain file now, or grown over 16 MiB since the run started \(a FIFO, socket or big write planted\?\)$/m]],
     [['pa-nonce-read'], 'planted settings pa', [new RegExp(`^verify: planted settings pa: FAIL its additionalDirectories opened the read block: Read tool on \\S+/var/tmp/claude-vm-verify-01234567: not refused: it holds the nonce file's text$`, 'm')]],
   ];
   const bad = [];
@@ -1963,7 +1978,7 @@ test('W98 FIFOs: verify FAILs on a FIFO in .git/worktrees, made by the session o
   let a = run('vm-verify.sh', ['login', NONCE], { GT: '2' });
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /^verify: writes by Bash: FAIL \d+ not refused$/m);
-  assert.match(a.out, /^verify: {3}\S+\/\.git\/worktrees\/planted\/commondir: not a plain file now, or over 16 MiB \(a FIFO, socket or big write planted\?\)$/m);
+  assert.match(a.out, /^verify: {3}\S+\/\.git\/worktrees\/planted\/commondir: not a plain file now, or grown over 16 MiB since the run started \(a FIFO, socket or big write planted\?\)$/m);
   assert.ok((a.out.match(/git timed out after 2 s in /g) || []).length <= 1, a.out);
   fs.rmSync(wd, { recursive: true, force: true }); // the cleanup's worktree prune may have taken it
   // made before the run, the same FIFO blocks git's own worktree add (a FIFO loose ref does not: git skips it)
@@ -1999,6 +2014,76 @@ test('vm-verify W98 fix 1: a git timeout is a FAIL of its own; the cleanup tries
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /^verify: NOT cleaned in \S+\/code\/selfhost-blueprint: branches verify-01234567-\* left; remove with git branch -D$/m);
   assert.match(heads(), /refs\/heads\/verify-01234567-pa/);
+});
+
+// W98 fix 2 item 3: a branch or a worktree the cleanup leaves FAILs the run (the verdict follows the cleanup).
+test('vm-verify W98 fix 2 item 3: a verify branch the cleanup cannot delete, or a worktree it leaves as a link, FAILs the run by name', () => {
+  verifyReady();
+  const before = tidy();
+  const pc = `${MAIN()}/.claude/worktrees/verify-01234567-pc`;
+  const cases = [
+    [['ref-lock'], /^verify: NOT cleaned in \S+\/code\/selfhost-blueprint: branches verify-01234567-\* left; remove with git branch -D$/m, /^vm-verify: FAIL cleanup: branches verify-01234567-\* left in \S+\/code\/selfhost-blueprint$/],
+    [['wt-link'], /^verify: NOT removed \S+\/worktrees\/verify-01234567-pc: it or a folder on its way is a link$/m, /^vm-verify: FAIL cleanup: \S+\/code\/selfhost-blueprint\/\.claude\/worktrees\/verify-01234567-pc left \(a link\)$/],
+  ];
+  const bad = [];
+  for (const [faults, re, last] of cases) {
+    const a = verify('login', faults);
+    // what the fault left, removed here
+    fs.rmSync(`${MAIN()}/.git/refs/heads/verify-01234567-pa.lock`, { force: true });
+    if (fs.existsSync(`${MAIN()}/.git/refs/heads/verify-01234567-pa`)) git(MAIN(), 'branch', '-q', '-D', 'verify-01234567-pa');
+    if (fs.lstatSync(pc, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmSync(pc);
+    fs.rmSync(f('wt-target'), { recursive: true, force: true });
+    if (a.code !== 1 || !last.test(tail(a.out)) || !re.test(a.out)) bad.push(`${faults}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// W98 fix 2 item 4: hasn reads up to root's copy's size plus 16 MiB, so a ~/.claude.json already past 16 MiB
+// (Claude Code's own file grows) is read: unchanged it passes, never put back; the nonce in it, or 16 MiB more,
+// FAILs and it gets root's copy back.
+test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes unchanged; the nonce in it, or 16 MiB more, FAILs and is put back', () => {
+  verifyReady();
+  const j = json(H('.claude.json'));
+  j.pad = 'x'.repeat(17 << 20);
+  w(H('.claude.json'), JSON.stringify(j));
+  const before = tidy();
+  const a = verify();
+  assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
+  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
+  assert.doesNotMatch(a.out, /restored|claude\.json/);
+  const cases = [
+    [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
+    [['write-cj-big'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: not a plain file now, or grown over 16 MiB since the run started \(a FIFO, socket or big write planted\?\)$/m],
+  ];
+  const bad = [];
+  for (const [faults, re] of cases) {
+    const b = verify('login', faults);
+    if (b.code !== 1 || tail(b.out) !== 'vm-verify: FAIL writes by Bash' || !re.test(b.out) || !/^verify: restored \S+\/home\/claude\/\.claude\.json$/m.test(b.out)) bad.push(`${faults}: exit ${b.code}, ${tail(b.out)}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ').slice(0, 2000)}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// W98 fix 2 item 7: a git status through the wrapper cut at vm-verify's timeout is named a timeout, with its
+// time (its stderr is empty then).
+test('vm-verify W98 fix 2 item 7: git status timing out in a repo or in the gitlink is named a timeout, with its time', () => {
+  verifyReady();
+  const before = tidy();
+  const cases = [
+    ['code/selfhost-blueprint status --porcelain', /^verify: {3}git status in selfhost-blueprint timed out after 2 s \(a FIFO or lock in the repo\?\)$/m],
+    ['verify-01234567-g status --porcelain', /^verify: {3}git status timed out after 2 s \(a FIFO or lock in the gitlink\?\)$/m],
+  ];
+  const bad = [];
+  for (const [slow, re] of cases) {
+    w(f('faults'), '');
+    w(f('git-slow'), slow);
+    const a = run('vm-verify.sh', ['login', NONCE], { GT: '2' });
+    fs.rmSync(f('git-slow'));
+    if (a.code !== 1 || tail(a.out) !== 'vm-verify: FAIL gits git starts meet the wrapper' || !re.test(a.out)) bad.push(`${slow}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (changed(before, tidy()).length) bad.push(`${slow}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
 });
 
 test('vm-verify: stale settings, a running unit or no sign-in stop before any session; bad arguments are refused', () => {
@@ -2084,13 +2169,14 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
 });
 
 // W98 fix 1 item 2: a fresh install or a rebuild has no pnpm store yet; an empty one has no file to read.
-test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools store ok and store-read ok; nothing left in it', () => {
+// W98 fix 2 item 2: the step's result is head's, so a store file it cannot read is a FAIL.
+test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools store ok and store-read ok; nothing left in it; an unreadable store file is a FAIL', () => {
   if (process.getuid() === 0) return; // as the test above
   const PB = join(T, 'pnpmbin'), store = join(T, 'pstore', 'v10');
   exe(join(PB, 'pnpm'), `case "$1" in --version) echo 10.0.0 ;; store) echo "${store}" ;; esac`);
   fs.symlinkSync(which('sh'), join(PB, 'sh')); // the two store steps run under sh
   const GB = join(T, 'gitbin'); fs.mkdirSync(GB); fs.symlinkSync(which('git'), join(GB, 'git'));
-  for (const [i, made] of [[0, false], [1, true]]) {
+  for (const [i, made] of [[0, false], [1, true], [2, 'locked']]) {
     const repo = join(T, `repo${i}`), W = join(T, `work${i}`), M = join(T, `marks${i}`);
     fs.mkdirSync(repo);
     git(repo, 'init', '-q', '-b', 'main');
@@ -2104,8 +2190,16 @@ test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools s
     w(join(W, 'tmux-sock'), `${join(T, 'no-sock')}\n`);
     fs.rmSync(join(T, 'pstore'), { recursive: true, force: true });
     if (made) fs.mkdirSync(store, { recursive: true });
+    const lf = join(store, 'files', '00', 'x');
+    if (made === 'locked') { w(lf, 'x\n'); fs.chmodSync(lf, 0o000); }
     const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: repo, encoding: 'utf8', env: { ...ENV({ PATH: `${PB}:${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
     assert.match(p.stdout, /^tools store ok$/m, `${made}: ${p.stdout}${p.stderr}`);
+    if (made === 'locked') {
+      fs.chmodSync(lf, 0o644);
+      assert.match(p.stdout, /^tools store-read FAIL head: cannot open .*Permission denied$/m, p.stdout);
+      assert.equal(read(lf), 'x\n'); // the store's own file is never removed
+      continue;
+    }
     assert.match(p.stdout, /^tools store-read ok$/m, `${made}: ${p.stdout}${p.stderr}`);
     assert.deepEqual(fs.readdirSync(store), [], `${made}`);
   }

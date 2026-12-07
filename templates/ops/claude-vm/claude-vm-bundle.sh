@@ -89,7 +89,7 @@ take() {
 # check <bundle>: into the scratch repo $T/s, the header (verify), then every object unpacked and hashed
 # (unbundle), then every object the heads reach is there: a .git/shallow or info/grafts planted in the VM
 # cuts history, yet the bundle verifies and unbundles (fix 1 item 1). 124 at the deadline (item 8).
-check() { local t; hgd "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgd "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err" && t="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" | cut -d' ' -f1)" && [ -n "$t" ] && hgd "" --git-dir="$T/s" rev-list --objects --quiet $t --not --all 2>>"$T/err"; }
+check() { local t; hgd "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgd "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err" && t="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" | cut -d' ' -f1)" && [ -n "$t" ] && hgd "" --git-dir="$T/s" rev-list --objects --quiet --stdin --not --all <<<"$t" 2>>"$T/err"; }
 newscratch() { rm -rf "$T/s" && hgit "" init -q --bare --template= "$T/s"; }
 # place <part> <repo>: <part> becomes $OUT/<repo>.bundle. Today's earlier file is kept first, by a hard link
 # <repo>.bundle.<HHMMSS of its mtime> (the plain name never missing), when any of its '<sha> <ref>' heads
@@ -200,17 +200,24 @@ for r in "${ALLREPOS[@]}"; do
   # fix 1 item 10). That step gets at least 120 s past the deadline (local data, at most twice
   # PUSH_MAX_MB): else a time budget would leave nothing bundled.
   [ "$DL" -ge $((SECONDS + 120)) ] || DL=$((SECONDS + 120))
-  case "$why" in *) [ "$n" = 0 ] || {
-    if ! (ulimit -f $((LIMB / 1024)) && hgd "" --git-dir="$T/s" bundle create -q "$f.part" --branches 2>"$T/err"); then
-      why="${why:+$why; }its branches together are over twice PUSH_MAX_MB or did not bundle ($(errl))"
+  if [ "$n" != 0 ]; then
+    rc=0; (ulimit -f $((LIMB / 1024)) && hgd "" --git-dir="$T/s" bundle create -q "$f.part" --branches 2>"$T/err") || rc=$?
+    if late "$rc"; then why="${why:+$why; }time budget reached while bundling what was taken"
+    elif [ "$rc" != 0 ]; then why="${why:+$why; }its branches together are over twice PUSH_MAX_MB or did not bundle ($(errl))"
     elif ! place "$f.part" "$r"; then why="${why:+$why; }$PWHY"
     elif [ -n "$why" ]; then why+="; partial: $n of ${#HB[@]} branches bundled"
     fi
-  } ;; esac
+  fi
   if [ -n "$why" ]; then rm -f "$f.part"; BAD+=("$r: $why"); else OK+=("$r"); fi
 done
 declare -A KEEPF=()
 SK=()
+# W98 fix 2 item 1: the look-up has a budget of its own (a quarter of REPO_MAX, ending 7 min past RUN_MAX at
+# the latest, inside the unit's 2 h) and reads each file's heads once (HL, HH): a VM that makes many size
+# skips cannot stretch it past the unit. Out of time, the run FAILs, the skips not looked up are named so
+# and nothing is pruned (a file that may hold a skipped branch is never removed unread).
+DL=$((SECONDS + REPO_MAX / 4)) cutk=0; declare -A HH=() HL=()
+[ "$DL" -le $((RUN_MAX + 420)) ] || DL=$((RUN_MAX + 420))
 if [ "${#SKIP[@]}" -gt 0 ]; then
   DS=("$D"/????-??-??)
   newscratch || true
@@ -226,7 +233,9 @@ if [ "${#SKIP[@]}" -gt 0 ]; then
       for ((j = ${#C[@]} - 1; j >= 0; j--)); do
         c="${C[j]}"
         [ -f "$c" ] && [ ! -L "$c" ] || continue
-        if hgit "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null | awk -v h="refs/heads/$b" '$2 == h { f = 1 } END { exit !f }'; then
+        # a file whose heads do not read holds nothing (o empty), as before
+        if [ -z "${HL[$c]:-}" ]; then HL[$c]=1; o="$(hgd "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null)" || { o=""; [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 3; }; }; while read -r _ h; do HH["$c $h"]=1; done <<<"$o"; fi
+        if [ -n "${HH["$c refs/heads/$b"]:-}" ]; then
           KEEPF["$c"]=1 k="${x##*/}/${c##*/}"
           break
         fi
@@ -235,6 +244,9 @@ if [ "${#SKIP[@]}" -gt 0 ]; then
     if [ -n "$k" ]; then SK+=("$s (kept: $k)"); else SK+=("$s (no older bundle holds it)"); fi
   done
 fi
+# the skips the cut look-up did not reach stay named in the verdict (claude-vm-check's bundles-skipped reads it)
+[ "$cutk" = 0 ] || for s in "${SKIP[@]:${#SK[@]}}"; do SK+=("$s (look-up not done)"); done
+[ "$cutk" = 0 ] || BAD+=("skipped branches: the look-up in older bundles ran out of time; nothing pruned")
 rm -rf "$T/s"
 skipped=""
 [ "${#KEPT[@]}" = 0 ] || kept="; earlier today's kept: $(printf '%s, ' "${KEPT[@]}" | sed 's/, $//')"
@@ -244,28 +256,30 @@ skipped=""
 # folders. Else only each bundled repo's own old file (today's is its newer copy), a folder left empty then.
 # A file kept for a skipped branch (KEEPF) stays, with its folder; that folder is not counted as removed.
 cut="$(date -d "-$KEEP_DAYS days" +%F)" n=0
-for d in "$D"/????-??-??; do
-  [ -d "$d" ] && [ ! -L "$d" ] || continue
-  x="${d##*/}"
-  [[ "$x" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$x" < "$cut" ]] && [ "$x" != "$DAY" ] || continue
-  held=0
-  for e in "${!KEEPF[@]}"; do [ "${e%/*}" != "$d" ] || held=1; done
-  if [ "${#BAD[@]}" = 0 ] && [ "$held" = 0 ]; then
-    rm -rf "${d:?}"
-    n=$((n + 1))
-  elif [ "${#BAD[@]}" = 0 ]; then
-    for e in "$d"/*; do [ ! -e "$e" ] && [ ! -L "$e" ] || [ -n "${KEEPF[$e]:-}" ] || rm -rf "${e:?}"; done
-  else
-    for r in "${OK[@]}"; do
-      for e in "$d/$r.bundle" "$d/$r.bundle".[0-9][0-9][0-9][0-9][0-9][0-9]; do
-        [ -f "$e" ] && [ ! -L "$e" ] && [ -z "${KEEPF[$e]:-}" ] || continue
-        rm -f "$e"
-        n=$((n + 1))
+if [ "$cutk" = 0 ]; then
+  for d in "$D"/????-??-??; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    x="${d##*/}"
+    [[ "$x" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$x" < "$cut" ]] && [ "$x" != "$DAY" ] || continue
+    held=0
+    for e in "${!KEEPF[@]}"; do [ "${e%/*}" != "$d" ] || held=1; done
+    if [ "${#BAD[@]}" = 0 ] && [ "$held" = 0 ]; then
+      rm -rf "${d:?}"
+      n=$((n + 1))
+    elif [ "${#BAD[@]}" = 0 ]; then
+      for e in "$d"/*; do [ ! -e "$e" ] && [ ! -L "$e" ] || [ -n "${KEEPF[$e]:-}" ] || rm -rf "${e:?}"; done
+    else
+      for r in "${OK[@]}"; do
+        for e in "$d/$r.bundle" "$d/$r.bundle".[0-9][0-9][0-9][0-9][0-9][0-9]; do
+          [ -f "$e" ] && [ ! -L "$e" ] && [ -z "${KEEPF[$e]:-}" ] || continue
+          rm -f "$e"
+          n=$((n + 1))
+        done
       done
-    done
-    rmdir "$d" 2>/dev/null || true
-  fi
-done
+      rmdir "$d" 2>/dev/null || true
+    fi
+  done
+fi
 [ "${#BAD[@]}" = 0 ] ||
   fail "${#OK[@]} of ${#ALLREPOS[@]} bundled in $OUT$skipped${kept:-}; $(printf '%s; ' "${BAD[@]}" | sed 's/; $//'); old bundles of the repos that bundled removed: $n"
 verdict "OK: ${#OK[@]} repos bundled in $OUT ($(du -sh "$OUT" | cut -f1))$skipped${kept:-}; $n old day(s) removed, $KEEP_DAYS days kept"

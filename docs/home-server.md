@@ -262,7 +262,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   dependency files) or a branch over `PUSH_MAX_MB` is refused: merge those at the PC. A daily
   bundle of every branch (`claude-vm-bundle`, 02:30) keeps work not pushed yet; a branch over twice
   `PUSH_MAX_MB` is skipped, named and alerted (push it or delete it in the VM), and the newest older
-  bundle that still holds it is kept past 30 days. Each branch's size is asked before any transfer,
+  bundle that still holds it is kept past 30 days (a look-up for those that runs out of time FAILs
+  the run and removes no old bundle). Each branch's size is asked before any transfer,
   and a branch is fetched without what the branches already taken hold; a repo stops at 20 transfers
   still over the limit, at its time budget (20 min, or its share of 110 min; the box's own check of
   what came is cut there too) or at a branch that does not check, named in a FAIL, with what it took

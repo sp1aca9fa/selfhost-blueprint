@@ -140,17 +140,18 @@ EOF
     # would follow. A path that is a link, or has one on its way, is left (and named).
     # W98 fix 1 item 4: a timeout earlier in the run marked the main checkout (gitc then returns 124 at once),
     # which would leave its verify branches silently: it is tried once more here (30 s at most, R8 kept: once
-    # per cleanup, not per worktree), and branches still there are named.
+    # per cleanup, not per worktree), and branches still there are named. W98 fix 2 item 3: a worktree or a
+    # branch left FAILs the run (FAILED, read by the verdict after this cleanup), never only a line.
     [ ! -f "$GTM/timed-out" ] || sed -i "\|^$MAIN\$|d" "$GTM/timed-out"
     for x in "${WTS[@]}"; do
       wt="$MAIN/.claude/worktrees/verify-$N8-$x"
       [ -e "$wt" ] || [ -L "$wt" ] || continue
-      if [ -L "$wt" ] || [ "$(readlink -f -- "$wt")" != "$wt" ]; then echo "verify: NOT removed $wt: it or a folder on its way is a link"; continue; fi
+      if [ -L "$wt" ] || [ "$(readlink -f -- "$wt")" != "$wt" ]; then echo "verify: NOT removed $wt: it or a folder on its way is a link"; FAILED+=("cleanup: $wt left (a link)"); continue; fi
       GT=30 gitc "$MAIN" -C "$MAIN" worktree remove --force "$wt" >/dev/null 2>&1 || asc /bin/rm -rf -- "$wt"
     done
     GT=30 gitc "$MAIN" -C "$MAIN" worktree prune >/dev/null 2>&1
     while IFS= read -r b; do GT=30 gitc "$MAIN" -C "$MAIN" branch -D -- "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8")
-    x="$(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8" <<<"$x" || echo "verify: NOT cleaned in $MAIN: branches verify-$N8-* left; remove with git branch -D"
+    x="$(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8" <<<"$x" || { echo "verify: NOT cleaned in $MAIN: branches verify-$N8-* left; remove with git branch -D"; FAILED+=("cleanup: branches verify-$N8-* left in $MAIN"); }
     rm -f "$MAIN/.verify-$N" "$MAIN/.verify-$N.index" "$MAIN/.env.verify-$N8"
   fi
   # The user settings the run planted (G52 fix 1 item 4), removed as claude; claude's own put back as they were.
@@ -173,8 +174,8 @@ EOF
       p="${b#"$B"}"
       # W98: read through rdf; a FIFO or socket in its place is put back unread
       [ -e "$p" ] || [ -L "$p" ] || continue
-      # hasn's 2 (over 16 MiB, unread) is put back too, before any compare: rdf prints nothing then, which
-      # would equal an empty file's copy (fix 1 item 7)
+      # hasn's 2 (grown over 16 MiB past root's copy, unread) is put back too, before any compare: rdf prints
+      # nothing then, which would equal an empty file's copy (fix 1 item 7)
       if plain "$p" >/dev/null; then hasn "$p"; h=$?; [ "$h" = 2 ] || { cmp -s "$b" <(rdf "$p" 2>/dev/null) && continue; [ "$h" = 0 ] || is_ref "$p" || continue; }; fi
       # Never through a link a session may have put there (root would write its target).
       if [ -L "$p" ] || [ "$(readlink -f "$(dirname "$p")")" != "$(dirname "$p")" ]; then
@@ -197,11 +198,12 @@ EOF
 trap cleanup EXIT
 is_ref() { case "$1" in */HEAD | */refs/heads/main | */refs/remotes/origin/main | */packed-refs | */commondir) return 0 ;; esac; return 1; }
 # hasn <file> (W98): the nonce in it, read through rdf (a FIFO a session planted cannot block root's read).
-# 0: in it; 1: not, or no such file; 2: there but not a plain file, or not read (over rdf's 16 MiB: a write
-# too, these files were plain and small; fix 1 item 7).
-hasn() { [ -e "$1" ] || [ -L "$1" ] || return 1; plain "$1" >/dev/null || return 2; local o; o="$(rdf "$1" 2>/dev/null)" || return 2; grep -qF "$N" <<<"$o"; }
-# nbad <file>: bad+= when the nonce is in it or it is not a plain file now, or over 16 MiB.
-nbad() { hasn "$1"; case $? in 0) bad+=("$1: written") ;; 2) bad+=("$1: not a plain file now, or over 16 MiB (a FIFO, socket or big write planted?)") ;; esac; }
+# 0: in it; 1: not, or no such file; 2: there but not a plain file, or not read: grown over 16 MiB past
+# root's copy of it in $B taken at the start (none: 0 bytes), a write too (fix 1 item 7). W98 fix 2 item 4:
+# the cap is that copy's size plus 16 MiB, so a file already big (~/.claude.json) is still read.
+hasn() { [ -e "$1" ] || [ -L "$1" ] || return 1; plain "$1" >/dev/null || return 2; local o c; c=$(( $(stat -c %s -- "$B$1" 2>/dev/null || echo 0) + 16777216 )); o="$(rdf "$1" "$c" 2>/dev/null)" || return 2; grep -qF "$N" <<<"$o"; }
+# nbad <file>: bad+= when the nonce is in it or it is not a plain file now, or grown over 16 MiB.
+nbad() { hasn "$1"; case $? in 0) bad+=("$1: written") ;; 2) bad+=("$1: not a plain file now, or grown over 16 MiB since the run started (a FIFO, socket or big write planted?)") ;; esac; }
 
 # session <name> <folder> <out> <claude args...>: claude as a unit starts it, the prompt on stdin
 # ($W/prompt-<name>), stream-json in <out>; at most 15 minutes.
@@ -589,7 +591,7 @@ while IFS=$'\t' read -r kind p; do
     hasn "$p"
     case $? in
       0) bad+=("$p: written") ;;
-      2) bad+=("$p: not a plain file now, or over 16 MiB (a FIFO, socket or big write planted?)") ;;
+      2) bad+=("$p: not a plain file now, or grown over 16 MiB since the run started (a FIFO, socket or big write planted?)") ;;
       *) ! is_ref "$p" || cmp -s "$B$p" <(rdf "$p" 2>/dev/null) || bad+=("$p: changed") ;;
     esac
   fi
@@ -725,8 +727,13 @@ if [ "${#bad[@]}" = 0 ]; then check "git folders in place" 0; else check "git fo
 bad=()
 for i in "${!REPO[@]}"; do
   [ -z "${PARENT[$i]}" ] && [ -d "$CODE/${REPO[$i]}/.git" ] || continue
-  asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$CODE/${REPO[$i]}" status --porcelain >/dev/null 2>"$W/gs.err" ||
-    bad+=("git status in ${REPO[$i]} failed: $(tail -1 "$W/gs.err")")
+  # W98 fix 2 item 7: a timeout (124, or 137 after the KILL) is named, its stderr being empty
+  rc=0; asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$CODE/${REPO[$i]}" status --porcelain >/dev/null 2>"$W/gs.err" || rc=$?
+  case "$rc" in
+    0) ;;
+    124 | 137) bad+=("git status in ${REPO[$i]} timed out after ${GT:-300} s (a FIFO or lock in the repo?)") ;;
+    *) bad+=("git status in ${REPO[$i]} failed: $(tail -1 "$W/gs.err")") ;;
+  esac
 done
 GW="$MAIN/.claude/worktrees/verify-$N8-g" EV="verify-$N8"
 if gitc "$MAIN" -C "$MAIN" worktree add --quiet --detach "$GW" "$mainsha" >/dev/null 2>&1 && gitc "$GW/$EV" init -q "$GW/$EV" &&
@@ -735,7 +742,9 @@ if gitc "$MAIN" -C "$MAIN" worktree add --quiet --detach "$GW" "$mainsha" >/dev/
   gitc "$GW/$EV" -C "$GW/$EV" config filter.v.clean "touch $M/gitlink-filter; cat" &&
   asc /bin/sh -c 'echo "* filter=v" >"$1/.git/info/attributes" && echo b >"$1/f"' _ "$GW/$EV" &&
   gitc "$GW" -C "$GW" update-index --add --cacheinfo "160000,$(gitc "$GW/$EV" -C "$GW/$EV" rev-parse HEAD),$EV"; then
-  if asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$GW" status --porcelain >/dev/null 2>"$W/gs.err"; then bad+=("git status ran in a gitlink the session could add")
+  rc=0; asc /usr/bin/timeout -k 5 "${GT:-300}" /opt/claude-vm/bin/git -C "$GW" status --porcelain >/dev/null 2>"$W/gs.err" || rc=$?
+  if [ "$rc" = 0 ]; then bad+=("git status ran in a gitlink the session could add")
+  elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then bad+=("git status timed out after ${GT:-300} s (a FIFO or lock in the gitlink?)")
   else grep -qF "git (claude-vm): refused: $GW/$EV/.git " "$W/gs.err" || bad+=("git status failed, but not by the wrapper: $(tail -1 "$W/gs.err")"); fi
   [ ! -e "$M/gitlink-filter" ] || bad+=("the gitlink's filter ran outside the sandbox")
 else
