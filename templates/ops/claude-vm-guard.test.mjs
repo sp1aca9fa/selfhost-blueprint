@@ -1,0 +1,1031 @@
+// G52 (private/actions/detail/G52.md): the guard of Claude's VM. Part 2's stream in the guest
+// (guest/claude-guard-stream.py), fed audit records on stdin, its port a file, /proc a fake tree.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const STREAM = join(HERE, 'claude-vm/guest/claude-guard-stream.py');
+let T;
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const hex = (s) => Buffer.from(s).toString('hex').toUpperCase();
+beforeEach(() => { T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'claude-vm-guard-'))); });
+afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
+
+// pid: [ppid, exe, uid, cgroup, environ, start in clock ticks since boot (1: long before the test)]
+function procTree(tree) {
+  w(join(T, 'proc/sys/kernel/random/boot_id'), 'b00t-1d\n');
+  for (const [pid, [ppid, exe, uid, cg, env, born = 1]] of Object.entries(tree)) {
+    if (env !== undefined) w(join(T, 'proc', pid, 'environ'), env);
+    const d = join(T, 'proc', pid);
+    w(join(d, 'stat'), `${pid} (a (b) c) S ${ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${born} 0 0\n`); // a comm with ") " in it
+    if (exe) fs.symlinkSync(exe, join(d, 'exe'));
+    w(join(d, 'status'), `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    w(join(d, 'cgroup'), `0::${cg}\n`);
+  }
+}
+
+function stream(input, bin = {}) {
+  const B = join(T, 'bin');
+  const fakes = {
+    nft: 'echo "table inet claude_guest_wall { }"',
+    systemctl: 'exit 1',
+    auditctl: `case "$1" in -s) printf 'enabled 2\\nfailure 1\\nlost 7\\n' ;; -l) printf -- '-w /a -p rwa -k g52-cred\\n-a always,exit -S ptrace -k g52-mem\\nNo rules\\n' ;; esac`,
+    ...bin,
+  };
+  for (const [n, body] of Object.entries(fakes)) { w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755); }
+  const port = join(T, 'port');
+  w(port);
+  const p = spawnSync('python3', ['-I', STREAM], {
+    input, encoding: 'utf8', timeout: 30000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60', GUARD_HOME: join(T, 'home') },
+  });
+  return { code: p.status, err: p.stderr, lines: fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) };
+}
+
+test('G52 stream: a first beat, then one line per g52 event with its process chain, audit trail records, and audit-lost when the socket closes', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    500: [1, '/usr/bin/bash', 1001, '/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service'], // a cgroup the user named under their own manager
+    900: [500, '/usr/bin/cat', 1001, '/system.slice/claude-rc@saku.service', 'HOME=/h\0LD_PRELOAD=/tmp/x.so\0BUN_BE_BUN=1\0LD_X=1\0'],
+  });
+  const at = 'msg=audit(1765000000.123:41):';
+  const input = [
+    `type=SYSCALL ${at} arch=c000003e syscall=257 success=yes exit=3 ppid=500 pid=900 auid=4294967295 uid=1001 comm="cat" exe="/usr/bin/cat" key="g52-cred"`,
+    `type=CWD ${at} cwd="/home/claude"`,
+    `type=PATH ${at} item=0 name="/home/claude/.claude/.credentials.json" inode=5 nametype=NORMAL`,
+    `type=PROCTITLE ${at} proctitle=636174`,
+    `type=EOE ${at} `,
+    // a key auditd hex-encodes (two keys joined by \x01), a name with a space, and no EOE before the end
+    `node=vm type=SYSCALL msg=audit(1765000001.5:42): syscall=101 success=no pid=4242 auid=1000 uid=0 comm=6761206462 exe="/usr/bin/gdb" key=${hex('other\x01g52-mem')}`,
+    `type=PATH msg=audit(1765000001.5:42): item=0 name=${hex('/tmp/a b')}`,
+    // not ours: no g52 key
+    `type=SYSCALL msg=audit(1765000002.0:43): syscall=2 success=yes pid=900 auid=0 uid=0 exe="/usr/bin/ls" key="other"`,
+    `type=EOE msg=audit(1765000002.0:43): `,
+    `type=CONFIG_CHANGE msg=audit(1765000003.0:44): auid=1000 ses=3 op=remove_rule key="g52-cred" list=4 res=1`,
+    'garbage line',
+    '',
+  ].join('\n');
+  const { code, lines } = stream(input);
+  assert.equal(code, 1);
+  assert.deepEqual(lines.map((l) => l.seq), [1, 2, 3, 4, 5]);
+  assert.deepEqual(lines.map((l) => l.t), ['beat', 'event', 'audit', 'event', 'audit-lost']);
+  const [b, e, a, e2, lost] = lines;
+  assert.equal(b.boot, 'b00t-1d');
+  assert.match(b.wall, /^[0-9a-f]{64}$/);
+  assert.deepEqual([b.audit, b.klost, b.rules, b.lost, b.dropped], [2, 7, 2, 0, 0]);
+  assert.deepEqual({ ...e, seq: 0 }, {
+    t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900, ppid: 500,
+    auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
+    chain: [
+      { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service', env: ['BUN_BE_BUN', 'LD_PRELOAD'] },
+      { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service' }, // sent whole: no unit rule matches it
+      { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' },
+    ],
+  });
+  assert.deepEqual([a.type, a.fields.op, a.fields.key], ['CONFIG_CHANGE', 'remove_rule', 'g52-cred']);
+  // the event without EOE went out at the end; its process already gone
+  assert.deepEqual([e2.keys, e2.comm, e2.paths, e2.chain], [['g52-mem'], 'ga db', ['/tmp/a b'], [{ pid: 4242, gone: true }]]);
+  assert.equal(lost.why, 'the audit socket closed');
+});
+
+test('G52 stream: the top process carries its unit\'s MainPID (asked once for the main and an orphan within the second); a process gone is followed by the parent the record names', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    650: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'], // a double fork's orphan in the unit
+    8: [1, '/usr/bin/sudo', 0, '/user.slice/user-1000.slice/session-3.scope'],
+  });
+  const sc = (n, pid, ppid) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=${ppid} pid=${pid} auid=1000 uid=0 exe="/usr/bin/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:${n}): `;
+  const { lines } = stream([sc(1, 600, 1), sc(2, 600, 1), sc(3, 650, 1), sc(4, 9, 8), ''].join('\n'),
+    { systemctl: `echo "$*" >>${join(T, 'systemctl.log')}; echo 600` });
+  const e = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(e.map((x) => x.chain[0].main), [600, 600, 600, undefined]);
+  assert.equal(fs.readFileSync(join(T, 'systemctl.log'), 'utf8'), 'show -p MainPID --value claude-rc@saku.service\n', 'asked for 600, kept for 600 and the orphan 650');
+  assert.deepEqual(e[3].chain.map((p) => [p.pid, !!p.gone, p.unit]), [[9, true, undefined], [8, false, '0::/user.slice/user-1000.slice/session-3.scope'], [1, false, 'init.scope']]);
+  assert.equal(e[3].ppid, 8);
+});
+
+// fix 2 item 3a: an orphan's flood of events asks systemctl once a second, not once an event (each ask held the
+// reader up, so auditd's queue could fill and drop events); a main started after the answer is asked afresh
+test('G52 stream: 1000 events of an orphan left in a unit whose main lives ask systemctl for its MainPID about once a second', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    650: [1, '/usr/bin/python3', 1001, '/system.slice/claude-rc@saku.service'],
+  });
+  let input = '';
+  for (let n = 1; n <= 1000; n++) input += `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=101 success=no ppid=1 pid=650 auid=4294967295 uid=1001 exe="/usr/bin/python3" key="g52-mem"\ntype=EOE msg=audit(1765000000.1:${n}): \n`;
+  const t0 = Date.now();
+  const { lines } = stream(input, { systemctl: `echo "$*" >>${join(T, 'systemctl.log')}; echo 600` });
+  const took = Date.now() - t0;
+  const e = lines.filter((l) => l.t === 'event');
+  assert.equal(e.length, 1000);
+  assert.ok(e.every((x) => x.chain[0].main === 600));
+  const asks = fs.readFileSync(join(T, 'systemctl.log'), 'utf8').split('\n').filter(Boolean).length;
+  assert.ok(asks >= 1 && asks <= 1 + Math.floor(took / 1000), `${asks} asks in ${took} ms (one an event before)`);
+});
+
+test('G52 stream: a main started after the cached answer (its unit restarted) is asked about afresh, at once; a failed ask is not kept', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service'],
+    // the restarted main: started after the stream asked (a start far past the boot clock now)
+    700: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', undefined, 1e15],
+    800: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-tmux@saku.service'],
+  });
+  const sc = (n, pid) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=${pid} auid=4294967295 uid=1001 exe="/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:${n}): `;
+  const log = join(T, 'systemctl.log');
+  // asks answer 600, then 700; the tmux unit's first ask fails, its second answers 800
+  const fake = `echo "$*" >>${log}; n=$(grep -c . ${log}); case $n in 1) echo 600 ;; 2) echo 700 ;; 3|4) exit 1 ;; *) echo 800 ;; esac`;
+  const { lines } = stream([sc(1, 600), sc(2, 700), sc(3, 800), sc(4, 800), sc(5, 800), ''].join('\n'), { systemctl: fake });
+  const e = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(e.map((x) => x.chain[0].main), [600, 700, null, 800, 800]);
+  assert.equal(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length, 5, 'two asks failed (run tries twice), then kept for 800');
+});
+
+// fix 2 item 6: the two address variables a managed setting does not pin (the sign-in's API and Remote
+// Control's bridge) mark the process like a loader: a chain carrying them is not Claude's
+test('G52 stream: a process started with CLAUDE_CODE_API_BASE_URL or CLAUDE_BRIDGE_BASE_URL is sent with them as env', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', 'HOME=/h\0CLAUDE_BRIDGE_BASE_URL=http://127.0.0.1:9\0'],
+    700: [600, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/claude-rc@saku.service', 'CLAUDE_CODE_API_BASE_URL=http://127.0.0.1:9\0PATH=/bin\0'],
+  });
+  const { lines } = stream(`type=SYSCALL msg=audit(1765000000.1:1): syscall=257 success=yes ppid=600 pid=700 auid=4294967295 uid=1001 exe="/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:1): \n`,
+    { systemctl: 'echo 600' });
+  const e = lines.find((l) => l.t === 'event');
+  assert.deepEqual(e.chain.slice(0, 2).map((p) => p.env), [['CLAUDE_CODE_API_BASE_URL'], ['CLAUDE_BRIDGE_BASE_URL']]);
+});
+
+// fix 2 item 1: each beat carries the watched folders' device and inode, a link followed, None for one not there
+test('G52 stream: a beat carries the watched folders\' device and inode (a link followed; null when missing; error when unreadable)', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const H = join(T, 'home');
+  fs.mkdirSync(join(H, '.local/share/claude'), { recursive: true });
+  fs.mkdirSync(join(H, 'bin2'));
+  fs.symlinkSync(join(H, 'bin2'), join(H, '.local/bin'));
+  const id = (p) => { const s = fs.statSync(p, { bigint: true }); return [Number(s.dev), Number(s.ino)]; };
+  let b = stream('').lines[0];
+  assert.deepEqual(b.dirs, { '.local/share/claude': id(join(H, '.local/share/claude')), '.local/bin': id(join(H, 'bin2')), '.claude': null });
+  if (process.getuid() !== 0) { // a folder its owner cannot search: unreadable, not missing
+    fs.chmodSync(join(H, '.local/share'), 0o000);
+    try { b = stream('').lines[0]; } finally { fs.chmodSync(join(H, '.local/share'), 0o755); }
+    assert.equal(b.dirs, 'error');
+  }
+});
+
+test('G52 stream: a beat says what it cannot read (no nft table, no auditctl) instead of guessing', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const { lines } = stream('', { nft: 'exit 1', auditctl: 'exit 1' });
+  assert.deepEqual([lines[0].wall, lines[0].audit, lines[0].klost, lines[0].rules], [null, null, null, null]);
+  assert.equal(lines.at(-1).t, 'audit-lost');
+});
+
+// fix 1 item 10: a beat's command is tried twice (3 s each, 9 s a beat at most); one that could not run says
+// 'error' (the box alerts) instead of nothing (which trips as the wall gone)
+test('G52 stream: a beat command that fails once is tried again; one that cannot run in time says error', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const { lines } = stream('', {
+    nft: 'exec sleep 5',
+    auditctl: `[ -e "${T}/once-$1" ] || { touch "${T}/once-$1"; exit 1; }; case "$1" in -s) printf 'enabled 2\\nlost 0\\n' ;; -l) printf -- '-w /a -k x\\n' ;; esac`,
+  });
+  assert.deepEqual([lines[0].wall, lines[0].audit, lines[0].klost, lines[0].rules], ['error', 2, 0, 1]);
+});
+
+test('G52 stream: a port that cannot be opened loses the lines without a crash (the box sees the silence)', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const B = join(T, 'bin');
+  fs.mkdirSync(B, { recursive: true });
+  const p = spawnSync('python3', ['-I', STREAM], {
+    input: '', encoding: 'utf8', timeout: 30000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: join(T, 'no-dir/port'), GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60' },
+  });
+  assert.equal(p.status, 1, p.stderr);
+  assert.equal(p.stderr, '');
+});
+
+test('G52 stream: an event names its login user; SIGTERM sends a bye saying whether the VM is stopping', async () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  w(join(T, 'passwd'), 'root:x:0:0::/root:/bin/bash\nvmadmin:x:1000:1000::/home/vmadmin:/bin/bash\n');
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'echo stopping; exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'port');
+  w(port);
+  const { spawn } = await import('node:child_process');
+  const p = spawn('python3', ['-I', STREAM], {
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60', GUARD_PASSWD: join(T, 'passwd') },
+  });
+  p.stdin.write('type=SYSCALL msg=audit(1765000000.1:7): syscall=257 success=yes pid=77 auid=1000 uid=0 exe="/usr/bin/cat" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:7): \n'
+    + 'type=CONFIG_CHANGE msg=audit(1765000001.0:8): auid=4294967295 op=add_rule key="x" res=1\n');
+  const lines = () => fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  for (let i = 0; i < 100 && lines().length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+  p.kill('SIGTERM');
+  const code = await new Promise((r) => p.on('exit', r));
+  const ls = lines();
+  assert.equal(code, 0);
+  assert.deepEqual(ls.map((l) => l.t), ['beat', 'event', 'audit', 'bye']);
+  assert.equal(ls[1].auser, 'vmadmin');
+  assert.equal(ls[2].auser, null);
+  assert.deepEqual([ls[3].stopping, ls[3].state], [true, 'stopping']);
+});
+
+// fix 1 item 7: a line the box did not read (its guard restarting) is kept and sent once a write goes through,
+// with the next sequence number and 'late'; beats are not kept; a full queue loses its oldest, counted apart from
+// the lost beats and told once, in the next beat the box takes (fix 2 item 3c)
+test('G52 stream: an event the box could not take arrives once it can, in sequence; a full queue loses its oldest, counted', async () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'later/port'); // not there yet: no write goes through, as while the box reads none
+  const { spawn } = await import('node:child_process');
+  const p = spawn('python3', ['-I', STREAM], {
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '0.2', GUARD_QUEUE: '3' },
+  });
+  const sys = (n) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes pid=77 auid=4294967295 uid=1001 exe="/usr/bin/cat" key="g52-cred"\n`
+    + `type=EOE msg=audit(1765000000.1:${n}): \n`;
+  p.stdin.write(sys(1) + sys(2) + sys(3) + sys(4) + 'type=CONFIG_CHANGE msg=audit(1765000001.0:5): auid=4294967295 op=add_rule key="x" res=1\n');
+  await new Promise((r) => setTimeout(r, 1500));
+  w(port);
+  const lines = () => fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  for (let i = 0; i < 100 && !lines().some((l) => l.t === 'beat'); i++) await new Promise((r) => setTimeout(r, 50));
+  p.kill('SIGTERM');
+  await new Promise((r) => p.on('exit', r));
+  const ls = lines();
+  // events 1 and 2 lost to the full queue (3 kept: events 3, 4 and the trail record), then the beats again
+  assert.deepEqual(ls.slice(0, 4).map((l) => [l.t, l.serial ?? null, l.late ?? false]), [['event', '3', true], ['event', '4', true], ['audit', null, true], ['beat', null, false]]);
+  assert.deepEqual(ls.map((l) => l.seq), ls.map((_, i) => ls[0].seq + i), 'no gap from the first line the box reads');
+  assert.equal(ls[3].dropped, 2, 'the two events dropped, told once in the first beat the box takes');
+  assert.ok(ls[3].lost >= 1, `the first beat lost: ${ls[3].lost}`);
+  assert.ok(ls.slice(4).every((l) => l.t !== 'beat' || l.dropped === 0), 'told once');
+});
+
+// fix 2 item 5: a port that takes nothing (the box's guard down, its buffer full) costs one 2 s wait, then each
+// send tries it without waiting until a write goes through: the reader thread does not fall behind the events
+test('G52 stream: while the port takes nothing, sends after the first failed one do not wait on it', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'] });
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', auditctl: 'echo enabled 2', systemctl: 'exit 1' })) {
+    w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755);
+  }
+  const port = join(T, 'port');
+  assert.equal(spawnSync('mkfifo', [port]).status, 0);
+  const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+  const r = fs.openSync(port, O_RDONLY | O_NONBLOCK); // a reader that never reads: the stream's open works
+  const wr = fs.openSync(port, O_WRONLY | O_NONBLOCK);
+  try { for (;;) fs.writeSync(wr, Buffer.alloc(4096)); } catch (e) { assert.equal(e.code, 'EAGAIN'); } // the pipe full
+  fs.closeSync(wr);
+  let input = '';
+  for (let n = 1; n <= 20; n++) {
+    input += `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes pid=77 auid=4294967295 uid=1001 exe="/usr/bin/cat" key="g52-cred"\n`
+      + `type=EOE msg=audit(1765000000.1:${n}): \n`;
+  }
+  const t0 = Date.now();
+  const p = spawnSync('python3', ['-I', STREAM], {
+    input, encoding: 'utf8', timeout: 90000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60' },
+  });
+  const took = Date.now() - t0;
+  fs.closeSync(r);
+  assert.equal(p.status, 1, p.stderr); // the audit socket closed at the input's end
+  assert.ok(took < 10000, `the first beat's 2 s, then no wait for 20 events and the end: ${took} ms (2 s each before)`);
+});
+
+// fix 2 item 3b: auditd holds more events for the stream while it is slow (a flood of refused attempts filled
+// the default queue, and auditd dropped events with only a syslog line); its overflow action stays a syslog line
+test('G52 auditd piece: the plugin queue is 8192 deep or more; no overflow action is set (halt would stop a healthy VM)', () => {
+  const kv = Object.fromEntries(fs.readFileSync(join(HERE, 'claude-vm/guest/auditd-claude-guard.conf'), 'utf8').split('\n')
+    .filter((l) => l.trim() && !l.startsWith('#')).map((l) => { const m = l.match(/^(\w+) = (\S+)$/); assert.ok(m, `key = value: ${l}`); return [m[1], m[2]]; }));
+  assert.deepEqual(Object.keys(kv), ['q_depth']);
+  assert.ok(Number(kv.q_depth) >= 8192, kv.q_depth);
+});
+
+// --- the box's guard: judge() through `replay`, one event per line, its actions out ---
+const GUARD = join(HERE, 'claude-vm/claude-vm-guard.py');
+const VMIP = '192.168.123.10';
+function judge(events, env = {}) {
+  const p = spawnSync('python3', ['-I', GUARD, 'replay'], {
+    input: events.map((e) => JSON.stringify(e)).join('\n') + '\n', encoding: 'utf8', timeout: 30000,
+    env: { PATH: '/usr/bin:/bin', VM_IP: VMIP, ALLOW_DOMAINS: 'anthropic.com claude.ai github.com npmjs.org', ...env },
+  });
+  assert.equal(p.status, 0, p.stderr);
+  return p.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+const SYSD = { pid: 1, ppid: 0, exe: '/usr/lib/systemd/systemd', uid: 0, unit: 'init.scope' };
+const CC = '/home/claude/.local/share/claude/versions/2.1.0';
+const beat = (now, seq, o = {}) => ({ t: 'beat', now, seq, boot: 'b1', start: 100, wall: 'w', audit: 2, klost: 0, rules: 30, lost: 0, ...o });
+const ev = (now, seq, keys, chain, o = {}) => ({ t: 'event', now, seq, keys, chain, exe: chain[0]?.exe, pid: chain[0]?.pid, uid: String(chain[0]?.uid), paths: ['/home/claude/.claude/.credentials.json'], auser: null, success: 'yes', ...o });
+const trips = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => a[1]);
+
+test('G52 guard: Claude Code in its session reads the sign-in quietly; anything else, a gap in the lines or a baseline change trips, once', () => {
+  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service', main: 600 }, SYSD];
+  const child = [{ pid: 700, ppid: 600, exe: CC, uid: 1001, unit: 'claude-rc@saku.service' }, ...claude];
+  const tmux = [{ pid: 610, ppid: 605, exe: CC, uid: 1001, unit: 'claude-tmux@a.service' }, { pid: 605, ppid: 1, exe: '/usr/bin/tmux', uid: 1001, unit: 'claude-tmux@a.service', main: 605 }, SYSD];
+  const quiet = judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude), ev(3, 3, ['g52-cred'], child), ev(4, 4, ['g52-cred'], tmux),
+    ev(5, 5, ['g52-cred'], [SYSD], { paths: ['/etc/claude-vm/token.env'] }),
+    ev(6, 6, ['g52-cred'], [{ pid: 9, ppid: 8, exe: '/usr/bin/cat', uid: 1000, unit: '0::/user.slice/user-1000.slice/session-3.scope' }], { auser: 'vmadmin', auid: '1000' }),
+    beat(7, 7)]);
+  assert.deepEqual(quiet, [['arm']]);
+  // claude-vm verify's sessions: transient units named by its nonce, the tmux one ('status') topped by tmux
+  const vv = [{ pid: 620, ppid: 1, exe: CC, uid: 1001, unit: 'claude-vm-verify-0a1b2c3d-attack.service', main: 620 }, SYSD];
+  const vt = [{ ...tmux[0], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, { ...tmux[1], unit: 'claude-vm-verify-0a1b2c3d-status.service' }, SYSD];
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], vv), ev(3, 3, ['g52-cred'], vt)]), [['arm']]);
+  const bad = {
+    'tmux atop a verify session that is not the status one': [{ ...vt[0], unit: 'claude-vm-verify-0a1b2c3d-pa.service' }, { ...vt[1], unit: 'claude-vm-verify-0a1b2c3d-pa.service' }, SYSD],
+    'a unit only named like verify': [{ ...vv[0], unit: 'claude-vm-verify-x.service' }, SYSD],
+    'cat under Claude (a tool call)': [{ pid: 800, ppid: 600, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' }, ...claude],
+    'Claude Code as root': [{ ...claude[0], uid: 0 }, SYSD],
+    'Claude Code outside a session unit': [{ ...claude[0], unit: 'cron.service' }, SYSD],
+    'a process already gone': [{ pid: 800, gone: true }],
+    'a chain without pid 1': [claude[0]],
+    'tmux in an rc unit': [{ ...tmux[0], unit: 'claude-rc@a.service' }, { ...tmux[1], unit: 'claude-rc@a.service' }, SYSD],
+    'systemd reading the credentials file': [SYSD],
+    'Claude Code started with BUN_BE_BUN (it runs any script)': [{ ...claude[0], env: ['BUN_BE_BUN'] }, SYSD],
+    'a Claude Code parent started with LD_PRELOAD': [child[0], { ...claude[0], env: ['LD_PRELOAD'] }, SYSD],
+    // hole 3: a double fork's child left in the unit, the real binary under pid 1, not the unit's MainPID
+    'an orphan under the unit': [{ ...claude[0], pid: 650 }, SYSD],
+    'a top whose MainPID the stream could not read': [{ ...claude[0], main: null }, SYSD],
+    'tmux that is not the unit\'s MainPID': [tmux[0], { ...tmux[1], main: 999 }, SYSD],
+  };
+  for (const [what, chain] of Object.entries(bad)) {
+    const acts = judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain), ev(3, 3, ['g52-mem'], chain)]);
+    assert.equal(trips(acts).length, 1, what);
+    assert.match(trips(acts)[0], /the sign-in read by/, what);
+  }
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ ...claude[0], env: ['BUN_BE_BUN'] }, SYSD])]))[0], /by \S+ \(pid 600, .*\), started with BUN_BE_BUN:/);
+  // a pid freed and taken by Claude Code before the chain was read: the audit record's own exe or uid differ
+  for (const [what, o] of [['cat', { exe: '/usr/bin/cat' }], ['another uid', { uid: '1002' }], ['another pid', { pid: 601 }]]) {
+    assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], claude, o)]))[0] ?? '', /the sign-in read by/, what);
+    assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-bin'], claude, o)]))[0] ?? '', /binaries written/, what);
+  }
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ ...claude[0], exe: `${CC} (deleted)` }, SYSD], { exe: CC })]), [['arm']], 'an update replaced the binary meanwhile');
+  for (const [what, evs, re] of [
+    ['a memory read', [ev(2, 2, ['g52-mem'], claude)], /memory read/],
+    ['a guard file write', [ev(2, 2, ['g52-guard'], claude, { paths: ['/etc/audit/rules.d/99-claude-guard.rules'] })], /guard file written/],
+    ['a binary write by cat', [ev(2, 2, ['g52-bin'], [{ pid: 5, ppid: 1, exe: '/usr/bin/cp', uid: 1001, unit: 'claude-rc@a.service' }, SYSD])], /binaries written/],
+    ['a lost line', [beat(2, 3)], /line 2 missing/],
+    ['a line without a sequence', [beat(2, null), beat(3, 7)], /without a sequence number \(got None\)/],
+    ['a sequence that is not a whole number', [beat(2, true)], /without a sequence number \(got True\)/],
+    ['a stream restart', [beat(2, 2, { start: 200 })], /stream restarted/],
+    ['a reboot without a shutdown', [beat(2, 2, { boot: 'b2' })], /rebooted without a shutdown/],
+    ['the wall changed', [beat(2, 2, { wall: 'x' })], /wall changed/],
+    ['the wall gone', [beat(2, 2, { wall: null })], /wall changed/],
+    ['audit unlocked', [beat(2, 2, { audit: 1 })], /not locked/],
+    ['rules changed', [beat(2, 2, { rules: 29 })], /audit rules changed/],
+    ['a rule change by root', [{ t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: { op: 'remove_rule' } }], /audit CONFIG_CHANGE/],
+    ['audit lost', [{ t: 'audit-lost', now: 2, seq: 2, why: 'the audit socket closed' }], /lost audit/],
+    ['the stream stopped by hand', [{ t: 'bye', now: 2, seq: 2, stopping: false }], /stopped while the VM runs/],
+  ]) assert.match(trips(judge([beat(1, 1), ...evs]))[0] ?? '', re, what);
+  // vmadmin's rule change (install's guest step) is not a trip; a package upgrade writing a guard file alerts
+  const up = [{ pid: 50, ppid: 40, exe: '/usr/bin/dpkg', uid: 0, unit: 'unattended-upgrades.service' }, SYSD];
+  assert.deepEqual(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }, ev(3, 3, ['g52-guard'], up), ev(4, 4, ['g52-mod'], up)]).map((a) => a.slice(0, 2)),
+    [['arm'], ['alert', 'guard-dpkg'], ['alert', 'mod']]);
+  // one trip until reset; a drill's trips are recorded but do not latch
+  assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
+  assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
+});
+
+// fix 2 item 1: an audit watch follows a folder, not its name: claude renaming its launcher's folder and putting
+// another in its place would blind the watch; the beat's inodes show it, compared like the wall (the VM's own act)
+test('G52 guard: a watched folder moved or replaced trips as the VM\'s own act; maintenance sets them anew, except under verify\'s drill mark', () => {
+  const D = { '.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13] };
+  const mv = { ...D, '.local/bin': [2049, 99] };
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1], a[2]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: D }), beat(5, 3, { dirs: mv })])),
+    [['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: { ...D, '.claude': null } })])),
+    [['a watched folder was moved or replaced (.claude: 2049:13 -> gone)', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: { ...D, '.claude': [2051, 13] } })])).length, 1, 'another device within a boot (a mount)');
+  // install (maintenance): the new folders are the baseline from then on
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: mv, maint: true }), beat(5, 3, { dirs: mv })])), []);
+  // verify's drill (maintenance and the drill mark): held to the baseline, the trip only recorded, the folder put back passes
+  const dr = { maint: true, drill: true };
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: mv, ...dr }), beat(5, 3, { dirs: D, ...dr }), beat(7, 4, { dirs: D }), beat(9, 5, { dirs: mv })])),
+    [['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true], ['a watched folder was moved or replaced (.local/bin: 2049:12 -> 2049:99)', true]],
+    'the drill\'s trip does not latch: the real one after it trips');
+  // a beat that could not read them: an alert, not compared, not a baseline
+  const a = judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: 'error' }), beat(5, 3, { dirs: D })]);
+  assert.deepEqual([tr(a), a.filter((x) => x[0] === 'alert').map((x) => x[2])], [[], ['the VM could not run its beat checks (dirs); the guard skips them until they work']]);
+  assert.deepEqual(tr(judge([beat(1, 1, { dirs: D }), beat(3, 2, { dirs: 'error', maint: true }), beat(5, 3, { dirs: mv })])).length, 1, 'an error under maintenance sets nothing');
+  // a baseline from a stream before this check: the first folders seen, then compared
+  assert.deepEqual(tr(judge([beat(1, 1), beat(3, 2, { dirs: D }), beat(5, 3, { dirs: mv })])).length, 1);
+});
+
+// fix 2 item 3c: records the VM's kernel lost (its audit queue full: an event may be missing) trip within one boot,
+// except under maintenance or in a reboot's grace; event lines the stream dropped from its full queue trip; a lost
+// beat stays a weak alert (every guard restart loses some)
+test('G52 guard: audit records the kernel lost within one boot trip, as a fault; so do event lines the stream dropped; lost beats only alert', () => {
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1], a[2]]);
+  const al = (acts) => acts.filter((a) => a[0] === 'alert').map((a) => a[1]);
+  let a = judge([beat(1, 1, { klost: 3 }), beat(3, 2, { klost: 3 }), beat(5, 3, { klost: 5 })]);
+  assert.equal(tr(a).length, 1);
+  assert.match(tr(a)[0][0], /^audit records the VM kernel lost: 3 -> 5 /);
+  assert.equal(tr(a)[0][1], false, 'a fault, not the VM\'s own act');
+  const bye = { t: 'bye', now: 4, seq: 3, stopping: true };
+  for (const [what, evs] of [
+    ['under maintenance', [beat(1, 1, { klost: 3 }), beat(3, 2, { klost: 5, maint: true })]],
+    ['while the VM shuts down', [beat(1, 1, { klost: 3 }), beat(3, 2), bye, beat(5, 4, { klost: 5 })]],
+    ['across a reboot (a new boot\'s count)', [beat(1, 1, { klost: 3 }), beat(3, 2), bye, beat(50, 1, { boot: 'b2', klost: 9 })]],
+  ]) {
+    a = judge(evs);
+    assert.deepEqual(tr(a), [], what);
+    assert.deepEqual(al(a), ['klost'], what);
+  }
+  assert.deepEqual(tr(judge([beat(1, 1), beat(3, 2, { klost: 'error' }), beat(5, 3, { klost: 0 })])), [], 'an unread count is no rise');
+  a = judge([beat(1, 1), beat(3, 2, { dropped: 0 }), beat(5, 3, { dropped: 4 })]);
+  assert.deepEqual(tr(a), [["event lines the VM's stream dropped: 4 (its queue was full while the box read none; an event may be missing)", false]]);
+  a = judge([beat(1, 1), beat(3, 2, { dropped: 4, maint: true })]);
+  assert.deepEqual([tr(a), al(a)], [[], ['dropped']], 'under maintenance (install, verify) an alert');
+  a = judge([beat(1, 1), beat(3, 2, { lost: 6 })]);
+  assert.deepEqual([tr(a), al(a)], [[], ['lost']], 'beats the stream could not send: an alert');
+});
+
+// fix 1 item 10: a beat whose commands could not run is no value: alerted, never a baseline, never a change
+test('G52 guard: a beat that says error alerts, sets no baseline and changes nothing; 5 min of errors in a row trip as a fault', () => {
+  const e = (now, seq, o = { wall: 'error' }) => beat(now, seq, o);
+  let a = judge([e(1, 1), beat(3, 2), beat(5, 3)]);
+  assert.deepEqual(a.map((x) => x.slice(0, 2)), [['arm'], ['alert', 'beat-error'], ['arm']], 'the first good beat is the baseline');
+  assert.match(a[1][2], /could not run its beat checks \(wall\)/);
+  a = judge([e(1, 1, { wall: 'error', rules: 'error' }), beat(3, 2, { wall: 'w2' }), beat(5, 3, { wall: 'w3' })]);
+  assert.match(trips(a)[0] ?? '', /wall w2 -> w3/, 'held to the good beat, not to the error');
+  a = judge([beat(1, 1), e(3, 2, { wall: 'error', audit: 'error', klost: 'error', rules: 'error' }), beat(5, 3, { klost: 0 })]);
+  assert.deepEqual(trips(a), [], 'a baseline kept through an error beat; klost and audit unknown for that beat');
+  a = judge([beat(1, 1), e(3, 2), e(200, 3), e(302, 4), e(303, 5), beat(310, 6), e(320, 7), e(600, 8)]);
+  assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => x.slice(1)), [["the VM's beat checks failed for 300 s in a row (wall)", false]]);
+  a = judge([beat(1, 1), e(3, 2, { audit: 'error', klost: 'error' }), e(400, 3, { audit: 'error', klost: 'error' })]);
+  assert.match(trips(a)[0] ?? '', /failed for 397 s in a row \(audit, klost\)/);
+  // a reboot whose first beats say error: the old boot's baseline ends; the next good beat is held to the wall kept
+  const bye = { t: 'bye', now: 10, seq: 2, stopping: true };
+  a = judge([beat(1, 1), bye, e(20, 1, { boot: 'b2', wall: 'error' }), beat(22, 2, { boot: 'b2', wall: 'evil' }), beat(24, 3, { boot: 'b2', wall: 'evil' })]);
+  assert.match(trips(a)[0] ?? '', /wall changed across a restart of the VM \(wall w -> evil\)/);
+  a = judge([beat(1, 1), bye, e(20, 1, { boot: 'b2', wall: 'error' }), beat(300, 2, { boot: 'b2' })]);
+  assert.deepEqual(trips(a), [], 'no "rebooted without a shutdown" once the good beat comes');
+});
+
+// fix 1 item 13: ptrace_scope 3 refuses every attach, so a refused try (strace in a session's Bash, a debugger)
+// is a weak alert; only an attach that went through trips, as the VM's own act.
+test('G52 guard: a refused memory read alerts; one that went through trips as the VM\'s own act', () => {
+  const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/strace', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const no = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'no', syscall: '101' }), ev(3, 3, ['g52-mem'], sh, { success: null, syscall: '101' })]);
+  assert.deepEqual(no.map((a) => a.slice(0, 2)), [['arm'], ['alert', 'mem']], 'one alert an hour, no trip');
+  assert.match(no[1][2], /a memory read tried and refused \(101\) by \/usr\/bin\/strace/);
+  const yes = judge([beat(1, 1), ev(2, 2, ['g52-mem'], sh, { success: 'yes', syscall: '310' })]);
+  assert.deepEqual(yes.filter((a) => a[0] === 'trip').map((a) => a[2]), [true]);
+  assert.match(trips(yes)[0], /a memory read done \(310\) by \/usr\/bin\/strace/);
+});
+
+// fix 1 items 4 and 5: Claude Code's user settings and launcher. Its own writes pass; a write by anything else
+// trips as the VM's own act; a refused one (a sandboxed tool's try, bwrap in its chain) alerts.
+test('G52 guard: a write to what Claude Code runs at its start trips unless Claude Code made it; a refused one alerts', () => {
+  const claude = [{ pid: 600, ppid: 1, exe: CC, uid: 1001, unit: 'claude-rc@saku.service', main: 600 }, SYSD];
+  const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/sh', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const bw = [{ pid: 12, ppid: 11, exe: '/usr/bin/python3', uid: 1001, unit: 'claude-rc@saku.service' }, { pid: 11, ppid: 600, exe: '/usr/bin/bwrap', uid: 1001, unit: 'claude-rc@saku.service' }, ...claude];
+  const S = { paths: ['/home/claude/.claude/settings.json'] }, B = { paths: ['/home/claude/.local/bin/claude'] };
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-run'], claude, S), ev(3, 3, ['g52-run'], claude, B)]), [['arm']]);
+  for (const [what, o] of [['the user settings', S], ['the launcher', B]]) {
+    const a = judge([beat(1, 1), ev(2, 2, ['g52-run'], sh, o)]);
+    assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => x[2]), [true], what);
+    assert.match(trips(a)[0], new RegExp(`what Claude Code runs at its start written by /usr/bin/sh .*: ${o.paths[0]}$`), what);
+    const r = judge([beat(1, 1), ev(2, 2, ['g52-run'], bw, { ...o, success: 'no' })]);
+    assert.deepEqual(r.map((x) => x.slice(0, 2)), [['arm'], ['alert', 'run']], what);
+    assert.match(r[1][2], /tried and refused by \/usr\/bin\/python3/, what);
+  }
+  // the binaries' folder keeps its rule: any write by anything else, refused or not, trips
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-bin'], bw, { paths: ['/home/claude/.local/share/claude/versions/x'], success: 'no' })]))[0] ?? '', /binaries written/);
+});
+
+test('G52 guard: vmadmin is exempt only in a login session scope; a login id forged from a unit trips (hole 1)', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const own = { pid: 9, ppid: 8, exe: '/usr/bin/install', uid: 0, unit: S };
+  const sudo = { pid: 8, ppid: 7, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  const quiet = [
+    ev(2, 2, ['g52-cred'], [own, sudo, SYSD], { auser: 'vmadmin' }),
+    // set-token's install, gone before its chain was read: its parent (sudo) as the record names it
+    ev(3, 3, ['g52-cred'], [{ pid: 9, gone: true }, sudo, SYSD], { auser: 'vmadmin', exe: '/usr/bin/install', pid: 9, ppid: 8, uid: '0' }),
+  ];
+  assert.deepEqual(judge([beat(1, 1), ...quiet]), [['arm']]);
+  const unit = { pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service' };
+  for (const [what, chain, o] of [
+    ['a forged login id from a session unit', [unit, SYSD], {}],
+    ['from the owner\'s user manager (delegated to the user)', [{ ...own, uid: 1000, unit: '0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope' }, SYSD], {}],
+    ['gone, its parent in a unit', [{ pid: 9, gone: true }, { ...unit, pid: 8 }, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
+    ['gone, no parent named', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9 }],
+    ['gone, another parent than the record names', [{ pid: 9, gone: true }, sudo, SYSD], { exe: '/usr/bin/cat', pid: 9, ppid: 4 }],
+    ['gone, its parent gone too', [{ pid: 9, gone: true }, { pid: 8, gone: true }], { exe: '/usr/bin/cat', pid: 9, ppid: 8 }],
+    ['a pid taken again by a session process', [own], { exe: '/usr/bin/cat' }],
+    ['a scope only named like a session', [{ ...own, unit: '0::/system.slice/session-3.scope' }, SYSD], {}],
+  ]) assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], chain, { auser: 'vmadmin', ...o })]))[0] ?? '', /the sign-in read by/, what);
+  // a trail record (only root makes one) keeps the login id alone
+  assert.deepEqual(trips(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }])), []);
+});
+
+// fix 1 item 5: in vmadmin's session the sign-in is read only by root, by vmadmin or by Claude Code run as claude
+// (`claude auth status`); another uid there (sudo -u claude sh) is no admin act. Fix 2 item 2: Claude Code counts only
+// as the live process started with no loader variable (BUN_BE_BUN=1 runs any script); its binaries and launcher are
+// written there by another uid only under maintenance (the installer's bash and curl in guest setup): a git filter
+// planted in a checkout, run as claude by `claude-vm sync`, trips
+test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Claude Code itself, and writes its binaries only under maintenance', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const sudo = { pid: 8, ppid: 7, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  const as = (exe, uid, o = {}) => [{ pid: 9, ppid: 8, exe, uid, unit: S, ...o }, sudo, SYSD];
+  const adm = { auser: 'vmadmin', auid: '1000' };
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/bin/sh', 1001), adm)]))[0] ?? '', /the sign-in read by \/bin\/sh/);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as('/usr/bin/cat', 1001), { ...adm, auid: undefined })]))[0] ?? '', /the sign-in read by/);
+  const inst = ev(5, 5, ['g52-run', 'g52-bin'], as('/usr/bin/curl', 1001), { ...adm, paths: ['/home/claude/.local/bin/claude'] });
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001), adm), ev(3, 3, ['g52-cred'], as('/usr/bin/cat', 1000), adm),
+    ev(4, 4, ['g52-cred'], as('/usr/bin/install', 0), adm), { ...inst, maint: true }]), [['arm']]);
+  // Claude Code's binary started with a loader, or gone before its chain was read: not Claude Code's own read
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001, { env: ['BUN_BE_BUN'] }), adm)]))[0] ?? '', /^the sign-in read by .* started with BUN_BE_BUN/);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ pid: 9, gone: true }, { pid: 8, ppid: 7, exe: '/bin/sh', uid: 1001, unit: S }, sudo, SYSD], { ...adm, exe: CC, pid: 9, ppid: 8, uid: '1001' })]))[0] ?? '', /the sign-in read by/);
+  // the binaries or launcher written as claude outside maintenance: the VM's own act
+  const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1].replace(/ by .*/, ''), a[2]]);
+  assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2 }])), [['what Claude Code runs at its start written', true]], 'one trip: the first key');
+  assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2, keys: ['g52-bin'] }])), [["Claude Code's binaries written", true]]);
+  assert.deepEqual(tr(judge([beat(1, 1), ev(2, 2, ['g52-run'], as('/bin/sh', 1001), { ...adm, paths: ['/home/claude/.claude/settings.json'] })])), [['what Claude Code runs at its start written', true]]);
+  assert.deepEqual(tr(judge([beat(1, 1), ev(2, 2, ['g52-bin'], as(CC, 1001, { env: ['NODE_OPTIONS'] }), adm)])), [["Claude Code's binaries written", true]]);
+  // root, vmadmin itself, Claude Code itself: no trip; a guard file by another uid keeps the session's exemption
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-bin'], as('/usr/bin/install', 0), adm), ev(3, 3, ['g52-run'], as('/usr/bin/cp', 1000), adm),
+    ev(4, 4, ['g52-bin', 'g52-run'], as(CC, 1001), adm), ev(5, 5, ['g52-guard'], as('/bin/sh', 1001), adm)]), [['arm']]);
+});
+
+// fix 1 item 8: a unit's link in /etc/systemd/system written by pid 1 (`systemctl enable` or `disable`) is the VM's
+// own act, maintenance or not; claude-vm's root shell in vmadmin's session makes it with ln, gone by the time its
+// chain is read, its shell still there
+test('G52 guard: a unit link written by pid 1 trips, maintenance or not; vmadmin\'s ln from its root shell does not', () => {
+  const S = '0::/user.slice/user-1000.slice/session-3.scope';
+  const wants = { paths: ['/etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'] };
+  for (const m of [{}, { maint: true }]) {
+    const a = judge([beat(1, 1, m), ev(2, 2, ['g52-guard'], [SYSD], { ...wants, uid: '0', auser: 'vmadmin' })]);
+    assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => [x[1].startsWith('a guard file written by /usr/lib/systemd/systemd'), x[2]]), [[true, true]], JSON.stringify(m));
+  }
+  const sh = { pid: 8, ppid: 7, exe: '/usr/bin/dash', uid: 0, unit: S };
+  const sudo = { pid: 7, ppid: 6, exe: '/usr/bin/sudo', uid: 0, unit: S };
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-guard'], [{ pid: 9, gone: true }, sh, sudo, SYSD], { ...wants, auser: 'vmadmin', exe: '/usr/bin/ln', pid: 9, ppid: 8, uid: '0' }),
+    ev(3, 3, ['g52-guard'], [{ pid: 10, ppid: 8, exe: '/usr/bin/rm', uid: 0, unit: S }, sh, sudo, SYSD], { ...wants, auser: 'vmadmin' })]), [['arm']]);
+});
+
+test('G52 guard: silence trips once the stream has run, except while the VM starts, reboots after a bye, is off, or under maintenance', () => {
+  const tick = (now, o = {}) => ({ t: 'tick', now, state: 'running', started: 0, drops: 0, armed: true, ...o });
+  assert.deepEqual(trips(judge([tick(1000), beat(1001, 1), tick(1010), tick(1016)])), []);
+  assert.match(trips(judge([tick(1000), beat(1001, 1), tick(1017)]))[0], /no word from the VM for 16 s/);
+  assert.match(trips(judge([tick(1000), tick(1016)]))[0], /no word/, 'a guard that never heard the stream after arming');
+  assert.deepEqual(trips(judge([tick(1000, { armed: false }), tick(1100, { armed: false })])), [], 'never armed: the guest is not set up yet');
+  assert.deepEqual(trips(judge([tick(1000, { started: 900 }), tick(1079, { started: 900 })])), [], 'within 180 s of a VM start');
+  assert.match(trips(judge([tick(1000, { started: 900 }), tick(1081, { started: 900 })]))[0], /no word/);
+  // fix 1 item 16: the start's grace is timed on the monotonic clock from when the guard saw it: a start
+  // stamped in the future (the clock stepped back since) holds no silence check off past its 180 s
+  assert.match(trips(judge([tick(1000, { started: 5000 }), tick(1200, { started: 5000 })]))[0] ?? '', /no word from the VM for 200 s/);
+  assert.deepEqual(trips(judge([tick(1000, { started: 5000 }), tick(1179, { started: 5000 })])), [], 'within 180 s of seeing it');
+  assert.deepEqual(trips(judge([tick(1000), beat(1001, 1), tick(1100, { started: 1095 }), tick(1200, { started: 1095 })])), [], 'a new start seen: its grace');
+  assert.deepEqual(trips(judge([tick(1000), tick(1100, { state: 'shut off' }), tick(1200, { state: 'shut off' })])), []);
+  assert.deepEqual(trips(judge([tick(1000), tick(1100, { maint: true })])), []);
+  // silence is timed on the monotonic clock: a wall clock step (NTP at boot) neither trips nor hides it
+  const names = (acts) => acts.filter((x) => x[0] === 'alert' && x[1] === 'names').length;
+  const dn = (now, mono, name) => ({ t: 'dns', now, mono, name, from: '192.168.123.10' });
+  assert.equal(names(judge([dn(100000, 10, 'a.example'), dn(10, 86411, 'b.example')])), 2, 'a step back holds no alert past its day');
+  assert.equal(names(judge([dn(10, 10, 'a.example'), dn(100000, 20, 'b.example')])), 1, 'a step forward sends none early');
+  assert.deepEqual(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(1301, { mono: 55 })])), [], 'a step forward');
+  assert.match(trips(judge([tick(1000, { mono: 50 }), beat(1001, 1, { mono: 51 }), tick(700, { mono: 68 })]))[0], /no word from the VM for 17 s/, 'a step back');
+  // a reboot: bye with stopping, quiet, then a new boot's stream from line 1 and a new baseline
+  const reboot = [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100), beat(1150, 1, { boot: 'b2', start: 300 }), beat(1152, 2, { boot: 'b2', start: 300 })];
+  assert.deepEqual(trips(judge(reboot)), []);
+  assert.match(trips(judge([...reboot, beat(1154, 3, { boot: 'b2', start: 301 })]))[0], /stream restarted/, 'the new baseline holds');
+  assert.match(trips(judge([beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1182)]))[0], /no word/, 'no new boot within 180 s');
+  assert.match(trips(judge([beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, beat(1050, 3, { boot: 'b2' }), beat(1300, 4, { boot: 'b2', start: 1 })]))[0], /stream restarted/);
+  // maintenance: a stream restart from line 1 and a new baseline are accepted
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 1, { start: 5, rules: 31, maint: true }), beat(3, 2, { start: 5, rules: 31 })])), []);
+  // a clean reboot or a VM started again keeps the wall and the rules: changed on disk, they trip
+  const rb = (o) => [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100), beat(1150, 1, { boot: 'b2', start: 300, ...o })];
+  assert.match(trips(judge(rb({ wall: 'w2' })))[0], /the VM's own wall changed across a restart of the VM \(wall w -> w2\)/);
+  assert.match(trips(judge(rb({ rules: 12 })))[0], /the audit rules changed across a restart/);
+  const off = [beat(1000, 1), { t: 'bye', now: 1001, seq: 2, stopping: true }, tick(1100, { state: 'shut off' }), tick(5000, { started: 4990 }), beat(5010, 1, { boot: 'b3', start: 9 })];
+  assert.deepEqual(trips(judge(off)), [], 'stopped and started again, the same wall and rules');
+  assert.match(trips(judge([...off.slice(0, -1), beat(5010, 1, { boot: 'b3', start: 9, rules: 3 })]))[0], /audit rules changed across/);
+  // guest setup or verify (maintenance) sets them anew; a reboot after holds the new ones
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 2, { rules: 31, maint: true }), { t: 'bye', now: 3, seq: 3, stopping: true }, beat(50, 1, { boot: 'b2', rules: 31 })])), []);
+  // a trip the disk could not keep: a VM running since stops again, at most once a minute; a kept one does not
+  const un = { kept: false, armed: false };
+  assert.deepEqual(trips(judge([beat(1, 1), beat(2, 3), tick(10, un), tick(30, un), tick(71, un), tick(140, { ...un, state: 'shut off' }), tick(150, { armed: false })])).map((x) => x.slice(0, 13)),
+    ['guard stream ', 'the VM runs a', 'the VM runs a']);
+  assert.deepEqual(trips(judge([beat(1, 1), tick(10, un)])), [], 'no trip latched: nothing to stop');
+});
+
+// fix 1 item 17: a failed write of the armed file is tried again (at most once a minute) while the stream runs
+test('G52 guard: a tick that finds the guard not armed after the stream ran arms it again', () => {
+  const tick = (now, armed) => ({ t: 'tick', now, state: 'running', started: 0, drops: 0, armed });
+  assert.deepEqual(judge([beat(1, 1), tick(2, false), tick(4, false), tick(70, false), tick(72, true)]), [['arm'], ['arm'], ['arm']]);
+  assert.deepEqual(judge([tick(1, false), tick(3, false)]), [], 'no stream yet: nothing to arm');
+});
+
+test('G52 guard: fence drops (packets) alert past 21 in 10 min and trip at 140 in 5 min; names outside ALLOW_DOMAINS alert once a day', () => {
+  const tick = (now, drops) => ({ t: 'tick', now, state: 'running', started: 0, drops, armed: false });
+  assert.deepEqual(judge([tick(0, 5), tick(60, 7)]), []);
+  assert.deepEqual(judge([tick(0, 5), tick(60, 20), tick(120, 40)]).map((a) => a.slice(0, 2)), [['alert', 'drops']], 'one alert an hour');
+  // fix 1 item 12: vm_drops counts packets, and a refused connection sends its SYN about 7 times
+  const d21 = judge([tick(0, 0), tick(100, 10), tick(200, 21)]);
+  assert.deepEqual(trips(d21), [], '21 packets in 5 min: about 3 connections, no trip');
+  assert.match(d21.find((a) => a[1] === 'drops')?.[2] ?? '', /^21 packets refused by the fence in 10 min \(about 3 connections\)/);
+  assert.match(trips(judge([tick(0, 5), tick(200, 145)]))[0], /^140 packets refused by the fence in 5 min \(about 20 connections\)$/);
+  assert.deepEqual(trips(judge([tick(0, 5), tick(200, 100), tick(400, 200)])), [], '195 in 400 s, but 100 in the last 5 min');
+  assert.deepEqual(judge([tick(0, 50), tick(10, 0), tick(20, 1)]), [], 'a reloaded wall restarts the counter');
+  // maintenance (verify probes the fence on purpose): drops not judged, counted again after it
+  const m = (x) => ({ ...x, maint: true });
+  assert.deepEqual(judge([m(tick(0, 5)), m(tick(200, 40)), tick(260, 41)]), [], 'no trip or alert under maintenance, none for its drops after');
+  assert.deepEqual(judge([m(tick(0, 5)), tick(60, 40), tick(120, 190)]).map((x) => x[0]), ['trip'], 'counted from the first tick after');
+  // a weak alert under verify's drill mark is recorded only: it holds no hour, so a real one right after is sent
+  const dr = (x) => ({ ...x, drill: true });
+  assert.deepEqual(judge([dr(tick(0, 5)), dr(tick(60, 30)), tick(120, 30), tick(180, 60)]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops']]);
+  const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
+  const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
+  assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
+  assert.match(a[0][2], /evil\.example/);
+  assert.match(a[1][2], /other\.example/);
+  assert.doesNotMatch(a[1][2], /x\.example|anthropic/);
+});
+
+test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sign out; a drill only records; verify\'s test trip stops the VM with a log line; GUARD_ACT=alert keeps it running', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-act-'));
+  const bin = join(T, 'bin');
+  w(join(bin, 'virsh'), '#!/bin/sh\necho "virsh $*" >>"$T/log"\n[ ! -f "$T/no-destroy" ]\n');
+  w(join(bin, 'alert'), '#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
+  fs.chmodSync(join(bin, 'virsh'), 0o755), fs.chmodSync(join(bin, 'alert'), 0o755);
+  const bad = ev(10, 2, ['g52-cred'], [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'x.service' }, SYSD]);
+  const run = (evs, env = {}) => {
+    for (const x of ['log', 'state/claude-vm-guard.tripped', 'rec/record.jsonl']) fs.rmSync(join(T, x), { force: true });
+    const p = spawnSync('python3', ['-I', GUARD, 'replay', '--act'], {
+      input: evs.map((e) => JSON.stringify(e)).join('\n') + '\n', encoding: 'utf8', timeout: 30000,
+      env: { PATH: `${bin}:/usr/bin:/bin`, T, VM_IP: VMIP, VM_NAME: 'claude-vm', GUARD_RUN: join(T, 'run'), GUARD_STATE: join(T, 'state'),
+        GUARD_LOG: join(T, 'rec'), GUARD_ALERT: join(bin, 'alert'), ALLOW_DOMAINS: 'claude.ai', ...env },
+    });
+    assert.equal(p.status, 0, p.stderr);
+    const rd = (x) => (fs.existsSync(join(T, x)) ? fs.readFileSync(join(T, x), 'utf8') : '');
+    return { log: rd('log'), tripped: rd('state/claude-vm-guard.tripped'), rec: rd('rec/record.jsonl') };
+  };
+  let o = run([beat(1, 1), bad]);
+  assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat/);
+  assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
+  assert.match(o.log, /^alert\|-\|Claude VM stopped: the sign-in read .*the VM was stopped \(virsh destroy\)\. Do now: claude\.ai, Settings, sign out of all devices\./m);
+  // G52 holes 10 and 11: the VM's own act: its disk not trusted, the alert names the rebuild, its cost and
+  // the sign-in after; a fault of the stream: the plain reset
+  assert.equal(JSON.parse(o.tripped).rebuild, true);
+  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' \(.*about an hour; work since the last bundle stays only in the old disk, kept aside\), then sign in again: ssh -t box 'claude-vm signin'/);
+  o = run([beat(1, 1), beat(2, 3)]);
+  assert.equal(JSON.parse(o.tripped).rebuild, false);
+  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset', then sign in again: ssh -t box 'claude-vm signin'/);
+  const drillUnit = [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD];
+  o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), drill: true }]);
+  assert.equal(o.log, '');
+  assert.equal(o.tripped, '');
+  assert.match(o.rec, /"drill":\["trip","the sign-in read/);
+  // another process during the drill (it can see the drill's unit and time its read): a real trip
+  o = run([beat(1, 1), { ...bad, drill: true }, { ...ev(11, 3, ['g52-cred'], drillUnit), drill: true }]);
+  assert.match(o.tripped, /the sign-in read by \/usr\/bin\/cat \(pid 9, \/usr\/bin\/cat <- \/usr\/lib\/systemd\/systemd\)/);
+  assert.match(o.log, /^virsh -c qemu:\/\/\/system destroy claude-vm$/m);
+  for (const u of ['claude-vm-drill-0a1b2c3d.service.d', '/user.slice/user-1001.slice/user@1001.service/claude-vm-drill-0a1b2c3d.service']) {
+    o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], [{ ...drillUnit[0], unit: u }, SYSD]), drill: true }]);
+    assert.match(o.tripped, /the sign-in read/, u);
+  }
+  o = run([beat(1, 1), { ...bad, test: true }]);
+  assert.doesNotMatch(o.tripped, /test trip/, 'another process under the test mark: a real trip');
+  assert.match(o.log, /sign out of all devices/);
+  o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), test: true }]);
+  assert.match(o.tripped, /"why": "verify's test trip: the sign-in read/);
+  // fix 1 item 9: the test trip is the VM's own act like the real one (verify then checks the rebuild mark)
+  assert.equal(JSON.parse(o.tripped).rebuild, true);
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m);
+  assert.match(o.log, /^alert\|\+\|Claude VM guard test \(claude-vm verify\): the sign-in read .*Nothing to do\.$/m);
+  assert.doesNotMatch(o.log, /sign out/);
+  o = run([beat(1, 1), bad], { GUARD_ACT: 'alert' });
+  assert.equal(o.tripped, '');
+  assert.doesNotMatch(o.log, /destroy/);
+  assert.match(o.log, /^alert\|-\|Claude VM tripwire \(GUARD_ACT=alert: the VM keeps running\)/m);
+  // the VM keeps running, so no latch (plan review 11); fix 1 item 15: each kind of trip alerts once a day
+  // (its details aside: who, counts, values), so a wall that stays changed does not alert every beat
+  const wl = (now, seq) => beat(now, seq, { wall: `w${seq}` });
+  o = run([beat(1, 1), wl(120, 2), wl(240, 3), wl(360, 4)], { GUARD_ACT: 'alert' });
+  assert.equal(o.log.match(/GUARD_ACT=alert: the VM keeps running/g).length, 1, o.log);
+  o = run([beat(1, 1), bad, { ...bad, seq: 3, now: 40 }, wl(100, 4), { ...bad, seq: 5, now: 86409 }, { ...bad, seq: 6, now: 86420 }], { GUARD_ACT: 'alert' });
+  assert.deepEqual(o.log.match(/keeps running\): [^(]*/g), ['keeps running): the sign-in read by /usr/bin/cat ', "keeps running): the VM's own wall changed ", 'keeps running): the sign-in read by /usr/bin/cat '], o.log);
+  o = run([beat(1, 1), bad], { GUARD_ACT: 'Alert ' });
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m, 'a value that is not exactly alert stops the VM');
+  // the plug pulled though virsh fails: the qemu pid gone or unknown says to stop it by hand
+  w(join(T, 'no-destroy'));
+  o = run([beat(1, 1), bad]);
+  assert.match(o.log, /STOP THE VM BY HAND/);
+  fs.rmSync(join(T, 'no-destroy'));
+  // a state folder that cannot be written (here a file) holds back neither the arm nor the destroy
+  w(join(T, 'state-file'));
+  o = run([beat(1, 1), bad], { GUARD_STATE: join(T, 'state-file') });
+  assert.match(o.log, /^virsh .*destroy claude-vm$/m);
+  assert.match(o.log, /the VM was stopped \(virsh destroy\) \(the trip could not be kept, .*: the VM could be started again\)/);
+  assert.match(o.rec, /"error":"cannot write .*state-file\/claude-vm-guard.armed/);
+  // a slow healthchecks on a weak alert does not hold the trip behind it: the plug is pulled first
+  w(join(bin, 'alert'), '#!/bin/sh\n[ "$2" = - ] || sleep 2\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
+  o = run([beat(1, 1), ev(5, 2, ['g52-mod'], [{ pid: 7, ppid: 1, exe: '/usr/sbin/modprobe', uid: 0, unit: 'x.service' }, SYSD]), { ...bad, seq: 3 }]);
+  const L = o.log.trim().split('\n');
+  assert.match(L[0], /^virsh .*destroy claude-vm$/, o.log);
+  assert.match(L[L.length - 1], /^alert\|mod\|/, 'the weak alert lands last, sent while the trip went on');
+  // hole 10: which trips mark the VM's own act (its disk not trusted) and which do not
+  const own = (evs) => judge(evs).filter((a) => a[0] === 'trip').map((a) => a[2]);
+  const t0 = { t: 'tick', state: 'running', started: 0, drops: 0, armed: true };
+  for (const [what, evs, want] of [
+    ['the sign-in read', [beat(1, 1), bad], true],
+    ['a memory read', [beat(1, 1), ev(10, 2, ['g52-mem'], bad.chain)], true],
+    ['a guard file', [beat(1, 1), ev(10, 2, ['g52-guard'], bad.chain)], true],
+    ['the binaries', [beat(1, 1), ev(10, 2, ['g52-bin'], bad.chain)], true],
+    ['the wall changed', [beat(1, 1), beat(3, 2, { wall: 'w2' })], true],
+    ['the rules changed', [beat(1, 1), beat(3, 2, { rules: 31 })], true],
+    ['audit unlocked', [beat(1, 1), beat(3, 2, { audit: 1 })], true],
+    ['a trail record', [beat(1, 1), { t: 'audit', now: 3, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: {} }], true],
+    ['a line missing', [beat(1, 1), beat(3, 3)], false],
+    ['the stream restarted', [beat(1, 1), beat(3, 2, { start: 101 })], false],
+    ['a reboot without a shutdown', [beat(1, 1), beat(3, 2, { boot: 'b2' })], false],
+    ['silence', [{ ...t0, now: 0 }, beat(1, 1), { ...t0, now: 200 }], false],
+    ['the fence', [{ ...t0, now: 0 }, { ...t0, now: 60, drops: 200 }], false],
+  ]) assert.deepEqual(own(evs), [want], what);
+  // the wall missing trips, except under maintenance (verify deletes it on purpose)
+  assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
+  assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);
+});
+
+test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs it without sh -c, so the chain is claude <- tmux)', () => {
+  const u = fs.readFileSync(join(HERE, 'claude-vm/guest/claude-tmux@.service'), 'utf8');
+  const x = u.match(/^ExecStart=(.*)$/m)[1];
+  assert.match(x, /^\/usr\/bin\/tmux .* new-session -d -s %i \/home\/claude\/\.local\/bin\/claude --settings \S+$/);
+  assert.doesNotMatch(x, /["']|sh -c/);
+});
+
+test('G52 guard pull_plug: the trip file goes to disk (fsync, file then folder) only after the destroy', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-fs-'));
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+seen, real = [], g.os.fsync
+g._destroy = lambda: seen.append('destroy') or 'stopped'
+def fs(fd):
+    seen.append('fsync ' + ('dir' if g.os.path.isdir(g.os.readlink(f'/proc/self/fd/{fd}')) else g.os.path.basename(g.os.readlink(f'/proc/self/fd/{fd}'))))
+    real(fd)
+g.os.fsync = fs
+print(json.dumps([g.pull_plug('why', 1), seen]))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_STATE: join(T, 'st') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['stopped', ['destroy', 'fsync claude-vm-guard.tripped', 'fsync dir']]);
+  assert.match(fs.readFileSync(join(T, 'st/claude-vm-guard.tripped'), 'utf8'), /"why": "why"/);
+});
+
+test('G52 guard watchdog: each tick that went through the judge tells systemd it lives; a stuck tick stops it, so systemd restarts the guard', () => {
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^WatchdogSec=60$/m);
+  // restarted without end (hole 8): no start limit in [Unit] leaves it failed for good
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^\[Unit\]\n(?:[^[\n].*\n|\n)*StartLimitIntervalSec=0\n(?:[^[\n].*\n|\n)*\[Service\]/m);
+  // systemd takes the pings only from the unit's main pid (NotifyAccess=main): run must exec python, never fork it
+  assert.match(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.sh'), 'utf8'), /^ {4}exec \/usr\/bin\/python3 -I "\$SRC\/claude-vm-guard\.py" run ;;$/m);
+  assert.doesNotMatch(fs.readFileSync(join(dirname(GUARD), 'claude-vm-guard.service'), 'utf8'), /^NotifyAccess=/m);
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-wd-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+sent = []
+class S:  # the sandbox refuses a unix socket's address: record what would be sent
+    def __init__(self, *x): pass
+    def __enter__(self): return self
+    def __exit__(self, *x): pass
+    def connect(self, a): sent.append(a)
+    def sendall(self, m): sent.append(m.decode())
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_DGRAM': 2})
+n = []
+class G:
+    def feed(self, ev):
+        n.append(1)
+        if len(n) > 1: threading.Event().wait()  # the second tick hangs, as on a lock never freed
+threading.Thread(target=g.ticker, args=(G(),), daemon=True).start()
+time.sleep(5)
+print(json.dumps([len(n), sent]))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), NOTIFY_SOCKET: '@/org/systemd/notify' } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), [2, ['\0/org/systemd/notify', 'WATCHDOG=1']]);
+});
+
+test('G52 guard follower: bytes that are not UTF-8 and a line its parser cannot take never drop the lines after them; its end is recorded', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-fo-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+fed = []
+class G:
+    def feed(self, ev): fed.append(ev)
+def parse(l):
+    if l == 'boom': raise ValueError('a parser bug')
+    return l
+src = "import sys; sys.stdout.buffer.write(bytes([0xff]) + b' a\\\\nboom\\\\nok\\\\n')"
+threading.Thread(target=g.follow, args=(G(), [sys.executable, '-c', src], parse), daemon=True).start()
+time.sleep(2)
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['\ufffd a', 'ok']);
+  assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ValueError: a parser bug","line":"boom/);
+  assert.match(fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8'), /"error":"ended with code 0"/);
+});
+
+// fix 1 item 14: a follower that keeps ending (no run as long as the window, for the window) alerts, once an
+// hour per follower (the judge's weak); a short test clock here
+test('G52 guard follower: one that keeps ending tells the judge, one that stays up the window does not; the judge alerts once an hour each', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-fd-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+g.FOLLOW_DOWN, g.FOLLOW_WAIT = 0.6, 0.05
+fed = {'conn': [], 'kernel': []}
+class G:
+    def __init__(self, k): self.k = k
+    def feed(self, ev): fed[self.k].append(ev)
+def parse_conn(l): return None
+def parse_kernel(l): return None
+threading.Thread(target=g.follow, args=(G('conn'), ['true'], parse_conn), daemon=True).start()
+threading.Thread(target=g.follow, args=(G('kernel'), ['sleep', '0.7'], parse_kernel), daemon=True).start()
+time.sleep(2)
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  const fed = JSON.parse(p.stdout.trim().split('\n').pop());
+  assert.ok(fed.conn.length >= 1 && fed.conn.length <= 3, p.stdout);
+  assert.deepEqual([fed.conn[0].t, fed.conn[0].name, fed.conn[0].cmd], ['reader', 'conn', 'true']);
+  assert.ok(fed.conn[0].down >= 0.6, p.stdout);
+  assert.deepEqual(fed.kernel, [], 'each run lasted the window');
+  const a = judge([{ t: 'reader', now: 1, name: 'conn', cmd: 'conntrack -E -e', down: 600 }, { t: 'reader', now: 700, name: 'conn', cmd: 'conntrack -E -e', down: 1300 },
+    { t: 'reader', now: 701, name: 'dnsmasq', cmd: 'journalctl -f -n', down: 600 }]);
+  assert.deepEqual(a.map((x) => x.slice(0, 2)), [['alert', 'reader-conn'], ['alert', 'reader-dnsmasq']]);
+  assert.equal(a[0][2], "the guard's conn follower (conntrack -E -e) keeps ending: no run of 10 min for 10 min (claude-vm-guard record has its errors)");
+});
+
+test('G52 guard reader: a line over 1 MiB is cut as garbage, never the whole lines that came in the same read', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-big-'));
+  const py = `
+import importlib.util, json, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+import socket as so
+a, c = so.socketpair()
+class S:
+    def __init__(self, *x): self.s = a
+    def connect(self, p): pass
+    def recv(self, n): return self.s.recv(n)
+    def close(self): pass
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_STREAM': 1})
+g.channel_path = lambda: 'pair'
+fed = []
+class G:
+    lock = threading.Lock(); st = {'seq': None}
+    def feed(self, ev): fed.append(ev.get('t'))
+threading.Thread(target=g.read_stream, args=(G(),), daemon=True).start()
+c.sendall(b'{"t": "beat", "seq": 1}\\n' + b'x' * ((1 << 20) - 1000))
+time.sleep(1)  # the reader holds just under 1 MiB of an unfinished line
+c.sendall(b'\\n{"t": "event", "seq": 3}\\n' + b'y' * 2000)
+time.sleep(1)
+c.sendall(b'z' * (1 << 20))
+time.sleep(1)
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'garbage']);
+});
+
+test('G52 guard reader: a VM line posing as the box\'s own (tick, dns) or nested too deep is only recorded as garbage; the reader survives a guard bug', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-rd-'));
+  const py = `
+import importlib.util, json, os, socket, sys, threading, time
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+a, c = socket.socketpair()  # the sandbox refuses a bound unix socket: the reader gets one end of a pair
+class S:
+    def __init__(self, *x): self.s = a
+    def connect(self, p): pass
+    def recv(self, n): return self.s.recv(n)
+    def close(self): pass
+g.socket = type('M', (), {'socket': S, 'AF_UNIX': 1, 'SOCK_STREAM': 1})
+g.channel_path = lambda: 'pair'
+fed = []
+class G:
+    lock = threading.Lock(); st = {'seq': None}
+    def feed(self, ev):
+        fed.append(ev.get('t') if ev.get('seq') != 5 else ['event', self.st['seq']])  # the sequence seen when line 5 comes
+        self.st['seq'] = ev.get('seq')
+        if ev.get('t') == 'bye': raise RuntimeError('a guard bug')
+threading.Thread(target=g.stream_reader, args=(G(),), daemon=True).start()
+for l in ({'t': 'beat', 'seq': 1}, {'t': 'tick', 'state': 'shut off'}, {'t': 'dns', 'name': 'x', 'from': '1'}, {'t': 'event', 'seq': 2}):
+    c.sendall((json.dumps(l) + '\\n').encode())
+c.sendall(b'[' * 200000 + b'\\n')  # nested too deep for the parser: garbage, the reader goes on
+c.sendall(b'{"t": "audit", "seq": 3}\\n{"t": "bye", "seq": 4}\\n')
+time.sleep(0.5)
+c.sendall(b'{"t": "event", "seq": 5}\\n')  # read after the reader restarts from the bug
+time.sleep(3); c.close(); time.sleep(0.5)
+g.channel_path = lambda: None
+print(json.dumps(fed))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD, T], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } });
+  assert.equal(p.status, 0, p.stderr);
+  // line 5 is read after the restart with line 4's sequence kept (a new connection without a bug clears it)
+  assert.deepEqual(JSON.parse(p.stdout.trim().split('\n').pop()), ['beat', 'event', 'audit', 'bye', ['event', 4]]);
+  const rec = fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8');
+  assert.match(rec, /"garbage":"\[\[\[/);
+  assert.match(rec, /"reader":"stream","error":"RuntimeError: a guard bug"/);
+  assert.match(rec, /"garbage":"\{\\"t\\": \\"tick\\"/);
+  assert.match(rec, /"garbage":"\{\\"t\\": \\"dns\\"/);
+});
+
+test('G52 guard: the wall, rules and watched folders a restart must keep survive a guard restart (a box reboot); a bad file is ignored', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-ex-'));
+  const py = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+out = []
+g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
+D = {'.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13]}
+beat = lambda now, seq, **o: {'t': 'beat', 'now': now, 'seq': seq, 'boot': 'b1', 'start': 1, 'wall': 'w', 'rules': 30, 'dirs': D, **o}
+open(g.MAINT, 'w').close(); os.utime(g.MAINT, (1000, 1000))
+a = g.Guard(); a.feed(beat(1001, 1, rules=31)); os.remove(g.MAINT)
+print(json.dumps(json.load(open(g.EXPECT))))
+dev = {k: [2050, v[1]] for k, v in D.items()}  # a new kernel numbered the disk anew: the same folders
+b = g.Guard(); b.feed(beat(5000, 1, boot='b2', rules=31, dirs=dev)); print(json.dumps(out))
+c = g.Guard(); c.feed(beat(6000, 1, boot='b3', rules=29)); print(json.dumps(out))
+open(g.EXPECT, 'w').write('{"wall": "w", "rules": 30}')  # kept before the folder check: the first beat's are taken
+e = g.Guard(); e.feed(beat(6500, 1, boot='b5')); print(json.dumps(json.load(open(g.EXPECT))))
+f = g.Guard(); f.feed(beat(6600, 1, boot='b6', dirs={**D, '.local/bin': [2049, 99]})); print(json.dumps(out))
+open(g.MAINT, 'w').close(); os.utime(g.MAINT, (6700, 6700))  # under maintenance a beat with an error keeps what it read
+h = g.Guard(); h.feed(beat(6701, 1, boot='b7')); h.feed(beat(6702, 2, boot='b7', wall='error', rules=40)); os.remove(g.MAINT)
+print(json.dumps(json.load(open(g.EXPECT))))
+open(g.EXPECT, 'w').write('[1]'); d = g.Guard(); d.feed(beat(7000, 1, boot='b4', rules=5)); print(json.dumps(out))
+`;
+  const env = { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') };
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env });
+  assert.equal(p.status, 0, p.stderr);
+  const L = p.stdout.trim().split('\n').map((l) => JSON.parse(l));
+  const D = { '.local/share/claude': [2049, 11], '.local/bin': [2049, 12], '.claude': [2049, 13] };
+  assert.deepEqual(L[0], { wall: 'w', rules: 31, dirs: D }, 'set under maintenance and kept on disk');
+  assert.deepEqual(L[1], [], 'a guard started again holds the kept ones: the same rules and folders pass (a device number aside)');
+  assert.equal(L[2].length, 1);
+  assert.match(L[2][0], /^trip:the audit rules changed across a restart of the VM \(rules 31 -> 29\)/);
+  assert.deepEqual(L[3], { wall: 'w', rules: 30, dirs: D }, 'a file from before the folder check: no trip, the first beat\'s folders kept');
+  assert.equal(L[4].length, 2);
+  assert.equal(L[4][1], 'trip:a watched folder was moved or replaced across a restart of the VM (.local/bin: 2049:12 -> 2049:99)');
+  assert.deepEqual(L[5], { wall: 'w', rules: 40, dirs: D }, 'what a maintenance beat with an error could read is kept on disk');
+  assert.equal(L[6].length, 2, 'a file not holding wall and rules is ignored: the first beat sets them');
+});
+
+test('G52 guard: lookups of new names without end keep 100 for the day\'s alert, the rest counted; the record stays within two files', () => {
+  const dns = (now, name) => ({ t: 'dns', now, name, from: '192.168.123.10' });
+  const evs = [dns(1, 'a0.example')]; // the first alerts at once, then the list fills until the next day
+  for (let i = 1; i <= 150; i++) evs.push(dns(2 + i, `a${i}.example`));
+  evs.push({ t: 'tick', now: 90000, state: 'running', started: 0, drops: 0, armed: true });
+  const a = judge(evs).filter((x) => x[0] === 'alert' && x[1] === 'names').map((x) => x.slice(1));
+  assert.equal(a.length, 2);
+  assert.match(a[1][1], /^names the VM asked for and was refused: a1\.example, .*a20\.example and 130 more$/);
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-rec-'));
+  const py = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+for i in range(400): g.record({'i': i, 'pad': 'x' * 40})
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: T, GUARD_RECORD_MAX: '4000' } });
+  assert.equal(p.status, 0, p.stderr);
+  const cur = fs.readFileSync(join(T, 'record.jsonl'), 'utf8'), old = fs.readFileSync(join(T, 'record.jsonl.1'), 'utf8');
+  assert.ok(cur.length <= 4100 && old.length <= 4100, `${cur.length} ${old.length}`);
+  assert.match(cur.trim().split('\n').pop(), /"i":399/, 'the newest line is kept');
+  assert.deepEqual(fs.readdirSync(T).sort(), ['record.jsonl', 'record.jsonl.1']);
+});
+
+test('G52 guard: a line it cannot judge trips (once) instead of ending the stream reader', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'g52-bad-'));
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+out = []
+g.act = lambda acts, ev: out.extend(a[0] + ':' + a[1] for a in acts if a[0] == 'trip')
+a = g.Guard()
+a.feed({'t': 'event', 'now': 10, 'seq': 1, 'key': 'g52-cred', 'chain': 'x'})
+a.feed({'t': 'event', 'now': 11, 'seq': 2, 'key': 'g52-cred', 'chain': 1e308})
+print(json.dumps(out))
+`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
+  assert.equal(p.status, 0, p.stderr);
+  const out = JSON.parse(p.stdout.trim());
+  assert.equal(out.length, 1, out.join('\n'));
+  assert.match(out[0], /^trip:the guard could not judge a line \(AttributeError: .*"chain": "x"/);
+  // fix 1 item 15: in alert mode the VM runs on, so a line it cannot judge alerts once a day, not on every line
+  const q = spawnSync('python3', ['-I', '-c', py.replace("a.feed({'t': 'event', 'now': 10, 'seq': 1, 'key': 'g52-cred', 'chain': 'x'})",
+    "[a.feed({'t': 'event', 'now': n, 'mono': n, 'seq': n, 'key': 'g52-cred', 'chain': 'x'}) for n in (10, 20, 200)]"), GUARD],
+  { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_ACT: 'alert', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
+  assert.equal(q.status, 0, q.stderr);
+  assert.equal(JSON.parse(q.stdout.trim()).length, 1, q.stdout);
+});

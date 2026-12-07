@@ -18,6 +18,13 @@ NVM_TAG=v0.41.0 NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
 # GitHub's ssh host key (https://api.github.com/meta, checked 2026-12-03): no first-use trust.
 GH_HOSTKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 SHA=""
+# G52 fix 1 item 8: a unit is disabled by removing its links here, never by `systemctl disable` (pid 1 would write
+# in /etc/systemd/system, which the guard takes as the VM's own act; this script's rm is vmadmin's).
+unlink_units() {
+  local u x
+  for u in "$@"; do for x in "$R"/etc/systemd/system/*.wants/"$u"; do [ ! -e "$x" ] && [ ! -L "$x" ] || rm -f "$x" || return 1; done; done
+  systemctl daemon-reload
+}
 if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
   [ "$(id -u)" = 0 ] || fail "run as root"
   # The session units first (fix 3 item 6): a session running on would find the package's git with no wrapper.
@@ -28,7 +35,7 @@ if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
     [ -e "$x" ] || [ -L "$x" ] || continue
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
-  [ "${#units[@]}" = 0 ] || systemctl disable --quiet "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
+  [ "${#units[@]}" = 0 ] || unlink_units "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
   systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the git wrapper stays"
   rm -f "$STAMP"
   for p in "$R/usr/bin/git" "$R/usr/local/bin/git" "$OPT/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
@@ -74,7 +81,7 @@ if [ -n "$old" ] && [ "$old" != "$SHA" ]; then
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
   if [ "${#units[@]}" -gt 0 ]; then
-    systemctl disable --now --quiet "${units[@]}" || fail "could not stop and disable ${units[*]}: the old setup stays"
+    { unlink_units "${units[@]}" && systemctl stop --quiet "${units[@]}"; } || fail "could not stop and disable ${units[*]}: the old setup stays"
   fi
   rm -f "$STAMP"
   CHANGED=1
@@ -211,6 +218,83 @@ c0="$CHANGED"; CHANGED=0; put "$t" "$R/etc/tmpfiles.d/claude-qrun.conf" 644
 CHANGED=$((c0 | CHANGED))
 rm -f "$t"
 [ "$(readlink "$R/usr/local/bin/qrun" 2>/dev/null)" = "$GLIB/qrun.sh" ] || { CHANGED=1; ln -sfn "$GLIB/qrun.sh" "$R/usr/local/bin/qrun"; }
+# --- G52 part 2: the watch. auditd with the tripwire rules (locked until a boot), no ptrace, and the stream
+# to the box. A rule change while the loaded rules are locked takes effect at the VM's next boot. ---
+if ! command -v auditctl >/dev/null; then
+  CHANGED=1
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q auditd >/dev/null || fail "apt-get could not install auditd"
+fi
+# snapd's own updates replace mounts and binaries on its schedule, reading on the box as tampering (G52 plan
+# review 7): a VM has no snaps.
+if command -v snap >/dev/null; then
+  CHANGED=1
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd >/dev/null || fail "apt-get could not purge snapd"
+fi
+put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
+# G52 hole 2: cron for no user (root's own cron.d is root's); an escaped process may not leave a job behind.
+t="$(mktemp)"
+put "$t" "$R/etc/cron.allow" 644
+rm -f "$t"
+# Unattended upgrades restart neither auditd (its package also rewrites a watched unit) nor the stream: either
+# reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
+put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
+put "$GLIB/claude-guard-needrestart.conf" "$R/etc/needrestart/conf.d/claude-guard.conf" 644
+# The file's values live now too (fix 1 items 1 and 2: io_uring off, core files nowhere); ptrace_scope 3 cannot be
+# lowered, and setting it again to 3 is allowed.
+if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ] || [ "$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" != 2 ] ||
+  [ "$(cat "$R/proc/sys/kernel/core_pattern" 2>/dev/null)" != "|/bin/false" ]; then
+  CHANGED=1
+  sysctl -q -p "$R/etc/sysctl.d/60-claude-guard.conf" || fail "could not set the values of /etc/sysctl.d/60-claude-guard.conf"
+fi
+c0="$CHANGED"; CHANGED=0
+put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
+put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
+# auditd's own keys (G52 fix 2 item 3b; auditd-claude-guard.conf: q_depth, its queue for the stream's socket).
+# auditd.conf has no drop-in folder: each key line there replaces the first line of that key in it (a later
+# line of the same key is dropped, as it would win) or is added at its end; every other line stays as it was.
+# A key is a line's first word, as auditd reads it (leading blanks skipped, up to a blank or '=').
+# A change is applied as a rule change is: with the rules locked, by the boot the install makes now; else (a
+# new VM's first setup) the HUP below may raise the queue (not every auditd version does on a reload), and
+# verify's guest reboot, which comes before the VM is enabled, applies it in any case.
+f="$R/etc/audit/auditd.conf"
+[ -f "$f" ] && [ ! -L "$f" ] || fail "no $f (auditd's package)"
+t="$(mktemp)"
+awk 'function key(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]=].*/, "", s); return s }
+  NR == FNR { x = key($0); if (x != "" && x !~ /^#/) { k[x] = $0; o[++n] = x } next }
+  { x = key($0) }
+  x != "" && (x in k) { if (!(x in d)) print k[x]; d[x] = 1; next }
+  { print }
+  END { for (i = 1; i <= n; i++) if (!(o[i] in d)) print k[o[i]] }' "$GLIB/auditd-claude-guard.conf" "$f" >"$t" ||
+  { rm -f "$t"; fail "cannot put $GLIB/auditd-claude-guard.conf's keys in $f"; }
+put "$t" "$f" 640
+rm -f "$t"
+if [ "$CHANGED" = 1 ]; then
+  if auditctl -s | grep -qx 'enabled 2'; then
+    echo "$NAME: the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
+  else
+    augenrules --load >/dev/null || fail "augenrules could not load the audit rules"
+    # auditd's unit refuses a manual stop or restart; a HUP re-reads its config and starts the socket plugin
+    systemctl kill -s HUP auditd.service || fail "auditd did not re-read its config (the stream's socket)"
+  fi
+fi
+CHANGED=$((c0 | CHANGED))
+c0="$CHANGED"; CHANGED=0
+put "$GLIB/claude-guard-stream.py" "$R/usr/local/sbin/claude-guard-stream" 755
+put "$GLIB/claude-guard-stream.service" "$R/etc/systemd/system/claude-guard-stream.service" 644
+w="$R/etc/systemd/system/multi-user.target.wants/claude-guard-stream.service"  # its enable by link (G52 fix 1 item 8)
+[ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-guard-stream.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-guard-stream.service "$w"; }
+# auditd kept from the OOM killer, and the lockdown oneshot (holes 5 and 6): both from the next boot. The
+# lockdown's link is made here, not through pid 1 (whose write in the unit folder would trip the guard).
+put "$GLIB/claude-guard-auditd.conf" "$R/etc/systemd/system/auditd.service.d/claude-guard.conf" 644
+put "$GLIB/claude-guard-lockdown.service" "$R/etc/systemd/system/claude-guard-lockdown.service" 644
+w="$R/etc/systemd/system/multi-user.target.wants/claude-guard-lockdown.service"
+[ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-guard-lockdown.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-guard-lockdown.service "$w"; }
+if [ "$CHANGED" = 1 ]; then
+  systemctl daemon-reload
+  systemctl restart claude-guard-stream.service || fail "claude-guard-stream did not start"
+fi
+CHANGED=$((c0 | CHANGED))
+systemctl is-active --quiet claude-guard-stream.service || fail "claude-guard-stream is not running (journalctl -u claude-guard-stream)"
 # The host's fetch key (box-push, bundles): as vmfetch it runs vm-git-serve and nothing else (plan section 8).
 t="$(mktemp)"
 printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"$t"

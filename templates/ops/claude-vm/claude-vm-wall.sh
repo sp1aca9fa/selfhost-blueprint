@@ -19,7 +19,14 @@ usage() { echo "usage: sudo claude-vm-wall load | verify | set-wan <ipv4> | unlo
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 conf() { load_vm_conf || fail "$VMWHY"; }
 lock() { mkdir -p "$RUN" && exec 9>"$WALLLOCK" && flock -w 30 9 || fail "another claude-vm-wall held $WALLLOCK for 30 s"; }
-table_hash() { local j; j="$(nft -j list table "${TABLE[@]}")" && [ -n "$j" ] && sha256sum <<<"$j" | cut -d' ' -f1; }
+# G52: the table without set contents (-t: allow4 changes with every lookup the VM makes, the counter with
+# every drop), then wan4's contents, which only a load sets. The counter's value is left out (-t keeps the
+# counter's definition); the hash still covers every rule, both sets' definitions and the router address.
+table_hash() {
+  local j k
+  j="$(nft -j -t list table "${TABLE[@]}")" && [ -n "$j" ] && k="$(nft -j list set "${TABLE[@]}" wan4)" && [ -n "$k" ] || return 1
+  sed -E 's/"packets": *[0-9]+, *"bytes": *[0-9]+/"packets": 0, "bytes": 0/g' <<<"$j$k" | sha256sum | cut -d' ' -f1
+}
 chains_ok() {
   local c
   for c in input forward; do nft list chain "${TABLE[@]}" "$c" >/dev/null 2>&1 || { echo "$NAME: FAIL: chain $c of ${TABLE[*]} is missing"; return 1; }; done
@@ -28,8 +35,33 @@ chains_ok() {
 # The hash goes first, so a failed load never leaves a stale one for verify to match (nft keeps the old
 # table when a transaction fails). wan4: a missing state file is unknown (empty set, said aloud); a state
 # file that holds no address stops the load, since loading without it would open the router's pages.
+# G52 hole 7: a reload keeps the fence's set. allow4's addresses go back in the load's own transaction (a VM's
+# cached answer is not dropped); an address the set held with a time left (a set made before G52 fix 1 item 11)
+# goes back without one. A set that was not there (the first load
+# after a boot) starts empty instead, and the network's dnsmasq is told to forget its cache (HUP), since a
+# cached answer never passes through nftset again: the VM's next lookups fill the set. libvirt's pid file
+# names that dnsmasq; with none, no dnsmasq runs and nothing is cached.
+keep_allow4() {
+  local j a
+  j="$(nft -j list set "${TABLE[@]}" allow4 2>/dev/null)" || return 1
+  [[ "$j" == *'"elem"'* ]] || return 0
+  j="${j#*\"elem\"}"  # the elements only: each a plain "a.b.c.d", or an object whose "val" is one
+  while read -r a; do
+    a="${a//\"/}"
+    valid_ip4 "$a" && [[ ", $KEEP, " != *", $a, "* ]] && KEEP+="${KEEP:+, }$a"
+  done < <(grep -oE '"[0-9]{1,3}(\.[0-9]{1,3}){3}"' <<<"$j")
+  return 0
+}
+dns_forget() {
+  local pf="$R/run/libvirt/network/$VM_NET.pid" pid
+  [ -e "$pf" ] || return 0
+  pid="$(<"$pf")" || pid=""
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$(cat "$R/proc/$pid/comm" 2>/dev/null)" = dnsmasq ] && kill -HUP "$pid" 2>/dev/null; then return 0; fi
+  echo "$NAME: WARN: could not tell the network's dnsmasq ($pf) to forget its cache: the VM's cached names are dropped until they expire (at most an hour)"
+}
+
 load() {
-  local ip="" rules h
+  local ip="" rules h new=0
   rm -f "$WALLHASH"
   if [ -e "$WAN4" ]; then
     ip="$(<"$WAN4")" || fail "cannot read $WAN4"
@@ -37,9 +69,13 @@ load() {
   else
     echo "$NAME: the router's public address is unknown: wan4 stays empty until the check learns it"
   fi
+  KEEP=""
+  keep_allow4 || new=1
   rules="$(render "$SRC/claude-vm-wall.nft")" || fail "cannot render $SRC/claude-vm-wall.nft"
   [ -z "$ip" ] || rules+=$'\n'"add element ${TABLE[*]} wan4 { $ip }"
+  [ -z "$KEEP" ] || rules+=$'\n'"add element ${TABLE[*]} allow4 { $KEEP }"
   nft -f - <<<"$rules" || fail "nft did not load the wall"
+  [ "$new" = 0 ] || dns_forget
   chains_ok || exit 1
   h="$(table_hash)" || fail "cannot list ${TABLE[*]} after loading it"
   printf '%s\n' "$h" >"$WALLHASH.new" && mv "$WALLHASH.new" "$WALLHASH" || fail "cannot write $WALLHASH"
@@ -64,6 +100,17 @@ case "$1" in
     case "$3 $4" in "prepare begin" | "reconnect begin") ;; *) exit 0 ;; esac
     need_root; conf
     [ "$2" = "$VM_NAME" ] || exit 0
+    # G52 part 4: a start (never a reconnect of a running VM) waits for the guard: refused while a trip
+    # stands (the owner signs out of all devices first, then `claude-vm-guard reset`) or the guard is down.
+    if [ "$3" = prepare ]; then
+      [ ! -e "$STATE/claude-vm-guard.tripped" ] || { why="$(<"$STATE/claude-vm-guard.tripped")" || true; fail "the guard tripped (${why:0:300}): $(trip_steps "$STATE/claude-vm-guard.tripped")"; }
+      # three looks 2 s apart: a guard between a crash and its restart (RestartSec=2) is not down
+      for i in 1 2 3; do
+        ! systemctl is-active --quiet claude-vm-guard.service || break
+        [ "$i" != 3 ] || fail "claude-vm-guard.service is not running: the VM starts only under its guard"
+        sleep 2
+      done
+    fi
     lock; load
     # Fix 2 item 7: the start's time for claude-vm-check (never a reason to stop the VM).
     [ "$3" != prepare ] || { mkdir -p "$RUN" && printf '%(%s)T\n' -1 >"$VMSTARTED.new" && mv -f "$VMSTARTED.new" "$VMSTARTED"; } 2>/dev/null || true ;;

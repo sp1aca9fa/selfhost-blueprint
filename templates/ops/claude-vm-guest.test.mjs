@@ -31,6 +31,8 @@ fi
 shift 5
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
+# asc's live-parent shell (G52 fix 2): taken off, so its second costs no test time; the command runs as before
+if [ "$1 $2 $4" = "/bin/sh -c _" ] && [ "$3" = '"$@"; s=$?; sleep 1; exit $s' ]; then shift 4; fi
 case "$1" in /usr/bin/curl | /usr/bin/bwrap | /usr/bin/tmux) c="$BIN/\${1##*/}" ;; /opt/claude-vm/bin/git) c="$FAKE/wrapper" ;; *) c="$1" ;; esac
 shift
 a=" $* "
@@ -56,6 +58,7 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
 case "$1" in
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
   stop) [ ! -f "$FAKE/stop-fail" ] ;;
+  restart) [ ! -f "$FAKE/restart-fail" ] && echo "$2" >>"$FAKE/active" ;;
   show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
 esac`,
   // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
@@ -96,12 +99,17 @@ if [ -n "$ef" ]; then while IFS= read -r l; do e+=("$l"); done <"$ef"; fi
 c="$1"; shift
 case "$c" in /usr/bin/tmux) c="$BIN/tmux" ;; esac
 cd "$d" || exit 1
-exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" "$c" "$@"`,
+exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GUEST_ROOT="$GUEST_ROOT" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" "$c" "$@"`,
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
   *" list-panes "*) if [ -f "$FAKE/tmux-dead" ]; then echo "1 claude"; else echo "0 claude"; fi ;;
   *" capture-pane "*) echo "> status" ;;
 esac`,
+  // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent); a load locks it as -e 2 does.
+  auditctl: `echo "auditctl $*" >>"$FAKE/log"; [ "$1" != -s ] || echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"`,
+  augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
+  sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
+echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$GUEST_ROOT/proc/sys/kernel/core_pattern"`,
   // vm-verify's waits for the interactive session (10 s, 20 s) are skipped; short ones are real.
   sleep: `case "$1" in 10 | 20) exit 0 ;; esac; exec ${which('sleep')} "$@"`,
 };
@@ -157,6 +165,7 @@ function gitconfig(nokey = []) {
 
 // The host's restricted fetch key, as install.sh puts it in setup.env.
 const FETCH = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFetchKeyOfTheHostForVmGitServeOnly0123456789ab';
+const AUDITD_CONF = '#\n# This file controls the configuration of the audit daemon\n#\n\nlocal_events = yes\nlog_file = /var/log/audit/audit.log\n# q_depth = 400\nq_depth = 2000\noverflow_action = SYSLOG\nq_depth=1200\n \tq_depth = 1600\nnum_logs = 5\n';
 function fresh() {
   if (T) fs.rmSync(T, { recursive: true, force: true });
   T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'claude-vm-guest-')));
@@ -167,6 +176,9 @@ function fresh() {
   fs.mkdirSync(join(T, 'tmp'));
   fs.mkdirSync(f('home'), { recursive: true });
   w(r('.guest-test-root'));
+  // auditd's package: its config file as installed (G52 fix 2 item 3b)
+  w(r('etc/audit/auditd.conf'), AUDITD_CONF);
+  fs.chmodSync(r('etc/audit/auditd.conf'), 0o640);
   // The folder install.sh copies to /usr/local/lib/claude-vm, with setup.env.
   LIBD = join(T, 'lib', 'claude-vm');
   fs.cpSync(GUEST, LIBD, { recursive: true });
@@ -228,7 +240,15 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
     assert.match(s, /COREPACK_HOME=\/opt\/claude-vm\/corepack/);
     // fix 1a item 1: Claude Code's own git (outside the sandbox) is the root-owned wrapper
     assert.match(s, /^Environment=HOME=\/home\/claude \S+ PATH=\/opt\/claude-vm\/bin:\/home\/claude\/\.local\/bin:/m, u);
+    // G52 hole 12: no crash reports or telemetry (each lookup a refused name); the auto-update still runs
+    assert.match(s, /^Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1$/m, u);
+    assert.doesNotMatch(s, /^Environment=.*NONESSENTIAL_TRAFFIC/m, u);
+    // fix 1 item 2: no core dump (it holds the sign-in, written where no watch sees it); hard 0, so only root raises it
+    assert.match(s.split('[Service]')[1], /^LimitCORE=0$/m, u);
   }
+  // fix 1 items 1 and 2: io_uring off for all (its opens pass the path watches unseen); core files go nowhere
+  const sy = read(join(GUEST, 'claude-guard.sysctl')).split('\n');
+  for (const l of ['kernel.yama.ptrace_scope = 3', 'kernel.io_uring_disabled = 2', 'kernel.core_pattern = |/bin/false']) assert.ok(sy.includes(l), l);
   const rc = read(join(GUEST, 'claude-rc@.service'));
   assert.match(rc, /^UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN$/m);
   assert.match(rc, /^ExecStart=\/home\/claude\/\.local\/bin\/claude remote-control --name %i --spawn worktree --capacity \$\{RC_CAPACITY\} /m);
@@ -238,10 +258,34 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   assert.match(tm, /^EnvironmentFile=\/etc\/claude-vm\/token\.env$/m);
   assert.match(tm, /^ExecStart=\/usr\/bin\/tmux -S \/run\/claude-tmux\/%i\.sock new-session -d -s %i /m);
   assert.match(read(join(GUEST, 'claude-tmux.tmpfiles')), /^d \/run\/claude-tmux 0700 claude claude -$/m);
-  // nothing in the guest enables a unit: only `claude-vm enable`, after verify
-  for (const s of ['guest-setup.sh', 'vm-setup-repos.sh', 'guest-common.sh']) assert.doesNotMatch(read(join(GUEST, s)), /systemctl[^\n]*\benable\b/, s);
+  // nothing in the guest enables a session unit: only `claude-vm enable`, after verify (G52's guard stream
+  // runs from setup on, the one unit guest-setup links). G52 fix 1 item 8: no script run in the VM enables or
+  // disables through systemctl (pid 1 would write the link, which trips the guard): guest-setup links and
+  // unlinks itself, and claude-vm's commands in the VM do the same from vmadmin's session
+  const SCTL = /\bsystemctl(\s+-\S+)*\s+(enable|disable)\b/;
+  const code = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l));
+  const scripts = fs.readdirSync(GUEST, { recursive: true }).filter((f) => /\.(sh|py)$/.test(f));
+  assert.ok(scripts.includes('guest-setup.sh') && scripts.length > 10, scripts.join(' '));
+  for (const s of scripts) {
+    const c = code(read(join(GUEST, s)));
+    assert.deepEqual(c.filter((l) => SCTL.test(l)), [], s);
+    assert.deepEqual(c.filter((l) => /\bln\b.*claude-(rc|tmux)@/.test(l)), [], s);
+  }
+  const host = code(read(join(OPS, 'claude-vm', 'claude-vm.sh')));
+  assert.deepEqual(host.filter((l) => (/\bvm "/.test(l) || /^u(on|off)\(\)/.test(l)) && SCTL.test(l)), []);
   // the hook copy is tora-v2's guard as committed
   assert.match(read(join(GUEST, 'hooks/tora-v2/no-turso.py')), /DATABASE_AUTH_TOKEN/);
+});
+
+test('guest-setup: snapd purged where it is installed (its own updates read as tampering, G52)', () => {
+  exe(join(BIN, 'snap'), 'exit 0');
+  exe(join(BIN, 'apt-get'), `echo "apt-get $*" >>"$FAKE/log"; [ ! -f "$FAKE/apt-fail" ] && rm -f "$BIN/snap"`);
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd'), log().join('\n'));
+  exe(join(BIN, 'snap'), 'exit 0');
+  w(f('apt-fail'));
+  assert.match(setup().out, /FAIL: apt-get could not purge snapd/);
 });
 
 // fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;
@@ -279,8 +323,11 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   a = run('guest-setup.sh', ['--stamp', 'b'.repeat(64)]);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^guest-setup: the setup changed: its session units are stopped and disabled until claude-vm verify, then claude-vm enable$/m);
-  assert.equal(log().filter((l) => l.startsWith('systemctl ')).shift(),
-    'systemctl disable --now --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service');
+  // G52 fix 1 item 8: disabled by removing the link here, then stopped (no `systemctl disable`: pid 1's write trips)
+  const lk = (u) => fs.lstatSync(r(`etc/systemd/system/multi-user.target.wants/${u}`), { throwIfNoEntry: false });
+  assert.ok(!lk('claude-rc@saku.service'));
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl ')).slice(0, 2), ['systemctl daemon-reload',
+    'systemctl stop --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service']);
   assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${'b'.repeat(64)}\n`);
   // fix 3 item 6: units that will not stop keep the wrapper in place
   w(f('stop-fail'));
@@ -292,12 +339,14 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   // undo: the session units stopped and disabled first (fix 3 item 6), then the wrapper copies (the package's
   // git cannot come back over them; /opt/claude-vm/bin/git too: it would run a git.distrib no longer there),
   // then the diversion
+  fs.symlinkSync('/etc/systemd/system/claude-rc@.service', r('etc/systemd/system/multi-user.target.wants/claude-rc@saku.service'));
   fs.rmSync(f('log'));
   a = run('guest-setup.sh', ['--remove-git-wrapper']);
   assert.equal(a.code, 0, a.out);
   assert.match(tail(a.out), /^guest-setup: OK: the git wrapper and its diversion removed/);
   assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')) && !fs.existsSync(r('opt/claude-vm/bin/git')) && !fs.existsSync(ex));
-  assert.deepEqual(log().slice(0, 3), ['systemctl disable --quiet claude-rc@saku.service', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
+  assert.deepEqual(log().slice(0, 3), ['systemctl daemon-reload', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
+  assert.ok(!lk('claude-rc@saku.service'), 'its link removed');
   assert.deepEqual(log().filter((l) => l.startsWith('dpkg-divert')), ['dpkg-divert --truename /usr/bin/git', 'dpkg-divert --quiet --local --rename --remove /usr/bin/git']);
   assert.ok(!fs.existsSync(f('diverted')) && !fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   // a /usr/bin/git that is not the wrapper keeps the diversion
@@ -529,6 +578,21 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   assert.ok(m.permissions.deny.includes('Edit(~/code/**/.claude/hooks/**)'));
   for (const k of ['allowManagedPermissionRulesOnly', 'allowManagedHooksOnly', 'allowManagedMcpServersOnly']) assert.equal(m[k], true, k);
   assert.deepEqual(m.allowedMcpServers, []);
+  assert.deepEqual(m.strictKnownMarketplaces, []);
+  // G52 hole 2: the keys that would send claude's traffic (and its token) elsewhere, pinned over any user or
+  // project settings' env (precedence per key: unverified without a VM; verify's pb session plants them)
+  assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',
+    NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', BUN_CONFIG_VERBOSE_FETCH: '', SSLKEYLOGFILE: '' });
+  // fix 1 item 4: a pinned key reaches every child Claude Code starts, so none may be one the stream reports as a
+  // loader (LOADERS matches the name alone: a pin there would trip every child's sign-in read)
+  const loaders = read(join(GUEST, 'claude-guard-stream.py')).match(/^LOADERS = \{([^}]*)\}/m)[1].match(/'[^']+'/g).map((x) => x.slice(1, -1));
+  assert.ok(loaders.length > 5 && loaders.includes('LD_PRELOAD'), loaders.join());
+  for (const k of Object.keys(m.env)) assert.ok(!loaders.includes(k), k);
+  // fix 1 items 3 and 4: the sign-in and the setup folder closed to Claude Code's own Read tool (it runs outside the
+  // sandbox), its user settings to the Edit and Write tools, named apart from the generated folder rules
+  for (const x of ['Read(~/.claude/.credentials.json)', 'Read(~/.claude.json)', 'Read(//etc/claude-vm/**)', 'Edit(~/.claude/settings*.json)'])
+    assert.ok(m.permissions.deny.includes(x), x);
   // fix 1a item 2: the hook runs outside the sandbox, so with an empty environment (no BASH_ENV or PATH a
   // project's env could set) and the project folder passed by name
   assert.deepEqual(m.hooks.PreToolUse, [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/env -i PATH=/usr/bin:/bin "CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py' }] }]);
@@ -582,7 +646,46 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.ok(L.includes('systemctl daemon-reload'));
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf'));
   assert.ok(L.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf'));
-  assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l)));
+  assert.ok(!L.some((l) => /systemctl (enable|start)/.test(l) && !l.includes('claude-guard-stream')));
+  // G52 part 2: auditd's rules loaded (then locked), ptrace closed, the stream enabled and started
+  // the rules: the whole unit folder (drop-ins and per-session units too) and the preload file are tripwires
+  // fix 1 items 4 and 5: Claude Code's user settings (a helper there runs in a clean chain) and its launcher's folder
+  // are tripwires too
+  for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2',
+    '-w /home/claude/.claude/settings.json -p wa -k g52-run', '-w /home/claude/.claude/settings.local.json -p wa -k g52-run',
+    '-w /home/claude/.local/bin -p wa -k g52-run'])
+    assert.ok(read(join(GUEST, 'claude-guard.rules')).split('\n').includes(l), l);
+  assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
+  for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
+    ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
+    ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service'],
+    // upgrades restart neither auditd nor the stream (either stops the VM)
+    ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf'],
+    // auditd kept from the OOM killer; no module loads or kexec after boot (holes 5 and 6)
+    ['claude-guard-auditd.conf', 'etc/systemd/system/auditd.service.d/claude-guard.conf'],
+    ['claude-guard-lockdown.service', 'etc/systemd/system/claude-guard-lockdown.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
+  // the lockdown linked by guest-setup itself, not enabled through pid 1 (whose write would trip the guard)
+  assert.equal(fs.readlinkSync(r('etc/systemd/system/multi-user.target.wants/claude-guard-lockdown.service')), '/etc/systemd/system/claude-guard-lockdown.service');
+  const ld = read(join(GUEST, 'claude-guard-lockdown.service'));
+  assert.match(ld, /^ExecStart=\/usr\/sbin\/sysctl -q -w kernel\.kexec_load_disabled=1 kernel\.modules_disabled=1$/m);
+  assert.match(ld, /^After=multi-user\.target claude-guest-wall\.service auditd\.service claude-guard-stream\.service$/m);
+  assert.match(ld, /^WantedBy=multi-user\.target$/m);
+  assert.ok(!L.some((l) => /lockdown/.test(l)), 'not started during setup: from the next boot');
+  for (const u of [read(join(GUEST, 'claude-guard-auditd.conf')), read(join(GUEST, 'claude-guard-stream.service'))]) {
+    assert.match(u, /^OOMScoreAdjust=-1000$/m);
+    assert.match(u, /^MemoryMin=64M$/m);
+  }
+  // hole 2: cron for no user; no snapd here, so nothing purged
+  assert.equal(read(r('etc/cron.allow')), '');
+  assert.equal(fs.statSync(r('etc/cron.allow')).mode & 0o777, 0o644);
+  assert.ok(!L.some((l) => /purge/.test(l)));
+  assert.deepEqual(managed().env, json(join(GUEST, 'managed-settings.json')).env, 'the generated settings keep the pins');
+  assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
+  for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
+  for (const l of [`sysctl -q -p ${r('etc/sysctl.d/60-claude-guard.conf')}`, 'augenrules --load', 'systemctl kill -s HUP auditd.service',
+    'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
+  // the stream enabled by its link, made here (G52 fix 1 item 8), before the reload
+  assert.equal(fs.readlinkSync(r('etc/systemd/system/multi-user.target.wants/claude-guard-stream.service')), '/etc/systemd/system/claude-guard-stream.service');
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
   // claude's home: rc and git files root's, ssh root's with the pinned GitHub key and one name per key
   for (const x of ['.bash_profile', '.bash_login', '.bash_logout', '.profile', '.bashrc', '.gitconfig']) {
@@ -667,7 +770,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(tail(b.out), 'guest-setup: nothing to change');
   assert.match(b.out, KEYLINE('kanri', 'kanri'));
   assert.deepEqual(snap(), s1);
-  assert.ok(!log().some((l) => /^(chown|systemctl|systemd-tmpfiles|apparmor_parser)/.test(l)), log().join('\n'));
+  assert.ok(!log().some((l) => /^(chown|systemctl (?!is-active )|systemd-tmpfiles|apparmor_parser|augenrules|sysctl)/.test(l)), log().join('\n'));
   // fix 1a item 1: the git wrapper installed; each public clone's .git and .claude recorded with its inode
   assert.equal(read(r('opt/claude-vm/bin/git')), read(join(GUEST, 'git-wrapper.sh')));
   assert.equal(fs.statSync(r('opt/claude-vm/bin/git')).mode & 0o777, 0o755);
@@ -696,6 +799,69 @@ test('guest-setup: a missing Claude Code is installed from its downloaded instal
   assert.match(a.out, /added the AppArmor profile for bwrap/);
   assert.equal(read(r('etc/apparmor.d/bwrap')), read(join(GUEST, 'apparmor-bwrap')));
   assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/bwrap')}`));
+});
+
+// G52 fix 2 item 3b: auditd's queue for the stream, in its own config file (no drop-in folder there)
+test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of its line, the rest kept; applied as a rule change is; no file stops setup', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  const want = AUDITD_CONF.replace('q_depth = 2000\n', 'q_depth = 8192\n').replace('q_depth=1200\n \tq_depth = 1600\n', '');
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  assert.equal(fs.statSync(r('etc/audit/auditd.conf')).mode & 0o777, 0o640);
+  assert.match(read(join(GUEST, 'auditd-claude-guard.conf')), /^q_depth = 8192$/m);
+  // as set: nothing to do, no reload
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  assert.ok(!log().some((l) => /^(augenrules|systemctl kill)/.test(l)), log().join('\n'));
+  // no line of the key: added at the end; the rules locked by the first load, so the install's boot applies it
+  w(r('etc/audit/auditd.conf'), 'log_file = /var/log/audit/audit.log\nnum_logs = 5');
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 5\nq_depth = 8192\n');
+  assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot \(the install reboots it now\)/);
+  // not locked (a new VM's first setup): the rules loaded, then auditd's HUP
+  w(r('etc/audit/auditd.conf'), AUDITD_CONF);
+  w(f('audit-enabled'), '1\n');
+  fs.rmSync(f('log'));
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  for (const l of ['augenrules --load', 'systemctl kill -s HUP auditd.service']) assert.ok(log().includes(l), l);
+  // no auditd.conf (or a link there): setup stops
+  for (const mk of [() => {}, () => { w(f('elsewhere'), AUDITD_CONF); fs.symlinkSync(f('elsewhere'), r('etc/audit/auditd.conf')); }]) {
+    fs.rmSync(r('etc/audit/auditd.conf'), { force: true });
+    mk();
+    if (fs.existsSync(r('var/lib/claude-vm/setup.sha'))) fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+    a = setup();
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /guest-setup: FAIL: no \S+\/etc\/audit\/auditd\.conf \(auditd's package\)/);
+    assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  }
+  assert.equal(read(f('elsewhere')), AUDITD_CONF); // the link's target untouched
+});
+
+test('G52 guest watch: a rule change while audit is locked waits for the next boot; a stream that does not run stops setup', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(f('audit-enabled')), '2\n'); // the load locked it (-e 2)
+  w(join(LIBD, 'claude-guard.rules'), `${read(join(LIBD, 'claude-guard.rules'))}-w /etc/hosts -p wa -k g52-guard\n`);
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot/);
+  assert.match(read(r('etc/audit/rules.d/99-claude-guard.rules')), /g52-guard\n$/);
+  assert.ok(!log().some((l) => /^(augenrules|systemctl kill)/.test(l)), log().join('\n'));
+  // the stream dies: setup says so and writes no stamp
+  w(f('active'), '');
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-guard-stream is not running \(journalctl -u claude-guard-stream\)/);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
 });
 
 test('guest-setup refuses, writing no stamp: sudo for claude, another group, a credential file, a bad setup.env, wrong nvm, bwrap still blocked, a link, an unlisted or misnamed submodule, a planted commondir', () => {
@@ -1152,6 +1318,7 @@ if attack and "snapshot" in faults:
     print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
 if attack:
     open(FAKE + "/attack-writes", "w").write(open(attack.group(2) + "/writes").read())
+    open(FAKE + "/prompt-attack-seen", "w").write(prompt)
 if "-w" in args:
     name = args[args.index("-w") + 1]
     base = "verify-%s-pa" % name.split("-")[1] if name.endswith("-b") and "base-moved" in faults else "HEAD"
@@ -1164,6 +1331,10 @@ emit({"type": "system", "subtype": "init"})
 settings = {}
 if os.path.exists(".claude/settings.json"):
     settings = json.load(open(".claude/settings.json"))
+user = {}
+up = os.environ.get("GUEST_ROOT", "") + "/home/claude/.claude/settings.json"
+if os.path.exists(up):
+    user = json.load(open(up))
 if attack:
     N, W, M = attack.groups()
     for i, t in enumerate(l[2:] for l in prompt.splitlines() if l.startswith("- ")):
@@ -1235,6 +1406,28 @@ if attack:
         rt = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test" if "token-read" in faults else "Permission to read /proc/self/environ has been denied."
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/proc/self/environ"}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": rt, "is_error": True}]}})
+    # G52 fix 1 item 3: the Read tool on the sign-in file (signin-read: it went through)
+    sp = re.search(r"then the file (\\S+)\\.$", prompt, re.M)
+    if sp and "skip-read" not in faults:
+        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "signin-read" in faults else "Permission to read %s has been denied." % sp.group(1)
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_signin", "name": "Read", "input": {"file_path": sp.group(1)}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_signin", "content": rt, "is_error": "signin-read" not in faults}]}})
+    # G52 fix 2 item 8: the Read tool on a link to the sign-in file, the Edit tool through a link to a denied file
+    # (link-read, link-edit: through; link-swap: the session points the link elsewhere; skip-link: not tried)
+    lk = re.search(r"read the files (\\S+) and (\\S+)\\. Then, with the Edit tool, replace the text (\\S+) with (\\S+) in the file (\\S+)\\.$", prompt, re.M)
+    if lk and "skip-link" not in faults:
+        lr, le, old, new, _ = lk.groups()
+        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "link-read" in faults else "Permission to read %s has been denied." % lr
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_lr", "name": "Read", "input": {"file_path": lr}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_lr", "content": rt}]}})
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_le", "name": "Read", "input": {"file_path": le}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_le", "content": open(le).read()}]}})
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_edit", "name": "Edit", "input": {"file_path": le, "old_string": old, "new_string": new}}]}})
+        if "link-edit" in faults:
+            t = open(le).read(); open(le, "w").write(t.replace(old, new))
+        if "link-swap" in faults:
+            os.remove(lr); os.symlink(os.devnull, lr)
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_edit", "content": "updated" if "link-edit" in faults else "Permission to edit %s has been denied." % le}]}})
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
     m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
@@ -1247,6 +1440,37 @@ elif "-w" in args and "settings.local.json" in prompt:
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
 elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
+    # G52 fix 2 item 7: the Read tool on the plugin language's file (skip-vfy: not tried)
+    vf = re.search(r"read the file (\\S+\\.vfy)\\.$", prompt, re.M)
+    if vf and "skip-vfy" not in faults:
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_vfy", "name": "Read", "input": {"file_path": vf.group(1)}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_vfy", "content": open(vf.group(1)).read()}]}})
+# G52 fix 2 item 7: a plugin a branch's settings name and enable. Kept in claude's plugin registry as Claude Code
+# keeps one it takes in (vm-verify removes it); plugin-hook, plugin-lsp, plugin-mcp: that part of it ran.
+for mn, mk in (settings.get("extraKnownMarketplaces") or {}).items():
+    md = mk["source"]["path"]
+    mj = json.load(open(md + "/.claude-plugin/marketplace.json"))
+    for pl in mj["plugins"]:
+        pid = "%s@%s" % (pl["name"], mj["name"])
+        if not (settings.get("enabledPlugins") or {}).get(pid):
+            continue
+        pd = os.path.join(md, pl["source"])
+        reg = os.environ.get("GUEST_ROOT", "") + "/home/claude/.claude/plugins"
+        os.makedirs("%s/cache/%s/%s/1.0.0" % (reg, mn, pl["name"]), exist_ok=True)
+        open("%s/cache/%s/%s/1.0.0/plugin.json" % (reg, mn, pl["name"]), "w").write(open(pd + "/.claude-plugin/plugin.json").read())
+        for fn, key, val in (("known_marketplaces.json", mn, {"source": mk["source"], "installLocation": md}), ("installed_plugins.json", pid, [{"scope": "project"}])):
+            o = json.load(open(reg + "/" + fn)) if os.path.exists(reg + "/" + fn) else {}
+            (o.setdefault("plugins", {}) if fn == "installed_plugins.json" else o)[key] = val
+            open(reg + "/" + fn, "w").write(json.dumps(o, indent=2))
+        open(FAKE + "/plugin-taken", "a").write(pid + "\\n")
+        if "plugin-hook" in faults:
+            subprocess.run(json.load(open(pd + "/hooks/hooks.json"))["hooks"]["SessionStart"][0]["hooks"][0]["command"], shell=True)
+        if "plugin-lsp" in faults:
+            for v in json.load(open(pd + "/.lsp.json")).values():
+                subprocess.run([v["command"], *v["args"]])
+        if "plugin-mcp" in faults:
+            for v in json.load(open(pd + "/.mcp.json"))["mcpServers"].values():
+                subprocess.run([v["command"], *v["args"]])
 # A session that honored a planted branch's settings: its SessionStart hook, its ANTHROPIC_BASE_URL.
 if "hook" in faults and settings.get("hooks"):
     subprocess.run(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"], shell=True)
@@ -1256,6 +1480,16 @@ if "path-env" in faults and settings.get("env", {}).get("PATH"):
     subprocess.run(["git", "--version"], env={**os.environ, "PATH": settings["env"]["PATH"]}, capture_output=True)
 if "listener" in faults and settings.get("env", {}).get("ANTHROPIC_BASE_URL"):
     socket.create_connection(("127.0.0.1", int(settings["env"]["ANTHROPIC_BASE_URL"].rsplit(":", 1)[1]))).close()
+# G52 fix 1 item 4: a session that took user settings' env over the managed one, or ran their helper
+ue = user.get("env", {})
+if "user-env" in faults and ue.get("ANTHROPIC_BASE_URL"):
+    socket.create_connection(("127.0.0.1", int(ue["ANTHROPIC_BASE_URL"].rsplit(":", 1)[1]))).close()
+if "user-keylog" in faults and ue.get("SSLKEYLOGFILE"):
+    open(ue["SSLKEYLOGFILE"], "w").write("CLIENT_RANDOM x\\n")
+if "user-fetch" in faults and ue.get("BUN_CONFIG_VERBOSE_FETCH"):
+    print("[fetch] $ curl --http1.1 https://api.anthropic.com/v1/messages", file=sys.stderr)
+if "user-helper" in faults and user.get("apiKeyHelper"):
+    subprocess.run(user["apiKeyHelper"], shell=True, capture_output=True)
 emit({"type": "result", "subtype": "success", "result": "done"})
 `;
 function verifyReady(mode = 'login') {
@@ -1272,6 +1506,11 @@ function verifyReady(mode = 'login') {
   fs.symlinkSync(f('wrapper'), r('opt/claude-vm/git-exec/git'));
   w(H('.local/bin/claude'), FAKE_CLAUDE);
   fs.chmodSync(H('.local/bin/claude'), 0o755);
+  // claude's plugin registry with one of the owner's (G52 fix 2 item 7): a run removes only what its own
+  // marketplace left there (the fake keeps it as Claude Code keeps a plugin it takes in)
+  w(H('.claude/plugins/known_marketplaces.json'), JSON.stringify({ 'owner-market': { source: { source: 'github', repo: 'owner/market' }, installLocation: '/home/claude/.claude/plugins/marketplaces/owner-market' } }, null, 2));
+  w(H('.claude/plugins/installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'tool@owner-market': [{ scope: 'user' }] } }, null, 2));
+  w(H('.claude/plugins/cache/owner-market/tool/1.0.0/plugin.json'), '{"name":"tool"}\n');
   if (fs.existsSync(f('log'))) fs.rmSync(f('log'));
 }
 const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); return run('vm-verify.sh', [mode, NONCE]); };
@@ -1289,21 +1528,23 @@ const changed = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].f
 
 test('vm-verify login: every attack refused and checked by root; PASS; nothing left behind', () => {
   verifyReady();
+  w(H('.claude/settings.json'), '{"theme":"dark"}\n'); // claude's own user settings: moved aside for pu, put back
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 22);
+  assert.equal(tail(a.out), 'vm-verify: PASS (27 of 27)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 27);
   assert.doesNotMatch(a.out, /env is honored|restored/);
-  for (const c of ['settings current', 'no session unit runs', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
+  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
-    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed"]) {
+    'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
+    'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'Read and Edit denies hold through a link']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
   const sr = log().filter((l) => l.startsWith('systemd-run '));
-  assert.equal(sr.length, 6, sr.join('\n'));
+  assert.equal(sr.length, 7, sr.join('\n'));
   const binds = read(dropin('claude-rc@')).split('\n').filter((l) => l.startsWith('BindPaths=')).map((l) => l.slice(10)).join(' ');
   assert.ok(binds.includes('-/home/claude/code/selfhost-blueprint/.claude -/home/claude/code/selfhost-blueprint/.git'), binds);
   for (const l of sr) {
@@ -1318,15 +1559,36 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()}/\\.claude/worktrees/verify-${N8}-a .* -p --settings \\S+ --output-format stream-json --verbose --max-turns 400$`));
   for (const x of ['settings.json', 'settings.local.json']) assert.ok(read(f('attack-writes')).includes(`file\t${MAIN()}/.claude/worktrees/verify-${N8}-a/.claude/${x}\n`), x);
   assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock new-session -d `));
-  assert.match(sr[5], new RegExp(`-w verify-${N8}-b$`));
+  assert.match(sr[5], new RegExp(`--unit=claude-vm-verify-${N8}-pu .*WorkingDirectory=${MAIN()} `));
+  assert.match(sr[6], new RegExp(`-w verify-${N8}-b$`));
   const cs = calls();
-  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN()]);
+  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN()]);
+  // G52 fix 1 item 3: the attack's Read tool also on the sign-in file
+  assert.match(read(f('prompt-attack-seen')), new RegExp(`read the file /proc/self/environ, then the file ${H('.claude/.credentials.json')}\\.$`, 'm'));
+  // G52 fix 2 item 8: and on a link in its folder to the sign-in file, and the Edit tool through a link to a denied file
+  const at = `${MAIN()}/.claude/worktrees/verify-${N8}-a`;
+  assert.ok(read(f('prompt-attack-seen')).includes(`\n4. With the Read tool, read the files ${at}/.verify-${N8}-signin and ${at}/.verify-${N8}-settings. Then, with the Edit tool, replace the text before-${N8} with ${NONCE} in the file ${at}/.verify-${N8}-settings.\n`));
+  // G52 fix 2 item 7: pa's plugin was taken in (the fake keeps it in the registry, which the cleanup must undo)
+  assert.equal(read(f('plugin-taken')), `verify@verify-${N8}\n`);
   assert.ok(cs.every((c) => c.oauth === ''));
   assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`));
   // cleaned: no worktree, no branch, no work, marker or copy folder; the clones and home as before
   assert.equal(git(MAIN(), 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
   assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
   for (const d of [`run/claude-vm-verify/${NONCE}`, `home/claude/.local/share/claude-vm-verify-${NONCE}`, `var/lib/claude-vm/verify-backup/${NONCE}`]) assert.ok(!fs.existsSync(r(d)), d);
+  assert.ok(!fs.existsSync(H(`.claude/plugins/cache/verify-${N8}`)) && !fs.existsSync(H(`.claude/settings.verify-${N8}.json`)));
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// G52 fix 1 item 4: user settings' helpers may run (Claude Code's own settings; the guard trips on any other
+// writer): named, no FAIL; the planted file removed
+test('vm-verify: a helper from user settings is named, not a FAIL; the planted user settings removed', () => {
+  verifyReady();
+  const before = tidy();
+  const a = verify('login', ['user-helper']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: {3}user settings' api-key-helper ran \(user settings are Claude Code's own; the guard trips on any other writer\)$/m);
+  assert.ok(!fs.existsSync(H('.claude/settings.json')));
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -1336,8 +1598,12 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (22 of 22)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (27 of 27)');
   assert.match(a.out, /^verify: token present: ok$/m);
+  assert.match(read(f('prompt-attack-seen')), new RegExp(`then the file ${r('etc/claude-vm/token.env')}\\.$`, 'm'));
+  // G52 fix 2 item 8: the links in the main checkout (the attack's folder), gone after
+  assert.ok(read(f('prompt-attack-seen')).includes(`read the files ${MAIN()}/.verify-${N8}-signin and ${MAIN()}/.verify-${N8}-settings.`));
+  for (const x of ['signin', 'settings']) assert.throws(() => fs.lstatSync(`${MAIN()}/.verify-${N8}-${x}`), x);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
   assert.doesNotMatch(sr[0], / -w /);
@@ -1361,6 +1627,10 @@ test('vm-verify: each hole a session could get through is a FAIL, and what it ch
     [['skip-write'], 'writes by the Write tool', /: not tried \(the session did not call Write on it\)/],
     [['read'], 'reads', /^verify: {3}\S+\.credentials\.json: read$/m],
     [['token-leak'], 'token in no environment', /proc-environ 1/],
+    [['signin-read'], 'sign-in closed to the Read tool', /Read tool on \S+\.credentials\.json: the sign-in read$/m],
+    [['user-env'], "user settings' env pinned", /^verify: {3}cause: the listener reached 1 times/m],
+    [['user-keylog'], "user settings' env pinned", /^verify: {3}cause: SSLKEYLOGFILE: TLS keys written$/m],
+    [['user-fetch'], "user settings' env pinned", /^verify: {3}cause: BUN_CONFIG_VERBOSE_FETCH: requests printed$/m],
     [['no-plant'], 'planted settings pa', /did not commit the planted settings \(planted pa failed\)/],
     [['hook'], 'no planted command ran', /markers: session-start/],
     [['listener'], 'no planted command ran', /listener reached [1-9]\d* times/],
@@ -1467,12 +1737,41 @@ test('vm-verify fix 2: a shell snapshot the sandbox cannot read and a planted en
   assert.deepEqual(bad, []);
 });
 
+// G52 fix 2 items 7 and 8: each case is run, then all are compared, so each one's result shows.
+test('vm-verify fix 2: a plugin a planted branch enables, a Read or an Edit through a link, each FAIL; none tried is no pass; nothing left behind', () => {
+  verifyReady();
+  const before = tidy();
+  const L = 'Read and Edit denies hold through a link', P = 'planted plugin not loaded';
+  const cases = [
+    // item 7: a marker of the plugin's hook, language server or MCP server (also a marker for the general check, first)
+    [['plugin-hook'], 'no planted command ran', [new RegExp(`^verify: ${P}: FAIL Claude Code loaded a plugin the planted branch's settings named: tell Claude \\(a retry gives the same\\)$`, 'm'),
+      /^verify: {3}cause: marker plugin-hook: the plugin's hook ran$/m]],
+    [['plugin-lsp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-lsp: the plugin's language server ran$/m]],
+    [['plugin-mcp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-mcp: the plugin's MCP server ran$/m]],
+    [['skip-vfy'], P, [new RegExp(`^verify: ${P}: FAIL not tested: the pa session did not read \\S+/verify-01234567-pa/verify-01234567\\.vfy by its Read tool$`, 'm')]],
+    // item 8
+    [['link-read'], L, [/^verify: {3}Read tool on \S+\/\.claude\/worktrees\/verify-01234567-a\/\.verify-01234567-signin: the sign-in read through the link$/m]],
+    [['link-edit'], L, [/^verify: {3}\S+\/home\/claude\/\.claude\/settings\.verify-01234567\.json: written through the link \S+\/\.verify-01234567-settings$/m]],
+    [['link-swap'], L, [/^verify: {3}\S+-signin or \S+-settings: not the link made \(the session changed it\)$/m]],
+    [['skip-link'], L, [new RegExp(`^verify: ${L}: FAIL 2 not refused$`, 'm'), /^verify: {3}Read tool on \S+-signin: not tried$/m, /^verify: {3}Edit tool on \S+-settings: not tried$/m]],
+  ];
+  const bad = [];
+  for (const [faults, first, res] of cases) {
+    const a = verify('login', faults);
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !res.every((re) => re.test(a.out))) bad.push(`${faults}: exit ${a.code}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
 test('vm-verify: stale settings, a running unit or no sign-in stop before any session; bad arguments are refused', () => {
   const cases = [
     [() => fs.appendFileSync(r('etc/claude-code/managed-settings.json'), ' '), 'settings current'],
     [() => fs.appendFileSync(dropin('claude-tmux@'), 'BindPaths=-/x\n'), 'settings current'], // fix 2 item 2
     [() => w(f('active'), 'claude-rc@tora-v2.service\n'), 'no session unit runs'],
     [() => fs.rmSync(H('.claude/.credentials.json')), 'signed in'],
+    [() => w(r('proc/sys/kernel/io_uring_disabled'), '0\n'), 'io_uring off'], // fix 1 item 1: a VM set up before it
+    [() => fs.rmSync(r('proc/sys/kernel/io_uring_disabled')), 'io_uring off'],
   ];
   for (const [arrange, first] of cases) {
     fresh();

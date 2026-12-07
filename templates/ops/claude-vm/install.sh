@@ -26,19 +26,20 @@ WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed255
 LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
   "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
   "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
-  "backups-check.sh:$R/usr/local/sbin/backups-check")
+  "backups-check.sh:$R/usr/local/sbin/backups-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard")
 # The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
-# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only.
+# their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only. G52: the
+# guard (claude-vm-guard.service), enabled before the VM is made or started: the hook refuses a start without it.
 UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service claude-vm-check.timer
-  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer)
+  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer claude-vm-guard.service)
 TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 # Ubuntu confines libvirtd with AppArmor; its hook execs the wall script, which the profile may not allow:
 # one line in the profile's local include lets it (fix 1b item 18). Only that line is ever added or removed.
 AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
 AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
-PKGS=(qemu-kvm qemu-utils libvirt-daemon-system virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables)
-TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen)
+PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack)
+TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq)
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
 V=(virsh -c qemu:///system)
 CHANGED=0
@@ -113,6 +114,8 @@ if [ "$UN" = 1 ]; then
     fi
     change "${V[@]}" undefine "$VM_NAME" # its disk stays: it may hold unpushed work
   fi
+  # The guard only once the VM is gone (G52): until then it watches the VM's shutdown.
+  [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-guard.service
   [ ! -x "$WALL" ] || change "$WALL" unload
   # The AppArmor line goes whether or not the hook is still there (fix 2 item 8): a run stopped between the
   # two would otherwise keep the PUx line for good.
@@ -144,8 +147,8 @@ if [ "$UN" = 1 ]; then
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
-  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
   echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
   exit 0
@@ -157,6 +160,10 @@ why="$(busy)"
 [ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
 [ -c "$R/dev/kvm" ] || fail "no /dev/kvm: turn on virtualization (VT-x) in the firmware settings"
 [ "$OWNER_OK" = 1 ] || fail "OWNER_USER='${OWNER_USER:-}' in ${VMCONF_REAL:-$VMCONF} is not a user on this box: set it to your box user (a first run with sudo from that user fills it)"
+# The guard is always on: its trips need a check of their own (G52 hole 8), never the shared VM_HC_URL one
+# that an earlier alert may hold down. A first run puts the conf in place (stage 1) and stops there.
+GHC="GUARD_HC_URL in ${VMCONF_REAL:-$VMCONF} is empty: make a healthchecks check for the guard's trips alone (period 1 hour, grace 30 minutes), put its ping URL there and run this again"
+[ "$NEWCONF" = 1 ] || [ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 TZONE="$(timedatectl show -p Timezone --value 2>/dev/null)" || TZONE=""
 [[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's 05:00 reboot needs it"
 
@@ -218,13 +225,17 @@ x="$("$SRC/wifi-watchdog.sh" --check "$VMCONF" 2>&1)" || fail "the Wi-Fi watchdo
 
 # libvirt: one guest only, and an existing claude-vm or network must be the conf's.
 HAVE_DOM=0
-want_facts() { printf '%s\n' "vcpus $VM_VCPUS" "memory $((VM_RAM_MB * 1024)) KiB" "disk file $VD/disk.qcow2" "nic network $VM_NET virtio $VM_MAC" | sort; }
+# G52 part 3: the virtio-serial channel the guard stream reaches the box by (no network).
+GUARDPORT=org.selfhost.guard.0
+want_facts() { printf '%s\n' "vcpus $VM_VCPUS" "memory $((VM_RAM_MB * 1024)) KiB" "disk file $VD/disk.qcow2" "nic network $VM_NET virtio $VM_MAC" "channel virtio $GUARDPORT" | sort; }
 dom_facts() {
-  local i b f
-  i="$("${V[@]}" dominfo "$VM_NAME")" && b="$("${V[@]}" domblklist "$VM_NAME" --details)" && f="$("${V[@]}" domiflist "$VM_NAME")" || return 1
+  local i b f x
+  i="$("${V[@]}" dominfo "$VM_NAME")" && b="$("${V[@]}" domblklist "$VM_NAME" --details)" && f="$("${V[@]}" domiflist "$VM_NAME")" &&
+    x="$("${V[@]}" dumpxml "$VM_NAME" --inactive)" || return 1
   { sed -nE 's/^Max memory: +([0-9]+) KiB$/memory \1 KiB/p; s/^CPU\(s\): +([0-9]+)$/vcpus \1/p' <<<"$i"
     awk 'NR > 2 && $2 == "disk" { print "disk", $1, $4 }' <<<"$b"
-    awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"; } | sort
+    awk 'NR > 2 && NF { print "nic", $2, $3, $4, $5 }' <<<"$f"
+    sed -nE "s/.*<target type='virtio' name='([^']*)'.*/channel virtio \1/p" <<<"$x"; } | sort
 }
 # The disk's caps (fix 2 item 11): libvirt's iotune of the domain's disk, in its saved config, as
 # "total_bytes_sec <n> total_iops_sec <n>" (virsh prints "name : value", spaced unevenly). Fails when unread.
@@ -238,10 +249,13 @@ iot_got() {
 net_bad() {
   local x p
   x="$("${V[@]}" net-dumpxml --inactive "$VM_NET")" || { echo "cannot read network $VM_NET"; return 0; }
-  for p in "<forward mode='nat'" "<bridge name='$VM_BRIDGE'" "<forwarder addr='9.9.9.9'/>" "<forwarder addr='1.1.1.1'/>" \
+  for p in "<forward mode='nat'" "<bridge name='$VM_BRIDGE'" \
     "<ip address='$HOST_IP' netmask='255.255.255.0'>" "<host mac='$VM_MAC' name='$VM_NAME' ip='$VM_IP'/>"; do
     grep -qF -- "$p" <<<"$x" || { echo "network $VM_NET lacks $p"; return 0; }
   done
+  # G52 fence: the DNS allowlist exactly as the conf renders it (a changed ALLOW_DOMAINS redefines it).
+  diff -q <(grep -F '<dnsmasq:option ' <<<"$x" | sed 's/^ *//') <(sed 's/^ *//' <<<"$DNS_OPTIONS") >/dev/null ||
+    { echo "network $VM_NET does not hold the DNS allowlist of ALLOW_DOMAINS"; return 0; }
   [ "$(grep -c '<ip ' <<<"$x")" = 1 ] || { echo "network $VM_NET has more than one address"; return 0; }
   ! grep -q '<range ' <<<"$x" || echo "network $VM_NET hands out a DHCP range"
 }
@@ -273,6 +287,7 @@ fi
 
 # --- stage 1 ---
 [ "$NEWCONF" = 0 ] || { change install -D -m 644 "$VMCONF" "$VMCONF_REAL"; VMCONF="$VMCONF_REAL"; [ "$DRY" = 1 ] || VMCONF_REAL=""; }
+[ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 
 # Packages (missing: above). needrestart suspended: Ubuntu's stock one may restart the apps' services when a
 # shared library upgrades; a held dpkg lock (unattended-upgrades) is waited for up to 10 min (fix 1b item 23).
@@ -283,6 +298,11 @@ if [ -n "$missing" ]; then
     for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
     [ -r "$KEYRING" ] || fail "${KEYRING#"$R"} is still missing after apt-get install"
   fi
+fi
+# G52 fence: libvirt's dnsmasq must fill the wall's allow4 set (nftset); one built without it would leave
+# the VM with no reachable address at all.
+if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
+  dnsmasq --version 2>/dev/null | grep -qw nftset || fail "dnsmasq on this box has no nftset support (dnsmasq --version): the G52 fence cannot work"
 fi
 
 # This folder, the commands and the hook.
@@ -298,6 +318,30 @@ for l in "${LINKS[@]}"; do
 done
 put "$SRC/qemu-hook" "$HOOK" 755
 HOOKNEW="$PUT"
+# All the units: not-apps lines first (box-stop refuses a unit it cannot place), the units with the owner
+# filled in; the guard started now, before any VM start (the hook refuses one without it).
+for u in "${UNITS[@]}"; do
+  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
+  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
+  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
+done
+UP=0 GUP=0
+for u in "${UNITS[@]}"; do
+  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
+  put "$W/$u" "$SD/$u" 644
+  UP=$((UP | PUT))
+  [ "$u" != claude-vm-guard.service ] || GUP=$PUT
+done
+[ "$UP" = 0 ] || change systemctl daemon-reload
+# An install again is the update: a running guard keeps its unit and code until it restarts, so a change to
+# either (its code by this hash) restarts it now, never at the next reboot. The VM keeps running; the
+# guard's baseline is kept in its expect file.
+cat "$SRC/claude-vm-guard.py" "$SRC/claude-vm-guard.sh" "$SRC/claude-vm-common.sh" | sha256sum | cut -d' ' -f1 >"$W/guard-code"
+put "$W/guard-code" "$STATE/claude-vm-guard.code" 644
+GUP=$((GUP | PUT))
+if [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-guard.service
+elif [ "$GUP" = 1 ]; then change systemctl restart claude-vm-guard.service; fi
+[ "$DRY" = 1 ] || systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service does not run (journalctl -u claude-vm-guard): no VM starts without it"
 if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
   { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
   change install -D -m 644 "$W/aa-local" "$AAL"
@@ -412,12 +456,16 @@ if [ "$HAVE_DOM" = 0 ]; then
     echo "$NAME: virt-install does not know ubuntu24.04: using linux2022"
   fi
   [ ! -x "$WALL" ] && [ "$DRY" = 0 ] || change "$WALL" unload
+  # A new VM has no guard stream until its guest setup: the guard waits for its first line again (G52).
+  [ ! -e "$STATE/claude-vm-guard.armed" ] || change rm -f "$STATE/claude-vm-guard.armed"
+  [ ! -e "$STATE/claude-vm-guard.expect" ] || change rm -f "$STATE/claude-vm-guard.expect"
   # The disk's I/O capped by libvirt's iotune (fix 1b item 21: the slice's io.weight does nothing under the
   # none or mq-deadline schedulers). A failed start is most often the hook refused (fix 1b item 18).
   if ! change virt-install --connect qemu:///system --import --name "$VM_NAME" --memory "$VM_RAM_MB" --vcpus "$VM_VCPUS" --cpu host-passthrough \
     --disk "path=$VD/disk.qcow2,bus=virtio,cache=none,io=native,iotune.total_bytes_sec=$VM_IO_BYTES_SEC,iotune.total_iops_sec=$VM_IO_IOPS" \
     --disk "path=$VD/seed.iso,device=cdrom" \
-    --network "network=$VM_NET,model=virtio,mac=$VM_MAC" --os-variant "$osv" --graphics none --noautoconsole; then
+    --network "network=$VM_NET,model=virtio,mac=$VM_MAC" --channel "unix,target.type=virtio,target.name=$GUARDPORT" \
+    --os-variant "$osv" --graphics none --noautoconsole; then
     "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
     fail "virt-install did not start $VM_NAME (above): if it names the hook script, the libvirt hook did not load the wall (AppArmor: ${AAL#"$R"} needs the line $AALINE; journalctl -u libvirtd)"
   fi
@@ -468,8 +516,7 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
   change rm -f "$VD/seed.iso"
 fi
 
-# The daily bundles' folder (owner-only); then all the units: not-apps lines first (box-stop refuses a unit
-# it cannot place), the units with the owner filled in, the timers enabled.
+# The daily bundles' folder (owner-only); then the timers enabled (the units went in with the hook).
 if [ ! -d "$BD" ]; then
   change mkdir -p "$BD"
   change chmod 700 "$BD"
@@ -477,18 +524,6 @@ if [ ! -d "$BD" ]; then
 elif [ "$(stat -c %a "$BD")" != 700 ]; then
   change chmod 700 "$BD"
 fi
-for u in "${UNITS[@]}"; do
-  grep -qxF "$u" "$NOTAPPS" 2>/dev/null && continue
-  { cat "$NOTAPPS" 2>/dev/null || true; echo "$u"; } >"$W/not-apps"
-  change install -D -m 644 "$W/not-apps" "$NOTAPPS"
-done
-UP=0
-for u in "${UNITS[@]}"; do
-  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
-  put "$W/$u" "$SD/$u" 644
-  UP=$((UP | PUT))
-done
-[ "$UP" = 0 ] || change systemctl daemon-reload
 for u in "${TIMERS[@]}"; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
 done
@@ -518,10 +553,33 @@ else
     CHANGED=1
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
-    gtar | "${SSHVM[@]}" "sudo rm -rf $GDIR.new $GDIR.old && sudo install -d -m 755 $GDIR.new && sudo tar -xf - -C $GDIR.new && sudo chmod 755 $GDIR.new &&
-      { [ ! -e $GDIR ] || sudo mv $GDIR $GDIR.old; } && sudo mv $GDIR.new $GDIR && sudo rm -rf $GDIR.old" ||
+    # G52: the guard's maintenance mark while the guest setup restarts its stream and changes its baseline
+    # (30 min at most; removed at the end, or by the exit trap on a failure).
+    mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
+    trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
+    # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it, so each rm, tar and
+    # mv in the guard's folder has a live parent in vmadmin's session when the stream walks it.
+    gtar | "${SSHVM[@]}" "sudo /bin/sh -c 'rm -rf $GDIR.new $GDIR.old && install -d -m 755 $GDIR.new && tar -xf - -C $GDIR.new && chmod 755 $GDIR.new && \
+{ [ ! -e $GDIR ] || mv $GDIR $GDIR.old; } && mv $GDIR.new $GDIR && rm -rf $GDIR.old; s=\$?; sleep 2; exit \$s'" ||
       fail "cannot copy the guest files to $GDIR in $VM_NAME"
-    "${SSHVM[@]}" "$GRUN" </dev/null || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+    "${SSHVM[@]}" "$GRUN" </dev/null | tee "$W/gout" || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
+    # G52: audit rules changed while the loaded ones were locked take effect only at a boot. The VM reboots
+    # now, under the mark, so the guard takes the new rule count as the one every later restart must keep
+    # (else the next reboot, the daily one included, would trip it).
+    if grep -qF "take effect at the VM's next boot" "$W/gout"; then
+      bid() { "${SSHVM[@]}" cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null; }
+      b0="$(bid)" || b0=""
+      "${SSHVM[@]}" "sudo systemctl reboot" </dev/null >/dev/null 2>&1 || true
+      ok=0
+      for _ in {1..60}; do
+        sleep 5
+        b1="$(bid)" || b1=""
+        if [ -n "$b1" ] && [ "$b1" != "$b0" ] && "${SSHVM[@]}" "systemctl is-active --quiet claude-guard-stream.service" </dev/null 2>/dev/null; then ok=1; break; fi
+      done
+      [ "$ok" = 1 ] || fail "$VM_NAME did not come back with its guard stream within 5 min of the reboot for its new audit rules"
+      sleep 10 # some beats of the new boot reach the guard while the mark stands
+    fi
+    rm -f "$RUN/claude-vm-guard.maint"
   fi
 fi
 

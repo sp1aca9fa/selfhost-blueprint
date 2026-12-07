@@ -1,0 +1,9 @@
+# G52 part 2: no process may attach to another (ptrace, /proc/<pid>/mem), not even root; it cannot be
+# lowered without a reboot. guest-setup installs this as /etc/sysctl.d/60-claude-guard.conf.
+kernel.yama.ptrace_scope = 3
+# G52 fix 1 item 1: io_uring off for every process (2), root too: its reads and writes are no syscall per file, so
+# the audit path watches never see them (a sign-in read, a guard file written). libuv and Bun fall back.
+kernel.io_uring_disabled = 2
+# G52 fix 1 item 2: no core file (a dump of Claude Code holds the sign-in, written where no watch sees it). The
+# session units' LimitCORE=0 is the part that holds (apport may set this again at boot); this is the belt.
+kernel.core_pattern = |/bin/false

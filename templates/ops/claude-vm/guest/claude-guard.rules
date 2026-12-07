@@ -1,0 +1,41 @@
+## G52 part 2 (plan section 2): Claude's VM's tripwires. guest-setup installs this as
+## /etc/audit/rules.d/99-claude-guard.rules (last, for -e 2); claude-guard-stream sends each g52-* event to
+## the box with its process chain, and the box judges it (claude-vm-guard). A path watch follows the name,
+## so a sign-in refreshed by rename stays watched; a watch on a file not made yet waits for it.
+## A login's uid (auid), once set, never changes. A process with none may still set one without privilege, so
+## the box exempts vmadmin's id only for a process in a login session's scope (claude-vm-guard, admin_event).
+--loginuid-immutable
+## The sign-in: Claude's (login mode) and the token file (token mode).
+-w /home/claude/.claude/.credentials.json -p rwa -k g52-cred
+-w /etc/claude-vm/token.env -p rwa -k g52-cred
+## Another process's memory (ptrace_scope 3 refuses it; the try is logged).
+-a always,exit -F arch=b64 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
+-a always,exit -F arch=b32 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
+## The guards themselves: setup files, sandbox settings and hooks, audit, sysctl, the session and guard units.
+-w /etc/claude-vm -p wa -k g52-guard
+-w /etc/claude-code -p wa -k g52-guard
+-w /etc/audit -p wa -k g52-guard
+-w /etc/sysctl.d -p wa -k g52-guard
+-w /usr/local/lib/claude-vm -p wa -k g52-guard
+## All of /etc/systemd/system (a folder watch takes everything below it): the session, wall and stream
+## units, a unit or drop-in made for one session (claude-rc@<repo>.service.d) and auditd's own overrides.
+## Only vmadmin's own commands write there (setup, and claude-vm's links of the session units, made with ln):
+## a `systemctl enable` or `disable` has pid 1 write the link, which trips. A package upgrade's write is an alert.
+-w /etc/systemd/system -p wa -k g52-guard
+## The stream itself, auditd's packaged unit, and a library forced into every process (Claude Code too).
+## A change on disk and a clean reboot otherwise pass; the box also holds the wall and rule count across restarts.
+-w /usr/local/sbin/claude-guard-stream -p wa -k g52-guard
+-w /usr/lib/systemd/system/auditd.service -p wa -k g52-guard
+-w /etc/ld.so.preload -p wa -k g52-guard
+## A kernel module loaded or removed (the kernel loads some on its own: an alert, never a trip).
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k g52-mod
+## Claude Code's own binaries (its updater writes them; anything else is a trip).
+-w /home/claude/.local/share/claude -p wa -k g52-bin
+## What Claude Code runs at its start (fix 1 items 4 and 5): its user settings (a helper or env there runs in
+## a clean chain) and the launcher. Claude Code's own writes pass; a write by anything else trips, a refused
+## one (a sandboxed tool's try) is an alert.
+-w /home/claude/.claude/settings.json -p wa -k g52-run
+-w /home/claude/.claude/settings.local.json -p wa -k g52-run
+-w /home/claude/.local/bin -p wa -k g52-run
+## Locked until the next boot: no rule can be removed or added, auditing cannot be turned off.
+-e 2

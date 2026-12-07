@@ -219,7 +219,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   the repos, the VM's size and caps (`VM_IO_BYTES_SEC` and `VM_IO_IOPS` cap its disk), `RC_CAPACITY`,
   `QRUN_SLOTS`, the push limits, `LOADTEST_URL`, and `VM_HC_URL`: a separate healthchecks check for
   the VM's alerts, empty to use the box's; set that check's period to 1 hour and its grace to 30
-  minutes, since it gets a success ping each hour nothing alerts). Every value is checked against
+  minutes, since it gets a success ping each hour nothing alerts; `ALLOW_DOMAINS`, the only names
+  the VM may reach; `GUARD_ACT` and `GUARD_HC_URL` (required), the guard's below). Every value is checked against
   its pattern; a bad one stops the script. A changed `VM_IO_BYTES_SEC` or `VM_IO_IOPS` reaches the
   VM when the install runs again (set in place, no new VM).
 - **Install, stage 1.** `sudo install.sh --dry-run`, then `sudo install.sh`: packages, walls, the
@@ -233,11 +234,15 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   one deploy key per private repo to add on GitHub (read-only). Then `claude-vm setup-repos`, and
   the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
 - **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
-  the walls three ways and their repair; attack sessions in the VM (planted settings, denied
-  writes and reads); `box-push` whole against a test remote in your home (one commit pushed; a
+  the walls three ways and their repair; attack sessions in the VM (planted settings and a planted
+  plugin, denied writes and reads, also through a link); `box-push` whole against a test remote in your home (one commit pushed; a
   rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
   the mode's units started, then a guest reboot, after which they run again with folder trust
-  intact. It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`.
+  intact; that the guard's record saw the fence's drops, the VM's lookups and connections, that an
+  address the VM looked up stays allowed (the fence's list has no timeout), and that
+  needrestart restarts neither the guard's stream nor auditd; then the guard's drills and one real
+  trip (below). It ends with the units stopped and
+  `verify: PASS (n of n)` or `verify: FAIL <check>`.
   The wall drill's alert is its own ("wall reloaded" in drill), so a real reload the same day still
   alerts. A verify stopped part way puts both walls back on its way out. A FAIL that says "tell
   Claude" (Claude Code applied a planted branch's settings env, or its Bash could not read its shell
@@ -274,7 +279,54 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   7 min without the router and reboots the box after 17 min (`sudo claude-vm wifi-test` tries
   it). `backups-check` (12:30) alerts on the apps' backups (a backup folder others can
   read comes with the `chmod 700` line that closes it).
+- **The guard.** The VM reaches only the names in `ALLOW_DOMAINS` (Anthropic, claude.ai, GitHub,
+  npm); everything else is refused and counted. Inside the VM, root watches who reads the sign-in
+  (the Claude account's login or token), any try to read another program's memory, and changes to
+  the wall or the watch itself, and streams it to the box. On the box, `claude-vm-guard` (always
+  running; the VM does not start without it) judges each line. A tripwire (the sign-in read by
+  anything but Claude Code in its session, a memory read that went through, a guard file changed, the stream silent
+  for 15 s, 140 refused packets in 5 min (about 20 connections), the wall or the audit rules different after a VM
+  restart) stops the VM within seconds and sends the alert "Claude
+  VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (21 refused
+  packets in 10 min (about 3 connections), a name outside the list, a kernel module, a memory read the VM refused, a check the VM could not run in time (5 min of those
+  in a row trip), one of the guard's followers (lookups, the fence, connections) ending for 10 min) alert at most once an hour. After
+  a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
+  the record's last lines), then reset as the alert says. After a trip for the VM's own act (a
+  read of the sign-in or of memory, a guard file or Claude Code's binaries written, the wall or the
+  audit rules changed) its disk is not trusted: `sudo claude-vm-guard reset --rebuild` keeps the
+  old disk aside (work since the last bundle is only there; delete it once done) and makes a new VM
+  through the install, then the deploy keys, `setup-repos`, sign-in, verify and enable as at the
+  first install (about an hour); `--keep-disk` keeps the VM instead, and a plain `reset` is refused.
+  After any other trip (silence, the fence, the stream's or the guard's own fault) `sudo
+  claude-vm-guard reset` and `sudo virsh start <vm>`; that reset takes the VM as it is (its next
+  boot sets the wall and rules later restarts must keep). Either way, sign in again after signing
+  out: `claude-vm signin` (token mode: a new token, `claude-vm set-token`). An install that
+  changes the audit rules reboots the VM to load them. `GUARD_HC_URL` (a healthchecks check of its
+  own; the install refuses an empty one) gets the trips,
+  so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
+  `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
+  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day for each kind of trip). A fault of the guard itself (a line it
+  cannot read) trips too, so its reason may name the guard rather than the VM; a guard stuck
+  for a minute is killed and restarted by systemd's watchdog, and installing again restarts it when its
+  code or unit changed. Verify drills each tripwire
+  (recorded, not acted on), checks that a sign-in read after a flood of 2000 refused memory reads
+  still trips, runs an escape drill as the VM's Claude user (an io_uring ring and a core
+  dump must be refused, strace must give a weak alert, a write to Claude Code's launcher folder and
+  moving that folder away for 5 s each a trip; with no strace in the VM its drill is skipped and says so), stops the guard for a moment to check that a sign-in read made meanwhile
+  still reaches it once it is back (the VM keeps up to 500 such lines), then trips it for real once: the VM stops, its start is refused, the
+  reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
+  The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
+  In the VM, kernel modules and kexec are switched off once boot is done (a new module needs a
+  reboot), cron is closed to every user, io_uring is off and no process leaves a core dump, snapd is removed, Claude Code's settings (its user settings too) cannot point it at
+  a proxy, another CA or another API address or log its TLS keys, its Read tool cannot open the sign-in, and the sessions send no crash reports or telemetry.
+  A wall reload keeps the addresses the VM already looked up. What the guard does not cover (part 5
+  of G52, the owner's decision G55, answers these): root in the VM is not contained (it can change
+  what the stream reports, so the guard catches it only until it does); the allowed services
+  (GitHub, npm, Anthropic) are general exits, so data can leave through them by an account other
+  than yours; in token mode the token sits in the sessions' environment, readable by a process that
+  escaped the sandbox, with no file read for the guard to see.
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped
-  part way); it keeps the conf, the VM's disk, the bundles and the state, and prints what it kept.
+  part way, the guard stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles,
+  the state (a standing guard trip included) and the guard's record, and prints what it kept.

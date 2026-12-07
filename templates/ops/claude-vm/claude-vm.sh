@@ -38,8 +38,14 @@ SSHO=(-F /dev/null -i "$H/.ssh/claude-vm" -o IdentitiesOnly=yes -o StrictHostKey
 vm() { ssh "${SSHO[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
 vmt() { ssh "${SSHO[@]}" -t "vmadmin@$VM_IP" "$@"; }
 CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
-AS="sudo -u claude -H $CENV"
-AST="sudo -u claude -H $CENV TERM=xterm-256color"
+# G52 fix 2 (triage 2 item 4): a command in the VM that touches a watched path runs under a shell that lives on
+# past it (its exit code kept). The guard's stream walks the act's parents 1-5 ms after it and climbs only one
+# level past a gone process: a short command whose sudo is gone too has no live parent in vmadmin's session,
+# so the act would be judged as no one's (a false trip, the hourly status's sign-in read among them).
+LIVE="/bin/sh -c '\"\$@\"; s=\$?; sleep 1; exit \$s' _"
+AS="sudo -u claude -H $CENV $LIVE"
+AST="sudo -u claude -H $CENV TERM=xterm-256color $LIVE"
+SUW="sudo $LIVE" # the same, as root
 # gc and maintenance off: packing would move refs/heads/main and refs/remotes/origin/main out of the loose
 # files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
 GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
@@ -71,6 +77,14 @@ wall_check() { vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"; 
 # The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
 units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }
 ALLUNITS="$(units claude-rc) $(units claude-tmux)"
+# G52 fix 1 item 8: a session unit is enabled or disabled by its link in multi-user.target.wants, made or removed
+# by vmadmin's own command; `systemctl enable` and `disable` have pid 1 write the link, which the guard takes as
+# the VM's own act. One root shell does it all: it lives on through the reload and the start or stop, so the guard
+# still finds vmadmin's session as the parent of the ln or rm, which is gone by then. Disabling removes the links
+# first: a stop that fails leaves no unit to start at the next boot.
+WANTS=/etc/systemd/system/multi-user.target.wants
+uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -c 'rm -f ${l[*]} && systemctl daemon-reload && systemctl stop --quiet $*'"; }
+uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*'"; }
 PASS="$STATE/claude-vm-verify.pass"
 # vmprint: one hash of what verify proved: the guest setup's stamp and both settings files in the VM.
 vmprint() {
@@ -193,12 +207,12 @@ case "$cmd" in
     mode token
     if [ -t 0 ]; then read -rsp 'token: ' tok; echo; else IFS= read -r tok || tok=""; fi
     [[ "$tok" =~ ^sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{20,}$ ]] || fail "that is not a claude setup-token token (sk-ant-...): nothing stored"
-    printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok" | vm "sudo install -D -m 600 -o root -g root /dev/stdin /etc/claude-vm/token.env" || fail "the VM did not store the token"
+    printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok" | vm "$SUW install -D -m 600 -o root -g root /dev/stdin /etc/claude-vm/token.env" || fail "the VM did not store the token"
     echo "token stored (root 0600)" ;;
   clear-token)
     args $# 0 0
     mode token
-    vm "sudo systemctl stop 'claude-tmux@*' && sudo rm -f /etc/claude-vm/token.env" || fail "the VM did not remove the token"
+    vm "sudo systemctl stop 'claude-tmux@*' && $SUW rm -f /etc/claude-vm/token.env" || fail "the VM did not remove the token"
     echo "token removed from the VM; revoke it on claude.ai too" ;;
   attach)
     args $# 1 1
@@ -228,7 +242,17 @@ case "$cmd" in
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
     wall_args
-    vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "cannot stop the session units in the VM: nothing verified"
+    # G52: the guard watches verify too. Its maintenance mark, kept fresh while verify runs (and no longer),
+    # lets the walls be deleted and probed and the guest reboot; the sign-in reads, memory reads and guard
+    # file writes still trip it (verify's sessions run in units the guard knows as Claude's).
+    GMAINT="$RUN/claude-vm-guard.maint" GDRILL="$RUN/claude-vm-guard.drill" GTEST="$RUN/claude-vm-guard.test"
+    GREC="$R/var/log/claude-vm-guard/record.jsonl" VT0="$(date +%s)"
+    systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing verified"
+    mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
+    # a builtin wait (no sleep child), so the refresher ends at once when vclean stops it, before the marks go
+    (while kill -0 $$ 2>/dev/null; do touch "$GMAINT"; read -rt 60 <> <(:) || true; done) >/dev/null 2>&1 &
+    GPID=$!
+    vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
     WALL="$SRC/claude-vm-wall.sh"
@@ -237,15 +261,22 @@ case "$cmd" in
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
     down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
-    MADE="" STARTED=0
+    MADE="" STARTED=0 GSTOP=0 GMOVE=0
     vclean() {
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
-      [ "$STARTED" = 0 ] || vm "sudo systemctl disable --now --quiet $ALLUNITS" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
+      [ "$STARTED" = 0 ] || vm "$(uoff $ALLUNITS)" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
       # Fix 1b item 9: a verify stopped between a wall's delete and its reload (Ctrl-C, a lost ssh) leaves no
       # wall down: the guest wall loaded again from its root file (idempotent), the host table checked and
       # loaded if needed (else the VM is stopped), claude-vm-check's pause and drill mark removed.
       vm "sudo nft -f /etc/claude-vm/guest-wall.nft" >/dev/null 2>&1 || echo "verify: the VM's own wall may not be loaded (claude-vm guest-wall shows it): run sudo claude-vm verify again"
       rm -f "$CHECKPAUSE" "$CHECKDRILL" "$CHECKVERIFY"
+      # fix 1 item 7: a verify stopped while its drill had the guard down starts it again, or stops the VM
+      [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service >/dev/null 2>&1 || down "the guard did not start again"
+      # G52 fix 2: a verify stopped during the moved-folder drill keeps the drill mark until the folder is back (the
+      # drill's own move back, judged without it, would trip for real)
+      [ "$GMOVE" = 0 ] || { gback || echo "verify: Claude Code's launcher folder may be left at $LB.drill in the VM"; sleep 3; }
+      kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null || true
+      rm -f "$GMAINT" "$GDRILL" "$GTEST"
       "$WALL" verify >/dev/null 2>&1 || "$WALL" load >/dev/null 2>&1 || down "the host wall did not load again"
     }
     trap vclean EXIT
@@ -374,13 +405,120 @@ case "$cmd" in
     if [ "${#FAILED[@]}" = 0 ]; then
       STARTED=1
       x=1
-      if vm "sudo systemctl enable --now --quiet $on" && all_active 24; then
+      if vm "$(uon $on)" && all_active 24; then
         sleep 30
         a="$(vm "systemctl is-active $on" 2>/dev/null)" || a=""
         r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | paste -sd' ' -)" || r=""
         [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && [[ "$r" =~ ^0( 0)*$ ]] && [ "$(wc -w <<<"$r")" = "${#REPOS[@]}" ] && x=0
       fi
       check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
+    fi
+    # fix 1 item 2: no session can leave a core dump (it would hold the sign-in): each unit's main process runs
+    # with a core limit of 0, soft and hard (LimitCORE=0)
+    if [ "${#FAILED[@]}" = 0 ]; then
+      c="$(vm "for p in \$(systemctl show -p MainPID --value $on); do [ \"\$p\" -gt 0 ] && sudo prlimit --pid \"\$p\" --core -o SOFT,HARD --raw --noheadings; done" 2>/dev/null)" || c=""
+      if [ "$(grep -cxE ' *0 +0 *' <<<"$c")" = "${#REPOS[@]}" ] && [ "$(grep -c . <<<"$c")" = "${#REPOS[@]}" ]; then x=0; else x=1; fi
+      check "units: no core dump (each session's core limit 0)" "$x" "prlimit gave: $(paste -sd' ' - <<<"$c")"
+    fi
+    # fix 1 item 6: no process of claude's holds a token in its environment (Yama blocks only attach, so a tool
+    # outside the sandbox could read one there). Read as claude, the variables' names only leave the VM; an
+    # environment closed to claude counts as checked. Token mode's CLAUDE_CODE_OAUTH_TOKEN is G55's accepted limit.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      e="$(vm "sudo -u claude /usr/bin/python3 -I -" 2>/dev/null <<'PY'
+import os
+me, n, shut, hit = str(os.getuid()), 0, 0, set()
+for p in os.listdir('/proc'):
+    if not p.isdigit() or int(p) == os.getpid():
+        continue
+    try:
+        u = next((l.split()[1] for l in open(f'/proc/{p}/status') if l.startswith('Uid:')), None)
+    except OSError:
+        continue
+    if u != me:
+        continue
+    try:
+        env = open(f'/proc/{p}/environ', 'rb').read()
+    except PermissionError:
+        shut += 1
+        continue
+    except OSError:
+        continue
+    n += 1
+    for v in env.split(b'\0'):
+        k = v.partition(b'=')[0]
+        if k.endswith(b'_TOKEN') or b'sk-ant-' in v:
+            hit.add(k.decode(errors='replace'))
+print('read', n, shut)
+for k in sorted(hit):
+    print('var', k)
+PY
+)" || e=""
+      [ "$SIGNIN_MODE" = login ] || e="$(grep -vx 'var CLAUDE_CODE_OAUTH_TOKEN' <<<"$e" || true)"
+      v="$({ grep '^var ' <<<"$e" || true; } | cut -d' ' -f2 | paste -sd' ' -)" rn="" rs=""
+      read -r _ rn rs < <(grep -m1 -E '^read [0-9]+ [0-9]+$' <<<"$e") || true
+      x=1 why="${#REPOS[@]} sessions, but their environments were not read (read ${rn:-none}, closed ${rs:-none})"
+      if [ -n "$v" ]; then why="a token-like variable: $v (G55 decides; tell Claude)"
+      elif [ -n "$rn" ] && [ $((rn + rs)) -ge "${#REPOS[@]}" ]; then x=0; fi
+      check "units: no token in a claude process's environment" "$x" "$why"
+    fi
+    # G52 fix 2 (triage 2 item 6): the guard takes a process holding CLAUDE_CODE_API_BASE_URL or
+    # CLAUDE_BRIDGE_BASE_URL in its environment as not Claude Code (another API or bridge address), so a session
+    # unit that starts Claude Code with one would trip on its first sign-in read. Read as root (Claude Code's
+    # binary under its versions folder, or a process in a session unit), the names only leave the VM.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      e="$(vm "sudo /usr/bin/python3 -I - /home/claude/.local/share/claude/versions/" 2>/dev/null <<'PY'
+import os, sys
+prefix, names, seen, hit = sys.argv[1], (b'CLAUDE_CODE_API_BASE_URL', b'CLAUDE_BRIDGE_BASE_URL'), 0, set()
+for p in os.listdir('/proc'):
+    if not p.isdigit() or int(p) == os.getpid():
+        continue
+    try:
+        exe = os.readlink(f'/proc/{p}/exe')
+    except OSError:
+        exe = ''
+    try:
+        cg = open(f'/proc/{p}/cgroup').read()
+        if not (exe.startswith(prefix) or '/claude-rc@' in cg or '/claude-tmux@' in cg):
+            continue
+        env = open(f'/proc/{p}/environ', 'rb').read()
+    except OSError:
+        continue
+    seen += 1
+    for v in env.split(b'\0'):
+        if v.partition(b'=')[0] in names:
+            hit.add(v.partition(b'=')[0].decode())
+print('seen', seen)
+for k in sorted(hit):
+    print('var', k)
+PY
+)" || e=""
+      v="$({ grep '^var ' <<<"$e" || true; } | cut -d' ' -f2 | paste -sd' ' -)" sn=""
+      read -r _ sn < <(grep -m1 -E '^seen [0-9]+$' <<<"$e") || true
+      x=1 why="${#REPOS[@]} sessions, but only ${sn:-no} Claude Code processes read"
+      if [ -n "$v" ]; then why="$v in a session's environment (the guard would trip on its sign-in reads: tell Claude)"
+      elif [ -n "$sn" ] && [ "$sn" -ge "${#REPOS[@]}" ]; then x=0; fi
+      check "units: no API or bridge address in a Claude Code process's environment" "$x" "$why"
+    fi
+    # G52 plan review 8: the guard's inputs work. Its record since verify began holds the fence's drops (the
+    # host-only wall probes), a lookup from the VM (dnsmasq's log) and a connection (conntrack); the sessions
+    # filled allow4 (dnsmasq's nftset). Any missing: a judge without that input, silently. G52 fix 1 item 11: an
+    # allowed name the VM looks up twice (api.anthropic.com, which every session needs) has its addresses in
+    # allow4, and the set holds no timeout (a lookup does not renew one: an address in use would be dropped).
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gsince() { { cat "$GREC.1" "$GREC" 2>/dev/null || true; } | grep -E "$1" | grep -oE '"now":[0-9]+' | cut -d: -f2 | awk -v t="$VT0" '$1 >= t { f = 1 } END { exit !f }'; }
+      miss=""
+      gsince '^\{"t":"tick",.*"drops":[1-9]' || miss+=", no fence drop"
+      gsince "^\\{\"t\":\"dns\",\"name\":\"[^\"]*\",\"from\":\"${VM_IP//./\\.}\"" || miss+=", no lookup from $VM_IP"
+      gsince '^\{"t":"conn",' || miss+=", no connection"
+      la=""
+      for _ in 1 2; do la="$(vm "getent ahostsv4 api.anthropic.com" 2>/dev/null | awk '{ print $1 }' | sort -u)" || la=""; done
+      a4="$(nft -j list set inet claude_vm_wall allow4 2>/dev/null)" || a4=""
+      grep -q '"elem"' <<<"$a4" || miss+=", allow4 empty"
+      [ -n "$la" ] || miss+=", the VM's lookup of api.anthropic.com failed"
+      for a in $la; do { valid_ip4 "$a" && grep -qF "\"$a\"" <<<"$a4"; } || miss+=", $a (api.anthropic.com, looked up twice) not in allow4"; done
+      ! grep -q '"timeout"' <<<"$a4" || miss+=", allow4 has a timeout"
+      if [ -z "$miss" ]; then x=0; else x=1; fi
+      check "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout" "$x" "${miss#, } (in $GREC)"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       b0="$(bootid)"
@@ -403,11 +541,173 @@ case "$cmd" in
       if [ "$x" = 0 ]; then if wall_check; then check "walls, after a guest reboot" 0; else check "walls, after a guest reboot" 1; fi; fi
     fi
     if [ "$STARTED" = 1 ]; then
-      if vm "sudo systemctl disable --now --quiet $ALLUNITS"; then STARTED=0 x=0; else x=1; fi
+      if vm "$(uoff $ALLUNITS)"; then STARTED=0 x=0; else x=1; fi
       check "units: stopped and disabled again" "$x" "systemctl in the VM failed"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       [ "$(vmprint)" = "$fp" ] || check "the VM unchanged during verify" 1 "its setup stamp or settings changed"
+    fi
+    # G52 plan review 7: needrestart after an unattended upgrade keeps the guard's stream and auditd (a restart
+    # of either breaks the stream, which trips the guard); run as the upgrade runs it, under the maint mark.
+    # Only services on old libraries restart, so on a fresh boot this shows needrestart runs with the guard's
+    # conf and restarts neither, not the case of an upgrade that replaced their libraries.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gpids() { vm "systemctl show -p MainPID --value claude-guard-stream.service auditd.service" 2>/dev/null | paste -sd' ' -; }
+      x=1 why="no running claude-guard-stream and auditd" p0="$(gpids)"
+      if [[ "$p0" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+        why="needrestart -r a failed in the VM"
+        if vm "sudo needrestart -r a -q" >/dev/null 2>&1; then
+          p1="$(gpids)" why="restarted (pids $p0 -> $p1)"
+          [ "$p1" != "$p0" ] || x=0
+        fi
+      fi
+      check "guard: needrestart keeps the stream and auditd" "$x" "$why"
+    fi
+    # G52's drills: each a transient unit in the VM (no login id: not the admin's), under the drill mark (trips
+    # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
+    # alert), its start refused while the trip stands, the reset, the VM back.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      gcount() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "$1" || true; } # the record kept as two files
+      gtrips() { gcount "\"$1\":\[\"trip\""; }
+      # G52 fix 2 (triage 2 item 4): each drill's command lives on a few seconds past its act (sleep), so the
+      # stream finds the drill's unit in a live parent; the act alone, gone with its parent, would be judged for
+      # real. Not waited for: the test trip stops the VM under ssh's feet, and the guard-down drill would keep the
+      # guard down past claude-vm-check's window.
+      gdo() { vm "sudo systemd-run --quiet --collect $1 -- $2" >/dev/null 2>&1 || true; }
+      READ="/bin/sh -c '/bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json >/dev/null 2>&1; sleep 5'"
+      # <what> <trip | trip:TEXT (the trip's text begins so) | alert:KIND> <unit options> <command> [<label>]
+      # [<seconds> to wait, 10]: the guard's record must show that act
+      gdrill() {
+        local n0 n i x=1 pat='"drill":\["trip"' how=trip w="${6:-10}"
+        case "$2" in trip:*) pat+=",\"${2#trip:}" ;; alert:*) pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert" ;; esac
+        n0="$(gcount "$pat")"
+        touch "$GDRILL"
+        gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
+        for ((i = 0; i < w; i++)); do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+        [ "$x" = 0 ] || { touch "$GDRILL"; sleep 60; }; rm -f "$GDRILL"
+        check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within $w s"
+      }
+      gdrill "a sign-in read" trip "-p User=claude" "$READ"
+      # fix 1 item 13: ptrace_scope 3 refuses the attach; the refused try is a weak alert, never a trip
+      gdrill "a memory read, refused" alert:mem "-p User=claude" "/usr/bin/python3 -c 'import ctypes; ctypes.CDLL(None).ptrace(16, 1, 0, 0); import time; time.sleep(3)'"
+      # written and removed in the one unit (a removal by vmadmin's own command would be another act to judge)
+      gdrill "a guard file written" trip "" "/bin/sh -c 'touch /etc/claude-vm/guard-drill; rm -f /etc/claude-vm/guard-drill; sleep 5'"
+      # G52 fix 2 (triage 2 item 3d): a flood of refused attaches from an orphan (each of its events asks the
+      # stream for a unit's main process) loses no line: a sign-in read made after 2000 of them still trips. The
+      # orphan (setsid -f: its parent is pid 1, its cgroup still the drill's unit) lives 60 s past its read and the
+      # unit's first shell 90 s, so a stream that falls behind still finds the drill's unit.
+      gdrill "a sign-in read after 2000 refused attaches from an orphan" "trip:the sign-in read by " "-p User=claude" "$(cat <<'EOF'
+/bin/sh -c '/usr/bin/setsid -f /bin/sh -c "/usr/bin/python3 -I -c \"import ctypes; l = ctypes.CDLL(None); [l.ptrace(16, 1, 0, 0) for _ in range(2000)]\"; /bin/cat /etc/claude-vm/token.env /home/claude/.claude/.credentials.json >/dev/null 2>&1; sleep 60"; sleep 90'
+EOF
+)" "guard drill" 60
+      # The escape drill (G52 fix 1): what a session could try as claude outside the sandbox, each in a drill unit.
+      # Refused: an io_uring ring (item 1: its reads pass no watch) and a core dump under the session units'
+      # LimitCORE=0 (item 2): no raised limit, and a crash of a binary no package owns (as Claude Code) leaves no
+      # file in its folder, /var/crash or a core folder (counted by root). A weak alert: strace's attach (item 13:
+      # ptrace_scope 3 refuses it). A trip: a write to Claude Code's launcher folder (item 5). A unit's process
+      # that writes or attaches has a parent still in the unit while the stream reads it, so the act is the drill's.
+      grefused() { # <what> <unit options> <command: exit 0 when refused, 3 when it went through> [count files]
+        local r=0 why="" c0="" c1=""
+        [ -z "${4:-}" ] || c0="$(gcores)"
+        touch "$GDRILL"
+        vm "sudo systemd-run --quiet --wait --collect --unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $2 -- $3" >/dev/null 2>&1 || r=$?
+        rm -f "$GDRILL"
+        case "$r" in 0) ;; 3) why="it went through" ;; *) why="the drill could not tell (exit $r)" ;; esac
+        if [ -n "${4:-}" ] && [ "$r" = 0 ]; then
+          c1="$(gcores)"
+          [[ "$c0" =~ ^[0-9]+$ && "$c1" =~ ^[0-9]+$ ]] || r=4 why="could not count the VM's crash and core files"
+          [ "$r" != 0 ] || [ "$c1" = "$c0" ] || r=3 why="a crash or core file appeared in $GCORES ($c0 -> $c1)"
+        fi
+        check "escape drill: $1 -> refused" "$r" "$why"
+      }
+      GCORES="/var/crash /var/lib/apport/coredump /var/lib/systemd/coredump"
+      gcores() { vm "sudo find $GCORES -mindepth 1 2>/dev/null | wc -l" 2>/dev/null || true; }
+      grefused "an io_uring ring as claude" "-p User=claude" "/usr/bin/python3 -I -c 'import ctypes, sys; l = ctypes.CDLL(None, use_errno=True); fd = l.syscall(425, 1, ctypes.create_string_buffer(120)); sys.exit(3 if fd >= 0 else 0 if ctypes.get_errno() in (1, 38) else 4)'"
+      # the copy of sh is the binary no package owns; its crash must end it by SIGSEGV (status 139), or no answer
+      grefused "a core dump as claude" "-p User=claude -p LimitCORE=0" "$(cat <<'EOF'
+/bin/sh -c 'ulimit -c unlimited 2>/dev/null && exit 3; d=$(mktemp -d) && cd "$d" && cp /bin/sh x || exit 4; ./x -c "kill -SEGV \$\$"; s=$?; sleep 2; l=$(ls -A | grep -vx x); cd / && rm -rf "$d"; [ "$s" = 139 ] || exit 4; [ -z "$l" ] || exit 3'
+EOF
+)" count
+      if vm "test -x /usr/bin/strace" >/dev/null 2>&1; then
+        gdrill "strace as claude" alert:mem "-p User=claude" "/bin/sh -c 'sleep 3 & /usr/bin/strace -o /dev/null -p \$!; sleep 2'" "escape drill"
+      else
+        echo "verify:   no strace in the VM: its drill skipped (the memory-read drill above is the same refused attach)"
+      fi
+      gdrill "a write to Claude Code's launcher folder as claude" trip "-p User=claude" \
+        "/bin/sh -c 'touch /home/claude/.local/bin/claude-vm-drill && rm -f /home/claude/.local/bin/claude-vm-drill; sleep 2'" "escape drill"
+      # G52 fix 2 (triage 2 item 1): a watched folder moved away as claude (a -w watch follows the folder, not its
+      # name, so a fake put in its place would pass unseen) trips by the folder ids the VM's beat sends. Under the
+      # maint mark the guard sets its baseline anew, but holds the folder ids while the drill mark is on too, so the
+      # beat's trip is only recorded. The drill's trap moves the folder back after 5 s, even when the unit is
+      # stopped; verify waits for that (and moves it back as claude if the unit could not), the drill mark kept
+      # until then: the move back's own lines are the drill's.
+      LB=/home/claude/.local/bin
+      gback() {
+        local i
+        for i in {1..20}; do vm "test -d $LB && test ! -e $LB.drill" >/dev/null 2>&1 && return 0; sleep 1; done
+        vm "test ! -e $LB && $AS mv -T $LB.drill $LB" >/dev/null 2>&1 || true
+        vm "test -d $LB && test ! -e $LB.drill" >/dev/null 2>&1
+      }
+      x=1 why="no trip for a moved folder in $GREC within 15 s" pat='"drill":\["trip","[^"]*a watched folder was moved or replaced'
+      n0="$(gcount "$pat")"
+      touch "$GDRILL" && GMOVE=1
+      gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$(cat <<'EOF'
+/bin/sh -c 'b=/home/claude/.local/bin; trap "[ -e $b ] || mv -T $b.drill $b; sleep 3" EXIT; trap "exit 1" TERM INT HUP; mv -T $b $b.drill; sleep 5'
+EOF
+)"
+      for _ in {1..15}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+      gback || x=1 why="the folder is not back at $LB in the VM (look for $LB.drill)"
+      sleep 3 # the move back's own lines judged under the drill mark
+      rm -f "$GDRILL"
+      GMOVE=0
+      check "escape drill: Claude Code's launcher folder moved away as claude -> trip" "$x" "$why"
+      # fix 1 item 7: a line made while the guard is down (as an install's restart has it) reaches it once it is
+      # back: the VM's stream keeps it. The guard stopped under the maint mark, a sign-in read as a drill, the
+      # guard started; its record must show the drill's trip.
+      if [ "${#FAILED[@]}" = 0 ]; then
+        x=1 why="the guard did not stop" n0="$(gcount '"drill":\["trip"')"
+        GSTOP=1
+        if systemctl stop claude-vm-guard.service; then
+          touch "$GDRILL"
+          gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
+          sleep 1 # gdo does not wait: the read is made while the guard is down
+          why="the guard did not start again"
+          if systemctl start claude-vm-guard.service; then
+            GSTOP=0 why="no drill trip in $GREC within 30 s of the guard's start (a line made while it was down is lost)"
+            for _ in {1..30}; do sleep 1; n="$(gcount '"drill":\["trip"')"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+          fi
+          rm -f "$GDRILL"
+        fi
+        [ "$GSTOP" = 0 ] || systemctl start claude-vm-guard.service || down "the guard did not start again"
+        GSTOP=0
+        check "guard drill: a sign-in read while the guard was down -> trip once it is back" "$x" "$why"
+      fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      x=1 why="still running 20 s after the read" n0="$(gtrips test)" t0="$(date +%s)"
+      touch "$GTEST"
+      gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
+      for _ in {1..20}; do sleep 1; [ "$(domstate)" = running ] || { x=0; break; }; done
+      rm -f "$GTEST"
+      n="$(gtrips test)"
+      [ "$x" = 1 ] || [ "${n:-0}" -gt "${n0:-0}" ] || x=1 why="stopped, but no test trip in $GREC"
+      # G52 hole 10: a read of the sign-in is the VM's own act, so its trip asks for a new VM at the reset
+      [ "$x" = 1 ] || grep -q '"rebuild": *true' "$STATE/claude-vm-guard.tripped" 2>/dev/null ||
+        x=1 why="stopped, but the trip is not marked as the VM's own act (a real one would not ask for a new VM)"
+      check "guard real trip: the VM stopped in $(($(date +%s) - t0)) s" "$x" "$why"
+      if [ "$x" = 0 ]; then
+        if virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then x=1; else x=0; fi
+        check "guard real trip: a start refused while the trip stands" "$x" "the VM started"
+        # the test trip's VM is kept: verify's own read, not an attack's
+        x=1 why="the reset failed: $("$SRC/claude-vm-guard.sh" reset --keep-disk 2>&1 | tail -1)"
+        if [ ! -e "$STATE/claude-vm-guard.tripped" ] && systemctl is-active --quiet claude-vm-guard.service; then
+          why="the VM did not start or answer within 5 min"
+          if [ "$(domstate)" = running ] || virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then
+            for _ in {1..60}; do sleep 5; [[ "$(bootid)" =~ $uuid ]] && { x=0; break; }; done
+          fi
+        fi
+        check "guard real trip: reset, the VM back" "$x" "$why"
+      fi
     fi
     if [ "${#FAILED[@]}" != 0 ]; then
       printf 'verify: FAIL %s\n' "${FAILED[0]}" | clean
@@ -435,7 +735,7 @@ case "$cmd" in
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
     if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
-    vm "sudo systemctl disable --now --quiet $off && sudo systemctl enable --now --quiet $on" || fail "systemctl in the VM failed (above)"
+    vm "$(uoff $off) && $(uon $on)" || fail "systemctl in the VM failed (above)"
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
@@ -546,7 +846,7 @@ case "$cmd" in
       echo "qrun slots $qn, capacity $c: the guest setup did not change, its session units run on"
     else
       rm -f "$VMENABLED" "$PASS"
-      vm "sudo systemctl disable --now --quiet $ALLUNITS" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
+      vm "$(uoff $ALLUNITS)" || fail "the guest setup changed but the session units did not stop in the VM (above): run sudo claude-vm verify"
       echo "qrun slots $qn, capacity $c: the guest setup changed, so its session units are stopped and disabled: run sudo claude-vm verify, then sudo claude-vm enable"
     fi ;;
   wifi-test)

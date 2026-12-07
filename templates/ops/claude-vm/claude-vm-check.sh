@@ -62,6 +62,10 @@ if [ -n "$(ls -A "$OUTBOX" 2>/dev/null)" ]; then
   RAISED=1
   flush || echo "$NAME: queued alerts not sent yet (healthchecks did not answer)"
 fi
+# G52: the guard's trips queued for GUARD_HC_URL (healthchecks down at the trip) are retried here, every minute.
+GQ="$STATE/claude-vm-guard-alerts-pending"
+[ -z "$GUARD_HC_URL" ] || [ -z "$(ls -A "$GQ" 2>/dev/null)" ] ||
+  ( BOX_HC_UPDATES_URL="$GUARD_HC_URL" OUTBOX="$GQ"; flush ) || echo "$NAME: the guard's queued trip alert not sent yet (healthchecks did not answer)"
 NOW="$(date +%s)"
 read -r UP _ 2>/dev/null <"$R/proc/uptime" || UP=0
 UP="${UP%%.*}"
@@ -140,8 +144,43 @@ if read -r t b2 k2 2>/dev/null <"$P.oom-pending" && num "$t" && [ $((NOW - t)) -
 else
   rm -f "$P.oom-pending"
 fi
+# G52: the guard runs whenever the VM may (the hook refuses a start without it, but a running VM outlives a
+# guard that stopped); a trip stands until the owner's reset, so the VM is down on purpose, said once a day.
+# Three looks 2 s apart: a guard caught between a crash or a watchdog kill and its restart (RestartSec=2) is
+# not down; one restarting for good still fails all three.
+guard_up() {
+  local i
+  for i in 1 2 3; do
+    systemctl is-active claude-vm-guard.service >/dev/null 2>&1 && return 0
+    [ "$i" = 3 ] || sleep 2
+  done
+  return 1
+}
+# Down at all three while the VM runs, no install or verify under way (the guard's maint mark under 30 min
+# old): the VM stops (G52 hole 8), never left running unwatched; the hook refuses its start until the guard runs.
+if ! guard_up; then
+  gm="$(stat -c %Y "$RUN/claude-vm-guard.maint" 2>/dev/null)" || gm=""
+  GFIX="journalctl -u claude-vm-guard; sudo systemctl start claude-vm-guard"
+  if [ "$ST" != running ] || { num "$gm" && [ "$NOW" -ge "$gm" ] && [ $((NOW - gm)) -lt 1800 ]; }; then
+    alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched ($GFIX)"
+  elif timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1; then
+    ST="shut off"
+    alert "claude-vm-guard.service is not running: $VM_NAME was stopped (virsh destroy) rather than left unwatched ($GFIX, then sudo virsh start $VM_NAME)"
+  else
+    alert_once guard-down "claude-vm-guard.service is not running and $VM_NAME could not be stopped (virsh destroy failed): it runs unwatched ($GFIX)"
+  fi
+fi
 if [ "$ST" = running ] || [ "$STARTED" = 1 ]; then
   rm -f "$P.down"
+elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
+  rm -f "$P.down"
+  # verify's own test trip, while verify runs (its mark under 30 min old): verify resets it, says nothing here
+  vm_m="$(stat -c %Y "$CHECKVERIFY" 2>/dev/null)" || vm_m=""
+  if grep -q "verify's test trip" "$STATE/claude-vm-guard.tripped" 2>/dev/null && num "$vm_m" && [ "$NOW" -ge "$vm_m" ] && [ $((NOW - vm_m)) -lt 1800 ]; then
+    echo "$NAME: $VM_NAME is stopped by verify's test trip (verify resets it)"
+  else
+    alert_once guard-tripped "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$STATE/claude-vm-guard.tripped" | clean | tr '\n' ' ')): $(trip_steps "$STATE/claude-vm-guard.tripped")"
+  fi
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }
   [ $((NOW - s)) -lt 180 ] || alert_once vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo virsh start $VM_NAME"
@@ -239,4 +278,9 @@ fi
 
 # Fix 2 item 5: the hourly success ping, VM_HC_URL only (ping_ok also waits while an alert is queued).
 [ -z "$VM_HC_URL" ] || [ "$HOURLY" = 0 ] || [ "$RAISED" = 1 ] || ping_ok "$NAME: OK: nothing to alert in the hourly run"
+# G52: the trips' check gets the hourly success ping too, while the guard runs and nothing tripped (its queue
+# empty): its period stays an hour, so a guard dead for good shows there, and a reset is not its only ping.
+[ -z "$GUARD_HC_URL" ] || [ "$HOURLY" = 0 ] || [ -e "$STATE/claude-vm-guard.tripped" ] ||
+  ! guard_up ||
+  ( BOX_HC_UPDATES_URL="$GUARD_HC_URL" OUTBOX="$GQ"; ping_ok "$NAME: OK: the guard runs, no trip" )
 put "$P.last" "$(date +%s)"

@@ -25,7 +25,8 @@ const FAKES = {
   id: 'case "${1:-}" in -un) echo root ;; *) echo "${FAKE_UID:-0}" ;; esac',
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
   date: 'for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done; exec /usr/bin/date -d "@$(cat "$FAKE/clock")" "$@"',
-  sleep: 'echo $(($(cat "$FAKE/clock") + ${1%%[!0-9]*})) >"$FAKE/clock"',
+  sleep: `echo $(($(cat "$FAKE/clock") + \${1%%[!0-9]*})) >"$FAKE/clock"
+[ ! -f "$FAKE/up-after-sleep" ] || { rm -f "$FAKE/up-after-sleep"; echo active >"$FAKE/sd/claude-vm-guard.service.state"; }`,
   pgrep: '[ -f "$FAKE/rsync" ]',
   logger: 'shift 2; [ "$1" != -- ] || shift; echo "$*" >>"$FAKE/journal"',
   curl: `echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7
@@ -57,6 +58,9 @@ case "$1" in
   domstate) [ ! -f "$FAKE/virsh-fail" ] && cat "$FAKE/vmstate" ;;
   start) echo "virsh $*" >>"$FAKE/log"; [ ! -f "$FAKE/start-fail" ] || { echo "error: no memory"; exit 1; }; echo running >"$FAKE/vmstate" ;;
   destroy) echo "virsh $*" >>"$FAKE/log"; echo "shut off" >"$FAKE/vmstate" ;;
+  dominfo) [ ! -f "$FAKE/virsh-fail" ] && [ -f "$FAKE/vmstate" ] ;;
+  list) [ ! -f "$FAKE/virsh-fail" ] ;;
+  undefine) echo "virsh $*" >>"$FAKE/log"; rm -f "$FAKE/vmstate" ;;
   *) exit 1 ;;
 esac`,
   dig: 'echo "dig $*" >>"$FAKE/log"; cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
@@ -104,6 +108,7 @@ function fresh() {
   w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
   w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=.*$/m, 'OWNER_USER=owner'));
   w(f('clock'), `${T0}\n`);
+  unit('claude-vm-guard.service', { state: 'active' });
   setUp(3600);
   w(r('proc/sys/kernel/random/boot_id'), 'boot-1\n');
   // the Wi-Fi: wlp1s0 under NetworkManager; the router 192.168.1.1
@@ -947,4 +952,214 @@ test('backups-check: a copy dated within 30 days that the last run saw is gone: 
   assert.match(a.out, /tora: newest 2026-12-04, 32 copies in \S+\/srv-tora\n/);
   assert.equal(run('backups-check.sh', ['x']).code, 2);
   assert.match(backups({ FAKE_UID: '1000' }).out, /run as root/);
+});
+
+test('G52: a guard down at all three looks stops a running VM (not under install or verify\'s mark), else alerts once a day; a VM stopped by a trip alerts the reset steps, not the down alert, and is not started', () => {
+  w(f('vmstate'), 'running\n');
+  // a guard caught between a crash and its restart (RestartSec=2) is not down: no alert
+  unit('claude-vm-guard.service', { state: 'activating' });
+  w(f('up-after-sleep'));
+  check();
+  assert.doesNotMatch(sent(), /is not running/);
+  // install or verify under way (the guard's maint mark under 30 min old): the VM keeps running, an alert
+  unit('claude-vm-guard.service', { state: 'failed' });
+  w(r('run/selfhost-box/claude-vm-guard.maint'));
+  fs.utimesSync(r('run/selfhost-box/claude-vm-guard.maint'), now() - 1700, now() - 1700);
+  check();
+  assert.ok(!log().includes('virsh destroy claude-vm'), log().join('\n'));
+  assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm is unwatched/);
+  fs.rmSync(f('sent'), { force: true });
+  // the mark gone stale: the VM stops, said each time (the hook keeps it down until the guard runs)
+  fs.utimesSync(r('run/selfhost-box/claude-vm-guard.maint'), now() - 1800, now() - 1800);
+  tick(60);
+  check();
+  assert.ok(log().includes('virsh destroy claude-vm'), log().join('\n'));
+  assert.match(sent(), /claude-vm-guard\.service is not running: claude-vm was stopped \(virsh destroy\) rather than left unwatched/);
+  fs.rmSync(f('sent'), { force: true });
+  tick(60);
+  check();
+  assert.doesNotMatch(read(f('sent')) ?? '', /not running/, 'stopped now: the day\'s down alert is already sent');
+  unit('claude-vm-guard.service', { state: 'active' });
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"the sign-in read by cat"}\n');
+  w(f('vmstate'), 'shut off\n');
+  for (let i = 0; i < 6; i++) { tick(60); check(); }
+  assert.match(sent(), /claude-vm stays stopped after the guard tripped \(\{"why":"the sign-in read by cat"\} \): sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/);
+  assert.doesNotMatch(sent(), /is shut off for/);
+  assert.ok(!log().some((l) => / start /.test(l)));
+});
+
+test('G52: verify\'s own test trip is not alerted while verify runs (its mark under 30 min old), and is once that mark is stale', () => {
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"verify\'s test trip: the sign-in read by cat"}\n');
+  w(f('vmstate'), 'shut off\n');
+  w(r('run/selfhost-box/claude-vm-check.verify'));
+  fs.utimesSync(r('run/selfhost-box/claude-vm-check.verify'), T0, T0);
+  const a = check();
+  assert.match(a.out, /stopped by verify's test trip \(verify resets it\)/);
+  assert.doesNotMatch(sent(), /stays stopped/);
+  fs.utimesSync(r('run/selfhost-box/claude-vm-check.verify'), T0 - 1800, T0 - 1800);
+  check();
+  assert.match(sent(), /stays stopped after the guard tripped/);
+});
+
+test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else the box), weak signs to the VM\'s check (else the box), + a log line; reset marks the trips\' check up', () => {
+  const g = (args) => run('claude-vm-guard.sh', args);
+  const urls = () => log().filter((l) => /^curl /.test(l)).map((l) => l.split(' ').pop());
+  let a = g(['alert', '-', 'tripped']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/x/fail'], a.out);
+  fs.rmSync(f('log'), { force: true });
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  g(['alert', '-', 'tripped']);
+  g(['alert', 'drops', 'three drops']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/vm/fail', 'https://hc.example/ping/vm/fail']);
+  fs.rmSync(f('log'), { force: true });
+  conf('GUARD_HC_URL', 'https://hc.example/ping/guard');
+  g(['alert', '-', 'tripped']);
+  g(['alert', 'names', 'evil.example']);
+  a = g(['alert', '+', 'verify test']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/guard/fail', 'https://hc.example/ping/vm/fail', 'https://hc.example/ping/guard/log'], a.out);
+  fs.rmSync(f('log'), { force: true });
+  conf('VM_HC_URL', '');
+  g(['alert', 'mod', 'a module']);
+  assert.deepEqual(urls(), ['https://hc.example/ping/x/fail'], 'a weak sign without VM_HC_URL: the box, never the trips\' check');
+  fs.rmSync(f('log'), { force: true });
+  w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"x"}\n');
+  w(r('var/lib/selfhost-box/claude-vm-guard.expect'), '{"wall":"w","rules":30}');
+  a = g(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.tripped')));
+  assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.expect')), 'the reset takes the VM as it is');
+  assert.deepEqual(urls(), ['https://hc.example/ping/guard']);
+  assert.ok(log().includes('systemctl restart claude-vm-guard.service'), log().join('\n'));
+  // without GUARD_HC_URL the reset pings nothing (the VM's check is claude-vm-check's to mark up)
+  fs.rmSync(f('log'), { force: true });
+  conf('GUARD_HC_URL', '');
+  g(['reset']);
+  assert.deepEqual(urls(), []);
+  // status: the last 20 record lines across both files (just after a rotation the current one is short)
+  assert.match(g(['status']).out, /no record yet/);
+  w(r('var/log/claude-vm-guard/record.jsonl.1'), Array.from({ length: 30 }, (_, i) => `{"n":${i}}`).join('\n') + '\n');
+  w(r('var/log/claude-vm-guard/record.jsonl'), '{"n":30}\n');
+  a = g(['status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /\{"n":11\}[^]*\{"n":29\}\n\{"n":30\}/);
+  assert.doesNotMatch(a.out, /\{"n":10\}/);
+});
+
+test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --rebuild (disk kept aside, a new VM through the install) or --keep-disk; each names the sign-in after', () => {
+  // a copy of the lib, so $SRC/install.sh is a fake that logs (the real one would build a VM)
+  const lib = join(T, 'lib'), TR = r('var/lib/selfhost-box/claude-vm-guard.tripped');
+  for (const n of ['claude-vm-guard.sh', 'claude-vm-common.sh']) w(join(lib, 'claude-vm', n), read(join(VM, n)));
+  w(join(lib, 'box', 'box-common.sh'), read(join(OPS, 'box', 'box-common.sh')));
+  exe(join(lib, 'claude-vm', 'install.sh'), 'echo "install $*" >>"$FAKE/log"; [ -e "$BOX_ROOT/var/lib/libvirt/images/claude-vm/disk.qcow2" ] && echo "disk there" >>"$FAKE/log"; [ ! -f "$FAKE/install-fail" ]');
+  const g = (args) => {
+    const p = spawnSync(join(ALLOW, 'bash'), [join(lib, 'claude-vm', 'claude-vm-guard.sh'), ...args], { encoding: 'utf8', env: ENV({}), timeout: 60000 });
+    return { code: p.status, out: p.stdout + p.stderr };
+  };
+  const disk = r('var/lib/libvirt/images/claude-vm/disk.qcow2'), own = '{"time": 1, "why": "the sign-in read by cat", "rebuild": true}\n';
+  w(disk, 'old disk');
+  w(f('vmstate'), 'shut off\n');
+  w(TR, own);
+  // a plain reset changes nothing and says why and what each choice costs
+  let a = g(['reset']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the trip was for the VM's own act .*reset --rebuild makes a new VM through the install .*about an hour.*--keep-disk keeps this VM as it is\. Nothing changed/);
+  assert.equal(read(TR), own);
+  assert.ok(!log().some((l) => /restart|install/.test(l)), log().join('\n'));
+  assert.equal(g(['reset', '--other']).code !== 0, true);
+  // the check's alert and the hook name the rebuild too
+  tick(3600);
+  check();
+  assert.match(sent(), /stays stopped after the guard tripped .*then sudo claude-vm-guard reset --rebuild \(a new VM: its disk is not trusted after its own act\), then claude-vm signin/);
+  // a running VM is not rebuilt; nor without libvirt; nothing moved
+  w(f('vmstate'), 'running\n');
+  a = g(['reset', '--rebuild']);
+  assert.match(a.out, /claude-vm is running: stop it first .*Nothing changed/);
+  w(f('vmstate'), 'shut off\n');
+  w(f('virsh-fail'));
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /cannot reach libvirt|unknown state/);
+  fs.rmSync(f('virsh-fail'));
+  assert.equal(read(disk), 'old disk');
+  assert.equal(read(TR), own);
+  // --rebuild: the disk kept aside (never deleted), the VM undefined, the trip cleared, the guard
+  // restarted, then the install (with no disk left, it makes a new VM), then the steps of a first install
+  fs.rmSync(f('log'), { force: true });
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(disk));
+  const kept = fs.readdirSync(dirname(disk)).filter((n) => /^disk\.tripped-\d{8}T\d{6}Z\.qcow2$/.test(n));
+  assert.equal(kept.length, 1);
+  assert.equal(read(join(dirname(disk), kept[0])), 'old disk');
+  assert.match(a.out, /the old disk is kept as .*disk\.tripped-.*delete it once you no longer need it/);
+  assert.ok(!fs.existsSync(TR));
+  assert.deepEqual(log().filter((l) => /^(virsh|systemctl|install|disk)/.test(l)),
+    ['virsh undefine claude-vm', 'systemctl restart claude-vm-guard.service', 'install ']);
+  assert.match(a.out, /OK: a new VM; then, as at the first install: .*claude-vm signin, sudo claude-vm verify, sudo claude-vm enable/);
+  // a failed install says to run it again (the trip is already cleared, the old disk aside)
+  w(f('install-fail'));
+  w(TR, own);
+  w(disk, 'disk 2');
+  w(f('vmstate'), 'shut off\n');
+  tick(1);
+  a = g(['reset', '--rebuild']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /the install stopped \(above\): run sudo .*install\.sh again once fixed/);
+  fs.rmSync(f('install-fail'));
+  // --keep-disk: the VM kept as it is
+  fs.rmSync(f('log'), { force: true });
+  w(TR, own);
+  w(disk, 'disk 3');
+  w(f('vmstate'), 'shut off\n');
+  a = g(['reset', '--keep-disk']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(TR));
+  assert.equal(read(disk), 'disk 3');
+  assert.ok(!log().some((l) => /undefine|install/.test(l)), log().join('\n'));
+  assert.match(a.out, /start the VM with: sudo virsh start claude-vm; then sign in again: claude-vm signin/);
+  // a trip not for its own act: the plain reset; token mode names a new token
+  w(TR, '{"time": 1, "why": "no word from the VM for 200 s", "rebuild": false}\n');
+  conf('SIGNIN_MODE', 'token');
+  a = g(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /then sign in again: claude-vm set-token \(a new token\)/);
+});
+
+test('G52: with GUARD_HC_URL the hourly run pings the trips\' check while the guard runs and nothing tripped; a queued trip is retried each minute and holds that ping', () => {
+  const gp = () => log().filter((l) => /^curl .*--data-raw claude-vm-check: OK: the guard runs, no trip https:\/\/hc\.example\/ping\/guard$/.test(l)).length;
+  conf('GUARD_HC_URL', 'https://hc.example/ping/guard');
+  unit('claude-vm-guard.service', { state: 'active' });
+  tick(3600);
+  check();
+  assert.equal(gp(), 1, log().join('\n'));
+  tick(60);
+  check();
+  assert.equal(gp(), 1); // hourly only
+  // the guard stopped: no ping (the check goes late, the guard-down alert says why)
+  unit('claude-vm-guard.service', { state: 'failed' });
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  unit('claude-vm-guard.service', { state: 'active' });
+  // a trip queued while healthchecks was down: retried each minute to /fail, no ping while it waits
+  w(r(`${ST}/claude-vm-guard-alerts-pending/1.x`), 'claude-vm-guard: Claude VM stopped\n');
+  w(f('hc-down'));
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  assert.ok(log().some((l) => /^curl .*@\S+claude-vm-guard-alerts-pending\/1\.x https:\/\/hc\.example\/ping\/guard\/fail$/.test(l)), log().join('\n'));
+  fs.rmSync(f('hc-down'));
+  tick(60);
+  check();
+  assert.match(sent(), /Claude VM stopped/);
+  assert.deepEqual(fs.readdirSync(r(`${ST}/claude-vm-guard-alerts-pending`)), []);
+  // a trip standing: no ping
+  w(r(`${ST}/claude-vm-guard.tripped`), '{"why":"x"}\n');
+  tick(3600);
+  check();
+  assert.equal(gp(), 1);
+  fs.rmSync(r(`${ST}/claude-vm-guard.tripped`));
+  tick(3600);
+  check();
+  assert.equal(gp(), 2);
 });

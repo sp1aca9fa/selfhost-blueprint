@@ -1,0 +1,16 @@
+# G52 holes 5 and 6: once the VM has booted, no kernel module loads and no kexec until the next boot (each a
+# one-way switch). After the units whose modules load at boot (the guest wall's nftables, auditd, the stream).
+# Root in the VM is still not contained (docs/home-server.md section 10): this takes away two ways to hide
+# from the audit, no more. guest-setup.sh links it into multi-user.target.wants itself (no systemctl enable:
+# pid 1's write in /etc/systemd/system would trip the guard); it first runs at the VM's next boot.
+[Unit]
+Description=Claude VM: no module loads or kexec after boot (G52)
+After=multi-user.target claude-guest-wall.service auditd.service claude-guard-stream.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/sysctl -q -w kernel.kexec_load_disabled=1 kernel.modules_disabled=1
+
+[Install]
+WantedBy=multi-user.target
