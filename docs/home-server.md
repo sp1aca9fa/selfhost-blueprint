@@ -334,7 +334,9 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   than yours; in token mode the token sits in the sessions' environment, readable only by a process
   that escaped the sandbox (Claude Code's read block, pinned in the managed settings, and a `/proc`
   read deny keep the sessions' own tools from it; `claude-vm verify` checks both), with no file read
-  for the guard to see.
+  for the guard to see. A one-off test of a proxy that keeps the sign-in on the box (only fakes
+  in the VM): `sudo templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in
+  `~/signin-proxy-kit-result.txt`; it changes nothing of the VM, and `kit.sh cleanup` undoes it.
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped
