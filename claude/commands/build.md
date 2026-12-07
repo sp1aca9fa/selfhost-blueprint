@@ -357,6 +357,10 @@ Then:
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
+   - Routine chunks go to `builder` (G47 (2)): tests, glue, docs, ops scripts and UI outside the
+     profile's trust territory, when the spec settles what to build. `builder-heavy` takes trust
+     territory, judgment calls, a builder's second failure and Tier 3 plans. `log.md`:
+     `builder: <chunk> routine|heavy (<why>)`.
    - Parallel builders: each brief names that builder's own scratch folder by absolute path,
      `<run folder>/scratch-<A|B|...>`.
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
@@ -593,6 +597,11 @@ git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents ru
 task, spec path and the files each may edit; while a task follows this file, the line "on resume:
 Read `~/.claude/commands/build.md` again"), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
+Context (G47 (1)): the main session's context past about 150k costs every later turn. At a step
+boundary past it, the main session writes the hand-off and then lets compaction run: the
+`autoCompactWindow` setting at `150k` (the owner's setting, `~/.claude/settings.json`) compacts
+there unasked, and the hand-off makes a compaction lose nothing. Without that setting, it writes
+the hand-off and moves the next chunk of its own work to an agent where one fits.
 On resume after a compaction or in a new session it reads that file and compares it with
 `git status`, `git submodule foreach --recursive git status --porcelain` and, for each nested repo
 that is not a submodule and that the spec or hand-off names (the blueprint's `private/`),
