@@ -287,7 +287,7 @@ fi
 
 # --- stage 1 ---
 [ "$NEWCONF" = 0 ] || { change install -D -m 644 "$VMCONF" "$VMCONF_REAL"; VMCONF="$VMCONF_REAL"; [ "$DRY" = 1 ] || VMCONF_REAL=""; }
-[ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
+[ -n "${GUARD_HC_URL:-}" ] || { [ "$DRY$NEWCONF" != 11 ] || GHC="$GHC (a dry run writes no conf: run once without --dry-run, it writes the conf and stops here)"; fail "$GHC"; }
 
 # Packages (missing: above). needrestart suspended: Ubuntu's stock one may restart the apps' services when a
 # shared library upgrades; a held dpkg lock (unattended-upgrades) is waited for up to 10 min (fix 1b item 23).
