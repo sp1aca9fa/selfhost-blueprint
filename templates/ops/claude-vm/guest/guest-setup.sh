@@ -249,9 +249,28 @@ fi
 c0="$CHANGED"; CHANGED=0
 put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
 put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
+# auditd's own keys (G52 fix 2 item 3b; auditd-claude-guard.conf: q_depth, its queue for the stream's socket).
+# auditd.conf has no drop-in folder: each key line there replaces the first line of that key in it (a later
+# line of the same key is dropped, as it would win) or is added at its end; every other line stays as it was.
+# A key is a line's first word, as auditd reads it (leading blanks skipped, up to a blank or '=').
+# A change is applied as a rule change is: with the rules locked, by the boot the install makes now; else (a
+# new VM's first setup) the HUP below may raise the queue (not every auditd version does on a reload), and
+# verify's guest reboot, which comes before the VM is enabled, applies it in any case.
+f="$R/etc/audit/auditd.conf"
+[ -f "$f" ] && [ ! -L "$f" ] || fail "no $f (auditd's package)"
+t="$(mktemp)"
+awk 'function key(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]=].*/, "", s); return s }
+  NR == FNR { x = key($0); if (x != "" && x !~ /^#/) { k[x] = $0; o[++n] = x } next }
+  { x = key($0) }
+  x != "" && (x in k) { if (!(x in d)) print k[x]; d[x] = 1; next }
+  { print }
+  END { for (i = 1; i <= n; i++) if (!(o[i] in d)) print k[o[i]] }' "$GLIB/auditd-claude-guard.conf" "$f" >"$t" ||
+  { rm -f "$t"; fail "cannot put $GLIB/auditd-claude-guard.conf's keys in $f"; }
+put "$t" "$f" 640
+rm -f "$t"
 if [ "$CHANGED" = 1 ]; then
   if auditctl -s | grep -qx 'enabled 2'; then
-    echo "$NAME: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
+    echo "$NAME: the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
   else
     augenrules --load >/dev/null || fail "augenrules could not load the audit rules"
     # auditd's unit refuses a manual stop or restart; a HUP re-reads its config and starts the socket plugin

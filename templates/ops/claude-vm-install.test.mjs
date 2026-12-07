@@ -126,7 +126,7 @@ case "$c" in
   *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] ;;
   *"/usr/local/lib/claude-vm/guest-setup.sh --stamp "*)
     [ ! -f "$FAKE/gs-fail" ] || { echo "guest-setup: FAIL: bwrap still cannot make a user namespace as claude"; exit 1; }
-    [ ! -f "$FAKE/gs-locked" ] || echo "guest-setup: the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
+    [ ! -f "$FAKE/gs-locked" ] || echo "guest-setup: the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
     echo "\${c##* }" >"$FAKE/setup-sha"; echo "deploy key for kanri: ssh-ed25519 AAAAtest  add at https://github.com/o/kanri/settings/keys/new"; echo "guest-setup: OK" ;;
   *"cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot-id" 2>/dev/null || echo b0 ;;
   *"sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || echo b1 >"$FAKE/boot-id"; [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot" ;;

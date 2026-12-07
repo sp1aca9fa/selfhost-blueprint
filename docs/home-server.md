@@ -234,8 +234,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   one deploy key per private repo to add on GitHub (read-only). Then `claude-vm setup-repos`, and
   the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
 - **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
-  the walls three ways and their repair; attack sessions in the VM (planted settings, denied
-  writes and reads); `box-push` whole against a test remote in your home (one commit pushed; a
+  the walls three ways and their repair; attack sessions in the VM (planted settings and a planted
+  plugin, denied writes and reads, also through a link); `box-push` whole against a test remote in your home (one commit pushed; a
   rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
   the mode's units started, then a guest reboot, after which they run again with folder trust
   intact; that the guard's record saw the fence's drops, the VM's lookups and connections, that an

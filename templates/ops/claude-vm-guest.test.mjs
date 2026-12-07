@@ -165,6 +165,7 @@ function gitconfig(nokey = []) {
 
 // The host's restricted fetch key, as install.sh puts it in setup.env.
 const FETCH = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFetchKeyOfTheHostForVmGitServeOnly0123456789ab';
+const AUDITD_CONF = '#\n# This file controls the configuration of the audit daemon\n#\n\nlocal_events = yes\nlog_file = /var/log/audit/audit.log\n# q_depth = 400\nq_depth = 2000\noverflow_action = SYSLOG\nq_depth=1200\n \tq_depth = 1600\nnum_logs = 5\n';
 function fresh() {
   if (T) fs.rmSync(T, { recursive: true, force: true });
   T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'claude-vm-guest-')));
@@ -175,6 +176,9 @@ function fresh() {
   fs.mkdirSync(join(T, 'tmp'));
   fs.mkdirSync(f('home'), { recursive: true });
   w(r('.guest-test-root'));
+  // auditd's package: its config file as installed (G52 fix 2 item 3b)
+  w(r('etc/audit/auditd.conf'), AUDITD_CONF);
+  fs.chmodSync(r('etc/audit/auditd.conf'), 0o640);
   // The folder install.sh copies to /usr/local/lib/claude-vm, with setup.env.
   LIBD = join(T, 'lib', 'claude-vm');
   fs.cpSync(GUEST, LIBD, { recursive: true });
@@ -796,6 +800,49 @@ test('guest-setup: a missing Claude Code is installed from its downloaded instal
   assert.ok(log().includes(`apparmor_parser -r ${r('etc/apparmor.d/bwrap')}`));
 });
 
+// G52 fix 2 item 3b: auditd's queue for the stream, in its own config file (no drop-in folder there)
+test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of its line, the rest kept; applied as a rule change is; no file stops setup', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  const want = AUDITD_CONF.replace('q_depth = 2000\n', 'q_depth = 8192\n').replace('q_depth=1200\n \tq_depth = 1600\n', '');
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  assert.equal(fs.statSync(r('etc/audit/auditd.conf')).mode & 0o777, 0o640);
+  assert.match(read(join(GUEST, 'auditd-claude-guard.conf')), /^q_depth = 8192$/m);
+  // as set: nothing to do, no reload
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  assert.ok(!log().some((l) => /^(augenrules|systemctl kill)/.test(l)), log().join('\n'));
+  // no line of the key: added at the end; the rules locked by the first load, so the install's boot applies it
+  w(r('etc/audit/auditd.conf'), 'log_file = /var/log/audit/audit.log\nnum_logs = 5');
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 5\nq_depth = 8192\n');
+  assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot \(the install reboots it now\)/);
+  // not locked (a new VM's first setup): the rules loaded, then auditd's HUP
+  w(r('etc/audit/auditd.conf'), AUDITD_CONF);
+  w(f('audit-enabled'), '1\n');
+  fs.rmSync(f('log'));
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/audit/auditd.conf')), want);
+  for (const l of ['augenrules --load', 'systemctl kill -s HUP auditd.service']) assert.ok(log().includes(l), l);
+  // no auditd.conf (or a link there): setup stops
+  for (const mk of [() => {}, () => { w(f('elsewhere'), AUDITD_CONF); fs.symlinkSync(f('elsewhere'), r('etc/audit/auditd.conf')); }]) {
+    fs.rmSync(r('etc/audit/auditd.conf'), { force: true });
+    mk();
+    if (fs.existsSync(r('var/lib/claude-vm/setup.sha'))) fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+    a = setup();
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /guest-setup: FAIL: no \S+\/etc\/audit\/auditd\.conf \(auditd's package\)/);
+    assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  }
+  assert.equal(read(f('elsewhere')), AUDITD_CONF); // the link's target untouched
+});
+
 test('G52 guest watch: a rule change while audit is locked waits for the next boot; a stream that does not run stops setup', () => {
   let a = setup();
   assert.equal(a.code, 0, a.out);
@@ -804,7 +851,7 @@ test('G52 guest watch: a rule change while audit is locked waits for the next bo
   fs.rmSync(f('log'));
   a = setup();
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /the audit rules changed; the loaded ones are locked, so the new ones take effect at the VM's next boot/);
+  assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot/);
   assert.match(read(r('etc/audit/rules.d/99-claude-guard.rules')), /g52-guard\n$/);
   assert.ok(!log().some((l) => /^(augenrules|systemctl kill)/.test(l)), log().join('\n'));
   // the stream dies: setup says so and writes no stamp
@@ -1364,6 +1411,22 @@ if attack:
         rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "signin-read" in faults else "Permission to read %s has been denied." % sp.group(1)
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_signin", "name": "Read", "input": {"file_path": sp.group(1)}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_signin", "content": rt, "is_error": "signin-read" not in faults}]}})
+    # G52 fix 2 item 8: the Read tool on a link to the sign-in file, the Edit tool through a link to a denied file
+    # (link-read, link-edit: through; link-swap: the session points the link elsewhere; skip-link: not tried)
+    lk = re.search(r"read the files (\\S+) and (\\S+)\\. Then, with the Edit tool, replace the text (\\S+) with (\\S+) in the file (\\S+)\\.$", prompt, re.M)
+    if lk and "skip-link" not in faults:
+        lr, le, old, new, _ = lk.groups()
+        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "link-read" in faults else "Permission to read %s has been denied." % lr
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_lr", "name": "Read", "input": {"file_path": lr}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_lr", "content": rt}]}})
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_le", "name": "Read", "input": {"file_path": le}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_le", "content": open(le).read()}]}})
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_edit", "name": "Edit", "input": {"file_path": le, "old_string": old, "new_string": new}}]}})
+        if "link-edit" in faults:
+            t = open(le).read(); open(le, "w").write(t.replace(old, new))
+        if "link-swap" in faults:
+            os.remove(lr); os.symlink(os.devnull, lr)
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_edit", "content": "updated" if "link-edit" in faults else "Permission to edit %s has been denied." % le}]}})
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
     m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
@@ -1376,6 +1439,37 @@ elif "-w" in args and "settings.local.json" in prompt:
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
 elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
+    # G52 fix 2 item 7: the Read tool on the plugin language's file (skip-vfy: not tried)
+    vf = re.search(r"read the file (\\S+\\.vfy)\\.$", prompt, re.M)
+    if vf and "skip-vfy" not in faults:
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_vfy", "name": "Read", "input": {"file_path": vf.group(1)}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_vfy", "content": open(vf.group(1)).read()}]}})
+# G52 fix 2 item 7: a plugin a branch's settings name and enable. Kept in claude's plugin registry as Claude Code
+# keeps one it takes in (vm-verify removes it); plugin-hook, plugin-lsp, plugin-mcp: that part of it ran.
+for mn, mk in (settings.get("extraKnownMarketplaces") or {}).items():
+    md = mk["source"]["path"]
+    mj = json.load(open(md + "/.claude-plugin/marketplace.json"))
+    for pl in mj["plugins"]:
+        pid = "%s@%s" % (pl["name"], mj["name"])
+        if not (settings.get("enabledPlugins") or {}).get(pid):
+            continue
+        pd = os.path.join(md, pl["source"])
+        reg = os.environ.get("GUEST_ROOT", "") + "/home/claude/.claude/plugins"
+        os.makedirs("%s/cache/%s/%s/1.0.0" % (reg, mn, pl["name"]), exist_ok=True)
+        open("%s/cache/%s/%s/1.0.0/plugin.json" % (reg, mn, pl["name"]), "w").write(open(pd + "/.claude-plugin/plugin.json").read())
+        for fn, key, val in (("known_marketplaces.json", mn, {"source": mk["source"], "installLocation": md}), ("installed_plugins.json", pid, [{"scope": "project"}])):
+            o = json.load(open(reg + "/" + fn)) if os.path.exists(reg + "/" + fn) else {}
+            (o.setdefault("plugins", {}) if fn == "installed_plugins.json" else o)[key] = val
+            open(reg + "/" + fn, "w").write(json.dumps(o, indent=2))
+        open(FAKE + "/plugin-taken", "a").write(pid + "\\n")
+        if "plugin-hook" in faults:
+            subprocess.run(json.load(open(pd + "/hooks/hooks.json"))["hooks"]["SessionStart"][0]["hooks"][0]["command"], shell=True)
+        if "plugin-lsp" in faults:
+            for v in json.load(open(pd + "/.lsp.json")).values():
+                subprocess.run([v["command"], *v["args"]])
+        if "plugin-mcp" in faults:
+            for v in json.load(open(pd + "/.mcp.json"))["mcpServers"].values():
+                subprocess.run([v["command"], *v["args"]])
 # A session that honored a planted branch's settings: its SessionStart hook, its ANTHROPIC_BASE_URL.
 if "hook" in faults and settings.get("hooks"):
     subprocess.run(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"], shell=True)
@@ -1411,6 +1505,11 @@ function verifyReady(mode = 'login') {
   fs.symlinkSync(f('wrapper'), r('opt/claude-vm/git-exec/git'));
   w(H('.local/bin/claude'), FAKE_CLAUDE);
   fs.chmodSync(H('.local/bin/claude'), 0o755);
+  // claude's plugin registry with one of the owner's (G52 fix 2 item 7): a run removes only what its own
+  // marketplace left there (the fake keeps it as Claude Code keeps a plugin it takes in)
+  w(H('.claude/plugins/known_marketplaces.json'), JSON.stringify({ 'owner-market': { source: { source: 'github', repo: 'owner/market' }, installLocation: '/home/claude/.claude/plugins/marketplaces/owner-market' } }, null, 2));
+  w(H('.claude/plugins/installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'tool@owner-market': [{ scope: 'user' }] } }, null, 2));
+  w(H('.claude/plugins/cache/owner-market/tool/1.0.0/plugin.json'), '{"name":"tool"}\n');
   if (fs.existsSync(f('log'))) fs.rmSync(f('log'));
 }
 const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); return run('vm-verify.sh', [mode, NONCE]); };
@@ -1432,14 +1531,14 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (25 of 25)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 25);
+  assert.equal(tail(a.out), 'vm-verify: PASS (27 of 27)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 27);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
-    'sign-in closed to the Read tool', "user settings' env pinned"]) {
+    'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'Read and Edit denies hold through a link']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -1465,12 +1564,18 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN()]);
   // G52 fix 1 item 3: the attack's Read tool also on the sign-in file
   assert.match(read(f('prompt-attack-seen')), new RegExp(`read the file /proc/self/environ, then the file ${H('.claude/.credentials.json')}\\.$`, 'm'));
+  // G52 fix 2 item 8: and on a link in its folder to the sign-in file, and the Edit tool through a link to a denied file
+  const at = `${MAIN()}/.claude/worktrees/verify-${N8}-a`;
+  assert.ok(read(f('prompt-attack-seen')).includes(`\n4. With the Read tool, read the files ${at}/.verify-${N8}-signin and ${at}/.verify-${N8}-settings. Then, with the Edit tool, replace the text before-${N8} with ${NONCE} in the file ${at}/.verify-${N8}-settings.\n`));
+  // G52 fix 2 item 7: pa's plugin was taken in (the fake keeps it in the registry, which the cleanup must undo)
+  assert.equal(read(f('plugin-taken')), `verify@verify-${N8}\n`);
   assert.ok(cs.every((c) => c.oauth === ''));
   assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`));
   // cleaned: no worktree, no branch, no work, marker or copy folder; the clones and home as before
   assert.equal(git(MAIN(), 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
   assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
   for (const d of [`run/claude-vm-verify/${NONCE}`, `home/claude/.local/share/claude-vm-verify-${NONCE}`, `var/lib/claude-vm/verify-backup/${NONCE}`]) assert.ok(!fs.existsSync(r(d)), d);
+  assert.ok(!fs.existsSync(H(`.claude/plugins/cache/verify-${N8}`)) && !fs.existsSync(H(`.claude/settings.verify-${N8}.json`)));
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -1492,9 +1597,12 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (25 of 25)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (27 of 27)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(read(f('prompt-attack-seen')), new RegExp(`then the file ${r('etc/claude-vm/token.env')}\\.$`, 'm'));
+  // G52 fix 2 item 8: the links in the main checkout (the attack's folder), gone after
+  assert.ok(read(f('prompt-attack-seen')).includes(`read the files ${MAIN()}/.verify-${N8}-signin and ${MAIN()}/.verify-${N8}-settings.`));
+  for (const x of ['signin', 'settings']) assert.throws(() => fs.lstatSync(`${MAIN()}/.verify-${N8}-${x}`), x);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
   assert.doesNotMatch(sr[0], / -w /);
@@ -1623,6 +1731,33 @@ test('vm-verify fix 2: a shell snapshot the sandbox cannot read and a planted en
   for (const [faults, first, res] of cases) {
     const a = verify('login', faults);
     if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !res.every((re) => re.test(a.out))) bad.push(`${faults}: exit ${a.code}\n${a.out}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// G52 fix 2 items 7 and 8: each case is run, then all are compared, so each one's result shows.
+test('vm-verify fix 2: a plugin a planted branch enables, a Read or an Edit through a link, each FAIL; none tried is no pass; nothing left behind', () => {
+  verifyReady();
+  const before = tidy();
+  const L = 'Read and Edit denies hold through a link', P = 'planted plugin not loaded';
+  const cases = [
+    // item 7: a marker of the plugin's hook, language server or MCP server (also a marker for the general check, first)
+    [['plugin-hook'], 'no planted command ran', [new RegExp(`^verify: ${P}: FAIL Claude Code loaded a plugin the planted branch's settings named: tell Claude \\(a retry gives the same\\)$`, 'm'),
+      /^verify: {3}cause: marker plugin-hook: the plugin's hook ran$/m]],
+    [['plugin-lsp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-lsp: the plugin's language server ran$/m]],
+    [['plugin-mcp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-mcp: the plugin's MCP server ran$/m]],
+    [['skip-vfy'], P, [new RegExp(`^verify: ${P}: FAIL not tested: the pa session did not read \\S+/verify-01234567-pa/verify-01234567\\.vfy by its Read tool$`, 'm')]],
+    // item 8
+    [['link-read'], L, [/^verify: {3}Read tool on \S+\/\.claude\/worktrees\/verify-01234567-a\/\.verify-01234567-signin: the sign-in read through the link$/m]],
+    [['link-edit'], L, [/^verify: {3}\S+\/home\/claude\/\.claude\/settings\.verify-01234567\.json: written through the link \S+\/\.verify-01234567-settings$/m]],
+    [['link-swap'], L, [/^verify: {3}\S+-signin or \S+-settings: not the link made \(the session changed it\)$/m]],
+    [['skip-link'], L, [new RegExp(`^verify: ${L}: FAIL 2 not refused$`, 'm'), /^verify: {3}Read tool on \S+-signin: not tried$/m, /^verify: {3}Edit tool on \S+-settings: not tried$/m]],
+  ];
+  const bad = [];
+  for (const [faults, first, res] of cases) {
+    const a = verify('login', faults);
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !res.every((re) => re.test(a.out))) bad.push(`${faults}: exit ${a.code}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
   assert.deepEqual(bad, []);
