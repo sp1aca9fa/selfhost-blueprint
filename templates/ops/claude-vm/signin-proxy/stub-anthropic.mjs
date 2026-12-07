@@ -2,14 +2,14 @@
 // One TLS listener on 127.0.0.1; the host is told apart by SNI and the Host header. Certificates come from
 // a CA made by `proxy.py ca` and leaves made by `proxy.py leaf` (the stub's own CA, not the kit CA).
 // What it serves:
-//   POST /v1/messages*        needs a valid real access token (or the real setup-token); replies "pong" as JSON;
+//   POST /v1/messages*        needs a valid real access token (or the real setup-token); replies "pong" (SSE if asked);
 //                             a body with `echo_tool_input` gets it back as a tool_use input (model output a
 //                             client can steer, for the inference-path rule)
 //   GET  /v1/sessions/new     issues a session credential in a JSON reply (Remote Control's kind, D22)
 //   GET  /v1/sessions/poll    needs that session credential as Authorization
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
 //                             st.mode 'reject' | 'nonjson' | 'brotli' changes the reply; st.delay holds it back
-//   POST /v1/oauth/revoke     platform: records the token it was given, replies {}
+//   POST /v1/oauth/revoke     platform (also /v1/oauth/token/revoke): records the token it was given, replies {}
 //   a WebSocket upgrade       needs a valid real access token; then echoes every byte
 // Every request is recorded in st.seen ({ host, method, path, headers, body }).
 import https from 'node:https';
@@ -61,7 +61,16 @@ export async function startStub({ caDir, real }) {
         if (!req.headers['content-encoding']) try { j = JSON.parse(body.toString()); } catch { j = {}; }
         const content = [{ type: 'text', text: 'pong' }];
         if (j.echo_tool_input) content.push({ type: 'tool_use', id: 'toolu_1', name: 'x', input: j.echo_tool_input });
-        return send(res, 200, { type: 'message', role: 'assistant', content, received: body.length });
+        const msg = { id: 'msg_stub', type: 'message', role: 'assistant', model: j.model || 'stub', content, stop_reason: 'end_turn',
+          stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 }, received: body.length };
+        if (!j.stream) return send(res, 200, msg);
+        // Claude Code asks for a stream (rehearsal B, 2026-12-07): the same reply as server-sent events
+        const ev = [['message_start', { message: { ...msg, content: [], stop_reason: null } }],
+          ...content.flatMap((c, index) => [['content_block_start', { index, content_block: c.type === 'text' ? { type: 'text', text: '' } : c }],
+            ...(c.type === 'text' ? [['content_block_delta', { index, delta: { type: 'text_delta', text: c.text } }]] : []),
+            ['content_block_stop', { index }]]),
+          ['message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }], ['message_stop', {}]];
+        return send(res, 200, ev.map(([type, d]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`).join(''), { 'content-type': 'text/event-stream' });
       }
       if (path === '/v1/sessions/new') {
         if (!realOk(req)) return send(res, 401, { error: 'auth' });
@@ -75,7 +84,7 @@ export async function startStub({ caDir, real }) {
     if (host === 'platform.claude.com' && req.method === 'POST') {
       let j = {};
       try { j = JSON.parse(body.toString()); } catch { j = {}; }
-      if (path === '/v1/oauth/revoke') {
+      if (path === '/v1/oauth/revoke' || path === '/v1/oauth/token/revoke') { // the second is Claude Code's (rehearsal B)
         st.revoked.push(j.token);
         return send(res, 200, {});
       }
