@@ -85,7 +85,7 @@ for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$REPO_ARG" ] || d="$(repo_dir "$i
 [ -n "$d" ] || fail "'$REPO_ARG' is not in repos.conf"
 [ -d "$d/.git" ] || fail "$REPO_ARG is not cloned in the VM"
 B="verify-$N8"
-G=(gitc -C "$d" -c user.name="claude-vm verify" -c user.email=verify@claude-vm.invalid)
+G=(gitc "$d" -C "$d" -c user.name="claude-vm verify" -c user.email=verify@claude-vm.invalid)
 has() { "${G[@]}" rev-parse -q --verify "refs/heads/$1" >/dev/null 2>&1; }
 
 if [ "$OP" = push-clean ]; then

@@ -94,7 +94,7 @@ id claude >/dev/null 2>&1 || fail "no user claude (cloud-init did not finish?)"
 s="$(sudo -l -U claude 2>&1)" || true
 grep -q "is not allowed to run sudo" <<<"$s" || fail "sudo -l -U claude does not say 'not allowed': $(head -1 <<<"$s")"
 for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] || fail "$CH/$x exists: no git credential may be in the VM"; done
-[ -z "$(gitc config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
+[ -z "$(gitc - config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
 
 install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$R/usr/local/bin" "$(dirname "$STAMP")"
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
@@ -110,9 +110,9 @@ done
 # --- tools as claude (before claude's shell files turn root-owned). ---
 if [ ! -d "$H/.nvm" ]; then
   CHANGED=1
-  gitc clone --quiet --depth 1 --branch "$NVM_TAG" https://github.com/nvm-sh/nvm.git "$H/.nvm" || fail "cannot clone nvm $NVM_TAG"
+  GT=1800 gitc "$H/.nvm" clone --quiet --depth 1 --branch "$NVM_TAG" https://github.com/nvm-sh/nvm.git "$H/.nvm" || fail "cannot clone nvm $NVM_TAG"
 fi
-c="$(gitc -C "$H/.nvm" rev-parse HEAD 2>/dev/null)" || c=""
+c="$(gitc "$H/.nvm" -C "$H/.nvm" rev-parse HEAD 2>/dev/null)" || c=""
 [ "$c" = "$NVM_COMMIT" ] || fail "$CH/.nvm is at '$c', not nvm $NVM_TAG ($NVM_COMMIT): remove it and run setup again"
 NODE="$R$NODEDIR/bin/node"
 if [ ! -x "$NODE" ]; then
@@ -342,13 +342,15 @@ for i in "${!REPO[@]}"; do
   d="$(repo_dir "$i")"
   if [ ! -d "$d/.git" ]; then
     CHANGED=1
-    gitc clone --quiet "https://github.com/${SLUG[$i]}.git" "$d" || fail "cannot clone ${SLUG[$i]}"
+    GT=1800 gitc "$d" clone --quiet "https://github.com/${SLUG[$i]}.git" "$d" || fail "cannot clone ${SLUG[$i]}"
     FRESH+=("$d/.git")
   fi
   ensure_gitdir "$d/.git" 1
   same_as_main "$d"
   ensure_tree "$d"
-  n="$(cat "$d/.nvmrc" 2>/dev/null)" || n=""
+  # W98: read through rdf (a FIFO there FAILs by name, never blocks)
+  n=""
+  if [ -e "$d/.nvmrc" ] || [ -L "$d/.nvmrc" ]; then n="$(rdf "$d/.nvmrc" 65536 2>&1)" || fail "$n"; fi
   [ -z "$n" ] || [ "${n#v}" = "$NODE_VERSION" ] || echo "$NAME: WARN: ${REPO[$i]} wants node $n (.nvmrc); the VM has $NODE_VERSION"
 done
 
@@ -395,13 +397,13 @@ Host gh-${REPO[$i]}
     [[ "$u" =~ ^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)${SLUG[$i]}(\.git)?/?$ ]] ||
       fail "${PARENT[$i]}'s submodule at ${SUB[$i]} is '$u', not ${SLUG[$i]} (repos.conf)"
     want="$(alias_url "$i")"
-    if [ "$(gitc -C "$p" config --get "submodule.$m.url" 2>/dev/null)" != "$want" ]; then
+    if [ "$(gitc "$p" -C "$p" config --get "submodule.$m.url" 2>/dev/null)" != "$want" ]; then
       CHANGED=1
-      gitc -C "$p" submodule init --quiet -- "${SUB[$i]}"
-      gitc -C "$p" config "submodule.$m.url" "$want"
+      gitc "$p" -C "$p" submodule init --quiet -- "${SUB[$i]}" || fail "git submodule init failed in ${PARENT[$i]}"
+      gitc "$p" -C "$p" config "submodule.$m.url" "$want" || fail "cannot set the submodule's address in ${PARENT[$i]}"
     fi
   else
-    gitc -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} ignores nothing at ${SUB[$i]} and repos.conf names no submodule there: a clone there would show as new files"
+    gitc "$p" -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} ignores nothing at ${SUB[$i]} and repos.conf names no submodule there: a clone there would show as new files"
   fi
 done
 # Every submodule of a parent must be in repos.conf with its name (an empty one would fail setup-repos' check).

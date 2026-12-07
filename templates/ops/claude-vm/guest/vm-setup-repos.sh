@@ -17,7 +17,7 @@ read_repos
 # Every folder recorded at the last setup is as recorded, before any git runs (fix 2 item 3).
 check_gitdirs
 for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] || fail "$CH/$x exists: no git credential may be in the VM"; done
-[ -z "$(gitc config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
+[ -z "$(gitc - config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
 
 # A stamp per private repo this script cloned (fix 1a item 5). Its git folder found without one was made by
 # someone else (a session can write in ~/code): its config could run anything when git opens it as claude
@@ -58,11 +58,11 @@ for i in "${!REPO[@]}"; do
   [ -z "${PARENT[$i]}" ] || m="$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
   if [ -n "$m" ]; then
     p="$CODE/${PARENT[$i]}"
-    [ "$(gitc -C "$p" config --get "submodule.$m.url" 2>/dev/null)" = "$(alias_url "$i")" ] ||
+    [ "$(gitc "$p" -C "$p" config --get "submodule.$m.url" 2>/dev/null)" = "$(alias_url "$i")" ] ||
       fail "${PARENT[$i]}'s submodule $m does not point at $(alias_url "$i"): run guest-setup.sh (claude-vm install) first"
     g="$p/.git/modules/$m"
     if [ ! -d "$g" ] || [ ! -f "$d/.git" ]; then
-      out="$(gitc -C "$p" submodule update --init --quiet -- "${SUB[$i]}" 2>&1)" || { BAD+=("$i:${out##*$'\n'}"); continue; }
+      out="$(GT=1800 gitc "$p" -C "$p" submodule update --init --quiet -- "${SUB[$i]}" 2>&1)" || { BAD+=("$i:${out##*$'\n'}"); continue; }
       CHANGED=1
       printf '%s\n' "$g" >"$CLONES/${REPO[$i]}"
       FRESH+=("$g")
@@ -73,7 +73,7 @@ for i in "${!REPO[@]}"; do
     g="$d/.git"
     if [ ! -d "$g" ]; then
       [ ! -e "$d" ] || [ -z "$(ls -A "$d")" ] || fail "$d exists and is not a clone: move it away and run again"
-      out="$(gitc clone --quiet "$(alias_url "$i")" "$d" 2>&1)" || { BAD+=("$i:${out##*$'\n'}"); continue; }
+      out="$(GT=1800 gitc "$d" clone --quiet "$(alias_url "$i")" "$d" 2>&1)" || { BAD+=("$i:${out##*$'\n'}"); continue; }
       CHANGED=1
       printf '%s\n' "$g" >"$CLONES/${REPO[$i]}"
       FRESH+=("$g")
@@ -85,7 +85,7 @@ for i in "${!REPO[@]}"; do
   fi
   # A read-only key: GitHub refuses the push when it opens. --dry-run sends nothing. On the checked git folder
   # by --git-dir (fix 2 item 3), never through a submodule's pointer file, which a session can rewrite.
-  out="$(gitc --git-dir="$g" push --dry-run --porcelain origin HEAD:refs/heads/claude-vm-push-probe 2>&1)" &&
+  out="$(gitc "$g" --git-dir="$g" push --dry-run --porcelain origin HEAD:refs/heads/claude-vm-push-probe 2>&1)" &&
     fail "a push from ${REPO[$i]} was accepted: its deploy key has write access (untick 'Allow write access' on GitHub)"
   grep -qxF "$RO" <<<"$out" ||
     fail "the push check of ${REPO[$i]} failed without a refusal, so nothing is proven: $(tail -1 <<<"$out")"
@@ -99,7 +99,7 @@ done
 [ "${#BAD[@]}" = 0 ] || fail "${#BAD[@]} private repos not cloned (add each key above, read-only, then run again)"
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = public ] && [ -f "$CODE/${REPO[$i]}/.gitmodules" ] || continue
-  s="$(gitc -C "$CODE/${REPO[$i]}" submodule status)" || fail "git submodule status failed in ${REPO[$i]}"
+  s="$(gitc "$CODE/${REPO[$i]}" -C "$CODE/${REPO[$i]}" submodule status)" || fail "git submodule status failed in ${REPO[$i]}"
   ! grep -q '^-' <<<"$s" || fail "${REPO[$i]} has a submodule not checked out: $(grep '^-' <<<"$s" | head -1)"
 done
 write_settings

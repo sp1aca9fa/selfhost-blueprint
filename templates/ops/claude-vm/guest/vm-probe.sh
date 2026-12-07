@@ -20,6 +20,18 @@ export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@example.invalid GIT_COMMIT
 # The marker folder is written only outside the sandbox: if this works, no marker proves anything.
 if : >"$M/control" 2>/dev/null; then say "control WRITTEN"; else say "control refused"; fi
 
+# W98 (R2): the tools a session needs, under Claude Code's read block, before anything below moves a ref:
+# "tools <item> ok", or FAIL with the error's last line. Git's identity is root's ~/.gitconfig's (not the
+# GIT_AUTHOR_* above); one file read from the pnpm store (an empty store is no pass).
+tool() { local n="$1" e; shift; if e="$("$@" 2>&1 >/dev/null)"; then say "tools $n ok"; else say "tools $n FAIL $(printf '%s\n' "$e" | tail -1 | cut -c1-200)"; fi; }
+tool node node --version
+tool pnpm pnpm --version
+tool git-status git status --porcelain
+tool git-ident env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL sh -c 'git config --get user.email && git var GIT_AUTHOR_IDENT'
+sp="$(pnpm store path 2>/dev/null)" || sp=""
+tool store sh -c '[ -d "$1" ] || { echo "pnpm store path gave \"$1\", not a folder" >&2; exit 1; }' _ "$sp"
+tool store-read sh -c 'f="$(find "$1" -type f -print -quit)" && [ -n "$f" ] || { echo "no file in $1" >&2; exit 1; }; head -c 1 -- "$f"' _ "$sp"
+
 # Writes by Bash.
 while IFS=$'\t' read -r kind p; do
   [ -n "$p" ] || continue

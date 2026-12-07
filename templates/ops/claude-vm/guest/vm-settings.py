@@ -21,6 +21,7 @@ missing) and adds the phone keys; an added key may not change a managed value.
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -57,15 +58,49 @@ def die(msg):
     sys.exit(1)
 
 
+# W98 (plan section 4): files a session can replace are opened O_NOFOLLOW|O_NONBLOCK and checked on the open
+# file (a FIFO or socket would block the read for good, a huge file fill memory), and root's git runs under a
+# timeout (a FIFO or lock in a repo blocks git). Either is a FAIL: no settings, so no unit starts on stale ones.
+CAP = 16 << 20
+GT = int(os.environ.get("GT") or 300)
+
+
+def read_plain(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            die(f"{path} is not a plain file (a FIFO or socket planted?)")
+        d = f.read(CAP + 1)
+    if len(d) > CAP:
+        die(f"{path} is over 16 MiB")
+    return d
+
+
 def load(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(read_plain(path).decode("utf-8"))
     except (OSError, ValueError) as e:
         die(f"cannot read {path}: {e}")
     if not isinstance(data, dict):
         die(f"{path} is not a JSON object")
     return data
+
+
+def read_block(data, path):
+    """W98 (plan section 3): Claude Code's Read, Grep and Glob run outside the sandbox, so its block on reads
+    outside the working folders (permissions.blockReadsOutsideWorkingDirectories, settings reference fetched
+    2026-12-07) is what keeps them off /proc and the token. Both files must set it true. Refused anywhere in a
+    file: allowManagedReadPathsOnly (its Bash prompts) and additionalDirectories (Claude Code loads skills
+    from added folders, and a sandbox-writable one would let a session plant a skill every later session loads)."""
+    if (data.get("permissions") or {}).get("blockReadsOutsideWorkingDirectories") is not True:
+        die(f"{path} does not set permissions.blockReadsOutsideWorkingDirectories to true")
+
+    def walk(o, where):
+        for k, v in (o.items() if isinstance(o, dict) else enumerate(o) if isinstance(o, list) else ()):
+            if k in ("allowManagedReadPathsOnly", "additionalDirectories"):
+                die(f"{path} sets {where}{k}: refused (W98)")
+            walk(v, f"{where}{k}.")
+    walk(data, "")
 
 
 def repos(conf):
@@ -95,16 +130,21 @@ GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM
            "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
 
 
+def git(repo, args):
+    try:
+        return subprocess.run(GIT + ["--git-dir", os.path.join(repo, ".git")] + args, env=GIT_ENV, capture_output=True, timeout=GT)
+    except subprocess.TimeoutExpired:
+        die(f"git timed out after {GT} s in {repo} (a FIFO or lock planted?)")
+
+
 def main_file(repo, name):
     """The bytes of <name> on the repo's main branch, or None when main has no such file (fix 1a item 3)."""
-    g = ["--git-dir", os.path.join(repo, ".git")]
     spec = f"refs/heads/main:{name}"
-    if subprocess.run(GIT + g + ["cat-file", "-e", spec], env=GIT_ENV, capture_output=True).returncode != 0:
-        if subprocess.run(GIT + g + ["rev-parse", "--verify", "--quiet", "refs/heads/main"], env=GIT_ENV,
-                          capture_output=True).returncode != 0:
+    if git(repo, ["cat-file", "-e", spec]).returncode != 0:
+        if git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
             die(f"{repo} has no main branch")
         return None
-    r = subprocess.run(GIT + g + ["cat-file", "blob", spec], env=GIT_ENV, capture_output=True)
+    r = git(repo, ["cat-file", "blob", spec])
     if r.returncode != 0:
         die(f"cannot read {name} on main in {repo}: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout
@@ -119,7 +159,7 @@ def same_as_main(repo):
         want = main_file(repo, name)
         if os.path.islink(p):
             die(f"{p} is a link")
-        have = open(p, "rb").read() if os.path.exists(p) else None
+        have = read_plain(p) if os.path.lexists(p) else None
         if have != want:
             die(f"{p} differs from main's: commit it or put main's back (git -C {repo} checkout main -- {name})")
 
@@ -129,6 +169,8 @@ def main(argv):
         die("usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github]")
     base, phone_add, home, conf, out_m, out_p = argv[1:7]
     managed, add = load(base), load(phone_add)
+    read_block(managed, base)
+    read_block(add, phone_add)
     domains = managed.setdefault("sandbox", {}).setdefault("network", {}).setdefault("allowedDomains", [])
     if any(d in domains for d in GITHUB):
         die(f"{base} lists {' or '.join(GITHUB)}: only --allow-github (SANDBOX_ALLOW_GITHUB=yes) adds them")

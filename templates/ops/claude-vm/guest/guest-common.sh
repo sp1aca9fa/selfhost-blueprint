@@ -31,7 +31,52 @@ asc() { "${AS[@]}" /bin/sh -c '"$@"; s=$?; sleep 1; exit $s' _ "$@"; }
 # 1b item 25), /usr/bin/git before. A path only root can write: no session can plant it.
 realgit() { GITREAL=/usr/bin/git; [ ! -x /usr/bin/git.distrib ] || GITREAL=/usr/bin/git.distrib; }
 realgit
-gitc() { asc "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
+# gitc <repo folder|-> <git args...> (W98, plan section 4): a FIFO (or a lock) a session plants in a repo would
+# block root's git for good, so git runs under `timeout -k 5 ${GT:-300}` (clones and submodule update pass
+# GT=1800). On a timeout one line names the repo and the repo is marked for this run (a file in GTM, shared
+# with subshells): every later gitc there returns 124 at once, so a planted file costs one timeout per repo per
+# run (R8). "-": no repo to mark. 137: killed after the grace -k gives, a timeout too.
+GTM="$(mktemp -d)" || fail "cannot make a temp folder"
+trap 'rm -rf -- "$GTM"' EXIT
+exec {GTERR}>&2
+gitc() {
+  local k="${1%/}" s=0; k="${k%/.git}"; shift
+  [ "$k" = - ] || ! grep -qxF -- "$k" "$GTM/timed-out" 2>/dev/null || return 124
+  asc /usr/bin/timeout -k 5 "${GT:-300}" "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" || s=$?
+  [ "$s" = 124 ] || [ "$s" = 137 ] || return "$s"
+  [ "$k" = - ] || printf '%s\n' "$k" >>"$GTM/timed-out"
+  echo "$NAME: git timed out after ${GT:-300} s in ${k#"$R"} (a FIFO or lock planted?)" >&"$GTERR"
+  return 124
+}
+# rdf <path> [max bytes] (W98): root's read of a file a session can write. The last part is opened
+# O_NOFOLLOW|O_NONBLOCK|O_NOCTTY and checked on the open file (a swap after a check cannot win): a link or a
+# missing file exits 1, anything but a plain file (a FIFO, a socket) 3, a file over the cap (16 MiB by
+# default) 4, each with its line on stderr; nothing is cut short or waited on.
+rdf() {
+  python3 -I -c '
+import os, stat, sys
+p, cap = sys.argv[1], int(sys.argv[2])
+try:
+    f = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+except OSError as e:
+    sys.exit(f"{p}: {e.strerror}")
+if not stat.S_ISREG(os.fstat(f).st_mode):
+    print(f"{p} is not a plain file (a FIFO or socket planted?)", file=sys.stderr)
+    sys.exit(3)
+d = b""
+while len(d) <= cap:
+    b = os.read(f, 1 << 20)
+    if not b:
+        break
+    d += b
+if len(d) > cap:
+    print(f"{p} is over {cap // 1048576} MiB", file=sys.stderr)
+    sys.exit(4)
+sys.stdout.buffer.write(d)
+' "$1" "${2:-16777216}"
+}
+# plain <path>: a plain file, not a link (what root may read with rdf or write in); else the reason.
+plain() { [ -f "$1" ] && [ ! -L "$1" ] || { echo "$1 is not a plain file (a FIFO or socket planted?)"; return 1; }; }
 # put <file> <dest> <mode>: root's copy, installed when missing, different or of another mode.
 put() {
   cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = "$3" ] && return 0
@@ -100,16 +145,17 @@ read_repos() {
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).
 # main_has <repo dir> <file>: main holds that file.
-main_has() { gitc --git-dir="$1/.git" --no-replace-objects cat-file -e "refs/heads/main:$2" 2>/dev/null; }
+main_has() { gitc "$1" --git-dir="$1/.git" --no-replace-objects cat-file -e "refs/heads/main:$2" 2>/dev/null; }
 # main_modules <repo dir> <git config args...>: git config on main's .gitmodules.
-main_modules() { local d="$1"; shift; gitc --git-dir="$d/.git" --no-replace-objects config --blob refs/heads/main:.gitmodules "$@"; }
+main_modules() { local d="$1"; shift; gitc "$d" --git-dir="$d/.git" --no-replace-objects config --blob refs/heads/main:.gitmodules "$@"; }
 # same_as_main <repo dir>: its working .gitmodules and .gitignore are main's (both absent counts), or it fails.
 same_as_main() {
   local x
   for x in .gitmodules .gitignore; do
+    { [ ! -e "$1/$x" ] && [ ! -L "$1/$x" ]; } || [ -d "$1/$x" ] || plain "$1/$x" >/dev/null || fail "$(plain "$1/$x")"
     if main_has "$1" "$x"; then
-      [ -f "$1/$x" ] && [ ! -L "$1/$x" ] &&
-        cmp -s <(gitc --git-dir="$1/.git" --no-replace-objects cat-file blob "refs/heads/main:$x") "$1/$x"
+      plain "$1/$x" >/dev/null &&
+        cmp -s <(gitc "$1" --git-dir="$1/.git" --no-replace-objects cat-file blob "refs/heads/main:$x") <(rdf "$1/$x")
     else
       [ ! -e "$1/$x" ] && [ ! -L "$1/$x" ]
     fi || fail "$1/$x differs from main's: commit it or put main's back (git -C $1 checkout main -- $x)"
@@ -138,26 +184,32 @@ ensure_gitdir() {
   # session can plant one (a dangling refs/heads/main pointing at /etc/nologin). The writes run as claude too.
   l="$(find "$g" -maxdepth 4 -type l -print -quit)"
   [ -z "$l" ] || fail "$g holds a link ($l): someone planted it (remove that clone and run setup again)"
-  if [ ! -f "$g/commondir" ]; then CHANGED=1; asc /bin/sh -c 'printf ".\n" >"$1"' _ "$g/commondir"; fi
-  [ "$(cat "$g/commondir")" = "." ] || fail "$g/commondir names '$(head -c 200 "$g/commondir")', not the folder itself: someone planted it (remove that clone and run setup again)"
+  # W98: "missing" is neither there nor a link; a FIFO or socket there FAILs before any write or read (both block).
+  for h in commondir packed-refs refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
+    [ ! -e "$g/$h" ] || [ -d "$g/$h" ] || plain "$g/$h" >/dev/null || fail "$(plain "$g/$h"): remove that clone and run setup again"
+  done
+  if [ ! -e "$g/commondir" ]; then CHANGED=1; asc /bin/sh -c 'printf ".\n" >"$1"' _ "$g/commondir"; fi
+  h="$(rdf "$g/commondir" 2>&1)" || fail "$h"
+  [ "$h" = "." ] || fail "$g/commondir names '${h:0:200}', not the folder itself: someone planted it (remove that clone and run setup again)"
   [ -e "$g/packed-refs" ] || { CHANGED=1; asc /bin/sh -c ': >"$1"' _ "$g/packed-refs"; }
   [ -d "$g/hooks" ] || { CHANGED=1; asc /bin/mkdir "$g/hooks"; }
-  if [ "$2" = 1 ] && [ ! -f "$g/refs/heads/main" ]; then
-    h="$(gitc --git-dir="$g" rev-parse --verify --quiet refs/heads/main)" || fail "$g has no main branch"
+  if [ "$2" = 1 ] && [ ! -e "$g/refs/heads/main" ]; then
+    h="$(gitc "$g" --git-dir="$g" rev-parse --verify --quiet refs/heads/main)" || fail "$g has no main branch"
     CHANGED=1
     asc /bin/mkdir -p "$g/refs/heads"
     asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/heads/main" "$h"
   fi
   if [ "$2" = 1 ]; then
     [ -d "$g/refs/remotes/origin" ] || { CHANGED=1; asc /bin/mkdir -p "$g/refs/remotes/origin"; }
-    if [ ! -f "$g/refs/remotes/origin/main" ]; then
-      h="$(gitc --git-dir="$g" rev-parse --verify --quiet refs/remotes/origin/main)" || fail "$g has no origin/main (run claude-vm sync)"
+    if [ ! -e "$g/refs/remotes/origin/main" ]; then
+      h="$(gitc "$g" --git-dir="$g" rev-parse --verify --quiet refs/remotes/origin/main)" || fail "$g has no origin/main (run claude-vm sync)"
       CHANGED=1
       asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/remotes/origin/main" "$h"
     fi
     [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; asc /bin/sh -c 'printf "ref: refs/remotes/origin/main\n" >"$1"' _ "$g/refs/remotes/origin/HEAD"; }
-    [ "$(cat "$g/refs/remotes/origin/HEAD")" = "ref: refs/remotes/origin/main" ] ||
-      fail "$g/refs/remotes/origin/HEAD names '$(head -c 200 "$g/refs/remotes/origin/HEAD")', not origin/main: someone planted it (remove that clone and run setup again)"
+    h="$(rdf "$g/refs/remotes/origin/HEAD" 2>&1)" || fail "$h"
+    [ "$h" = "ref: refs/remotes/origin/main" ] ||
+      fail "$g/refs/remotes/origin/HEAD names '${h:0:200}', not origin/main: someone planted it (remove that clone and run setup again)"
   fi
   for h in commondir packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
     [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
@@ -173,10 +225,12 @@ ensure_tree() {
   for x in hooks agents commands skills; do
     [ -e "$1/.claude/$x" ] || [ -L "$1/.claude/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$1/.claude/$x"; }
   done
+  # W98: a FIFO or socket at info/exclude FAILs before the read or the append (both would block)
+  [ ! -e "$1/.git/info/exclude" ] || plain "$1/.git/info/exclude" >/dev/null || fail "$(plain "$1/.git/info/exclude")"
   for x in .claude/settings.json .claude/settings.local.json .mcp.json; do
     [ -e "$1/$x" ] || [ -L "$1/$x" ] || { CHANGED=1; asc /bin/sh -c 'printf "{}\n" >"$1"' _ "$1/$x"; }
     # kept out of git status, so `git status` in the checkout stays clean (info/exclude hides no tracked file)
-    grep -qxF "/$x" "$1/.git/info/exclude" 2>/dev/null ||
+    grep -qxF "/$x" <(rdf "$1/.git/info/exclude" 2>/dev/null) ||
       { CHANGED=1; asc /bin/mkdir -p "$1/.git/info"; asc /bin/sh -c 'printf "%s\n" "$2" >>"$1"' _ "$1/.git/info/exclude" "/$x"; }
   done
 }
