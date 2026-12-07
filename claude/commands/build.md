@@ -380,6 +380,14 @@ Then:
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
      with `run_in_background`, ends its turn and wakes on the exit notice. Never poll a log: each
      poll re-reads the whole context.
+   - Finished agents are stopped (W105): when an agent's final report is back (its part is over: no
+     resume or re-check is planned for it), the main session stops it with TaskStop as part of
+     handling that report, so a hung shell cannot wake it later in a worktree the task has moved past.
+     Before stopping: the report is filed (hand-off updated, findings triaged, follow-ups recorded);
+     `git status` in its worktree is clean or each file is committed or named in the hand-off; any
+     question for it is asked first. Only agents this session started. Never poll or list agents to
+     find finished ones: stopping happens only on a report received. The task's report names each
+     stopped shell and what it ran; a test or check whose result is still needed is rerun.
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
