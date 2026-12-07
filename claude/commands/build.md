@@ -365,7 +365,8 @@ Then:
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
-5. Gates: CHECKS; on failure a small fix by the main session, otherwise back to a builder (step 4),
+5. Gates: CHECKS (its output to `checks.txt` in the run folder; the session reads only its `tail`
+   and `grep '^not ok'`); on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
    names one; with an acceptance file, its E2E command (the crawler gate is one of its specs), run
    only once `cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to

@@ -7,7 +7,7 @@
 //
 // Rules:
 // - Counts only. No file path, command or message text is printed; an agent's description gives
-//   only its task slug, and only when it starts `<slug>: `.
+//   only its task slug, when it starts `<slug>: `, or else a leading item id (`W50 ...`).
 // - Tokens are weighted by their rough price against plain input (WEIGHTS), with no difference
 //   between models, so this shows the shape of the spend and is not a bill.
 // - A transcript holds one message over several lines. Each usage field is the largest seen for
@@ -158,7 +158,16 @@ const addTotals = (into, from) => {
   }
 };
 
-const slugOf = (description) => /^([a-z0-9][a-z0-9-]*): /.exec(description ?? '')?.[1] ?? null;
+// A description that skips the `<slug>: ` prefix but starts with an item id ("W50 stage 1",
+// "g52 fix round 2: ...") counts under that id, lower case, marked `(id)`: sessions mostly wrote
+// these (W103), and the id names the task without printing any other text.
+const slugOf = (description) => {
+  const d = description ?? '';
+  const slug = /^([a-z0-9][a-z0-9-]*): /.exec(d)?.[1];
+  if (slug) return slug;
+  const id = /^([A-Za-z]{1,2}-?[0-9]+)(?=[\s:,]|$)/.exec(d)?.[1];
+  return id ? `${id.toLowerCase()} (id)` : null;
+};
 
 const readJson = (path) => {
   try {

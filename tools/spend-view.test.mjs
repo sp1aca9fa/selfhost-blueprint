@@ -156,6 +156,16 @@ describe('a project', () => {
     assert.equal(spend.tasks.get('(no slug)').runs, 1);
   });
 
+  it('counts a description that starts with an item id under that id (W103)', () => {
+    const f = files();
+    f['s1/subagents/agent-b.meta.json'] = JSON.stringify({ agentType: 'code-reviewer', description: 'W50 fix round 1 secret' });
+    f['s1/subagents/agent-c.jsonl'] = line('d', 0, usage(0, 0, 10, 0));
+    f['s1/subagents/agent-c.meta.json'] = JSON.stringify({ agentType: 'triage', description: 'Weekly W50 review' });
+    const spend = buildSpend({ dir: project(f) });
+    assert.equal(spend.tasks.get('w50 (id)').runs, 1);
+    assert.equal(spend.tasks.get('(no slug)').runs, 1);
+  });
+
   it('prints no description text beyond a slug, and no command or path', () => {
     const dir = project({
       ...files(),
