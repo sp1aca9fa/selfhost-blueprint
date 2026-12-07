@@ -85,8 +85,9 @@ for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$REPO_ARG" ] || d="$(repo_dir "$i
 [ -n "$d" ] || fail "'$REPO_ARG' is not in repos.conf"
 [ -d "$d/.git" ] || fail "$REPO_ARG is not cloned in the VM"
 B="verify-$N8"
-G=(gitc -C "$d" -c user.name="claude-vm verify" -c user.email=verify@claude-vm.invalid)
-has() { "${G[@]}" rev-parse -q --verify "refs/heads/$1" >/dev/null 2>&1; }
+G=(gitc "$d" -C "$d" -c user.name="claude-vm verify" -c user.email=verify@claude-vm.invalid)
+# has <branch>: a git timeout is no answer (W98 fix 1 item 3): FAIL, never "absent".
+has() { local s=0; "${G[@]}" rev-parse -q --verify "refs/heads/$1" >/dev/null 2>&1 || s=$?; [ "$s" != 124 ] || fail "git timed out in $REPO_ARG: verify branches may be left"; return "$s"; }
 
 if [ "$OP" = push-clean ]; then
   big=""
@@ -103,6 +104,7 @@ if [ "$OP" = push-clean ]; then
     ! grep -q "^$big" <<<"$reach" || fail "the big file's object $big is still reachable from a ref: kept"
     rm -f "$d/.git/objects/${big:0:2}/${big:2}"
   fi
+  gt_ok
   echo "$NAME: OK: $n verify branches removed from $REPO_ARG"
   exit 0
 fi
@@ -138,4 +140,5 @@ cbig="$(commit "$tbig" "verify $N8: $MB MB" -p "$cok")"
 for x in base:$c0 ok:$cok rewrite:$crw trust:$ctr big:$cbig; do
   "${G[@]}" update-ref "refs/heads/$B-${x%%:*}" "${x#*:}" "" || fail "cannot make $B-${x%%:*}"
 done
+gt_ok
 echo "$NAME: OK: 5 branches $B-* in $REPO_ARG (big: $MB MB)"

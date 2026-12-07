@@ -262,8 +262,16 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   dependency files) or a branch over `PUSH_MAX_MB` is refused: merge those at the PC. A daily
   bundle of every branch (`claude-vm-bundle`, 02:30) keeps work not pushed yet; a branch over twice
   `PUSH_MAX_MB` is skipped, named and alerted (push it or delete it in the VM), and the newest older
-  bundle that still holds it is kept past 30 days. Old bundles are removed for every repo that
-  bundled, even when another failed.
+  bundle that still holds it is kept past 30 days (a look-up for those that runs out of time FAILs
+  the run and removes no old bundle). Each branch's size is asked before any transfer,
+  and a branch is fetched without what the branches already taken hold; a repo stops at 20 transfers
+  still over the limit, at its time budget (20 min, or its share of 110 min; the box's own check of
+  what came is cut there too) or at a branch that does not check, named in a FAIL, with what it took
+  still bundled and its older bundles kept. A bundle checks only when every object its branches reach
+  is in it; a branch name the box does not take (such as `feat+x`) is left out and named in a FAIL.
+  One run at a time: a second one while it runs exits with one line and touches nothing. A second run
+  the same day keeps the earlier bundle beside the new one when the new one lacks any of its heads.
+  Old bundles are removed for every repo that bundled, even when another failed.
 - **The check queue.** In the VM, sessions run tests, typecheck and builds through `qrun`, which
   lets `QRUN_SLOTS` run at once. `claude-vm loadtest` (about 20 min, as yourself) runs 1, 2, 4 and
   8 copies of Saku's tests and Tora's typecheck while timing Tora's page on the box, and prints a
@@ -323,8 +331,10 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   of G52, the owner's decision G55, answers these): root in the VM is not contained (it can change
   what the stream reports, so the guard catches it only until it does); the allowed services
   (GitHub, npm, Anthropic) are general exits, so data can leave through them by an account other
-  than yours; in token mode the token sits in the sessions' environment, readable by a process that
-  escaped the sandbox, with no file read for the guard to see.
+  than yours; in token mode the token sits in the sessions' environment, readable only by a process
+  that escaped the sandbox (Claude Code's read block, pinned in the managed settings, and a `/proc`
+  read deny keep the sessions' own tools from it; `claude-vm verify` checks both), with no file read
+  for the guard to see.
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped

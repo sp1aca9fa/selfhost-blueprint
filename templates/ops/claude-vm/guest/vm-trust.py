@@ -13,6 +13,7 @@ its mode and owner. The write is a rename of a complete file in the same folder.
 import json
 import os
 import re
+import stat
 import sys
 
 DIR = re.compile(r"^/home/claude/code/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -36,10 +37,21 @@ def main(argv):
         die(f"{path} is a link")
     data, st = {}, None
     if os.path.exists(path):
-        st = os.stat(path)
+        # W98: opened without following a link or waiting on a FIFO, and checked on the open file
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError as e:
+            die(f"cannot open {path}: {e.strerror}")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            die(f"{path} is not a plain file (a FIFO or socket planted?)")
+        try:
+            with os.fdopen(fd, "rb") as f:
+                raw = f.read((16 << 20) + 1)
+            if len(raw) > 16 << 20:
+                die(f"{path} is over 16 MiB: nothing written")
+            data = json.loads(raw.decode("utf-8"))
         except ValueError as e:
             die(f"{path} is not JSON ({e}): nothing written")
         if not isinstance(data, dict):

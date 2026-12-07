@@ -44,7 +44,7 @@ cleanup() {
   [ -z "$SP" ] || kill "$SP" 2>/dev/null || true
   systemctl stop 'claude-vm-loadtest-*' >/dev/null 2>&1 || true
   [ -L "$LT" ] || asc /usr/bin/rm -rf "$LT" || echo "$NAME: could not remove $LT"
-  rm -rf "$T"
+  rm -rf "$T" "$GTM"
 }
 trap cleanup EXIT
 [ -L "$LT" ] || asc /usr/bin/rm -rf "$LT"
@@ -55,9 +55,9 @@ asc /usr/bin/mkdir -p "$LT/home" "$LT/store"
 # the transfer recomputes each object's name from its content.
 for k in 0 1; do
   nm=(saku tora)
-  tip="$(gitc -C "${SRCD[$k]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}')" || fail "${nm[$k]}: no origin/main in the VM (claude-vm sync)"
+  tip="$(gitc "${SRCD[$k]}" -C "${SRCD[$k]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}')" || fail "${nm[$k]}: no origin/main in the VM (claude-vm sync)"
   for ((c = 1; c <= MAXN; c++)); do
-    gitc clone -q --no-local --no-checkout "${SRCD[$k]}" "$LT/${nm[$k]}-$c" && gitc -C "$LT/${nm[$k]}-$c" checkout -q --detach "$tip" ||
+    GT=1800 gitc "${SRCD[$k]}" clone -q --no-local --no-checkout "${SRCD[$k]}" "$LT/${nm[$k]}-$c" && gitc "$LT/${nm[$k]}-$c" -C "$LT/${nm[$k]}-$c" checkout -q --detach "$tip" ||
       fail "cannot make the copy ${nm[$k]}-$c"
   done
 done

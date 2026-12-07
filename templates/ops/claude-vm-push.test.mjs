@@ -124,7 +124,19 @@ host="$1"; shift; cmd="$*"
 case "$host" in
   vmfetch@${VMIP})
     if [ -f "${f('size')}" ] && [[ "$cmd" == size\\ * ]]; then cat "${f('size')}"; exit 0; fi
-    exec env -i "PATH=$PATH" GUEST_ROOT="${GROOT}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${SERVE}" ;;
+    # W98 fix 1: exit124 '<regex>': the VM's git timed out on that command (item 9); bigheads: a list of
+    # branches over 1 MiB (item 13; cut short by the box's head, it exits 141 as ssh would); linger: a process left behind, holding what this ssh was handed (item 11)
+    if [ -f "${f('exit124')}" ]; then read -r re <"${f('exit124')}"; [[ ! "$cmd" =~ $re ]] || exit 124; fi
+    if [ -f "${f('bigheads')}" ] && [[ "$cmd" == heads\\ * ]]; then yes "$(printf '0%.0s' {1..40}) $(printf 'b%.0s' {1..150})" | head -c 2000000; exit "\${PIPESTATUS[1]}"; fi
+    [ ! -f "${f('linger')}" ] || { sleep 8 </dev/null >/dev/null 2>&1 & }
+    if [ -f "${f('slow')}" ]; then read -r re t <"${f('slow')}"; [[ ! "$cmd" =~ $re ]] || sleep "$t"; fi
+    # W98: the bytes each answer moved, one line '<command>|<bytes>' in moved.log
+    env -i "PATH=$PATH" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${SERVE}" | { n="$(set -o pipefail; tee /dev/fd/3 | wc -c)" || n="$n cut"; echo "$cmd|\${n% cut}" >>"${f('moved.log')}"; [ "$n" = "\${n% cut}" ]; } 3>&1
+    s=("\${PIPESTATUS[@]}")
+    [ ! -f "${f('after-heads')}" ] || [[ "$cmd" != heads\\ * ]] || bash "${f('after-heads')}"
+    # a cut write (ulimit -f) fails the call, as the real ssh would
+    [ "\${s[0]}" = 0 ] || exit "\${s[0]}"
+    exit "\${s[1]}" ;;
   git@github.com)
     [[ "$cmd" =~ ^git-(upload|receive)-pack\\ \\'([a-z0-9/.-]+)\\'$ ]] || { echo "fake github: refused $cmd" >&2; exit 1; }
     echo "github \${BASH_REMATCH[1]}-pack \${BASH_REMATCH[2]}" >>"${f('ssh.log')}"
@@ -134,7 +146,7 @@ esac`);
   exe(join(BIN, 'id'), `u="$(cat "${f('uid')}" 2>/dev/null || echo 1000)"
 case "$1" in -u) echo "$u" ;; -un) if [ "$u" = 0 ]; then echo root; else echo owner; fi ;; *) echo "uid=$u" ;; esac`);
   exe(join(BIN, 'getent'), '[ "$1 $2" = "passwd owner" ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"');
-  exe(join(BIN, 'df'), `[ ! -f "${f('df-fail')}" ] || exit 1\nexec ${which('df')} "$@"`);
+  exe(join(BIN, 'df'), `[ ! -f "${f('df-fail')}" ] || exit 1\n[ ! -f "${f('df-slow')}" ] || { rm -f "${f('df-slow')}"; sleep 3; }\nexec ${which('df')} "$@"`);
   // the real pgrep would see other test files' processes
   exe(join(BIN, 'pgrep'), 'exit 1');
 
@@ -427,13 +439,13 @@ test('box-push refuses before fetching: low or unknown free space, bad names, an
   assert.ok(!pushed());
 });
 
-test('vm-git-serve: only upload-pack, size and bundle, on a listed and cloned repo; anything else refused with nothing on stdout', () => {
+test('vm-git-serve: only upload-pack, size, bundle and heads, on a listed and cloned repo; anything else refused with nothing on stdout', () => {
   plant();
   fs.rmSync(vmdir('tool'), { recursive: true });
   // the client's flush packet: it wants nothing, so upload-pack ends after its list of refs
   const serve = (cmd) => {
     const p = spawnSync('bash', [join(LIBVM, 'guest/vm-git-serve.sh')], { encoding: 'utf8', input: '0000',
-      env: { PATH: process.env.PATH, GUEST_ROOT: GROOT, SSH_ORIGINAL_COMMAND: cmd }, timeout: 60000 });
+      env: { PATH: process.env.PATH, TMPDIR: join(T, 'tmp'), GUEST_ROOT: GROOT, SSH_ORIGINAL_COMMAND: cmd }, timeout: 60000 });
     return { code: p.status, out: p.stdout, err: p.stderr };
   };
   const c2 = g(vmdir('app'), 'rev-parse', 'main');
@@ -450,19 +462,32 @@ test('vm-git-serve: only upload-pack, size and bundle, on a listed and cloned re
   const bu = serve('bundle app');
   assert.equal(bu.code, 0, bu.err);
   assert.match(bu.out, /^# v[23] git bundle\n/);
-  // fix 1b item 19: the branch names, and one branch's bundle
-  assert.deepEqual(serve('branches app').out.split('\n').filter(Boolean).sort(), ['fix', 'main']);
+  // fix 1b item 19, W98: '<sha> <branch>' per branch, one branch's bundle, without what given commits reach
+  const fx = g(vmdir('app'), 'rev-parse', 'fix');
+  assert.deepEqual(serve('heads app').out.split('\n').filter(Boolean).sort(), [`${c2} main`, `${fx} fix`].sort());
   const b1 = serve('bundle app fix');
   assert.equal(b1.code, 0, b1.err);
   assert.match(b1.out, /^# v[23] git bundle\n(-[^\n]*\n)*[0-9a-f]{40} refs\/heads\/fix\n\n/);
+  const b2 = serve(`bundle app fix ${'e'.repeat(40)} ${c2}`);
+  assert.equal(b2.code, 0, b2.err);
+  assert.match(b2.out, new RegExp(`^# v[23] git bundle\n(@[^\n]*\n)*-${c2}[^\n]*\n${fx} refs/heads/fix\n\n`));
+  assert.ok(b2.out.length < b1.out.length);
+  // with no base, the size is all the branch reaches; a branch that is not there is exit 4
+  assert.ok(+serve('size app fix').out > +sz.out);
+  for (const cmd of ['size app nope', `size app nope ${c2}`, 'bundle app nope', `bundle app nope ${c2}`]) {
+    const a = serve(cmd);
+    assert.equal(a.code, 4, `${cmd}: ${a.err}`);
+    assert.equal(a.out, '');
+    assert.match(a.err, /no such branch 'nope' in the VM's app/);
+  }
   for (const [cmd, re] of [
     [`git-receive-pack 'app'`, /refused: 'git-receive-pack 'app''/], [`git-upload-archive 'app'`, /refused/], [`git-upload-pack 'other'`, /refused: 'other' is not in repos\.conf/],
     [`git-upload-pack '../app'`, /refused/], [`git-upload-pack 'app'; touch ${T}/pwned`, /refused/], ['git-upload-pack app', /refused/],
     [`git-upload-pack 'app'\nid`, /refused: 'git-upload-pack 'app'\?id'/], ['bundle app --all', /refused/], ['bundle tool', /tool is not cloned in the VM/],
     ['sh', /refused/], ['', /refused: ''/], [`size app ../x ${c2}`, /refused/], [`size app a..b ${c2}`, /'a\.\.b' is not a branch name/],
-    [`size app nope ${c2}`, /no branch 'nope' in the VM's app/], [`size app fix ${c2} --all`, /refused/],
-    ['bundle app nope', /no branch 'nope' in the VM's app/], ['bundle app a..b', /'a\.\.b' is not a branch name/], ['bundle app --all', /refused/],
-    ['branches app x', /refused/], ['branches other', /'other' is not in repos\.conf/],
+    [`size app fix ${c2} --all`, /refused/], [`size app fix${` ${c2}`.repeat(65)}`, /refused/], [`bundle app fix ${c2} --all`, /refused/],
+    ['bundle app a..b', /'a\.\.b' is not a branch name/], ['bundle app --all', /refused/], ['branches app', /refused/],
+    ['heads app x', /refused/], ['heads other', /'other' is not in repos\.conf/],
   ]) {
     const a = serve(cmd);
     assert.equal(a.code, 1, `${cmd}: ${a.err}`);
@@ -473,6 +498,9 @@ test('vm-git-serve: only upload-pack, size and bundle, on a listed and cloned re
 });
 
 const day = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+// An older app.bundle that reads, holding only the VM's main: where a run skips a branch, a placeholder text
+// file would be an unread bundle, kept and a FAIL (W98 fix 3 item 2).
+const oldMain = (p) => { fs.mkdirSync(dirname(p), { recursive: true }); g(vmdir('app'), 'bundle', 'create', '-q', p, 'main'); };
 function bundle() {
   const p = spawnSync('bash', [join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
   return { code: p.status, out: p.stderr + p.stdout };
@@ -487,7 +515,7 @@ test('claude-vm-bundle: every branch of each repo bundled and checked; folders o
   assert.equal(a.code, 0, a.out);
   const out = join(D, day(0));
   assert.match(tail(a.out), new RegExp(`^claude-vm-bundle: OK: 2 repos bundled in ${out} \\(\\S+\\); 2 old day\\(s\\) removed, 30 days kept$`));
-  assert.deepEqual(fs.readdirSync(D).sort(), [day(29), day(0), 'last-run', 'notes'].sort());
+  assert.deepEqual(fs.readdirSync(D).sort(), ['.lock', day(29), day(0), 'last-run', 'notes'].sort());
   assert.equal(fs.statSync(out).mode & 0o777, 0o700);
   const heads = g(T, 'bundle', 'list-heads', join(out, 'app.bundle'));
   assert.match(heads, new RegExp(`^${g(vmdir('app'), 'rev-parse', 'fix')} refs/heads/fix$`, 'm'));
@@ -536,7 +564,7 @@ test('claude-vm-bundle: a branch over the limit is skipped and listed, the other
   g(app, 'checkout', '-q', 'main');
   plant();
   const D = r('var/lib/selfhost-box/claude-vm-bundles');
-  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  for (const d of [day(45), day(31)]) oldMain(join(D, d, 'app.bundle'));
   w(join(D, day(45), 'tool.bundle'), 'old');
   const a = bundle();
   assert.equal(a.code, 0, a.out);
@@ -551,10 +579,10 @@ test('claude-vm-bundle: a branch over the limit is skipped and listed, the other
   assert.ok(fs.statSync(join(out, 'app.bundle')).size < 2 << 20);
   g(T, 'init', '-q', '--bare', join(T, 'chk'));
   g(join(T, 'chk'), 'bundle', 'verify', '-q', join(out, 'app.bundle'));
-  assert.deepEqual(fs.readdirSync(D).sort(), [day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(D).sort(), ['.lock', day(0), 'last-run'].sort());
   assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
   // tool gone: the run FAILs; app's old bundles still go by date, tool's stay
-  for (const d of [day(45), day(31)]) w(join(D, d, 'app.bundle'), 'old');
+  for (const d of [day(45), day(31)]) oldMain(join(D, d, 'app.bundle'));
   w(join(D, day(45), 'tool.bundle'), 'old');
   fs.rmSync(vmdir('tool'), { recursive: true });
   const b = bundle();
@@ -584,7 +612,7 @@ test('claude-vm-bundle: a skipped branch keeps the newest older bundle that hold
   const a = bundle();
   assert.equal(a.code, 0, a.out);
   assert.match(tail(a.out), new RegExp(`; 1 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): app big \\(kept: ${day(40)}/app\\.bundle\\); 2 old day\\(s\\) removed, 30 days kept$`));
-  assert.deepEqual(fs.readdirSync(D).sort(), [day(40), day(0), 'last-run'].sort());
+  assert.deepEqual(fs.readdirSync(D).sort(), ['.lock', day(40), day(0), 'last-run'].sort());
   assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
   assert.match(g(T, 'bundle', 'list-heads', join(D, day(40), 'app.bundle')), /refs\/heads\/big$/m);
   // a FAIL (tool gone): the kept file still stays; another repo's old file is never touched
@@ -597,6 +625,395 @@ test('claude-vm-bundle: a skipped branch keeps the newest older bundle that hold
   assert.deepEqual(fs.readdirSync(join(D, day(40))), ['app.bundle']);
   assert.deepEqual(fs.readdirSync(join(D, day(45))), ['tool.bundle']);
   assert.equal(pwned(), '');
+});
+
+// --- W98 item 5: sized before fetched, fetched without what is taken, caps; the same-day keep; the lock ---
+const MAX1 = () => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(/^PUSH_MAX_MB=.*$/m, 'PUSH_MAX_MB=1')); };
+// <names> off <from> in the VM's app, each adding big.bin = <blob> (one object when shared)
+function branches(names, blob, from = 'main') {
+  const app = vmdir('app');
+  for (const b of names) { g(app, 'checkout', '-q', '-b', b, from); commit(app, b, { [`${b}.txt`]: `${b}\n`, 'big.bin': blob }); }
+  g(app, 'checkout', '-q', 'main');
+}
+// [command, bytes] per VM answer the fake ssh relayed
+const moved = () => read(f('moved.log')).split('\n').filter(Boolean).map((l) => [l.slice(0, l.lastIndexOf('|')), +l.slice(l.lastIndexOf('|') + 1)]);
+const bundleT = (t) => {
+  const p = spawnSync('bash', [join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: { ...ENV(), CLAUDE_VM_BUNDLE_TEST: t }, timeout: 120000 });
+  return { code: p.status, out: p.stderr + p.stdout };
+};
+const headsOf = (p) => g(T, 'bundle', 'list-heads', p).split('\n').map((l) => l.split(' ')[1]).sort();
+const BD = () => r('var/lib/selfhost-box/claude-vm-bundles');
+
+test('claude-vm-bundle: branches sharing a big blob are fetched once; a branch over the limit by size is never fetched', () => {
+  MAX1();
+  branches(['s1', 's2'], randomBytes(1536 << 10));
+  branches(['big'], randomBytes(3 << 20));
+  plant();
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /: OK: 2 repos bundled .*; 1 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app big \(no older bundle holds it\);/);
+  const one = moved().filter(([c]) => /^bundle app \S+/.test(c));
+  assert.ok(!one.some(([c]) => /^bundle app big/.test(c)), 'big fetched');
+  const sum = one.reduce((t, [, n]) => t + n, 0);
+  assert.ok(sum < 2 << 20, `branch bundles moved ${sum} bytes`);
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main', 'refs/heads/s1', 'refs/heads/s2']);
+  assert.equal(pwned(), '');
+});
+
+test('claude-vm-bundle: 25 branches over the limit by size are skipped with no transfer and not counted to the cap; main and fix bundled', () => {
+  MAX1();
+  const blob = randomBytes((2 << 20) + 4096);
+  branches(Array.from({ length: 25 }, (_, i) => `z${i}`), blob);
+  const a = bundleT('3 600 600');
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /: OK: 2 repos bundled .*; 25 branch\(es\) skipped \(over twice PUSH_MAX_MB\): app z/);
+  assert.ok(!moved().some(([c]) => /^bundle app z/.test(c)));
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
+});
+
+test('claude-vm-bundle: fetches that come over the limit (size faked low) end the repo at the cap: FAIL, partial bundle, its older file kept; the next repo bundles', () => {
+  MAX1();
+  branches(['z1', 'z2', 'z3', 'z4'], randomBytes((2 << 20) + 4096));
+  oldMain(join(BD(), day(45), 'app.bundle'));
+  w(join(BD(), day(45), 'tool.bundle'), 'old');
+  w(f('size'), '1\n');
+  const a = bundleT('3 600 600');
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; 3 branch\(es\) skipped .*; app: skip cap 3 reached \([^)]*\); partial: [12] of 6 branches bundled; old bundles of the repos that bundled removed: 1$/);
+  assert.equal(moved().filter(([c]) => /^bundle app z/.test(c)).length, 3);
+  assert.deepEqual(fs.readdirSync(join(BD(), day(45))), ['app.bundle']);
+  assert.ok(headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/main'));
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+test('claude-vm-bundle: the time budget ends a slow repo, what it took kept; the next repo bundles', () => {
+  MAX1();
+  branches(['z1'], randomBytes(3 << 20));
+  w(f('slow'), '^size.app.z1 20\n');
+  // the repo's cap (3 s), then its share of the run's (6 s for 2 repos: 3 s, 2 if the start took a second)
+  for (const t of ['20 600 3', '20 6 600']) {
+    fs.rmSync(join(BD(), day(0)), { recursive: true, force: true });
+    const t0 = Date.now();
+    const a = bundleT(t);
+    assert.ok(Date.now() - t0 < 15000, `${t}: not cut at the budget`);
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: time budget [23] s reached; partial: [12] of 3 branches bundled; /);
+    assert.ok(headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/main'));
+    assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+  }
+});
+
+test('claude-vm-bundle: a branch deleted after the list (exit 4) is gone, not unknown; a size that is not a number ends the repo', () => {
+  MAX1();
+  branches(['z1'], randomBytes(3 << 20));
+  w(f('after-heads'), `git -C '${vmdir('app')}' branch -q -D fix`);
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^claude-vm-bundle: app: branch fix is gone from the VM since its list$/m);
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/main']);
+  w(f('size'), '12x\n');
+  const b = bundle();
+  assert.equal(b.code, 1);
+  assert.match(tail(b.out), /: FAIL: 1 of 2 bundled in \S+; app: size of main unknown \(the VM gave '12x'\); old bundles/);
+});
+
+// W98 same-day rerun: today's earlier file is kept (hard link) when the new one lacks any of its heads.
+test('claude-vm-bundle: a same-day rerun keeps the earlier file when a branch was rewound, advanced or deleted, replaces it otherwise', () => {
+  const app = vmdir('app'), out = join(BD(), day(0)), ab = join(out, 'app.bundle');
+  const at = (hms) => { const d = new Date(`${day(0)}T${hms}Z`); fs.utimesSync(ab, d, d); };
+  assert.equal(bundle().code, 0);
+  at('01:02:03');
+  const same = bundle();
+  assert.equal(same.code, 0, same.out);
+  assert.doesNotMatch(tail(same.out), /earlier today/);
+  assert.deepEqual(fs.readdirSync(out).sort(), ['app.bundle', 'tool.bundle']);
+  const c2 = g(app, 'rev-parse', 'main'), f1 = g(app, 'rev-parse', 'fix');
+  const steps = [
+    ['01:02:03', () => g(app, 'reset', '-q', '--hard', 'HEAD~1'), `${c2} refs/heads/main`],
+    ['02:03:04', () => { g(app, 'checkout', '-q', 'fix'); commit(app, 'more', { 'm.txt': 'm\n' }); g(app, 'checkout', '-q', 'main'); }, `${f1} refs/heads/fix`],
+    ['03:04:05', () => g(app, 'branch', '-q', '-D', 'fix'), 'refs/heads/fix'],
+  ];
+  for (const [hms, change, gone] of steps) {
+    at(hms);
+    const ino = fs.statSync(ab).ino;
+    change();
+    const a = bundle();
+    assert.equal(a.code, 0, a.out);
+    const k = join(out, `app.bundle.${hms.replaceAll(':', '')}`);
+    assert.match(tail(a.out), new RegExp(`; earlier today's kept: app\\.bundle\\.${hms.replaceAll(':', '')} \\(1 head\\(s\\) not in the new bundle\\);`));
+    assert.equal(fs.statSync(k).ino, ino);
+    assert.ok(g(T, 'bundle', 'list-heads', k).includes(gone));
+    assert.ok(!g(T, 'bundle', 'list-heads', ab).includes(gone));
+  }
+  // the link's name taken: that repo FAILs, both files stay
+  const before = fs.statSync(ab).ino;
+  at('03:04:05');
+  g(app, 'branch', '-q', 'fix2');
+  commit(app, 'c3', { 'n.txt': 'n\n' });
+  const t = bundle();
+  assert.equal(t.code, 1);
+  assert.match(tail(t.out), /app: today's earlier app\.bundle not kept: app\.bundle\.030405 is taken \(both left, the new bundle dropped\)/);
+  assert.equal(fs.statSync(ab).ino, before);
+  // a branch now over the limit: skipped, and held by today's kept file, which the verdict names
+  fs.rmSync(join(out, 'app.bundle.030405'));
+  assert.equal(bundle().code, 0);
+  at('04:05:06');
+  MAX1();
+  branches(['fix2b'], randomBytes(3 << 20), 'fix2');
+  g(app, 'branch', '-q', '-f', 'fix2', 'fix2b');
+  g(app, 'branch', '-q', '-D', 'fix2b');
+  const s = bundle();
+  assert.equal(s.code, 0, s.out);
+  assert.match(tail(s.out), new RegExp(`app fix2 \\(kept: ${day(0)}/app\\.bundle\\.040506\\); earlier today's kept: app\\.bundle\\.040506 \\(1 head\\(s\\) not in the new bundle\\);`));
+});
+
+// W98 fix 1 item 11: one line on stderr, exit 1, and the running one's last-run left as it is.
+test('claude-vm-bundle: a run while another holds the lock exits 1 with one line and touches nothing, last-run included', () => {
+  w(join(BD(), day(0), 'app.bundle.part'), 'the other run\'s');
+  w(join(BD(), 'last-run'), 'the other run\'s verdict\n');
+  const p = spawnSync('flock', [join(BD(), '.lock'), 'bash', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 60000 });
+  assert.equal(p.status, 1, p.stdout + p.stderr);
+  assert.equal(p.stdout, '');
+  assert.match(p.stderr, /^claude-vm-bundle: another claude-vm-bundle is running \(\S+\/\.lock held\); this run did nothing\n$/);
+  assert.deepEqual(fs.readdirSync(join(BD(), day(0))), ['app.bundle.part']);
+  assert.equal(read(join(BD(), 'last-run')), 'the other run\'s verdict\n');
+  assert.ok(!moved().length);
+});
+
+// --- W98 fix 1 ---
+// The host's git, with the test's flags: hslow (once): check()'s rev-list takes 30 s (item 8); linger: a
+// bundle verify leaves a process behind, holding what this git was handed (item 11).
+function hostGit() {
+  exe(join(BIN, 'git'), `if [ -f "${f('hslow')}" ] && [[ " $* " == *" rev-list --objects --quiet "* ]]; then rm -f "${f('hslow')}"; sleep 30 </dev/null >/dev/null 2>&1; fi
+if [ -f "${f('linger')}" ] && [[ " $* " == *" bundle verify "* ]]; then sleep 8 </dev/null >/dev/null 2>&1 & fi
+# W98 fix 2: each file list-heads reads, logged (item 1: one whose text is "slow" takes 30 s, so only hgd's kill
+# at the deadline ends it in time, W98 fix 3 item 5); the host's bundle of what was taken exits 124, as hgd's
+# timeout does at the deadline (item 6)
+if [[ " $* " == *" bundle list-heads "* ]]; then printf '%s\\n' "\${@: -1}" >>"${f('lh.log')}"; [ "$(head -c 4 -- "\${@: -1}" 2>/dev/null)" != slow ] || sleep 30 </dev/null >/dev/null 2>&1; fi
+if [ -f "${f('bc124')}" ] && [[ " $* " == *"/s bundle create -q "* ]]; then exit 124; fi
+exec ${which('git')} "$@"`);
+}
+
+test('claude-vm-bundle W98 fix 1 item 1: a bundle cut by a .git/shallow planted in the VM does not check; older bundles stay; the next repo bundles', () => {
+  const app = vmdir('app');
+  commit(app, 'c3', { 'c3.txt': 'c3\n' });
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'main~1')}\n`); // c2's parent c1 left out of the VM's bundle
+  w(join(BD(), day(45), 'app.bundle'), 'old');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: the bundle did not check \([^)]*\); old bundles/);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.equal(read(join(BD(), day(45), 'app.bundle')), 'old');
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+test('claude-vm-bundle W98 fix 1 item 8: the host\'s git checking a bundle is cut at the time budget; the next repo bundles', () => {
+  hostGit();
+  w(f('hslow'));
+  const t0 = Date.now();
+  const a = bundleT('20 600 3');
+  assert.ok(Date.now() - t0 < 15000, 'not cut at the budget');
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: time budget [23] s reached; /);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+test('claude-vm-bundle W98 fix 1 item 9: the VM\'s git timing out (exit 124) before the deadline is named, never a time budget', () => {
+  w(f('exit124'), '^bundle app$\n');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: the VM's git timed out \(a FIFO or lock planted\?\); /);
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('exit124'), '^size app fix\n');
+  const b = bundle();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /; app: size of fix: the VM's git timed out \(a FIFO or lock planted\?\); partial: 1 of 3 branches bundled; /);
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 10: a branch that does not check, or a branch name it cannot take, still bundles what was taken; the repo FAILs naming it', () => {
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  const app = vmdir('app');
+  // orph: an orphan branch, its first commit cut from its bundle by a planted .git/shallow
+  g(app, 'checkout', '-q', '--orphan', 'orph');
+  commit(app, 'o1', { 'o.txt': 'o1\n' });
+  commit(app, 'o2', { 'o.txt': 'o2\n' });
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'orph')}\n`);
+  g(app, 'checkout', '-q', '-f', 'main');
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /; app: branch orph: the bundle did not check \([^)]*\); partial: [12] of 4 branches bundled; /);
+  assert.ok(headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/main'));
+  assert.ok(!headsOf(join(BD(), day(0), 'app.bundle')).includes('refs/heads/orph'));
+  // a name git allows that the host does not take (feat+x): the others bundled, the repo FAILs naming it
+  fs.rmSync(join(app, '.git/shallow'));
+  g(app, 'branch', '-q', '-D', 'orph');
+  g(app, 'branch', '-q', 'feat+x', 'fix');
+  fs.rmSync(join(BD(), day(0)), { recursive: true });
+  const b = bundle();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), new RegExp(`; app: 1 line\\(s\\) of its branches from the VM not '<sha> <plain name>', not bundled: '${g(app, 'rev-parse', 'fix')} feat\\+x'; partial: 2 of 3 branches bundled; `));
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 11: a process the VM\'s ssh or the host\'s git leaves behind never holds the next run\'s lock', () => {
+  hostGit();
+  w(f('linger'));
+  assert.equal(bundle().code, 0);
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  assert.match(tail(a.out), /: OK: 2 repos bundled/);
+});
+
+test('claude-vm-bundle W98 fix 1 item 12: a skipped branch is kept by today\'s own file when this run bundled nothing of the repo', () => {
+  assert.equal(bundle().code, 0);
+  MAX1();
+  commit(vmdir('app'), 'big', { 'big.bin': randomBytes(3 << 20) });
+  w(f('slow'), '^size.app.fix 20\n');
+  // REPO_MAX 8 (W98 fix 2 item 1): the look-up after the repos has a quarter of it, 2 s (3 would give it 0 s)
+  const a = bundleT('20 600 8');
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: time budget [78] s reached`));
+  assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
+});
+
+test('claude-vm-bundle W98 fix 1 item 13: a list of branches over 1 MiB is named so; a budget already spent is 0 s, never negative', () => {
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('bigheads'));
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /; app: its list of branches is over 1 MiB; /);
+  fs.rmSync(f('bigheads'));
+  // app's df takes 3 s of a 2 s run: tool's share is spent
+  w(f('df-slow'));
+  const b = bundleT('20 2 600');
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /; tool: time budget 0 s reached/);
+  assert.doesNotMatch(b.out, /time budget -/);
+});
+
+// W98 fix 2 item 1: the look-up of skipped branches in older bundles reads each file's heads once, under a
+// budget of its own (a quarter of REPO_MAX): out of it, the run FAILs, every skip stays named, nothing pruned.
+// W98 fix 3 item 2: a file whose heads do not read before that is kept, named, and FAILs the run.
+test('claude-vm-bundle W98 fix 2 item 1: the skipped-branch look-up reads each file once; out of its time budget it FAILs, names the skips and prunes nothing', () => {
+  hostGit();
+  MAX1();
+  branches(['z0', 'z1', 'z2', 'z3', 'z4'], randomBytes((2 << 20) + 4096));
+  for (const d of [day(40), day(45)]) w(join(BD(), d, 'app.bundle'), 'old');
+  const a = bundle();
+  // W98 fix 3 item 2: files whose heads do not read (before the deadline) are kept and named: a FAIL, never
+  // "holds nothing" with the files pruned
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), new RegExp(`: FAIL: 2 of 2 bundled in \\S+; 5 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): (app z\\d \\(no older bundle holds it\\)(, |; )){5}older bundles whose heads did not read, kept: ${day(40)}/app\\.bundle, ${day(45)}/app\\.bundle; old bundles of the repos that bundled removed: 0$`));
+  for (const d of [day(40), day(45)]) assert.equal(read(join(BD(), d, 'app.bundle')), 'old', d);
+  const lh = read(f('lh.log')).split('\n').filter((l) => /\/\d{4}-\d\d-\d\d\/app\.bundle$/.test(l)).map((l) => l.split('/').slice(-2).join('/'));
+  assert.deepEqual(lh.sort(), [day(0), day(40), day(45)].map((d) => `${d}/app.bundle`).sort());
+  // a file whose heads take 30 s, past the look-up's 2 s (REPO_MAX 8): only hgd's kill ends it in time (W98 fix 3
+  // item 5); day(40)'s unread file is still named
+  w(join(BD(), day(45), 'app.bundle'), 'slow');
+  w(join(BD(), day(45), 'tool.bundle'), 'old');
+  const t0 = Date.now();
+  const b = bundleT('20 600 8');
+  assert.ok(Date.now() - t0 < 20000, 'not cut at the look-up budget');
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), new RegExp(`: FAIL: 2 of 2 bundled in \\S+; 5 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): (app z\\d \\(look-up not done\\)(, |; )){5}skipped branches: the look-up in older bundles ran out of time; nothing pruned; older bundles whose heads did not read, kept: ${day(40)}/app\\.bundle; old bundles of the repos that bundled removed: 0$`));
+  assert.equal(read(join(BD(), day(45), 'app.bundle')), 'slow');
+  assert.equal(read(join(BD(), day(45), 'tool.bundle')), 'old');
+});
+
+// W98 fix 2 item 5: check hands the heads to rev-list on stdin, never as arguments: under ulimit -s 256 the
+// kernel's argument limit is 128 KiB, and 4000 heads are 164 KB. A history cut by .git/shallow still FAILs.
+test('claude-vm-bundle W98 fix 2 item 5: 4000 branches check under a small argument limit; a .git/shallow cut still does not check', () => {
+  const app = vmdir('app');
+  const sha = commit(app, 'c3', { 'c3.txt': 'c3\n' }); // a third commit: the cut below leaves c1 out
+  const u = spawnSync('git', ['-C', app, 'update-ref', '--stdin'], { encoding: 'utf8', env: GENV(), input: Array.from({ length: 4000 }, (_, i) => `create refs/heads/b${String(i).padStart(4, '0')} ${sha}\n`).join('') });
+  assert.equal(u.status, 0, u.stderr);
+  const small = () => {
+    const p = spawnSync('bash', ['-c', 'ulimit -s 256 && exec bash "$0"', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+    return { code: p.status, out: p.stderr + p.stdout };
+  };
+  const a = small();
+  assert.equal(a.code, 0, a.out);
+  const hs = headsOf(join(BD(), day(0), 'app.bundle'));
+  assert.equal(hs.length, 4002);
+  assert.ok(hs.includes('refs/heads/b3999') && hs.includes('refs/heads/main'));
+  w(join(app, '.git/shallow'), `${g(app, 'rev-parse', 'main~1')}\n`);
+  const b = small();
+  assert.equal(b.code, 1, b.out);
+  assert.match(tail(b.out), /: FAIL: 1 of 2 bundled in \S+; app: the bundle did not check \([^)]*\); old bundles/);
+});
+
+// W98 fix 2 item 6: the host's bundle of what was taken, cut at its deadline (hgd's 124), is named a time
+// budget, never "over twice PUSH_MAX_MB".
+test('claude-vm-bundle W98 fix 2 item 6: the bundle of what was taken cut at its deadline is a time budget, never over the limit', () => {
+  hostGit();
+  MAX1();
+  branches(['big'], randomBytes(3 << 20));
+  w(f('bc124'));
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; .*app: time budget reached while bundling what was taken; old bundles/);
+  assert.doesNotMatch(a.out, /did not bundle/);
+  assert.ok(!fs.existsSync(join(BD(), day(0), 'app.bundle')));
+  assert.ok(fs.existsSync(join(BD(), day(0), 'tool.bundle')));
+});
+
+// W98 fix 3 item 1: the look-up keeps only the skipped names from a header. An older bundle with 1,000,000
+// heads (whole-repo bundles of that many check since fix 2 item 5) reads under ulimit -v 256 MiB, and a
+// name that only starts like a skipped one (z0x, alone in a newer file) is not it. The bundles are real:
+// main's one-commit pack, its header given the extra heads at main's commit.
+test('claude-vm-bundle W98 fix 3 item 1: a skipped branch is found among 1,000,000 heads of an older bundle under a 256 MiB memory limit; z0x is not z0', () => {
+  MAX1();
+  branches(['z0'], randomBytes((2 << 20) + 4096));
+  const app = vmdir('app');
+  const sha = g(app, 'rev-parse', 'main');
+  const one = join(T, 'one.bundle');
+  g(app, 'bundle', 'create', '-q', one, 'main');
+  const pack = fs.readFileSync(one);
+  const body = pack.subarray(pack.indexOf('\n\n') + 2);
+  const mk = (d, names) => {
+    fs.mkdirSync(join(BD(), d), { recursive: true });
+    const fd = fs.openSync(join(BD(), d, 'app.bundle'), 'w');
+    fs.writeSync(fd, '# v2 git bundle\n');
+    for (let i = 0; i < names.length; i += 100000) fs.writeSync(fd, names.slice(i, i + 100000).map((n) => `${sha} refs/heads/${n}\n`).join(''));
+    fs.writeSync(fd, '\n');
+    fs.writeSync(fd, body);
+    fs.closeSync(fd);
+  };
+  const many = Array.from({ length: 1000000 }, (_, i) => `b${String(i).padStart(7, '0')}`);
+  many.splice(500000, 0, 'z0', 'z0x');
+  mk(day(3), many);
+  mk(day(2), ['main', 'z0x']);
+  assert.match(g(T, 'bundle', 'list-heads', join(BD(), day(2), 'app.bundle')), /refs\/heads\/z0x$/m);
+  const p = spawnSync('bash', ['-c', 'ulimit -v 262144 && exec bash "$0"', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
+  const out = p.stderr + p.stdout;
+  assert.equal(p.status, 0, out.slice(-2000));
+  assert.match(tail(out), new RegExp(`: OK: 2 repos bundled .*; 1 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): app z0 \\(kept: ${day(3)}/app\\.bundle\\); 0 old day\\(s\\) removed, 30 days kept$`));
+});
+
+// W98 fix 3 item 3: the look-up's deadline is checked at each folder, not only when a read fails: folders with
+// no file of the repo (they grow by one a day while a repo FAILs) cannot stretch it past the unit.
+test('claude-vm-bundle W98 fix 3 item 3: 5 skips walking 20000 folders with no file of the repo are cut at the look-up budget; nothing pruned', () => {
+  MAX1();
+  branches(['z0', 'z1', 'z2', 'z3', 'z4'], randomBytes((2 << 20) + 4096));
+  for (let i = 0; i < 20000; i++) fs.mkdirSync(join(BD(), `${1000 + Math.floor(i / 100)}-${String(i % 100).padStart(2, '0')}-00`));
+  const a = bundleT('20 600 8');
+  assert.equal(a.code, 1, a.out.slice(-2000));
+  assert.match(tail(a.out), /: FAIL: 2 of 2 bundled in \S+; 5 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d \((no older bundle holds it|look-up not done)\)(, |; )){5}skipped branches: the look-up in older bundles ran out of time; nothing pruned; old bundles of the repos that bundled removed: 0$/);
+  assert.equal(fs.readdirSync(BD()).filter((d) => /^1\d{3}-\d\d-00$/.test(d)).length, 20000);
+});
+
+test('vm-git-serve: a FIFO where git reads (packed-refs) makes heads time out (exit 124), never hang', () => {
+  fs.rmSync(join(vmdir('app'), '.git/packed-refs'), { force: true });
+  assert.equal(spawnSync('mkfifo', [join(vmdir('app'), '.git/packed-refs')]).status, 0);
+  const p = spawnSync('bash', [join(LIBVM, 'guest/vm-git-serve.sh')], { encoding: 'utf8',
+    env: { PATH: process.env.PATH, TMPDIR: join(T, 'tmp'), GUEST_ROOT: GROOT, SSH_ORIGINAL_COMMAND: 'heads app', VM_GIT_SERVE_TEST: '2' }, timeout: 30000 });
+  assert.equal(p.status, 124, p.stderr);
+  assert.equal(p.stdout, '');
 });
 
 // --- verify's step 5 (C7): box-push against a test remote, driven by claude-vm-verify-push ---
