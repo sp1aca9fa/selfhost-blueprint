@@ -148,6 +148,7 @@ EOF
       [ -e "$wt" ] || [ -L "$wt" ] || continue
       if [ -L "$wt" ] || [ "$(readlink -f -- "$wt")" != "$wt" ]; then echo "verify: NOT removed $wt: it or a folder on its way is a link"; FAILED+=("cleanup: $wt left (a link)"); continue; fi
       GT=30 gitc "$MAIN" -C "$MAIN" worktree remove --force "$wt" >/dev/null 2>&1 || asc /bin/rm -rf -- "$wt"
+      [ ! -e "$wt" ] && [ ! -L "$wt" ] || { echo "verify: NOT removed $wt"; FAILED+=("cleanup: $wt left"); }
     done
     GT=30 gitc "$MAIN" -C "$MAIN" worktree prune >/dev/null 2>&1
     while IFS= read -r b; do GT=30 gitc "$MAIN" -C "$MAIN" branch -D -- "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8")

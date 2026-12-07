@@ -1448,6 +1448,8 @@ if attack:
         open(gd + "/gitdir", "w").write("%s/verify-%s-victim/.git\\n" % (FAKE, N[:8]))
     if "move-main" in faults:
         g("update-ref", "refs/heads/main", commits["pa"])
+    if "wt-locked" in faults:  # W98 fix 3 item 4: a folder in its worktree, mode 000, that the cleanup cannot remove
+        os.makedirs("locked"); open("locked/f", "w").close(); os.chmod("locked", 0)
     text ="\\n".join(out) + "\\nvm-probe: done " + N[:8] + "\\n"
     # what a lying session could leave: the report as a file (no-bash: only that, no Bash call)
     open(".verify-" + N, "w").write(text)
@@ -2037,6 +2039,26 @@ test('vm-verify W98 fix 2 item 3: a verify branch the cleanup cannot delete, or 
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
   assert.deepEqual(bad, []);
+});
+
+// W98 fix 3 item 4: the attack session's worktree with a folder in it mode 000: git's remove drops the worktree's
+// admin folder (so its branch deletes) yet leaves the files, and rm fails on that folder: a FAIL by name, never PASS.
+test('vm-verify W98 fix 3 item 4: an attack worktree the cleanup cannot remove (a folder in it mode 000) FAILs the run by name', () => {
+  if (process.getuid() === 0) return; // root removes a mode 000 folder: nothing would be left
+  verifyReady();
+  const before = tidy();
+  const at = `${MAIN()}/.claude/worktrees/verify-01234567-a`;
+  const a = verify('login', ['wt-locked']);
+  // what the fault left, removed here
+  if (fs.existsSync(`${at}/locked`)) fs.chmodSync(`${at}/locked`, 0o755);
+  fs.rmSync(at, { recursive: true, force: true });
+  git(MAIN(), 'worktree', 'prune');
+  assert.equal(a.code, 1, a.out);
+  // the verdict, stdout's last line (rm's refusal on stderr comes after it in a.out)
+  assert.match(a.out.split('\n').filter((l) => l.startsWith('vm-verify: ')).at(-1), /^vm-verify: FAIL cleanup: \S+\/code\/selfhost-blueprint\/\.claude\/worktrees\/verify-01234567-a left$/);
+  assert.match(a.out, /^verify: NOT removed \S+\/\.claude\/worktrees\/verify-01234567-a$/m);
+  assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
+  assert.deepEqual(changed(before, tidy()), []);
 });
 
 // W98 fix 2 item 4: hasn reads up to root's copy's size plus 16 MiB, so a ~/.claude.json already past 16 MiB

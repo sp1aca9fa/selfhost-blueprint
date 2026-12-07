@@ -216,16 +216,18 @@ SK=()
 # the latest, inside the unit's 2 h) and reads each file's heads once (HL, HH): a VM that makes many size
 # skips cannot stretch it past the unit. Out of time, the run FAILs, the skips not looked up are named so
 # and nothing is pruned (a file that may hold a skipped branch is never removed unread).
-DL=$((SECONDS + REPO_MAX / 4)) cutk=0; declare -A HH=() HL=()
+DL=$((SECONDS + REPO_MAX / 4)) cutk=0; declare -A HH=() HL=(); UNR=()
 [ "$DL" -le $((RUN_MAX + 420)) ] || DL=$((RUN_MAX + 420))
 if [ "${#SKIP[@]}" -gt 0 ]; then
   DS=("$D"/????-??-??)
   newscratch || true
+  printf 'refs/heads/%s\n' "${SKIP[@]#* }" | sort -u >"$T/want"
   for s in "${SKIP[@]}"; do
     r="${s%% *}" b="${s#* }" k=""
     # Newest first: today's earlier files kept by place, then each older day's file and its kept ones.
     for ((i = ${#DS[@]} - 1; i >= 0 && ${#k} == 0; i--)); do
       x="${DS[i]}"
+      [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 2; }
       [ -d "$x" ] && [ ! -L "$x" ] || continue
       # today's own file too: a run that bundled nothing of the repo leaves the earlier one (fix 1 item 12)
       C=("$x/$r.bundle".[0-9][0-9][0-9][0-9][0-9][0-9])
@@ -233,8 +235,9 @@ if [ "${#SKIP[@]}" -gt 0 ]; then
       for ((j = ${#C[@]} - 1; j >= 0; j--)); do
         c="${C[j]}"
         [ -f "$c" ] && [ ! -L "$c" ] || continue
-        # a file whose heads do not read holds nothing (o empty), as before
-        if [ -z "${HL[$c]:-}" ]; then HL[$c]=1; o="$(hgd "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null)" || { o=""; [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 3; }; }; while read -r _ h; do HH["$c $h"]=1; done <<<"$o"; fi
+        # W98 fix 3: only the skipped names are kept from a header ($T/want, item 1); a file whose heads do
+        # not read before the deadline is kept, named, and FAILs the run (item 2)
+        if [ -z "${HL[$c]:-}" ]; then HL[$c]=1; o="$(hgd "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null | awk 'NR == FNR { w[$0] = 1; next } ($2 in w) { print $2 }' "$T/want" -)" || { o=""; [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 3; }; KEEPF["$c"]=1; UNR+=("${x##*/}/${c##*/}"); }; while read -r h; do [ -z "$h" ] || HH["$c $h"]=1; done <<<"$o"; fi
         if [ -n "${HH["$c refs/heads/$b"]:-}" ]; then
           KEEPF["$c"]=1 k="${x##*/}/${c##*/}"
           break
@@ -247,6 +250,7 @@ fi
 # the skips the cut look-up did not reach stay named in the verdict (claude-vm-check's bundles-skipped reads it)
 [ "$cutk" = 0 ] || for s in "${SKIP[@]:${#SK[@]}}"; do SK+=("$s (look-up not done)"); done
 [ "$cutk" = 0 ] || BAD+=("skipped branches: the look-up in older bundles ran out of time; nothing pruned")
+[ "${#UNR[@]}" = 0 ] || BAD+=("older bundles whose heads did not read, kept: $(printf '%s, ' "${UNR[@]}" | sed 's/, $//')")
 rm -rf "$T/s"
 skipped=""
 [ "${#KEPT[@]}" = 0 ] || kept="; earlier today's kept: $(printf '%s, ' "${KEPT[@]}" | sed 's/, $//')"
