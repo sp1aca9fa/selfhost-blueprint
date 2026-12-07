@@ -497,6 +497,8 @@ if [ -e "$VD/seed.iso" ] || [ "$HAVE_DOM" = 0 ]; then
       sleep 10
     done
     out="$("${SSHVM[@]}" timeout 3600 cloud-init status --wait 2>&1)" && rc=0 || rc=$?
+    # --wait prints a dot per check with no newline, so the status line comes after them: drop the dots.
+    out="$(sed 's/^\.*//' <<<"$out")"
     if [ "$rc" != 0 ] || ! grep -qx 'status: done' <<<"$out"; then
       "${SSHVM[@]}" cloud-init status --long 2>&1 || true
       # The way back (fix 1b item 17), unless cloud-init still runs (the next run waits again): the domain

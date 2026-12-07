@@ -133,7 +133,7 @@ case "$c" in
   *"cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot-id" 2>/dev/null || echo b0 ;;
   *"sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || echo b1 >"$FAKE/boot-id"; [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot" ;;
   *"systemctl is-active --quiet claude-guard-stream.service") true ;;
-  *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....\\nstatus: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
+  *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....status: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
   nft: `echo "nft $*" >>"$FAKE/log"
