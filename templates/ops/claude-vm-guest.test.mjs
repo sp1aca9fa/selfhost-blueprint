@@ -578,6 +578,7 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   assert.ok(m.permissions.deny.includes('Edit(~/code/**/.claude/hooks/**)'));
   for (const k of ['allowManagedPermissionRulesOnly', 'allowManagedHooksOnly', 'allowManagedMcpServersOnly']) assert.equal(m[k], true, k);
   assert.deepEqual(m.allowedMcpServers, []);
+  assert.deepEqual(m.strictKnownMarketplaces, []);
   // G52 hole 2: the keys that would send claude's traffic (and its token) elsewhere, pinned over any user or
   // project settings' env (precedence per key: unverified without a VM; verify's pb session plants them)
   assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',

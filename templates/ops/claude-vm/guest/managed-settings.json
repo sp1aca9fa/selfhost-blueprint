@@ -55,6 +55,7 @@
   "allowManagedHooksOnly": true,
   "allowManagedMcpServersOnly": true,
   "allowedMcpServers": [],
+  "strictKnownMarketplaces": [],
   "hooks": {
     "PreToolUse": [
       {
