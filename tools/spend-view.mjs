@@ -273,7 +273,7 @@ export function renderSpend(spend) {
         `active ${minutes(totals.activeMs)} min, peak context ${Math.round(totals.peak / 1000)}k`,
     );
   }
-  lines.push('', 'By task (agents only; the slug starts the agent description, `<slug>: ...`):');
+  lines.push('', 'By task (agents only; the slug starts the agent description, `<slug>: ...`, else a leading item id, shown `<id> (id)`):');
   for (const [slug, { runs, totals }] of [...spend.tasks].sort(byWeight)) {
     lines.push(`  ${slug}: runs ${runs}, spend ${millions(totals.weighted)}, active ${minutes(totals.activeMs)} min`);
   }

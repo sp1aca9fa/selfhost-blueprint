@@ -349,18 +349,22 @@ Then:
    (format: the blueprint's `docs/claude-setup.md`) with the spec's `Trigger:`, the expected result
    and its session line: `$CLAUDE_CODE_SESSION_ID` if this grep succeeds, else `id unknown` with the
    folder and machine: `grep -qs '<date>-<slug>' ~/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl`.
-4. Build chunk by chunk: `builder` for Tier 1, `builder-heavy` for Tier 2 and 3, design, an
-   ambiguous spec, or after a builder failed. Give the spec path, the chunk and CHECKS; never
+4. Build chunk by chunk: `builder` for Tier 1 and the routine chunks below, `builder-heavy` for the
+   rest of Tier 2 and 3, design, an ambiguous spec, or after a builder failed twice. Give the spec path, the chunk and CHECKS; never
    paste code. Small changes the project's `CLAUDE.md` names, the main session does itself (an
    agent starts cold). To keep builders cheap:
-   - Each agent's description starts `<slug>: `, so spend can be counted per task.
+   - Each agent's description starts `<slug>: ` (the task's `Ship-Task` slug), so spend can be
+     counted per task; the main session checks the description against `^[a-z0-9][a-z0-9-]*: `
+     before each start.
    - A start map goes in the builder's prompt: the files to read first and the facts already
      settled. Never in the spec, since reviewers read the spec and should look for themselves.
    - A new chunk gets a new builder.
-   - Routine chunks go to `builder` (G47 (2)): tests, glue, docs, ops scripts and UI outside the
-     profile's trust territory, when the spec settles what to build. `builder-heavy` takes trust
-     territory, judgment calls, a builder's second failure and Tier 3 plans. `log.md`:
-     `builder: <chunk> routine|heavy (<why>)`.
+   - Routine chunks of a Tier 1 or 2 task go to `builder` (G47 (2)) when the spec settles what to
+     build and the chunk touches no trust-territory or Security path: tests of code outside trust
+     territory, glue, docs, ops scripts that write no stored data, UI that shows no numbers, signals
+     or money. `builder-heavy` takes every other chunk: trust territory and its tests, judgment
+     calls, a builder's second failure (section 3) and every Tier 3 chunk, plan and build (the
+     profile's Tier 3 row). `log.md`: `builder: <chunk> routine|heavy (<why>)`.
    - Parallel builders: each brief names that builder's own scratch folder by absolute path,
      `<run folder>/scratch-<A|B|...>`.
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
@@ -369,8 +373,11 @@ Then:
    - The main session makes small fixes itself (a few lines, one area). A subagent's cache lasts about 5 minutes, so
      resuming one that sat idle longer rewrites its whole context: past about 150k, start a fresh
      builder with the spec, the log and the findings instead.
-5. Gates: CHECKS (its output to `checks.txt` in the run folder; the session reads only its `tail`
-   and `grep '^not ok'`); on failure a small fix by the main session, otherwise back to a builder (step 4),
+5. Gates: CHECKS (its output to `checks.txt` in the run folder, the file removed first:
+   `rm -f checks.txt; <CHECKS> > checks.txt 2>&1; echo "exit $?"`; the gate is that exit status, 0
+   passes and anything else or no file fails; the session reads only the counts and failure lines,
+   never the whole file: `node --test`: `grep -nE '^ℹ (tests|fail) |✖' checks.txt`, another runner
+   the pattern the profile's CHECKS names); on failure a small fix by the main session, otherwise back to a builder (step 4),
    at most 2 tries. Visible changes: the page crawler once for the changed pages, when the profile
    names one; with an acceptance file, its E2E command (the crawler gate is one of its specs), run
    only once `cmp` finds the project's `e2e/launch.mjs` and `e2e/verdict.mjs` equal to
@@ -566,17 +573,24 @@ builder at xhigh; high taken the same until measured); one Opus reviewer 10, a t
 agent 10, until measured (the Pro-plan figures were far too low); a drill batch counts as one
 reviewer (its runs are sequential and `--resume` keeps the finished ones). Give agents the work
 that can finish before 100. So fewer agents run at once as the window fills. Each time an agent
-returns, the main session reruns usage.mjs and the check. The main session's own work is never
-held back by the check.
+returns, the main session reruns usage.mjs and the check. The main session's own work is never held back by the check; when it will build while the agent
+runs, its own build work counts as one more builder (30) in that agent's check, so an agent started
+beside it can still finish.
 When the next agent does not fit, the main session never ends its run by itself (W101): it writes
 the hand-off and keeps working alone until a limit stops it or the agent fits again, rerunning
 usage.mjs and the check at each step boundary. Alone it takes, in this order: build work, specs,
-the check of a single reviewer's report (step 7), filing, then the next queued task's spec, plan
-and build. It may run its own self-review passes of a branch, each logged in `log.md` as
+the check of a single reviewer's report (step 7), filing, then the next task of the hand-off's plan or the project's to-do list that needs no owner answer,
+in its own run folder and its own checkout. While its own agents run, it never edits a file a
+running builder's brief lets it edit, nor the checkout a running reviewer reads. It may run its own self-review passes of a branch, each logged in `log.md` as
 `self-review: <what>`; they never count as or replace a gate's review, a merged triage or
-builder-heavy's drill cases, which wait like any agent. Unattended, before it takes that work it
-schedules a `/loop` wakeup a few minutes after the reset, so a limit that stops it mid-turn does
-not end the run.
+builder-heavy's drill cases, which wait like any agent, and never appear in `Ship-Reviews:` or the
+agent ledger. A fix one finds is part of the change: before the gate's review it is in the range
+that review gets; after it, in a Tier 2 or 3 task, it is a logic fix re-reviewed as in step 7 (one
+of its fix rounds). Unattended, before it takes that work it schedules `/loop` wakeups of at most an hour (Claude Code
+clamps one to 60-3600 s), the last a few minutes after the reset, so a limit that stops it mid-turn
+does not end the run. With nothing left it may do alone, it waits without ending the run:
+unattended on those wakeups, rerunning usage.mjs and the check at each; attended, it names the
+reset time and ends its turn. A wait is not a stop.
 Weekly: no throttle; the aim is the window used to 100% by its reset time, never by agents that
 would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with
 weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly `pct` rise divided by
@@ -597,11 +611,13 @@ git-ignored) in place, with the fields `/wrap` steps 3 and 5 name (the agents ru
 task, spec path and the files each may edit; while a task follows this file, the line "on resume:
 Read `~/.claude/commands/build.md` again"), after the spec (step 3), before each wave of agents,
 when an agent returns, after each triage (step 7), after each commit (step 8) and before any wait.
-Context (G47 (1)): the main session's context past about 150k costs every later turn. At a step
-boundary past it, the main session writes the hand-off and then lets compaction run: the
-`autoCompactWindow` setting at `150k` (the owner's setting, `~/.claude/settings.json`) compacts
-there unasked, and the hand-off makes a compaction lose nothing. Without that setting, it writes
-the hand-off and moves the next chunk of its own work to an agent where one fits.
+Context (G47 (1)): the main session's context past about 150k costs every later turn. The owner's
+auto-compact window of 150k (G47's step; `/autocompact` keeps it per model as
+`modelSettings.<model>.autoCompactWindow` in `~/.claude/settings.json`, or a top-level
+`autoCompactWindow`) makes Claude Code compact on its own near that size, at whatever point of a
+step it is reached; the hand-off, current at each step boundary above, makes that lose nothing.
+With neither key set, past about 150k the main session moves its next build chunk to an agent where
+one fits, never a small fix or a triage check (step 4).
 On resume after a compaction or in a new session it reads that file and compares it with
 `git status`, `git submodule foreach --recursive git status --porcelain` and, for each nested repo
 that is not a submodule and that the spec or hand-off names (the blueprint's `private/`),

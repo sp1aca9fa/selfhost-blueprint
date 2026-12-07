@@ -345,7 +345,8 @@ which changes what a reviewer looks for:
   (cache misses, polling, builders before their first edit, context over 200k). Run it from the
   project's folder or with `--project`. It shows the shape of the spend, not a bill, and it says
   nothing about quality; only drills do that. Task rows start with tasks begun after 2026-11-07,
-  when agent descriptions began carrying the slug.
+  when agent descriptions began carrying the slug; a description without it counts under a leading
+item id, shown `<id> (id)` (W103).
 
 An edit to the loop or to a shared agent's text is Tier 3 trigger b when it changes reviewer inputs,
 gates or thresholds (any other is Tier 2, drafted in the run folder, with that claim an acceptance
