@@ -720,7 +720,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(sc, /^Host \*\n {2}StrictHostKeyChecking yes\n {2}UserKnownHostsFile \/home\/claude\/\.ssh\/known_hosts\n/m);
   assert.match(sc, /BatchMode yes/);
   for (const p of PRIV) {
-    assert.match(sc, new RegExp(`^Host gh-${p}\\n {2}HostName github\\.com\\n {2}User git\\n {2}IdentityFile /home/claude/\\.ssh/deploy-${p}\\n {2}IdentitiesOnly yes\\n`, 'm'));
+    assert.match(sc, new RegExp(`^Host gh-${p}\\n {2}HostName ssh\\.github\\.com\\n {2}Port 443\\n {2}User git\\n {2}IdentityFile /home/claude/\\.ssh/deploy-${p}\\n {2}IdentitiesOnly yes\\n`, 'm'));
     assert.equal(fs.statSync(H(`.ssh/deploy-${p}`)).mode & 0o777, 0o600);
     assert.ok(L.includes(`chown claude:claude ${H(`.ssh/deploy-${p}`)} (fd)`));
   }

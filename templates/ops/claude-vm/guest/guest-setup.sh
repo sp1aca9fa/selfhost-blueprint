@@ -355,6 +355,8 @@ for i in "${!REPO[@]}"; do
 done
 
 # --- private repos: a deploy key each, an ssh name, and in a parent the submodule's address ---
+# GitHub's ssh on port 443 (ssh.github.com, github.com's own host key): the host wall opens only 80 and 443
+# (port 22 timed out at the first install, 2026-12-08)
 cfg="# ~claude/.ssh/config, written by guest-setup.sh (root-owned): one read-only deploy key per repo.
 Host *
   StrictHostKeyChecking yes
@@ -381,7 +383,8 @@ for i in "${!REPO[@]}"; do
   fix claude 644 "$k.pub"
   cfg+="
 Host gh-${REPO[$i]}
-  HostName github.com
+  HostName ssh.github.com
+  Port 443
   User git
   IdentityFile $CH/.ssh/deploy-${REPO[$i]}
   IdentitiesOnly yes
