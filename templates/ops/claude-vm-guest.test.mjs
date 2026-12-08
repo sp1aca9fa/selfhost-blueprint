@@ -30,6 +30,7 @@ if [ "$1" = -l ]; then
 fi
 [ "$1 $2 $3 $4 $5" = "-u claude -H /usr/bin/env -i" ] || { echo "sudo stub: unexpected: $*" >&2; exit 99; }
 shift 5
+[ ! -f "$FAKE/umask" ] || umask "$(cat "$FAKE/umask")"  # pam_umask in the VM: claude's 002
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
 # asc's live-parent shell (G52 fix 2): taken off, so its second costs no test time; the command runs as before
@@ -2592,11 +2593,17 @@ test('vm-loadtest: a failed run is counted, never timed; an OOM kill and unknown
   loadReady();
   w(f('pnpm-fail'), 'tora-1 typecheck\n');
   // the kill counter rises while the runs go
-  exe(join(BIN, 'pnpm'), `${FAKES.pnpm}\n[ "$1" != test ] || echo "nr_free_pages 1\noom_kill 6" >"${r('proc/vmstat')}"; ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`);
+  exe(join(BIN, 'pnpm'), `${FAKES.pnpm}\n[ "$1" != test ] || echo "nr_free_pages 1\noom_kill 6" >"${r('proc/vmstat')}"; stat -c %a "$PWD/../home" "$PWD/.." >"$FAKE/modes"; ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null || { echo "tsc: boom"; false; }`);
   fs.rmSync(r('proc/pressure/io'));
   exe(join(BIN, 'ps'), 'echo " 1024 bash"');
+  w(f('umask'), '002');  // claude's umask in the VM (sudo there gives it 002)
   const o = run('vm-loadtest.sh', ['1']);
+  fs.rmSync(f('umask'));
   assert.equal(o.code, 0, o.out);
+  // A84: a failed run's last lines are shown (its log goes with the run); the copies' home and its parent are not
+  // group-writable (Next's SWC refused its cache under a 775 parent: every tora run of load test 5 failed)
+  assert.match(o.out, /^vm-loadtest: p1-tora-1 failed: .*tsc: boom/m);
+  assert.equal(fs.readFileSync(f('modes'), 'utf8'), '755\n755\n');
   assert.match(o.out, /^vm-loadtest: claude_mb=unknown$/m);
   assert.match(o.out, /^vm-loadtest: result n=1 runs=2 failed=1 saku_s=[\d.]+ tora_s=- used_mb=2929 total_mb=5859 mem_pct=50 oom=2 psi_mem=1\.5 psi_cpu=1\.5 psi_io=-$/m);
   for (const args of [['9'], ['x'], ['0'], ['1', '2', '3', '4', '5', '6', '7', '8', '1']]) assert.equal(run('vm-loadtest.sh', args).code, 2, args.join(' '));

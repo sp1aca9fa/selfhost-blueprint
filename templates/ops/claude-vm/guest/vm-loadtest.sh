@@ -49,6 +49,9 @@ cleanup() {
 trap cleanup EXIT
 [ -L "$LT" ] || asc /usr/bin/rm -rf "$LT"
 asc /usr/bin/mkdir -p "$LT/home" "$LT/store"
+# A84: not group-writable (claude's umask 002 made them 775): Next's SWC refuses a cache whose parent another
+# user may write, so tora's typecheck failed in every run of load test 5.
+asc /usr/bin/chmod 755 "$LT" "$LT/home"
 
 # The copies, as claude: each at its source's origin/main, detached. Objects are copied over git's own
 # transport, never shared or hard-linked (fix 3 item 3): a session can rewrite the checkout's object files, and
@@ -67,6 +70,11 @@ done
 # the unit's, so a bare pnpm was "Failed to find executable").
 # A84: in the capped slice (claude-work.slice; a full VM froze the guard stream), named as the slice's template
 # so the guard stream names the unit.
+# why <name>: a failed run's last lines, printable characters only (A84: the logs go with the run, and a
+# failure at one copy was not readable after it).
+why() {
+  echo "$NAME: $1 failed: $(tail -5 "$T/$1.log" 2>/dev/null | tr -c '[:print:]' ' ' | cut -c1-400)"
+}
 unit() {
   local n="$1" d="$2" c="$3"
   shift 3
@@ -121,9 +129,9 @@ for n in "${PH[@]}"; do
   for ((c = 1; c <= n; c++)); do
     (
       t0="$(date +%s.%N)"
-      unit "p$n-saku-$c" "$LT/saku-$c" pnpm test && a=0 || a=1
+      unit "p$n-saku-$c" "$LT/saku-$c" pnpm test && a=0 || { a=1; why "p$n-saku-$c"; }
       t1="$(date +%s.%N)"
-      unit "p$n-tora-$c" "$LT/tora-$c" pnpm typecheck && b=0 || b=1
+      unit "p$n-tora-$c" "$LT/tora-$c" pnpm typecheck && b=0 || { b=1; why "p$n-tora-$c"; }
       t2="$(date +%s.%N)"
       echo "$a $b $t0 $t1 $t2" >"$T/lane-$n-$c"
     ) &
