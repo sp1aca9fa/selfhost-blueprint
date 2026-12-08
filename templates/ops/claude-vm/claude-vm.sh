@@ -780,7 +780,7 @@ EOF
     "$SRC/claude-vm-sampler.sh" "$W/host" "$LOADTEST_URL" >/dev/null 2>&1 &
     SP=$!
     trap 'kill "$SP" 2>/dev/null || true; rm -rf "$W"' EXIT
-    echo "loadtest: the box at rest for 30 s, then the VM's runs (about 20 min)"
+    echo "loadtest: the box at rest for 30 s, then the VM's runs (about 2 h: run it detached, a held ssh drops first)"
     i0="$(date +%s)"
     sleep 30
     i1="$(date +%s)"
