@@ -41,6 +41,10 @@ d=""
 for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$repo" ] || d="$(repo_dir "$i")"; done
 [ -n "$d" ] || fail "refused: '$repo' is not in repos.conf"
 [ -e "$d/.git" ] || fail "$repo is not cloned in the VM"
+# A84: the repo's own git folder as GIT_COMMON_DIR, so a commondir planted there is never read (the .git
+# entry itself is denied to sessions; --absolute-git-dir does not read commondir).
+gd="$(gt "$TG" -C "$d" rev-parse --absolute-git-dir)" || fail "no git folder in $repo"
+G=("${G[@]:0:2}" "GIT_COMMON_DIR=$gd" "${G[@]:2}")
 
 case "$op" in
   upload-pack) exec timeout -k 5 "$TU" "${G[@]}" upload-pack --timeout=600 "$d" ;;

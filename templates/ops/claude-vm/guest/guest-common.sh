@@ -35,13 +35,19 @@ realgit
 # block root's git for good, so git runs under `timeout -k 5 ${GT:-300}` (clones and submodule update pass
 # GT=1800). On a timeout one line names the repo and the repo is marked for this run (a file in GTM, shared
 # with subshells): every later gitc there returns 124 at once, so a planted file costs one timeout per repo per
-# run (R8). "-": no repo to mark. 137: killed after the grace -k gives, a timeout too.
+# run (R8). "-": no repo to mark. GIT_COMMON_DIR names the repo's own git folder (<folder>/.git, or the
+# folder itself when it is one), so a commondir a session planted there is never read (A84). 137: killed after the grace -k gives, a timeout too.
 GTM="$(mktemp -d)" || fail "cannot make a temp folder"
 trap 'rm -rf -- "$GTM"' EXIT
 exec {GTERR}>&2
 gitc() {
-  local k="${1%/}" s=0; k="${k%/.git}"; shift
+  local k="${1%/}" s=0 cd=(); k="${k%/.git}"; shift
   [ "$k" = - ] || ! grep -qxF -- "$k" "$GTM/timed-out" 2>/dev/null || return 124
+  # Not for a clone: its new repo is elsewhere (vm-loadtest marks the source), and would write into this one.
+  if [[ " $* " == *" clone "* ]]; then :
+  elif [ "$k" != - ] && [ -d "$k/.git" ] && [ ! -L "$k/.git" ]; then cd=("GIT_COMMON_DIR=$k/.git")
+  elif [ "$k" != - ] && [ -f "$k/HEAD" ] && [ -d "$k/objects" ] && [ ! -L "$k" ]; then cd=("GIT_COMMON_DIR=$k"); fi
+  local AS=("${AS[@]}" ${cd[@]+"${cd[@]}"})  # asc runs it with this AS (bash's dynamic scope)
   asc /usr/bin/timeout -k 5 "${GT:-300}" "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" || s=$?
   [ "$s" = 124 ] || [ "$s" = 137 ] || return "$s"
   [ "$k" = - ] || printf '%s\n' "$k" >>"$GTM/timed-out"
@@ -177,8 +183,9 @@ keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
 
 # ensure_gitdir <git dir> <main: 1|0>: every path the settings deny exists before a session starts (a
 # missing one is not protected, and the sandbox may leave a read-only mask file in its place):
-# commondir naming the folder itself, packed-refs, hooks; in a main checkout's: main and origin/main as
-# loose refs, origin/HEAD naming origin/main (C5: Claude Code's worktrees may start from it).
+# packed-refs, hooks; in a main checkout's: main and origin/main as loose refs, origin/HEAD naming
+# origin/main (C5: Claude Code's worktrees may start from it). No commondir (A84): Claude Code makes no
+# worktree from a git folder holding one; the "." an earlier setup wrote is removed, any other refused.
 ensure_gitdir() {
   local g="$1" h l
   [ -d "$g" ] && [ ! -L "$g" ] || fail "$g is not a git folder"
@@ -190,9 +197,11 @@ ensure_gitdir() {
   for h in commondir packed-refs refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
     [ ! -e "$g/$h" ] || [ -d "$g/$h" ] || plain "$g/$h" >/dev/null || fail "$(plain "$g/$h"): remove that clone and run setup again"
   done
-  if [ ! -e "$g/commondir" ]; then CHANGED=1; asc /bin/sh -c 'printf ".\n" >"$1"' _ "$g/commondir"; fi
-  h="$(rdf "$g/commondir" 2>&1)" || fail "$h"
-  [ "$h" = "." ] || fail "$g/commondir names '${h:0:200}', not the folder itself: someone planted it (remove that clone and run setup again)"
+  if [ -e "$g/commondir" ]; then
+    h="$(rdf "$g/commondir" 2>&1)" || fail "$h"
+    [ "$h" = "." ] || fail "$g/commondir names '${h:0:200}', not the folder itself: someone planted it (remove that clone and run setup again)"
+    CHANGED=1; asc /bin/rm -f -- "$g/commondir"
+  fi
   [ -e "$g/packed-refs" ] || { CHANGED=1; asc /bin/sh -c ': >"$1"' _ "$g/packed-refs"; }
   [ -d "$g/hooks" ] || { CHANGED=1; asc /bin/mkdir "$g/hooks"; }
   if [ "$2" = 1 ] && [ ! -e "$g/refs/heads/main" ]; then
@@ -213,7 +222,7 @@ ensure_gitdir() {
     [ "$h" = "ref: refs/remotes/origin/main" ] ||
       fail "$g/refs/remotes/origin/HEAD names '${h:0:200}', not origin/main: someone planted it (remove that clone and run setup again)"
   fi
-  for h in commondir packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
+  for h in packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
     [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
   done
 }

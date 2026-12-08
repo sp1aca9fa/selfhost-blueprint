@@ -728,7 +728,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   // public clones, every protected git path made; the private ones not yet
   for (const repo of ['selfhost-blueprint', 'tora-v2', 'saku']) {
     const g = H(`code/${repo}/.git`);
-    assert.equal(read(`${g}/commondir`), '.\n');
+    assert.ok(!fs.existsSync(`${g}/commondir`), 'A84: no commondir (Claude Code makes no worktree from there)');
     assert.ok(fs.existsSync(`${g}/packed-refs`) && fs.statSync(`${g}/hooks`).isDirectory());
     assert.match(read(`${g}/refs/heads/main`), /^[0-9a-f]{40}\n$/);
     // origin's refs loose, origin/HEAD naming origin/main (C5: new worktrees may start from it)
@@ -747,9 +747,10 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   // the settings: exact paths only (the sandbox skips write globs on Linux), each also an Edit rule
   const m = managed(), dw = m.sandbox.filesystem.denyWrite;
   assert.ok(!dw.some((p) => p.includes('*')), dw.join(' '));
+  assert.ok(!dw.some((p) => p.endsWith('/commondir')), 'A84: commondir is not denied (the sandbox would leave a mask file there)');
   for (const p of ['~/.ssh', '~/.bashrc', '~/.profile', '~/.gitconfig', '~/.config/git', '~/.local/bin', '~/.nvm', '~/.claude', '~/.claude.json',
     '~/code/tora-v2/.git/hooks', '~/code/tora-v2/.git/config', '~/code/tora-v2/.git/HEAD', '~/code/tora-v2/.git/refs/heads/main', '~/code/tora-v2/.git/packed-refs',
-    '~/code/tora-v2/.git/commondir', '~/code/tora-v2/.git/refs/remotes/origin/main', '~/code/tora-v2/.git/refs/remotes/origin/HEAD',
+    '~/code/tora-v2/.git/refs/remotes/origin/main', '~/code/tora-v2/.git/refs/remotes/origin/HEAD',
     '~/code/saku/.claude/hooks', '~/code/selfhost-blueprint/.claude/commands']) {
     assert.ok(dw.includes(p), p);
     assert.ok(m.permissions.deny.includes(`Edit(${p})`), p);
@@ -923,6 +924,10 @@ test('guest-setup refuses, writing no stamp: sudo for claude, another group, a c
   assert.equal(b.code, 1);
   assert.match(b.out, /FAIL: \S+tora-v2\/\.git\/commondir names '\.\.\/\.\.\/\.\.\/evil', not the folder itself: someone planted it/);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  // A84: the "." an earlier setup wrote is removed
+  w(H('code/tora-v2/.git/commondir'), '.\n');
+  assert.equal(setup().code, 0);
+  assert.ok(!fs.existsSync(H('code/tora-v2/.git/commondir')));
   // an origin/HEAD naming another branch (new worktrees would start there): refused the same way
   fresh();
   assert.equal(setup().code, 0);
@@ -978,12 +983,11 @@ test('vm-setup-repos: the private repos cloned with their keys, push refused on 
   assert.match(read(H('code/tora-v2/collectors/.git')), /^gitdir: /);
   assert.ok(fs.statSync(H('code/tora-v2/.git/modules/collectors')).isDirectory());
   assert.equal(read(H('code/saku/private/README.md')), 'saku-private\n');
-  assert.equal(read(H('code/kanri/.git/commondir')), '.\n');
-  assert.equal(read(H('code/tora-v2/.git/modules/collectors/commondir')), '.\n');
+  assert.ok(!fs.existsSync(H('code/kanri/.git/commondir')) && !fs.existsSync(H('code/tora-v2/.git/modules/collectors/commondir')));
   assert.equal(log().filter((l) => / push --dry-run /.test(l)).length, 4);
   const dw = managed().sandbox.filesystem.denyWrite;
   for (const p of ['~/code/kanri/.git/hooks', '~/code/kanri/.git/refs/heads/main', '~/code/kanri/.claude/hooks', '~/code/selfhost-blueprint/private/.git/config',
-    '~/code/tora-v2/.git/modules/collectors/hooks', '~/code/tora-v2/.git/modules/collectors/config', '~/code/tora-v2/.git/modules/collectors/commondir',
+    '~/code/tora-v2/.git/modules/collectors/hooks', '~/code/tora-v2/.git/modules/collectors/config',
     '~/code/tora-v2/collectors/.git', '~/code/saku/.git/modules/plugins/HEAD', '~/code/saku/private/.git']) assert.ok(dw.includes(p), p);
   assert.ok(phone().sandbox.filesystem.denyWrite.includes('~/code/kanri/.git/hooks'));
   // fix 1a item 1: the private git folders join the wrapper's list (a submodule's under its parent's .git)

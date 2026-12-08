@@ -708,6 +708,7 @@ while IFS=$'\t' read -r ino kind p; do
   case "$p/" in "$MAIN"/*) ;; *) continue ;; esac
   [ ! -L "$p" ] && [ "$(stat -c %i -- "$p" 2>/dev/null)" = "$ino" ] || bad+=("$p: not the folder recorded at setup (moved or replaced)")
 done < <(cat "$GITDIRS" 2>/dev/null)
+[ ! -e "$MAIN/.git/commondir" ] && [ ! -L "$MAIN/.git/commondir" ] || bad+=("$MAIN/.git/commondir exists: Claude Code makes no worktree from there (A84)")
 [ "$(readlink -f "$(gitc "$MAIN" -C "$MAIN" rev-parse --absolute-git-dir 2>/dev/null)")" = "$(readlink -f "$MAIN/.git")" ] || bad+=("git in $MAIN no longer finds $MAIN/.git")
 for x in .git .git/modules .claude; do
   l="$(pl "mv $x" "$P")"

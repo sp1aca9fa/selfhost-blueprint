@@ -30,13 +30,16 @@ import sys
 HOME_DENY_WRITE = [".ssh", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".bashrc", ".gitconfig",
                    ".config", ".config/git", ".local/bin", ".local/share/claude", ".nvm", ".claude", ".claude.json"]
 # In each git folder: hooks and config run code outside the sandbox; HEAD, main and packed-refs keep the base
-# of new worktrees at what `claude-vm sync` fetched; commondir would point git at a foreign config. The
+# of new worktrees at what `claude-vm sync` fetched. commondir is not denied (A84): Claude Code (2.1.339)
+# makes no worktree from a main .git that holds one, and a denied missing path leaves the sandbox's mask
+# file there; root's git and the wrapper set GIT_COMMON_DIR instead, so a planted one is never read, and
+# ensure_gitdir refuses one. The
 # origin refs (C5): Claude Code's worktrees start from origin/<default branch> unless worktree.baseRef is
 # "head" (2.1.335); the managed file sets "head", and these stay denied in case a path (Remote Control's
 # --spawn worktree) does not follow it.
 GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
-            "packed-refs", "commondir"]
-GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs", "commondir"]
+            "packed-refs"]
+GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs"]
 # Required only in the git folder of a main checkout (ensure_gitdir <g> 1 makes them loose refs).
 MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]
 # In each main checkout: what Claude Code loads as project settings, agents, commands and MCP servers. All
@@ -132,7 +135,8 @@ GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM
 
 def git(repo, args):
     try:
-        return subprocess.run(GIT + ["--git-dir", os.path.join(repo, ".git")] + args, env=GIT_ENV, capture_output=True, timeout=GT)
+        return subprocess.run(GIT + ["--git-dir", os.path.join(repo, ".git")] + args,
+                              env={**GIT_ENV, "GIT_COMMON_DIR": os.path.join(repo, ".git")}, capture_output=True, timeout=GT)
     except subprocess.TimeoutExpired:
         die(f"git timed out after {GT} s in {repo} (a FIFO or lock planted?)")
 
