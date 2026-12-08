@@ -1085,9 +1085,13 @@ test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --
   // --rebuild: the disk kept aside (never deleted), the VM undefined, the trip cleared, the guard
   // restarted, then the install (with no disk left, it makes a new VM), then the steps of a first install
   fs.rmSync(f('log'), { force: true });
+  const armed = TR.replace(/tripped$/, 'armed');
+  w(armed);
   a = g(['reset', '--rebuild']);
   assert.equal(a.code, 0, a.out);
   assert.ok(!fs.existsSync(disk));
+  // the old VM's armed mark goes: a guard restarted with no VM yet would trip on its silence
+  assert.ok(!fs.existsSync(armed));
   const kept = fs.readdirSync(dirname(disk)).filter((n) => /^disk\.tripped-\d{8}T\d{6}Z\.qcow2$/.test(n));
   assert.equal(kept.length, 1);
   assert.equal(read(join(dirname(disk), kept[0])), 'old disk');

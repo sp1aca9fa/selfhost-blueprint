@@ -371,8 +371,10 @@ for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = private ] || continue
   NPRIV=$((NPRIV + 1))
   k="$H/.ssh/deploy-${REPO[$i]}"
-  if [ ! -f "$k" ]; then
+  # an empty key (a VM stopped hard just after ssh-keygen, before the disk had it: 2026-12-08) is made again
+  if [ ! -s "$k" ] || [ ! -s "$k.pub" ]; then
     CHANGED=1
+    rm -f "$k" "$k.pub"
     ssh-keygen -q -t ed25519 -N '' -C "claude-vm ${REPO[$i]}" -f "$k"
   fi
   fix claude 600 "$k"

@@ -71,6 +71,9 @@ case "$1" in
         echo "$NAME: the old disk is kept as $old (work since the last bundle is only there; delete it once you no longer need it)"
       fi
       [ "$dom" = 0 ] || "${V[@]}" undefine "$VM_NAME" >/dev/null || fail "virsh undefine $VM_NAME failed (its disk is kept aside): run this again"
+      # the old VM's armed mark: a guard restarted with no VM reads its state as unknown (counted as running)
+      # and, still armed, tripped on the silence before the install began (2026-12-08); the new VM arms it again
+      rm -f "$STATE/claude-vm-guard.armed"
     fi
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
