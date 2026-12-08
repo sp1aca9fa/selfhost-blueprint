@@ -195,12 +195,13 @@ case "$cmd" in
   signin) args $# 0 0; mode login; vmt "$AST claude auth login" ;;
   signout) args $# 0 0; mode login; vm "$AS claude auth logout" ;;
   rc-first)
-    # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C.
+    # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C. --spawn
+    # worktree as claude-rc@ runs it (else it asks for the spawn mode too, 2026-12-08).
     args $# 0 1
     mode login
     r="${1:-${REPOS[0]:-}}"
     repo_arg "$r"
-    vmt "sudo -u claude -H /usr/bin/env -i -C /home/claude/code/$r HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color claude remote-control --name $r --settings $PHONE" ;;
+    vmt "sudo -u claude -H /usr/bin/env -i -C /home/claude/code/$r HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color claude remote-control --name $r --spawn worktree --settings $PHONE" ;;
   set-token)
     # From a hidden prompt (or stdin), never argv: it reaches the VM on ssh's stdin into a root 0600 file.
     args $# 0 0
