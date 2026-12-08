@@ -88,17 +88,32 @@ def admin_event(e):
     return bool(SESSION.fullmatch(str(p.get('unit') or '')))
 
 
-def admin_cred(e):
+def admin_cred(e, st, now):
     """fix 1 item 5: in vmadmin's session the sign-in is read by root (sudo's tools, the installer), by vmadmin, or
     by Claude Code itself run as claude (`claude auth status`, signin, rc-first). Any other uid there (a shell run
     as claude by sudo -u) is not vmadmin's act. G52 fix 2 item 2: Claude Code's binary counts only as the process
     read at the event (not gone, the same pid, exe and uid) started with no variable that loads other code
-    (BUN_BE_BUN=1 makes it a plain JavaScript runtime that would run anything, say from a git filter in a sync)."""
+    (BUN_BE_BUN=1 makes it a plain JavaScript runtime that would run anything, say from a git filter in a sync).
+    A84: one that passed so and then reads again while exiting (its exe already unreadable, 2026-12-09 trip of
+    `claude auth status` in the load test) still counts, for CLEARED_FOR s: the same pid, parent, binary and uid
+    as the process cleared alive (a zombie keeps its pid, so no other process holds it meanwhile)."""
     u = str(e.get('uid') or '')
     if u.isdigit() and u in ('0', str(e.get('auid') or '')):
         return True
     c = e.get('chain') or []
-    return (str(e.get('exe') or '').startswith(VERSIONS) and same_proc(e) and not c[0].get('gone') and not c[0].get('env'))
+    if not str(e.get('exe') or '').startswith(VERSIONS) or not c or not isinstance(c[0], dict) or c[0].get('gone') or c[0].get('env'):
+        return False
+    key = f'{e.get("pid")} {e.get("ppid")} {e.get("exe")} {e.get("uid")}'
+    cl = st.setdefault('cleared', {})
+    for k in [k for k, t in cl.items() if now - t > CLEARED_FOR]:
+        del cl[k]
+    if same_proc(e):
+        cl[key] = now
+        return True
+    return c[0].get('exe') is None and c[0].get('pid') == e.get('pid') and key in cl
+
+
+CLEARED_FOR = 60
 
 
 # G52 fix 2 item 2: what vmadmin's session may do as another user without a trip. Root's installers write the
@@ -137,7 +152,7 @@ def allowed_name(n):
 
 
 def new_state():
-    return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False}
+    return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False, 'cleared': {}}
 
 
 ALERT_TRIP_EVERY = 86400  # GUARD_ACT=alert: each kind of trip alerts once a day (fix 1 item 15)
@@ -398,7 +413,7 @@ def judge(st, ev):
         return out
     # t == 'event'
     adm = admin_event(ev)
-    skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev) else set())) if adm else set()
+    skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev, st, mono) else set())) if adm else set()
     if adm and not set(ev.get('keys') or []) - skip:
         return out
     who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'

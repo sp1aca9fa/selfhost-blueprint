@@ -600,6 +600,13 @@ test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Cla
   // Claude Code's binary started with a loader, or gone before its chain was read: not Claude Code's own read
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], as(CC, 1001, { env: ['BUN_BE_BUN'] }), adm)]))[0] ?? '', /^the sign-in read by .* started with BUN_BE_BUN/);
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], [{ pid: 9, gone: true }, { pid: 8, ppid: 7, exe: '/bin/sh', uid: 1001, unit: S }, sudo, SYSD], { ...adm, exe: CC, pid: 9, ppid: 8, uid: '1001' })]))[0] ?? '', /the sign-in read by/);
+  // A84 (2026-12-09 trip): Claude Code cleared alive reads again while exiting (its exe unreadable): still its own
+  // read for 60 s; never cleared alive, or later, it trips
+  const live = as(CC, 1001), dying = [{ ...live[0], exe: null }, ...live.slice(1)], o9 = { ...adm, exe: CC, pid: 9, ppid: 8, uid: '1001' };
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], dying, o9)]), [['arm']]);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], dying, o9)]))[0] ?? '', /the sign-in read by .*\(pid 9, 9 <- /);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), beat(40, 3), beat(70, 4), ev(70, 5, ['g52-cred'], dying, o9)]))[0] ?? '', /the sign-in read by/, 'after 60 s');
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], dying, { ...o9, ppid: 5 })]))[0] ?? '', /the sign-in read by/, 'another parent');
   // the binaries or launcher written as claude outside maintenance: the VM's own act
   const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1].replace(/ by .*/, ''), a[2]]);
   assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2 }])), [['what Claude Code runs at its start written', true]], 'one trip: the first key');
