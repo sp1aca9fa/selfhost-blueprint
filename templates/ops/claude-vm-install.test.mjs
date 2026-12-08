@@ -1086,7 +1086,7 @@ test('claude-vm: commands as claude run with an empty environment and no login s
   assert.match(sshLog()[0], / -t vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i .*TERM=xterm-256color \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ claude auth login$/);
   assert.ok(!sshLog().some((l) => /sudo -i|sudo -iu|bash -l/.test(l)));
   cli(['rc-first']);
-  assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --settings \/etc\/claude-code\/phone-settings\.json$/);
+  assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --spawn worktree --settings \/etc\/claude-code\/phone-settings\.json$/);
   assert.match(cli(['set-token'], { input: 'sk-ant-oat01-' + 'a'.repeat(40) + '\n' }).out, /for SIGNIN_MODE=token; \S+ has login/);
   assert.equal(cli(['bogus']).code, 2);
   assert.equal(cli([]).code, 2);
@@ -1440,7 +1440,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^systemctl stop claude-vm-guard\.service$/, /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c '\/bin\/cat /,
     /^systemctl start claude-vm-guard\.service$/,
     /^ssh .* sudo systemd-run --quiet --collect --unit=claude-vm-drill-[0-9a-f]{8} -p User=claude -- \/bin\/sh -c '\/bin\/cat /, /^virsh .*start claude-vm$/,
-    /^systemctl restart claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
+    /^systemctl stop claude-vm-guard\.service$/, /^systemctl start claude-vm-guard\.service$/, /^virsh .*start claude-vm$/];
   let last = -1;
   for (const re of steps) {
     const i = L.findIndex((l, k) => k > last && re.test(l));

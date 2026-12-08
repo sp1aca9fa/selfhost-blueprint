@@ -313,12 +313,16 @@ def judge(st, ev):
             if b and ev.get('boot') != b['boot']:
                 st['bye'] = None  # the reboot is over
             st['base'] = {k: ev.get(k) for k in keys} | ({'dirs': b['dirs']} if held else {})
+            # A84: verify deletes the VM's own wall for its host-only probe and loads it again; a beat in that gap
+            # is no new baseline (else the wall back, seen after the mark, reads as a change and trips).
+            if maint and ev.get('wall') is None and b and b.get('wall') is not None:
+                st['base']['wall'] = b['wall']
             # The wall, the rules and the watched folders are the same in every boot: a new baseline (a reboot,
             # the VM started again) is held to them, so a change made on disk and a clean reboot does not pass.
             # Only guest setup and verify (the maintenance mark) set them; a guard just started takes the first.
             x = st.get('expect')
             if maint or x is None:
-                st['expect'] = {'wall': ev.get('wall'), 'rules': ev.get('rules'), 'dirs': st['base']['dirs']}
+                st['expect'] = {'wall': st['base']['wall'], 'rules': ev.get('rules'), 'dirs': st['base']['dirs']}
             else:
                 for k, why in (('wall', "the VM's own wall"), ('rules', 'the audit rules')):
                     if ev.get(k) != x[k]:

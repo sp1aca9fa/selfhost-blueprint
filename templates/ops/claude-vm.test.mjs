@@ -378,7 +378,8 @@ test('the network, slice and guest wall templates render with the conf values an
   assert.equal(net.code, 0, net.out);
   for (const s of ['<name>claude-vm</name>', "<forward mode='nat'/>", "<bridge name='virbr-claude'",
     "xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'", "<dnsmasq:option value='server=/claude.ai/9.9.9.9'/>",
-    "<dnsmasq:option value='server=/claude.ai/1.1.1.1'/>", "<dnsmasq:option value='address=/#/'/>", "<dnsmasq:option value='log-queries'/>",
+    "<dnsmasq:option value='server=/claude.ai/1.1.1.1'/>", "<dnsmasq:option value='address=/#/'/>", "<dnsmasq:option value='no-resolv'/>", "<dnsmasq:option value='no-hosts'/>", // A84: else unlisted names go to the box's resolver
+    "<dnsmasq:option value='log-queries'/>",
     "<dnsmasq:option value='max-cache-ttl=3600'/>", // G52 hole 7: a cached answer never refills allow4
     "<dnsmasq:option value='nftset=/anthropic.com/claude.ai/claude.com/github.com/githubusercontent.com/npmjs.org/nodejs.org/ubuntu.com/4#inet#claude_vm_wall#allow4'/>",
     "<ip address='192.168.123.1' netmask='255.255.255.0'>",

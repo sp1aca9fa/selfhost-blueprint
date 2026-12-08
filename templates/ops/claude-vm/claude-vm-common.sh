@@ -78,6 +78,9 @@ load_vm_conf() {
   [ "$n" -ge 1 ] && [ "$n" -le 30 ] || { VMWHY="ALLOW_DOMAINS in $VMCONF names $n hosts (1 to 30)"; return 1; }
   # Every other name gets no answer (the longest match wins in dnsmasq); each answer for a listed name goes
   # into the wall's allow4 set before the VM gets it; every query goes to the journal for the guard.
+  # A84: address=/#/ alone still forwards to the box's resolv.conf (dnsmasq 2.91: the box's tailnet and every
+  # other name answered); no-resolv drops those servers, no-hosts the box's /etc/hosts.
+  DNS_OPTIONS+="    <dnsmasq:option value='no-resolv'/>"$'\n'"    <dnsmasq:option value='no-hosts'/>"$'\n'
   DNS_OPTIONS+="    <dnsmasq:option value='address=/#/'/>"$'\n'"    <dnsmasq:option value='nftset=$names/4#inet#claude_vm_wall#allow4'/>"$'\n'
   # G52 hole 7: an answer stays in dnsmasq's cache at most an hour, so a set emptied by a reboot or a failed
   # read fills again within the hour (a cached answer never passes through nftset).

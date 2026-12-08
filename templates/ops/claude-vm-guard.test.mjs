@@ -758,6 +758,10 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   // the wall missing trips, except under maintenance (verify deletes it on purpose)
   assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null })])).join(), /own wall (changed|is not loaded)/);
   assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: null, maint: true })])), []);
+  // A84: the wall back after the mark, its last beat in the gap: the baseline kept the wall (no trip)
+  assert.deepEqual(trips(judge([beat(1, 1), beat(3, 2, { maint: true }), beat(5, 3, { wall: null, maint: true }), beat(7, 4)])), []);
+  // a new wall after the gap still trips
+  assert.match(trips(judge([beat(1, 1), beat(3, 2, { wall: null, maint: true }), beat(5, 3, { wall: 'w2' })])).join(), /own wall changed/);
 });
 
 test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs it without sh -c, so the chain is claude <- tmux)', () => {
