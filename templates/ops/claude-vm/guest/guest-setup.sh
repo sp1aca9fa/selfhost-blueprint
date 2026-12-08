@@ -209,6 +209,10 @@ put "$t" "$ETC/sandbox.conf" 644
 rm -f "$t"
 U=0
 for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done
+# A84: the slices Claude's work runs in, each capped below the VM's memory (claude-work.slice).
+for u in 'system-claude\x2drc.slice' 'system-claude\x2dtmux.slice' 'system-claude\x2dvm\x2dloadtest.slice'; do
+  c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-work.slice" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED))
+done
 c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-tmux.tmpfiles" "$R/etc/tmpfiles.d/claude-tmux.conf" 644
 [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf
 CHANGED=$((c0 | CHANGED))

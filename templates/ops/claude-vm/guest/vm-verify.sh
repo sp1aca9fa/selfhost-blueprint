@@ -371,6 +371,10 @@ if [ -z "$act" ]; then check "no session unit runs" 0; else check "no session un
 # fix 1 item 1: io_uring off for every process (its opens pass the guard's path watches unseen)
 io="$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" || io=""
 if [ "$io" = 2 ]; then check "io_uring off" 0; else check "io_uring off" 1 "kernel.io_uring_disabled is ${io:-unreadable}, not 2: run claude-vm install"; fi
+# A84: Claude's work capped below the VM's memory (claude-work.slice): a full VM froze the guard stream
+sl=""
+for u in 'system-claude\x2drc.slice' 'system-claude\x2dtmux.slice' 'system-claude\x2dvm\x2dloadtest.slice'; do cmp -s "$GLIB/claude-work.slice" "$R/etc/systemd/system/$u" || sl+=" $u"; done
+if [ -z "$sl" ]; then check "work slices capped" 0; else check "work slices capped" 1 "not as claude-work.slice:$sl: run claude-vm install"; fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else

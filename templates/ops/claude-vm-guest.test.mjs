@@ -671,6 +671,9 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(read(r('etc/claude-vm/repos.conf')), read(join(GUEST, 'repos.conf')));
   for (const u of ['claude-rc@.service', 'claude-tmux@.service']) assert.equal(read(r(`etc/systemd/system/${u}`)), read(join(GUEST, u)));
   assert.equal(read(r('etc/tmpfiles.d/claude-tmux.conf')), read(join(GUEST, 'claude-tmux.tmpfiles')));
+  // A84: Claude's work in slices capped below the VM's memory (a full VM froze the guard stream; the box stopped it)
+  for (const u of ['system-claude\\x2drc.slice', 'system-claude\\x2dtmux.slice', 'system-claude\\x2dvm\\x2dloadtest.slice']) assert.equal(read(r(`etc/systemd/system/${u}`)), read(join(GUEST, 'claude-work.slice')), u);
+  assert.match(read(join(GUEST, 'claude-work.slice')), /^\[Slice\]\nMemoryHigh=70%\nMemoryMax=78%\nCPUWeight=50\nIOWeight=50\n$/m);
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-setup-repos')), join(LIBD, 'vm-setup-repos.sh'));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-wall-check')), join(LIBD, 'vm-wall-check.sh'));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-git-serve')), join(LIBD, 'vm-git-serve.sh'));
@@ -1682,10 +1685,10 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (29 of 29)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 29);
+  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 30);
   assert.doesNotMatch(a.out, /env is honored|restored/);
-  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
+  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
@@ -1762,7 +1765,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -2233,7 +2236,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (29 of 29)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -2277,6 +2280,8 @@ test('vm-verify: stale settings, a running unit or no sign-in stop before any se
     [() => fs.rmSync(H('.claude/.credentials.json')), 'signed in'],
     [() => w(r('proc/sys/kernel/io_uring_disabled'), '0\n'), 'io_uring off'], // fix 1 item 1: a VM set up before it
     [() => fs.rmSync(r('proc/sys/kernel/io_uring_disabled')), 'io_uring off'],
+    [() => fs.appendFileSync(r('etc/systemd/system/system-claude\\x2dtmux.slice'), 'MemoryMax=infinity\n'), 'work slices capped'], // A84: a full VM froze the guard stream
+    [() => fs.rmSync(r('etc/systemd/system/system-claude\\x2dvm\\x2dloadtest.slice')), 'work slices capped'],
   ];
   for (const [arrange, first] of cases) {
     fresh();
@@ -2574,6 +2579,8 @@ test('vm-loadtest: copies of saku and tora at origin/main, one install each, N l
   assert.equal(P.filter((l) => l.startsWith('pnpm typecheck in tora-')).length, 3);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.length === 10 && sr.every((l) => / -p User=claude .*-p ProtectHome=tmpfs -p BindPaths=\S+\/home\/claude\/loadtest .*-p NoNewPrivileges=yes /.test(l)), sr.join('\n'));
+  // A84: each in the capped slice, named as its template (the guard stream names the unit only then)
+  assert.ok(sr.every((l) => / --unit=claude-vm-loadtest@[a-z0-9-]+ --slice=system-claude\\x2dvm\\x2dloadtest\.slice /.test(l)), sr.join('\n'));
   // fix 3 item 3: the tmux units' sockets out of reach; the copies take no object from the checkout's files
   assert.ok(sr.every((l) => / -p InaccessiblePaths=-\/etc\/claude-vm -p InaccessiblePaths=-\/run\/claude-tmux /.test(l)), sr.join('\n'));
   const cl = log().filter((l) => / clone \S+ \S+ \S+ \S+\/code\/(saku|tora-v2) \S+\/loadtest\//.test(l));

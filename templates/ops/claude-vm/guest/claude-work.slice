@@ -1,0 +1,10 @@
+# A84 (load test, 2026-12-08): Claude's work, in the slices of the session units and of the load test, capped
+# below the VM's memory. With no swap, a full VM froze every process, the guard stream too, and the box stopped
+# the VM as if the stream were killed; capped, the kernel kills inside the slice and the rest runs on. Lower CPU
+# and IO weight than the system's 100: the guard stream and auditd come first. guest-setup.sh installs this file
+# as system-claude\x2drc.slice, system-claude\x2dtmux.slice and system-claude\x2dvm\x2dloadtest.slice.
+[Slice]
+MemoryHigh=70%
+MemoryMax=78%
+CPUWeight=50
+IOWeight=50

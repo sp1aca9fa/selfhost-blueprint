@@ -42,7 +42,7 @@ chmod 700 "$T"
 SP=""
 cleanup() {
   [ -z "$SP" ] || kill "$SP" 2>/dev/null || true
-  systemctl stop 'claude-vm-loadtest-*' >/dev/null 2>&1 || true
+  systemctl stop 'claude-vm-loadtest@*' >/dev/null 2>&1 || true
   [ -L "$LT" ] || asc /usr/bin/rm -rf "$LT" || echo "$NAME: could not remove $LT"
   rm -rf "$T" "$GTM"
 }
@@ -65,11 +65,13 @@ done
 # unit <name> <folder> <command...>: as claude, as the session units run, at most 30 minutes; output to the log.
 # A84: the command by its full path in the node folder (systemd-run looks a bare name up in root's PATH, not
 # the unit's, so a bare pnpm was "Failed to find executable").
+# A84: in the capped slice (claude-work.slice; a full VM froze the guard stream), named as the slice's template
+# so the guard stream names the unit.
 unit() {
   local n="$1" d="$2" c="$3"
   shift 3
   case "$c" in */*) ;; *) c="$NODEDIR/bin/$c" ;; esac
-  timeout 1860 systemd-run --quiet --wait --pipe --collect "--unit=claude-vm-loadtest-$n" -p User=claude -p Group=claude \
+  timeout 1860 systemd-run --quiet --wait --pipe --collect "--unit=claude-vm-loadtest@$n" --slice='system-claude\x2dvm\x2dloadtest.slice' -p User=claude -p Group=claude \
     -p "WorkingDirectory=$d" -p RuntimeMaxSec=1800 -p ProtectHome=tmpfs -p "BindPaths=$LT" -p "BindReadOnlyPaths=$H/.nvm" \
     -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux \
     -E "HOME=$LT/home" -E COREPACK_HOME=/opt/claude-vm/corepack -E "PATH=$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E CI=1 \
