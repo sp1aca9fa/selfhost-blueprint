@@ -105,7 +105,8 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; done
 if [ -n "$ef" ]; then while IFS= read -r l; do e+=("$l"); done <"$ef"; fi
 c="$1"; shift
-case "$c" in /usr/bin/tmux) c="$BIN/tmux" ;; esac
+# As systemd 255: a bare name is looked up in root's PATH, never the unit's -E PATH (A84: a bare pnpm failed).
+case "$c" in /usr/bin/tmux) c="$BIN/tmux" ;; /home/claude/.nvm/versions/node/*/bin/*) c="$BIN/\${c##*/}" ;; pnpm | node | corepack) echo "Failed to find executable $c: No such file or directory" >&2; exit 1 ;; esac
 cd "$d" || exit 1
 exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GUEST_ROOT="$GUEST_ROOT" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" FAKE_UNIT="$u" "$c" "$@"`,
   // A84 option A: vm-verify's inbox (its python joins the held command's namespaces as root, which a test run

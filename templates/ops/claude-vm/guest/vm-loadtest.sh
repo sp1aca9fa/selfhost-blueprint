@@ -63,15 +63,18 @@ for k in 0 1; do
 done
 
 # unit <name> <folder> <command...>: as claude, as the session units run, at most 30 minutes; output to the log.
+# A84: the command by its full path in the node folder (systemd-run looks a bare name up in root's PATH, not
+# the unit's, so a bare pnpm was "Failed to find executable").
 unit() {
-  local n="$1" d="$2"
-  shift 2
+  local n="$1" d="$2" c="$3"
+  shift 3
+  case "$c" in */*) ;; *) c="$NODEDIR/bin/$c" ;; esac
   timeout 1860 systemd-run --quiet --wait --pipe --collect "--unit=claude-vm-loadtest-$n" -p User=claude -p Group=claude \
     -p "WorkingDirectory=$d" -p RuntimeMaxSec=1800 -p ProtectHome=tmpfs -p "BindPaths=$LT" -p "BindReadOnlyPaths=$H/.nvm" \
     -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux \
     -E "HOME=$LT/home" -E COREPACK_HOME=/opt/claude-vm/corepack -E "PATH=$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E CI=1 \
     -E "npm_config_store_dir=$LT/store" -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks \
-    -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false "$@" </dev/null >>"$T/$n.log" 2>&1
+    -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false "$c" "$@" </dev/null >>"$T/$n.log" 2>&1
 }
 for k in saku tora; do
   for ((c = 1; c <= MAXN; c++)); do
