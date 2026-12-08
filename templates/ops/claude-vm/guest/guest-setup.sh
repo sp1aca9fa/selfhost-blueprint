@@ -127,7 +127,8 @@ v="$(asc "$NODE" --version 2>/dev/null)" || v=""
 put "$NODE" "$OPT/node" 755
 # pnpm through corepack, fetched as claude into a new folder, then made root's (no root ever runs code
 # from claude's files): sessions use it read-only through COREPACK_HOME.
-if [ ! -d "$OPT/corepack/v1/pnpm/$PNPM_VERSION" ]; then
+# pnpm 12 fetches its native part on the first run, so it runs once here (A84: sessions saw EROFS fetching it).
+if [ ! -d "$OPT/corepack/v1/pnpm/$PNPM_VERSION" ] || [ ! -e "$OPT/corepack/.ran-$PNPM_VERSION" ]; then
   CHANGED=1
   rm -rf "$OPT/corepack.new"
   install -d -m 755 "$OPT"
@@ -136,6 +137,10 @@ if [ ! -d "$OPT/corepack/v1/pnpm/$PNPM_VERSION" ]; then
   asc /usr/bin/env COREPACK_HOME="$OPT/corepack.new" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$R$NODEDIR/bin/corepack" install -g "pnpm@$PNPM_VERSION" ||
     fail "corepack could not fetch pnpm@$PNPM_VERSION"
   [ -d "$OPT/corepack.new/v1/pnpm/$PNPM_VERSION" ] || fail "corepack left no pnpm $PNPM_VERSION in $OPT/corepack.new"
+  # From /: corepack reads .corepack.env in the current folder (root's, which claude cannot open).
+  asc /usr/bin/env -C / COREPACK_HOME="$OPT/corepack.new" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PATH="$R$NODEDIR/bin:/usr/bin:/bin" "$R$NODEDIR/bin/corepack" pnpm --version >/dev/null ||
+    fail "pnpm $PNPM_VERSION does not run from $OPT/corepack.new"
+  : >"$OPT/corepack.new/.ran-$PNPM_VERSION"
   chown -R root:root "$OPT/corepack.new"
   chmod -R go-w,a+rX "$OPT/corepack.new"
   chmod 755 "$OPT/corepack.new"
@@ -301,7 +306,7 @@ printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"
 put "$t" "$R/etc/ssh/authorized_keys/vmfetch" 644
 rm -f "$t"
 for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify \
-  vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest; do
+  vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
 done
 

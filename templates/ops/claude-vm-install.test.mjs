@@ -1016,7 +1016,7 @@ test('claude-vm sync: git with gc and maintenance off; it fails when main or ori
   g(T, 'init', '-q', '-b', 'main', seed);
   g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one');
   g(seed, 'push', '-q', origin, 'main');
-  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('s=$?; sleep 1; exit', 's=$?; exit').replaceAll('/home/claude/code/saku', dir)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('s=$?; sleep 1; exit', 's=$?; exit').replaceAll('/home/claude/code/saku', dir).replaceAll('/usr/local/sbin/vm-settings-gate', join(import.meta.dirname, 'claude-vm/guest/vm-settings-gate.py'))], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
   const loose = join(T, 'loose'), packed = join(T, 'packed');
   g(T, 'clone', '-q', origin, loose);
   g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'two');
@@ -1052,6 +1052,32 @@ test('claude-vm sync: git with gc and maintenance off; it fails when main or ori
   const h = cli(['sync', 'saku']);
   assert.equal(h.code, 1);
   assert.match(h.out, /^claude-vm: FAIL: sync saku: main adds \.claude\/settings\.json, which the VM holds as an untracked \{\} stand-in: nothing merged/m);
+  fs.rmSync(f('ssh-rc'));
+  // A84: main's project settings may set only what the managed settings override (permissions, sandbox, hooks);
+  // an env or a key helper would run outside the sandbox in Remote Control's sessions: exit 4, each key named,
+  // nothing merged. A change within the allowed keys merges.
+  const gt = join(T, 'gated');
+  g(T, 'clone', '-q', origin, gt);
+  w(join(seed, '.claude/settings.json'), '{"permissions":{"allow":["Bash(ls)"]},"sandbox":{},"hooks":{}}\n');
+  g(seed, 'add', '.claude/settings.json');
+  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'four');
+  g(seed, 'push', '-q', origin, 'main');
+  const fine = sync(gt);
+  assert.equal(fine.status, 0, fine.stderr + fine.stdout);
+  w(join(seed, '.claude/settings.json'), '{"permissions":{},"env":{"BASH_ENV":"/x"},"apiKeyHelper":"x"}\n');
+  g(seed, 'add', '.claude/settings.json');
+  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'five');
+  g(seed, 'push', '-q', origin, 'main');
+  const before = g(gt, 'rev-parse', 'HEAD');
+  const gated = sync(gt);
+  assert.equal(gated.status, 4, gated.stderr);
+  assert.equal(gated.stdout, 'unsafe .claude/settings.json apiKeyHelper\nunsafe .claude/settings.json env\n');
+  assert.equal(g(gt, 'rev-parse', 'HEAD'), before);
+  w(f('ssh-out'), gated.stdout);
+  w(f('ssh-rc'), '4\n');
+  const hg = cli(['sync', 'saku']);
+  assert.equal(hg.code, 1);
+  assert.match(hg.out, /^claude-vm: FAIL: sync saku: main's project settings set what Remote Control's sessions would run outside the sandbox \(\.claude\/settings\.json apiKeyHelper,\.claude\/settings\.json env\): nothing merged/m);
   fs.rmSync(f('ssh-rc'));
 });
 
@@ -1283,7 +1309,8 @@ case "$c" in
     echo $([ ! -e "$r/claude-vm-guard.maint" ] || echo maint) $([ ! -e "$r/claude-vm-guard.drill" ] || echo drill) >>"$FAKE/marks-at-back"
     [ ! -f "$FAKE/bin-left" ] ;;
   "systemctl is-active "*) for u in \${c#systemctl is-active }; do [ -f "$FAKE/inactive" ] && echo inactive || echo active; done ;;
-  "systemctl show -p NRestarts --value "*) for u in \${c#systemctl show -p NRestarts --value }; do cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
+  # as systemd prints it: a blank line between units (A84 run 21: the join read "0  0  0" and failed)
+  "systemctl show -p NRestarts --value "*) s=; for u in \${c#systemctl show -p NRestarts --value }; do printf "$s"; s='\\n'; cat "$FAKE/nrestarts" 2>/dev/null || echo 0; done ;;
   # each session's core limit (fix 1 item 2; $FAKE/core-on: one may dump)
   "for p in \\$(systemctl show -p MainPID --value "*prlimit*) for u in 1 2 3; do echo "0 0"; done; [ ! -f "$FAKE/core-on" ] || echo "0 unlimited" ;;
   # claude's processes' environments, as claude (fix 1 item 6): $FAKE/env-<what> adds that variable's name;
@@ -1301,7 +1328,7 @@ case "$c" in
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
   # needrestart: $FAKE/nr-restarts restarts the stream (a new pid), $FAKE/nr-fail fails
-  "systemctl show -p MainPID --value claude-guard-stream.service auditd.service") cat "$FAKE/stream-pid" 2>/dev/null || echo 412; echo 388 ;;
+  "systemctl show -p MainPID --value claude-guard-stream.service auditd.service") cat "$FAKE/stream-pid" 2>/dev/null || echo 412; echo; echo 388 ;;
   "sudo needrestart -r a -q") [ ! -f "$FAKE/nr-restarts" ] || echo 999 >"$FAKE/stream-pid"; [ ! -f "$FAKE/nr-fail" ] ;;
   # the sessions started: a lookup from the VM, a connection, allow4 filled ($FAKE/no-<what>: not that one)
   "sudo sh -c 'mkdir -p /etc/systemd/system/multi-user.target.wants && "*)
@@ -1373,14 +1400,16 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   }
   // fix 1 item 6: the environment script itself, run here as this user: a process of this uid holding a token-like
   // variable is named, its value never printed
-  const kid = spawn('sleep', ['30'], { env: { PATH: process.env.PATH, VERIFY_X_TOKEN: 'v1', VERIFY_Y: 'a-sk-ant-zzz' } });
+  // A84 run 22: a phone session's own pass passes only in Claude Code in a claude-rc@ unit; here (no such unit) it is named
+  const kid = spawn('sleep', ['30'], { env: { PATH: process.env.PATH, VERIFY_X_TOKEN: 'v1', VERIFY_Y: 'a-sk-ant-zzz', CLAUDE_CODE_SESSION_ACCESS_TOKEN: 'sk-ant-oat01-v3' } });
   try {
     for (let i = 0; i < 50 && !fs.existsSync(`/proc/${kid.pid}/environ`); i++) spawnSync('sleep', ['0.1']);
     const o = spawnSync('python3', ['-I', '-'], { input: read(f('env-script')), encoding: 'utf8' });
     assert.match(o.stdout, /^read [1-9]\d* \d+$/m, o.stdout + o.stderr);
     assert.match(o.stdout, /^var VERIFY_X_TOKEN$/m);
     assert.match(o.stdout, /^var VERIFY_Y$/m);
-    assert.ok(!/v1|zzz/.test(o.stdout), o.stdout);
+    assert.match(o.stdout, /^var CLAUDE_CODE_SESSION_ACCESS_TOKEN$/m);
+    assert.ok(!/v1|zzz|v3/.test(o.stdout), o.stdout);
   } finally { kid.kill(); }
   // G52 fix 2 (triage 2 item 6): the API and bridge script, run here with this sleep's binary as the versions
   // folder: a process holding either name is named, its value never printed, another name not at all

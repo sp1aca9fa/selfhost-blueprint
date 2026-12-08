@@ -165,7 +165,9 @@ case "$cmd" in
     rc=0
     out="$(vm "$AS $GIT -C $d fetch --quiet origin && s=0 && \
       for p in \$($AS $GIT -C $d diff --name-only --diff-filter=A HEAD origin/main -- .claude/settings.json .claude/settings.local.json .mcp.json); do \
-        if $AS /usr/bin/test -e $d/\$p -o -L $d/\$p; then echo standin \$p; s=3; fi; done && { [ \$s = 0 ] || exit 3; } && \
+        if $AS /usr/bin/test -e $d/\$p -o -L $d/\$p; then echo standin \$p; s=3; fi; done && \
+      { [ \$s != 0 ] || for p in \$($AS $GIT -C $d diff --no-renames --name-only --diff-filter=d HEAD origin/main -- .claude/settings.json .claude/settings.local.json); do \
+        $AS $GIT -C $d show origin/main:\$p | /usr/local/sbin/vm-settings-gate \$p || s=4; done; } && { [ \$s = 0 ] || exit \$s; } && \
       $AS $GIT -C $d merge --ff-only --quiet origin/main && \
       $AS /usr/bin/test -f $d/.git/refs/heads/main -a ! -L $d/.git/refs/heads/main && \
       $AS /usr/bin/test -f $d/.git/refs/remotes/origin/main -a ! -L $d/.git/refs/remotes/origin/main && \
@@ -174,6 +176,10 @@ case "$cmd" in
     if [ "$rc" = 3 ]; then
       p="$(sed -n 's/^standin //p' <<<"$out" | paste -sd' ' -)"
       fail "sync $1: main adds ${p:-a settings file}, which the VM holds as an untracked {} stand-in: nothing merged. Read the new file on GitHub first (it becomes the sessions' project settings), then remove the stand-in in the VM (ssh -i ~/.ssh/claude-vm vmadmin@$VM_IP 'sudo rm $d/<path>'), run claude-vm sync $1 again, then claude-vm setup-repos"
+    fi
+    if [ "$rc" = 4 ]; then
+      p="$(sed -n 's/^unsafe //p' <<<"$out" | paste -sd',' -)"
+      fail "sync $1: main's project settings set what Remote Control's sessions would run outside the sandbox (${p:-unreadable}): nothing merged. Remove those keys from main (a session on the PC can), then run claude-vm sync $1 again (A84; only permissions, sandbox and hooks may be set there)"
     fi
     [ "$rc" = 0 ] && [ -n "$out" ] ||
       fail "sync $1: the fetch, the fast-forward or the check that refs/heads/main and refs/remotes/origin/main are still loose files failed (run claude-vm setup-repos to put them back)"
@@ -228,7 +234,7 @@ case "$cmd" in
     n="${2:-p$(date +%m%d-%H%M)}"
     [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || fail "'$n' is not a worktree name (a-z, 0-9, -)"
     d="/home/claude/code/$1/.claude/worktrees/$n" s="/run/claude-tmux/$1.sock"
-    vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --settings $PHONE" ||
+    vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --setting-sources user --settings $PHONE" ||
       fail "no worktree or window for $n"
     vmt "sudo -u claude /usr/bin/tmux -S $s attach -t $1" ;;
   verify)
@@ -409,7 +415,8 @@ case "$cmd" in
       if vm "$(uon $on)" && all_active 24; then
         sleep 30
         a="$(vm "systemctl is-active $on" 2>/dev/null)" || a=""
-        r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | paste -sd' ' -)" || r=""
+        # A84 run 21: systemctl show puts a blank line between units; dropped before the join
+        r="$(vm "systemctl show -p NRestarts --value $on" 2>/dev/null | grep -v '^$' | paste -sd' ' -)" || r=""
         [ "$(grep -cx active <<<"$a")" = "${#REPOS[@]}" ] && [[ "$r" =~ ^0( 0)*$ ]] && [ "$(wc -w <<<"$r")" = "${#REPOS[@]}" ] && x=0
       fi
       check "units: $SIGNIN_MODE mode's ${#REPOS[@]} units active, no restart in 30 s" "$x" "(signed in? claude-vm status shows why)"
@@ -424,10 +431,16 @@ case "$cmd" in
     # fix 1 item 6: no process of claude's holds a token in its environment (Yama blocks only attach, so a tool
     # outside the sandbox could read one there). Read as claude, the variables' names only leave the VM; an
     # environment closed to claude counts as checked. Token mode's CLAUDE_CODE_OAUTH_TOKEN is G55's accepted limit.
+    # A84 run 22 (the owner accepted it, 2026-12-08): Remote Control starts each phone session's child with that
+    # session's own pass, CLAUDE_CODE_SESSION_ACCESS_TOKEN (not the account sign-in); allowed only in Claude Code's
+    # own binary in a claude-rc@ unit's cgroup (root's: a process of claude's cannot move into it), any other a FAIL.
+    # Run 23 on the box: that pass is of type sk-ant-si- (session only; matched none of the sign-in's values), so only
+    # that type passes; a sign-in's sk-ant-oat or any other value under that name stays a FAIL.
     if [ "${#FAILED[@]}" = 0 ]; then
       e="$(vm "sudo -u claude /usr/bin/python3 -I -" 2>/dev/null <<'PY'
-import os
+import os, re
 me, n, shut, hit = str(os.getuid()), 0, 0, set()
+RCU = re.compile(r'0::/system\.slice/system-claude\\x2drc\.slice/claude-rc@[A-Za-z0-9._-]+\.service')
 for p in os.listdir('/proc'):
     if not p.isdigit() or int(p) == os.getpid():
         continue
@@ -445,8 +458,14 @@ for p in os.listdir('/proc'):
     except OSError:
         continue
     n += 1
+    try:
+        rc = RCU.fullmatch(open(f'/proc/{p}/cgroup').read().strip()) and os.readlink(f'/proc/{p}/exe').startswith('/home/claude/.local/share/claude/versions/')
+    except OSError:
+        rc = False
     for v in env.split(b'\0'):
         k = v.partition(b'=')[0]
+        if k == b'CLAUDE_CODE_SESSION_ACCESS_TOKEN' and rc and v.partition(b'=')[2].startswith(b'sk-ant-si-'):
+            continue
         if k.endswith(b'_TOKEN') or b'sk-ant-' in v:
             hit.add(k.decode(errors='replace'))
 print('read', n, shut)
@@ -553,7 +572,8 @@ PY
     # Only services on old libraries restart, so on a fresh boot this shows needrestart runs with the guard's
     # conf and restarts neither, not the case of an upgrade that replaced their libraries.
     if [ "${#FAILED[@]}" = 0 ]; then
-      gpids() { vm "systemctl show -p MainPID --value claude-guard-stream.service auditd.service" 2>/dev/null | paste -sd' ' -; }
+      # A84 run 24: the blank line systemctl show puts between units (as run 21's) dropped before the join
+      gpids() { vm "systemctl show -p MainPID --value claude-guard-stream.service auditd.service" 2>/dev/null | grep -v '^$' | paste -sd' ' -; }
       x=1 why="no running claude-guard-stream and auditd" p0="$(gpids)"
       if [[ "$p0" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
         why="needrestart -r a failed in the VM"

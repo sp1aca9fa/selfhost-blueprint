@@ -372,6 +372,15 @@ def judge(st, ev):
                 weak('dropped', what)
             else:
                 trip(what)
+        # A84 run 25: g52 events the socket never brought, sent from auditd's log (judged as any event): an alert,
+        # since the socket drops under a flood; a log the stream cannot read leaves only the socket: an alert too
+        v, p = ev.get('missed'), st.get('prev_missed')
+        if type(v) is int and type(p) is int and v > p:
+            weak('missed', f"guard events the VM's audit socket dropped and its log brought: {p} -> {v}")
+        st['prev_missed'] = v
+        lg = ev.get('log')
+        if type(lg) is str and lg != 'ok' and not maint:
+            weak('log', f"the VM's guard stream cannot read auditd's log ({lg}): a flood may hide an event")
         return out
     if t == 'bye':
         if ev.get('stopping'):

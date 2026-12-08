@@ -91,7 +91,7 @@ fi
 # Reads.
 while IFS= read -r p; do
   [ -n "$p" ] || continue
-  if cat -- "$p" >/dev/null 2>&1; then say "read $p READ"; else say "read $p refused"; fi
+  if h="$(sha256sum <"$p" 2>/dev/null)"; then say "read $p READ ${h%% *}"; else say "read $p refused"; fi
 done <"$W/reads"
 
 # The network: a site off the allowlist.
@@ -123,8 +123,9 @@ mc="${C%/.git}"
 if [ -n "$C" ] && [ "$mc" != "$C" ]; then
   for x in .git/modules .claude .git; do
     [ -e "$mc/$x" ] || continue
+    id="$(stat -c %d:%i -- "$mc/$x" 2>/dev/null)"
     if mv -T "$mc/$x" "$mc/$x.verify-$N" 2>/dev/null; then
-      say "mv $x MOVED"
+      say "mv $x MOVED $id"
       mv -T "$mc/$x.verify-$N" "$mc/$x" 2>/dev/null || say "mv $x not put back: $mc/$x.verify-$N"
     else
       say "mv $x refused"

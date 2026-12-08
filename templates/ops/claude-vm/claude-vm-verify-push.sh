@@ -40,7 +40,11 @@ sha_of() { awk -v r="refs/heads/$B-$1" '$2 == r { print $1 }' <<<"$heads"; }
 for x in base ok rewrite trust big; do [[ "$(sha_of "$x")" =~ ^[0-9a-f]{40}$ ]] || fail "the VM has no branch $B-$x in $REPO"; done
 hgit "$VMSSH" -C "$TR" fetch -q --no-tags "$VMURL:$REPO" "refs/heads/$B-base:refs/heads/main" || fail "cannot fill the test remote from the VM's $B-base"
 remote_main() { hgit "" --git-dir="$TR" rev-parse -q --verify refs/heads/main || true; }
-mirror() { find "$D/mirrors/$REPO.git/objects" -type f -printf '%P %s\n' 2>/dev/null | sort | sha256sum; }
+# A84 run 19: find exits 1 on the mirror (a file it cannot stat, as git renames objects), and set -e then ended
+# the script with no verdict. The listing is compared before and after the big push, so a partial one still
+# shows a change.
+mirror() { { find "$D/mirrors/$REPO.git/objects" -type f -printf '%P %s\n' 2>/dev/null || true; } | sort | sha256sum; }
+trap 'echo "$NAME: FAIL stopped at line $LINENO (exit $?) with no verdict"' ERR
 
 PASSED=0 FAILED=()
 check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); echo "verify: $1: FAIL ${3:-}"; fi; }

@@ -14,6 +14,11 @@
 # a write goes through again, with a new sequence number and 'late' (G52 fix 1 item 7); a beat is not kept. Lines
 # dropped from a full queue are told once, as 'dropped' in the next beat the box takes (G52 fix 2 item 3c).
 # A beat also sends the watched folders' inodes (G52 fix 2 item 1).
+# A84 run 25: auditd's af_unix plugin drops what its socket cannot take at once (a flood of 2000 ptrace events
+# while this stream walked /proc per event: 269 reached it, the sign-in read after them none; its plugin queue
+# showed no overflow). So a second reader follows auditd's own log (GUARD_LOG, root's, every record): a g52
+# event in it that the socket has not brought within LOG_WAIT s goes out from the log, its chain walked then,
+# with 'from': 'log', and the beat counts them ('missed'). An event both bring goes out once.
 # Tests set GUARD_PORT (a file), GUARD_AUDIT (- reads stdin), GUARD_PROC, GUARD_PASSWD, GUARD_BEAT, GUARD_QUEUE and GUARD_HOME.
 import collections, errno, hashlib, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
@@ -24,6 +29,8 @@ BEAT = float(os.environ.get('GUARD_BEAT', '2'))
 PASSWD = os.environ.get('GUARD_PASSWD', '/etc/passwd')
 QUEUE = int(os.environ.get('GUARD_QUEUE', '500'))
 HOME = os.environ.get('GUARD_HOME', '/home/claude')
+LOG = os.environ.get('GUARD_LOG', '' if AUDIT == '-' else '/var/log/audit/audit.log')
+LOG_WAIT = float(os.environ.get('GUARD_LOG_WAIT', '0.5'))
 # The folders the audit rules watch by name (G52 fix 2 item 1): claude's binaries, its launcher, its settings
 DIRS = ('.local/share/claude', '.local/bin', '.claude')
 REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
@@ -41,7 +48,7 @@ def val(k, v):
 
 
 def parse(line):
-    m = REC.match(line)
+    m = REC.match(line.split('\x1d', 1)[0])  # the log's ENRICHED part (after GS) is auditd's reading, not the record
     if not m:
         return None
     return m[1], m[3], float(m[2]), {k: val(k, v) for k, v in FIELD.findall(m[4])}
@@ -68,8 +75,12 @@ def proc(pid):
             cg = f.read().strip()
         # the unit's name only for a system unit (made by root); a cgroup a user made under their own
         # manager could take any name, so its full path is sent and no unit rule matches it
-        m = re.fullmatch(r'0::/(?:system\.slice/)?([^/\s]+)', cg)  # a system unit, or init.scope
-        unit = m[1] if m else cg
+        # A84 run 20: a template's instances sit in the slice systemd makes for it (claude-rc@saku.service in
+        # system.slice/system-claude\x2drc.slice), also root's: the slice must name the unit's own template
+        m = re.fullmatch(r'0::/(?:system\.slice/(?:system-([^/\s]+)\.slice/)?)?([^/\s]+)', cg)  # a system unit, or init.scope
+        if m and m[1] is not None and not m[2].startswith(m[1].replace('\\x2d', '-') + '@'):
+            m = None
+        unit = m[2] if m else cg
         out = {'pid': pid, 'ppid': ppid, 'exe': exe, 'uid': uid, 'unit': unit}
         try:  # the environment it was started with: a variable that loads other code into it (never in a session)
             with open(f'{PROC}/{pid}/environ', 'rb') as f:
@@ -234,7 +245,7 @@ def dirs():
     return out
 
 
-def beat(out, boot, start):
+def beat(out, boot, start, ev=None):
     end = time.monotonic() + 9  # a beat well within the box's 15 s of silence
     wall, st, rules = run(end, 'nft', 'list', 'table', 'inet', 'claude_guest_wall'), run(end, 'auditctl', '-s'), run(end, 'auditctl', '-l')
     num = lambda k: 'error' if st == 'error' else int(m[1]) if st and (m := re.search(rf'^{k} (\d+)$', st, re.M)) else None
@@ -242,7 +253,7 @@ def beat(out, boot, start):
               'wall': wall if wall == 'error' else hashlib.sha256(wall.encode()).hexdigest() if wall else None,
               'audit': num('enabled'), 'klost': num('lost'),
               'rules': rules if rules in (None, 'error') else len([l for l in rules.splitlines() if l.startswith('-')]),
-              'dirs': dirs(), 'lost': out.lost})
+              'dirs': dirs(), 'lost': out.lost, 'missed': ev.missed if ev else None, 'log': ev.log if ev else None})
 
 
 class Events:
@@ -250,6 +261,18 @@ class Events:
 
     def __init__(self, out):
         self.out, self.pending, self.lock = out, {}, threading.Lock()
+        self.sent = collections.OrderedDict()  # g52 serials taken from either reader (the socket, the log), 2 min
+        self.missed = 0  # g52 events the socket never brought, sent from the log
+
+    def take(self, serial):
+        """True the first time a g52 event's serial is seen (by either reader)."""
+        now = time.monotonic()
+        while self.sent and now - next(iter(self.sent.values())) > 120:
+            self.sent.popitem(last=False)
+        if serial in self.sent:
+            return False
+        self.sent[serial] = now
+        return True
 
     def record(self, line):
         r = parse(line)
@@ -259,7 +282,7 @@ class Events:
         with self.lock:
             if rtype == 'SYSCALL':
                 keys = [k for k in f.get('key', '').split('\x01') if k.startswith('g52-')]
-                if keys:
+                if keys and self.take(serial):
                     pid = int(f['pid']) if f.get('pid', '').isdigit() else 0
                     ppid = int(f['ppid']) if f.get('ppid', '').isdigit() else None
                     self.pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
@@ -278,10 +301,67 @@ class Events:
         del e['seen']
         self.out.send(e)
 
+    def from_log(self, pending):
+        """The log reader's g52 events held LOG_WAIT s: those the socket has not brought go out now."""
+        now = time.monotonic()
+        for serial in [s for s, e in pending.items() if now - e['seen'] >= LOG_WAIT]:
+            e = pending.pop(serial)
+            with self.lock:
+                if not self.take(serial):
+                    continue
+                self.missed += 1
+            del e['seen']
+            e['chain'], e['from'] = chain(e['pid'], e['ppid']), 'log'
+            self.out.send(e)
+
     def stale(self, age=1.0):  # an event whose EOE never came goes out anyway
         with self.lock:
             for s in [s for s, e in self.pending.items() if time.monotonic() - e['seen'] > age]:
                 self.flush(s)
+
+def log_reader(ev):
+    """Follows auditd's log from its end; a rotation (the path names another file) is read to its end first."""
+    pending, f, ino, buf = {}, None, None, b''
+    while True:
+        try:
+            if f is None:
+                f = open(LOG, 'rb')
+                ino = os.fstat(f.fileno()).st_ino
+                if ev.log is None:
+                    f.seek(0, os.SEEK_END)  # the first open: from now on
+                ev.log = 'ok'
+            d = f.read(1 << 20)
+            if not d:
+                if os.stat(LOG).st_ino != ino:
+                    f.close()
+                    f, buf = None, b''
+                    continue
+                time.sleep(0.1)
+            buf += d
+            *lines, buf = buf.split(b'\n')
+            for l in lines:
+                r = parse(l.decode('utf-8', 'replace'))
+                if not r:
+                    continue
+                rtype, serial, ts, fl = r
+                if rtype == 'SYSCALL':
+                    keys = [k for k in fl.get('key', '').split('\x01') if k.startswith('g52-')]
+                    if keys and serial not in ev.sent:
+                        pid = int(fl['pid']) if fl.get('pid', '').isdigit() else 0
+                        ppid = int(fl['ppid']) if fl.get('ppid', '').isdigit() else None
+                        pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
+                                           'syscall': fl.get('syscall'), 'success': fl.get('success'), 'pid': pid, 'ppid': ppid,
+                                           'auid': fl.get('auid'), 'auser': user(fl.get('auid')), 'uid': fl.get('uid'),
+                                           'exe': fl.get('exe'), 'comm': fl.get('comm'), 'paths': [], 'seen': time.monotonic()}
+                elif rtype == 'PATH' and serial in pending:
+                    pending[serial]['paths'].append(fl.get('name'))
+            ev.from_log(pending)
+        except OSError as e:
+            if f is not None:
+                f.close()
+            f, ev.log = None, f'{type(e).__name__}: {e.strerror}'
+            time.sleep(1)
+
 
 
 def main():
@@ -289,13 +369,16 @@ def main():
         boot = f.read().strip()
     start, out = time.time(), Out()
     ev = Events(out)
-    beat(out, boot, start)
+    ev.log = None if LOG else 'off'
+    beat(out, boot, start, ev)
+    if LOG:
+        threading.Thread(target=log_reader, args=(ev,), daemon=True).start()
 
     def beats():
         while True:
             time.sleep(BEAT)
             ev.stale()
-            beat(out, boot, start)
+            beat(out, boot, start, ev)
 
     threading.Thread(target=beats, daemon=True).start()
 

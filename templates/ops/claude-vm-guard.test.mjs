@@ -93,6 +93,35 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   assert.equal(lost.why, 'the audit socket closed');
 });
 
+test('A84 run 25: a g52 event the audit socket dropped goes out from auditd\'s log (once, also across a rotation and with ENRICHED fields); one both bring goes out once', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'], 900: [1, '/usr/bin/cat', 1001, '/system.slice/x.service'] });
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', systemctl: 'exit 1', auditctl: 'exit 0' })) { w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755); }
+  const rec = (n, key = 'g52-cred', tail = '') => [
+    `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=900 auid=4294967295 uid=1001 comm="cat" exe="/usr/bin/cat" key="${key}"${tail}`,
+    `type=PATH msg=audit(1765000000.1:${n}): item=0 name="/etc/claude-vm/token.env"${tail}`,
+    `type=EOE msg=audit(1765000000.1:${n}): `].join('\n') + '\n';
+  const log = join(T, 'audit.log');
+  w(log, rec(40)); // before the start: not sent
+  w(join(T, 'add1'), rec(50) + rec(51) + rec(52, 'g52-cred', '\x1dUID="claude" ARCH=x86_64') + rec(55, 'other'));
+  w(join(T, 'add2'), rec(53));
+  w(join(T, 'sock'), rec(51) + rec(54));
+  const port = join(T, 'port');
+  w(port);
+  const sh = `{ sleep 0.7; cat add1 >> audit.log; sleep 0.3; mv audit.log audit.log.1; cat add2 > audit.log; sleep 1.5; cat sock; sleep 1.2; } | python3 -I ${STREAM}`;
+  const p = spawnSync('bash', ['-c', sh], {
+    cwd: T, encoding: 'utf8', timeout: 30000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_LOG: log, GUARD_LOG_WAIT: '0.3', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '1', GUARD_HOME: join(T, 'home') },
+  });
+  assert.equal(p.status, 1, p.stderr);
+  const lines = fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const evs = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(evs.map((e) => [e.serial, e.from ?? 'socket']), [['50', 'log'], ['51', 'log'], ['52', 'log'], ['53', 'log'], ['54', 'socket']]);
+  assert.deepEqual([evs[2].paths, evs[2].keys, evs[0].chain.map((c) => c.pid)], [['/etc/claude-vm/token.env'], ['g52-cred'], [900, 1]]);
+  const beats = lines.filter((l) => l.t === 'beat');
+  assert.deepEqual([beats[0].missed, beats.at(-1).missed, beats.at(-1).log], [0, 4, 'ok']);
+});
+
 test('G52 stream: the top process carries its unit\'s MainPID (asked once for the main and an orphan within the second); a process gone is followed by the parent the record names', () => {
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
@@ -108,6 +137,25 @@ test('G52 stream: the top process carries its unit\'s MainPID (asked once for th
   assert.equal(fs.readFileSync(join(T, 'systemctl.log'), 'utf8'), 'show -p MainPID --value claude-rc@saku.service\n', 'asked for 600, kept for 600 and the orphan 650');
   assert.deepEqual(e[3].chain.map((p) => [p.pid, !!p.gone, p.unit]), [[9, true, undefined], [8, false, '0::/user.slice/user-1000.slice/session-3.scope'], [1, false, 'init.scope']]);
   assert.equal(e[3].ppid, 8);
+});
+
+// A84 run 20: on the VM a template's instance sits in the slice systemd makes for the template; the guard read
+// the whole path, matched no unit rule and tripped on Claude Code's own read of its sign-in
+test('G52 stream: a unit in its template\'s slice is sent by its name with its MainPID; one in another slice, or below a unit, whole', () => {
+  procTree({
+    1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
+    600: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/system-claude\\x2drc.slice/claude-rc@saku.service'],
+    610: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/system-getty.slice/claude-rc@saku.service'],
+    620: [1, '/home/claude/.local/share/claude/versions/2.1.0', 1001, '/system.slice/system-claude\\x2drc.slice/claude-rc@saku.service/sub'],
+  });
+  const sc = (n, pid) => `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=${pid} auid=4294967295 uid=1001 exe="/usr/bin/x" key="g52-cred"\ntype=EOE msg=audit(1765000000.1:${n}): `;
+  const { lines } = stream([sc(1, 600), sc(2, 610), sc(3, 620), ''].join('\n'), { systemctl: 'echo 600' });
+  const e = lines.filter((l) => l.t === 'event');
+  assert.deepEqual(e.map((x) => [x.chain[0].unit, x.chain[0].main]), [
+    ['claude-rc@saku.service', 600],
+    ['0::/system.slice/system-getty.slice/claude-rc@saku.service', undefined],
+    ['0::/system.slice/system-claude\\x2drc.slice/claude-rc@saku.service/sub', undefined],
+  ]);
 });
 
 // fix 2 item 3a: an orphan's flood of events asks systemctl once a second, not once an event (each ask held the
@@ -388,6 +436,9 @@ test('G52 guard: Claude Code in its session reads the sign-in quietly; anything 
   const up = [{ pid: 50, ppid: 40, exe: '/usr/bin/dpkg', uid: 0, unit: 'unattended-upgrades.service' }, SYSD];
   assert.deepEqual(judge([beat(1, 1), { t: 'audit', now: 2, seq: 2, type: 'CONFIG_CHANGE', auser: 'vmadmin', fields: {} }, ev(3, 3, ['g52-guard'], up), ev(4, 4, ['g52-mod'], up)]).map((a) => a.slice(0, 2)),
     [['arm'], ['alert', 'guard-dpkg'], ['alert', 'mod']]);
+  // A84 run 25: events the log brought after the socket dropped them, and a log the stream cannot read, alert
+  assert.deepEqual(judge([beat(1, 1, { missed: 0, log: 'ok' }), beat(2, 2, { missed: 3, log: 'ok' }), beat(3, 3, { missed: 3, log: 'PermissionError: Permission denied' })]).map((a) => a.slice(0, 2)),
+    [['arm'], ['alert', 'missed'], ['alert', 'log']]);
   // one trip until reset; a drill's trips are recorded but do not latch
   assert.equal(trips(judge([beat(1, 1), beat(2, 3), beat(3, 5, { audit: 1 })])).length, 1);
   assert.equal(trips(judge([beat(1, 1, { drill: true }), beat(2, 3, { drill: true }), beat(3, 5, { audit: 1 })])).length, 2);
@@ -767,7 +818,7 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
 test('G52 guard: claude-tmux@ starts Claude Code as several arguments (tmux runs it without sh -c, so the chain is claude <- tmux)', () => {
   const u = fs.readFileSync(join(HERE, 'claude-vm/guest/claude-tmux@.service'), 'utf8');
   const x = u.match(/^ExecStart=(.*)$/m)[1];
-  assert.match(x, /^\/usr\/bin\/tmux .* new-session -d -s %i \/home\/claude\/\.local\/bin\/claude --settings \S+$/);
+  assert.match(x, /^\/usr\/bin\/tmux .* new-session -d -s %i \/home\/claude\/\.local\/bin\/claude --setting-sources user --settings \S+$/);
   assert.doesNotMatch(x, /["']|sh -c/);
 });
 

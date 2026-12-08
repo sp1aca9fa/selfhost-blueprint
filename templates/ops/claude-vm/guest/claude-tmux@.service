@@ -26,7 +26,7 @@ LimitCORE=0
 EnvironmentFile=/etc/claude-vm/token.env
 # The command as several arguments: tmux runs it directly, no `sh -c` (tmux(1)); a shell in the chain would make
 # the box's guard trip on the session's own sign-in read (G52, claude_chain).
-ExecStart=/usr/bin/tmux -S /run/claude-tmux/%i.sock new-session -d -s %i /home/claude/.local/bin/claude --settings /etc/claude-code/phone-settings.json
+ExecStart=/usr/bin/tmux -S /run/claude-tmux/%i.sock new-session -d -s %i /home/claude/.local/bin/claude --setting-sources user --settings /etc/claude-code/phone-settings.json
 ExecStop=/usr/bin/tmux -S /run/claude-tmux/%i.sock kill-server
 Restart=always
 RestartSec=60

@@ -68,9 +68,10 @@ done <"$LIST"
 # ORIG_HEAD, logs/, the rebase and merge state, and gitdir and commondir at `worktree add`. None of that runs
 # code except config.worktree (read only when the common config sets extensions.worktreeConfig) and
 # commondir (checked above: it must name the recorded folder). git never makes config.worktree by itself
-# here, so one there is refused.
-if [ "$gd" != "$ok" ] && { [ -e "$gd/config.worktree" ] || [ -L "$gd/config.worktree" ]; }; then
-  no "$gd/config.worktree exists: claude-vm never makes one (a session's plant?)"
+# here, so one there is refused, except an empty plain file: Claude Code's sandbox leaves one when it denies
+# writes to a path that is missing (A84), and an empty config sets nothing.
+if [ "$gd" != "$ok" ] && { [ -L "$gd/config.worktree" ] || { [ -e "$gd/config.worktree" ] && ! { [ -f "$gd/config.worktree" ] && [ ! -s "$gd/config.worktree" ]; }; }; }; then
+  no "$gd/config.worktree exists and is not empty: claude-vm never makes one (a session's plant?)"
 fi
 while IFS=$'\t' read -r ino kind p; do
   [ "$kind" = git ] && [ -n "$p" ] || continue

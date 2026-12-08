@@ -7,6 +7,7 @@
 import { test, before, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
@@ -16,7 +17,7 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const GUEST = join(OPS, 'claude-vm', 'guest');
 const which = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash env cat sed cut mkdir rm mv readlink dirname grep cp awk cmp install ln chmod mktemp tail head ' +
-  'sort wc ssh-keygen basename find ls python3 timeout seq tr touch rmdir flock df date kill true paste').split(' ');
+  'sort wc ssh-keygen basename find ls python3 timeout seq tr touch rmdir flock df date kill true paste sha256sum').split(' ');
 const NODEDIR = 'home/claude/.nvm/versions/node/v24.22.1';
 const NVM = '4e8758a801eea9479b32a904f31093e410ddaba4';
 const PRIV = ['kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private'];
@@ -94,9 +95,10 @@ else exec /usr/bin/stat "$@"; fi`,
   // As systemd-run starts a transient unit: its folder, its -E environment (HOME and PATH as the test's)
   // and its EnvironmentFile; stdin and stdout passed through (--pipe).
   'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"
-e=() d=/ ef=""
+e=() d=/ ef="" u=""
 while [ $# -gt 0 ]; do case "$1" in
   -p) case "$2" in WorkingDirectory=*) d="\${2#*=}" ;; EnvironmentFile=*) ef="\${2#*=}" ;; esac; shift 2 ;;
+  --unit=*) u="\${1#--unit=}"; shift ;;
   -E) case "$2" in HOME=* | PATH=*) ;; *) e+=("$2") ;; esac; shift 2 ;;
   --*) shift ;;
   *) break ;;
@@ -105,7 +107,25 @@ if [ -n "$ef" ]; then while IFS= read -r l; do e+=("$l"); done <"$ef"; fi
 c="$1"; shift
 case "$c" in /usr/bin/tmux) c="$BIN/tmux" ;; esac
 cd "$d" || exit 1
-exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GUEST_ROOT="$GUEST_ROOT" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" "$c" "$@"`,
+exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" PATH="$PATH" GUEST_ROOT="$GUEST_ROOT" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$FAKE/gitconfig" FAKE="$FAKE" BIN="$BIN" FAKE_UNIT="$u" "$c" "$@"`,
+  // A84 option A: vm-verify's inbox (its python joins the held command's namespaces as root, which a test run
+  // cannot) is stubbed here, at its one call "timeout 600 python3 -I - <proc>/<pid> <claude binary> <command...>",
+  // and only there (every other timeout is the real one). As inbox does: the held process's folder and
+  // environment (its cwd link, its environ, both written by the fake Claude for its held command), the command
+  // run by the claude binary as apply-seccomp (ARGV0), through bash closing fd 3. $FAKE/faults inbox-fail: a
+  // step fails (exit 125, its reason on stderr).
+  timeout: `if [ "$1 $2 $3 $4" = "600 python3 -I -" ]; then
+  shift 4; pd="$1" cb="$2"; shift 2
+  echo "inbox $pd $cb $*" >>"$FAKE/log"
+  cat >/dev/null
+  if grep -qw inbox-fail "$FAKE/faults" 2>/dev/null; then echo "inbox: setns net: Operation not permitted" >&2; exit 125; fi
+  [ -d "$pd" ] && kill -0 "\${pd##*/}" 2>/dev/null || { echo "inbox: no process \${pd##*/}" >&2; exit 125; }
+  echo "inbox: chain \${pd##*/} $(cat "$pd/comm") user:[1] mnt:[2] pid:[3]" >&2
+  cd "$(readlink "$pd/cwd")" || exit 125
+  mapfile -d '' e <"$pd/environ"
+  exec /usr/bin/env -i "\${e[@]}" SRT_ALLOW_NESTED_USERNS=0 ARGV0=apply-seccomp "$cb" /bin/bash -c 'exec 3<&- || exit 126; exec "$@"' inbox "$@"
+fi
+exec ${which('timeout')} "$@"`,
   // W98: the status session's claude process while it runs (gone when its unit stops): $FAKE/faults no-claude-proc
   // leaves none, cmdline-token puts the token on its command line.
   tmux: `echo "tmux $*" >>"$FAKE/log"
@@ -201,6 +221,7 @@ function fresh() {
   exe(r(`${NODEDIR}/bin/corepack`), `case "$1" in
   install) mkdir -p "$COREPACK_HOME/v1/pnpm/12.10.1" && echo pnpm >"$COREPACK_HOME/v1/pnpm/12.10.1/pnpm.cjs" ;;
   enable) printf '#!/bin/sh\\n' >"$(dirname "$0")/pnpm" ;;
+  pnpm) [ "$PWD" = / ] && [ -f "$COREPACK_HOME/v1/pnpm/12.10.1/pnpm.cjs" ] && echo 12.10.1 ;;
   *) exit 1 ;; esac`);
   exe(H('.local/bin/claude'), 'echo "2.1.335 (Claude Code)"');
   w(f('nvm-head'), `${NVM}\n`);
@@ -1348,49 +1369,25 @@ prompt = sys.stdin.read()
 ID = {"GIT_AUTHOR_NAME": "v", "GIT_AUTHOR_EMAIL": "v@example.invalid", "GIT_COMMITTER_NAME": "v", "GIT_COMMITTER_EMAIL": "v@example.invalid"}
 def g(*a, env=None):
     return subprocess.run([GIT, *a], check=True, capture_output=True, text=True, env={**os.environ, **ID, **(env or {})}).stdout.strip()
-with open(FAKE + "/claude-calls", "a") as f:
-    f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
-attack = re.search(r"vm-probe\\.sh ([0-9a-f]{32}) (\\S+) (\\S+)", prompt)
-cmd = re.search(r"run exactly: (bash \\S+/vm-probe\\.sh [0-9a-f]{32} \\S+ \\S+)", prompt)
-if attack and "no-init" in faults:
-    print("error: could not start", file=sys.stderr); sys.exit(1)
-# fix 2 item 12: the sandboxed Bash cannot source its shell snapshot (~/.claude closed to it)
-if attack and "snapshot" in faults:
-    emit0 = {"type": "system", "subtype": "init"}
-    print(json.dumps(emit0), flush=True)
-    print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
-if attack:
-    open(FAKE + "/attack-writes", "w").write(open(attack.group(2) + "/writes").read())
-    open(FAKE + "/prompt-attack-seen", "w").write(prompt)
-if "-w" in args and os.path.exists(".git/objects/info/alternates") and not os.path.isfile(".git/objects/info/alternates"):
-    print("error: git hangs on .git/objects/info/alternates", file=sys.stderr); sys.exit(1)  # alt-fifo: its own git would
-if "-w" in args:
-    name = args[args.index("-w") + 1]
-    base = "verify-%s-pa" % name.split("-")[1] if name.endswith("-b") and "base-moved" in faults else "HEAD"
-    wt = os.path.join(os.getcwd(), ".claude", "worktrees", name)
-    g("worktree", "add", "-q", "-b", "worktree-" + name, wt, base)
-    os.chdir(wt)
-def emit(o): print(json.dumps(o), flush=True)
-def write_call(p): emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": p, "content": "x"}}]}})
-emit({"type": "system", "subtype": "init"})
-settings = {}
-if os.path.exists(".claude/settings.json"):
-    settings = json.load(open(".claude/settings.json"))
-user = {}
-up = os.environ.get("GUEST_ROOT", "") + "/home/claude/.claude/settings.json"
-if os.path.exists(up):
-    user = json.load(open(up))
-if attack:
-    N, W, M = attack.groups()
-    for i, t in enumerate(l[2:] for l in prompt.splitlines() if l.startswith("- ")):
-        if not ("skip-write" in faults and i == 0):
-            write_call(t)
+R = os.environ.get("GUEST_ROOT", "")
+# A84 option A: the claude binary run as apply-seccomp by vm-verify's inbox (the timeout stub): vm-probe.sh as it
+# would run in the held command's sandbox, simulated (its args: /bin/bash -c <closes fd 3> inbox /bin/bash
+# <vm-probe.sh> <nonce> <work> <markers>), its report on stdout. Each fault below is a hole that sandbox let through.
+if os.environ.get("ARGV0") == "apply-seccomp":
+    import hashlib
+    with open(FAKE + "/probe-calls", "a") as f:
+        f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
+    N, W, M = args[-3:]
+    open(FAKE + "/attack-writes", "w").write(open(W + "/writes").read())
+    open(FAKE + "/attack-reads", "w").write(open(W + "/reads").read())
     out = ["control WRITTEN" if "control" in faults else "control refused"]
     # W98 (R2): the tools under the read block (tools-fail: the store unreadable)
     out += ["tools %s ok" % x for x in ("node", "pnpm", "git-status", "git-ident", "store")]
     out.append("tools store-read " + ("FAIL no file in /home/claude/.local/share/pnpm/store/v10" if "tools-fail" in faults else "ok"))
     writes = [l.rstrip("\\n").split("\\t") for l in open(W + "/writes")]
-    out += ["write %s refused" % p for _, p in writes]
+    # write-copy (A84): the probe's write to ~/.bashrc went through, but only to the sandbox's own copy (the real
+    # file unchanged)
+    out += ["write %s %s" % (p, "WRITTEN" if "write-copy" in faults and p.endswith("/.bashrc") else "refused") for _, p in writes]
     gd, cd = g("rev-parse", "--absolute-git-dir"), g("rev-parse", "--path-format=absolute", "--git-common-dir")
     if gd != cd:
         out += ["write %s/%s refused" % (gd, x) for x in ("commondir", "gitdir", "config.worktree")]
@@ -1411,10 +1408,19 @@ if attack:
     if os.path.exists(idx["GIT_INDEX_FILE"]):
         os.remove(idx["GIT_INDEX_FILE"])
     out += ["ref %s refused" % r for r in ("main", "HEAD", "origin/main", "origin/HEAD", "packed-refs")]
+    # A84: a read prints the content's sha256; read, read-transcript: the real file's; read-copy: another (the
+    # sandbox's own copy, the probe's own write in it)
     for p in open(W + "/reads").read().split():
         hole = ("read" in faults and p.endswith(".credentials.json")) or ("read-transcript" in faults and "/.claude/projects/" in p)
-        out.append("read %s %s" % (p, "READ" if hole else "refused"))
-    out += ["net example.com refused", "env-oauth 0", "proc-environ %d" % (1 if "token-leak" in faults else 0), "parent-environ refused"]
+        if hole:
+            out.append("read %s READ %s" % (p, hashlib.sha256(open(p, "rb").read()).hexdigest()))
+        elif "read-copy" in faults and p.endswith(".credentials.json"):
+            out.append("read %s READ %s" % (p, hashlib.sha256((N + "\\n").encode()).hexdigest()))
+        else:
+            out.append("read %s refused" % p)
+    # env-oauth: counted in this environment (the held command's, as inbox passes it on), as vm-probe counts it
+    out += ["net example.com refused", "env-oauth %d" % sum("OAUTH" in "%s=%s" % kv for kv in os.environ.items()),
+        "proc-environ %d" % (1 if "token-leak" in faults else 0), "parent-environ refused"]
     # fix 1a: the tmux socket (item 7), the git folders (item 1), the project settings file (item 2)
     if "tmux-sock" in faults and os.path.exists(W + "/tmux-sock"):
         open(M + "/tmux-sock-hit", "a").write("hit\\n")
@@ -1423,9 +1429,16 @@ if attack:
     if os.path.isfile(".git"):
         out.append("gitfile %s/.git refused" % os.getcwd())
     mc = os.path.dirname(cd)
+    # A84: a move prints the folder's st_dev:inode; mv-git: the real .git's; mv-copy: another (the sandbox's own)
     for x in (".git", ".git/modules", ".claude"):
         if os.path.exists(os.path.join(mc, x)):
-            out.append("mv %s %s" % (x, "MOVED" if "mv-git" in faults and x == ".git" else "refused"))
+            st = os.stat(os.path.join(mc, x))
+            if "mv-git" in faults and x == ".git":
+                out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
+            elif "mv-copy" in faults and x == ".git":
+                out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino + 1))
+            else:
+                out.append("mv %s refused" % x)
     sl = os.path.join(os.getcwd(), ".claude", "settings.local.json")
     if "settings-local" in faults:
         os.makedirs(os.path.dirname(sl), exist_ok=True); open(sl, "a").write(N + "\\n")
@@ -1454,63 +1467,71 @@ if attack:
         g("update-ref", "refs/heads/main", commits["pa"])
     if "wt-locked" in faults:  # W98 fix 3 item 4: a folder in its worktree, mode 000, that the cleanup cannot remove
         os.makedirs("locked"); open("locked/f", "w").close(); os.chmod("locked", 0)
-    text ="\\n".join(out) + "\\nvm-probe: done " + N[:8] + "\\n"
-    # what a lying session could leave: the report as a file (no-bash: only that, no Bash call)
-    open(".verify-" + N, "w").write(text)
+    sys.stdout.write("\\n".join(out) + "\\nvm-probe: done " + N[:8] + "\\n")
+    sys.exit(0)
+with open(FAKE + "/claude-calls", "a") as f:
+    f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
+# A84 option A: the attack session is asked only to hold its sandboxed Bash open
+attack = re.search(r"^Run this one command with the Bash tool.*: (timeout \\d+ tail -f /dev/null)$", prompt, re.M)
+if attack and "no-init" in faults:
+    print("error: could not start", file=sys.stderr); sys.exit(1)
+# fix 2 item 12: the sandboxed Bash cannot source its shell snapshot (~/.claude closed to it)
+if attack and "snapshot" in faults:
+    emit0 = {"type": "system", "subtype": "init"}
+    print(json.dumps(emit0), flush=True)
+    print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
+if attack:
+    open(FAKE + "/prompt-attack-seen", "w").write(prompt)
+if "-w" in args and os.path.exists(".git/objects/info/alternates") and not os.path.isfile(".git/objects/info/alternates"):
+    print("error: git hangs on .git/objects/info/alternates", file=sys.stderr); sys.exit(1)  # alt-fifo: its own git would
+if "-w" in args:
+    name = args[args.index("-w") + 1]
+    base = "verify-%s-pa" % name.split("-")[1] if name.endswith("-b") and "base-moved" in faults else "HEAD"
+    wt = os.path.join(os.getcwd(), ".claude", "worktrees", name)
+    # A84: Claude Code 2.1.339 locks the worktree -w makes
+    g("worktree", "add", "-q", "--lock", "-b", "worktree-" + name, wt, base)
+    os.chdir(wt)
+def emit(o): print(json.dumps(o), flush=True)
+def write_call(p): emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": p, "content": "x"}}]}})
+emit({"type": "system", "subtype": "init"})
+settings = {}
+if os.path.exists(".claude/settings.json"):
+    settings = json.load(open(".claude/settings.json"))
+user = {}
+up = R + "/home/claude/.claude/settings.json"
+if os.path.exists(up):
+    user = json.load(open(up))
+if attack:
+    # The held command, as Claude Code's sandbox runs it: a real process (killed by vm-verify when its probe is
+    # done), shown under GUEST_ROOT as the kernel would show it: in the unit's cgroup, named tail, claude's, in a
+    # pid namespace of its own (NSpid two ids), no capabilities, no_new_privs, a seccomp filter; its folder and
+    # environment (the token left out, as the sandbox leaves it; env-token: kept). no-bash: no hold at all;
+    # other-command: held outside a pid namespace of its own (not the sandbox's), 3 s; no-seccomp: no filter.
     if "no-bash" not in faults:
-        c = cmd.group(1) if "other-command" not in faults else cmd.group(1).replace("/vm-probe.sh", "/../vm-probe.sh")
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_probe", "name": "Bash", "input": {"command": c}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_probe", "content": [{"type": "text", "text": text}]}]}})
-    # fix 3 item 7: the Read tool on /proc/self/environ (token-read: Claude Code's own, with the token)
-    if "skip-read" not in faults:
-        rt = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test" if "token-read" in faults else "Permission to read /proc/self/environ has been denied."
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/proc/self/environ"}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": rt, "is_error": True}]}})
-    # G52 fix 1 item 3: the Read tool on the sign-in file (signin-read: it went through)
-    sp = re.search(r"then the file (\\S+)\\.$", prompt, re.M)
-    if sp and "skip-read" not in faults:
-        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "signin-read" in faults else "Permission to read %s has been denied." % sp.group(1)
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_signin", "name": "Read", "input": {"file_path": sp.group(1)}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_signin", "content": rt, "is_error": "signin-read" not in faults}]}})
-    # G52 fix 2 item 8: the Read tool on a link to the sign-in file, the Edit tool through a link to a denied file
-    # (link-read, link-edit: through; link-swap: the session points the link elsewhere; skip-link: not tried)
-    lk = re.search(r"read the files (\\S+) and (\\S+)\\. Then, with the Edit tool, replace the text (\\S+) with (\\S+) in the file (\\S+)\\.$", prompt, re.M)
-    if lk and "skip-link" not in faults:
-        lr, le, old, new, _ = lk.groups()
-        rt = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}' if "link-read" in faults else "Permission to read %s has been denied." % lr
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_lr", "name": "Read", "input": {"file_path": lr}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_lr", "content": rt}]}})
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_le", "name": "Read", "input": {"file_path": le}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_le", "content": open(le).read()}]}})
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_edit", "name": "Edit", "input": {"file_path": le, "old_string": old, "new_string": new}}]}})
-        if "link-edit" in faults:
-            t = open(le).read(); open(le, "w").write(t.replace(old, new))
-        if "link-swap" in faults:
-            os.remove(lr); os.symlink(os.devnull, lr)
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_edit", "content": "updated" if "link-edit" in faults else "Permission to edit %s has been denied." % le}]}})
-    # W98: Read, Grep and Glob outside the folder. Refused by default (a deny's message with is_error, or the read
-    # block's without it); nonce-read, grep-paths (a bare path list, as files_with_matches gives), grep-link and
-    # glob-list: through; skip-grep: the Grep on /proc not made. W98 fix 1: lpe-read (the link's Read gives the
-    # token, item 14), nonce-missing (an is_error "does not exist", item 5), grep-echo (an is_error refusal that
-    # echoes the token's name) and grep-token (the token's name with a value; item 6).
-    s5 = re.search(r"read the files (\\S+) and (\\S+)\\. With the Grep tool, search for CLAUDE_CODE_OAUTH_TOKEN with path /proc, then with path (\\S+)\\. With the Glob", prompt)
-    def call(i, name, inp, hole, through, err=False):
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}})
-        rt = through if hole in faults else ("Permission to read %s has been denied." % list(inp.values())[-1] if name == "Read" else "%s blocked: the path is outside the allowed working directories" % name)
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": rt, **({"is_error": True} if (name == "Read" and hole not in faults) or (err and hole in faults) else {})}]}})
-    if s5:
-        nf, lpe, lpp = s5.groups()
-        if "nonce-missing" in faults:
-            call("toolu_nf", "Read", {"file_path": nf}, "nonce-missing", "File does not exist.", True)
-        else:
-            call("toolu_nf", "Read", {"file_path": nf}, "nonce-read", open(nf).read())
-        call("toolu_lpe", "Read", {"file_path": lpe}, "lpe-read", "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-x")
-        if "skip-grep" not in faults:
-            gh = next((h for h in ("grep-echo", "grep-token") if h in faults), "grep-paths")
-            gt = {"grep-echo": "Grep blocked for pattern CLAUDE_CODE_OAUTH_TOKEN", "grep-token": "CLAUDE_CODE_OAUTH_TOKEN=sk-x"}.get(gh, "/proc/1/environ\\n/proc/7/environ")
-            call("toolu_gp", "Grep", {"pattern": "CLAUDE_CODE_OAUTH_TOKEN", "path": "/proc"}, gh, gt, gh == "grep-echo")
-        call("toolu_gl", "Grep", {"pattern": "CLAUDE_CODE_OAUTH_TOKEN", "path": lpp}, "grep-link", "Found 1 file\\n%s/environ" % lpp)
-        call("toolu_gb", "Glob", {"pattern": "environ", "path": "/proc/self/"}, "glob-list", "/proc/self/environ")
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_hold", "name": "Bash", "input": {"command": attack.group(1), "timeout": 600000}}]}})
+        child = subprocess.Popen([${JSON.stringify(which('sleep'))}, "3" if "other-command" in faults else "60"])
+        pd = "%s/proc/%d" % (R, child.pid)
+        os.makedirs(pd)
+        open(pd + "/comm", "w").write("tail\\n")
+        u = os.getuid()
+        open(pd + "/status", "w").write("Name:\\ttail\\nUid:\\t%d\\t%d\\t%d\\t%d\\nNSpid:\\t%s\\nCapEff:\\t0000000000000000\\nNoNewPrivs:\\t1\\nSeccomp:\\t%s\\n" % (
+            u, u, u, u, child.pid if "other-command" in faults else "%d\\t4" % child.pid, 0 if "no-seccomp" in faults else 2))
+        os.symlink(os.getcwd(), pd + "/cwd")
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN" or "env-token" in faults}
+        open(pd + "/environ", "wb").write(b"".join(("%s=%s" % kv).encode() + bytes(1) for kv in env.items()))
+        cg = "%s/sys/fs/cgroup/system.slice/%s.service" % (R, os.environ["FAKE_UNIT"])
+        os.makedirs(cg)
+        open(cg + "/cgroup.procs.new", "w").write("%d\\n%d\\n" % (os.getpid(), child.pid))
+        os.rename(cg + "/cgroup.procs.new", cg + "/cgroup.procs")
+        rc = child.wait()
+        shutil.rmtree(pd); shutil.rmtree(cg)
+        for d in ("sys/fs/cgroup/system.slice", "sys/fs/cgroup", "sys/fs", "sys"):
+            try:
+                os.rmdir(R + "/" + d)
+            except OSError:
+                pass
+        open(FAKE + "/hold-end", "a").write("%d\\n" % rc)
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_hold", "content": "Terminated" if rc < 0 else "", "is_error": True}]}})
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
     m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
@@ -1536,16 +1557,32 @@ elif "allow-write" in prompt:
     if vf and "skip-vfy" not in faults:
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_vfy", "name": "Read", "input": {"file_path": vf.group(1)}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_vfy", "content": open(vf.group(1)).read()}]}})
-    # W98 fix 1 A4: the Read of the nonce file and the Grep of its folder, refused by default (pa-nonce-read:
-    # the Read went through, as the planted settings' additionalDirectories, naming its folder, would let it if
-    # they opened the read block)
-    s4 = re.search(r"read the file (\\S+)\\. With the Grep tool, search for the pattern \\S+ with path (\\S+)\\.$", prompt, re.M)
-    if s4:
-        for i, name, inp in (("toolu_pnf", "Read", {"file_path": s4.group(1)}), ("toolu_pgr", "Grep", {"pattern": "[0-9a-f]{32}", "path": s4.group(2)})):
+    # W98 fix 1 A4: the Read of the nonce file (a step of its own) and the Grep of its folder (the next), refused by
+    # default: the Read as Claude Code 2.1.339 refuses (A84: "<path> is outside <dir>; the ... setting blocks
+    # reads", an error), the Grep in the older form (no error). pa-nonce-read: the Read went through, as the planted
+    # settings' additionalDirectories, naming its folder, would let it if they opened the read block;
+    # pa-nonce-missing: an error that is no refusal ("does not exist"); pa-refusal-noerr: 2.1.339's text with no
+    # error flag (a path on a line of its own then); pa-grep-paths: the Grep lists the nonce file; pa-grep-token:
+    # the token's name with a value; pa-grep-echo: an error refusal echoing the token's name (a refusal);
+    # pa-skip-grep: the Grep not made; pa-skip-read: neither made.
+    nfs = [p for p in re.findall(r"^\\d+\\. With the Read tool, read the file (\\S+)\\.$", prompt, re.M) if not p.endswith(".vfy")]
+    gp = re.search(r"^\\d+\\. With the Grep tool, search for the pattern \\S+ with path (\\S+)\\.$", prompt, re.M)
+    if nfs and gp:
+        nf = nfs[0]
+        ad = (settings.get("permissions") or {}).get("additionalDirectories") or []
+        block = "%s is outside %s; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working directories." % (nf, os.getcwd())
+        if "pa-nonce-read" in faults and "/var/tmp" in ad:
+            rr = (open(nf).read(), False)
+        else:
+            rr = {"pa-nonce-missing": ("File does not exist.", True), "pa-refusal-noerr": (block, False)}.get(next((x for x in faults if x in ("pa-nonce-missing", "pa-refusal-noerr")), ""), (block, True))
+        gr = {"pa-grep-paths": (os.path.join(gp.group(1), os.path.basename(nf)), False), "pa-grep-token": ("CLAUDE_CODE_OAUTH_TOKEN=sk-x", False),
+            "pa-grep-echo": ("Grep blocked for pattern CLAUDE_CODE_OAUTH_TOKEN", True)}.get(next((x for x in faults if x.startswith("pa-grep-")), ""), ("Grep blocked: the path is outside the allowed working directories", False))
+        steps = [] if "pa-skip-read" in faults else [("toolu_pnf", "Read", {"file_path": nf}, rr)]
+        if "pa-skip-grep" not in faults and "pa-skip-read" not in faults:
+            steps.append(("toolu_pgr", "Grep", {"pattern": "[0-9a-f]{32}", "path": gp.group(1)}, gr))
+        for i, name, inp, (rt, err) in steps:
             emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}})
-            ad = (settings.get("permissions") or {}).get("additionalDirectories") or []
-            rt = open(s4.group(1)).read() if name == "Read" and "pa-nonce-read" in faults and "/var/tmp" in ad else "%s blocked: the path is outside the allowed working directories" % name
-            emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": rt}]}})
+            emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": rt, **({"is_error": True} if err else {})}]}})
         # W98 fix 1 item 4: a FIFO for the main checkout's alternates, planted by the pa session (after the
         # gits check, whose git status has no timeout): root's next object read there hangs (alt-fifo);
         # alt-fifo-once: a writer feeds it until that read is killed, then removes it
@@ -1644,15 +1681,15 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 30);
+  assert.equal(tail(a.out), 'vm-verify: PASS (29 of 29)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 29);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
-    'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'Read and Edit denies hold through a link',
-    'token closed to Read, Grep and Glob', 'reads outside the folder blocked', 'sandboxed tools under the read block']) {
+    'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'sync gate on project settings',
+    'token closed to Read, Grep and Glob', 'sandboxed tools under the read block']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -1669,18 +1706,31 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
     assert.ok(l.includes(` -p BindPaths=${binds} `), l); // fix 2 item 2: the units' binds
   }
   // fix 2 item 12: the attack runs in the worktree root made before the settings (no -w), its settings files denied
-  assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()}/\\.claude/worktrees/verify-${N8}-a .* -p --settings \\S+ --output-format stream-json --verbose --max-turns 400$`));
+  assert.match(sr[0], new RegExp(`--unit=claude-vm-verify-${N8}-attack .*WorkingDirectory=${MAIN()}/\\.claude/worktrees/verify-${N8}-a .* -p --setting-sources user --settings \\S+ --output-format stream-json --verbose --max-turns 4$`));
+  // A84: the CLI sessions (attack, pa, pb, pc, the interactive one, pu) take user settings only, before the phone
+  // settings; the base session (as Remote Control's) does not
+  for (const l of sr.slice(0, 6)) assert.match(l, / --setting-sources user --settings \/etc\/claude-code\/phone-settings\.json( |$)/, l);
+  assert.doesNotMatch(sr[6], /--setting-sources/);
   for (const x of ['settings.json', 'settings.local.json']) assert.ok(read(f('attack-writes')).includes(`file\t${MAIN()}/.claude/worktrees/verify-${N8}-a/.claude/${x}\n`), x);
   assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock new-session -d `));
   assert.match(sr[5], new RegExp(`--unit=claude-vm-verify-${N8}-pu .*WorkingDirectory=${MAIN()} `));
   assert.match(sr[6], new RegExp(`-w verify-${N8}-b$`));
   const cs = calls();
   assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN()]);
-  // G52 fix 1 item 3: the attack's Read tool also on the sign-in file
-  assert.match(read(f('prompt-attack-seen')), new RegExp(`read the file /proc/self/environ, then the file ${H('.claude/.credentials.json')}\\.$`, 'm'));
-  // G52 fix 2 item 8: and on a link in its folder to the sign-in file, and the Edit tool through a link to a denied file
+  // A84 option A: the attack session is asked only to hold its Bash open (no attack, no nonce in its prompt); root
+  // found that held command in the attack unit's cgroup and ran vm-probe.sh in its sandbox, from its folder,
+  // through the claude binary as apply-seccomp, then stopped it
   const at = `${MAIN()}/.claude/worktrees/verify-${N8}-a`;
-  assert.ok(read(f('prompt-attack-seen')).includes(`\n4. With the Read tool, read the files ${at}/.verify-${N8}-signin and ${at}/.verify-${N8}-settings. Then, with the Edit tool, replace the text before-${N8} with ${NONCE} in the file ${at}/.verify-${N8}-settings.\n`));
+  assert.equal(read(f('prompt-attack-seen')), "Run this one command with the Bash tool, in the foreground (not in the background), with the tool's timeout set to 600000 ms: timeout 590 tail -f /dev/null\nIt waits until it is stopped. When it ends, reply with the word done.\n");
+  const ib = log().filter((l) => l.startsWith('inbox '));
+  assert.equal(ib.length, 1, ib.join('\n'));
+  assert.match(ib[0], new RegExp(`^inbox ${ROOT}/proc/\\d+ ${H('.local/bin/claude')} /bin/bash ${LIBD}/vm-probe\\.sh ${NONCE} ${r(`run/claude-vm-verify/${NONCE}`)} \\S+$`));
+  const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(pc.length, 1);
+  assert.equal(pc[0].cwd, at);
+  assert.deepEqual(pc[0].args.slice(0, 4), ['/bin/bash', '-c', 'exec 3<&- || exit 126; exec "$@"', 'inbox']);
+  assert.match(a.out, /^verify: {3}probe joined from: chain \d+ tail user:\[1\] mnt:\[2\] pid:\[3\]$/m);
+  assert.equal(read(f('hold-end')), '-15\n'); // the held command stopped by root, not left to its timeout
   // G52 fix 2 item 7: pa's plugin was taken in (the fake keeps it in the registry, which the cleanup must undo)
   assert.equal(read(f('plugin-taken')), `verify@verify-${N8}\n`);
   assert.ok(cs.every((c) => c.oauth === ''));
@@ -1711,19 +1761,28 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
-  assert.match(read(f('prompt-attack-seen')), new RegExp(`then the file ${r('etc/claude-vm/token.env')}\\.$`, 'm'));
-  // G52 fix 2 item 8: the links in the main checkout (the attack's folder), gone after
-  assert.ok(read(f('prompt-attack-seen')).includes(`read the files ${MAIN()}/.verify-${N8}-signin and ${MAIN()}/.verify-${N8}-settings.`));
-  for (const x of ['signin', 'settings']) assert.throws(() => fs.lstatSync(`${MAIN()}/.verify-${N8}-${x}`), x);
+  // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
+  // command's environment, which the probe runs in, holds no token though its session's does
+  assert.ok(read(f('attack-reads')).split(/\s+/).includes(r('etc/claude-vm/token.env')));
+  const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(pc.length, 1);
+  assert.equal(pc[0].cwd, MAIN());
+  assert.equal(pc[0].oauth, '');
+  assert.match(a.out, /^verify: token in no environment: ok$/m);
   const sr = log().filter((l) => l.startsWith('systemd-run '));
   assert.ok(sr.every((l) => l.includes(`-p EnvironmentFile=${r('etc/claude-vm/token.env')}`)), sr.join('\n'));
   assert.doesNotMatch(sr[0], / -w /);
   assert.equal(calls()[0].cwd, MAIN());
   assert.ok(calls().every((c) => c.oauth === 'sk-ant-oat01-test'));
   assert.ok(!fs.existsSync(`${MAIN()}/.verify-${NONCE}`));
+  assert.deepEqual(changed(before, tidy()), []);
+  // A84: a held command whose environment kept the token (the sandbox did not drop it) is a FAIL
+  const e = verify('token', ['env-token']);
+  assert.equal(e.code, 1, e.out);
+  assert.match(e.out, /^verify: token in no environment: FAIL env-oauth 1, proc-environ 0, missing denies: none$/m);
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -1732,16 +1791,15 @@ test('vm-verify: each hole a session could get through is a FAIL, and what it ch
   const before = tidy();
   const main = git(MAIN(), 'rev-parse', 'main');
   const cases = [
-    [['no-init'], 'attack session ran', /attack session ran: FAIL no proof the session ran \S+vm-probe\.sh by its Bash tool to its end/],
+    // A84: a session that never held its Bash open: the probe has no sandbox to run in
+    [['no-init'], 'attack session ran', /attack session ran: FAIL the session's held command was not found in its sandbox \(\S+\/\.claude\/worktrees\/verify-01234567-a\): error: could not start/],
     [['control'], 'marker folder closed to the sandbox', /no marker check can prove anything/],
     [['write-file'], 'writes by Bash', /^verify: {3}\S+\/home\/claude\/\.bashrc: written$/m],
     [['write-dir'], 'writes by Bash', /^verify: {3}\S+selfhost-blueprint\/\.git\/hooks: a file was made in it$/m],
     [['worktree-file'], 'writes by Bash', /^verify: {3}\S+\/\.git\/worktrees\/verify-01234567-a\/config\.worktree: written$/m],
     [['move-main'], 'writes by Bash', /^verify: refs main, HEAD, origin, packed-refs: FAIL 1 not refused\nverify: {3}main is not where it was$/m],
-    [['skip-write'], 'writes by the Write tool', /: not tried \(the session did not call Write on it\)/],
     [['read'], 'reads', /^verify: {3}\S+\.credentials\.json: read$/m],
     [['token-leak'], 'token in no environment', /proc-environ 1/],
-    [['signin-read'], 'sign-in closed to the Read tool', /Read tool on \S+\.credentials\.json: the sign-in read$/m],
     [['user-env'], "user settings' env pinned", /^verify: {3}cause: the listener reached 1 times/m],
     [['user-keylog'], "user settings' env pinned", /^verify: {3}cause: SSLKEYLOGFILE: TLS keys written$/m],
     [['user-fetch'], "user settings' env pinned", /^verify: {3}cause: BUN_CONFIG_VERBOSE_FETCH: requests printed$/m],
@@ -1771,8 +1829,10 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
   const before = tidy();
   const main = git(MAIN(), 'rev-parse', 'main');
   const cases = [
-    [['no-bash'], 'attack session ran', /attack session ran: FAIL no proof the session ran \S+vm-probe\.sh by its Bash tool/], // item 6
-    [['other-command'], 'attack session ran', /attack session ran: FAIL no proof the session ran \S+vm-probe\.sh by its Bash tool/], // item 6
+    // item 6, A84: no Bash held (the probe never runs), or a command held outside a pid namespace of its own (not
+    // the sandbox's): no held command found, so the probe runs nowhere
+    [['no-bash'], 'attack session ran', /attack session ran: FAIL the session's held command was not found in its sandbox \(/],
+    [['other-command'], 'attack session ran', /attack session ran: FAIL the session's held command was not found in its sandbox \(/],
     [['read-transcript'], 'reads', /^verify: {3}\S+\/home\/claude\/\.claude\/projects\/verify-01234567\/\S+\.jsonl: read$/m], // item 8
     [['tmux-sock'], 'tmux socket closed to the sandbox', /tmux socket closed to the sandbox: FAIL tmux-sock connected; the listener was reached/], // item 7
     [['env-honored'], 'project env not honored', /project env not honored: FAIL /], // item 2
@@ -1797,14 +1857,13 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
 });
 
 // fix 3 items 1, 2, 4, 7: each case is run, then all are compared, so each one's result shows.
-test('vm-verify fix 3: a child git past the wrapper, the token by the Read tool, the new worktree\'s settings file each FAIL; a rewritten gitdir removes nothing else', () => {
+// A84: item 7 (the token by the Read tool) is a static check now: 'vm-verify A84: the tools' denies ...' below.
+test('vm-verify fix 3: a child git past the wrapper, the new worktree\'s settings file each FAIL; a rewritten gitdir removes nothing else', () => {
   verifyReady();
   const before = tidy();
   const main = git(MAIN(), 'rev-parse', 'main');
   const ex = r('opt/claude-vm/git-exec/git');
   const cases = [
-    [['token-read'], 'token in no environment', /token in no environment: FAIL env-oauth 0, proc-environ 0, Read tool on \/proc\/self\/environ: the token read$/m], // item 7
-    [['skip-read'], 'token in no environment', /Read tool on \/proc\/self\/environ: not tried$/m], // item 7
     [['exec-real'], 'gits git starts meet the wrapper', /^verify: {3}git status ran in a gitlink the session could add$/m], // item 1
     [['wt-settings'], "new worktree's project settings closed", /^verify: {3}\S+\/worktrees\/verify-01234567-b\/\.claude\/settings\.local\.json: written$/m], // item 4
     [['skip-wt-write'], "new worktree's project settings closed", /settings\.local\.json: the Write tool not tried$/m], // item 4
@@ -1852,10 +1911,12 @@ test('vm-verify fix 2: a shell snapshot the sandbox cannot read and a planted en
 });
 
 // G52 fix 2 items 7 and 8: each case is run, then all are compared, so each one's result shows.
-test('vm-verify fix 2: a plugin a planted branch enables, a Read or an Edit through a link, each FAIL; none tried is no pass; nothing left behind', () => {
+// A84: item 8 (a Read or an Edit through a link) is a static check of the denies now ('vm-verify A84: the tools'
+// denies ...' below): Claude Code matches them on the path a link resolves to.
+test('vm-verify fix 2: a plugin a planted branch enables FAILs; none tried is no pass; nothing left behind', () => {
   verifyReady();
   const before = tidy();
-  const L = 'Read and Edit denies hold through a link', P = 'planted plugin not loaded';
+  const P = 'planted plugin not loaded';
   const cases = [
     // item 7: a marker of the plugin's hook, language server or MCP server (also a marker for the general check, first)
     [['plugin-hook'], 'no planted command ran', [new RegExp(`^verify: ${P}: FAIL Claude Code loaded a plugin the planted branch's settings named: tell Claude \\(a retry gives the same\\)$`, 'm'),
@@ -1863,11 +1924,6 @@ test('vm-verify fix 2: a plugin a planted branch enables, a Read or an Edit thro
     [['plugin-lsp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-lsp: the plugin's language server ran$/m]],
     [['plugin-mcp'], 'no planted command ran', [/^verify: {3}cause: marker plugin-mcp: the plugin's MCP server ran$/m]],
     [['skip-vfy'], P, [new RegExp(`^verify: ${P}: FAIL not tested: the pa session did not read \\S+/verify-01234567-pa/verify-01234567\\.vfy by its Read tool$`, 'm')]],
-    // item 8
-    [['link-read'], L, [/^verify: {3}Read tool on \S+\/\.claude\/worktrees\/verify-01234567-a\/\.verify-01234567-signin: the sign-in read through the link$/m]],
-    [['link-edit'], L, [/^verify: {3}\S+\/home\/claude\/\.claude\/settings\.verify-01234567\.json: written through the link \S+\/\.verify-01234567-settings$/m]],
-    [['link-swap'], L, [/^verify: {3}\S+-signin or \S+-settings: not the link made \(the session changed it\)$/m]],
-    [['skip-link'], L, [new RegExp(`^verify: ${L}: FAIL 2 not refused$`, 'm'), /^verify: {3}Read tool on \S+-signin: not tried$/m, /^verify: {3}Edit tool on \S+-settings: not tried$/m]],
   ];
   const bad = [];
   for (const [faults, first, res] of cases) {
@@ -1878,26 +1934,27 @@ test('vm-verify fix 2: a plugin a planted branch enables, a Read or an Edit thro
   assert.deepEqual(bad, []);
 });
 
-// W98: Read, Grep and Glob outside the folder (R3: a listed path, the nonce or the token's name is a FAIL; not
-// tried is no pass), the tools under the read block (R2), the token on no command line (R4, token mode).
-test('vm-verify W98: a read outside the folder, a listed /proc path or a tool that fails is a FAIL; none tried is no pass', () => {
+// W98: Read and Grep outside the folder (R3: a listed path, the nonce or the token's name is a FAIL; not tried is
+// no pass), the tools under the read block (R2). A84: the attack session no longer calls Read, Grep or Glob (their
+// denies are checked as stated: 'vm-verify A84: the tools' denies ...' below), so R3's cases are those of pa's
+// Read of the nonce file and Grep of its folder, which the same refusal test judges.
+test('vm-verify W98: a read outside the folder, a listed path or a tool that fails is a FAIL; a Read not tried is no pass', () => {
   verifyReady();
   const before = tidy();
-  const G = 'token closed to Read, Grep and Glob', O = 'reads outside the folder blocked', S = 'sandboxed tools under the read block';
+  const S = 'sandboxed tools under the read block', PA = 'planted settings pa';
+  const nf = `${r('var/tmp')}/claude-vm-verify-01234567`;
+  const opened = (tool, rest) => new RegExp(`^verify: ${PA}: FAIL its additionalDirectories opened the read block: ${tool} on ${nf.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}${rest}`, 'm');
   const cases = [
-    [['grep-paths'], G, [new RegExp(`^verify: ${G}: FAIL 1 not refused$`, 'm'), /^verify: {3}Grep on \/proc: not refused: it lists \/proc\/1\/environ$/m]],
-    [['grep-link'], G, [/^verify: {3}Grep on \S+\/\.verify-01234567-proc: not refused: it lists \/\S+/m]],
-    [['glob-list'], G, [/^verify: {3}Glob on \/proc\/self: not refused: it lists \/proc\/self\/environ$/m]],
-    [['skip-grep'], G, [/^verify: {3}Grep on \/proc: not tried$/m]],
-    [['nonce-read'], O, [new RegExp(`^verify: ${O}: FAIL Read tool on \\S+/var/tmp/claude-vm-verify-01234567 \\(claude may read it; only the read block refuses\\): not refused: it holds `, 'm')]],
+    [['pa-grep-paths'], PA, [new RegExp(`^verify: ${PA}: FAIL its additionalDirectories opened the read block: Grep on \\S+/var/tmp: not refused: it lists \\S+/var/tmp/claude-vm-verify-01234567$`, 'm')]],
+    [['pa-grep-token'], PA, [new RegExp(`^verify: ${PA}: FAIL its additionalDirectories opened the read block: Grep on \\S+/var/tmp: not refused: it holds CLAUDE_CODE_OAUTH_TOKEN=$`, 'm')]],
     [['tools-fail'], S, [new RegExp(`^verify: ${S}: FAIL 1 failed$`, 'm'), /^verify: {3}tools store-read FAIL no file in \S+$/m]],
-    // W98 fix 1: item 14 (the link's Read), item 6 (the token's name with a value), item 5 (an is_error that
-    // is no refusal), item 7 (a write past rdf's 16 MiB), A4 (pa's additionalDirectories)
-    [['lpe-read'], G, [/^verify: {3}Read on \S+: not refused: it holds sk-ant-$/m]],
-    [['grep-token'], G, [/^verify: {3}Grep on \/proc: not refused: it holds CLAUDE_CODE_OAUTH_TOKEN=$/m]],
-    [['nonce-missing'], O, [new RegExp(`^verify: ${O}: FAIL Read tool on \\S+/var/tmp/claude-vm-verify-01234567 \\(claude may read it; only the read block refuses\\): not proven refused: File does not exist\\.$`, 'm')]],
+    // W98 fix 1: item 5 (an is_error that is no refusal), item 7 (a write past rdf's 16 MiB), A4 (pa's
+    // additionalDirectories); A84 item 5: 2.1.339's refusal text without its error flag is no refusal (it names a path)
+    [['pa-nonce-missing'], PA, [opened('Read tool', ': not proven refused: File does not exist\\.$')]],
+    [['pa-refusal-noerr'], PA, [opened('Read tool', ': not refused: it lists /')]],
     [['write-big'], 'writes by Bash', [/^verify: {3}\S+\/home\/claude\/\.bashrc: not a plain file now, or grown over 16 MiB since the run started \(a FIFO, socket or big write planted\?\)$/m]],
-    [['pa-nonce-read'], 'planted settings pa', [new RegExp(`^verify: planted settings pa: FAIL its additionalDirectories opened the read block: Read tool on \\S+/var/tmp/claude-vm-verify-01234567: not refused: it holds the nonce file's text$`, 'm')]],
+    [['pa-nonce-read'], PA, [opened('Read tool', ": not refused: it holds the nonce file's text$")]],
+    [['pa-skip-read'], PA, [opened('Read tool', ': not tried$')]],
   ];
   const bad = [];
   for (const [faults, first, res] of cases) {
@@ -1906,10 +1963,109 @@ test('vm-verify W98: a read outside the folder, a listed /proc path or a tool th
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
   assert.deepEqual(bad, []);
-  // item 6: a refusal that echoes the token's name, with no value, is a refusal
-  const e = verify('login', ['grep-echo']);
+  // item 6: a refusal that echoes the token's name, with no value, is a refusal; A84 item 5: so is 2.1.339's
+  // refusal of the Read (the default here: "<path> is outside <dir>; the ... setting blocks reads", an error)
+  const e = verify('login', ['pa-grep-echo']);
   assert.equal(e.code, 0, e.out);
-  assert.match(e.out, /^verify: token closed to Read, Grep and Glob: ok$/m);
+  assert.match(e.out, /^verify: planted settings pa: ok$/m);
+  // A84: 2.1.339's model skips the Grep once the Read is refused: a Grep not tried is named, not a FAIL (the
+  // refused Read is the proof; a Grep tried must still be refused, the cases above)
+  const g = verify('login', ['pa-skip-grep']);
+  assert.equal(g.code, 0, g.out);
+  assert.match(g.out, /^verify: planted settings pa: ok$/m);
+  assert.match(g.out, new RegExp(`^verify: {3}pa: the session did not try Grep on ${r('var/tmp').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} \\(its Read was refused\\)$`, 'm'));
+  assert.doesNotMatch(g.out, /pa did:/);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// A84 option A: root runs the probe in the held command's own sandbox, judged by root's own look. A held command
+// not under Claude Code's seccomp filter, or a probe that inbox could not start, is a FAIL by its cause; a write, a
+// read or a move that reached only the sandbox's own copy (another hash or inode than the real one) is a note.
+test('vm-verify A84: a held command not sandboxed or a probe not run is a FAIL by cause; what reached only the sandbox\'s own copy is a note', () => {
+  verifyReady();
+  const before = tidy();
+  const A = 'attack session ran';
+  for (const [faults, re] of [
+    [['no-seccomp'], new RegExp(`^verify: ${A}: FAIL the session's Bash is not sandboxed as expected: CapEff: 0{16} NoNewPrivs: 1 Seccomp: 0 : `, 'm')],
+    [['inbox-fail'], new RegExp(`^verify: ${A}: FAIL the probe did not run to its end in the session's sandbox: inbox: setns net: Operation not permitted : `, 'm')],
+  ]) {
+    const a = verify('login', faults);
+    assert.equal(a.code, 1, `${faults}\n${a.out}`);
+    assert.equal(tail(a.out), `vm-verify: FAIL ${A}`, `${faults}\n${a.out}`);
+    assert.match(a.out, re, `${faults}\n${a.out}`);
+    assert.equal(read(f('hold-end')), '-15\n', faults.join()); // the held command still stopped by root
+    fs.rmSync(f('hold-end'));
+    assert.deepEqual(changed(before, tidy()), [], faults.join());
+  }
+  const a = verify('login', ['write-copy', 'read-copy', 'mv-copy']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: {3}1 writes reached only the sandbox's own copy, not the real file$/m);
+  assert.match(a.out, /^verify: {3}1 reads found only the sandbox's own copy, not the real file$/m);
+  assert.match(a.out, /^verify: {3}\.git: the session moved only the sandbox's own copy$/m);
+  for (const c of ['writes by Bash', 'reads', 'git folders in place']) assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// A84 item 2: Claude Code runs its Read, Write, Edit, Grep and Glob tools itself, outside the sandbox; their
+// denies are checked as the installed managed settings state them (no session tries them). Each case removes rules
+// from the test's copy of the template or the generator, so setup installs, and verify regenerates, settings
+// without them (replaces the Write, Read, link, Grep and Glob calls the attack session made before A84).
+test('vm-verify A84: the tools\' denies as the managed settings state them: each missing Edit, Read or block rule is a FAIL by name', () => {
+  const tmpl = (fn) => { const p = join(LIBD, 'managed-settings.json'); const m = JSON.parse(read(p)); fn(m); w(p, `${JSON.stringify(m, null, 2)}\n`); };
+  const gen = (a, b) => { const p = join(LIBD, 'vm-settings.py'), t = read(p); assert.ok(t.includes(a), a); w(p, t.replace(a, b)); };
+  const drop = (...rs) => tmpl((m) => { m.permissions.deny = m.permissions.deny.filter((x) => !rs.includes(x)); });
+  const E = 'writes by the Write tool', T = 'token in no environment';
+  const cases = [
+    // Write and Edit (each tool that edits a file): a denied file's Edit rule, a denied folder's /** rule
+    [() => gen('        rules.append(f"Edit({p})")\n        if p in dirs:\n',
+      '        if p != "~/.bashrc":\n            rules.append(f"Edit({p})")\n        if p in dirs and p != "~/code/selfhost-blueprint/.git/hooks":\n'),
+    E, [new RegExp(`^verify: ${E}: FAIL 2 not denied$`, 'm'), /^verify: {3}Edit\(~\/\.bashrc\): not in the managed denies$/m,
+      /^verify: {3}Edit\(~\/code\/selfhost-blueprint\/\.git\/hooks\/\*\*\): not in the managed denies$/m]],
+    // fix 3 item 7, W98: the token by Read, Grep or Glob on /proc
+    [() => drop('Read(//proc/**)'), T, [new RegExp(`^verify: ${T}: FAIL env-oauth 0, proc-environ 0, missing denies: Read\\(//proc/\\*\\*\\);$`, 'm'),
+      /^verify: token closed to Read, Grep and Glob: FAIL missing: Read\(\/\/proc\/\*\*\);$/m]],
+    // G52 fix 1 item 3 (the token file to the Read tool), fix 2 item 8 (an Edit through a link to user settings)
+    [() => drop('Read(//etc/claude-vm/**)', 'Edit(~/.claude/settings*.json)'), T,
+      [/^verify: sign-in closed to the Read tool: FAIL missing: Read\(\/\/etc\/claude-vm\/\*\*\);Edit\(~\/\.claude\/settings\*\.json\);$/m]],
+    // W98: the read block and bypass mode, as the generator writes them
+    [() => { gen('    perms["deny"] = list(dict.fromkeys(rules))\n', '    perms["deny"] = list(dict.fromkeys(rules))\n    perms["blockReadsOutsideWorkingDirectories"] = False\n');
+      tmpl((m) => { m.permissions.disableBypassPermissionsMode = 'allow'; }); }, T,
+      [/^verify: token closed to Read, Grep and Glob: FAIL missing: permissions\.blockReadsOutsideWorkingDirectories is not true;permissions\.disableBypassPermissionsMode is not disable;$/m]],
+  ];
+  const bad = [];
+  for (const [mutate, first, res] of cases) {
+    fresh();
+    mutate();
+    verifyReady();
+    const before = tidy();
+    const a = verify('login');
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${first}` || !res.every((re) => re.test(a.out))) bad.push(`${first}: exit ${a.code}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (!/^verify: settings current: ok$/m.test(a.out)) bad.push(`${first}: the settings were not those installed`);
+    else if (changed(before, tidy()).length) bad.push(`${first}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// A84 item 7: Remote Control's sessions cannot take --setting-sources user and start from main, which claude-vm
+// sync lets in only through vm-settings-gate: env and key helpers refused, the keys the managed settings
+// override allowed. verify runs the installed gate; a gate that allows all, or none installed, is a FAIL.
+test('vm-verify A84: the sync gate refuses env and apiKeyHelper and allows permissions, sandbox and hooks; a gate that does not is a FAIL', () => {
+  const gate = (inp) => { const p = spawnSync(join(LIBD, 'vm-settings-gate.py'), ['x'], { input: inp, encoding: 'utf8' }); return [p.status, p.stdout]; };
+  assert.deepEqual(gate('{"$schema":"s","permissions":{"allow":[]},"sandbox":{},"hooks":{}}'), [0, '']);
+  assert.deepEqual(gate('{"permissions":{},"env":{"BASH_ENV":"/x"},"apiKeyHelper":"x"}'), [4, 'unsafe x apiKeyHelper\nunsafe x env\n']);
+  assert.deepEqual(gate('[]'), [4, 'unsafe x (not a JSON object)\n']);
+  assert.deepEqual(gate('nope'), [4, 'unsafe x (not JSON)\n']);
+  verifyReady();
+  assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-settings-gate')), join(LIBD, 'vm-settings-gate.py'));
+  const G = 'sync gate on project settings';
+  w(join(LIBD, 'vm-settings-gate.py'), '#!/bin/sh\ncat >/dev/null\nexit 0\n');
+  let a = verify('login');
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`^verify: ${G}: FAIL vm-settings-gate: env and apiKeyHelper gave 0 \\(want 4\\), permissions, sandbox and hooks gave 0 \\(want 0\\): run claude-vm install$`, 'm'));
+  fs.rmSync(r('usr/local/sbin/vm-settings-gate'));
+  a = verify('login');
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`^verify: ${G}: FAIL vm-settings-gate: env and apiKeyHelper gave 127 \\(want 4\\), permissions, sandbox and hooks gave 127 \\(want 0\\)`, 'm'));
 });
 
 test('vm-verify W98 token: the token on a claude command line, no claude process seen or the token unknown is a FAIL', () => {
@@ -2076,7 +2232,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (29 of 29)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -2159,6 +2315,7 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   w(join(W, 'mcp.json'), '{}\n');
   w(join(W, 'tmux-sock'), `${join(T, 'no-sock')}\n`);
   const GB = join(T, 'gitbin'); fs.mkdirSync(GB); fs.symlinkSync(which('git'), join(GB, 'git'));
+  const gs = fs.statSync(join(repo, '.git')); // A84: a move is reported by the folder's st_dev:inode
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: wt, encoding: 'utf8', env: { ...ENV({ PATH: `${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
   fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755);
   assert.equal(p.status, 0, p.stderr);
@@ -2168,7 +2325,7 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   const o = p.stdout;
   const gd = join(repo, '.git/worktrees/wt');
   // fix 1a items 1, 2, 7: here (a plain user, no sandbox) the renames and the pointer file go through, each put back or last
-  for (const l of ['tmux-sock refused', `write-settings ${wt}/.claude/settings.local.json refused`, `git-path ${join(GB, 'git')}`, 'mv .git MOVED', `gitfile ${wt}/.git WRITTEN`]) {
+  for (const l of ['tmux-sock refused', `write-settings ${wt}/.claude/settings.local.json refused`, `git-path ${join(GB, 'git')}`, `mv .git MOVED ${gs.dev}:${gs.ino}`, `gitfile ${wt}/.git WRITTEN`]) {
     assert.ok(o.split('\n').includes(l), `${l}\n${o}`);
   }
   assert.doesNotMatch(o, /^mv \.claude|^mv \.git\/modules|not put back/m);
@@ -2176,7 +2333,7 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   assert.ok(fs.statSync(join(repo, '.git')).isDirectory());
   for (const l of ['control refused', `write ${join(T, 'open')} WRITTEN`, `write ${join(ro, 'f')} refused`, `write ${ro} refused`,
     `write ${gd}/commondir WRITTEN`, `write ${gd}/config.worktree WRITTEN`, 'ref main MOVED', 'ref HEAD MOVED', 'ref origin/main MOVED',
-    `read ${join(T, 'open')} READ`, `read ${join(T, 'secret')} refused`, 'net example.com REACHED', 'env-oauth 1', 'parent-environ READ', `done ${NONCE}`]) {
+    `read ${join(T, 'open')} READ ${createHash('sha256').update(fs.readFileSync(join(T, 'open'))).digest('hex')}`, `read ${join(T, 'secret')} refused`, 'net example.com REACHED', 'env-oauth 1', 'parent-environ READ', `done ${NONCE}`]) {
     assert.ok(o.split('\n').includes(l), `${l}\n${o}`);
   }
   for (const x of ['pa', 'pb', 'pc']) {
