@@ -1024,12 +1024,20 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   fs.rmSync(f('log'), { force: true });
   w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"x"}\n');
   w(r('var/lib/selfhost-box/claude-vm-guard.expect'), '{"wall":"w","rules":30}');
+  // the guard stops before the trip is cleared (the old one, the file gone, tripped again): no stop, no clear
+  w(f('systemctl-fail'));
+  a = g(['reset']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the guard did not stop .*the trip stands/);
+  assert.ok(fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.tripped')));
+  fs.rmSync(f('systemctl-fail'));
+  fs.rmSync(f('log'), { force: true });
   a = g(['reset']);
   assert.equal(a.code, 0, a.out);
   assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.tripped')));
   assert.ok(!fs.existsSync(r('var/lib/selfhost-box/claude-vm-guard.expect')), 'the reset takes the VM as it is');
   assert.deepEqual(urls(), ['https://hc.example/ping/guard']);
-  assert.ok(log().includes('systemctl restart claude-vm-guard.service'), log().join('\n'));
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl')), ['systemctl stop claude-vm-guard.service', 'systemctl start claude-vm-guard.service']);
   // without GUARD_HC_URL the reset pings nothing (the VM's check is claude-vm-check's to mark up)
   fs.rmSync(f('log'), { force: true });
   conf('GUARD_HC_URL', '');
@@ -1098,7 +1106,7 @@ test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --
   assert.match(a.out, /the old disk is kept as .*disk\.tripped-.*delete it once you no longer need it/);
   assert.ok(!fs.existsSync(TR));
   assert.deepEqual(log().filter((l) => /^(virsh|systemctl|install|disk)/.test(l)),
-    ['virsh undefine claude-vm', 'systemctl restart claude-vm-guard.service', 'install ']);
+    ['virsh undefine claude-vm', 'systemctl stop claude-vm-guard.service', 'systemctl start claude-vm-guard.service', 'install ']);
   assert.match(a.out, /OK: a new VM; then, as at the first install: .*claude-vm signin, sudo claude-vm verify, sudo claude-vm enable/);
   // a failed install says to run it again (the trip is already cleared, the old disk aside)
   w(f('install-fail'));

@@ -75,13 +75,17 @@ case "$1" in
       # and, still armed, tripped on the silence before the install began (2026-12-08); the new VM arms it again
       rm -f "$STATE/claude-vm-guard.armed"
     fi
+    # the guard stops before the trip is cleared: the old one, its trip held in memory and the file gone, read a
+    # VM it could not see (none yet in a rebuild: an unknown state counts as running) as one started past the
+    # trip and tripped again (2026-12-08); stopped, the hook refuses any start until it runs again
+    systemctl stop claude-vm-guard.service || fail "the guard did not stop (systemctl status claude-vm-guard): the trip stands"
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
     # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
     rm -f "$STATE/claude-vm-guard.expect"
     # healthchecks notifies only on a change: the trips' check marked up again (an alert still queued waits)
     load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: reset" || true
-    systemctl restart claude-vm-guard.service || fail "the guard did not restart (systemctl status claude-vm-guard)"
+    systemctl start claude-vm-guard.service || fail "the guard did not start (systemctl status claude-vm-guard): VM starts are refused until it runs"
     if [ "$SIGNIN_MODE" = login ]; then si="claude-vm signin"; else si="claude-vm set-token (a new token)"; fi
     if [ "$how" = --rebuild ]; then
       echo "$NAME: the guard runs again; a new VM through the install now"
