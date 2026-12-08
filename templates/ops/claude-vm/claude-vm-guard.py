@@ -214,10 +214,11 @@ def judge(st, ev):
         out.append(('trip', why, own))
         st['tripped'] = not ev.get('drill', False) and ACT != 'alert'
 
-    def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held
-        if mono - st['sent'].get(kind, -1e12) >= every:
-            if not (ev.get('drill') or ev.get('test')):
-                st['sent'][kind] = mono
+    def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held, none heeded
+        if ev.get('drill') or ev.get('test'):  # A84: a real alert's hour (a drill's process past its mark) hid the next drill's
+            out.append(('alert', kind, text))
+        elif mono - st['sent'].get(kind, -1e12) >= every:
+            st['sent'][kind] = mono
             out.append(('alert', kind, text))
 
     t = ev.get('t')

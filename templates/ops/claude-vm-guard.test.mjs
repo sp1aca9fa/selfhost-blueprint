@@ -705,6 +705,8 @@ test('G52 guard: fence drops (packets) alert past 21 in 10 min and trip at 140 i
   // a weak alert under verify's drill mark is recorded only: it holds no hour, so a real one right after is sent
   const dr = (x) => ({ ...x, drill: true });
   assert.deepEqual(judge([dr(tick(0, 5)), dr(tick(60, 30)), tick(120, 30), tick(180, 60)]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops']]);
+  // A84: and a real one's hour does not hide a drill's right after (verify's strace drill after a stray real alert)
+  assert.deepEqual(judge([tick(0, 5), tick(60, 30), dr(tick(120, 30)), dr(tick(180, 60))]).map((x) => x.slice(0, 2)), [['alert', 'drops'], ['alert', 'drops'], ['alert', 'drops']], 'each drill tick records');
   const dns = (now, name, from = VMIP) => ({ t: 'dns', now, name, from });
   const a = judge([dns(0, 'api.anthropic.com'), dns(1, 'evil.example'), dns(2, 'other.example'), dns(3, 'x.example', '10.0.0.9'), tick(10, 0), tick(86402, 0)]);
   assert.deepEqual(a.map((x) => x[1]), ['names', 'names']);
