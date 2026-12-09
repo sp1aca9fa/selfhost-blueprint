@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude's VM: branch sync through the box each minute (W111)
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+[Install]
+WantedBy=timers.target selfhost-apps.target

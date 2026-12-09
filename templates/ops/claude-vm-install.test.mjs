@@ -1043,89 +1043,41 @@ function cli(args, { input = '', env = {} } = {}) {
 const sshLog = () => log().filter((l) => l.startsWith('ssh '));
 const setMode = (m) => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(/^SIGNIN_MODE=.*$/m, `SIGNIN_MODE=${m}`)); };
 
-// Fix 1a item 12: a fetch outside the sandbox may run gc or maintenance, which packs the loose refs whose
-// denies (refs/heads/main, refs/remotes/origin/main) then point at nothing. Sync turns both off and fails when
-// either is no longer a loose file. The remote command runs here for real against a local clone.
-test('claude-vm sync: git with gc and maintenance off; it fails when main or origin/main is no longer a loose ref', () => {
+// claude-vm sync (W111 plan piece 2): the VM's guest/vm-sync-ops.sh main does the work, as root there, git as
+// claude (gc and maintenance off, fix 1a item 12; the stand-in stop, fix 1b item 28; vm-settings-gate, A84; the
+// waits): claude-vm-sync-vm.test.mjs runs it on real repos. Here: the host's one ssh line and its answer's lines.
+test('claude-vm sync: vm-sync-ops main over ssh; moved, current, fetched, waits (6), stand-in (3), gate (4), failures', () => {
   installed();
   fs.rmSync(f('log'));
-  w(f('ssh-out'), 'abc1234\n');
+  const sha = 'abc1234' + '0'.repeat(33);
+  w(f('ssh-out'), `main saku ${sha} moved\n`);
   assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
-  const s = sshLog()[0];
-  const gits = s.match(/\/usr\/bin\/git\b/g).length;
-  assert.ok(gits >= 3, s);
-  assert.equal((s.match(/\/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false /g) || []).length, gits, s);
+  assert.match(sshLog()[0], / -o BatchMode=yes vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/vm-sync-ops\.sh main saku$/);
+  w(f('ssh-out'), `main saku ${sha} current\n`);
+  assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
+  w(f('ssh-out'), `main saku ${sha} fetched\n`);
+  assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'fetched saku: origin/main at abc1234 (a submodule: its parent\'s checkout moves it)\n' });
+  // an answer for another repo, a short sha or no answer: a failure
+  for (const o of [`main tora ${sha} moved\n`, 'main saku abc1234 moved\n', '']) {
+    w(f('ssh-out'), o);
+    assert.match(cli(['sync', 'saku']).out, /^claude-vm: FAIL: sync saku: /m, o);
+  }
   w(f('ssh-rc'), '1\n');
-  w(f('ssh-out'), '');
-  assert.match(cli(['sync', 'saku']).out, /^claude-vm: FAIL: sync saku: /m);
-  fs.rmSync(f('ssh-rc'));
-  // the remote command, run here with the clone at a local path and no sudo
-  const remote = s.slice(s.indexOf('vmadmin@192.168.123.10 ') + 'vmadmin@192.168.123.10 '.length);
-  const g = (cwd, ...a) => { const p = spawnSync('git', a, { cwd, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: T, GIT_CONFIG_NOSYSTEM: '1' } }); assert.equal(p.status, 0, p.stderr); return p.stdout; };
-  const origin = join(T, 'origin.git'), seed = join(T, 'seed');
-  g(T, 'init', '-q', '--bare', '-b', 'main', origin);
-  g(T, 'init', '-q', '-b', 'main', seed);
-  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one');
-  g(seed, 'push', '-q', origin, 'main');
-  const sync = (dir) => spawnSync('bash', ['-c', remote.replaceAll('sudo -u claude -H ', '').replaceAll('s=$?; sleep 1; exit', 's=$?; exit').replaceAll('/home/claude/code/saku', dir).replaceAll('/usr/local/sbin/vm-settings-gate', join(import.meta.dirname, 'claude-vm/guest/vm-settings-gate.py'))], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
-  const loose = join(T, 'loose'), packed = join(T, 'packed');
-  g(T, 'clone', '-q', origin, loose);
-  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'two');
-  g(seed, 'push', '-q', origin, 'main');
-  const ok = sync(loose);
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.equal(ok.stdout.trim(), g(seed, 'rev-parse', '--short', 'HEAD').trim());
-  // up to date, so the fetch and the merge write no ref: packed refs stay packed
-  g(T, 'clone', '-q', origin, packed);
-  g(packed, 'pack-refs', '--all', '--prune');
-  assert.ok(!fs.existsSync(join(packed, '.git/refs/heads/main')));
-  const bad = sync(packed);
-  assert.notEqual(bad.status, 0, 'a packed refs/heads/main must fail the sync');
-  assert.equal(bad.stdout, '');
-  // fix 1b item 28: main adds .claude/settings.json, which the VM holds as an untracked {} stand-in: exit 3,
-  // the file named, nothing merged
-  const sb = join(T, 'standin');
-  g(T, 'clone', '-q', origin, sb);
-  w(join(sb, '.claude/settings.json'), '{}\n');
-  w(join(seed, '.claude/settings.json'), '{"permissions":{}}\n');
-  g(seed, 'add', '.claude/settings.json');
-  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'three');
-  g(seed, 'push', '-q', origin, 'main');
-  const head = g(sb, 'rev-parse', 'HEAD');
-  const st = sync(sb);
-  assert.equal(st.status, 3, st.stderr);
-  assert.equal(st.stdout, 'standin .claude/settings.json\n');
-  assert.equal(g(sb, 'rev-parse', 'HEAD'), head);
-  assert.equal(read(join(sb, '.claude/settings.json')), '{}\n');
-  // the host's line
-  w(f('ssh-out'), 'standin .claude/settings.json\n');
+  w(f('ssh-out'), 'vm-sync-ops: FAIL: refs/heads/main is no longer a loose file in saku (run claude-vm setup-repos to put it back)\x1b[1m\n');
+  assert.deepEqual(cli(['sync', 'saku']), { code: 1, out: 'claude-vm: FAIL: sync saku: vm-sync-ops: FAIL: refs/heads/main is no longer a loose file in saku (run claude-vm setup-repos to put it back)?[1m\n' });
+  // a wait: nothing moved, said so
+  w(f('ssh-rc'), '6\n');
+  w(f('ssh-out'), 'main waits: local changes\n');
+  assert.deepEqual(cli(['sync', 'saku']), { code: 1, out: 'claude-vm: FAIL: sync saku: main waits: local changes: nothing moved\n' });
+  // fix 1b item 28: the stand-ins named, with the command that removes them in the VM
   w(f('ssh-rc'), '3\n');
+  w(f('ssh-out'), 'standin .claude/settings.json /home/claude/code/saku/.claude/settings.json\nstandin .mcp.json /home/claude/code/saku/.mcp.json\n');
   const h = cli(['sync', 'saku']);
   assert.equal(h.code, 1);
-  assert.match(h.out, /^claude-vm: FAIL: sync saku: main adds \.claude\/settings\.json, which the VM holds as an untracked \{\} stand-in: nothing merged/m);
-  fs.rmSync(f('ssh-rc'));
-  // A84: main's project settings may set only what the managed settings override (permissions, sandbox, hooks);
-  // an env or a key helper would run outside the sandbox in Remote Control's sessions: exit 4, each key named,
-  // nothing merged. A change within the allowed keys merges.
-  const gt = join(T, 'gated');
-  g(T, 'clone', '-q', origin, gt);
-  w(join(seed, '.claude/settings.json'), '{"permissions":{"allow":["Bash(ls)"]},"sandbox":{},"hooks":{}}\n');
-  g(seed, 'add', '.claude/settings.json');
-  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'four');
-  g(seed, 'push', '-q', origin, 'main');
-  const fine = sync(gt);
-  assert.equal(fine.status, 0, fine.stderr + fine.stdout);
-  w(join(seed, '.claude/settings.json'), '{"permissions":{},"env":{"BASH_ENV":"/x"},"apiKeyHelper":"x"}\n');
-  g(seed, 'add', '.claude/settings.json');
-  g(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'five');
-  g(seed, 'push', '-q', origin, 'main');
-  const before = g(gt, 'rev-parse', 'HEAD');
-  const gated = sync(gt);
-  assert.equal(gated.status, 4, gated.stderr);
-  assert.equal(gated.stdout, 'unsafe .claude/settings.json apiKeyHelper\nunsafe .claude/settings.json env\n');
-  assert.equal(g(gt, 'rev-parse', 'HEAD'), before);
-  w(f('ssh-out'), gated.stdout);
+  assert.match(h.out, /^claude-vm: FAIL: sync saku: main adds \.claude\/settings\.json \.mcp\.json, which the VM holds as an untracked \{\} stand-in: nothing merged\. .*'sudo rm \/home\/claude\/code\/saku\/\.claude\/settings\.json \/home\/claude\/code\/saku\/\.mcp\.json'/m);
+  // A84: each refused key named
   w(f('ssh-rc'), '4\n');
+  w(f('ssh-out'), 'unsafe .claude/settings.json apiKeyHelper\nunsafe .claude/settings.json env\n');
   const hg = cli(['sync', 'saku']);
   assert.equal(hg.code, 1);
   assert.match(hg.out, /^claude-vm: FAIL: sync saku: main's project settings set what Remote Control's sessions would run outside the sandbox \(\.claude\/settings\.json apiKeyHelper,\.claude\/settings\.json env\): nothing merged/m);
@@ -1152,10 +1104,11 @@ test('claude-vm forget-gitdir: root only, a repo name only, the VM\'s answer sho
 test('claude-vm: commands as claude run with an empty environment and no login shell; git with hooks off', () => {
   installed();
   fs.rmSync(f('log'));
-  w(f('ssh-out'), 'abc1234\n');
+  w(f('ssh-out'), `main saku abc1234${'0'.repeat(33)} moved\n`);
   assert.deepEqual(cli(['sync', 'saku']), { code: 0, out: 'synced saku to abc1234\n' });
   const s = sshLog()[0];
-  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude PATH=\S+ LANG=C\.UTF-8 \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ \/usr\/bin\/git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku fetch --quiet origin && .* merge --ff-only --quiet origin\/main/);
+  // sync's git runs in the VM's vm-sync-ops, as claude through gitc (claude-vm-sync-vm.test.mjs)
+  assert.match(s, /-o BatchMode=yes vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/vm-sync-ops\.sh main saku$/);
   assert.match(s, /-i \S+home\/owner\/\.ssh\/claude-vm .*StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+home\/owner\/\.ssh\/claude-vm\.known_hosts/);
   for (const bad of ['../etc', '-x', 'a b', 'a;b', '', '.hidden', 'a..b']) assert.equal(cli(['sync', bad]).code, 1, bad);
   fs.rmSync(f('log'));

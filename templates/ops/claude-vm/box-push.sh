@@ -72,9 +72,7 @@ flock -n 9 || fail "another box-push for $REPO is running"
 T="$(mktemp -d)"
 printf 'github.com %s\n' "$GH_HOSTKEY" >"$T/github_known_hosts"
 # One GitHub connection for the whole run (ControlMaster), so ssh asks the passphrase once.
-GHSSH="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$T/github_known_hosts"
-GHSSH+=" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o ForwardAgent=no -o ClearAllForwardings=yes"
-GHSSH+=" -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath=$T/cm -o ControlPersist=300"
+GHSSH="$(ghssh "$KEY" "$T/github_known_hosts") -o ControlMaster=auto -o ControlPath=$T/cm -o ControlPersist=300"
 cleanup() {
   [ ! -S "$T/cm" ] || $GHSSH -O exit git@github.com >/dev/null 2>&1 || true
   rm -rf "$T"
@@ -83,30 +81,8 @@ trap cleanup EXIT
 gh() { hgit "$GHSSH" "${GHX[@]}" "$@"; }
 mg() { hgit "$VMSSH" -C "$M" "$@"; }
 
-# The mirror: the host writes its whole config each run; nothing a fetch brings in is read as config.
-[ -d "$M" ] || hgit "" init -q --bare --template= "$M"
-cat >"$T/config" <<'EOF'
-[core]
-	repositoryformatversion = 0
-	bare = true
-	hooksPath = /dev/null
-	fsmonitor = false
-	logAllRefUpdates = false
-	attributesFile = /dev/null
-[fetch]
-	fsckObjects = true
-	unpackLimit = 1
-	writeCommitGraph = false
-[transfer]
-	fsckObjects = true
-[gc]
-	auto = 0
-[maintenance]
-	auto = false
-EOF
-mv -f "$T/config" "$M/config"
-rm -rf "$M/hooks" "$M/info/attributes" "$M/info/grafts" "$M/objects/info/alternates" "$M/FETCH_HEAD"
-mkdir -p "$M/hooks"
+# The mirror: config, hooks and the rest written whole each run (claude-vm-git.sh).
+mirror_reset "$M" || fail "cannot reset the mirror $M"
 mg for-each-ref --format='delete %(refname)' refs/gh refs/vm | mg update-ref --stdin
 
 # 1. GitHub: <target> if it exists, else main, is the base.
@@ -139,17 +115,10 @@ need=$((FLOORB + 2 * sz))
 
 # 4. The branch from the VM: no file over twice the limit, every object checked, its size checked again
 # on the host (the VM's own count is only a first guard). Over the limit, the new packs go.
-ls -1 "$M/objects/pack" >"$T/packs.before" 2>/dev/null || : >"$T/packs.before"
-drop_new() {
-  local p
-  mg update-ref -d refs/vm/incoming 2>/dev/null || true
-  for p in "$M"/objects/pack/*; do [ ! -e "$p" ] || grep -qxF "${p##*/}" "$T/packs.before" || rm -f "$p"; done
-}
-if ! (ulimit -f $((2 * MAXB / 1024)) && mg -c fetch.fsckObjects=true fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
-  --no-auto-gc "$VMURL:$REPO" "+refs/heads/$BR:refs/vm/incoming"); then
-  drop_new
+# (claude-vm-git.sh's vm_fetch, shared with the sync).
+drop_new() { vm_drop "$T" refs/vm/incoming; }
+vm_fetch "$T" "$REPO" "$BR" refs/vm/incoming ||
   fail "cannot fetch $BR of $REPO from the VM (above; a file over $((2 * PUSH_MAX_MB)) MB or a bad object stops it)"
-fi
 TIP="$(mg rev-parse --verify refs/vm/incoming^{commit})" || { drop_new; fail "the VM's $BR is not a commit"; }
 got="$(mg rev-list --objects --disk-usage refs/vm/incoming --not "${EXCL[@]}")" || { drop_new; fail "cannot size $BR in the mirror"; }
 [ "$got" -le "$MAXB" ] || { drop_new; fail "$BR adds $(mb "$got") over GitHub's $BNAME: above PUSH_MAX_MB=$PUSH_MAX_MB (the VM said $(mb "$sz")); fetched objects removed"; }

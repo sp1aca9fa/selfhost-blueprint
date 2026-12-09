@@ -1,0 +1,20 @@
+[Unit]
+Description=Claude's VM: the box as the meeting point for branches (GitHub, the VM, the PC; W111)
+After=network-online.target libvirtd.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=@OWNER_USER@
+ExecStart=/usr/local/sbin/claude-vm-sync
+# A failing direction exits 1 and is reported by the status files and claude-vm-check (over an hour),
+# not as a failed unit: boot-check reads a unit failing after a reboot as the kernel's fault.
+SuccessExitStatus=1
+TimeoutStartSec=10min
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# @OWNER_HOME@: OWNER_USER's home, filled in by the install like @OWNER_USER@; the install makes both folders
+# (the sync cannot make its own under ProtectHome).
+ReadWritePaths=@OWNER_HOME@/.local/share/claude-vm/sync /var/lib/selfhost-box/claude-vm-sync

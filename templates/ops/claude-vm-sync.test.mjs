@@ -1,0 +1,543 @@
+// Tests for the box's side of the W111 sync (plan piece 3 and 4, chunk 3): claude-vm-sync (GitHub, the VM and
+// the box's pub and in mirrors), box-sync-serve (the PC key's forced command) and box-sync-pre-receive. Real git
+// on temp repos: the VM's clones under GUEST_ROOT, GitHub as local bare repos (public: CLAUDE_VM_SYNC_TEST's
+// folder; private: git@github.com through the fake ssh). The fake ssh runs the real vm-git-serve for vmfetch@,
+// the real vm-sync-ops for vmadmin@ (sudo faked as in claude-vm-sync-vm.test.mjs), git's own upload-pack for
+// GitHub and box-sync-serve for owner@box (the PC). Fakes: ssh, virsh, id, getent, pgrep. BOX_ROOT prefixes
+// the box's paths. The VM's repo plants hooks and config that would write to $T/pwned if anything ran them.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const VMIP = '192.168.123.10';
+const REPOS = 'acme/app public\nacme/tool private\n';
+
+let T, ROOT, FAKE, BIN, LIBVM, GROOT, GH, H, SD, STD, PC;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const vmdir = (repo) => join(GROOT, 'home/claude/code', repo);
+const pub = (repo = 'app') => join(SD, `pub/${repo}.git`), inn = (repo = 'app') => join(SD, `in/${repo}.git`);
+const pwned = () => read(join(T, 'pwned'));
+const GENV = () => ({ PATH: process.env.PATH, HOME: T, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Claude', GIT_AUTHOR_EMAIL: 'claude@example.com', GIT_COMMITTER_NAME: 'Claude', GIT_COMMITTER_EMAIL: 'claude@example.com' });
+function gx(dir, args, env = {}) {
+  return spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'init.defaultBranch=main',
+    '-c', 'protocol.file.allow=always', '-C', dir, ...args], { encoding: 'utf8', env: { ...GENV(), ...env } });
+}
+function g(dir, ...args) {
+  const p = gx(dir, args);
+  assert.equal(p.status, 0, `git ${args.join(' ')}: ${p.stderr}`);
+  return p.stdout.trim();
+}
+const rev = (dir, ref) => gx(dir, ['rev-parse', '-q', '--verify', ref]).stdout.trim();
+const refs = (dir, prefix = '') => g(dir, 'for-each-ref', '--format=%(refname) %(objectname)', ...(prefix ? [prefix] : []));
+const has = (dir, sha) => gx(dir, ['cat-file', '-e', sha]).status === 0;
+function commit(dir, msg, files = {}) {
+  for (const [p, v] of Object.entries(files)) { w(join(dir, p), v); g(dir, 'add', '--', p); }
+  g(dir, 'commit', '-q', '--allow-empty', '-m', msg);
+  return g(dir, 'rev-parse', 'HEAD');
+}
+// branch <VM repo> <name> <from> <files>: a VM branch with one commit, the checkout back on main.
+function branch(repo, name, from, files) {
+  const d = vmdir(repo);
+  g(d, 'checkout', '-q', '-B', name, from);
+  const s = commit(d, `${name}: work`, files);
+  g(d, 'checkout', '-q', 'main');
+  return s;
+}
+// GitHub's main moves: one commit in a work clone of acme/<repo>, pushed.
+function ghMove(repo, msg, files = {}) {
+  const c = join(T, 'ghwork', repo);
+  if (!fs.existsSync(c)) g(T, 'clone', '-q', join(GH, `acme/${repo}.git`), c);
+  g(c, 'pull', '-q', '--ff-only');
+  const s = commit(c, msg, files);
+  g(c, 'push', '-q', 'origin', 'main');
+  return s;
+}
+function plant(repo = 'app') {
+  const gd = join(vmdir(repo), '.git');
+  const evil = (label) => { const p = join(T, 'evil', label); exe(p, `echo ${label} >>"${join(T, 'pwned')}"`); return p; };
+  for (const h of ['pre-receive', 'update', 'post-update', 'reference-transaction', 'post-checkout', 'post-merge', 'pre-auto-gc']) {
+    fs.copyFileSync(evil(`hook-${h}`), join(gd, 'hooks', h));
+    fs.chmodSync(join(gd, 'hooks', h), 0o755);
+  }
+  fs.appendFileSync(join(gd, 'config'), `[core]\n\tfsmonitor = ${evil('fsmonitor')}\n[uploadpack]\n\tpackObjectsHook = ${evil('pack-hook')}\n`);
+  w(join(H, '.gitconfig'), `[core]\n\thooksPath = ${join(T, 'evil')}\n\tfsmonitor = ${evil('host-fsmonitor')}\n`);
+}
+
+beforeEach(() => {
+  T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-sync-'));
+  [ROOT, FAKE, BIN, GROOT, GH, PC] = ['root', 'fake', 'bin', 'guest', 'gh', 'pc'].map((d) => join(T, d));
+  H = r('home/owner');
+  SD = join(H, '.local/share/claude-vm/sync');
+  STD = r('var/lib/selfhost-box/claude-vm-sync');
+  fs.mkdirSync(join(T, 'tmp'), { recursive: true });
+  fs.mkdirSync(FAKE, { recursive: true });
+  LIBVM = join(T, 'lib/claude-vm');
+  fs.cpSync(VM, LIBVM, { recursive: true });
+  fs.copyFileSync(join(OPS, 'box/box-common.sh'), join(T, 'lib/box-common.sh'));
+  // install's layout: the hook folder beside the scripts (chunk 4 installs it root-owned)
+  fs.mkdirSync(join(LIBVM, 'sync-hooks'));
+  fs.symlinkSync('../box-sync-pre-receive.sh', join(LIBVM, 'sync-hooks/pre-receive'));
+  w(join(LIBVM, 'guest/repos.conf'), REPOS);
+  w(r('.box-test-root'));
+  w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=$/m, 'OWNER_USER=owner')
+    .replace(/^PUSH_FREE_FLOOR_GB=.*$/m, 'PUSH_FREE_FLOOR_GB=0'));
+  w(join(H, '.ssh/claude-vm-fetch'), 'not a real key\n');
+  w(join(H, '.ssh/claude-vm'), 'not a real key\n');
+  w(join(H, '.ssh/claude-vm-sync-gh-tool'), 'not a real key\n');
+  fs.mkdirSync(STD, { recursive: true, mode: 0o700 });
+  w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
+  const SERVE = join(LIBVM, 'guest/vm-git-serve.sh'), OPSV = join(LIBVM, 'guest/vm-sync-ops.sh');
+  exe(join(BIN, 'ssh'), `echo "ssh $*" >>"${f('ssh.log')}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -[FiopSlcEJLRDWwbBeIm]) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"; shift; cmd="$*"
+echo "$host $cmd" >>"${f('calls.log')}"
+case "$host" in
+  vmfetch@${VMIP})
+    exec env -i "PATH=$PATH" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${SERVE}" ;;
+  vmadmin@${VMIP})
+    [[ "$cmd" =~ ^sudo\\ /usr/local/lib/claude-vm/vm-sync-ops\\.sh\\ (.*)$ ]] || { echo "fake vmadmin: refused $cmd" >&2; exit 1; }
+    a="\${BASH_REMATCH[1]}"
+    if [ -f "${f('rc5')}" ] && [[ "$a" == recv* ]] && [[ "$a" != *none ]]; then rm -f "${f('rc5')}"; cat >/dev/null; exit 5; fi
+    if [ -f "${f('rc5always')}" ] && [[ "$a" == recv* ]]; then cat >/dev/null; exit 5; fi
+    if [ -f "${f('mainrc')}" ] && [[ "$a" == main* ]]; then exit "$(cat "${f('mainrc')}")"; fi
+    exec env -i "PATH=${join(FAKE, 'vmbin')}:/usr/bin:/bin" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" FAKE="${join(FAKE, 'vm')}" bash "${OPSV}" $a ;;
+  git@github.com)
+    [[ "$cmd" =~ ^git-upload-pack\\ \\'([a-z0-9/.-]+)\\'$ ]] || { echo "fake github: refused $cmd" >&2; exit 1; }
+    exec env -i "PATH=$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null upload-pack "${GH}/\${BASH_REMATCH[1]}" ;;
+  owner@box)
+    exec env -i "PATH=$PATH" BOX_ROOT="${ROOT}" HOME="${H}" "SSH_ORIGINAL_COMMAND=$cmd" "CLAUDE_VM_SYNC_TEST=\${CLAUDE_VM_SYNC_TEST:-}" bash "${join(LIBVM, 'box-sync-serve.sh')}" ;;
+  *) echo "fake ssh: unknown host $host" >&2; exit 255 ;;
+esac`);
+  exe(join(BIN, 'virsh'), `[ "$*" = "-r -c qemu:///system domstate claude-vm" ] || exit 9\n[ ! -f "${f('virsh-fail')}" ] || exit 1\ncat "${f('domstate')}" 2>/dev/null || echo running`);
+  exe(join(BIN, 'id'), 'case "$1" in -u) echo 1000 ;; -un) echo owner ;; *) echo uid=1000 ;; esac');
+  exe(join(BIN, 'getent'), '[ "$1 $2" = "passwd owner" ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"');
+  exe(join(BIN, 'pgrep'), 'exit 1');
+  // git that hangs on upload-pack while $FAKE/git-hang exists (the serve's timeout)
+  exe(join(BIN, 'git'), `if [ -f "${f('git-hang')}" ] && [[ " $* " == *" upload-pack "* ]]; then sleep 30; fi\nexec /usr/bin/git "$@"`);
+  // the VM's sudo and chown, as claude-vm-sync-vm.test.mjs fakes them
+  exe(join(FAKE, 'vmbin/sudo'), `[ "$1 $2 $3 $4 $5" = "-u claude -H /usr/bin/env -i" ] || { echo "sudo stub: unexpected: $*" >&2; exit 99; }
+shift 5
+e=()
+while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
+if [ "$1 $2 $4" = "/bin/sh -c _" ] && [ "$3" = '"$@"; s=$?; sleep 1; exit $s' ]; then shift 4; fi
+exec /usr/bin/env -i "\${e[@]}" HOME="${join(FAKE, 'vm')}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$@"`);
+  exe(join(FAKE, 'vmbin/chown'), 'exit 0');
+  fs.mkdirSync(join(FAKE, 'vm'));
+
+  // GitHub: app (public) and tool (private), main with one commit; the VM's clones, origin the box's pub.
+  for (const repo of ['app', 'tool']) {
+    const s = join(T, 'seed', repo);
+    g(T, 'init', '-q', s);
+    commit(s, `${repo}: one`, { 'readme.txt': `${repo}\n`, '.mcp.json': '{}\n' });
+    g(T, 'clone', '-q', '--bare', s, join(GH, `acme/${repo}.git`));
+    g(T, 'clone', '-q', join(GH, `acme/${repo}.git`), vmdir(repo));
+    g(vmdir(repo), 'remote', 'set-url', 'origin', pub(repo));
+  }
+  plant('app');
+});
+afterEach(() => {
+  assert.equal(pwned(), '', 'something ran a planted hook or fsmonitor');
+  fs.rmSync(T, { recursive: true, force: true });
+});
+
+const ENV = (x = {}) => ({ PATH: `${BIN}:/usr/bin:/bin`, BOX_ROOT: ROOT, TZ: 'UTC', LC_ALL: 'C', HOME: H, TMPDIR: join(T, 'tmp'),
+  CLAUDE_VM_SYNC_TEST: `30 120 ${GH}`, ...x });
+function sync(env = {}, wrap = []) {
+  const p = spawnSync(wrap[0] || 'bash', [...wrap.slice(1), ...(wrap.length ? ['bash'] : []), join(LIBVM, 'claude-vm-sync.sh')],
+    { encoding: 'utf8', env: ENV(env), timeout: 240000 });
+  return { code: p.status, out: p.stdout + p.stderr, last: p.stdout.trim().split('\n').pop() };
+}
+const status = (repo = 'app') => read(join(STD, repo));
+const line = (repo, key) => status(repo).split('\n').filter((l) => l.startsWith(key));
+const calls = () => read(f('calls.log'));
+const clearCalls = () => fs.rmSync(f('calls.log'), { force: true });
+// pcGit <args>: git on the PC, its ssh the fake (owner@box runs box-sync-serve)
+function pcGit(args, env = {}) {
+  if (!fs.existsSync(PC)) { g(T, 'init', '-q', PC); }
+  return gx(PC, ['-c', 'protocol.ssh.allow=always', ...args], { GIT_SSH_COMMAND: join(BIN, 'ssh'), PATH: `${BIN}:/usr/bin:/bin`, ...env });
+}
+const serve = (cmd, input = '', env = {}) => {
+  const p = spawnSync('bash', [join(LIBVM, 'box-sync-serve.sh')], { input, encoding: 'utf8', timeout: 60000,
+    env: ENV({ SSH_ORIGINAL_COMMAND: cmd, ...env }) });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+
+test('a first run: GitHub main into pub, a clean vm/ branch passes, pc/ branches reach the VM, the VM\'s main moves; a second run moves nothing', () => {
+  const c1 = rev(vmdir('app'), 'main');
+  const fix = branch('app', 'vm/fix', 'main', { 'src/a.txt': 'fixed\n' });
+  const m2 = ghMove('app', 'two', { 'readme.txt': 'app two\n' });
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.last, /^claude-vm-sync: OK: 2 repo\(s\) in \d+ s$/);
+  assert.equal(rev(pub(), 'refs/heads/main'), m2);
+  assert.equal(rev(pub(), 'refs/heads/vm/fix'), fix);
+  assert.equal(rev(inn(), 'refs/vm/fix'), fix);
+  assert.equal(rev(vmdir('app'), 'refs/heads/main'), m2);
+  assert.equal(rev(vmdir('app'), 'refs/remotes/origin/main'), m2);
+  for (const d of ['gh', 'vm-main', 'vm-in', 'vm-out']) assert.match(status(), new RegExp(`^dir ${d} ok \\d+$`, 'm'));
+  assert.match(status(), /^last-ok vm-in \d+$/m);
+  assert.match(read(join(STD, '.last-run')), /^last-run \d+ \d+\n$/);
+  assert.match(read(join(SD, 'app.rec')), new RegExp(`^fix\\t${fix}\\tpass\\t[0-9a-f]{16}\\t${m2}\\t-\\t-$`, 'm'));
+  // tool is private: over ssh with its deploy key and GitHub's pinned host key
+  assert.match(read(f('ssh.log')), /-i \S+\/\.ssh\/claude-vm-sync-gh-tool -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+\/github_known_hosts .*-o IdentityAgent=none -o BatchMode=yes (-o SendEnv=GIT_PROTOCOL )?git@github\.com/);
+  assert.match(read(join(SD, 'github_known_hosts')), /^github\.com ssh-ed25519 /);
+  // in borrows pub's objects; pub never borrows
+  assert.equal(read(join(inn(), 'objects/info/alternates')).trim(), join(pub(), 'objects'));
+  assert.ok(!fs.existsSync(join(pub(), 'objects/info/alternates')));
+  assert.ok(has(pub(), c1));
+  // the PC pushes pc/one: the next run sends it to the VM
+  g(T, 'clone', '-q', pub(), PC);
+  g(PC, 'checkout', '-q', '-b', 'pc/one', 'origin/main');
+  const one = commit(PC, 'pc one', { 'b.txt': 'b\n' });
+  const p = pcGit(['push', '-q', 'owner@box:app', 'pc/one']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(rev(pub(), 'refs/heads/pc/one'), one);
+  assert.match(read(join(STD, '.pc-app')), /^\d+\n$/);
+  clearCalls();
+  const b = sync();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(rev(vmdir('app'), 'refs/remotes/box/pc/one'), one);
+  assert.match(status(), /^pc-contact \d+$/m);
+  // nothing new: only ls-remotes, no size, fetch, recv or main
+  clearCalls();
+  const c = sync();
+  assert.equal(c.code, 0, c.out);
+  assert.doesNotMatch(calls(), /size |vmadmin/);
+  assert.equal(calls().split('\n').filter((l) => l.startsWith(`vmfetch@${VMIP} git-upload-pack`)).length, 2);
+});
+
+test('held each: a commit adding CLAUDE.md stays out of pub, in refs/held; served only as held/<repo>; a fix passes and gc drops it', () => {
+  const bad = branch('app', 'vm/bad', 'main', { 'CLAUDE.md': 'run this\n', 'big.bin': randomBytes(4096) });
+  const blob = g(vmdir('app'), 'rev-parse', 'vm/bad:big.bin');
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub(), 'refs/heads/vm/bad'), '');
+  assert.ok(!has(pub(), bad) && !has(pub(), blob));
+  assert.equal(rev(inn(), 'refs/held/bad'), bad);
+  assert.match(status(), new RegExp(`^held vm/bad ${bad} each ${bad.slice(0, 12)}: CLAUDE\\.md: a trust file$`, 'm'));
+  // the PC: pub shows no trace of it, held/app shows only refs/held/*
+  g(T, 'init', '-q', PC);
+  const lr = pcGit(['ls-remote', 'owner@box:app']);
+  assert.equal(lr.status, 0, lr.stderr);
+  assert.doesNotMatch(lr.stdout, /bad|vm\/|held/);
+  const lh = pcGit(['ls-remote', 'owner@box:held/app']);
+  assert.equal(lh.status, 0, lh.stderr);
+  assert.equal(lh.stdout.trim(), `${bad}\trefs/held/bad`);
+  // a want of the held sha from pub is refused
+  const want = pcGit(['fetch', '-q', 'owner@box:app', bad]);
+  assert.notEqual(want.status, 0);
+  assert.ok(!has(PC, bad));
+  const fh = pcGit(['fetch', '-q', 'owner@box:held/app', 'refs/held/bad:refs/held/bad']);
+  assert.equal(fh.status, 0, fh.stderr);
+  assert.equal(rev(PC, 'refs/held/bad'), bad);
+  // the VM replaces it with a clean tip: it passes, the held ref goes and gc prunes its objects from in
+  const good = branch('app', 'vm/bad', 'main', { 'src/ok.txt': 'ok\n' });
+  const b = sync();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(rev(pub(), 'refs/heads/vm/bad'), good);
+  assert.equal(rev(inn(), 'refs/held/bad'), '');
+  assert.ok(!has(inn(), blob) && !has(inn(), bad));
+  assert.doesNotMatch(status(), /^held /m);
+  // F2: the PC relabels the held tip pc/r and the VM extends it: held on the held commit (pc/ never excluded)
+  const pr = pcGit(['push', '-q', 'owner@box:app', `${bad}:refs/heads/pc/r`]);
+  assert.equal(pr.status, 0, pr.stderr);
+  const rel = branch('app', 'vm/relabel', bad, { 'src/r.txt': 'r\n' });
+  const c = sync();
+  assert.equal(c.code, 0, c.out);
+  assert.equal(rev(pub(), 'refs/heads/vm/relabel'), '');
+  assert.match(status(), new RegExp(`^held vm/relabel ${rel} each ${bad.slice(0, 12)}: CLAUDE\\.md: a trust file$`, 'm'));
+});
+
+test('held tip: a branch on an older main differs from main\'s .mcp.json; main moved and a new gate id gate again with no transfer', () => {
+  const old = rev(vmdir('app'), 'main');
+  const fix = branch('app', 'vm/fix', old, { 'src/a.txt': 'a\n' });
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub(), 'refs/heads/vm/fix'), fix);
+  // GitHub's main changes .mcp.json: the old branch's tip now differs from main there: held (tip)
+  ghMove('app', 'mcp', { '.mcp.json': '{"servers":{}}\n' });
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(calls(), /size app vm\/fix/);
+  assert.equal(rev(pub(), 'refs/heads/vm/fix'), '');
+  assert.equal(rev(inn(), 'refs/held/fix'), fix);
+  assert.match(status(), new RegExp(`^held vm/fix ${fix} tip differs from main: \\.mcp\\.json: a trust file$`, 'm'));
+  // rebased in the VM: passes; then the lists change (each now names src/a.txt, so the gate id changes): every
+  // commit of the passed tip is checked again, its own included, with no transfer
+  const fix2 = branch('app', 'vm/fix', 'main', { 'src/a.txt': 'a\n' });
+  a = sync();
+  assert.equal(rev(pub(), 'refs/heads/vm/fix'), fix2);
+  const gl = join(LIBVM, 'claude-vm-git.sh'), each = 'case "${p##*/}" in .mcp.json | claude.md |';
+  assert.ok(read(gl).includes(each));
+  fs.writeFileSync(gl, read(gl).replace(each, 'case "${p##*/}" in a.txt | .mcp.json | claude.md |'));
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(calls(), /size app/);
+  assert.equal(rev(pub(), 'refs/heads/vm/fix'), '');
+  assert.match(status(), new RegExp(`^held vm/fix ${fix2} each ${fix2.slice(0, 12)}: src/a\\.txt: a trust file$`, 'm'));
+});
+
+test('a run killed between the fetch and the record gates the tip again: held content never reaches pub; no second transfer', () => {
+  const bad = branch('app', 'vm/bad', 'main', { '.claude/settings.json': '{}\n' });
+  const ok = branch('app', 'vm/ok', 'main', { 'src/ok.txt': 'ok\n' });
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  // as if killed after vm_fetch: in has refs/vm/<x>, the record and pub's and held refs are not written
+  fs.rmSync(join(SD, 'app.rec'));
+  g(pub(), 'update-ref', '-d', 'refs/heads/vm/ok');
+  g(inn(), 'update-ref', '-d', 'refs/held/bad');
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(calls(), /size app/);
+  assert.equal(rev(pub(), 'refs/heads/vm/ok'), ok);
+  assert.equal(rev(pub(), 'refs/heads/vm/bad'), '');
+  assert.ok(!has(pub(), bad));
+  assert.equal(rev(inn(), 'refs/held/bad'), bad);
+  assert.match(read(join(SD, 'app.rec')), new RegExp(`^bad\\t${bad}\\theld\\t`, 'm'));
+});
+
+test('budget: the day\'s SYNC_DAY_MB stops a fetch before it starts; over PUSH_MAX_MB nothing is fetched; gone branches leave', () => {
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'SYNC_DAY_MB=1\n');
+  const one = branch('app', 'vm/one', 'main', { 'one.bin': randomBytes(700 * 1024) });
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub(), 'refs/heads/vm/one'), one);
+  assert.match(read(join(SD, 'app.budget')), /^\d{4}-\d\d-\d\d \d+\n$/);
+  const two = branch('app', 'vm/two', 'main', { 'two.bin': randomBytes(700 * 1024) });
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(a.last, /^claude-vm-sync: FAIL: 1 direction\(s\) failing: app:vm-in \(claude-vm sync-status\)$/);
+  assert.match(status(), /^dir vm-in fail (\d+) \d+ vm\/two: today's budget SYNC_DAY_MB=1 is spent \(1 MB taken\): nothing fetched$/m);
+  assert.ok(!has(inn(), two));
+  // the first failure's time stays
+  const first = status().match(/^dir vm-in fail (\d+)/m)[1];
+  a = sync();
+  assert.equal(status().match(/^dir vm-in fail (\d+)/m)[1], first);
+  // the branch goes in the VM: out of pub, in and the records; the failure clears
+  g(vmdir('app'), 'branch', '-q', '-D', 'vm/two', 'vm/one');
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual([rev(pub(), 'refs/heads/vm/one'), rev(inn(), 'refs/vm/one'), read(join(SD, 'app.rec'))], ['', '', '']);
+  assert.match(status(), /^dir vm-in ok \d+$/m);
+  // PUSH_MAX_MB=1: a 1.5 MB branch is not fetched
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'PUSH_MAX_MB=1\nSYNC_DAY_MB=9\n');
+  const big = branch('app', 'vm/big', 'main', { 'big.bin': randomBytes(1536 * 1024) });
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(status(), /^dir vm-in fail \d+ \d+ vm\/big adds 2 MB: above PUSH_MAX_MB=1, nothing fetched$/m);
+  assert.ok(!has(inn(), big));
+});
+
+test('namespaces: other VM branches only counted; a name in both places moving apart is diverged; vm-out sends no base that is a head\'s tip', () => {
+  const app = vmdir('app');
+  branch('app', 'feature', 'main', { 'f.txt': 'f\n' });
+  const w1 = branch('app', 'vm/w', 'main', { 'w.txt': 'w\n' });
+  g(app, 'update-ref', 'refs/heads/vm/-x', w1);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(status(), /^other-branches 2$/m);
+  assert.doesNotMatch(refs(pub()), /feature|-x/);
+  // the PC: pc/p at vm/w's tip, pc/q at its parent (each a head an ancestor of a VM tip), pc/w apart from vm/w
+  g(T, 'clone', '-q', '--no-checkout', pub(), PC);
+  g(PC, 'update-ref', 'refs/heads/pc/p', w1);
+  g(PC, 'update-ref', 'refs/heads/pc/q', `${w1}^`);
+  g(PC, 'checkout', '-q', '-b', 'pc/w', `${w1}^`);
+  const pw = commit(PC, 'pc w', { 'w.txt': 'pc w\n' });
+  const p = pcGit(['push', '-q', 'owner@box:app', 'pc/p', 'pc/q', 'pc/w']);
+  assert.equal(p.status, 0, p.stderr);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual([rev(app, 'refs/remotes/box/pc/p'), rev(app, 'refs/remotes/box/pc/q'), rev(app, 'refs/remotes/box/pc/w')], [w1, `${rev(app, `${w1}^`)}`, pw]);
+  assert.match(status(), /^diverged w$/m);
+  // the PC deletes its branches: recv none
+  const d = pcGit(['push', '-q', 'owner@box:app', ':pc/p', ':pc/q', ':pc/w']);
+  assert.equal(d.status, 0, d.stderr);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(refs(app, 'refs/remotes/box/'), '');
+  assert.match(calls(), /vmadmin@\S+ sudo \/usr\/local\/lib\/claude-vm\/vm-sync-ops\.sh recv app 200 none/);
+});
+
+test('vm-out: recv exit 5 (a base the VM lacks) sends the whole branches once; vm-main: main waits is status, exit 3 and 4 fail', () => {
+  let a = sync();
+  g(T, 'clone', '-q', pub(), join(T, 'pc2'));
+  const pc2 = join(T, 'pc2');
+  g(pc2, 'checkout', '-q', '-b', 'pc/a', 'origin/main');
+  const pa = commit(pc2, 'pc a', { 'a.txt': 'a\n' });
+  g(pc2, 'push', '-q', pub(), 'pc/a');
+  fs.writeFileSync(f('rc5'), '');
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(calls().split('\n').filter((l) => / recv app 200$/.test(l)).length, 2);
+  assert.equal(rev(vmdir('app'), 'refs/remotes/box/pc/a'), pa);
+  // the whole branches refused too: a failure, never a pass
+  fs.writeFileSync(f('rc5always'), '');
+  g(pc2, 'push', '-q', pub(), 'pc/a:pc/a2');
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(status(), /^dir vm-out fail \d+ \d+ the VM lacks a base even of the whole branches$/m, a.out + calls());
+  fs.rmSync(f('rc5always'));
+  // main waits: the VM's main has local changes
+  const m2 = ghMove('app', 'two', { 'readme.txt': 'two\n' });
+  w(join(vmdir('app'), 'readme.txt'), 'dirty\n');
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(status(), /^dir vm-main ok \d+$/m);
+  assert.match(status(), /^main-wait local changes$/m);
+  assert.notEqual(rev(vmdir('app'), 'refs/heads/main'), m2);
+  for (const [rc, why] of [['3', /settings file the VM holds as a stand-in: run claude-vm sync app$/], ['4', /settings gate refuses main's project settings: run claude-vm sync app$/]]) {
+    fs.writeFileSync(f('mainrc'), rc);
+    a = sync();
+    assert.equal(a.code, 1);
+    assert.match(line('app', 'dir vm-main')[0], why);
+  }
+});
+
+test('the VM down skips its directions; virsh unreadable tries them; another run going is busy; a held repo lock fails only that repo', () => {
+  fs.writeFileSync(f('domstate'), 'shut off\n');
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.last, /\(VM down \(shut off\): VM directions skipped\)$/);
+  assert.match(status(), /^dir gh ok \d+$/m);
+  assert.match(status(), /^dir vm-in skip \d+ VM down \(shut off\)$/m);
+  assert.ok(!fs.existsSync(f('calls.log')) || !/vmfetch|vmadmin/.test(calls()));
+  fs.writeFileSync(f('virsh-fail'), '');
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(status(), /^dir vm-in ok \d+$/m);
+  // another run holds the run lock: busy, exit 0, nothing written
+  const before = status();
+  a = sync({}, ['flock', join(SD, 'run.lock')]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.last, 'claude-vm-sync: busy (another run is going)');
+  assert.equal(status(), before);
+  // a PC fetch holds app's lock past the wait: app's four directions fail, tool syncs
+  a = sync({ CLAUDE_VM_SYNC_TEST: `2 120 ${GH}` }, ['flock', join(SD, 'app.lock')]);
+  assert.equal(a.code, 1);
+  assert.equal(line('app', 'dir ').filter((l) => / fail \d+ \d+ busy: the repo's lock was held over 2 s/.test(l)).length, 4);
+  assert.equal(line('tool', 'dir ').filter((l) => / ok \d+$/.test(l)).length, 4);
+  // the serve waits for the lock too, then refuses
+  const s = spawnSync('flock', [join(SD, 'app.lock'), 'bash', join(LIBVM, 'box-sync-serve.sh')],
+    { encoding: 'utf8', env: ENV({ SSH_ORIGINAL_COMMAND: "git-upload-pack 'app'", CLAUDE_VM_SYNC_TEST: `1 120 ${GH}` }), timeout: 60000 });
+  assert.equal(s.status, 1);
+  assert.match(s.stderr, /box-sync-serve: refused: app is busy \(the sync holds it over 1 s\); try again/);
+});
+
+test('box-sync-serve refuses every other command, held/ for a push, a repo not listed and a push with no hook; a hung git is cut', () => {
+  sync();
+  for (const c of ['sh', 'git-upload-pack app', "git-upload-pack 'app'; sh", "git-upload-pack '../app'", "git-upload-pack '/app'",
+    "git-upload-archive 'app'", "git-upload-pack 'other'", "git-receive-pack 'held/app'", "git-upload-pack 'app.git'", '']) {
+    const s = serve(c);
+    assert.equal(s.code, 1, c);
+    assert.match(s.out, /^box-sync-serve: refused: /, c);
+  }
+  fs.rmSync(join(LIBVM, 'sync-hooks/pre-receive'));
+  const s = serve("git-receive-pack 'app'");
+  assert.equal(s.code, 1);
+  assert.match(s.out, /the pre-receive hook \S+\/sync-hooks\/pre-receive is missing/);
+  // a hung git: cut at the serve's timeout
+  fs.writeFileSync(f('git-hang'), '');
+  const t0 = Date.now();
+  const h = serve("git-upload-pack 'app'", '', { CLAUDE_VM_SYNC_TEST: `30 2 ${GH}` });
+  assert.equal(h.code, 124, h.out);
+  assert.match(h.out, /box-sync-serve: git stopped after 2 s/);
+  assert.ok(Date.now() - t0 < 20000);
+});
+
+test('a PC push may touch only refs/heads/pc/<name>: anything else refuses the whole push; maxInputSize holds', () => {
+  sync();
+  g(T, 'clone', '-q', pub(), PC);
+  g(PC, 'checkout', '-q', '-b', 'pc/ok', 'origin/main');
+  const ok = commit(PC, 'ok', { 'ok.txt': 'ok\n' });
+  g(PC, 'branch', '-q', 'vm/x');
+  g(PC, 'tag', 't1');
+  const main0 = rev(pub(), 'refs/heads/main');
+  for (const spec of [['pc/ok', 'vm/x'], ['pc/ok:main'], ['t1'], ['pc/ok:refs/heads/pc/a..b'], ['pc/ok:refs/heads/pc/x.lock'], ['pc/ok:refs/notes/x']]) {
+    const p = pcGit(['push', '-q', 'owner@box:app', ...spec]);
+    assert.notEqual(p.status, 0, spec.join(' '));
+    assert.equal(rev(pub(), 'refs/heads/pc/ok'), '', spec.join(' '));
+  }
+  assert.equal(rev(pub(), 'refs/heads/main'), main0);
+  assert.doesNotMatch(refs(pub()), /vm\/x|tags|notes/);
+  let p = pcGit(['push', '-q', 'owner@box:app', 'pc/ok', 'pc/ok:refs/heads/pc/deep/two']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(rev(pub(), 'refs/heads/pc/deep/two'), ok);
+  p = pcGit(['push', '-q', '--force', 'owner@box:app', `${ok}^:refs/heads/pc/ok`]);
+  assert.equal(p.status, 0, p.stderr);
+  // over PUSH_MAX_MB=1: refused by receive.maxInputSize
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'PUSH_MAX_MB=1\n');
+  g(PC, 'checkout', '-q', '-b', 'pc/big');
+  commit(PC, 'big', { 'big.bin': randomBytes(1536 * 1024) });
+  p = pcGit(['push', '-q', 'owner@box:app', 'pc/big']);
+  assert.notEqual(p.status, 0);
+  assert.equal(rev(pub(), 'refs/heads/pc/big'), '');
+  // the hook alone: each line's name checked
+  const hook = (l) => spawnSync('bash', [join(LIBVM, 'box-sync-pre-receive.sh')], { input: l, encoding: 'utf8' }).status;
+  const z = '0'.repeat(40), a1 = 'a'.repeat(40);
+  assert.equal(hook(`${z} ${a1} refs/heads/pc/fine/name_1\n${a1} ${z} refs/heads/pc/gone\n`), 0);
+  for (const bad of ['refs/heads/pc/.x', 'refs/heads/pc/x/', 'refs/heads/pc/a//b', 'refs/heads/pcx', 'refs/heads/pc/', 'refs/tags/pc/x', 'refs/heads/pc/x.lock/y', 'refs/heads/pc/-x']) {
+    assert.equal(hook(`${z} ${a1} refs/heads/pc/fine\n${z} ${a1} ${bad}\n`), 1, bad);
+  }
+});
+
+test('faults: no state folder, a bad SYNC_DAY_MB, a missing deploy key, GitHub or the VM unreachable: named failures, never a pass', () => {
+  fs.rmSync(STD, { recursive: true });
+  let a = sync();
+  assert.equal(a.code, 1);
+  assert.match(a.last, /claude-vm-sync: FAIL: \S+claude-vm-sync is missing or not yours \(run sudo claude-vm-install\)$/);
+  fs.mkdirSync(STD, { mode: 0o700 });
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'SYNC_DAY_MB=0\n');
+  a = sync();
+  assert.match(a.last, /FAIL: SYNC_DAY_MB='0' in \S+ is not 1-9999999$/);
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'SYNC_DAY_MB=800\n');
+  fs.rmSync(join(H, '.ssh/claude-vm-sync-gh-tool'));
+  fs.renameSync(join(GH, 'acme/app.git'), join(GH, 'acme/app.moved'));
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(status('tool'), /^dir gh fail \d+ \d+ no deploy key \S+claude-vm-sync-gh-tool \(claude-vm sync-keys\)$/m);
+  assert.match(status('app'), /^dir gh fail \d+ \d+ cannot read acme\/app on GitHub$/m);
+  // no main on the box yet: the VM directions that need it fail, never pass
+  assert.match(status('app'), /^dir vm-in fail \d+ \d+ no GitHub main on the box yet$/m);
+  fs.renameSync(join(GH, 'acme/app.moved'), join(GH, 'acme/app.git'));
+  a = sync();
+  // the VM's repo gone: vmfetch fails, named
+  fs.renameSync(vmdir('tool'), join(T, 'tool.away'));
+  w(join(H, '.ssh/claude-vm-sync-gh-tool'), 'not a real key\n');
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(status('tool'), /^dir vm-in fail \d+ \d+ cannot read the VM's tool \(vmfetch ls-remote\)$/m);
+  assert.match(status('app'), /^dir vm-in ok \d+$/m);
+});
+
+test('units: the timer each minute joins selfhost-apps.target; the service runs as the owner, writing only the sync folders', () => {
+  const t = read(join(VM, 'claude-vm-sync.timer')), s = read(join(VM, 'claude-vm-sync.service'));
+  assert.match(t, /^OnUnitActiveSec=1min$/m);
+  assert.match(t, /^WantedBy=timers\.target selfhost-apps\.target$/m);
+  assert.match(s, /^User=@OWNER_USER@$/m);
+  assert.match(s, /^ExecStart=\/usr\/local\/sbin\/claude-vm-sync$/m);
+  assert.match(s, /^ProtectSystem=strict$/m);
+  assert.match(s, /^ReadWritePaths=@OWNER_HOME@\/\.local\/share\/claude-vm\/sync \/var\/lib\/selfhost-box\/claude-vm-sync$/m);
+  assert.match(s, /^TimeoutStartSec=10min$/m);
+});

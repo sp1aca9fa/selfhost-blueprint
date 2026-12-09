@@ -26,17 +26,18 @@ owner_ctx() {
 }
 vm_cmd() { $VMSSH "$VMURL" "$@"; }
 
-# Every repo in repos.conf (name and owner/repo), in its order; the same pattern as guest-common.sh.
-ALLREPOS=() ALLSLUGS=()
+# Every repo in repos.conf (name, owner/repo, kind, submodule name or empty), in its order; the same pattern
+# as guest-common.sh.
+ALLREPOS=() ALLSLUGS=() ALLKINDS=() ALLMODS=()
 read_host_repos() {
-  local slug kind rest n=0
+  local slug kind par sub mod rest n=0
   [ -r "$HREPOS" ] || fail "cannot read $HREPOS (run the claude-vm install)"
-  while read -r slug kind rest; do
+  while read -r slug kind par sub mod rest; do
     n=$((n + 1))
     [ -n "$slug" ] && [ "${slug:0:1}" != "#" ] || continue
     [[ "$slug" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$slug" != *..* ]] && { [ "$kind" = public ] || [ "$kind" = private ]; } ||
       fail "$HREPOS line $n is not '<owner/repo> public|private [<parent> <path>]'"
-    ALLREPOS+=("${slug#*/}") ALLSLUGS+=("$slug")
+    ALLREPOS+=("${slug#*/}") ALLSLUGS+=("$slug") ALLKINDS+=("$kind") ALLMODS+=("$mod")
   done <"$HREPOS"
   [ "${#ALLREPOS[@]}" -gt 0 ] || fail "$HREPOS lists no repo"
 }
@@ -50,6 +51,64 @@ hgit() {
   ${HGT:+timeout -k 10 "$HGT"} env -i "PATH=$PATH" "HOME=$H" LANG=C LC_ALL=C ${SSH_AUTH_SOCK:+"SSH_AUTH_SOCK=$SSH_AUTH_SOCK"} "GIT_SSH_COMMAND=$s" GIT_SSH_VARIANT=ssh \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_PROTOCOL_FROM_USER=0 \
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c protocol.ssh.allow=always "$@"
+}
+
+# ghssh <key> <known_hosts>: ssh to GitHub with that key alone, its host key pinned (box-push adds its
+# ControlMaster; the sync's deploy keys run unattended).
+ghssh() {
+  echo "ssh -F /dev/null -i $1 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$2 -o GlobalKnownHostsFile=/dev/null" \
+    "-o HostKeyAlgorithms=ssh-ed25519 -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15"
+}
+
+# mirror_reset <bare repo>: made if missing; the host writes its whole config each run (nothing a fetch or a
+# push brings in is read as config), and its hooks, attributes, grafts, alternates and FETCH_HEAD go.
+mirror_reset() {
+  [ -d "$1" ] || hgit "" init -q --bare --template= "$1" || return 1
+  cat >"$1/config.new" <<'EOF' || return 1
+[core]
+	repositoryformatversion = 0
+	bare = true
+	hooksPath = /dev/null
+	fsmonitor = false
+	logAllRefUpdates = false
+	attributesFile = /dev/null
+[fetch]
+	fsckObjects = true
+	unpackLimit = 1
+	writeCommitGraph = false
+[transfer]
+	fsckObjects = true
+[receive]
+	fsckObjects = true
+[uploadpack]
+	allowAnySHA1InWant = false
+	allowTipSHA1InWant = false
+	allowReachableSHA1InWant = false
+[gc]
+	auto = 0
+	writeCommitGraph = false
+[maintenance]
+	auto = false
+EOF
+  mv -f "$1/config.new" "$1/config" && rm -rf "$1/hooks" "$1/info/attributes" "$1/info/grafts" "$1/objects/info/alternates" "$1/FETCH_HEAD" &&
+    mkdir -p "$1/hooks"
+}
+
+# The VM's branch into a mirror (box-push step 4; the sync's vm-in, W111 chunk 3): no file over twice
+# PUSH_MAX_MB (ulimit -f), every object checked, no tags, no submodules, no FETCH_HEAD, no gc. The caller's mg
+# is git in the mirror M. vm_fetch <tmp dir> <repo> <branch> <ref> fails with the ref and every pack it made
+# removed; vm_drop <tmp dir> <ref> does the same later (a size over the limit found after the fetch).
+vm_drop() {
+  local p
+  mg update-ref -d "$2" 2>/dev/null || true
+  for p in "$M"/objects/pack/*; do [ ! -e "$p" ] || grep -qxF "${p##*/}" "$1/packs.before" || rm -f "$p"; done
+}
+vm_fetch() {
+  ls -1 "$M/objects/pack" >"$1/packs.before" 2>/dev/null || : >"$1/packs.before"
+  (ulimit -f $((2 * MAXB / 1024)) && mg -c fetch.fsckObjects=true fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+    --no-auto-gc "$VMURL:$2" "+refs/heads/$3:$4") && return 0
+  vm_drop "$1" "$4"
+  return 1
 }
 
 # free_bytes <dir>: bytes free on its filesystem, or nothing (unknown).
