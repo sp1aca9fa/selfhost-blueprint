@@ -382,6 +382,18 @@ write_binds() {
   echo "the session units' bound folders changed: systemd reloaded, running claude-rc@ and claude-tmux@ units restarted"
 }
 
+# audit_guarded (W109 review 2): true when a dpkg purge could trip the guard: the G52 rules loaded (a g52- key in
+# auditctl -l: the watches, not the lock, make a trip), audit locked (enabled 2), or either state unreadable (fail
+# closed). A VM's first setup loads its rules only after its purge, so there it is false. guest-setup and vm-verify
+# both use it, so verify names the fix that will work.
+audit_guarded() {
+  local s l
+  s="$(auditctl -s 2>/dev/null)" || return 0
+  grep -qx 'enabled [01]' <<<"$s" || return 0
+  l="$(auditctl -l 2>/dev/null)" || return 0
+  grep -qE -- '(-k |key=)g52-' <<<"$l"
+}
+
 # settings_args: vm-settings.py's options from $ETC/sandbox.conf (G51: SANDBOX_ALLOW_GITHUB, from setup.env).
 settings_args() {
   case "$(cat "$ETC/sandbox.conf" 2>/dev/null)" in

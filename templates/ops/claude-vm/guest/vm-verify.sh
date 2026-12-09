@@ -381,10 +381,14 @@ for u in 'system-claude\x2drc.slice' 'system-claude\x2dtmux.slice' 'system-claud
 if [ -z "$sl" ]; then check "work slices capped" 0; else fail_install "work slices capped" "not as claude-work.slice:$sl"; fi
 # W109: snapd and fwupd call hosts outside ALLOW_DOMAINS (the fence refuses, the box alerts): snapd purged, and
 # each unit masked (the link guest-setup makes, and pid 1's own view of it) and not running (activating is
-# running). snapd back in a VM whose audit rules are locked needs a new VM (guest-setup refuses its purge there).
+# running). snapd back in a VM whose audit rules are loaded, locked or unreadable (audit_guarded, as guest-setup
+# judges it) needs a new VM: guest-setup refuses its purge there, so the stamp is kept and the install not named.
 NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
-sf=""
-! command -v snap >/dev/null || sf+=" snap installed (if guest setup refuses its purge, the audit rules are locked: make a new VM, docs/home-server.md section 10);"
+sf="" newvm=""
+if command -v snap >/dev/null; then
+  if audit_guarded; then newvm=1; sf+=" snap installed and the audit rules are loaded, locked or unreadable: make a new VM (docs/home-server.md section 10);"
+  else sf+=" snap installed;"; fi
+fi
 for u in "${NOSNAP[@]}"; do
   [ "$(readlink "$R/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || sf+=" $u: no mask link;"
   lo="" ac=""
@@ -392,7 +396,10 @@ for u in "${NOSNAP[@]}"; do
   [ "$lo" = masked ] || sf+=" $u: LoadState ${lo:-unknown};"
   [ "$ac" = inactive ] || [ "$ac" = failed ] || sf+=" $u: ActiveState ${ac:-unknown};"
 done
-if [ -z "$sf" ]; then check "no snapd or fwupd" 0; else fail_install "no snapd or fwupd" "${sf%;}"; fi
+sf="${sf# }" sf="${sf%;}"
+if [ -z "$sf" ]; then check "no snapd or fwupd" 0
+elif [ -n "$newvm" ]; then check "no snapd or fwupd" 1 "$sf"
+else fail_install "no snapd or fwupd" "$sf"; fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else

@@ -71,6 +71,7 @@ case "$1" in
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
   show) u="\${@: -1}"
     if [ "$2 $3 $4 $5" = "-p LoadState -p ActiveState" ]; then
+      ! grep -qx "$u" "$FAKE/show-empty" 2>/dev/null || exit 0
       if grep -qx "$u" "$FAKE/masked" 2>/dev/null; then echo LoadState=masked; else echo LoadState=loaded; fi
       if grep -qx "$u" "$FAKE/active" 2>/dev/null; then echo ActiveState=active; elif grep -qx "$u" "$FAKE/activating" 2>/dev/null; then echo ActiveState=activating; else echo ActiveState=inactive; fi
       exit 0
@@ -150,8 +151,13 @@ case " $* " in
   *" list-panes "*) if [ -f "$FAKE/tmux-dead" ]; then echo "1 claude"; else echo "0 claude"; fi ;;
   *" capture-pane "*) echo "> status" ;;
 esac`,
-  // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent); a load locks it as -e 2 does.
-  auditctl: `echo "auditctl $*" >>"$FAKE/log"; [ "$1" != -s ] || echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"`,
+  // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent; $FAKE/audit-status, if there, is -s's whole
+  // output); a load locks it as -e 2 does. -l prints the loaded rules from $FAKE/audit-rules (none if absent).
+  auditctl: `echo "auditctl $*" >>"$FAKE/log"
+case "$1" in
+  -s) if [ -f "$FAKE/audit-status" ]; then cat "$FAKE/audit-status"; else echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"; fi ;;
+  -l) cat "$FAKE/audit-rules" 2>/dev/null || true ;;
+esac`,
   augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
   sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
 echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$GUEST_ROOT/proc/sys/kernel/core_pattern"`,
@@ -333,18 +339,29 @@ test('guest-setup: snapd purged where it is installed (its own updates read as t
   w(f('apt-fail'));
   w(f('audit-enabled'), '1'); // the first run's rules load locked them (-e 2): unlocked again for the purge case
   assert.match(setup().out, /FAIL: apt-get could not purge snapd/);
-  // W109 review: with the audit rules locked, no purge (dpkg's scripts would trip the guard): a new VM is the fix
+  // W109 review: with the guard's rules locked, loaded or unreadable, no purge (dpkg's scripts would trip the
+  // guard): a new VM is the fix (audit_guarded)
   fs.rmSync(f('apt-fail'));
-  w(f('audit-enabled'), '2');
+  const refused = (why, arrange) => {
+    arrange();
+    fs.rmSync(f('log'), { force: true });
+    const b = setup();
+    assert.equal(b.code, 1, `${why}: ${b.out}`);
+    assert.match(b.out, /FAIL: snapd is back in a VM whose audit rules are loaded, locked or unreadable: its purge would write in the guarded \/etc\/systemd\/system \(a guard trip\); make a new VM \(docs\/home-server\.md section 10\)/, why);
+    assert.ok(!log().some((l) => l.startsWith('apt-get')), `${why}: ${log().join('\n')}`);
+  };
+  refused('locked', () => w(f('audit-enabled'), '2'));
+  refused('-s empty', () => w(f('audit-status'), ''));
+  refused('-s in the old form', () => w(f('audit-status'), 'AUDIT_STATUS: enabled=2 flag=1 pid=1\n'));
+  refused('rules loaded, not locked', () => { fs.rmSync(f('audit-status')); w(f('audit-enabled'), '1'); w(f('audit-rules'), '-w /etc/claude-vm -p wa -k g52-guard\n'); });
+  refused('a syscall rule loaded', () => w(f('audit-rules'), '-a always,exit -F arch=b64 -S init_module -F key=g52-mod\n'));
+  // not locked and no guard rule loaded: purged
+  fs.rmSync(f('audit-rules'));
   fs.rmSync(f('log'));
-  const b = setup();
-  assert.equal(b.code, 1, b.out);
-  assert.match(b.out, /FAIL: snapd is back in a VM whose audit rules are locked: its purge would write in the guarded \/etc\/systemd\/system \(a guard trip\); make a new VM \(docs\/home-server\.md section 10\)/);
-  assert.ok(!log().some((l) => l.startsWith('apt-get')), log().join('\n'));
+  assert.equal(setup().code, 0);
+  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd'), log().join('\n'));
   // an auditctl that cannot tell: no purge either
-  exe(join(BIN, 'auditctl'), 'exit 1');
-  assert.match(setup().out, /FAIL: auditctl -s failed: cannot tell whether the audit rules are locked, so snapd is not purged/);
-  assert.ok(!log().some((l) => l.startsWith('apt-get')), log().join('\n'));
+  refused('auditctl fails', () => { exe(join(BIN, 'snap'), 'exit 0'); w(f('audit-enabled'), '1'); exe(join(BIN, 'auditctl'), 'exit 1'); });
 });
 
 // W109: snapd's and fwupd's units masked by links guest-setup makes itself (pid 1's would trip the guard), only
@@ -402,6 +419,15 @@ test('guest-setup: snapd and fwupd units masked by its own links, reloaded by pi
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /FAIL: systemd reloaded but fwupd\.service is loaded, not masked/);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  // W109 review 2: a state pid 1 does not give counts as unmasked: one reload, then a FAIL naming it unreadable
+  fs.rmSync(f('reload-noop'));
+  w(f('show-empty'), 'fwupd.service\n');
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(log().filter((l) => l === 'systemctl daemon-reload').length, 1, log().join('\n'));
+  assert.match(a.out, /FAIL: systemd reloaded but fwupd\.service is unreadable, not masked/);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
 });
 
 // W109 review: a unit masked while it runs (a VM made before W109) keeps running; guest-setup stops it, so verify
@@ -420,6 +446,38 @@ test('guest-setup: a listed unit running or starting when masked is stopped, and
   const b = setup();
   assert.equal(b.code, 1, b.out);
   assert.match(b.out, /FAIL: could not stop snapd\.socket \(active\), masked but still running/);
+  // W109 review 2: a VM set up by fe768c0 (every mask already in pid 1, one unit still running): the rerun stops
+  // it with no reload, and verify passes
+  fresh();
+  verifyReady();
+  fs.appendFileSync(f('active'), 'fwupd-refresh.timer\n');
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  fs.rmSync(f('log'), { force: true });
+  const c = setup();
+  assert.equal(c.code, 0, c.out);
+  assert.ok(!log().includes('systemctl daemon-reload'), log().join('\n'));
+  assert.equal(log().filter((l) => l === 'systemctl stop fwupd-refresh.timer').length, 1, log().join('\n'));
+  assert.match(verify().out, /^verify: no snapd or fwupd: ok$/m); // its own line (a second verify run here trips a later, unrelated check)
+});
+
+// W109 review 2: snapd back where the purge would trip the guard (rules loaded, locked or unreadable): verify names a
+// new VM and keeps the stamp (the install cannot purge there); where it would not, it names the install.
+test('vm-verify: snap installed names a new VM when audit_guarded, keeping the stamp; else the install (W109)', () => {
+  verifyReady();
+  exe(join(BIN, 'snap'), 'exit 0');
+  let a = verify();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'vm-verify: FAIL no snapd or fwupd');
+  assert.match(a.out, /^verify: no snapd or fwupd: FAIL snap installed and the audit rules are loaded, locked or unreadable: make a new VM \(docs\/home-server\.md section 10\)$/m);
+  assert.ok(fs.existsSync(r('var/lib/claude-vm/setup.sha')), 'the stamp kept');
+  fresh();
+  verifyReady();
+  exe(join(BIN, 'snap'), 'exit 0');
+  w(f('audit-enabled'), '1');
+  a = verify();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: no snapd or fwupd: FAIL snap installed: run sudo claude-vm-install \(the setup stamp is removed, so its guest setup runs again\)$/m);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')), 'the stamp removed');
 });
 
 // fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;
@@ -2390,7 +2448,7 @@ test('vm-verify: stale settings, a running unit or no sign-in stop before any se
     [() => fs.appendFileSync(r('etc/systemd/system/system-claude\\x2dtmux.slice'), 'MemoryMax=infinity\n'), 'work slices capped', /not as claude-work\.slice: system-claude\\x2dtmux\.slice/], // A84: a full VM froze the guard stream
     [() => fs.rmSync(r('etc/systemd/system/system-claude\\x2dvm\\x2dloadtest.slice')), 'work slices capped', /not as claude-work\.slice: system-claude\\x2dvm\\x2dloadtest\.slice/],
     // W109: snapd back, a unit running or starting, a mask gone or not one, a mask pid 1 never took in
-    [() => exe(join(BIN, 'snap'), 'exit 0'), 'no snapd or fwupd', /snap installed \(if guest setup refuses its purge, the audit rules are locked: make a new VM, docs\/home-server\.md section 10\)/],
+    [() => { exe(join(BIN, 'snap'), 'exit 0'); w(f('audit-enabled'), '1'); }, 'no snapd or fwupd', /snap installed/],
     [() => w(f('active'), 'snapd.socket\n'), 'no snapd or fwupd', /snapd\.socket: ActiveState active/],
     [() => w(f('activating'), 'fwupd-refresh.service\n'), 'no snapd or fwupd', /fwupd-refresh\.service: ActiveState activating/],
     [() => fs.rmSync(r('etc/systemd/system/fwupd.service')), 'no snapd or fwupd', /fwupd\.service: no mask link/],
@@ -2592,6 +2650,35 @@ test('vm-verify-ops push-make and push-clean: five branches by plumbing in the c
   const k = ops('push-clean', 'saku', N8);
   assert.equal(k.code, 1);
   assert.match(k.out, /FAIL: the big file's object [0-9a-f]{40} is still reachable from a ref: kept/);
+});
+
+// W111 plan piece 8: the sync's verify branches on origin/main, one passing and one held (.claude); the clean says
+// where the PC's pc/verify-<hex> came in (verify's check that the box sent it).
+test('W111 vm-verify-ops sync-make and sync-clean: vm/verify-<hex>-ok and -trust on origin/main by plumbing, then gone; box/pc/verify-<hex> reported', () => {
+  assert.equal(setup().code, 0);
+  const repo = H('code/saku'), V = `vm/verify-${N8}`;
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'local main ahead'); // origin/main is the base, not main
+  const om = git(repo, 'rev-parse', 'refs/remotes/origin/main');
+  const heads0 = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), st0 = git(repo, 'status', '--porcelain');
+  const m = ops('sync-make', 'saku', N8);
+  assert.deepEqual(m, { code: 0, out: `vm-verify-ops: OK: 2 branches ${V}-{ok,trust} in saku on origin/main ${om.slice(0, 12)}\n` });
+  const ch = (x) => git(repo, 'diff-tree', '-r', '--name-only', '--no-commit-id', `${V}-${x}`);
+  assert.equal(ch('ok'), `verify-${N8}.txt`);
+  assert.equal(ch('trust'), `.claude/verify-${N8}.md`); // only that: the rest of main's tree (and .claude) as it was
+  for (const x of ['ok', 'trust']) assert.deepEqual(git(repo, 'rev-list', '--parents', '-n', '1', `${V}-${x}`).split(' ').slice(1), [om]);
+  assert.equal(git(repo, 'status', '--porcelain'), st0);
+  assert.deepEqual(ops('sync-make', 'saku', N8), { code: 1, out: `vm-verify-ops: FAIL: ${V}-ok is already in saku\n` });
+  // the PC's branch as the box sent it
+  git(repo, 'update-ref', `refs/remotes/box/pc/verify-${N8}`, om);
+  assert.deepEqual(ops('sync-clean', 'saku', N8), { code: 0, out: `vm-verify-ops: OK: 2 verify branches removed from saku; box/pc/verify-${N8} at ${om}\n` });
+  git(repo, 'update-ref', '-d', `refs/remotes/box/pc/verify-${N8}`);
+  assert.equal(git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), heads0);
+  assert.deepEqual(ops('sync-clean', 'saku', N8), { code: 0, out: `vm-verify-ops: OK: 0 verify branches removed from saku; box/pc/verify-${N8} at none\n` });
+  for (const a of [['sync-make', 'saku'], ['sync-make', 'saku', 'ABCDEF12'], ['sync-clean', 'saku', N8, 'x'], ['sync-make', '../x', N8]]) assert.equal(ops(...a).code, 2, a.join(' '));
+  // no origin/main: refused, nothing made
+  git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+  assert.deepEqual(ops('sync-make', 'saku', N8), { code: 1, out: 'vm-verify-ops: FAIL: saku has no origin/main\n' });
+  assert.equal(git(repo, 'for-each-ref', '--format=%(refname)', 'refs/heads/vm'), '');
 });
 
 // W98 fix 1 item 3: a git timeout is no answer. push-clean's branch check, guest-setup's read of main, and the
