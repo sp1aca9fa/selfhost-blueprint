@@ -61,13 +61,23 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   "-nG claude") cat "$FAKE/groups" 2>/dev/null || echo claude ;;
   *) exit 1 ;; esac`,
   // show: a unit from its template in /etc/systemd/system, with the drop-ins in $FAKE/dropins (if absent: the
-  // binds drop-in setup writes, fix 2 item 2).
+  // binds drop-in setup writes, fix 2 item 2). W109: daemon-reload takes in the units linked to /dev/null under
+  // /etc/systemd/system as pid 1's masked units ($FAKE/masked; it fails with $FAKE/reload-fail); show -p LoadState
+  // answers from there, its ActiveState from $FAKE/active and $FAKE/activating.
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
+  daemon-reload) [ ! -f "$FAKE/reload-fail" ] || exit 1
+    for x in "$GUEST_ROOT"/etc/systemd/system/*; do [ "$(readlink "$x")" != /dev/null ] || echo "\${x##*/}"; done >"$FAKE/masked" ;;
   is-active) grep -qx "$3" "$FAKE/active" 2>/dev/null ;;
+  show) u="\${@: -1}"
+    if [ "$2 $3 $4 $5" = "-p LoadState -p ActiveState" ]; then
+      if grep -qx "$u" "$FAKE/masked" 2>/dev/null; then echo LoadState=masked; else echo LoadState=loaded; fi
+      if grep -qx "$u" "$FAKE/active" 2>/dev/null; then echo ActiveState=active; elif grep -qx "$u" "$FAKE/activating" 2>/dev/null; then echo ActiveState=activating; else echo ActiveState=inactive; fi
+      exit 0
+    fi
+    printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
   stop) case "$2" in *-status.service) rm -rf "$GUEST_ROOT/proc/4242" ;; esac; [ ! -f "$FAKE/stop-fail" ] ;;
   restart) [ ! -f "$FAKE/restart-fail" ] && echo "$2" >>"$FAKE/active" ;;
-  show) u="\${@: -1}"; printf 'FragmentPath=/etc/systemd/system/%s@.service\\nDropInPaths=%s\\n' "\${u%%@*}" "$(cat "$FAKE/dropins" 2>/dev/null || echo "/etc/systemd/system/\${u%%@*}@.service.d/claude-vm-binds.conf")" ;;
 esac`,
   // vm-loadtest's runs: logged with their folder; one whose "<folder name> <command>" is in $FAKE/pnpm-fail fails.
   pnpm: `echo "pnpm $* in \${PWD##*/} CI=$CI store=\${npm_config_store_dir##*/}" >>"$FAKE/pnpm-log"
@@ -297,7 +307,7 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   // runs from setup on, the one unit guest-setup links). G52 fix 1 item 8: no script run in the VM enables or
   // disables through systemctl (pid 1 would write the link, which trips the guard): guest-setup links and
   // unlinks itself, and claude-vm's commands in the VM do the same from vmadmin's session
-  const SCTL = /\bsystemctl(\s+-\S+)*\s+(enable|disable)\b/;
+  const SCTL = /\bsystemctl(\s+-\S+)*\s+(enable|disable|mask|unmask)\b/; // W109: mask has pid 1 write the link too
   const code = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l));
   const scripts = fs.readdirSync(GUEST, { recursive: true }).filter((f) => /\.(sh|py)$/.test(f));
   assert.ok(scripts.includes('guest-setup.sh') && scripts.length > 10, scripts.join(' '));
@@ -321,6 +331,44 @@ test('guest-setup: snapd purged where it is installed (its own updates read as t
   exe(join(BIN, 'snap'), 'exit 0');
   w(f('apt-fail'));
   assert.match(setup().out, /FAIL: apt-get could not purge snapd/);
+});
+
+// W109: snapd's and fwupd's units masked by links guest-setup makes itself (pid 1's would trip the guard), only
+// where missing, then one reload; fwupd is not purged (its dpkg scripts write in the watched unit folder).
+const NOSNAP = ['snapd.socket', 'snapd.service', 'snapd.seeded.service', 'snapd.snap-repair.timer', 'fwupd.service', 'fwupd-refresh.timer', 'fwupd-refresh.service'];
+const listIn = (text, re) => { const m = text.match(re); assert.ok(m, String(re)); return m[1].trim().split(/\s+/); };
+test('guest-setup: snapd and fwupd units masked by its own links, one reload, none on a rerun; a failed reload stops it (W109)', () => {
+  assert.deepEqual(listIn(read(join(GUEST, 'guest-setup.sh')), /^NOSNAP=\(([^)]*)\)$/m), NOSNAP);
+  assert.deepEqual(listIn(read(join(GUEST, 'vm-verify.sh')), /^NOSNAP=\(([^)]*)\)$/m), NOSNAP);
+  exe(join(BIN, 'fwupdmgr'), 'exit 0');
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  for (const u of NOSNAP) assert.equal(fs.readlinkSync(r(`etc/systemd/system/${u}`)), '/dev/null', u);
+  assert.deepEqual(read(f('masked')).split('\n').filter((u) => NOSNAP.includes(u)).sort(), [...NOSNAP].sort());
+  assert.ok(!log().some((l) => /fwupd/.test(l)), 'fwupd is masked, never purged');
+  const ino = Object.fromEntries(NOSNAP.map((u) => [u, fs.lstatSync(r(`etc/systemd/system/${u}`)).ino]));
+  // a rerun with every mask in place: no link made again, no reload from this step
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  for (const u of NOSNAP) assert.equal(fs.lstatSync(r(`etc/systemd/system/${u}`)).ino, ino[u], u);
+  assert.ok(!log().includes('systemctl daemon-reload'), log().join('\n'));
+  // one mask gone, or a unit file in its place: made again, and reloaded
+  fs.rmSync(r('etc/systemd/system/fwupd-refresh.timer'));
+  w(r('etc/systemd/system/snapd.service'), '[Service]\n');
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  for (const u of ['fwupd-refresh.timer', 'snapd.service']) assert.equal(fs.readlinkSync(r(`etc/systemd/system/${u}`)), '/dev/null', u);
+  assert.equal(log().filter((l) => l === 'systemctl daemon-reload').length, 1, log().join('\n'));
+  // a reload that fails: no OK, no stamp
+  fs.rmSync(r('etc/systemd/system/fwupd.service'));
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  w(f('reload-fail'));
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /FAIL: systemd did not reload: the masks of snapd and fwupd are not in force/);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
 });
 
 // fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;
@@ -1686,10 +1734,10 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 30);
+  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 31);
   assert.doesNotMatch(a.out, /env is honored|restored/);
-  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
+  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
@@ -1766,7 +1814,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (32 of 32)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -2237,7 +2285,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (30 of 30)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -2283,14 +2331,25 @@ test('vm-verify: stale settings, a running unit or no sign-in stop before any se
     [() => fs.rmSync(r('proc/sys/kernel/io_uring_disabled')), 'io_uring off'],
     [() => fs.appendFileSync(r('etc/systemd/system/system-claude\\x2dtmux.slice'), 'MemoryMax=infinity\n'), 'work slices capped'], // A84: a full VM froze the guard stream
     [() => fs.rmSync(r('etc/systemd/system/system-claude\\x2dvm\\x2dloadtest.slice')), 'work slices capped'],
+    // W109: snapd back, a unit running or starting, a mask gone or not one, a mask pid 1 never took in
+    [() => exe(join(BIN, 'snap'), 'exit 0'), 'no snapd or fwupd', /snap installed/],
+    [() => w(f('active'), 'snapd.socket\n'), 'no snapd or fwupd', /snapd\.socket: ActiveState active/],
+    [() => w(f('activating'), 'fwupd-refresh.service\n'), 'no snapd or fwupd', /fwupd-refresh\.service: ActiveState activating/],
+    [() => fs.rmSync(r('etc/systemd/system/fwupd.service')), 'no snapd or fwupd', /fwupd\.service: no mask link/],
+    [() => { fs.rmSync(r('etc/systemd/system/snapd.service')); fs.symlinkSync('/usr/lib/systemd/system/snapd.service', r('etc/systemd/system/snapd.service')); }, 'no snapd or fwupd', /snapd\.service: no mask link/],
+    [() => w(f('masked'), read(f('masked')).replace(/^fwupd-refresh\.timer\n/m, '')), 'no snapd or fwupd', /fwupd-refresh\.timer: LoadState loaded/],
   ];
-  for (const [arrange, first] of cases) {
+  for (const [arrange, first, why] of cases) {
     fresh();
     verifyReady();
     arrange();
     const a = verify();
     assert.equal(a.code, 1, a.out);
     assert.equal(tail(a.out), `vm-verify: FAIL ${first}`);
+    if (why) {
+      assert.match(a.out, new RegExp(`^verify: no snapd or fwupd: FAIL .*${why.source}.*: run claude-vm install \\(the setup stamp is removed`, 'm'));
+      assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')), 'the stamp removed: install runs the guest setup again');
+    } else assert.ok(fs.existsSync(r('var/lib/claude-vm/setup.sha')), `${first}: the stamp kept`);
     assert.ok(!log().some((l) => l.startsWith('systemd-run ')), first);
     assert.ok(!fs.existsSync(r(`run/claude-vm-verify/${NONCE}`)));
   }

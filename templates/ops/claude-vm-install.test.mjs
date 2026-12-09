@@ -516,7 +516,8 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   }
   assert.match(ud, /^ssh_genkeytypes: \[ed25519\]$/m);
   const py = which('python3');
-  if (!py || spawnSync(py, ['-c', 'import yaml']).status !== 0) return;
+  // W109 review fix 5: the parsed checks below (bootcmd's among them) never skip
+  assert.ok(py && spawnSync(py, ['-c', 'import yaml']).status === 0, 'python3 with yaml is needed to read the user-data');
   const p = spawnSync(py, ['-I', '-c', `import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))`], { input: ud, encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
   const y = JSON.parse(p.stdout);
@@ -536,6 +537,56 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   assert.equal(wf['/etc/claude-vm/guest-wall.nft'].trimEnd(), read(join(VM, 'guest/guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.123.1').trimEnd());
   assert.equal(wf['/etc/systemd/system/claude-guest-wall.service'].trimEnd(), read(join(VM, 'guest/claude-guest-wall.service')).trimEnd());
   assert.equal(wf['/etc/gitconfig'], '[core]\n\thooksPath = /etc/claude-vm/no-hooks\n\tfsmonitor = false\n');
+  // W109: bootcmd masks snapd's and fwupd's units at every boot, before they start: one shell string, the same
+  // unit list as guest-setup and vm-verify, links only (no systemctl that has pid 1 write, and no stop)
+  assert.ok(Array.isArray(y.bootcmd) && y.bootcmd.length === 1 && typeof y.bootcmd[0] === 'string', JSON.stringify(y.bootcmd));
+  const bc = y.bootcmd[0];
+  const list = (t) => t.match(/^NOSNAP=\(([^)]*)\)$/m)[1].split(' ');
+  assert.deepEqual(bc.match(/^for u in ([^;]*); do$/m)[1].split(' '), list(read(join(VM, 'guest/guest-setup.sh'))));
+  assert.deepEqual(list(read(join(VM, 'guest/vm-verify.sh'))), list(read(join(VM, 'guest/guest-setup.sh'))));
+  for (const c of y.bootcmd) assert.doesNotMatch([c].flat().join(' '), /\bsystemctl(\s+-\S+)*\s+(enable|disable|mask|unmask|stop)\b/);
+  // that exact string run as cloud-init runs it (/bin/sh), on a temp folder in place of /etc/systemd/system
+  const B = fs.mkdtempSync(join(tmpdir(), 'claude-vm-bootcmd-')), D = join(B, 'system'), FB = join(B, 'bin');
+  try {
+    fs.mkdirSync(D); fs.mkdirSync(FB);
+    fs.writeFileSync(join(FB, 'systemctl'), `#!/bin/sh\necho "systemctl $*" >>"${B}/log"\n[ ! -f "${B}/reload-fail" ]\n`, { mode: 0o755 });
+    const sh = () => {
+      if (fs.existsSync(join(B, 'log'))) fs.rmSync(join(B, 'log'));
+      const q = spawnSync('/bin/sh', ['-c', bc.replaceAll('/etc/systemd/system', D)], { encoding: 'utf8', env: { PATH: `${FB}:/usr/bin:/bin` } });
+      return { code: q.status, out: q.stdout + q.stderr, log: fs.existsSync(join(B, 'log')) ? read(join(B, 'log')).trim().split('\n') : [] };
+    };
+    const units = list(read(join(VM, 'guest/guest-setup.sh')));
+    let q = sh();
+    assert.equal(q.code, 0, q.out);
+    assert.deepEqual(q.log, ['systemctl daemon-reload']);
+    assert.deepEqual(fs.readdirSync(D).sort(), [...units].sort());
+    for (const x of units) assert.equal(fs.readlinkSync(join(D, x)), '/dev/null', x);
+    const st = Object.fromEntries(units.map((x) => [x, fs.lstatSync(join(D, x))]));
+    // a later boot: no write (the guard watches the folder), no reload
+    q = sh();
+    assert.equal(q.code, 0, q.out);
+    assert.deepEqual(q.log, []);
+    for (const x of units) assert.ok(fs.lstatSync(join(D, x)).ino === st[x].ino && fs.lstatSync(join(D, x)).mtimeMs === st[x].mtimeMs, x);
+    // a failed reload fails bootcmd (cloud-init reports it; install stops with the seed kept)
+    fs.rmSync(join(D, 'fwupd.service'));
+    fs.writeFileSync(join(B, 'reload-fail'), '');
+    q = sh();
+    assert.notEqual(q.code, 0, q.out);
+    assert.equal(fs.readlinkSync(join(D, 'fwupd.service')), '/dev/null');
+    fs.rmSync(join(B, 'reload-fail'));
+    // a link that cannot be made fails it too (a plain user only: root writes anyway)
+    if (process.getuid() !== 0) {
+      fs.rmSync(join(D, 'snapd.socket'));
+      fs.chmodSync(D, 0o555);
+      q = sh();
+      fs.chmodSync(D, 0o755);
+      assert.notEqual(q.code, 0, q.out);
+      assert.deepEqual(q.log, []);
+    }
+  } finally {
+    fs.chmodSync(D, 0o755);
+    fs.rmSync(B, { recursive: true, force: true });
+  }
 });
 
 test('uninstall: the VM down then undefined, the wall unloaded after, .orig restored; conf, disk, bundles, keys kept', () => {

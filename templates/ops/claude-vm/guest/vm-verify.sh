@@ -375,6 +375,24 @@ if [ "$io" = 2 ]; then check "io_uring off" 0; else check "io_uring off" 1 "kern
 sl=""
 for u in 'system-claude\x2drc.slice' 'system-claude\x2dtmux.slice' 'system-claude\x2dvm\x2dloadtest.slice'; do cmp -s "$GLIB/claude-work.slice" "$R/etc/systemd/system/$u" || sl+=" $u"; done
 if [ -z "$sl" ]; then check "work slices capped" 0; else check "work slices capped" 1 "not as claude-work.slice:$sl: run claude-vm install"; fi
+# W109: snapd and fwupd call hosts outside ALLOW_DOMAINS (the fence refuses, the box alerts): snapd purged, and
+# each unit masked (the link guest-setup makes, and pid 1's own view of it) and not running (activating is
+# running). A FAIL removes the setup stamp, so the next install runs the guest setup again (it skips an
+# unchanged one).
+NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
+sf=""
+! command -v snap >/dev/null || sf+=" snap installed;"
+for u in "${NOSNAP[@]}"; do
+  [ "$(readlink "$R/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || sf+=" $u: no mask link;"
+  lo="" ac=""
+  while IFS='=' read -r k v; do case "$k" in LoadState) lo="$v" ;; ActiveState) ac="$v" ;; esac; done < <(systemctl show -p LoadState -p ActiveState "$u" 2>/dev/null)
+  [ "$lo" = masked ] || sf+=" $u: LoadState ${lo:-unknown};"
+  [ "$ac" = inactive ] || [ "$ac" = failed ] || sf+=" $u: ActiveState ${ac:-unknown};"
+done
+if [ -z "$sf" ]; then check "no snapd or fwupd" 0; else
+  rm -f "$STAMP"
+  check "no snapd or fwupd" 1 "${sf%;}: run claude-vm install (the setup stamp is removed, so its guest setup runs again)"
+fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else

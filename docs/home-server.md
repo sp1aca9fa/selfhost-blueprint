@@ -233,6 +233,8 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   the four lines that start it over (run them one at a time, in order). It prints
   one deploy key per private repo to add on GitHub (read-only). Then `claude-vm setup-repos`, and
   the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
+  The VM has no snapd, and fwupd's units are masked (from its first boot, by cloud-init's `bootcmd`):
+  both call hosts outside `ALLOW_DOMAINS`, so the fence's refusals would alert at every boot; verify checks it.
 - **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
   the walls three ways and their repair; attack sessions in the VM (planted settings and a planted
   plugin, denied writes and reads, also through a link); `box-push` whole against a test remote in your home (one commit pushed; a

@@ -239,6 +239,21 @@ if command -v snap >/dev/null; then
   CHANGED=1
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd >/dev/null || fail "apt-get could not purge snapd"
 fi
+# W109: snapd's and fwupd's units call hosts outside ALLOW_DOMAINS (the fence refuses, the box alerts): masked,
+# as user-data's bootcmd masks them from the first boot (a VM made before it gets them here). fwupd is not
+# purged (its dpkg scripts write in the watched /etc/systemd/system: a false trip with the rules locked); masked,
+# it cannot start, D-Bus activation included. Links made here, only where missing (pid 1's would trip).
+NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
+m=0
+for u in "${NOSNAP[@]}"; do
+  [ "$(readlink "$R/etc/systemd/system/$u")" = /dev/null ] && continue
+  ln -sfn /dev/null "$R/etc/systemd/system/$u" || fail "could not mask $u"
+  m=1
+done
+if [ "$m" = 1 ]; then
+  CHANGED=1
+  systemctl daemon-reload || fail "systemd did not reload: the masks of snapd and fwupd are not in force"
+fi
 put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
 # G52 hole 2: cron for no user (root's own cron.d is root's); an escaped process may not leave a job behind.
 t="$(mktemp)"
