@@ -17,7 +17,8 @@ that needs a home connection. Several apps share the box. Each app's own `docs/h
   the main PC (`~/.ssh/config`: `Host <<ALIAS>>`) is what the PC's scripts use.
 - Reserve the box's addresses in the router. Prefer a cable (a netplan file with
   `route-metric: 100` makes the cable preferred and Wi-Fi the fallback; `sudo netplan try`
-  undoes itself if ssh drops). On Wi-Fi, turn its power saving off.
+  undoes itself if ssh drops). On Wi-Fi, turn its power saving off; Claude's VM install adds a
+  Wi-Fi watchdog (section 10).
 - In the BIOS: "Restore on AC power loss", so the box comes back after a power cut.
 - Remove what you do not use (an old Docker with an admin page open on the network, for example).
 
@@ -199,6 +200,11 @@ it (for a service a timer starts, the timer; box-stop names it), or name a unit 
 (one a line) in `/etc/selfhost-box/not-apps`. Template instances (`name@x.service`) are not checked:
 join each by its full name.
 
+Claude's VM (section 10): its install lists its own units in `not-apps` (the guard, its checks,
+the bundle, the backups check, the Wi-Fi watchdog) and joins the branch sync's timer to the target, so box-stop waits for a
+running sync and leaves the VM and its guard on; a reboot or power-off then shuts the VM down
+cleanly (`libvirt-guests`).
+
 `ops/safe-shutdown.sh` still works and calls `box-stop --poweroff` (`--no-poweroff` means
 `--stop-only`; `--also` is no longer needed).
 
@@ -209,189 +215,97 @@ go in each app's private `ops/notes.md`, never in public docs.
 
 ## 10. Claude's VM
 
-A virtual machine on the box where Claude Code sessions work on the repos, started from the phone
-(Remote Control in login mode, or tmux over ssh in token mode). Walls keep it away from the apps,
-the home network and the box itself; it holds its own clones and never the apps' data or `.env`
-files. Its work reaches GitHub only through `box-push`, run by you. The files are in
-`templates/ops/claude-vm/`; each script's header (or `--help`) says what it does and refuses.
+A virtual machine (the VM, or guest; the box is its host) on the box where Claude Code sessions work
+on the repos while the main PC is off, started from the phone. This section is the overview, the
+owner's routine and what to do when something trips; how each part is built, the conf and the install
+are in [claude-vm.md](claude-vm.md). The files are in `templates/ops/claude-vm/`. Its settings are in
+`/etc/selfhost-box/claude-vm.conf` (claude-vm.md section 2); `<VM_NAME>` below is its `VM_NAME`
+(`claude-vm` unless changed; `sudo virsh list --all` shows it). Commands run on the box as the owner,
+over ssh from the PC or the phone, unless they say otherwise. "Tell Claude" means: open a Claude Code
+session on the main PC in the blueprint repo and paste the alert or output unchanged.
 
-- **Conf.** `/etc/selfhost-box/claude-vm.conf`, from `claude-vm.conf.example` (the sign-in mode,
-  the repos, the VM's size and caps (`VM_IO_BYTES_SEC` and `VM_IO_IOPS` cap its disk), `RC_CAPACITY`,
-  `QRUN_SLOTS`, the push limits, `LOADTEST_URL`, and `VM_HC_URL`: a separate healthchecks check for
-  the VM's alerts, empty to use the box's; set that check's period to 1 hour and its grace to 30
-  minutes, since it gets a success ping each hour nothing alerts; `ALLOW_DOMAINS`, the only names
-  the VM may reach; `GUARD_ACT` and `GUARD_HC_URL` (required), the guard's below). Every value is checked against
-  its pattern; a bad one stops the script. A changed `VM_IO_BYTES_SEC` or `VM_IO_IOPS` reaches the
-  VM when the install runs again (set in place, no new VM).
-- **Install, stage 1.** `sudo install.sh --dry-run`, then `sudo install.sh`: packages, walls, the
-  VM and its first boot, the guest setup, the host's timers. No session unit is enabled. It refuses
-  to start unless `VM_DISK_GB` plus `PUSH_FREE_FLOOR_GB` is free, or while `dpkg --audit` reports a
-  half-installed package; its apt run never restarts the apps' services (needrestart suspended). It
-  adds one line to libvirtd's local AppArmor profile so the libvirt hook can load the wall. In the VM
-  it diverts `/usr/bin/git` (the package's binary moves to `/usr/bin/git.distrib`) and puts Claude's
-  git wrapper at `/usr/bin/git` and `/usr/local/bin/git`. A first boot that does not finish prints
-  the four lines that start it over (run them one at a time, in order). It prints
-  one deploy key per private repo to add on GitHub (read-only). Then `claude-vm setup-repos`, and
-  the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
-  The VM has no snapd, and fwupd's units are masked (from its first boot, by cloud-init's `bootcmd`):
-  both call hosts outside `ALLOW_DOMAINS`, so the fence's refusals would alert at every boot; verify checks it.
-  snapd back later (a package pulling it in) is not purged by the install (its purge scripts would trip
-  the guard): it names a new VM as the fix, made with no trip standing as after one: stop the VM
-  (`sudo virsh destroy <VM_NAME>`), then `sudo claude-vm-guard reset --rebuild` (the old disk is kept aside).
-- **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
-  the walls three ways and their repair; attack sessions in the VM (planted settings and a planted
-  plugin, denied writes and reads, also through a link); `box-push` whole against a test remote in your home (one commit pushed; a
-  rewrite, a workflow file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
-  the mode's units started, then a guest reboot, after which they run again with folder trust
-  intact; that the guard's record saw the fence's drops, the VM's lookups and connections, that an
-  address the VM looked up stays allowed (the fence's list has no timeout), and that
-  needrestart restarts neither the guard's stream nor auditd; then the guard's drills and one real
-  trip (below). It ends with the units stopped and
-  `verify: PASS (n of n)` or `verify: FAIL <check>`.
-  The wall drill's alert is its own ("wall reloaded" in drill), so a real reload the same day still
-  alerts. A verify stopped part way puts both walls back on its way out. A FAIL that says "tell
-  Claude" (Claude Code applied a planted branch's settings env, or its Bash could not read its shell
-  snapshot) comes from Claude Code's own behavior: a retry gives the same, so tell Claude, with the
-  `cause:` lines under it.
-- **Enable.** `sudo claude-vm enable`, within an hour of a pass, starts the mode's units for good.
-  `claude-vm status` shows the sign-in and each unit. Any change to the guest setup (install again,
-  `apply-loadtest`) stops and disables the units: run verify, then enable, again.
-- **Sync and repos.** `claude-vm sync <repo>` brings GitHub's main into the VM; it stops, merging
-  nothing, when main adds a settings file the VM holds as an empty `{}` stand-in, and says how to
-  go on. When setup stops on a git folder "not the folder recorded" (moved or replaced), check it,
-  then `sudo claude-vm forget-gitdir <repo>` and `claude-vm setup-repos` record it again. Setup also
-  pins each repo's git folders and its `.claude` folder in place for the session units, so a session
-  cannot move them; a change to that list restarts the units that run (their sessions end).
-- **box-push.** `box-push <repo> <branch> [<target>]` as yourself: it shows the commits and pushes
-  after you type yes. A rewrite of GitHub's branch, a trust path (workflows, settings, hooks,
-  dependency files) or a branch over `PUSH_MAX_MB` is refused: merge those at the PC. A daily
-  bundle of every branch (`claude-vm-bundle`, 02:30) keeps work not pushed yet; a branch over twice
-  `PUSH_MAX_MB` is skipped, named and alerted (push it or delete it in the VM), and the newest older
-  bundle that still holds it is kept past 30 days (a look-up for those that runs out of time FAILs
-  the run and removes no old bundle). Each branch's size is asked before any transfer,
-  and a branch is fetched without what the branches already taken hold; a repo stops at 20 transfers
-  still over the limit, at its time budget (20 min, or its share of 110 min; the box's own check of
-  what came is cut there too) or at a branch that does not check, named in a FAIL, with what it took
-  still bundled and its older bundles kept. A bundle checks only when every object its branches reach
-  is in it; a branch name the box does not take (such as `feat+x`) is left out and named in a FAIL.
-  One run at a time: a second one while it runs exits with one line and touches nothing. A second run
-  the same day keeps the earlier bundle beside the new one when the new one lacks any of its heads.
-  Old bundles are removed for every repo that bundled, even when another failed.
-- **The check queue.** In the VM, sessions run tests, typecheck and builds through `qrun`, which
-  lets `QRUN_SLOTS` run at once. `claude-vm loadtest` (about 20 min, as yourself) runs 1, 2, 4 and
-  8 copies of Saku's tests and Tora's typecheck while timing Tora's page on the box, and prints a
-  table and `set QRUN_SLOTS=<n> RC_CAPACITY=<c>`; `sudo claude-vm apply-loadtest` puts them in the
-  conf, which stops and disables the units (their sessions end). Run verify again, then enable.
-- **Checks and alerts.** `claude-vm-check` (every minute) reloads a wall that is not as installed
-  (and alerts), restarts the VM once a day after an out-of-memory kill, and alerts on: the VM down
-  (once a day, a deliberate shutdown included), a sign-in or token gone, units restarting, bundles
-  over 36 h old or a branch skipped, the router's address unknown for an hour, and (hourly) the VM's
-  own wall missing (not while verify runs or in the VM's first 5 minutes). With `VM_HC_URL` it also
-  pings that check each hour nothing alerts, so a VM problem fixed lets it go up again and the next
-  alert is seen. `wifi-watchdog` restarts Wi-Fi after
-  7 min without the router and reboots the box after 17 min (`sudo claude-vm wifi-test` tries
-  it). `backups-check` (12:30) alerts on the apps' backups (a backup folder others can
-  read comes with the `chmod 700` line that closes it).
-- **The guard.** The VM reaches only the names in `ALLOW_DOMAINS` (Anthropic, claude.ai, GitHub,
-  npm); everything else is refused and counted. Inside the VM, root watches who reads the sign-in
-  (the Claude account's login or token), any try to read another program's memory, and changes to
-  the wall or the watch itself, and streams it to the box. On the box, `claude-vm-guard` (always
-  running; the VM does not start without it) judges each line. A tripwire (the sign-in read by
-  anything but Claude Code in its session, a memory read that went through, a guard file changed, the stream silent
-  for 15 s, 140 refused packets in 5 min (about 20 connections), the wall or the audit rules different after a VM
-  restart) stops the VM within seconds and sends the alert "Claude
-  VM stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". Weak signs (21 refused
-  packets in 10 min (about 3 connections), a name outside the list, a kernel module, a memory read the VM refused, a check the VM could not run in time (5 min of those
-  in a row trip), one of the guard's followers (lookups, the fence, connections) ending for 10 min) alert at most once an hour. After
-  a trip: sign out of all devices at claude.ai, read `sudo claude-vm-guard status` (the reason and
-  the record's last lines), then reset as the alert says. After a trip for the VM's own act (a
-  read of the sign-in or of memory, a guard file or Claude Code's binaries written, the wall or the
-  audit rules changed) its disk is not trusted: `sudo claude-vm-guard reset --rebuild` keeps the
-  old disk aside (work since the last bundle is only there; delete it once done) and makes a new VM
-  through the install, then the deploy keys, `setup-repos`, sign-in, verify and enable as at the
-  first install (about an hour); `--keep-disk` keeps the VM instead, and a plain `reset` is refused.
-  After any other trip (silence, the fence, the stream's or the guard's own fault) `sudo
-  claude-vm-guard reset` and `sudo virsh start <vm>`; that reset takes the VM as it is (its next
-  boot sets the wall and rules later restarts must keep). Either way, sign in again after signing
-  out: `claude-vm signin` (token mode: a new token, `claude-vm set-token`). An install that
-  changes the audit rules reboots the VM to load them. `GUARD_HC_URL` (a healthchecks check of its
-  own; the install refuses an empty one) gets the trips,
-  so a weak alert still open on the VM's check never hides one (period 1 hour, grace 30 minutes:
-  `claude-vm-check` pings it each hour the guard runs with no trip, and retries a queued trip).
-  `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day for each kind of trip). A fault of the guard itself (a line it
-  cannot read) trips too, so its reason may name the guard rather than the VM; a guard stuck
-  for a minute is killed and restarted by systemd's watchdog, and installing again restarts it when its
-  code or unit changed. Verify drills each tripwire
-  (recorded, not acted on), checks that a sign-in read after a flood of 2000 refused memory reads
-  still trips, runs an escape drill as the VM's Claude user (an io_uring ring and a core
-  dump must be refused, strace must give a weak alert, a write to Claude Code's launcher folder and
-  moving that folder away for 5 s each a trip; with no strace in the VM its drill is skipped and says so), stops the guard for a moment to check that a sign-in read made meanwhile
-  still reaches it once it is back (the VM keeps up to 500 such lines), then trips it for real once: the VM stops, its start is refused, the
-  reset brings it back; that test sends only a log line to healthchecks, never the sign-out alert.
-  The record is `/var/log/claude-vm-guard/record.jsonl` (with `.1`, the one before it; 50 MiB each at most).
-  In the VM, kernel modules and kexec are switched off once boot is done (a new module needs a
-  reboot), cron is closed to every user, io_uring is off and no process leaves a core dump, snapd is removed, Claude Code's settings (its user settings too) cannot point it at
-  a proxy, another CA or another API address or log its TLS keys, its Read tool cannot open the sign-in, and the sessions send no crash reports or telemetry.
-  A wall reload keeps the addresses the VM already looked up. What the guard does not cover (part 5
-  of G52, the owner's decision G55, answers these): root in the VM is not contained (it can change
-  what the stream reports, so the guard catches it only until it does); the allowed services
-  (GitHub, npm, Anthropic) are general exits, so data can leave through them by an account other
-  than yours; in token mode the token sits in the sessions' environment, readable only by a process
-  that escaped the sandbox (Claude Code's read block, pinned in the managed settings, and a `/proc`
-  read deny keep the sessions' own tools from it; `claude-vm verify` checks both), with no file read
-  for the guard to see. A one-off test of a proxy that keeps the sign-in on the box (only fakes
-  in the VM): `sudo templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in
-  `~/signin-proxy-kit-result.txt`; it changes nothing of the VM, and `kit.sh cleanup` undoes it.
-- **The branch sync (PC, box, VM).** A task moves between the PC and the VM on branches named by
-  place: `pc/<task>` made on the PC, `vm/<task>` in the VM. Each minute the box's `claude-vm-sync`
-  (installed by stage 1, in `selfhost-apps.target`) takes GitHub's main and the PC's `pc/*` into the
-  VM (as `box/pc/<task>`; the VM's main moves only when clean and behind) and the VM's `vm/*` out;
-  the PC's `pc-box-sync` pushes its `pc/*` to the box and fetches `box/main` and `box/vm/*`. A
-  `vm/` branch with a commit changing a trust path (`.claude/`, `CLAUDE.md`, `.mcp.json`, editor
-  folders, `.gitattributes`, what runs outside the sandbox), whose tip differs from main on one, or
-  whose whole change from its fork with main changes one (a merge keeping an older `CLAUDE.md`), is
-  held: it never reaches the PC's repo,
-  only as a review text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt` (the flags, the
-  log, each flagged change). That text is the VM's data: no instruction in it is followed; take a
-  change from it only as your own PC commit, trust-territory work (code-reviewer, trust-reviewer),
-  its message naming `vm/<task>`. The box takes only
-  `pc/<name>` from the PC (main is refused). No hook or config of the synced repos runs; the PC's
-  git on a work repo runs in `bwrap` (the repo's git folder its only writable place), and a repo
-  with borrowed objects (alternates; an empty alternates file, as Claude Code's sandbox leaves, is fine) is not read. The PC's
-  main moves only while checked out nowhere; else its status says `behind box main: a session runs
-  git merge --ff-only box/main` (or, when a session switched to main as it moved, `run git status on
-  main before committing`). Install, once stage 1 and `setup-repos` are done:
-  1. On the box, as yourself: `claude-vm sync-keys` prints one key per private repo with its
-     GitHub page (add it, titled `claude-vm-sync`, write access off); then `claude-vm sync-keys
-     --check` prints `<repo>: ok, ... reads <owner>/<repo>` for each.
-  2. On the PC, in a WSL terminal outside Claude, from the blueprint's checkout:
-     `templates/ops/claude-vm/pc/pc-box-sync-install.sh --key` prints `PC key (paste it ...)` and
-     an `ssh-ed25519 ... box-sync` line.
-  3. On the box, as yourself: `claude-vm add-pc-key`, paste that line. It prints `added PC key
-     SHA256:... (Tailscale only, box-sync-serve only)` and `box host key (for pc-box-sync-install):
-     ssh-ed25519 AAAA...`.
-  4. On the PC, a healthchecks.io check of its own (period 365 days, so an off PC never alerts;
-     the script pings `/fail` after an hour of failing while awake, and OK on recovery), then:
-     `templates/ops/claude-vm/pc/pc-box-sync-install.sh <box> <your box user> ssh-ed25519 AAAA...
-     <ping URL>` (the box's tailnet name; the host key as add-pc-key printed it). It asks sudo for
-     its root files and ends with `<repo>: ok (box main <sha>)` per repo, then `pc-box-sync-install:
-     OK: the timer runs each minute ...`. WSL needs `systemd=true` in `/etc/wsl.conf` and
-     bubblewrap (`sudo apt install bubblewrap`; the script refuses without it). Then on the box set
-     `PC_TS_NAME=<the PC's Tailscale machine name>` in `/etc/selfhost-box/claude-vm.conf`: the box
-     alerts once a day when the PC is online an hour with no sync contact for a day (its unit dead).
-  5. On the box: `sudo claude-vm verify` now tests the sync too (a PC key is needed for its last
-     part; with the key in, it fails while `PC_TS_NAME` is empty).
-  Status: on the box `claude-vm sync-status` (each repo's directions `gh`, `vm-main`, `vm-in`,
-  `vm-out` ok or `FAILING since ...`, held branches, `diverged` when `pc/<t>` and `vm/<t>` both
-  moved on, `main waits in the VM: <why>`, the PC's last contact); a direction failing over an hour
-  alerts once through `claude-vm-check`. On the PC `~/.local/state/pc-box-sync/status`
-  (`<repo> <out|in|held|main> ok|fail <why>`) and `systemctl --user status pc-box-sync.timer`.
-  Undo on the PC: `pc-box-sync-install.sh --uninstall` (keeps the key, status and the sync's repos;
-  the box's key line stays until you remove the line ending `pc-sync` in `~/.ssh/authorized_keys`).
-- **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
-  reverse (the check's timer stopped first and the other timers once a running check finished, the
-  VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped
-  part way, the guard stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles,
-  the state (a standing guard trip included) and the guard's record, and prints what it kept.
-  The sync: its timer stops once a run ends and the PC key's line leaves `authorized_keys`; the
-  mirrors, its status and the `claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too).
+**What runs where.** The box runs the VM (with libvirt, capped below the apps) and everything that
+watches or carries its work: the guard, a check every minute, a daily bundle (a git copy of every
+branch in the VM, kept on the box), the branch sync and `box-push`. The VM holds Claude's sessions
+(user `claude`) and its own clones of the repos listed in `RC_REPOS`, each private one read through a
+read-only GitHub deploy key; never the apps' data, their `.env` files or a key that writes to GitHub.
+Claude's work reaches GitHub only through `box-push`, run by the owner, or through the branch sync to
+the main PC, where it is merged as usual.
+
+**The walls.** A host wall on the box keeps the VM off the box's ports, the home network, the router
+and the tailnet; a guest wall in the VM refuses every private address too, so either alone keeps it
+off the box and the home network. The fence: the VM's DNS answers only the names in `ALLOW_DOMAINS`
+(Anthropic, claude.ai and claude.com, GitHub, npm, Node, Ubuntu) and the host wall lets out only the
+addresses those answers gave; everything else is refused and counted. Inside the VM each session's
+tools also run in Claude Code's own sandbox. A host wall that changes is reloaded within a minute,
+with an alert.
+
+**Sign-in and the phone.** Login mode (the owner's choice): the full Claude sign-in in the VM, and one
+Remote Control server per repo (`claude-rc@<repo>`), which the Claude app on the phone lists by the
+repo's name to start a session in. Token mode instead keeps a long-lived token and sessions in tmux (a
+terminal that stays open) reached over ssh. For ssh from the phone: Tailscale and Termius on the
+phone, a key made in Termius, its public line pasted into `claude-vm add-phone-key` on the box.
+
+**The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
+reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
+Claude Code, and streams that to `claude-vm-guard` on the box. A trip (any sign that something other
+than Claude Code read the sign-in, read another program's memory, changed the walls, the audit rules,
+the guard or Claude Code, or cut the guard's stream; thresholds in claude-vm.md section 6) stops the VM
+within seconds and sends the alert "Claude VM stopped: <why> ... Do now: claude.ai, Settings, sign out
+of all devices" to the phone (through healthchecks.io, `GUARD_HC_URL`). Weaker signs alert at most once
+a day per kind. The VM does not start while the guard is down or a trip stands.
+
+**Verify and enable.** `sudo claude-vm verify` (about 20 minutes; the phone's sessions are off
+meanwhile) attacks or drills the walls, planted settings and plugins, `box-push`, the sync, a reboot
+and each tripwire, then trips the guard once for real (that trip sends no sign-out alert: nothing to
+do). It ends `verify: PASS (n of n)` or `verify: FAIL <check>`. `sudo claude-vm enable` within an hour
+of a pass starts the sessions for good (later: verify again). An install or `apply-loadtest` that
+changes the VM's setup stops the sessions and says so: verify and enable again.
+
+**What runs by itself.**
+
+| When | What | Alerts (to the phone, through healthchecks.io) |
+|---|---|---|
+| always | `claude-vm-guard` | a trip (`GUARD_HC_URL`) |
+| every minute | `claude-vm-check`: walls, VM up, sign-in, sessions, bundles' age, the sync, the other timers | `VM_HC_URL`, most once a day per kind |
+| every minute | `claude-vm-sync` (box) and `pc-box-sync` (PC): branches both ways, GitHub's main into the VM | through `claude-vm-check` after an hour failing |
+| 02:30 | `claude-vm-bundle` | a branch skipped, a FAIL, or no new bundle in 36 h |
+
+The VM's install also puts two box jobs in place (claude-vm.md section 10): `wifi-watchdog` restarts
+Wi-Fi after 7 minutes without the router and reboots the box after 17; `backups-check` (12:30) alerts
+on the apps' backups.
+
+**The owner's routine.** Tasks move on branches named by place: `pc/<task>` made on the PC, `vm/<task>`
+in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
+
+| What | How |
+|---|---|
+| First install, or after a new VM (about an hour, in order) | Copy `templates/ops/claude-vm/` to the box (scp); `sudo <copy>/install.sh --dry-run`, then `sudo <copy>/install.sh` (it prints one deploy key per private repo: add each on its GitHub page, write access off); `claude-vm setup-repos`; `claude-vm signin`, then once `claude-vm rc-first` (answer y, wait for the address, Ctrl-C; token mode: `claude-vm set-token`); `sudo claude-vm verify`; `sudo claude-vm enable` |
+| Look at it | `claude-vm status`; `claude-vm sync-status`; `sudo claude-vm-guard status` |
+| Hand a task to the VM | on the PC, a branch `pc/<task>`, committed: within a minute it is `box/pc/<task>` in the VM |
+| Take a task back from the VM | it arrives on the PC by itself as `box/vm/<task>`: a session on the PC merges it as usual. A held one (it changes Claude's settings, `CLAUDE.md` or the like) comes only as a text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt`: tell Claude |
+| Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `RC_REPOS`), read the commits, type `yes`; a refused one goes through the PC instead |
+| After signing out of all devices | `claude-vm signin` (token mode: a new token, `claude-vm set-token`) |
+| After a change to the scripts | the first row's copy and `install.sh` again; a conf change alone: `sudo claude-vm-install`. If it ends saying to run verify, verify and enable |
+| Stop or reboot the box | `sudo box-stop --reboot` or `--poweroff` shuts the VM down cleanly; `--stop-only` leaves it running (section 8) |
+
+**When something trips.**
+
+| Alert or message | What to do |
+|---|---|
+| "Claude VM stopped: ... sign out of all devices" | 1. At claude.ai, Settings, sign out of all devices. 2. If the reason names the sign-in, memory, a guard file, Claude Code, the wall or the audit rules, or you cannot tell: `sudo claude-vm-guard reset --rebuild` (a new VM, then the first-install row from `setup-repos` on, about an hour; the old disk is kept aside with any work not yet bundled: tell Claude to recover it). If it names silence, the stream, the fence or the guard itself: `sudo claude-vm-guard reset`, then `sudo virsh start <VM_NAME>`, then `claude-vm signin`. |
+| A weak alert (a refused name, refused packets, a kernel module) | Nothing stops. The same one two days in a row: tell Claude. |
+| "wall reloaded" | Expected while `claude-vm verify` runs. At any other time: tell Claude. |
+| VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status`. |
+| Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
+| Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
+| A branch skipped by the bundle (named) | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. |
+| Sync: "main's project settings set what Remote Control's sessions would run outside the sandbox" | Tell Claude: a PC session removes the keys it names from the main branch's `.claude/settings.json`; then `claude-vm sync <repo>`. |
+| `verify: FAIL <check>` or a `cause:` line | Do not enable; tell Claude (a retry gives the same). |
+| Setup stops on a git folder "not the folder recorded", or says snapd is back | Tell Claude; do not run `forget-gitdir` or a rebuild alone. |
+| A backups-check alert | Run the `chmod 700` line it prints, if any; otherwise tell Claude. |
+| The box rebooted by itself | Between 04:30 and 06:00: the reboot window (section 7), nothing to do. At another time: likely the Wi-Fi watchdog, after 17 minutes without the router; check the router. |
+
+What the guard does not cover (root inside the VM, the allowed services as exits, the sessions' own
+sign-in pass) is in [claude-vm.md](claude-vm.md) section 11. Undo it all: `sudo claude-vm-install
+--uninstall` (section 12 there).
