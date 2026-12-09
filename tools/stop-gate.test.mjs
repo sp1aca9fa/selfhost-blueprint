@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { HANDOFF, parseStatus } from './stop-gate.mjs';
+import { BUDGET_MS, HANDOFF, parseStatus } from './stop-gate.mjs';
 
 // Every repo is a throwaway under $TMPDIR; git reads no user or system config (HOME is the scratch
 // folder), so the owner's real repos and settings are never touched.
@@ -66,10 +66,20 @@ function project({ handoff = true, ignore = '/.agent-runs/\n/private/\nbuild/\n'
   return dir;
 }
 
-const run = (input, env = {}) => {
-  const text = typeof input === 'string' ? input : JSON.stringify(input);
+// A run the gate cut short at its own time budget (BUDGET_MS) decided nothing: under a full parallel
+// test run, node's start and git alone can use it up (W108), and the gate then lets the stop through
+// by design. Such a run is repeated (up to 5 tries) instead of judged; the hang test opts out, since
+// running into the budget is what it checks.
+const runOnce = (text, env) => {
+  const start = Date.now();
   const r = spawnSync(process.execPath, [SCRIPT], { input: text, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 10000 });
-  return { code: r.status, out: r.stdout, err: r.stderr };
+  return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - start };
+};
+const run = (input, env = {}, { retry = true } = {}) => {
+  const text = typeof input === 'string' ? input : JSON.stringify(input);
+  let r = runOnce(text, env);
+  for (let i = 1; retry && i < 5 && r.out === '' && r.ms >= BUDGET_MS - 100; i += 1) r = runOnce(text, env);
+  return { code: r.code, out: r.out, err: r.err };
 };
 const nestedRepo = (dir, name = 'private') => {
   const nested = join(dir, name);
@@ -388,7 +398,7 @@ describe('a broken gate never traps a session (allows, exit 0)', () => {
     write(join(bin, 'git'), '#!/bin/sh\nsleep 20\n');
     chmodSync(join(bin, 'git'), 0o755);
     const start = Date.now();
-    allowsAfterError(run(stop(dirty()), { PATH: `${bin}:/usr/bin:/bin` }));
+    allowsAfterError(run(stop(dirty()), { PATH: `${bin}:/usr/bin:/bin` }, { retry: false }));
     assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
   });
   it('git that fails on status (even where a newer commit alone would refuse)', () => {
