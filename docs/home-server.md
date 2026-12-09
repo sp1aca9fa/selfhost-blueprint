@@ -357,7 +357,7 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   its message naming `vm/<task>`. The box takes only
   `pc/<name>` from the PC (main is refused). No hook or config of the synced repos runs; the PC's
   git on a work repo runs in `bwrap` (the repo's git folder its only writable place), and a repo
-  with borrowed objects (alternates) is not read. The PC's
+  with borrowed objects (alternates; an empty alternates file, as Claude Code's sandbox leaves, is fine) is not read. The PC's
   main moves only while checked out nowhere; else its status says `behind box main: a session runs
   git merge --ff-only box/main` (or, when a session switched to main as it moved, `run git status on
   main before committing`). Install, once stage 1 and `setup-repos` are done:

@@ -168,10 +168,11 @@ refs_of() {
   return "${PIPESTATUS[0]}"
 }
 # borrowed: fix 3: a work repo whose objects name another store (alternates, or a link under objects/) is not
-# read: git would follow it out of the sandbox, into the held repo or any repo under $HOME.
+# read: git would follow it out of the sandbox, into the held repo or any repo under $HOME. An empty regular
+# alternates file names no store: Claude Code's sandbox leaves one in each repo it runs in (found 2026-12-09).
 borrowed() {
-  local o="$D/objects" x
-  [ ! -L "$o" ] && [ ! -e "$o/info/alternates" ] && [ ! -L "$o/info/alternates" ] && [ ! -e "$o/info/http-alternates" ] &&
+  local o="$D/objects" a="$D/objects/info/alternates" x
+  [ ! -L "$o" ] && [ ! -L "$a" ] && { [ ! -e "$a" ] || { [ -f "$a" ] && [ ! -s "$a" ]; }; } && [ ! -e "$o/info/http-alternates" ] &&
     [ ! -L "$o/info/http-alternates" ] && x="$(find "$o" -maxdepth 2 -type l -print -quit 2>&1)" && [ -z "$x" ] || { WHY="borrowed objects not read: $o has alternates or a link"; return 1; }
 }
 # The box's branch-name rule (box-sync-pre-receive.sh).

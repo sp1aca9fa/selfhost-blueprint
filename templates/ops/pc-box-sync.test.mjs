@@ -546,6 +546,18 @@ test('fix 3: a work repo with alternates or a link under objects/ is not read: n
   run();
   assert.match(status(), /^app out fail borrowed objects not read: /m);
   assert.equal(rev(pub(), 'refs/heads/pc/x'), '');
+  // Claude Code's sandbox leaves an empty objects/info/alternates: read as none; a FIFO there is still refused
+  fs.rmSync(join(WORK, '.git/objects/pack'));
+  fs.renameSync(join(T, 'pack'), join(WORK, '.git/objects/pack'));
+  fs.unlinkSync(join(WORK, '.git/refs/heads/pc/x'));
+  w(join(WORK, '.git/objects/info/alternates'), '');
+  const e = run();
+  assert.equal(e.code, 0, e.out);
+  assert.doesNotMatch(status(), /borrowed/);
+  fs.rmSync(join(WORK, '.git/objects/info/alternates'));
+  assert.equal(spawnSync('mkfifo', [join(WORK, '.git/objects/info/alternates')]).status, 0);
+  run();
+  assert.match(status(), /^app out fail borrowed objects not read: /m);
 });
 
 test('fix 10: a pack-refs right after packed-refs is read never prunes a pc/* branch from the box (loose files read first)', () => {
