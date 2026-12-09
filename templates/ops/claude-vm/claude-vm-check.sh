@@ -22,6 +22,7 @@
 #     the last run's FAIL, a branch it skipped); the other timers' last runs (wifi-watchdog 5 min,
 #     backups-check 26 h).
 #  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
+#  6. The branch sync (W111): its status files, the timer and the PC's contact (section 6 below).
 # Exits 0, or 1 when it cannot run at all (the unit takes 1 as success: boot-check reads a unit failing
 # after a reboot as the kernel's fault). A finished run writes its time to claude-vm-check.last in /run/selfhost-box,
 # which wifi-watchdog watches.
@@ -273,6 +274,83 @@ if [ -n "$b" ] && [ "$UP" -ge 600 ] && [ "$ST" = running ] && [ "$(cat "$P.boot"
     echo "$NAME: after the boot: $(last_line "$o")"
   else
     alert_once boot-wall-check "after the boot, claude-vm wall-check failed: $(last_line "$o")"
+  fi
+fi
+
+# 6. The branch sync (W111 piece 6), its status files ($STD/<repo>) read as data. Each minute: a direction failing
+# over an hour, one alert a day naming the repos; a branch held for a trust path, one a day per branch, 3 a repo
+# a day, then one naming how many more; held for its tip, one per repo and pub main (unknown: one a day); verify's
+# vm/verify-<8 hex>-* skipped under its mark. A hold told today does not hold the hourly ping (it stands until the
+# owner acts). Hourly: the last run over 10 min old; PC_TS_NAME online an hour with no contact for an hour.
+STD="$STATE/claude-vm-sync"
+if [ -d "$STD" ] && [ ! -L "$STD" ]; then
+  today="$(date +%F)" vfy=0
+  told() { grep -qxF "$today $1" "$STATE/alerted" 2>/dev/null; }
+  vm_m="$(stat -c %Y "$CHECKVERIFY" 2>/dev/null)" || vm_m=""
+  if num "$vm_m" && [ "$NOW" -ge "$vm_m" ] && [ $((NOW - vm_m)) -lt 1800 ]; then vfy=1; fi
+  OH="$(getent passwd "${OWNER_USER:-}" 2>/dev/null | cut -d: -f6)" || OH=""
+  TIPS="$STATE/claude-vm-check.sync-tip"
+  declare -A SF=() SW=()
+  for f in "$STD"/*; do
+    r="${f##*/}"
+    [ -f "$f" ] && [ ! -L "$f" ] && [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$r" != *.new ]] || continue
+    more=0 nt=0
+    while read -r k a b c d rest; do
+      if [ "$k" = dir ] && [[ "$a" =~ ^(gh|vm-main|vm-in|vm-out)$ ]] && [ "$b" = fail ] && num "$c" && [ "$NOW" -ge "$c" ] && [ $((NOW - c)) -ge 3600 ]; then
+        SF[$a]+=" $r" && [ -n "${SW[$a]:-}" ] || SW[$a]="$(printf %s "$rest" | clean | head -c 200)"
+      elif [ "$k" = held ] && [[ "$a" =~ ^vm/[A-Za-z0-9_][A-Za-z0-9._/-]{0,195}$ ]] && [[ "$b" =~ ^[0-9a-f]{40}$ ]]; then
+        if [ "$vfy" = 1 ] && [[ "$a" =~ ^vm/verify-[0-9a-f]{8}- ]]; then continue; fi
+        if [ "$c" = tip ]; then nt=$((nt + 1)); continue; fi
+        [ "$c" = each ] && ! told "sync-each-$r:$a" || continue
+        n="$(grep -cF "$today sync-each-$r:" "$STATE/alerted" 2>/dev/null)" || n=0
+        if [ "$n" -ge 3 ]; then more=$((more + 1)); continue; fi
+        alert_once "sync-each-$r:$a" "the sync holds $a in $r (it changes a trust path: $(printf '%s %s' "$d" "$rest" | clean | head -c 200)): review it at the PC (claude-vm sync-status)"
+      fi
+    done < <(head -c 65536 "$f")
+    if [ "$more" -gt 0 ] && ! told "sync-each-more-$r"; then
+      alert_once "sync-each-more-$r" "the sync holds $more more branch(es) in $r for a trust path (3 alerted today): claude-vm sync-status"
+    fi
+    if [ "$nt" = 0 ]; then
+      if grep -q "^$r " "$TIPS" 2>/dev/null; then grep -v "^$r " "$TIPS" >"$TIPS.new" || true; mv -f "$TIPS.new" "$TIPS"; fi
+      continue
+    fi
+    # pub's main as the sync left it (loose refs, gc off), as data; unknown: a daily key
+    m="$(head -c 41 "$R$OH/.local/share/claude-vm/sync/pub/$r.git/refs/heads/main" 2>/dev/null)" || m=""
+    [[ "$m" =~ ^[0-9a-f]{40}$ ]] || m="$(awk '$2 == "refs/heads/main" { print $1 }' "$R$OH/.local/share/claude-vm/sync/pub/$r.git/packed-refs" 2>/dev/null | head -1)" || m=""
+    if [[ ! "$m" =~ ^[0-9a-f]{40}$ ]]; then
+      told "sync-tip-$r" || alert_once "sync-tip-$r" "$nt branch(es) in $r wait for a rebase on main (main unknown): claude-vm sync-status"
+    elif ! grep -qxF "$r $m" "$TIPS" 2>/dev/null; then
+      alert "$nt branch(es) in $r wait for a rebase on main (${m:0:12}): claude-vm sync-status"
+      { grep -v "^$r " "$TIPS" 2>/dev/null || true; echo "$r $m"; } >"$TIPS.new" && mv -f "$TIPS.new" "$TIPS"
+    fi
+  done
+  for d in "${!SF[@]}"; do alert_once "sync-$d" "the sync's $d direction has failed for over an hour in${SF[$d]} (${SW[$d]}): claude-vm sync-status"; done
+  if [ "$HOURLY" = 1 ]; then
+    l="$(head -c 100 "$STD/.last-run" 2>/dev/null)" || l=""
+    if [[ "$l" =~ ^last-run\ ([0-9]{1,12})\ [0-9]{1,12}$ ]]; then put "$P.sync-last" "${BASH_REMATCH[1]}"; else rm -f "$P.sync-last"; fi
+    sf="$(val "$STATE/claude-vm-check.sync-first")" || { sf="$NOW"; put "$STATE/claude-vm-check.sync-first" "$NOW"; }
+    stale claude-vm-sync.timer "$P.sync-last" 600 $((NOW - sf))
+    if [ -n "${PC_TS_NAME:-}" ] && [[ ! "$PC_TS_NAME" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+      alert_once sync-pc-name "PC_TS_NAME in $VMCONF is not a Tailscale machine name (a-z, 0-9, -): the PC's sync is unchecked"
+    elif [ -n "${PC_TS_NAME:-}" ]; then
+      # online | offline | absent from the tailnet | unknown (Tailscale down or unreadable: boot-check's to report)
+      s="$(timeout 30 tailscale status --json 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin); s = "absent" if d.get("BackendState") == "Running" else "unknown"
+for p in (d.get("Peer") or {}).values() if s == "absent" else []:
+    if str(p.get("DNSName", "")).split(".")[0].lower() == sys.argv[1]: s = "online" if p.get("Online") is True else "offline"
+print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
+      case "$s" in
+        online)
+          t="$(val "$P.pc-online")" || { t="$NOW"; put "$P.pc-online" "$NOW"; }
+          c=0; for x in "$STD"/.pc-*; do v="$(val "$x")" || continue; [ "$v" -le "$c" ] || c="$v"; done
+          if [ $((NOW - t)) -ge 3600 ] && [ $((NOW - c)) -ge 3600 ]; then
+            alert_once sync-pc "$PC_TS_NAME has been online for over an hour with no sync contact (last $([ "$c" = 0 ] && echo never || echo "$(ago $((NOW - c))) ago")): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)"
+          fi ;;
+        offline) rm -f "$P.pc-online" ;;
+        absent) rm -f "$P.pc-online"; alert_once sync-pc-name "PC_TS_NAME=$PC_TS_NAME is not a machine of the tailnet (tailscale status): the PC's sync is unchecked" ;;
+        *) ;;
+      esac
+    fi
   fi
 fi
 

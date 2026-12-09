@@ -7,6 +7,10 @@
 #                                  and -big (-ok plus <MB> MB of random bytes); refused when any exists
 #   push-clean <repo> <8 hex>      removes those branches and the big file's object (made here, reachable
 #                                  from no ref after); nothing else
+#   sync-make <repo> <8 hex>       (W111) on origin/main (GitHub's main as the box sync left it), by plumbing:
+#                                  vm/verify-<hex>-ok (plus a file: the sync passes it) and -trust (plus
+#                                  .claude/verify-<hex>.md: held); refused when either exists
+#   sync-clean <repo> <8 hex>      removes those two; says where refs/remotes/box/pc/verify-<hex> is (or none)
 #   units <login|token> <repo>...  the mode's unit files are the guest setup's copies, each repo's unit runs
 #                                  from them with one drop-in, the binds of the folders recorded now (fix 2
 #                                  item 2), and each repo's folder is trusted
@@ -18,11 +22,11 @@ set -euo pipefail
 export LC_ALL=C
 NAME=vm-verify-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo>" >&2; exit 2; }
+usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | sync-make|sync-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo>" >&2; exit 2; }
 name='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
 case "${1:-}" in
   push-make) [ $# = 4 ] && [[ "$4" =~ ^[1-9][0-9]{0,5}$ ]] || usage ;;
-  push-clean) [ $# = 3 ] || usage ;;
+  push-clean | sync-make | sync-clean) [ $# = 3 ] || usage ;;
   units) [ $# -ge 3 ] && [[ "$2" =~ ^(login|token)$ ]] || usage ;;
   forget-gitdir) [ $# = 2 ] && [[ "$2" =~ $name ]] && [[ "$2" != *..* ]] || usage ;;
   *) usage ;;
@@ -88,6 +92,42 @@ B="verify-$N8"
 G=(gitc "$d" -C "$d" -c user.name="claude-vm verify" -c user.email=verify@claude-vm.invalid)
 # has <branch>: a git timeout is no answer (W98 fix 1 item 3): FAIL, never "absent".
 has() { local s=0; "${G[@]}" rev-parse -q --verify "refs/heads/$1" >/dev/null 2>&1 || s=$?; [ "$s" != 124 ] || fail "git timed out in $REPO_ARG: verify branches may be left"; return "$s"; }
+
+# W111: the sync's verify branches, vm/verify-<hex>-{ok,trust}; the PC's pc/verify-<hex> as the box sent it.
+if [ "$OP" = sync-make ] || [ "$OP" = sync-clean ]; then
+  V="vm/$B"
+  if [ "$OP" = sync-clean ]; then
+    n=0
+    for x in ok trust; do
+      has "$V-$x" || continue
+      "${G[@]}" update-ref -d "refs/heads/$V-$x" || fail "cannot remove $V-$x"
+      n=$((n + 1))
+    done
+    s=0 pc="$("${G[@]}" rev-parse -q --verify "refs/remotes/box/pc/$B") " || s=$?
+    [ "$s" != 124 ] || fail "git timed out in $REPO_ARG"
+    gt_ok
+    echo "$NAME: OK: $n verify branches removed from $REPO_ARG; box/pc/$B at $([[ "$pc" =~ ^[0-9a-f]{40}\ $ ]] && echo "${pc% }" || echo none)"
+    exit 0
+  fi
+  for x in ok trust; do ! has "$V-$x" || fail "$V-$x is already in $REPO_ARG"; done
+  m="$("${G[@]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}')" || fail "$REPO_ARG has no origin/main"
+  tm="$("${G[@]}" rev-parse -q --verify "$m^{tree}")" || fail "cannot read origin/main's tree in $REPO_ARG"
+  fok="$(printf 'claude-vm verify %s: the sync passes this\n' "$N8" | "${G[@]}" hash-object -w --stdin)"
+  ftr="$(printf 'claude-vm verify %s: the sync holds this (.claude)\n' "$N8" | "${G[@]}" hash-object -w --stdin)"
+  # plus <tree> <mode type sha> <name>: the tree with that one entry set (no index, no work tree touched)
+  plus() { { "${G[@]}" ls-tree -z "$1" | awk -v RS='\0' -v ORS='\0' -v n="$3" 'substr($0, index($0, "\t") + 1) != n'; printf '%s\t%s\0' "$2" "$3"; } | "${G[@]}" mktree -z; }
+  tc="$("${G[@]}" rev-parse -q --verify "$tm:.claude^{tree}")" || tc="$(printf '' | "${G[@]}" mktree)"
+  tok="$(plus "$tm" "100644 blob $fok" "$B.txt")" && tc="$(plus "$tc" "100644 blob $ftr" "$B.md")" &&
+    ttr="$(plus "$tm" "040000 tree $tc" .claude)" || fail "cannot build the verify trees in $REPO_ARG"
+  cok="$("${G[@]}" commit-tree "$tok" -p "$m" -m "verify $N8: the sync passes this" </dev/null)"
+  ctr="$("${G[@]}" commit-tree "$ttr" -p "$m" -m "verify $N8: the sync holds this" </dev/null)"
+  for x in ok:$cok trust:$ctr; do
+    "${G[@]}" update-ref "refs/heads/$V-${x%%:*}" "${x#*:}" "" || fail "cannot make $V-${x%%:*}"
+  done
+  gt_ok
+  echo "$NAME: OK: 2 branches $V-{ok,trust} in $REPO_ARG on origin/main ${m:0:12}"
+  exit 0
+fi
 
 if [ "$OP" = push-clean ]; then
   big=""

@@ -26,7 +26,8 @@ WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed255
 LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
   "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
   "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
-  "backups-check.sh:$R/usr/local/sbin/backups-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard")
+  "backups-check.sh:$R/usr/local/sbin/backups-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard"
+  "claude-vm-sync.sh:$R/usr/local/sbin/claude-vm-sync" "box-sync-serve.sh:$R/usr/local/sbin/box-sync-serve")
 # The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
 # their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only. G52: the
 # guard (claude-vm-guard.service), enabled before the VM is made or started: the hook refuses a start without it.
@@ -34,6 +35,11 @@ UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service c
   wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer claude-vm-guard.service)
 TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
+# W111: the branch sync, an app of the box (its timer joins selfhost-apps.target, so box-stop waits for it; never
+# in not-apps); its state and mirrors folders are the owner's (ProtectHome stops it making its own), its
+# pre-receive hook root's. The PC key's line (claude-vm add-pc-key) is that marker and command only.
+SYNCUNITS=(claude-vm-sync.service claude-vm-sync.timer) SYST="$STATE/claude-vm-sync"
+PCLINE='^restrict,from="100\.64\.0\.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2} pc-sync$'
 # Ubuntu confines libvirtd with AppArmor; its hook execs the wall script, which the profile may not allow:
 # one line in the profile's local include lets it (fix 1b item 18). Only that line is ever added or removed.
 AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.libvirtd"
@@ -85,7 +91,13 @@ if [ "$UN" = 1 ]; then
   # The checks first (fix 1b item 20): a claude-vm-check run during the uninstall would reload the table or
   # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
   hasunits=0
-  for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
+  for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
+  # The sync first, a run under way waited for (2 min at most): its scripts go below.
+  [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-sync.timer
+  if [ "$DRY" = 0 ]; then
+    for ((i = 0; i < 60; i++)); do systemctl is-active --quiet claude-vm-sync.service || break; sleep 2; done
+    ! systemctl is-active --quiet claude-vm-sync.service || fail "claude-vm-sync.service still runs after 2 minutes: nothing more removed; run this again"
+  fi
   # Only the check's timer before the wait (fix 2 item 9): a wait that fails then leaves the Wi-Fi watchdog
   # and the backups check running; the others go after it.
   if [ "$hasunits" = 1 ]; then
@@ -134,7 +146,7 @@ if [ "$UN" = 1 ]; then
   fi
   [ ! -e "$DROPIN" ] || { change rm -f "$DROPIN"; change systemctl daemon-reload; }
   if [ "$hasunits" = 1 ]; then
-    for u in "${UNITS[@]}"; do [ ! -e "$SD/$u" ] || change rm -f "$SD/$u"; done
+    for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || change rm -f "$SD/$u"; done
     change systemctl daemon-reload
   fi
   x=()
@@ -146,9 +158,16 @@ if [ "$UN" = 1 ]; then
   [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
+  # The PC key's line: only one with exactly add-pc-key's options and marker (the file's owner and mode kept).
+  ak="${OSSH:-/nonexistent}/authorized_keys"
+  if [ -f "$ak" ] && [ ! -L "$ak" ] && grep -qE "$PCLINE" "$ak"; then
+    { grep -vE "$PCLINE" "$ak" || true; } >"$W/ak"
+    change cp "$W/ak" "$ak"
+  fi
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push mirrors)}"
-  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-*}"
+  echo "$NAME: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %(refname)' refs/remotes/box | git update-ref --stdin (in each repo, as claude)"
   echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
   exit 0
@@ -160,6 +179,7 @@ why="$(busy)"
 [ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
 [ -c "$R/dev/kvm" ] || fail "no /dev/kvm: turn on virtualization (VT-x) in the firmware settings"
 [ "$OWNER_OK" = 1 ] || fail "OWNER_USER='${OWNER_USER:-}' in ${VMCONF_REAL:-$VMCONF} is not a user on this box: set it to your box user (a first run with sudo from that user fills it)"
+[[ "$OHOME" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "$OWNER_USER's home '$OHOME' is not a plain path (the sync unit names it)"
 # The guard is always on: its trips need a check of their own (G52 hole 8), never the shared VM_HC_URL one
 # that an earlier alert may hold down. A first run puts the conf in place (stage 1) and stops there.
 GHC="GUARD_HC_URL in ${VMCONF_REAL:-$VMCONF} is empty: make a healthchecks check for the guard's trips alone (period 1 hour, grace 30 minutes), put its ping URL there and run this again"
@@ -318,6 +338,7 @@ for l in "${LINKS[@]}"; do
 done
 put "$SRC/qemu-hook" "$HOOK" 755
 HOOKNEW="$PUT"
+put "$SRC/box-sync-pre-receive.sh" "$VMLIB/sync-hooks/pre-receive" 755
 # All the units: not-apps lines first (box-stop refuses a unit it cannot place), the units with the owner
 # filled in; the guard started now, before any VM start (the hook refuses one without it).
 for u in "${UNITS[@]}"; do
@@ -326,8 +347,8 @@ for u in "${UNITS[@]}"; do
   change install -D -m 644 "$W/not-apps" "$NOTAPPS"
 done
 UP=0 GUP=0
-for u in "${UNITS[@]}"; do
-  sed "s/@OWNER_USER@/$OWNER_USER/g" "$SRC/$u" >"$W/$u"
+for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do
+  sed -e "s/@OWNER_USER@/$OWNER_USER/g" -e "s#@OWNER_HOME@#$OHOME#g" "$SRC/$u" >"$W/$u"
   put "$W/$u" "$SD/$u" 644
   UP=$((UP | PUT))
   [ "$u" != claude-vm-guard.service ] || GUP=$PUT
@@ -529,6 +550,15 @@ fi
 for u in "${TIMERS[@]}"; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] || change systemctl enable --now "$u"
 done
+# The sync's folders, the owner's and owner-only (each missing level of the mirrors' path made as the owner's;
+# the two sync folders set 700 below, new or not, before anything is written in them).
+for d in "$SYST" "$R$OHOME/.local" "$R$OHOME/.local/share" "$R$OHOME/.local/share/claude-vm" "$R$OHOME/.local/share/claude-vm/sync"; do
+  if [ ! -d "$d" ]; then
+    change mkdir -p "$d"
+    change chown "$OWNER_USER:" "$d"
+  fi
+done
+for d in "$SYST" "$R$OHOME/.local/share/claude-vm/sync"; do [ ! -d "$d" ] || [ "$(stat -c %a "$d")" = 700 ] || change chmod 700 "$d"; done
 
 # The guest side (C3): guest/ and setup.env (from this conf: the mode, the repos, RC_CAPACITY, QRUN_SLOTS, SANDBOX_ALLOW_GITHUB;
 # and the fetch key's public half) go whole to /usr/local/lib/claude-vm in the VM,
@@ -584,6 +614,8 @@ else
     rm -f "$RUN/claude-vm-guard.maint"
   fi
 fi
+# The sync's timer once the VM has its side (vm-sync-ops.sh, above).
+[ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-sync.timer
 
 if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"
 elif [ "$CHANGED" = 0 ]; then echo "$NAME: nothing to change"

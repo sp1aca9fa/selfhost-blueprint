@@ -40,7 +40,13 @@ const FAKES = {
   dig: 'cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
-  show) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
+  # W111: the apps target's Wants from what is enabled ($FAKE/apps-no-sync: not the sync's timer); the sync's
+  # state ($FAKE/sync-state); its start writes .last-run ($FAKE/sync-no-run: as a busy run, nothing; -start-fail)
+  show) case "$*" in
+    "show -p Wants --value selfhost-apps.target") echo "boot-check.timer $([ -f "$FAKE/apps-no-sync" ] || grep -x claude-vm-sync.timer "$FAKE/enabled") x.service" ;;
+    "show -p ActiveState --value claude-vm-sync.service") cat "$FAKE/sync-state" 2>/dev/null || echo inactive ;;
+    *) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
+  esac ;;
   is-active) if grep -qx -- "\${@: -1}" "$FAKE/active" 2>/dev/null; then [ "$2" = --quiet ] || echo active; else [ "$2" = --quiet ] || echo inactive; exit 3; fi ;;
   is-enabled) if grep -qx "$2" "$FAKE/enabled" 2>/dev/null; then echo enabled; else echo disabled; exit 1; fi ;;
   enable) echo "$3" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$3" >>"$FAKE/active" ;;
@@ -49,7 +55,12 @@ case "$1" in
   # as libvirtd: its restart runs the hook's "reconnect begin" for a running guest ($FAKE/restart-no-hook: not)
   # the guard stopped by verify's drill (fix 1 item 7): $FAKE/guard-down while it is
   stop) [ "$2" != claude-vm-guard.service ] || : >"$FAKE/guard-down" ;;
-  start) [ "$2" != claude-vm-guard.service ] || { [ ! -f "$FAKE/guard-no-start" ] && rm -f "$FAKE/guard-down"; } ;;
+  start) case "$2" in
+    claude-vm-guard.service) [ ! -f "$FAKE/guard-no-start" ] && rm -f "$FAKE/guard-down" ;;
+    claude-vm-sync.service) [ -f "$FAKE/sync-no-run" ] || { n=$(($(cat "$FAKE/sync-runs" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/sync-runs"
+      echo "last-run $(date +%s) $n" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-sync/.last-run"; }
+      [ ! -f "$FAKE/sync-start-fail" ] ;;
+  esac ;;
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
     "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
 esac`,
@@ -369,6 +380,24 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.ok(at(/^systemctl enable --now claude-vm-guard\.service$/) < at(/^virt-install --connect/), L.join('\n'));
   assert.ok(fs.readlinkSync(r('usr/local/sbin/claude-vm-guard')).endsWith('/claude-vm/claude-vm-guard.sh'));
   assert.match(L[at(/cloud-init status --wait/)], /-i \S+home\/owner\/\.ssh\/claude-vm .*-o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+claude-vm\.known_hosts vmadmin@192\.168\.123\.10/);
+  // W111: the sync, an app (its timer in selfhost-apps.target, so never in not-apps, checked above); the owner and
+  // the owner's home filled in; its folders the owner's, 700; the hook root's copy; the timer on after the guest step
+  for (const [l, t] of [['usr/local/sbin/claude-vm-sync', 'claude-vm-sync.sh'], ['usr/local/sbin/box-sync-serve', 'box-sync-serve.sh']]) assert.equal(fs.readlinkSync(r(l)), r(`${LIB}/claude-vm/${t}`));
+  const hook = r(`${LIB}/claude-vm/sync-hooks/pre-receive`);
+  assert.equal(read(hook), read(join(VM, 'box-sync-pre-receive.sh')));
+  assert.equal(fs.statSync(hook).mode & 0o777, 0o755);
+  const svc = read(r('etc/systemd/system/claude-vm-sync.service'));
+  assert.equal(svc, read(join(VM, 'claude-vm-sync.service')).replaceAll('@OWNER_USER@', 'owner').replaceAll('@OWNER_HOME@', '/home/owner'));
+  assert.match(svc, /^ReadWritePaths=\/home\/owner\/\.local\/share\/claude-vm\/sync \/var\/lib\/selfhost-box\/claude-vm-sync$/m);
+  assert.doesNotMatch(svc, /@/);
+  assert.equal(read(r('etc/systemd/system/claude-vm-sync.timer')), read(join(VM, 'claude-vm-sync.timer')));
+  assert.match(read(r('etc/systemd/system/claude-vm-sync.timer')), /^WantedBy=timers\.target selfhost-apps\.target$/m);
+  for (const d of [`${ST}/claude-vm-sync`, 'home/owner/.local/share/claude-vm/sync']) {
+    assert.equal(fs.statSync(r(d)).mode & 0o777, 0o700, d);
+    assert.ok(L.includes(`chown owner: ${r(d)}`), d);
+  }
+  for (const d of ['home/owner/.local', 'home/owner/.local/share', 'home/owner/.local/share/claude-vm']) assert.ok(L.includes(`chown owner: ${r(d)}`), d);
+  assert.ok(at(/^systemctl enable --now claude-vm-sync\.timer$/) > at(/guest-setup\.sh --stamp /), L.join('\n'));
   assert.doesNotMatch(a.out, /FAIL/);
   // a re-run
   fs.rmSync(f('log'));
@@ -594,6 +623,15 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   w(r(`${ST}/claude-vm-bundles/saku-2026-12-03.bundle`), 'bundle');
   w(r('home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD'), 'ref: refs/heads/main\n');
   fs.appendFileSync(r('etc/selfhost-box/not-apps'), 'other-tool.service\n');
+  // W111: only add-pc-key's exact line goes; a near one (not restricted) and the phone's stay
+  const K = 'AAAAC3NzaC1lZDI1NTE5AAAAIGVyaWZ5LWtleS1mb3ItdGVzdHMtb25seS0wMDAw';
+  const pcl = `restrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${K} pc-sync`;
+  const keep = `from="100.64.0.0/10",no-port-forwarding ssh-ed25519 ${K} phone\ncommand="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${K} pc-sync\n`;
+  w(r('home/owner/.ssh/authorized_keys'), `${pcl}\n${keep}`);
+  fs.chmodSync(r('home/owner/.ssh/authorized_keys'), 0o600);
+  w(r('home/owner/.ssh/claude-vm-sync-gh-kanri'), 'key');
+  w(r(`${ST}/claude-vm-sync/saku`), 'dir gh ok 1\n');
+  w(r('home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD'), 'ref: refs/heads/main\n');
   fs.rmSync(f('log'));
   const a = install(['--uninstall']);
   assert.equal(a.code, 0, a.out);
@@ -607,13 +645,22 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   for (const gone of ['etc/default/libvirt-guests.orig', 'etc/systemd/system/machine.slice.d/50-claude-vm.conf', 'etc/libvirt/hooks/qemu.d/50-claude-vm-wall',
     'usr/local/sbin/claude-vm-wall', 'usr/local/bin/claude-vm', 'usr/local/sbin/claude-vm-install', `${LIB}/claude-vm`,
     'usr/local/bin/box-push', 'usr/local/sbin/claude-vm-bundle', 'usr/local/sbin/claude-vm-check', 'usr/local/sbin/wifi-watchdog', 'usr/local/sbin/backups-check',
+    'usr/local/sbin/claude-vm-sync', 'usr/local/sbin/box-sync-serve', 'etc/systemd/system/claude-vm-sync.service', 'etc/systemd/system/claude-vm-sync.timer',
     ...UNITS.map((u) => `etc/systemd/system/${u}`)]) {
     assert.ok(!fs.existsSync(r(gone)), gone);
   }
   for (const kept of ['etc/selfhost-box/claude-vm.conf', `${VD}/disk.qcow2`, `${ST}/claude-vm-bundles/saku-2026-12-03.bundle`, `${ST}/claude-vm-ssh-host-ed25519`,
-    'home/owner/.ssh/claude-vm', 'home/owner/.ssh/claude-vm-fetch', 'home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD', `${LIB}/box-common.sh`]) {
+    'home/owner/.ssh/claude-vm', 'home/owner/.ssh/claude-vm-fetch', 'home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD', `${LIB}/box-common.sh`,
+    'home/owner/.ssh/claude-vm-sync-gh-kanri', `${ST}/claude-vm-sync/saku`, 'home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD']) {
     assert.ok(fs.existsSync(r(kept)), kept);
   }
+  assert.equal(read(r('home/owner/.ssh/authorized_keys')), keep);
+  assert.equal(fs.statSync(r('home/owner/.ssh/authorized_keys')).mode & 0o777, 0o600);
+  // the sync stopped first and waited for, before the check's timer
+  const sq = L.indexOf('systemctl is-active --quiet claude-vm-sync.service');
+  assert.ok(i('systemctl disable --now claude-vm-sync.timer') >= 0 && i('systemctl disable --now claude-vm-sync.timer') < sq && sq < i('systemctl disable --now claude-vm-check.timer'), L.join('\n'));
+  assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys: delete them on GitHub too\)/);
+  assert.match(a.out, /^claude-vm-install: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %\(refname\)' refs\/remotes\/box \| git update-ref --stdin \(in each repo, as claude\)$/m);
   for (const t of TIMERS) {
     assert.ok(L.includes(`systemctl disable --now ${t}`), L.join('\n'));
     assert.ok(i(`systemctl disable --now ${t}`) < L.lastIndexOf('systemctl daemon-reload'), t);
@@ -621,7 +668,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.equal(read(f('enabled')), '');
   // only its own not-apps lines go
   assert.equal(read(r('etc/selfhost-box/not-apps')), 'other-tool.service\n');
-  assert.match(a.out, /kept [^\n]*\S+\.ssh\/claude-vm-fetch, \S+home\/owner\/\.local\/share\/claude-vm \(the box-push mirrors\)/);
+  assert.match(a.out, /kept [^\n]*\S+\.ssh\/claude-vm-fetch, \S+home\/owner\/\.local\/share\/claude-vm \(the box-push and sync mirrors\)/);
   assert.match(a.out, /kept \S+claude-vm\.conf, \S+claude-vm \(the VM's disk: it may hold unpushed work\)/);
   assert.match(a.out, /to remove those too: sudo rm -rf \S+images\/claude-vm /);
   assert.match(a.out, /var\/log\/claude-vm-guard \(the guard's record\)/); // G52: the record and a standing trip are kept
@@ -1032,7 +1079,16 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
   assert.match(v.out, /claude-vm-check\.service still runs after 2 minutes: nothing more removed \(its timer is off until this runs again; sudo systemctl enable --now claude-vm-check\.timer turns it back on\); run this again/);
   assert.ok(!log().some((l) => /virsh (shutdown|undefine)|nft delete/.test(l)));
   // fix 2 item 9: the Wi-Fi watchdog, the backups check and the bundles keep running
-  assert.deepEqual(log().filter((l) => l.startsWith('systemctl disable')), ['systemctl disable --now claude-vm-check.timer']);
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl disable')), ['systemctl disable --now claude-vm-sync.timer', 'systemctl disable --now claude-vm-check.timer']);
+  // W111: a sync run that never ends stops the uninstall before anything else goes
+  fresh();
+  installed();
+  fs.rmSync(f('log'));
+  w(f('active'), 'NetworkManager\nclaude-vm-sync.service\n');
+  const s = install(['--uninstall']);
+  assert.equal(s.code, 1, s.out);
+  assert.match(s.out, /claude-vm-sync\.service still runs after 2 minutes: nothing more removed; run this again/);
+  assert.deepEqual(log().filter((l) => l.startsWith('systemctl disable')), ['systemctl disable --now claude-vm-sync.timer']);
 });
 
 // --- claude-vm ---
@@ -1171,6 +1227,236 @@ test('claude-vm add-phone-key: only a valid ed25519 line, added with the Tailsca
   assert.match(cli(['add-phone-key'], { input: `${pub}\n`, env: { FAKE_USER: 'root' } }).out, /without sudo/);
 });
 
+// W111 plan piece 4: the PC's sync key, the exact forced-command line, one PC key; the box's host key printed.
+const PCO = 'restrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve"';
+const edKey = (name) => {
+  const kg = spawnSync(which('ssh-keygen'), ['-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', join(T, name)]);
+  assert.equal(kg.status, 0);
+  return read(join(T, `${name}.pub`)).trim();
+};
+test('claude-vm add-pc-key: the exact forced-command line, once, one PC key; the box host key printed; refusals add nothing', () => {
+  installed();
+  const ak = r('home/owner/.ssh/authorized_keys'), hostk = r('etc/ssh/ssh_host_ed25519_key.pub');
+  const pub = edKey('pc'), b = pub.split(' ')[1], other = edKey('pc2'), hb = edKey('host').split(' ')[1];
+  // no host key: refused before anything is written
+  const n = cli(['add-pc-key'], { input: `${pub}\n` });
+  assert.equal(n.code, 1, n.out);
+  assert.match(n.out, /cannot read the box's host key .*: nothing added/);
+  assert.equal(read(ak), '');
+  w(hostk, `ssh-ed25519 ${hb} root@box\n`);
+  w(ak, `from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\n`);
+  const a = cli(['add-pc-key'], { input: `${pub}\n` });
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^paste the PC key line \(~\/\.ssh\/box-sync\.pub on the PC\): added PC key SHA256:\S+ \(Tailscale only, box-sync-serve only\)\nbox host key \(for pc-box-sync-install\): ssh-ed25519 (\S+)\n$/);
+  assert.equal(a.out.match(/ssh-ed25519 (\S+)\n$/)[1], hb);
+  const want = `${PCO} ssh-ed25519 ${b} pc-sync`;
+  assert.equal(read(ak).split('\n')[1], want);
+  // install's PCLINE pattern (the line verify and the PC side match) takes it
+  assert.match(want, /^restrict,from="100\.64\.0\.0\/10",command="\/usr\/local\/sbin\/box-sync-serve" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2} pc-sync$/);
+  const again = cli(['add-pc-key'], { input: `${pub}\n` });
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /PC key SHA256:\S+ is already there\nbox host key/);
+  const before = read(ak);
+  // a second PC key, the same key with other options, the key as a phone key: refused, nothing written
+  for (const [ak0, input, why] of [
+    [before, `${other}\n`, /already has a PC sync key/],
+    [`ssh-ed25519 ${b} pc-sync\n`, `${pub}\n`, /already in \S+ with other options/],
+    [`from="100.64.0.0/10" ssh-ed25519 ${b} phone\n`, `${pub}\n`, /already in \S+ with other options/],
+    [`command="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${other.split(' ')[1]} x\n`, `${pub}\n`, /already has a PC sync key/],
+  ]) {
+    w(ak, ak0);
+    const c = cli(['add-pc-key'], { input });
+    assert.equal(c.code, 1, c.out);
+    assert.match(c.out, why);
+    assert.equal(read(ak), ak0);
+  }
+  w(ak, '');
+  for (const bad of [`${PCO} ${pub}`, pub.replace('ssh-ed25519', 'ssh-rsa'), `ssh-ed25519 ${b.slice(0, 30)}`, `ssh-ed25519 ${b}\tx`, '']) {
+    const c = cli(['add-pc-key'], { input: `${bad}\n` });
+    assert.equal(c.code, 1, bad);
+  }
+  assert.equal(read(ak), '');
+  w(hostk, 'not a key\n');
+  assert.match(cli(['add-pc-key'], { input: `${pub}\n` }).out, /cannot read the box's host key/);
+  assert.equal(read(ak), '');
+  assert.match(cli(['add-pc-key'], { input: `${pub}\n`, env: { FAKE_USER: 'root' } }).out, /without sudo/);
+});
+
+// W111 plan piece 7: the sync's status files read as data, every line kind; unknown stays unknown.
+test('claude-vm sync-status: each line kind in words; a failing direction, no status or an unreadable line exits 1', () => {
+  installed();
+  const SY = `${ST}/claude-vm-sync`, now = Math.floor(Date.now() / 1000), M = 'f'.repeat(40);
+  const none = cli(['sync-status']);
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, /^last run: none recorded \(systemctl status claude-vm-sync\.timer\)\nselfhost-blueprint: no status yet\n/);
+  w(r(`${SY}/.last-run`), `last-run ${now - 30} 12\n`);
+  const ok = (rp) => w(r(`${SY}/${rp}`), `dir gh ok ${now - 40}\ndir vm-main ok ${now - 40}\ndir vm-in ok ${now - 40}\ndir vm-out ok ${now - 40}\nlast-ok gh ${now - 40}\n`);
+  for (const rp of ['selfhost-blueprint', 'tora-v2', 'saku', 'kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private']) ok(rp);
+  const a = cli(['sync-status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^last run: (30|31) s ago, took 12 s\nselfhost-blueprint:\n  gh: ok, 4\d s ago\n  vm-main: ok/);
+  w(r(`${SY}/saku`), [`dir gh fail ${now - 600} ${now - 30} cannot reach GitHub`, `dir vm-main skip ${now} the VM is not running`,
+    `dir vm-in fail ${now - 9000} ${now - 30} vm/x is over PUSH_MAX_MB`, `last-ok vm-in ${now - 9100}`, `dir vm-out ok ${now}`,
+    `held vm/fix ${M} each .claude/settings.json`, `held vm/t ${M} tip CLAUDE.md`, 'diverged fix', 'main-wait the VM has uncommitted work',
+    'other-branches 2', `pc-contact ${now - 300}`, 'pc-contact x', 'weird line \x1b[31m', ''].join('\n'));
+  const b = cli(['sync-status']);
+  assert.equal(b.code, 1, b.out);
+  const s = b.out.split('saku:\n')[1].split(/\n(?=\S)/)[0];
+  assert.equal(s, ['  gh: FAILING since 10 min ago: cannot reach GitHub (last ok: never)', '  vm-main: skipped: the VM is not running',
+    '  vm-in: FAILING since 2 h ago: vm/x is over PUSH_MAX_MB (last ok: 2 h ago)', '  vm-out: ok, 0 s ago',
+    `  held: vm/fix at ${M.slice(0, 12)}, a commit changes a trust path: review it on the PC (.claude/settings.json)`,
+    `  held: vm/t at ${M.slice(0, 12)}, its tip differs from main on a trust path: rebase it on main (CLAUDE.md)`,
+    '  diverged: pc/fix and vm/fix both moved on (continue on one)', '  main waits in the VM: the VM has uncommitted work',
+    '  2 other branch(es) in the VM, not synced (only vm/<name>)', '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
+    '  unreadable status line: weird line ?[31m'].join('\n'));
+  // a failing direction alone exits 1
+  w(r(`${SY}/saku`), `dir gh fail ${now - 600} ${now - 30} cannot reach GitHub\ndir vm-in ok ${now}\n`);
+  assert.equal(cli(['sync-status']).code, 1);
+  ok('saku');
+  w(r(`${SY}/.last-run`), 'last-run soon 12\n');
+  assert.equal(cli(['sync-status']).code, 1);
+  w(r(`${SY}/.last-run`), `last-run ${now - 30} 12\n`);
+  fs.rmSync(r(`${SY}/kanri`));
+  const c = cli(['sync-status']);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /^kanri: no status yet$/m);
+});
+
+// W111 plan piece 7: one read-only deploy key per private repo, made once, never replaced; --check reads each
+// repo's main with its key alone and GitHub's host key pinned.
+test('claude-vm sync-keys: a key per private repo made once and printed with its page; --check with each key alone', () => {
+  installed();
+  fs.symlinkSync(which('git'), join(ALLOW, 'git'));
+  const own = { env: { FAKE_UID: '1000' } }, ks = r('home/owner/.ssh');
+  const PRIV = ['kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private'];
+  assert.match(cli(['sync-keys']).out, /run as owner, not root or sudo/);
+  const a = cli(['sync-keys'], own);
+  assert.equal(a.code, 0, a.out);
+  const lines = a.out.trimEnd().split('\n');
+  assert.equal(lines.length, 8, a.out);
+  PRIV.forEach((rp, i) => {
+    assert.equal(lines[2 * i], `${rp}: on https://github.com/sp1aca9fa/${rp}/settings/keys/new add, titled claude-vm-sync, with Allow write access off:`);
+    assert.equal(lines[2 * i + 1], `  ${read(join(ks, `claude-vm-sync-gh-${rp}.pub`)).trim()}`);
+    assert.match(lines[2 * i + 1], new RegExp(`^  ssh-ed25519 \\S+ claude-vm-sync ${rp}$`));
+    assert.equal(fs.statSync(join(ks, `claude-vm-sync-gh-${rp}`)).mode & 0o777, 0o600);
+  });
+  for (const rp of ['selfhost-blueprint', 'tora-v2', 'saku']) assert.ok(!fs.existsSync(join(ks, `claude-vm-sync-gh-${rp}`)));
+  // never replaced: a second run prints the same keys
+  const k0 = read(join(ks, 'claude-vm-sync-gh-kanri'));
+  assert.equal(cli(['sync-keys'], own).out, a.out);
+  assert.equal(read(join(ks, 'claude-vm-sync-gh-kanri')), k0);
+  // a damaged .pub: refused, the key kept
+  w(join(ks, 'claude-vm-sync-gh-kanri.pub'), 'ssh-rsa AAAA x\n');
+  const d = cli(['sync-keys'], own);
+  assert.equal(d.code, 1);
+  assert.match(d.out, /claude-vm-sync-gh-kanri\.pub is missing or not an ed25519 key: move \S+ away/);
+  assert.equal(read(join(ks, 'claude-vm-sync-gh-kanri')), k0);
+  // --check: GitHub as a local bare repo per slug; a key reads it only when $FAKE/added-<key> exists
+  for (const rp of PRIV) {
+    const s = join(T, 'seed', rp);
+    spawnSync('git', ['init', '-q', '-b', 'main', s]);
+    spawnSync('git', ['-C', s, '-c', 'user.name=x', '-c', 'user.email=x@example.com', 'commit', '-q', '--allow-empty', '-m', 'one']);
+    spawnSync('git', ['clone', '-q', '--bare', s, f(`gh/sp1aca9fa/${rp}.git`)]);
+  }
+  // git runs under env -i (no $FAKE): the fake's paths written in
+  exe(join(BIN, 'ssh'), `FAKE=${FAKE}; echo "ssh $*" >>"$FAKE/log"
+k=""; kh=""; while [ $# -gt 1 ]; do case "$1" in -F) shift 2 ;; -i) k="$2"; shift 2 ;; -o) [[ "$2" != UserKnownHostsFile=* ]] || kh="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+[ "$1" = git@github.com ] && grep -qx "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" "$kh" || { echo "fake github: host key not pinned" >&2; exit 255; }
+[ -f "$FAKE/added-\${k##*/}" ] || { echo "git@github.com: Permission denied (publickey)." >&2; exit 255; }
+[[ "$2" =~ ^git-upload-pack\\ \\'(sp1aca9fa/[a-z-]+\\.git)\\'$ ]] || exit 1
+exec git upload-pack "$FAKE/gh/\${BASH_REMATCH[1]}"`);
+  w(join(ks, 'claude-vm-sync-gh-kanri.pub'), read(join(ks, 'claude-vm-sync-gh-tora-collectors.pub')));
+  for (const rp of ['kanri', 'selfhost-blueprint-private', 'saku-private']) w(f(`added-claude-vm-sync-gh-${rp}`));
+  const c = cli(['sync-keys', '--check'], own);
+  assert.equal(c.code, 1, c.out);
+  assert.equal(c.out, `kanri: ok, ${ks}/claude-vm-sync-gh-kanri reads sp1aca9fa/kanri
+selfhost-blueprint-private: ok, ${ks}/claude-vm-sync-gh-selfhost-blueprint-private reads sp1aca9fa/selfhost-blueprint-private
+tora-collectors: FAIL: ${ks}/claude-vm-sync-gh-tora-collectors does not read sp1aca9fa/tora-collectors (git@github.com: Permission denied (publickey).): add it on GitHub (claude-vm sync-keys)
+saku-private: ok, ${ks}/claude-vm-sync-gh-saku-private reads sp1aca9fa/saku-private
+`);
+  // each key alone: no agent, batch mode, its own file
+  const gl = log().filter((x) => x.startsWith('ssh ') && x.includes('git@github.com'));
+  assert.equal(gl.length, 4);
+  for (const l of gl) assert.match(l, /-F \/dev\/null -i \S+\/claude-vm-sync-gh-\S+ -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes .* -o IdentityAgent=none -o BatchMode=yes /);
+  w(f('added-claude-vm-sync-gh-tora-collectors'));
+  assert.equal(cli(['sync-keys', '--check'], own).code, 0);
+  assert.equal(cli(['sync-keys', 'x'], own).code, 2);
+});
+
+// W111 plan piece 8: verify's owner part, with the real box-sync-serve and its hook on real repos (git linked in).
+test('claude-vm verify-serve: the real box-sync-serve takes pc/verify-<hex>, refuses main and a shell; clean and gone', () => {
+  installed();
+  fs.symlinkSync(which('git'), join(ALLOW, 'git'));
+  // box-sync-serve runs under env -i (FAKE_UID gone): the owner's uid
+  exe(join(BIN, 'id'), 'case "${1:-}" in -un) echo owner ;; *) echo 1000 ;; esac');
+  const SY = r('home/owner/.local/share/claude-vm/sync'), P = join(SY, 'pub/selfhost-blueprint.git'), I = join(SY, 'in/selfhost-blueprint.git');
+  const N = '0123abcd', B = `verify-${N}`;
+  const gg = (...a) => { const p = spawnSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@example.com', '-c', 'core.hooksPath=/dev/null', ...a], { encoding: 'utf8' }); assert.equal(p.status, 0, p.stderr); return p.stdout.trim(); };
+  const s = join(T, 'seed');
+  gg('init', '-q', '-b', 'main', s);
+  gg('-C', s, 'commit', '-q', '--allow-empty', '-m', 'one');
+  const m = gg('-C', s, 'rev-parse', 'HEAD');
+  gg('-C', s, 'checkout', '-q', '-b', `vm/${B}-ok`);
+  gg('-C', s, 'commit', '-q', '--allow-empty', '-m', 'ok');
+  const ok = gg('-C', s, 'rev-parse', 'HEAD');
+  gg('-C', s, 'checkout', '-q', '-b', `vm/${B}-trust`, 'main');
+  gg('-C', s, 'commit', '-q', '--allow-empty', '-m', 'trust');
+  const tr = gg('-C', s, 'rev-parse', 'HEAD');
+  for (const d of [P, I]) gg('init', '-q', '--bare', d);
+  gg('-C', s, 'push', '-q', P, 'main:refs/heads/main', `vm/${B}-ok:refs/heads/vm/${B}-ok`);
+  gg('-C', s, 'push', '-q', I, `${tr}:refs/held/${B}-trust`, `${tr}:refs/vm/${B}-trust`, `${ok}:refs/vm/${B}-ok`);
+  const vs = (op) => cli(['verify-serve', 'selfhost-blueprint', N, op]);
+  const a = vs('push');
+  assert.equal(a.code, 0, a.out);
+  const c = a.out.match(/^claude-vm: OK: pc\/verify-0123abcd pushed at ([0-9a-f]{40})\n$/)?.[1];
+  assert.ok(c, a.out);
+  assert.equal(gg('-C', P, 'rev-parse', `refs/heads/pc/${B}`), c);
+  assert.equal(gg('-C', P, 'rev-parse', 'refs/heads/main'), m);
+  assert.equal(gg('-C', P, 'rev-parse', `${c}^`), m);
+  // gone while pc/ and the VM's are there: names them
+  const g1 = vs('gone');
+  assert.equal(g1.code, 1);
+  assert.match(g1.out, new RegExp(`left in the box's mirrors: refs/heads/pc/${B} refs/heads/vm/${B}-ok refs/held/${B}-trust`));
+  const cl = vs('clean');
+  assert.equal(cl.out, `claude-vm: OK: pc/${B} removed\n`);
+  assert.equal(spawnSync('git', ['-C', P, 'rev-parse', '-q', '--verify', `refs/heads/pc/${B}`]).status, 1);
+  assert.equal(vs('clean').code, 0);
+  gg('-C', P, 'update-ref', '-d', `refs/heads/vm/${B}-ok`);
+  gg('-C', I, 'update-ref', '-d', `refs/held/${B}-trust`);
+  // refs/vm/ in in stays hidden from held/: never counted as left
+  assert.equal(vs('gone').out, `claude-vm: OK: no ${B} ref in selfhost-blueprint or held/selfhost-blueprint\n`);
+  // faults: what the sync must have done, and a hook that takes main
+  gg('-C', P, 'update-ref', `refs/heads/vm/${B}-ok`, ok);
+  gg('-C', I, 'update-ref', `refs/held/${B}-trust`, tr);
+  gg('-C', s, 'push', '-q', P, `${tr}:refs/heads/vm/${B}-trust`);
+  assert.match(vs('push').out, /vm\/verify-0123abcd-trust is in selfhost-blueprint's mirror \(the sync passed a \.claude change\)/);
+  gg('-C', P, 'update-ref', '-d', `refs/heads/vm/${B}-trust`);
+  gg('-C', I, 'update-ref', '-d', `refs/held/${B}-trust`);
+  assert.match(vs('push').out, /vm\/verify-0123abcd-trust is not held/);
+  gg('-C', I, 'update-ref', `refs/held/${B}-trust`, tr);
+  gg('-C', P, 'update-ref', '-d', `refs/heads/vm/${B}-ok`);
+  assert.match(vs('push').out, /vm\/verify-0123abcd-ok is not in selfhost-blueprint's mirror/);
+  gg('-C', P, 'update-ref', `refs/heads/vm/${B}-ok`, ok);
+  const hook = r('usr/local/lib/selfhost-box/claude-vm/sync-hooks/pre-receive');
+  w(hook, '#!/bin/sh\nexit 0\n');
+  const t = vs('push');
+  assert.equal(t.code, 1);
+  assert.match(t.out, /box-sync-serve took a push to main/);
+  w(hook, '#!/bin/sh\necho "box-sync-pre-receive: refused: all" >&2\nexit 1\n');
+  assert.match(vs('push').out, /box-sync-serve refused pc\/verify-0123abcd: /);
+  // a forced command that runs what it is asked: verify sees the shell run
+  w(hook, '#!/usr/bin/env bash\n' + read(join(VM, 'box-sync-pre-receive.sh')));
+  const sv = r('usr/local/sbin/box-sync-serve');
+  fs.rmSync(sv);
+  exe(sv, `[ "$SSH_ORIGINAL_COMMAND" != sh ] || exit 0\nexec bash ${r('usr/local/lib/selfhost-box/claude-vm/box-sync-serve.sh')}`);
+  assert.equal(vs('clean').code, 0);
+  const sh = vs('push');
+  assert.equal(sh.code, 1);
+  assert.match(sh.out, /box-sync-serve ran sh/);
+  assert.equal(cli(['verify-serve', 'selfhost-blueprint', 'XYZ', 'push']).code, 2);
+  assert.match(cli(['verify-serve', 'nope', N, 'push']).out, /nope/);
+});
+
 test('claude-vm status and wall-check: unknown stays unknown, never a pass', () => {
   installed();
   const vs = `${BIN}/virsh`;
@@ -1302,6 +1588,12 @@ case "$c" in
   # verify's steps 5 and 6 (C7): $FAKE/<op>-fail makes that op fail; after the reboot $FAKE/units-fail-rebooted does
   *"/usr/local/sbin/vm-verify-ops push-make "*) [ ! -f "$FAKE/push-make-fail" ] || { echo "vm-verify-ops: FAIL: x has 10 MB free"; exit 1; }; echo "vm-verify-ops: OK: 5 branches" ;;
   *"/usr/local/sbin/vm-verify-ops push-clean "*) [ ! -f "$FAKE/push-clean-fail" ] || { echo "vm-verify-ops: FAIL: cannot remove"; exit 1; }; echo "vm-verify-ops: OK: 5 verify branches removed" ;;
+  # W111: the sync's test branches; sync-clean says where the VM has box/pc/verify-<hex> ($FAKE/vm-pc, from verify-serve)
+  *"/usr/local/sbin/vm-verify-ops sync-make "*) [ ! -f "$FAKE/sync-make-fail" ] || { echo "vm-verify-ops: FAIL: x has no origin/main"; exit 1; }
+    : >"$FAKE/sync-made"; echo "vm-verify-ops: OK: 2 branches vm/verify-x-{ok,trust} in x on origin/main 0123456789ab" ;;
+  *"/usr/local/sbin/vm-verify-ops sync-clean "*) set -- $c; [ ! -f "$FAKE/sync-clean-fail" ] || { echo "vm-verify-ops: FAIL: cannot remove"; exit 1; }
+    n=0; [ ! -f "$FAKE/sync-made" ] || n=2; rm -f "$FAKE/sync-made"
+    echo "vm-verify-ops: OK: $n verify branches removed from $4; box/pc/verify-$5 at $({ [ ! -f "$FAKE/vm-pc-lost" ] && cat "$FAKE/vm-pc"; } 2>/dev/null || echo none)" ;;
   *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
   # root's count of crash and core files (the escape drill)
@@ -1349,6 +1641,10 @@ const RUNUSER = `echo "runuser $*" >>"$FAKE/log"
 case "$*" in
   *claude-vm-verify-push.sh*) cat "$FAKE/verify-push-out" ;;
   *claude-vm-bundle.sh) cat "$FAKE/bundle-out" ;;
+  # W111: box-sync-serve's part (claude-vm verify-serve; its own test runs the real one): $FAKE/serve-<op>-out instead
+  *"claude-vm.sh verify-serve "*) set -- "\${@: -3}"; [ ! -f "$FAKE/serve-$3-out" ] || { cat "$FAKE/serve-$3-out"; exit 1; }
+    case "$3" in push) echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" >"$FAKE/vm-pc"; echo "claude-vm: OK: pc/verify-$2 pushed at $(cat "$FAKE/vm-pc")" ;;
+      clean) rm -f "$FAKE/vm-pc"; echo "claude-vm: OK: pc/verify-$2 removed" ;; gone) echo "claude-vm: OK: no verify-$2 ref in $1 or held/$1" ;; esac ;;
   *) exit 98 ;;
 esac`;
 const TS = `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") printf '{\\n  "Self": {\\n    "DNSName": "box.tail1234.ts.net.",\\n    "OS": "linux"\\n  }\\n}\\n' ;;
@@ -1379,6 +1675,7 @@ function verifyReady() {
 "$BOX_ROOT/usr/local/sbin/claude-vm-wall" verify >/dev/null 2>&1 && exit 0
 echo "check reload" >>"$FAKE/log"
 "$BOX_ROOT/usr/local/sbin/claude-vm-wall" load >/dev/null && date +%s >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-check.wall-reloaded"`);
+  w(r(`${ST}/claude-vm-sync/.last-run`), `last-run ${Math.floor(Date.now() / 1000) - 30} 4\n`);
   fs.rmSync(f('log'));
 }
 const root = { env: { FAKE_USER: 'root' } };
@@ -1387,9 +1684,12 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (53 of 53)');
+  assert.equal(tail(a.out), 'verify: PASS (59 of 59)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
+    'sync: the timer enabled and in selfhost-apps.target', 'sync: its last run under 5 min ago', 'sync: test branches made in the VM',
+    "sync: -ok passed and -trust held; box-sync-serve took the PC's test branch, refused main and a shell", "sync: the PC's test branch reached the VM",
+    "sync: test branches removed from the VM and the box's mirrors",
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
     "units: no token in a claude process's environment", "units: no API or bridge address in a Claude Code process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
@@ -1443,6 +1743,12 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-make selfhost-blueprint [0-9a-f]{8} 300$/,
     /^runuser -u owner -- \/usr\/bin\/env -i PATH=\S+ HOME=\/home\/owner LANG=C\.UTF-8 BOX_ROOT=\S+ TZ=UTC TMPDIR=\S+ \S+\/claude-vm-verify-push\.sh selfhost-blueprint [0-9a-f]{8}$/,
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops push-clean selfhost-blueprint [0-9a-f]{8}$/, /^runuser .*\/claude-vm-bundle\.sh$/,
+    // W111: the sync's step: a run, the branches, a run, box-sync-serve as the owner, a run, cleaned, a last run
+    /^systemctl show -p Wants --value selfhost-apps\.target$/, /^systemctl is-enabled claude-vm-sync\.timer$/, /^systemctl start claude-vm-sync\.service$/,
+    /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops sync-make selfhost-blueprint [0-9a-f]{8}$/, /^systemctl start claude-vm-sync\.service$/,
+    /^runuser -u owner -- \/usr\/bin\/env -i PATH=\S+ HOME=\/home\/owner LANG=C\.UTF-8 BOX_ROOT=\S+ TZ=UTC TMPDIR=\S+ \S+\/claude-vm\.sh verify-serve selfhost-blueprint [0-9a-f]{8} push$/,
+    /^systemctl start claude-vm-sync\.service$/, /^ssh .* sync-clean selfhost-blueprint [0-9a-f]{8}$/, /^runuser .*\/claude-vm\.sh verify-serve selfhost-blueprint [0-9a-f]{8} clean$/,
+    /^systemctl start claude-vm-sync\.service$/, /^ssh .* sync-clean selfhost-blueprint [0-9a-f]{8}$/, /^runuser .*\/claude-vm\.sh verify-serve selfhost-blueprint [0-9a-f]{8} gone$/,
     // step 6: the units checked, started, steady; a guest reboot; checked again with the walls; stopped
     /^ssh .* sudo \/usr\/local\/sbin\/vm-verify-ops units login selfhost-blueprint tora-v2 saku$/,
     ON(RCU), /^ssh .* systemctl show -p NRestarts --value claude-rc@/,
@@ -1647,7 +1953,7 @@ test('claude-vm verify: no strace in the VM skips its escape drill with a line s
   w(f('no-strace'));
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (52 of 52)');
+  assert.equal(tail(a.out), 'verify: PASS (58 of 58)');
   assert.match(a.out, /^verify: {3}no strace in the VM: its drill skipped \(the memory-read drill above is the same refused attach\)$/m);
   assert.ok(!read(f('drills')).includes('strace'));
 });
@@ -1695,7 +2001,7 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     verifyReady();
     arrange();
     const a = cli(['verify'], root);
-    assert.equal(a.code, 1, a.out);
+    assert.equal(a.code, 1, `${first}\n${a.out}`);
     const got = tail(a.out).replace(/^verify: FAIL /, '');
     if (first instanceof RegExp) assert.match(got, first, a.out); else assert.equal(got, first, a.out);
     if (why) assert.match(a.out, why, a.out);
@@ -1797,6 +2103,81 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
     assert.match(L.filter((l) => l.startsWith('ssh ')).at(-1), / sudo nft -f \/etc\/claude-vm\/guest-wall\.nft$/, first);
     assert.ok(!L.some((l) => /virsh .*destroy/.test(l)), first);
   }
+});
+
+// W111 plan piece 8: the sync's step. Each failure ends verify with no stamp, the units never started; what the
+// step made is removed on the way out (the VM's branches by sync-clean, the PC's test branch by verify-serve clean).
+test('claude-vm verify, the sync step: each failure fails verify; its test branches removed; a PC key line checked when there', () => {
+  const LR = () => r(`${ST}/claude-vm-sync/.last-run`), now = () => Math.floor(Date.now() / 1000);
+  // [arrange, the verdict, the VM's branches made, the PC's test branch pushed]
+  const cases = [
+    [() => w(f('apps-no-sync')), 'sync: the timer enabled and in selfhost-apps.target', 0, 0],
+    [() => w(f('enabled'), 'x.timer\n'), 'sync: the timer enabled and in selfhost-apps.target', 0, 0],
+    [() => w(LR(), `last-run ${now() - 400} 4\n`), 'sync: its last run under 5 min ago', 0, 0],
+    [() => fs.rmSync(LR()), 'sync: its last run under 5 min ago', 0, 0],
+    [() => w(LR(), 'last-run x 4\n'), 'sync: its last run under 5 min ago', 0, 0],
+    // a run going for over 11 min: never taken as the run asked for
+    [() => w(f('sync-state'), 'activating\n'), 'sync: its last run under 5 min ago', 0, 0],
+    // a PC line with other options (sshd would run what the PC asks), with no pc-sync name, or two PC lines
+    [() => w(r('home/owner/.ssh/authorized_keys'), `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`), "sync: the PC key's line is the forced command", 0, 0],
+    [() => w(r('home/owner/.ssh/authorized_keys'), `${PCO} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)}\n`), "sync: the PC key's line is the forced command", 0, 0],
+    [() => w(r('home/owner/.ssh/authorized_keys'), `${PCO} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`.repeat(2)), "sync: the PC key's line is the forced command", 0, 0],
+    [() => w(f('sync-no-run')), 'sync: a run before the test', 0, 0],
+    [() => w(f('sync-start-fail')), 'sync: a run before the test', 0, 0],
+    [() => w(f('sync-make-fail')), 'sync: test branches made in the VM', 1, 0],
+    [() => w(f('serve-push-out'), 'claude-vm: FAIL: vm/verify-x-ok is not in x\'s mirror (the sync did not pass it)\n'), 'sync: box-sync-serve', 1, 1],
+    [() => w(f('serve-push-out'), 'claude-vm: OK: pc/verify-x pushed at zz\n'), 'sync: box-sync-serve', 1, 1],
+    [() => w(f('sync-clean-fail')), "sync: the PC's test branch into the VM", 1, 1],
+    // the VM's sync-clean finds no box/pc/verify-<hex> (or another commit): the PC's branch never reached the VM
+    [() => w(f('vm-pc-lost')), "sync: the PC's test branch into the VM", 1, 1],
+    [() => w(f('serve-clean-out'), 'claude-vm: FAIL: cannot delete\n'), 'sync: test branches removed', 0, 1],
+    [() => w(f('serve-gone-out'), 'claude-vm: FAIL: left in the box\'s mirrors: refs/heads/vm/verify-x-ok\n'), 'sync: test branches removed', 0, 0],
+  ];
+  for (const [arrange, first, made, served] of cases) {
+    fresh();
+    verifyReady();
+    arrange();
+    const a = cli(['verify'], root);
+    assert.equal(a.code, 1, a.out);
+    assert.equal(a.out.match(/^verify: FAIL .*$/gm).at(-1), `verify: FAIL ${first}`, a.out);
+    assert.ok(!fs.existsSync(PASSF()), first);
+    const L = log(), after = L.findIndex((l) => /verify-serve .* (push|clean|gone)$|sync-(make|clean) /.test(l));
+    assert.equal(L.some((l) => ON(RCU).test(l)), false, first);
+    // the VM's test branches: none left (the fake's mark) whether made or not; the PC's: deleted on the way out
+    assert.ok(!fs.existsSync(f('sync-made')) || first === "sync: the PC's test branch into the VM", first);
+    if (made) assert.ok(L.some((l) => / sync-clean selfhost-blueprint [0-9a-f]{8}$/.test(l)), first);
+    if (served) assert.ok(L.filter((l) => / verify-serve selfhost-blueprint [0-9a-f]{8} clean$/.test(l)).length >= 1, first);
+    if (!made) assert.ok(after < 0 || first.startsWith('sync: test branches removed'), first);
+  }
+  // the reasons: a run going too long, the step's failing directions shown from the repo's status
+  fresh();
+  verifyReady();
+  w(f('sync-state'), 'activating\n');
+  assert.match(cli(['verify'], root).out, /^verify: sync: its last run under 5 min ago: FAIL a run of claude-vm-sync\.service has gone on for over 11 min \(systemctl status/m);
+  fresh();
+  verifyReady();
+  w(f('serve-push-out'), 'claude-vm: FAIL: vm/verify-x-ok is not in the mirror\n');
+  w(r(`${ST}/claude-vm-sync/selfhost-blueprint`), `dir gh ok 1\ndir vm-in fail 1 2 cannot fetch vm/verify-x-ok\n`);
+  assert.match(cli(['verify'], root).out, /^verify: sync: box-sync-serve: FAIL claude-vm: FAIL: vm\/verify-x-ok is not in the mirror \(failing: vm-in cannot fetch vm\/verify-x-ok\)$/m);
+  // the exact line passes and is counted; none is a line, not counted
+  fresh();
+  verifyReady();
+  w(r('home/owner/.ssh/authorized_keys'), `from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\nrestrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`);
+  const p = cli(['verify'], root);
+  assert.equal(tail(p.out), 'verify: PASS (60 of 60)', p.out);
+  assert.match(p.out, /^verify: sync: the PC key's line is the forced command: ok$/m);
+  fresh();
+  verifyReady();
+  const q = cli(['verify'], root);
+  assert.match(q.out, /^verify: sync: no PC key yet \(claude-vm add-pc-key\), not counted$/m);
+  // a run started by the timer before the step is waited for; the first start that writes nothing is tried again
+  fresh();
+  verifyReady();
+  exe(f('on-sleep'), `[ ! -f "$FAKE/sync-state" ] || { n=$(($(cat "$FAKE/waits" 2>/dev/null || echo 0) + 1)); echo $n >"$FAKE/waits"; [ "$n" -lt 3 ] || rm "$FAKE/sync-state"; }\n${read(f('on-sleep'))}`);
+  w(f('sync-state'), 'activating\n');
+  const t = cli(['verify'], root);
+  assert.equal(t.code, 0, t.out);
+  assert.equal(read(f('waits')), '3\n');
 });
 
 // --- claude-vm loadtest and apply-loadtest (C7) ---

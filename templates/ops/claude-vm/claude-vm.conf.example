@@ -83,3 +83,10 @@ PUSH_MAX_MB=200
 PUSH_FREE_FLOOR_GB=5
 # Your GitHub push key, in your home, with a passphrase (box-push --help says how to make it).
 PUSH_KEY=.ssh/github-push
+
+# The branch sync through the box (claude-vm-sync, each minute; claude-vm sync-status shows it): the bytes it
+# takes from the VM per repo a day. Empty: 4 x PUSH_MAX_MB.
+SYNC_DAY_MB=800
+# Your PC's Tailscale name (the first part of its MagicDNS name, as `tailscale status` lists it): online for an
+# hour with no sync contact alerts once a day (its sync unit is dead). Empty: not checked.
+PC_TS_NAME=

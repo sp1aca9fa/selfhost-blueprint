@@ -4,6 +4,7 @@
 # pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs commands with an empty environment and no
 # login shell: a session can write files in claude's home that a login shell would run unsandboxed.
 #   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
+#   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
 #   login mode: signin | signout | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
@@ -19,6 +20,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
+  echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo>" >&2
   exit 2
@@ -50,6 +52,11 @@ SUW="sudo $LIVE" # the same, as root
 # files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
 GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
 PHONE=/etc/claude-code/phone-settings.json
+EDRE='^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [^[:cntrl:]]*)?$'
+# W111 plan piece 4: the PC sync key's options, its line exactly "$PCOPT ssh-ed25519 <key> pc-sync" (install.sh's
+# uninstall removes that line alone; verify checks it, since its own test of box-sync-serve bypasses sshd).
+PCOPT='restrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve"'
+pcline() { local b="${1#"$PCOPT ssh-ed25519 "}"; b="${b% pc-sync}"; [[ "$b" =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2}$ ]] && [ "$1" = "$PCOPT ssh-ed25519 $b pc-sync" ]; }
 repo_arg() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]] || fail "'${1:-}' is not a repo name"; }
 mode() { [ "$SIGNIN_MODE" = "$1" ] || fail "this command is for SIGNIN_MODE=$1; $VMCONF has $SIGNIN_MODE"; }
 args() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || usage; }
@@ -182,8 +189,7 @@ case "$cmd" in
     [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"
     printf 'paste the key line: '
     IFS= read -r line || line=""
-    re='^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [^[:cntrl:]]*)?$'
-    [[ "$line" =~ $re ]] || fail "not an ssh-ed25519 public key line (Termius: Keys, the key, Export or Copy public key)"
+    [[ "$line" =~ $EDRE ]] || fail "not an ssh-ed25519 public key line (Termius: Keys, the key, Export or Copy public key)"
     b="${BASH_REMATCH[1]}"
     fp="$(ssh-keygen -lf - <<<"ssh-ed25519 $b" 2>/dev/null | cut -d' ' -f2)" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
     ak="$H/.ssh/authorized_keys"
@@ -191,6 +197,146 @@ case "$cmd" in
     (umask 077 && mkdir -p "$H/.ssh" && printf '%s\n' "from=\"100.64.0.0/10\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 $b phone" >>"$ak") ||
       fail "cannot write $ak"
     echo "added phone key $fp (Tailscale only, no tunnels)" ;;
+  add-pc-key)
+    # W111 plan piece 4: the PC's sync key, good only for box-sync-serve (the mirrors) from the tailnet; one PC key.
+    # The box's host key is printed for pc-box-sync-install, which pins it on the PC.
+    args $# 0 0
+    [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"
+    hk="$(head -1 "$R/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null)" || hk=""
+    [[ "$hk" =~ $EDRE ]] || fail "cannot read the box's host key $R/etc/ssh/ssh_host_ed25519_key.pub: nothing added"
+    hk="ssh-ed25519 ${BASH_REMATCH[1]}"
+    printf 'paste the PC key line (~/.ssh/box-sync.pub on the PC): '
+    IFS= read -r line || line=""
+    [[ "$line" =~ $EDRE ]] || fail "not an ssh-ed25519 public key line"
+    b="${BASH_REMATCH[1]}"
+    fp="$(ssh-keygen -lf - <<<"ssh-ed25519 $b" 2>/dev/null | cut -d' ' -f2)" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
+    ak="$H/.ssh/authorized_keys" want="$PCOPT ssh-ed25519 $b pc-sync"
+    same="$(awk -v b="$b" '{ for (i = 1; i <= NF; i++) if ($i == b) { print; next } }' "$ak" 2>/dev/null)" || same=""
+    other="$(grep -E '(^| )pc-sync$|box-sync-serve' "$ak" 2>/dev/null | grep -vxF "$want")" || other=""
+    if [ -n "$same" ]; then
+      [ "$same" = "$want" ] || fail "that key is already in $ak with other options: remove its line first, then run this again"
+      echo "PC key $fp is already there"
+    else
+      [ -z "$other" ] || fail "$ak already has a PC sync key (a line ending pc-sync): remove it first, then run this again"
+      (umask 077 && mkdir -p "$H/.ssh" && printf '%s\n' "$want" >>"$ak") || fail "cannot write $ak"
+      echo "added PC key $fp (Tailscale only, box-sync-serve only)"
+    fi
+    echo "box host key (for pc-box-sync-install): $hk" ;;
+  sync-status)
+    # W111 plan piece 7: claude-vm-sync's status files (written whole each run), read as data; exit 1 on a
+    # failing direction or a repo with no status.
+    args $# 0 0
+    . "$SRC/claude-vm-git.sh"
+    read_host_repos
+    STD="$STATE/claude-vm-sync" now="$(date +%s)" rc=0
+    ago() { [[ "${1:-}" =~ ^[0-9]{1,12}$ ]] || { echo "at an unknown time"; return; }; local s=$((now - $1)); if [ "$s" -lt 120 ]; then echo "$s s ago"; elif [ "$s" -lt 7200 ]; then echo "$((s / 60)) min ago"; else echo "$((s / 3600)) h ago"; fi; }
+    l="$(head -c 100 "$STD/.last-run" 2>/dev/null)" || l=""
+    if [[ "$l" =~ ^last-run\ ([0-9]{1,12})\ ([0-9]{1,9})$ ]]; then echo "last run: $(ago "${BASH_REMATCH[1]}"), took ${BASH_REMATCH[2]} s"
+    else echo "last run: none recorded (systemctl status claude-vm-sync.timer)"; rc=1; fi
+    for r in "${ALLREPOS[@]}"; do
+      f="$STD/$r"
+      [ -r "$f" ] || { echo "$r: no status yet"; rc=1; continue; }
+      echo "$r:"
+      unset LO
+      declare -A LO=()
+      while read -r k a b _; do [ "$k" != last-ok ] || LO[$a]="$b"; done < <(tr -c '\n\40-\176' '?' <"$f")
+      while IFS= read -r x; do
+        if [[ "$x" =~ ^dir\ ([a-z-]+)\ ok\ ([0-9]+)$ ]]; then echo "  ${BASH_REMATCH[1]}: ok, $(ago "${BASH_REMATCH[2]}")"
+        elif [[ "$x" =~ ^dir\ ([a-z-]+)\ fail\ ([0-9]+)\ [0-9]+\ (.*)$ ]]; then
+          d="${BASH_REMATCH[1]}" lo=never
+          [ -z "${LO[$d]:-}" ] || lo="$(ago "${LO[$d]}")"
+          echo "  $d: FAILING since $(ago "${BASH_REMATCH[2]}"): ${BASH_REMATCH[3]} (last ok: $lo)"
+          rc=1
+        elif [[ "$x" =~ ^dir\ ([a-z-]+)\ skip\ [0-9]+\ (.*)$ ]]; then echo "  ${BASH_REMATCH[1]}: skipped: ${BASH_REMATCH[2]}"
+        elif [[ "$x" =~ ^held\ (vm/[^ ]+)\ ([0-9a-f]{40})\ (each|tip)\ (.*)$ ]]; then
+          if [ "${BASH_REMATCH[3]}" = each ]; then w="a commit changes a trust path: review it on the PC"; else w="its tip differs from main on a trust path: rebase it on main"; fi
+          echo "  held: ${BASH_REMATCH[1]} at ${BASH_REMATCH[2]:0:12}, $w (${BASH_REMATCH[4]})"
+        elif [[ "$x" =~ ^diverged\ (.+)$ ]]; then echo "  diverged: pc/${BASH_REMATCH[1]} and vm/${BASH_REMATCH[1]} both moved on (continue on one)"
+        elif [[ "$x" =~ ^main-wait\ (.+)$ ]]; then echo "  main waits in the VM: ${BASH_REMATCH[1]}"
+        elif [[ "$x" =~ ^other-branches\ ([0-9]+)$ ]]; then echo "  ${BASH_REMATCH[1]} other branch(es) in the VM, not synced (only vm/<name>)"
+        elif [[ "$x" =~ ^pc-contact\ ([0-9]+)$ ]]; then echo "  PC contact: $(ago "${BASH_REMATCH[1]}")"
+        elif [[ "$x" != last-ok\ * ]]; then echo "  unreadable status line: $x"; rc=1; fi
+      done < <(tr -c '\n\40-\176' '?' <"$f")
+    done
+    exit "$rc" ;;
+  sync-keys)
+    # W111 plan piece 7: the read-only deploy keys claude-vm-sync reads the private repos with, one per repo
+    # (GitHub takes a deploy key once). Made if missing, never replaced; each printed with the page that adds it.
+    # --check: each repo's main read from GitHub with its key alone, GitHub's host key pinned.
+    args $# 0 1
+    [ $# = 0 ] || [ "$1" = --check ] || usage
+    . "$SRC/claude-vm-git.sh"
+    owner_ctx
+    read_host_repos
+    KH="$(mktemp)" || fail "no temp file"
+    trap 'rm -f "$KH"' EXIT
+    printf 'github.com %s\n' "$GH_HOSTKEY" >"$KH"
+    rc=0 n=0
+    for i in "${!ALLREPOS[@]}"; do
+      [ "${ALLKINDS[$i]}" = private ] || continue
+      r="${ALLREPOS[$i]}" s="${ALLSLUGS[$i]}" k="$H/.ssh/claude-vm-sync-gh-${ALLREPOS[$i]}" n=$((n + 1))
+      if [ $# = 1 ]; then
+        # the first line says why (ssh's own; git's "Could not read from remote repository" comes after it)
+        x=0 o="$(HGT=60 hgit "$(ghssh "$k" "$KH") -o IdentityAgent=none -o BatchMode=yes" ls-remote "git@github.com:$s.git" refs/heads/main 2>&1)" || x=$?
+        if [ "$x" = 0 ] && [[ "$o" =~ ^[0-9a-f]{40}$'\t'refs/heads/main$ ]]; then echo "$r: ok, $k reads $s"
+        else o="$(grep -v '^$' <<<"$o" | head -1 | clean)"; echo "$r: FAIL: $k does not read $s (${o:-git exit $x, no main}): add it on GitHub (claude-vm sync-keys)"; rc=1; fi
+        continue
+      fi
+      [ -e "$k" ] || { (umask 077 && mkdir -p "$H/.ssh") && ssh-keygen -q -t ed25519 -N '' -C "claude-vm-sync $r" -f "$k" </dev/null >/dev/null; } || fail "cannot make $k"
+      p="$(head -1 "$k.pub" 2>/dev/null)" && [[ "$p" =~ $EDRE ]] || fail "$k.pub is missing or not an ed25519 key: move $k away and run this again"
+      echo "$r: on https://github.com/$s/settings/keys/new add, titled claude-vm-sync, with Allow write access off:"
+      echo "  $p"
+    done
+    [ "$n" -gt 0 ] || echo "no private repo in $HREPOS: no deploy key needed"
+    exit "$rc" ;;
+  verify-serve)
+    # Verify's sync step as the owner (W111 plan piece 8; not in the usage): box-sync-serve run as sshd runs the
+    # PC key's forced command (SSH_ORIGINAL_COMMAND from the client's last argument), for <repo>. push: the
+    # sync's -ok test branch served and -trust only held, pc/verify-<hex> taken, main and a shell refused; the
+    # pushed commit printed. clean: pc/verify-<hex> deleted. gone: no verify-<hex> ref in either view.
+    args $# 3 3
+    [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER (sudo claude-vm verify runs this)"
+    repo_arg "$1"
+    [[ "$2" =~ ^[0-9a-f]{8}$ ]] && [[ "$3" =~ ^(push|clean|gone)$ ]] || usage
+    . "$SRC/claude-vm-git.sh"
+    owner_ctx
+    read_host_repos
+    slug_of "$1" >/dev/null || fail "no repo '$1' in $HREPOS"
+    SV="$R/usr/local/sbin/box-sync-serve" B="verify-$2" P="pc/verify-$2" TB=$'\t'
+    [[ "$SV" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "$SV is not a plain path"
+    WR="sh -c 'for a; do c=\"\$a\"; done; exec env -i PATH=\"\$PATH\" HOME=\"\$HOME\" ${R:+BOX_ROOT=$R }SSH_ORIGINAL_COMMAND=\"\$c\" $SV' x"
+    T="$(mktemp -d)" || fail "no temp folder"
+    trap 'rm -rf "$T"' EXIT
+    g() { hgit "$WR" -C "$T/r" -c user.name=claude-vm-verify -c user.email=verify@box.invalid "$@" 2>"$T/e"; }
+    why() { grep -v '^$' "$T/e" | tail -1 | clean; }
+    hgit "" init -q --bare --template= "$T/r" || fail "cannot make a repo in $T"
+    o="$(g ls-remote "box:$1")" || fail "box-sync-serve does not list $1: $(why)"
+    if [ "$3" = clean ]; then
+      ! grep -qx "[0-9a-f]\{40\}${TB}refs/heads/$P" <<<"$o" || g push -q "box:$1" ":refs/heads/$P" || fail "cannot delete $P in $1: $(why)"
+      echo "claude-vm: OK: $P removed"; exit 0
+    fi
+    h="$(g ls-remote "box:held/$1")" || fail "box-sync-serve does not list held/$1: $(why)"
+    if [ "$3" = gone ]; then
+      x="$(cut -f2 <<<"$o"$'\n'"$h" | grep -F "$B" | paste -sd' ')" || true
+      [ -z "$x" ] || fail "left in the box's mirrors: $x"
+      echo "claude-vm: OK: no $B ref in $1 or held/$1"; exit 0
+    fi
+    cut -f2 <<<"$o" | grep -qx "refs/heads/vm/$B-ok" || fail "vm/$B-ok is not in $1's mirror (the sync did not pass it)"
+    ! cut -f2 <<<"$o" | grep -qF "$B-trust" || fail "vm/$B-trust is in $1's mirror (the sync passed a .claude change)"
+    cut -f2 <<<"$h" | grep -qx "refs/held/$B-trust" || fail "vm/$B-trust is not held (held/$1)"
+    ! cut -f2 <<<"$h" | grep -qE '^refs/(vm|heads)/' || fail "held/$1 shows refs other than refs/held/"
+    m="$(sed -nE 's#^([0-9a-f]{40})\trefs/heads/main$#\1#p' <<<"$o")"
+    [ -n "$m" ] || fail "$1's mirror has no main"
+    g fetch -q "box:$1" +refs/heads/main:refs/m || fail "cannot fetch main from box-sync-serve: $(why)"
+    c="$(g commit-tree "$m^{tree}" -p "$m" -m "claude-vm verify $2" </dev/null)" || fail "cannot make the test commit: $(why)"
+    g push -q "box:$1" "$c:refs/heads/$P" || fail "box-sync-serve refused $P: $(why)"
+    ! g push -q "box:$1" "$c:refs/heads/main" || fail "box-sync-serve took a push to main"
+    grep -q 'box-sync-pre-receive: refused' "$T/e" || fail "the push to main failed, but not by the hook: $(why)"
+    o="$(g ls-remote "box:$1")" || fail "box-sync-serve does not list $1: $(why)"
+    grep -qx "$m${TB}refs/heads/main" <<<"$o" && grep -qx "$c${TB}refs/heads/$P" <<<"$o" || fail "main or $P is not where it should be after the pushes"
+    x="$(env -i "PATH=$PATH" "HOME=$H" ${R:+"BOX_ROOT=$R"} SSH_ORIGINAL_COMMAND=sh "$SV" </dev/null 2>&1)" && fail "box-sync-serve ran sh"
+    [[ "$x" == "box-sync-serve: refused: only "* ]] || fail "box-sync-serve failed sh, but not by refusing it: $(clean <<<"$x" | tail -1)"
+    echo "claude-vm: OK: $P pushed at $c" ;;
   signin) args $# 0 0; mode login; vmt "$AST claude auth login" ;;
   signout) args $# 0 0; mode login; vm "$AS claude auth logout" ;;
   rc-first)
@@ -261,8 +407,11 @@ case "$cmd" in
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
     down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
-    MADE="" STARTED=0 GSTOP=0 GMOVE=0
+    MADE="" SMADE="" SERVED="" STARTED=0 GSTOP=0 GMOVE=0
     vclean() {
+      # W111: the sync's test branches (the sync's next run removes its copies)
+      [ -z "$SMADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops sync-clean $SMADE" >/dev/null 2>&1 || echo "verify: the test branches vm/verify-${SMADE#* }-* may be left in the VM"
+      [ -z "$SERVED" ] || asowner "$SRC/claude-vm.sh" verify-serve $SERVED clean >/dev/null 2>&1 || echo "verify: pc/verify-${SERVED#* } may be left in the box's mirror"
       [ -z "$MADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops push-clean $MADE" >/dev/null 2>&1 || echo "verify: the test branches verify-${MADE#* } may be left in the VM"
       [ "$STARTED" = 0 ] || vm "$(uoff $ALLUNITS)" >/dev/null 2>&1 || echo "verify: the session units may be left running: sudo claude-vm verify again"
       # Fix 1b item 9: a verify stopped between a wall's delete and its reload (Ctrl-C, a lost ssh) leaves no
@@ -382,6 +531,78 @@ case "$cmd" in
       o="$(asowner "$SRC/claude-vm-bundle.sh" 2>&1)" || true
       [[ "$(tail -1 <<<"$o")" == "claude-vm-bundle: OK:"* ]] && x=0 || x=1
       check "bundle: every repo bundled and checked" "$x" "$(tail -1 <<<"$o")"
+    fi
+    # Step 5b (W111 plan piece 8): the branch sync, on the first repo. Its timer enabled, in selfhost-apps.target
+    # (box-stop waits for it), its last run under 5 min ago; the PC key's line exact (the test below bypasses
+    # sshd); a run passes vm/verify-<hex>-ok to the mirror and holds -trust; box-sync-serve, as sshd runs it for
+    # the PC, takes pc/verify-<hex> and refuses main and a shell; the next run puts it in the VM; all removed,
+    # and a last run removes every copy.
+    if [ "${#FAILED[@]}" = 0 ]; then
+      SU=claude-vm-sync.service SLR="$STATE/claude-vm-sync/.last-run" SWHY=""
+      # swait: a run going (the timer's) ends first, at most 11 min; srun: one run started after the call
+      swait() {
+        local s
+        for ((s = 0; s < 132; s++)); do case "$(systemctl show -p ActiveState --value $SU 2>/dev/null)" in activating | deactivating) sleep 5 ;; *) return 0 ;; esac; done
+        SWHY="a run of $SU has gone on for over 11 min"; return 1
+      }
+      srun() {
+        local i a b
+        for i in 1 2; do
+          swait || return 1
+          a="$(cat "$SLR" 2>/dev/null)" || a=""
+          timeout 700 systemctl start $SU || { SWHY="systemctl start $SU failed (journalctl -u $SU)"; return 1; }
+          b="$(cat "$SLR" 2>/dev/null)" || b=""
+          [ -z "$b" ] || [ "$b" = "$a" ] || return 0
+        done
+        SWHY="no run of the sync finished (claude-vm-sync run by hand at the same time?)"; return 1
+      }
+      sv() { asowner "$SRC/claude-vm.sh" verify-serve "$pr" "$n8" "$1" 2>&1 | tail -1; }
+      sfail() { local s; s="$(grep -E '^dir [a-z-]+ fail ' "$STATE/claude-vm-sync/$pr" 2>/dev/null | cut -d' ' -f2,6- | paste -sd';' -)" || s=""; check "sync: $1" 1 "$2${s:+ (failing: $s)}"; return 1; }
+      ops() { vm "sudo /usr/local/sbin/vm-verify-ops $1 $pr $n8" 2>&1 | tail -1; }
+      w="$(systemctl show -p Wants --value selfhost-apps.target 2>/dev/null)" || w=""
+      [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] && [[ " $w " == *" claude-vm-sync.timer "* ]] && x=0 || x=1
+      check "sync: the timer enabled and in selfhost-apps.target" "$x" "(run sudo claude-vm-install)"
+      swait && l="$(head -c 100 "$SLR" 2>/dev/null)" || l=""
+      x="" m="no run recorded in $SLR"
+      [[ ! "$l" =~ ^last-run\ ([0-9]{1,12})\ [0-9]+$ ]] || { x=$(($(date +%s) - BASH_REMATCH[1])); m="it ended $x s ago"; }
+      if [ -n "$x" ] && [ "$x" -ge -60 ] && [ "$x" -le 300 ]; then check "sync: its last run under 5 min ago" 0
+      else check "sync: its last run under 5 min ago" 1 "${SWHY:-$m} (systemctl status claude-vm-sync.timer; run sudo claude-vm-install)"; fi
+      ak="$H/.ssh/authorized_keys" pl="$(grep -E '(^| )pc-sync$|box-sync-serve' "$ak" 2>/dev/null)" || pl=""
+      if [ -z "$pl" ]; then echo "verify: sync: no PC key yet (claude-vm add-pc-key), not counted"
+      else
+        x=0; while IFS= read -r l; do pcline "$l" || x=1; done <<<"$pl"; [ "$(wc -l <<<"$pl")" = 1 ] || x=1
+        check "sync: the PC key's line is the forced command" "$x" "in $ak: remove the lines ending pc-sync, then claude-vm add-pc-key"
+      fi
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      # each part needs the one before it; any failure ends the step (vclean removes what is left)
+      sync_test() {
+        local o p
+        srun || sfail "a run before the test" "$SWHY" || return
+        SMADE="$pr $n8"
+        o="$(ops sync-make)"
+        [[ "$o" == "vm-verify-ops: OK: 2 branches"* ]] || sfail "test branches made in the VM" "$o" || return
+        check "sync: test branches made in the VM" 0
+        srun || sfail "a run with the test branches" "$SWHY" || return
+        SERVED="$pr $n8"
+        o="$(sv push)" p="${o#"claude-vm: OK: pc/verify-$n8 pushed at "}"
+        [[ "$p" =~ ^[0-9a-f]{40}$ ]] || sfail "box-sync-serve" "$o" || return
+        check "sync: -ok passed and -trust held; box-sync-serve took the PC's test branch, refused main and a shell" 0
+        srun || sfail "a run with the PC's test branch" "$SWHY" || return
+        o="$(ops sync-clean)"
+        [[ "$o" == "vm-verify-ops: OK:"* ]] && SMADE=""
+        [ "$o" = "vm-verify-ops: OK: 2 verify branches removed from $pr; box/pc/verify-$n8 at $p" ] || sfail "the PC's test branch into the VM" "$o" || return
+        check "sync: the PC's test branch reached the VM" 0
+        o="$(sv clean)"
+        [ "$o" = "claude-vm: OK: pc/verify-$n8 removed" ] && SERVED="" || sfail "test branches removed" "$o" || return
+        srun || sfail "a last run" "$SWHY" || return
+        o="$(ops sync-clean)"
+        [ "$o" = "vm-verify-ops: OK: 0 verify branches removed from $pr; box/pc/verify-$n8 at none" ] || sfail "test branches removed" "$o" || return
+        o="$(sv gone)"
+        [ "$o" = "claude-vm: OK: no verify-$n8 ref in $pr or held/$pr" ] || sfail "test branches removed" "$o" || return
+        check "sync: test branches removed from the VM and the box's mirrors" 0
+      }
+      sync_test || true
     fi
     # Step 6: the mode's units from the setup's files with each folder trusted; started and steady; then a
     # guest reboot (the VM's own `systemctl reboot`), after which they run again from the same files with

@@ -17,7 +17,7 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock readlink dirname grep cp awk stat head tail sort tr paste ls ' +
-  'timeout gzip wc mktemp touch basename').split(' ');
+  'timeout gzip wc mktemp touch basename python3').split(' ');
 const ST = 'var/lib/selfhost-box', RN = 'run/selfhost-box';
 const DAY = 86400;
 
@@ -64,6 +64,7 @@ case "$1" in
   *) exit 1 ;;
 esac`,
   dig: 'echo "dig $*" >>"$FAKE/log"; cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
+  tailscale: '[ "$*" = "status --json" ] && cat "$FAKE/ts"',
   'claude-vm-wall': `echo "claude-vm-wall $*" >>"$FAKE/log"
 case "$1" in
   verify) [ ! -f "$FAKE/wall-bad" ] || { echo "claude-vm-wall: FAIL: the table differs from its hash"; exit 1; } ;;
@@ -1174,4 +1175,168 @@ test('G52: with GUARD_HC_URL the hourly run pings the trips\' check while the gu
   tick(3600);
   check();
   assert.equal(gp(), 2);
+});
+
+// --- W111 plan piece 6: the branch sync's alerts ---
+const SY = `${ST}/claude-vm-sync`;
+const sstat = (repo, lines) => w(r(`${SY}/${repo}`), `${lines.join('\n')}\n`);
+const sends = () => sent().split('\n').filter(Boolean);
+const H40 = (c) => c.repeat(40);
+
+test('W111 claude-vm-check: a sync direction failing over an hour alerts once a day naming its repos; 59 min, a bad line or no folder does not', () => {
+  check();
+  assert.equal(sent(), ''); // no status folder (sync not installed): nothing
+  const t = now();
+  sstat('saku', [`dir gh fail ${t - 59 * 60} ${t} ssh: connect \x1b[31mtimed out`, `dir vm-main ok ${t}`, `last-ok gh ${t - 4000}`, `dir vm-in fail x ${t} junk`, `dir vm-out fail ${t + 99999} ${t} from the future`]);
+  sstat('kanri', [`dir gh fail ${t - 59 * 60 + 90} ${t} other`, `dir sideways fail ${t - 9999} ${t} not a direction`]);
+  w(r(`${SY}/bad name`), `dir gh fail ${t - 9999} ${t} skipped\n`);
+  check();
+  assert.equal(sent(), '');
+  tick(120);
+  check();
+  assert.deepEqual(sends(), ["claude-vm-check: the sync's gh direction has failed for over an hour in saku (ssh: connect ?[31mtimed out): claude-vm sync-status"]);
+  tick(60);
+  check(); // both over an hour now, told today
+  assert.equal(sends().length, 1);
+  tick(DAY);
+  check();
+  assert.equal(sends()[1], "claude-vm-check: the sync's gh direction has failed for over an hour in kanri saku (other): claude-vm sync-status");
+});
+
+test('W111 claude-vm-check: held for a trust path, one alert a day per branch, 3 a repo then one naming the rest; held for the tip, one per main; verify\'s own skipped under its mark', () => {
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  const t = now(), pub = r('home/owner/.local/share/claude-vm/sync/pub/saku.git');
+  const each = ['a', 'b', 'c', 'd', 'e'].map((x, i) => `held vm/${x} ${H40(String(i))} each .claude/settings.json changed`);
+  sstat('saku', [`dir gh ok ${t}`, ...each, `held vm/t1 ${H40('a')} tip CLAUDE.md differs from main`, `held vm/t2 ${H40('b')} tip CLAUDE.md differs`, `held vm/x ${H40('c')} odd kind`, 'held vm/../x zz each bad']);
+  w(join(pub, 'refs/heads/main'), `${H40('f')}\n`);
+  check();
+  const each3 = sends().filter((l) => /holds vm\//.test(l));
+  assert.deepEqual(each3, ['a', 'b', 'c'].map((x) => `claude-vm-check: the sync holds vm/${x} in saku (it changes a trust path: .claude/settings.json changed): review it at the PC (claude-vm sync-status)`));
+  assert.ok(sends().includes('claude-vm-check: the sync holds 2 more branch(es) in saku for a trust path (3 alerted today): claude-vm sync-status'), sent());
+  assert.ok(sends().includes('claude-vm-check: 2 branch(es) in saku wait for a rebase on main (ffffffffffff): claude-vm sync-status'), sent());
+  assert.equal(sends().length, 5);
+  // standing holds, told: no new alert, and the hourly ping goes (they do not hold it)
+  tick(3600);
+  const a = check();
+  assert.equal(sends().length, 5, a.out);
+  assert.ok(log().some((l) => /OK: nothing to alert in the hourly run https:\/\/hc\.example\/ping\/vm$/.test(l)), a.out);
+  // main moves: the tip holds alert again; the next day the each holds again (one per branch)
+  w(join(pub, 'refs/heads/main'), `${H40('e')}\n`);
+  tick(60);
+  check();
+  assert.equal(sends()[5], 'claude-vm-check: 2 branch(es) in saku wait for a rebase on main (eeeeeeeeeeee): claude-vm sync-status');
+  tick(DAY);
+  check();
+  assert.equal(sends().filter((l) => /holds vm\/a /.test(l)).length, 2);
+  assert.equal(sends().filter((l) => /rebase/.test(l)).length, 2); // same main: not again
+  // main packed (no loose ref) is read too; unknown main: once a day
+  fs.rmSync(join(pub, 'refs/heads/main'));
+  w(join(pub, 'packed-refs'), `# pack-refs with: peeled fully-peeled sorted\n${H40('e')} refs/heads/main\n`);
+  tick(60);
+  check();
+  assert.equal(sends().filter((l) => /rebase/.test(l)).length, 2);
+  fs.rmSync(join(pub, 'packed-refs'));
+  tick(60);
+  check();
+  tick(60);
+  check();
+  assert.equal(sends().filter((l) => /rebase on main \(main unknown\)/.test(l)).length, 1);
+  // the holds gone, then back on the same main: a new episode alerts
+  sstat('saku', [`dir gh ok ${now()}`]);
+  w(join(pub, 'refs/heads/main'), `${H40('e')}\n`);
+  tick(60);
+  check();
+  sstat('saku', [`held vm/t3 ${H40('a')} tip differs`]);
+  tick(60);
+  check();
+  assert.equal(sends().at(-1), 'claude-vm-check: 1 branch(es) in saku wait for a rebase on main (eeeeeeeeeeee): claude-vm sync-status');
+  // verify's branches: skipped under its mark (under 30 min), alerted once it is stale
+  fresh();
+  sstat('kanri', [`held vm/verify-0123abcd-trust ${H40('1')} each .claude/verify-0123abcd.md`, `held vm/verify-0123abcd-x ${H40('2')} tip differs`]);
+  w(r(`${RN}/claude-vm-check.verify`));
+  fs.utimesSync(r(`${RN}/claude-vm-check.verify`), now() - 60, now() - 60);
+  check();
+  assert.equal(sent(), '');
+  fs.utimesSync(r(`${RN}/claude-vm-check.verify`), now() - 1800, now() - 1800);
+  tick(60);
+  check();
+  assert.match(sent(), /the sync holds vm\/verify-0123abcd-trust in kanri/);
+  assert.match(sent(), /1 branch\(es\) in kanri wait for a rebase on main \(main unknown\)/);
+});
+
+test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; the PC online an hour with no contact, once a day', () => {
+  fs.mkdirSync(r(SY), { recursive: true });
+  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  check(); // its first look: the wait starts
+  assert.equal(sent(), '');
+  tick(3600);
+  check();
+  assert.match(sent(), /claude-vm-sync has not finished a run \(over 10 min waited\)/);
+  fresh();
+  fs.mkdirSync(r(SY), { recursive: true });
+  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  w(r(`${SY}/.last-run`), `last-run ${now() - 30} 12\n`);
+  check();
+  assert.equal(sent(), '');
+  tick(3600);
+  w(r(`${SY}/.last-run`), `last-run ${now() - 601} 12\n`);
+  check();
+  assert.match(sent(), /claude-vm-sync last finished a run 10 min ago \(over 10 min\)/);
+  // a garbled file reads as no run
+  fresh();
+  fs.mkdirSync(r(SY), { recursive: true });
+  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  w(r(`${ST}/claude-vm-check.sync-first`), `${now() - 3600}\n`);
+  w(r(`${SY}/.last-run`), `last-run ${now()} x\n`);
+  check();
+  assert.match(sent(), /claude-vm-sync has not finished a run/);
+  // the PC
+  fresh();
+  fs.mkdirSync(r(SY), { recursive: true });
+  const ts = (online, name = 'my-pc', backend = 'Running') => w(f('ts'), JSON.stringify({ BackendState: backend, Self: { DNSName: 'box.tail1.ts.net.' }, Peer: { k1: { DNSName: `${name}.tail1.ts.net.`, Online: online }, k2: { DNSName: 'phone.tail1.ts.net.', Online: true } } }));
+  conf('PC_TS_NAME', 'my-pc');
+  ts(true);
+  check();
+  assert.equal(sent(), '');
+  tick(3600);
+  check();
+  assert.deepEqual(sends(), ['claude-vm-check: my-pc has been online for over an hour with no sync contact (last never): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)']);
+  tick(3600);
+  check();
+  assert.equal(sends().length, 1); // once a day
+  // contact under an hour ago: quiet the next day
+  tick(DAY);
+  w(r(`${SY}/.pc-saku`), `${now() - 3599}\n`);
+  check();
+  assert.equal(sends().length, 1);
+  // offline in between: the hour starts again
+  fresh();
+  fs.mkdirSync(r(SY), { recursive: true });
+  conf('PC_TS_NAME', 'my-pc');
+  w(r(`${SY}/.pc-saku`), `${now() - 9 * 3600}\n`);
+  ts(true);
+  check();
+  ts(false);
+  tick(3600);
+  check();
+  ts(true);
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  tick(3600);
+  check();
+  assert.match(sent(), /my-pc has been online for over an hour with no sync contact \(last \d+ min ago\)/);
+  // Tailscale down or unreadable: nothing said (boot-check's); a name not in the tailnet or not a name: alerted
+  for (const [setup, want] of [[() => ts(true, 'my-pc', 'Stopped'), null], [() => w(f('ts'), 'not json'), null], [() => fs.rmSync(f('ts'), { force: true }), null],
+    [() => ts(true, 'other-pc'), /PC_TS_NAME=my-pc is not a machine of the tailnet/], [() => { ts(true); conf('PC_TS_NAME', 'My_PC;x'); }, /PC_TS_NAME in \S+ is not a Tailscale machine name/]]) {
+    fresh();
+    conf('PC_TS_NAME', 'my-pc');
+    fs.mkdirSync(r(SY), { recursive: true });
+    setup();
+    check();
+    tick(3600);
+    const a = check();
+    if (want) assert.match(sent(), want); else assert.equal(sent(), '', a.out);
+    assert.doesNotMatch(a.out, /unexpected error/);
+  }
 });
