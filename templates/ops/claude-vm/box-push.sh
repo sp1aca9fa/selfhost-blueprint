@@ -162,55 +162,16 @@ if [ "$HAS_TG" = 1 ]; then
 fi
 
 # 6. Trust paths, with no override: every new commit (a merge counts a path only where it differs from all
-# its parents), and the whole change from where the branch leaves GitHub's base.
-trust_why() {
-  local p="${1,,}" seg s base
-  case "$p" in .github | .github/* | claude/* | tools/* | templates/ops/* | ops/* | docs/agents.md) echo "a trust path"; return ;; esac
-  IFS=/ read -ra seg <<<"$p"
-  for s in "${seg[@]}"; do
-    case "$s" in .claude | .github | hooks | .husky | .githooks | .vscode | .idea | .devcontainer | .git) echo "a trust folder ($s)"; return ;; esac
-  done
-  base="${p##*/}"
-  case "$base" in
-    .gitmodules | .gitattributes | .lfsconfig | .mcp.json | claude.md | claude.local.md | agents.md | codeowners | .npmrc | .pnpmfile.cjs | \
-      .yarnrc | .yarnrc.yml | .envrc | mise.toml | .mise.toml | .pre-commit-config.yaml | lefthook.yml | lefthook.yaml | .lefthook.yml | \
-      .lefthook.yaml | lefthook-local.yml | *settings*.json | *.code-workspace) echo "a trust file"; return ;;
-    # A dependency change runs install scripts as the owner at the box's next self-update (main session's
-    # call after C4): it lands from the PC.
-    package.json | pnpm-lock.yaml | package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-workspace.yaml | .nvmrc | .node-version)
-      echo "a dependency file"; return ;;
-  esac
-}
-# changes <diff-tree args>: each changed path as "<path><TAB><why, or ->": a trust path, a submodule
-# (gitlink), a symbolic link, or a name with a control character (shown with ? in its place).
-changes() {
-  local meta path om nm why
-  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
-    om="${meta:1:6}" nm="${meta:8:6}" why=""
-    case "$om$nm" in *160000*) why="a submodule (gitlink)" ;; *120000*) why="a symbolic link" ;; esac
-    if [[ "$path" == *[[:cntrl:]]* ]]; then why="a name with a control character" path="$(printf '%s' "$path" | clean | tr '\n\t' '??')"; fi
-    [ -n "$why" ] || why="$(trust_why "$path")"
-    printf '%s\t%s\n' "$path" "${why:--}"
-  done < <(mg diff-tree -r --raw -z --no-renames --no-commit-id --root "$@")
-}
-flagged() { awk -F '\t' -v c="$1" '$2 != "-" { print c ": " $1 ": " $2 }'; }
+# its parents), and the whole change from where the branch leaves GitHub's base. The list and the rules are
+# claude-vm-git.sh's (list push); a git error there stops the push, never reads as "no trust path".
 : >"$T/bad"
-mapfile -t NEW < <(mg rev-list --topo-order --reverse refs/vm/incoming --not "${EXCL[@]}")
-for c in "${NEW[@]}"; do
-  read -ra par <<<"$(mg rev-list --parents -n 1 "$c")"
-  par=("${par[@]:1}")
-  if [ "${#par[@]}" -le 1 ]; then
-    changes "$c" | flagged "${c:0:12}" >>"$T/bad"
-  else
-    # A path the merge takes unchanged from one parent was checked in that parent's own commits.
-    for p in "${par[@]}"; do changes "$p" "$c" | sort -u; done |
-      awk -F '\t' -v n="${#par[@]}" -v c="${c:0:12}" '{ if (!($1 in k)) o[++m] = $1; k[$1]++; if ($2 != "-") w[$1] = $2 }
-        END { for (i = 1; i <= m; i++) { p = o[i]; if (k[p] >= n && (p in w)) print c ": " p ": " w[p] } }' >>"$T/bad"
-  fi
-done
+gate_commits push "$REPO" refs/vm/incoming "${EXCL[@]}" >>"$T/bad" || fail "cannot check the commits of $BR (git failed above): nothing pushed"
 FORK="$BASE"
 [ "$HAS_TG" = 1 ] || FORK="$(mg merge-base "$BASE" refs/vm/incoming)" || FORK=""
-[ -z "$FORK" ] || changes "$FORK" refs/vm/incoming | flagged "whole branch" >>"$T/bad"
+if [ -n "$FORK" ]; then
+  w="$(changes push "$REPO" "$FORK" refs/vm/incoming)" || fail "cannot check the whole of $BR (git failed above): nothing pushed"
+  printf '%s\n' "$w" | flagged "whole branch" >>"$T/bad"
+fi
 if [ -s "$T/bad" ]; then
   echo "$NAME: $BR changes paths that only the PC may change (no override; merge these at the PC):"
   sort -u "$T/bad" | head -50 | clean
@@ -218,7 +179,7 @@ if [ -s "$T/bad" ]; then
 fi
 
 # 7. Show, ask, push. Text from the VM is shown with control characters replaced.
-n="${#NEW[@]}"
+n="$(mg rev-list --count refs/vm/incoming --not "${EXCL[@]}")" || fail "cannot count the commits of $BR"
 echo "$NAME: $n commit(s) from the VM's $BR to $SLUG $TG$([ "$HAS_TG" = 1 ] || echo " (a new branch)"):"
 mg log --stat --no-color --no-textconv --no-ext-diff --no-show-signature --format='%n%H%nAuthor: %an <%ae>%nDate:   %ad%n%n%w(0,4,4)%B' \
   refs/vm/incoming --not "${EXCL[@]}" | clean

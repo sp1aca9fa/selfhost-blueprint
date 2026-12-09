@@ -155,35 +155,28 @@ case "$cmd" in
     args $# 0 0
     vmt "sudo /usr/local/sbin/vm-setup-repos" ;;
   sync)
-    # GitHub main into the main checkout, outside the sandbox with the deploy keys (plan section 7).
+    # GitHub main into the VM's main (plan section 7; W111 plan piece 2): guest/vm-sync-ops.sh main, as root in
+    # the VM, git there as claude with gc and maintenance off (main and origin/main stay the loose refs the
+    # sandbox denies, fix 1a item 12). Exit 3: main adds a settings file the VM holds as an untracked {}
+    # stand-in (fix 1b item 28); 4: vm-settings-gate refused main's project settings (A84); 6: main waits.
     args $# 1 1
     repo_arg "$1"
-    # Then both refs the sandbox denies must still be loose files, or the denies hold nothing.
-    # A settings file main now adds that the VM holds as an untracked {} stand-in (guest-common.sh
-    # ensure_tree) stops the sync before the merge, exit 3, each named on a "standin <path>" line (fix 1b item 28).
-    d="/home/claude/code/$1"
     rc=0
-    out="$(vm "$AS $GIT -C $d fetch --quiet origin && s=0 && \
-      for p in \$($AS $GIT -C $d diff --name-only --diff-filter=A HEAD origin/main -- .claude/settings.json .claude/settings.local.json .mcp.json); do \
-        if $AS /usr/bin/test -e $d/\$p -o -L $d/\$p; then echo standin \$p; s=3; fi; done && \
-      { [ \$s != 0 ] || for p in \$($AS $GIT -C $d diff --no-renames --name-only --diff-filter=d HEAD origin/main -- .claude/settings.json .claude/settings.local.json); do \
-        $AS $GIT -C $d show origin/main:\$p | /usr/local/sbin/vm-settings-gate \$p || s=4; done; } && { [ \$s = 0 ] || exit \$s; } && \
-      $AS $GIT -C $d merge --ff-only --quiet origin/main && \
-      $AS /usr/bin/test -f $d/.git/refs/heads/main -a ! -L $d/.git/refs/heads/main && \
-      $AS /usr/bin/test -f $d/.git/refs/remotes/origin/main -a ! -L $d/.git/refs/remotes/origin/main && \
-      $AS $GIT -C $d rev-parse --short HEAD")" || rc=$?
+    out="$(vm "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh main $1" 2>&1)" || rc=$?
     out="$(clean <<<"$out")"
     if [ "$rc" = 3 ]; then
-      p="$(sed -n 's/^standin //p' <<<"$out" | paste -sd' ' -)"
-      fail "sync $1: main adds ${p:-a settings file}, which the VM holds as an untracked {} stand-in: nothing merged. Read the new file on GitHub first (it becomes the sessions' project settings), then remove the stand-in in the VM (ssh -i ~/.ssh/claude-vm vmadmin@$VM_IP 'sudo rm $d/<path>'), run claude-vm sync $1 again, then claude-vm setup-repos"
+      p="$(sed -nE 's/^standin ([^ ]+) .*/\1/p' <<<"$out" | paste -sd' ' -)" q="$(sed -nE 's/^standin [^ ]+ (.+)$/\1/p' <<<"$out" | paste -sd' ' -)"
+      fail "sync $1: main adds ${p:-a settings file}, which the VM holds as an untracked {} stand-in: nothing merged. Read the new file on GitHub first (it becomes the sessions' project settings), then remove the stand-in in the VM (ssh -i ~/.ssh/claude-vm vmadmin@$VM_IP 'sudo rm ${q:-<path>}'), run claude-vm sync $1 again, then claude-vm setup-repos"
     fi
     if [ "$rc" = 4 ]; then
       p="$(sed -n 's/^unsafe //p' <<<"$out" | paste -sd',' -)"
       fail "sync $1: main's project settings set what Remote Control's sessions would run outside the sandbox (${p:-unreadable}): nothing merged. Remove those keys from main (a session on the PC can), then run claude-vm sync $1 again (A84; only permissions, sandbox and hooks may be set there)"
     fi
-    [ "$rc" = 0 ] && [ -n "$out" ] ||
-      fail "sync $1: the fetch, the fast-forward or the check that refs/heads/main and refs/remotes/origin/main are still loose files failed (run claude-vm setup-repos to put them back)"
-    echo "synced $1 to $out" ;;
+    [ "$rc" != 6 ] || fail "sync $1: $(grep -m1 '^main waits: ' <<<"$out" || echo 'main waits'): nothing moved"
+    s="$(sed -nE "s/^main $1 ([0-9a-f]{40}) (moved|current|fetched)\$/\1 \2/p" <<<"$out" | tail -1)"
+    [ "$rc" = 0 ] && [ -n "$s" ] || fail "sync $1: $(tail -1 <<<"${out:-no answer from the VM}")"
+    if [ "${s#* }" = fetched ]; then echo "fetched $1: origin/main at ${s:0:7} (a submodule: its parent's checkout moves it)"
+    else echo "synced $1 to ${s:0:7}"; fi ;;
   add-phone-key)
     args $# 0 0
     [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"

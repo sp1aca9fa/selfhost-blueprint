@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# vm-sync-ops: the VM's side of the box sync (W111 plan piece 2), as root, run from the host over the vmadmin key
+# as `sudo /usr/local/lib/claude-vm/vm-sync-ops.sh ...` (claude-vm sync; the box's sync timer). Git runs as
+# claude through gitc (timeout, the repo's own git folder as GIT_COMMON_DIR, hooks, fsmonitor, gc off), never as
+# root, on the git folder repos.conf names (a submodule's under its parent's .git/modules), never through a
+# .git pointer file a session can rewrite.
+#   recv <repo> <MB> [none]  a bundle of the box's pc/* branches on stdin (at most <MB> MB, heads only
+#                            refs/heads/pc/<name>) into refs/remotes/box/pc/*, fsck on, pruned to the bundle's
+#                            heads; none: no stdin, every refs/remotes/box/pc/* removed. Exit 5: the bundle
+#                            needs a commit the VM lacks (the box sends the whole branches next).
+#   main <repo> [<sha>]      GitHub's main into main (what claude-vm sync did on its own before W111): origin
+#                            fetched, unless origin/main is <sha> already; main moves only as a fast-forward:
+#                            checked out and clean (tracked files), merge --ff-only; checked out nowhere,
+#                            update-ref with the old value. A submodule (repos.conf's 5th field) is fetched only.
+# Exits: 3 main adds a settings file the VM holds as an untracked {} stand-in ("standin <path> <full path>"
+# lines; fix 1b item 28); 4 vm-settings-gate refuses main's project settings ("unsafe ..." lines; A84); 5 above;
+# 6 "main waits: <why>" (main ahead of or apart from origin/main, local changes, checked out in a linked
+# worktree): nothing moved, not a failure. Ends "main <repo> <sha> moved|current|fetched", "vm-sync-ops: OK:
+# recv ..." or "vm-sync-ops: FAIL: ...".
+set -euo pipefail
+export LC_ALL=C
+NAME=vm-sync-ops
+. "$(dirname "$(readlink -f "$0")")/guest-common.sh"
+usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>]" >&2; exit 2; }
+case "${1:-}" in
+  recv) { [ $# = 3 ] || { [ $# = 4 ] && [ "$4" = none ]; }; } && [[ "$3" =~ ^[1-9][0-9]{0,4}$ ]] || usage ;;
+  main) [ $# = 2 ] || { [ $# = 3 ] && [[ "$3" =~ ^[0-9a-f]{40}$ ]]; } || usage ;;
+  *) usage ;;
+esac
+[[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$2" != *..* ]] || usage
+[ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
+OP="$1" RP="$2"
+# Text a session may have written (ref names, folder names), printable on one line.
+cl() { printf %s "$1" | tr -c '\40-\176' '?'; }
+read_repos
+i=""
+for j in "${!REPO[@]}"; do [ "${REPO[$j]}" != "$RP" ] || i="$j"; done
+[ -n "$i" ] || fail "'$RP' is not in repos.conf"
+d="$(repo_dir "$i")" g="$(repo_dir "$i")/.git"
+[ -z "${MOD[$i]}" ] || g="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
+# Every recorded git folder still the one setup recorded (inode), before any git runs (fix 2 item 3).
+check_gitdirs
+[ -d "$g" ] && [ ! -L "$g" ] || fail "$RP is not cloned in the VM (no git folder ${g#"$R"})"
+# No link where git writes the box's refs: git, as claude, would write through it wherever it points.
+for x in refs refs/remotes refs/remotes/box; do [ ! -L "$g/$x" ] || fail "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; done
+if [ -d "$g/refs/remotes/box" ]; then
+  l="$(find "$g/refs/remotes/box" -type l -print -quit)"
+  [ -z "$l" ] || fail "$(cl "${l#"$R"}") is a link: someone planted it (remove it in the VM)"
+fi
+G=(gitc "$g" -C "$g" --git-dir="$g")
+
+if [ "$OP" = recv ]; then
+  if [ "${4:-}" = none ]; then
+    t="$(mktemp)"
+    "${G[@]}" for-each-ref --format='delete %(refname)' refs/remotes/box/pc/ >"$t" || { rm -f "$t"; fail "cannot list refs/remotes/box/pc in $RP"; }
+    n="$(wc -l <"$t")"
+    "${G[@]}" update-ref --stdin <"$t" || { rm -f "$t"; fail "cannot remove refs/remotes/box/pc/* in $RP"; }
+    rm -f "$t"
+    gt_ok
+    echo "$NAME: OK: recv $RP: none, $n removed"
+    exit 0
+  fi
+  # The bundle: root's file in a folder only root writes (0711: claude reads the file by its name only).
+  TD="$R/var/lib/claude-vm/sync-tmp" MAXB=$(($3 << 20))
+  [ ! -L "$TD" ] || fail "${TD#"$R"} is a link"
+  install -d -m 711 "$TD" && chmod 711 "$TD" || fail "cannot make ${TD#"$R"}"
+  BF="$(mktemp "$TD/recv.XXXXXX")" || fail "cannot write in ${TD#"$R"}"
+  trap 'rm -rf -- "$GTM" "$BF"' EXIT
+  head -c $((MAXB + 1)) >"$BF" || fail "cannot write the bundle in ${TD#"$R"}"
+  [ "$(stat -c %s "$BF")" -le "$MAXB" ] || fail "the bundle is over $3 MB: nothing taken"
+  chmod 644 "$BF"
+  heads="$("${G[@]}" bundle list-heads "$BF")" && [ -n "$heads" ] || fail "not a bundle with branches: nothing taken"
+  # git check-ref-format's rules on that character set, here (a gitc call costs its 1 s live-parent wait)
+  while read -r s ref; do
+    [[ "$s" =~ ^[0-9a-f]{40}$ ]] && [[ "$ref" =~ ^refs/heads/pc/[A-Za-z0-9_][A-Za-z0-9._/-]{0,195}$ ]] &&
+      [[ "$ref/" != *..* && "$ref/" != *//* && "$ref/" != */.* && "$ref/" != *./ && "$ref/" != *.lock/* ]] ||
+      fail "the bundle holds '$(cl "$s $ref")', not only refs/heads/pc/<name>: nothing taken"
+  done <<<"$heads"
+  s=0 o="$("${G[@]}" bundle verify "$BF" 2>&1)" || s=$?
+  if [ "$s" != 0 ]; then
+    [ "$s" = 124 ] || ! grep -q 'lacks these prerequisite commits' <<<"$o" || { echo "$NAME: the bundle needs commits $RP lacks: send the whole branches"; exit 5; }
+    fail "the bundle does not verify in $RP: $(cl "$(tail -1 <<<"$o")")"
+  fi
+  # fsck first: git before 2.46 (Ubuntu 24.04's 2.43) skips it on a fetch from a bundle, whatever the config. The
+  # pack after the header's empty line, index-pack --strict as claude into a folder of its own (the repo's objects
+  # an alternate): the repo gets nothing from it, only the verdict. Then the fetch: all refs or none; a bundle is
+  # a local file to git (protocol file), nothing else allowed.
+  Q="$(mktemp -d "$TD/q.XXXXXX")" && chown claude:claude "$Q" || fail "cannot make a folder in ${TD#"$R"}"
+  trap 'rm -rf -- "$GTM" "$BF" "$Q"' EXIT
+  n="$(grep -a -b -m1 -x '' "$BF" | cut -d: -f1)" && [ -n "$n" ] || fail "not a bundle (no header end): nothing taken"
+  qgit() { local AS=("${AS[@]}" "GIT_OBJECT_DIRECTORY=$Q" "GIT_ALTERNATE_OBJECT_DIRECTORIES=$g/objects"); "${G[@]}" "$@"; }
+  tail -c +$((n + 2)) "$BF" | qgit index-pack --strict --stdin --fix-thin >/dev/null ||
+    fail "the bundle's objects fail git's checks (fsck) in $RP: nothing taken"
+  "${G[@]}" -c transfer.fsckObjects=true -c fetch.fsckObjects=true -c protocol.allow=never -c protocol.file.allow=always \
+    fetch --quiet --atomic --prune --no-tags --no-write-fetch-head --no-recurse-submodules "$BF" '+refs/heads/pc/*:refs/remotes/box/pc/*' ||
+    fail "the fetch from the bundle into $RP failed (fsck?): no ref changed"
+  gt_ok
+  echo "$NAME: OK: recv $RP: $(wc -l <<<"$heads") pc branches"
+  exit 0
+fi
+
+# main
+om() { "${G[@]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}'; }
+o="$(om)" || o=""
+if [ -z "${3:-}" ] || [ "$o" != "$3" ]; then
+  "${G[@]}" fetch --quiet --no-recurse-submodules origin || fail "the fetch of origin into $RP failed"
+  o="$(om)" || fail "$RP has no origin/main after the fetch"
+fi
+if [ -n "${MOD[$i]}" ]; then gt_ok; echo "main $RP $o fetched"; exit 0; fi
+m="$("${G[@]}" rev-parse -q --verify 'refs/heads/main^{commit}')" || fail "$RP has no main branch"
+res=current
+if [ "$m" != "$o" ]; then
+  s=0 && "${G[@]}" merge-base --is-ancestor "$m" "$o" || s=$?
+  [ "$s" != 1 ] || { echo "main waits: ahead (main holds commits origin/main lacks)"; exit 6; }
+  [ "$s" = 0 ] || fail "cannot compare main with origin/main in $RP"
+  # A settings file main adds that the VM holds as an untracked {} stand-in (ensure_tree): exit 3, each named.
+  l="$("${G[@]}" diff --no-ext-diff --no-textconv --name-only --diff-filter=A "$m" "$o" -- .claude/settings.json .claude/settings.local.json .mcp.json)" ||
+    fail "cannot diff main with origin/main in $RP"
+  s=0
+  for p in $l; do if [ -e "$d/$p" ] || [ -L "$d/$p" ]; then echo "standin $p ${d#"$R"}/$p"; s=3; fi; done
+  [ "$s" = 0 ] || exit 3
+  # Main's project settings may set only what the managed settings override (vm-settings-gate.py, A84).
+  l="$("${G[@]}" diff --no-ext-diff --no-textconv --no-renames --name-only --diff-filter=d "$m" "$o" -- .claude/settings.json .claude/settings.local.json)" ||
+    fail "cannot diff main with origin/main in $RP"
+  for p in $l; do "${G[@]}" cat-file blob "$o:$p" | head -c 1048576 | python3 -I "$GLIB/vm-settings-gate.py" "$p" || s=4; done
+  [ "$s" = 0 ] || exit 4
+  # Where main is checked out, read as data: the main checkout's HEAD (sessions cannot write it) or a linked
+  # worktree's (sessions can: one naming main only holds main back).
+  h="$(rdf "$g/HEAD" 4096)" || fail "cannot read ${g#"$R"}/HEAD"
+  for x in "$g"/worktrees/*/HEAD; do
+    [ -e "$x" ] || [ -L "$x" ] || continue
+    y="$(rdf "$x" 4096)" || fail "cannot read $(cl "${x#"$R"}")"
+    [ "$y" != "ref: refs/heads/main" ] || { x="${x%/HEAD}"; echo "main waits: checked out in worktree $(cl "${x##*/}")"; exit 6; }
+  done
+  if [ "$h" = "ref: refs/heads/main" ]; then
+    WT=(gitc "$g" -C "$d" --git-dir="$g" --work-tree="$d")
+    st="$("${WT[@]}" status --porcelain --untracked-files=no --ignore-submodules=all)" || fail "git status failed in $RP"
+    [ -z "$st" ] || { echo "main waits: local changes"; exit 6; }
+    "${WT[@]}" merge --ff-only --quiet "$o" || fail "the fast-forward of main in $RP failed (an untracked file in the way?)"
+  else
+    "${G[@]}" update-ref refs/heads/main "$o" "$m" || fail "cannot move main in $RP (it moved meanwhile?)"
+  fi
+  res=moved
+fi
+# Both refs the sandbox denies must still be loose files, or the denies hold nothing (fix 1a item 12).
+for x in refs/heads/main refs/remotes/origin/main; do
+  [ -f "$g/$x" ] && [ ! -L "$g/$x" ] || fail "$x is no longer a loose file in $RP (run claude-vm setup-repos to put it back)"
+done
+gt_ok
+echo "main $RP $o $res"
