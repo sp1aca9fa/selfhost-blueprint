@@ -38,7 +38,9 @@ pattern; a bad one stops the script. The main ones:
 - `SIGNIN_MODE`: `login` (the full sign-in, `claude auth login`, so the phone app opens sessions
   through Remote Control; the owner's choice, G50) or `token` (a long-lived token, sessions in tmux
   reached over ssh).
-- `RC_REPOS`: the repos cloned in the VM (by name; private ones also in `guest/repos.conf`).
+- `RC_REPOS`: the repos with a session server (`claude-rc@<repo>`, or tmux in token mode). The VM clones
+  every repo of `/etc/claude-vm/repos.conf` (from `guest/repos.conf`: public, private, private
+  submodules), and the branch sync and the bundle cover all of them.
 - The VM's size and caps (section 1). A changed `VM_IO_BYTES_SEC` or `VM_IO_IOPS` reaches the VM when
   the install runs again (set in place, no new VM).
 - `RC_CAPACITY` (sessions per Remote Control server) and `QRUN_SLOTS` (check runs at once): set by the

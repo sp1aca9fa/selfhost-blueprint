@@ -158,8 +158,8 @@ morning window when needed and nothing is busy, and tries a new kernel once befo
   not answering: sent after the boot; the reboot failing: dropped, the failure alerted instead).
   Observe mode's alert names this plan.
 - Alerts go to one healthchecks.io check (`BOX_HC_UPDATES_URL`; period 1 day, grace 2 days): each
-  quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in
-  `/var/lib/selfhost-box/alerts-pending` and is sent again at every run; no ping meanwhile.
+  quiet run pings it, an alert goes to its `/fail` with the text. An alert not taken waits in the folder
+  `/var/lib/selfhost-box/alerts-pending/` and is sent again at every run; no ping meanwhile.
 
 Install: `sudo templates/ops/box/install.sh --dry-run` (a fresh box: it reads `box.conf.example`),
 then without `--dry-run`, which writes `/etc/selfhost-box/box.conf` from the example: set the URL
@@ -227,8 +227,9 @@ session on the main PC in the blueprint repo and paste the alert or output uncha
 **What runs where.** The box runs the VM (with libvirt, capped below the apps) and everything that
 watches or carries its work: the guard, a check every minute, a daily bundle (a git copy of every
 branch in the VM, kept on the box), the branch sync and `box-push`. The VM holds Claude's sessions
-(user `claude`) and its own clones of the repos listed in `RC_REPOS`, each private one read through a
-read-only GitHub deploy key; never the apps' data, their `.env` files or a key that writes to GitHub.
+(user `claude`) and its own clones of the repos in `/etc/claude-vm/repos.conf` (private submodules
+included; the branch sync covers each), each private one read through a read-only GitHub deploy key;
+a session server runs only for those in `RC_REPOS`; never the apps' data, their `.env` files or a key that writes to GitHub.
 Claude's work reaches GitHub only through `box-push`, run by the owner, or through the branch sync to
 the main PC, where it is merged as usual.
 
@@ -284,7 +285,7 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | Look at it | `claude-vm status`; `claude-vm sync-status`; `sudo claude-vm-guard status` |
 | Hand a task to the VM | on the PC, a branch `pc/<task>`, committed: within a minute it is `box/pc/<task>` in the VM |
 | Take a task back from the VM | it arrives on the PC by itself as `box/vm/<task>`: a session on the PC merges it as usual. A held one (it changes Claude's settings, `CLAUDE.md` or the like) comes only as a text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt`: tell Claude |
-| Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `RC_REPOS`), read the commits, type `yes`; a refused one goes through the PC instead |
+| Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `repos.conf`), read the commits, type `yes`; a refused one goes through the PC instead |
 | After signing out of all devices | `claude-vm signin` (token mode: a new token, `claude-vm set-token`) |
 | After a change to the scripts | the first row's copy and `install.sh` again; a conf change alone: `sudo claude-vm-install`. If it ends saying to run verify, verify and enable |
 | Stop or reboot the box | `sudo box-stop --reboot` or `--poweroff` shuts the VM down cleanly; `--stop-only` leaves it running (section 8) |
