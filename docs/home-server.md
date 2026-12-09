@@ -342,8 +342,47 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   for the guard to see. A one-off test of a proxy that keeps the sign-in on the box (only fakes
   in the VM): `sudo templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in
   `~/signin-proxy-kit-result.txt`; it changes nothing of the VM, and `kit.sh cleanup` undoes it.
+- **The branch sync (PC, box, VM).** A task moves between the PC and the VM on branches named by
+  place: `pc/<task>` made on the PC, `vm/<task>` in the VM. Each minute the box's `claude-vm-sync`
+  (installed by stage 1, in `selfhost-apps.target`) takes GitHub's main and the PC's `pc/*` into the
+  VM (as `box/pc/<task>`; the VM's main moves only when clean and behind) and the VM's `vm/*` out;
+  the PC's `pc-box-sync` pushes its `pc/*` to the box and fetches `box/main` and `box/vm/*`. A
+  `vm/` branch with a commit changing a trust path (`.claude/`, `CLAUDE.md`, `.mcp.json`, editor
+  folders, `.gitattributes`, what runs outside the sandbox), or whose tip differs from main on one,
+  is held: it never reaches the PC's repo,
+  only as a review text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt` (the flags, the
+  log, each flagged change); take a change from it only as your own PC commit. The box takes only
+  `pc/<name>` from the PC (main is refused). No hook or config of the synced repos runs. The PC's
+  main moves only while checked out nowhere; else its status says `behind box main: a session runs
+  git merge --ff-only box/main`. Install, once stage 1 and `setup-repos` are done:
+  1. On the box, as yourself: `claude-vm sync-keys` prints one key per private repo with its
+     GitHub page (add it, titled `claude-vm-sync`, write access off); then `claude-vm sync-keys
+     --check` prints `<repo>: ok, ... reads <owner>/<repo>` for each.
+  2. On the PC, in a WSL terminal outside Claude, from the blueprint's checkout:
+     `templates/ops/claude-vm/pc/pc-box-sync-install.sh --key` prints `PC key (paste it ...)` and
+     an `ssh-ed25519 ... box-sync` line.
+  3. On the box, as yourself: `claude-vm add-pc-key`, paste that line. It prints `added PC key
+     SHA256:... (Tailscale only, box-sync-serve only)` and `box host key (for pc-box-sync-install):
+     ssh-ed25519 AAAA...`.
+  4. On the PC, a healthchecks.io check of its own (period 365 days, so an off PC never alerts;
+     the script pings `/fail` after an hour of failing while awake, and OK on recovery), then:
+     `templates/ops/claude-vm/pc/pc-box-sync-install.sh <box> <your box user> ssh-ed25519 AAAA...
+     <ping URL>` (the box's tailnet name; the host key as add-pc-key printed it). It asks sudo for
+     its root files and ends with `<repo>: ok (box main <sha>)` per repo, then `pc-box-sync-install:
+     OK: the timer runs each minute ...`. WSL needs `systemd=true` in `/etc/wsl.conf`.
+  5. On the box: `sudo claude-vm verify` now tests the sync too (a PC key is needed for its last
+     part).
+  Status: on the box `claude-vm sync-status` (each repo's directions `gh`, `vm-main`, `vm-in`,
+  `vm-out` ok or `FAILING since ...`, held branches, `diverged` when `pc/<t>` and `vm/<t>` both
+  moved on, `main waits in the VM: <why>`, the PC's last contact); a direction failing over an hour
+  alerts once through `claude-vm-check`. On the PC `~/.local/state/pc-box-sync/status`
+  (`<repo> <out|in|held|main> ok|fail <why>`) and `systemctl --user status pc-box-sync.timer`.
+  Undo on the PC: `pc-box-sync-install.sh --uninstall` (keeps the key, status and the sync's repos;
+  the box's key line stays until you remove the line ending `pc-sync` in `~/.ssh/authorized_keys`).
 - **Uninstall.** `sudo claude-vm-install --uninstall` (try `--dry-run` first) undoes stage 1 in
   reverse (the check's timer stopped first and the other timers once a running check finished, the
   VM's git wrapper and diversion removed, the AppArmor line dropped, also when an earlier run stopped
   part way, the guard stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles,
   the state (a standing guard trip included) and the guard's record, and prints what it kept.
+  The sync: its timer stops once a run ends and the PC key's line leaves `authorized_keys`; the
+  mirrors, its status and the `claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too).

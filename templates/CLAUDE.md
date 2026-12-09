@@ -53,6 +53,16 @@ If a request conflicts with the requirements, point out the conflict and ask bef
   separate clone or worktree in which no Claude session starts while its `.claude/`, `.mcp.json`, or
   any `CLAUDE.md` or `CLAUDE.local.md` differs from `main` (a session there runs that branch's
   settings, sandbox, hooks and MCP servers); never checked out in the main checkout.
+- The PC, box and VM sync (the blueprint's `docs/home-server.md` section 10): one branch per task,
+  named by where it is worked on: `pc/<task>` on the PC, `vm/<task>` in Claude's VM. To continue the
+  other place's task, branch from `box/vm/<task>` (on the PC) or `box/pc/<task>` (in the VM) under
+  your own prefix; hand a task over with a WIP commit on your branch, never uncommitted work. A
+  branch that changes trust paths (`.claude/`, `CLAUDE.md`, `.mcp.json`, hooks, what runs outside
+  the sandbox) is made on the PC: the box holds such a `vm/` branch from the PC. For a held branch
+  read its text in `~/.local/state/pc-box-sync/review/<repo>/`, and take a change from it only as
+  your own PC commit. Branches reach `main` only on the PC, after review (the box refuses a pushed
+  `main`); when the PC's status says `behind box main`, run `git merge --ff-only box/main` on `main`.
+  Never start a PC session in `~` itself: the sync's repos and status sit under it.
 
 ## The owner's actions file
 `private/ops/actions.md` is the one place the owner looks for anything they need to do or decide:

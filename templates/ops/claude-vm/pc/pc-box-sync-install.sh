@@ -82,7 +82,7 @@ js() { node -e "$JS" "$@" "$SETTINGS" "$MANIFEST" "$HOME"; }
 case "${1:-}" in
   --key)
     [ $# = 1 ] || usage; [ -e "$KEY" ] || { mkdir -p -m 700 "$HOME/.ssh" && ssh-keygen -q -t ed25519 -N '' -C pc-sync -f "$KEY" >/dev/null; } || die "ssh-keygen failed"
-    echo "PC key (paste it into the box's: sudo claude-vm add-pc-key):"; cat "$KEY.pub"; exit 0 ;;
+    echo "PC key (paste it into the box's: claude-vm add-pc-key, without sudo):"; cat "$KEY.pub"; exit 0 ;;
   --uninstall)
     [ $# = 1 ] || usage; systemctl --user disable --now pc-box-sync.timer 2>/dev/null || true
     [ ! -d "$ST" ] || flock -w 300 "$ST/.lock" true || die "a run still holds $ST/.lock after 300 s; nothing removed"
