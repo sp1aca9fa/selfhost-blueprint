@@ -1264,7 +1264,7 @@ test('W111 claude-vm-check: held for a trust path, one alert a day per branch, 3
   assert.match(sent(), /1 branch\(es\) in kanri wait for a rebase on main \(main unknown\)/);
 });
 
-test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; the PC online an hour with no contact, once a day', () => {
+test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; the PC online an hour with no contact for a day, once a day', () => {
   fs.mkdirSync(r(SY), { recursive: true });
   unit('claude-vm-sync.timer', { enabled: 'enabled' });
   check(); // its first look: the wait starts
@@ -1300,20 +1300,32 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
   assert.equal(sent(), '');
   tick(3600);
   check();
-  assert.deepEqual(sends(), ['claude-vm-check: my-pc has been online for over an hour with no sync contact (last never): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)']);
+  assert.deepEqual(sends(), ['claude-vm-check: my-pc has been online for over an hour with no sync contact for a day (last never): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)']);
   tick(3600);
   check();
   assert.equal(sends().length, 1); // once a day
-  // contact under an hour ago: quiet the next day
+  // contact under a day ago: quiet the next day
   tick(DAY);
-  w(r(`${SY}/.pc-saku`), `${now() - 3599}\n`);
+  w(r(`${SY}/.pc-saku`), `${now() - DAY + 1}\n`);
   check();
   assert.equal(sends().length, 1);
+  // fix 7e: online 2 h (Windows up, WSL maybe not) with contact 3 h ago: quiet; 25 h ago: one alert
+  for (const [ago, n] of [[3 * 3600, 0], [25 * 3600, 1]]) {
+    fresh();
+    fs.mkdirSync(r(SY), { recursive: true });
+    conf('PC_TS_NAME', 'my-pc');
+    ts(true);
+    w(r(`${SY}/.pc-saku`), `${now() - ago}\n`);
+    check();
+    tick(7200);
+    check();
+    assert.equal(sends().length, n, `contact ${ago / 3600} h ago`);
+  }
   // offline in between: the hour starts again
   fresh();
   fs.mkdirSync(r(SY), { recursive: true });
   conf('PC_TS_NAME', 'my-pc');
-  w(r(`${SY}/.pc-saku`), `${now() - 9 * 3600}\n`);
+  w(r(`${SY}/.pc-saku`), `${now() - 30 * 3600}\n`);
   ts(true);
   check();
   ts(false);
@@ -1325,7 +1337,7 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
   assert.equal(sent(), '');
   tick(3600);
   check();
-  assert.match(sent(), /my-pc has been online for over an hour with no sync contact \(last \d+ min ago\)/);
+  assert.match(sent(), /my-pc has been online for over an hour with no sync contact for a day \(last \d+ min ago\)/);
   // Tailscale down or unreadable: nothing said (boot-check's); a name not in the tailnet or not a name: alerted
   for (const [setup, want] of [[() => ts(true, 'my-pc', 'Stopped'), null], [() => w(f('ts'), 'not json'), null], [() => fs.rmSync(f('ts'), { force: true }), null],
     [() => ts(true, 'other-pc'), /PC_TS_NAME=my-pc is not a machine of the tailnet/], [() => { ts(true); conf('PC_TS_NAME', 'My_PC;x'); }, /PC_TS_NAME in \S+ is not a Tailscale machine name/]]) {

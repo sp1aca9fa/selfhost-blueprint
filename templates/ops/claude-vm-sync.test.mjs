@@ -379,6 +379,34 @@ test('namespaces: other VM branches only counted; a name in both places moving a
   assert.match(calls(), /vmadmin@\S+ sudo \/usr\/local\/lib\/claude-vm\/vm-sync-ops\.sh recv app 200 none/);
 });
 
+test('vm-out fix 8: a pc/ branch at the VM\'s main is sent on its parents as bases, never its whole history', () => {
+  ghMove('app', 'big', { 'big.bin': randomBytes(2 * 1024 * 1024) });
+  const m3 = ghMove('app', 'three', { 'readme.txt': 'app three\n' });
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(vmdir('app'), 'refs/heads/main'), m3);
+  g(T, 'clone', '-q', '--no-checkout', pub(), PC);
+  g(PC, 'update-ref', 'refs/heads/pc/x', m3);
+  const p = pcGit(['push', '-q', 'owner@box:app', 'pc/x']);
+  assert.equal(p.status, 0, p.stderr);
+  fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'PUSH_MAX_MB=1\n');
+  a = sync();
+  assert.equal(a.code, 0, a.out + status());
+  assert.equal(rev(vmdir('app'), 'refs/remotes/box/pc/x'), m3);
+  assert.match(status(), /^dir vm-out ok \d+$/m);
+});
+
+test('fix 11: a repo gone from repos.conf: its status and contact files go (the check reads only the files there)', () => {
+  w(join(STD, 'gone'), `dir gh fail ${Math.floor(Date.now() / 1000) - 7200} 1 fetch: down\n`);
+  w(join(STD, '.pc-gone'), '1\n');
+  w(join(STD, '.pc-app'), '5\n');
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(join(STD, 'gone')) && !fs.existsSync(join(STD, '.pc-gone')));
+  assert.ok(fs.existsSync(join(STD, 'app')) && fs.existsSync(join(STD, 'tool')) && fs.existsSync(join(STD, '.pc-app')) && fs.existsSync(join(STD, '.last-run')));
+  assert.deepEqual(fs.readdirSync(STD).sort(), ['.last-run', '.pc-app', 'app', 'tool']);
+});
+
 test('vm-out: recv exit 5 (a base the VM lacks) sends the whole branches once; vm-main: main waits is status, exit 3 and 4 fail', () => {
   let a = sync();
   g(T, 'clone', '-q', pub(), join(T, 'pc2'));
@@ -479,10 +507,16 @@ test('a PC push may touch only refs/heads/pc/<name>: anything else refuses the w
     assert.notEqual(p.status, 0, spec.join(' '));
     assert.equal(rev(pub(), 'refs/heads/pc/ok'), '', spec.join(' '));
   }
+  // fix 7c: no contact stamped when git ends with an error (a broken stream). A push the hook declines ends
+  // well for receive-pack (exit 0) and counts: the PC's own health alerts on its failed runs.
+  w(join(STD, '.pc-app'), '1\n');
+  assert.notEqual(serve("git-receive-pack 'app'", 'garbage\n').code, 0);
+  assert.equal(read(join(STD, '.pc-app')), '1\n', 'a refused receive is no contact');
   assert.equal(rev(pub(), 'refs/heads/main'), main0);
   assert.doesNotMatch(refs(pub()), /vm\/x|tags|notes/);
   let p = pcGit(['push', '-q', 'owner@box:app', 'pc/ok', 'pc/ok:refs/heads/pc/deep/two']);
   assert.equal(p.status, 0, p.stderr);
+  assert.match(read(join(STD, '.pc-app')), /^\d{6,}\n$/, 'a push that lands is contact');
   assert.equal(rev(pub(), 'refs/heads/pc/deep/two'), ok);
   p = pcGit(['push', '-q', '--force', 'owner@box:app', `${ok}^:refs/heads/pc/ok`]);
   assert.equal(p.status, 0, p.stderr);

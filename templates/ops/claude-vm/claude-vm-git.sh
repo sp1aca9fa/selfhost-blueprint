@@ -231,16 +231,22 @@ gate_commits() {
 }
 # gate_vm <repo> <tip> <main> [<passed vm tip>...]: the box sync's gate on a vm/ branch. List each on every
 # commit not in main or a passed vm/ tip (never pc/*: a held tip relabelled pc/ and extended in the VM would
-# skip its check), then list tip on the tip's tree against main's. Prints the flags; 0 passed, 1 held, 2 a git
-# error.
+# skip its check), then list tip on the tip's tree against main's, then list each on the whole change from each
+# fork point with main (box-push's own step: a merge that keeps an older CLAUDE.md, merge -s ours, passes the
+# per-commit rule). Prints the flags; 0 passed, 1 held, 2 a git error.
 gate_vm() {
-  local r="$1" t="$2" m="$3" a b
+  local r="$1" t="$2" m="$3" a b c="" bs x
   shift 3
   a="$(gate_commits each "$r" "$t" "$m" "$@")" || return 2
   b="$(changes tip "$r" "$m" "$t")" || return 2
   b="$(printf '%s\n' "$b" | flagged "differs from main")"
-  [ -n "$a$b" ] || return 0
-  printf '%s\n' "$a" "$b" | grep -v '^$'
+  bs="$(mg merge-base --all "$m" "$t")" || [ $? = 1 ] || return 2 # 1: no common commit
+  for x in $bs; do
+    x="$(changes each "$r" "$x" "$t")" || return 2
+    c+="$(printf '%s\n' "$x" | flagged "changes main's version")"$'\n'
+  done
+  [ -n "$a$b${c//$'\n'/}" ] || return 0
+  printf '%s\n' "$a" "$b" "$c" | grep -v '^$' | awk '!s[$0]++'
   return 1
 }
 # gate_id: a hash of the gate's lists and rules; when it changes, the sync gates every tip again.

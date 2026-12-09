@@ -41,8 +41,6 @@ HK="$SRC/sync-hooks"
   fail "the pre-receive hook $HK/pre-receive is missing or writable (run sudo claude-vm-install)"
 exec 9>"$SD/$r.lock"
 flock -w "$LW" 9 || fail "$r is busy (the sync holds it over $LW s); try again"
-STD="$STATE/claude-vm-sync"
-if [ -d "$STD" ] && [ -w "$STD" ]; then date +%s >"$STD/.pc-$r.new" && mv -f "$STD/.pc-$r.new" "$STD/.pc-$r" || true; fi
 NOWANT=(-c uploadpack.allowAnySHA1InWant=false -c uploadpack.allowTipSHA1InWant=false -c uploadpack.allowReachableSHA1InWant=false
   -c uploadpack.allowFilter=false -c uploadpack.allowRefInWant=false)
 ulimit -f $((2 * MAXB / 1024))
@@ -57,4 +55,7 @@ else
   hgit "" "${NOWANT[@]}" upload-pack --strict --timeout=600 "$d" || rc=$?
 fi
 case "$rc" in 124 | 137) echo "$NAME: git stopped after $HGT s" >&2 ;; esac
+# The PC's contact (claude-vm-check's dead-unit alert), stamped only when git ended well (fix 7c).
+STD="$STATE/claude-vm-sync"
+if [ "$rc" = 0 ] && [ -d "$STD" ] && [ -w "$STD" ]; then date +%s >"$STD/.pc-$r.new" && mv -f "$STD/.pc-$r.new" "$STD/.pc-$r" || true; fi
 exit "$rc"

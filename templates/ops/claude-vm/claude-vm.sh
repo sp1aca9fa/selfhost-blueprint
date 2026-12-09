@@ -570,8 +570,14 @@ case "$cmd" in
       ak="$H/.ssh/authorized_keys" pl="$(grep -E '(^| )pc-sync$|box-sync-serve' "$ak" 2>/dev/null)" || pl=""
       if [ -z "$pl" ]; then echo "verify: sync: no PC key yet (claude-vm add-pc-key), not counted"
       else
+        # fix 6: sshd takes a key's first line: the PC key on exactly one line, the forced command's
         x=0; while IFS= read -r l; do pcline "$l" || x=1; done <<<"$pl"; [ "$(wc -l <<<"$pl")" = 1 ] || x=1
-        check "sync: the PC key's line is the forced command" "$x" "in $ak: remove the lines ending pc-sync, then claude-vm add-pc-key"
+        pk="${pl#"$PCOPT ssh-ed25519 "}" && pk="${pk% pc-sync}"
+        [ "$x" = 1 ] || [ "$(awk -v b="$pk" '{ for (i = 1; i <= NF; i++) if ($i == b) { n++; next } } END { print n + 0 }' "$ak")" = 1 ] || x=1
+        check "sync: the PC key's line is the forced command" "$x" "in $ak: remove the lines ending pc-sync and any other line with the PC key, then claude-vm add-pc-key"
+        # fix 7d: claude-vm-check's alert on a dead PC unit needs the PC's tailnet name
+        [[ "${PC_TS_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] && x=0 || x=1
+        check "sync: PC_TS_NAME names the PC (its dead-unit alert)" "$x" "set PC_TS_NAME=<the PC's Tailscale machine name> in $VMCONF"
       fi
     fi
     if [ "${#FAILED[@]}" = 0 ]; then

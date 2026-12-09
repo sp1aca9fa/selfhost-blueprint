@@ -168,6 +168,8 @@ esac`);
   exe(join(BIN, 'pgrep'), 'exit 1');
   exe(join(BIN, 'date'), `for a; do case "$a" in -d*) exec /usr/bin/date "$@" ;; esac; done\nexec /usr/bin/date -d "@$(cat "${f('now')}")" "$@"`);
   exe(join(BIN, 'curl'), `echo "$*" >>"${f('curl.log')}"`);
+  // bwrap: the PC unit jails its work-repo git (fix 1); nested namespaces fail in the test sandbox: run it as is
+  exe(join(BIN, 'bwrap'), 'while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; exec "$@"');
   // The VM's sudo and chown, as claude-vm-sync-vm.test.mjs fakes them
   exe(join(FAKE, 'vmbin/sudo'), `[ "$1 $2 $3 $4 $5" = "-u claude -H /usr/bin/env -i" ] || { echo "sudo stub: unexpected: $*" >&2; exit 99; }
 shift 5

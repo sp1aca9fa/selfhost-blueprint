@@ -281,7 +281,8 @@ fi
 # over an hour, one alert a day naming the repos; a branch held for a trust path, one a day per branch, 3 a repo
 # a day, then one naming how many more; held for its tip, one per repo and pub main (unknown: one a day); verify's
 # vm/verify-<8 hex>-* skipped under its mark. A hold told today does not hold the hourly ping (it stands until the
-# owner acts). Hourly: the last run over 10 min old; PC_TS_NAME online an hour with no contact for an hour.
+# owner acts). Hourly: the last run over 10 min old; PC_TS_NAME online an hour with no contact for a day (its
+# Tailscale runs in Windows: online is not WSL up; a day keeps a Windows-only hour from alerting, fix 7e).
 STD="$STATE/claude-vm-sync"
 if [ -d "$STD" ] && [ ! -L "$STD" ]; then
   today="$(date +%F)" vfy=0
@@ -343,8 +344,8 @@ print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
         online)
           t="$(val "$P.pc-online")" || { t="$NOW"; put "$P.pc-online" "$NOW"; }
           c=0; for x in "$STD"/.pc-*; do v="$(val "$x")" || continue; [ "$v" -le "$c" ] || c="$v"; done
-          if [ $((NOW - t)) -ge 3600 ] && [ $((NOW - c)) -ge 3600 ]; then
-            alert_once sync-pc "$PC_TS_NAME has been online for over an hour with no sync contact (last $([ "$c" = 0 ] && echo never || echo "$(ago $((NOW - c))) ago")): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)"
+          if [ $((NOW - t)) -ge 3600 ] && [ $((NOW - c)) -ge 86400 ]; then
+            alert_once sync-pc "$PC_TS_NAME has been online for over an hour with no sync contact for a day (last $([ "$c" = 0 ] && echo never || echo "$(ago $((NOW - c))) ago")): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)"
           fi ;;
         offline) rm -f "$P.pc-online" ;;
         absent) rm -f "$P.pc-online"; alert_once sync-pc-name "PC_TS_NAME=$PC_TS_NAME is not a machine of the tailnet (tailscale status): the PC's sync is unchecked" ;;

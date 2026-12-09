@@ -41,10 +41,14 @@ const FAKES = {
   systemctl: `echo "systemctl $*" >>"$FAKE/log"
 case "$1" in
   # W111: the apps target's Wants from what is enabled ($FAKE/apps-no-sync: not the sync's timer); the sync's
-  # state ($FAKE/sync-state); its start writes .last-run ($FAKE/sync-no-run: as a busy run, nothing; -start-fail)
+  # state ($FAKE/sync-state); its start writes .last-run ($FAKE/sync-no-run: as a busy run, nothing; -start-fail).
+  # Fix 9: a unit's run going ($FAKE/runs-<unit>: activating that many more times, then inactive)
   show) case "$*" in
     "show -p Wants --value selfhost-apps.target") echo "boot-check.timer $([ -f "$FAKE/apps-no-sync" ] || grep -x claude-vm-sync.timer "$FAKE/enabled") x.service" ;;
-    "show -p ActiveState --value claude-vm-sync.service") cat "$FAKE/sync-state" 2>/dev/null || echo inactive ;;
+    "show -p ActiveState --value "*) u="\${@: -1}"
+      if [ "$u" = claude-vm-sync.service ] && [ -f "$FAKE/sync-state" ]; then cat "$FAKE/sync-state"
+      elif [ "$(cat "$FAKE/runs-$u" 2>/dev/null || echo 0)" -gt 0 ]; then echo $(($(cat "$FAKE/runs-$u") - 1)) >"$FAKE/runs-$u"; echo activating
+      else echo inactive; fi ;;
     *) cat "$FAKE/slice" 2>/dev/null || printf '%s\\n' CPUWeight=25 IOWeight=25 MemoryHigh=7516192768 MemoryMax=7864320000 ;;
   esac ;;
   is-active) if grep -qx -- "\${@: -1}" "$FAKE/active" 2>/dev/null; then [ "$2" = --quiet ] || echo active; else [ "$2" = --quiet ] || echo inactive; exit 3; fi ;;
@@ -657,7 +661,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.equal(read(r('home/owner/.ssh/authorized_keys')), keep);
   assert.equal(fs.statSync(r('home/owner/.ssh/authorized_keys')).mode & 0o777, 0o600);
   // the sync stopped first and waited for, before the check's timer
-  const sq = L.indexOf('systemctl is-active --quiet claude-vm-sync.service');
+  const sq = L.indexOf('systemctl show -p ActiveState --value claude-vm-sync.service');
   assert.ok(i('systemctl disable --now claude-vm-sync.timer') >= 0 && i('systemctl disable --now claude-vm-sync.timer') < sq && sq < i('systemctl disable --now claude-vm-check.timer'), L.join('\n'));
   assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys: delete them on GitHub too\)/);
   assert.match(a.out, /^claude-vm-install: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %\(refname\)' refs\/remotes\/box \| git update-ref --stdin \(in each repo, as claude\)$/m);
@@ -1059,21 +1063,23 @@ test('apt-get runs with needrestart suspended and a lock timeout; a half-configu
 test('uninstall stops the timers first and waits for a running claude-vm-check before the VM and the table go', () => {
   installed();
   fs.rmSync(f('log'));
-  w(f('active'), 'NetworkManager\nclaude-vm-check.service\n');
-  exe(f('on-sleep'), 'echo NetworkManager >"$FAKE/active"');
+  // fix 9: a oneshot's run is activating (is-active counted it as not running): 3 times, then inactive
+  w(f('active'), 'NetworkManager\n');
+  w(f('runs-claude-vm-check.service'), '3\n');
   const u = install(['--uninstall']);
   assert.equal(u.code, 0, u.out);
   const L = log(), at = (re) => L.findIndex((l) => re.test(l));
-  const t = at(/^systemctl disable --now claude-vm-check\.timer$/), q = at(/^systemctl is-active --quiet claude-vm-check\.service$/);
+  const t = at(/^systemctl disable --now claude-vm-check\.timer$/), q = L.findLastIndex((l) => l === 'systemctl show -p ActiveState --value claude-vm-check.service');
   assert.ok(t >= 0 && q > t, L.join('\n'));
+  assert.equal(L.filter((l) => l === 'systemctl show -p ActiveState --value claude-vm-check.service').length, 5, 'waited through 3 activating (4 reads, then the last check)');
   // fix 2 item 9: the other timers only after the wait
   for (const x of ['claude-vm-bundle', 'wifi-watchdog', 'backups-check']) assert.ok(at(new RegExp(`^systemctl disable --now ${x}\\.timer$`)) > q, `${x}\n${L.join('\n')}`);
   assert.ok(q < at(/^virsh shutdown claude-vm$/) && q < at(/^nft delete table/), L.join('\n'));
   // it never stops: nothing more removed
   installed();
   fs.rmSync(f('log'));
-  w(f('active'), 'NetworkManager\nclaude-vm-check.service\n');
-  fs.rmSync(f('on-sleep'));
+  w(f('active'), 'NetworkManager\n');
+  w(f('runs-claude-vm-check.service'), '1000\n');
   const v = install(['--uninstall']);
   assert.equal(v.code, 1, v.out);
   assert.match(v.out, /claude-vm-check\.service still runs after 2 minutes: nothing more removed \(its timer is off until this runs again; sudo systemctl enable --now claude-vm-check\.timer turns it back on\); run this again/);
@@ -1084,7 +1090,8 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
   fresh();
   installed();
   fs.rmSync(f('log'));
-  w(f('active'), 'NetworkManager\nclaude-vm-sync.service\n');
+  w(f('active'), 'NetworkManager\n');
+  w(f('runs-claude-vm-sync.service'), '1000\n');
   const s = install(['--uninstall']);
   assert.equal(s.code, 1, s.out);
   assert.match(s.out, /claude-vm-sync\.service still runs after 2 minutes: nothing more removed; run this again/);
@@ -2109,6 +2116,9 @@ test('claude-vm verify steps 5 and 6: any failure ends staged with no stamp; the
 // step made is removed on the way out (the VM's branches by sync-clean, the PC's test branch by verify-serve clean).
 test('claude-vm verify, the sync step: each failure fails verify; its test branches removed; a PC key line checked when there', () => {
   const LR = () => r(`${ST}/claude-vm-sync/.last-run`), now = () => Math.floor(Date.now() / 1000);
+  // ak <lines>: authorized_keys, PC_TS_NAME set (fix 7d: a PC line with it empty fails)
+  const ak = (s) => { w(r('home/owner/.ssh/authorized_keys'), s); fs.appendFileSync(r('etc/selfhost-box/claude-vm.conf'), 'PC_TS_NAME=owner-pc\n'); };
+  const KA = `AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)}`;
   // [arrange, the verdict, the VM's branches made, the PC's test branch pushed]
   const cases = [
     [() => w(f('apps-no-sync')), 'sync: the timer enabled and in selfhost-apps.target', 0, 0],
@@ -2119,9 +2129,13 @@ test('claude-vm verify, the sync step: each failure fails verify; its test branc
     // a run going for over 11 min: never taken as the run asked for
     [() => w(f('sync-state'), 'activating\n'), 'sync: its last run under 5 min ago', 0, 0],
     // a PC line with other options (sshd would run what the PC asks), with no pc-sync name, or two PC lines
-    [() => w(r('home/owner/.ssh/authorized_keys'), `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`), "sync: the PC key's line is the forced command", 0, 0],
-    [() => w(r('home/owner/.ssh/authorized_keys'), `${PCO} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)}\n`), "sync: the PC key's line is the forced command", 0, 0],
-    [() => w(r('home/owner/.ssh/authorized_keys'), `${PCO} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`.repeat(2)), "sync: the PC key's line is the forced command", 0, 0],
+    [() => ak(`ssh-ed25519 ${KA} pc-sync\n`), "sync: the PC key's line is the forced command", 0, 0],
+    [() => ak(`${PCO} ssh-ed25519 ${KA}\n`), "sync: the PC key's line is the forced command", 0, 0],
+    [() => ak(`${PCO} ssh-ed25519 ${KA} pc-sync\n`.repeat(2)), "sync: the PC key's line is the forced command", 0, 0],
+    // fix 6: the same key on a plain line before it (sshd takes the first: a shell)
+    [() => ak(`ssh-ed25519 ${KA} owner@pc\n${PCO} ssh-ed25519 ${KA} pc-sync\n`), "sync: the PC key's line is the forced command", 0, 0],
+    // fix 7d: a PC key with no PC_TS_NAME: its dead-unit alert would never run
+    [() => w(r('home/owner/.ssh/authorized_keys'), `${PCO} ssh-ed25519 ${KA} pc-sync\n`), 'sync: PC_TS_NAME names the PC (its dead-unit alert)', 0, 0],
     [() => w(f('sync-no-run')), 'sync: a run before the test', 0, 0],
     [() => w(f('sync-start-fail')), 'sync: a run before the test', 0, 0],
     [() => w(f('sync-make-fail')), 'sync: test branches made in the VM', 1, 0],
@@ -2139,7 +2153,7 @@ test('claude-vm verify, the sync step: each failure fails verify; its test branc
     arrange();
     const a = cli(['verify'], root);
     assert.equal(a.code, 1, a.out);
-    assert.equal(a.out.match(/^verify: FAIL .*$/gm).at(-1), `verify: FAIL ${first}`, a.out);
+    assert.equal((a.out.match(/^verify: FAIL .*$/gm) ?? []).at(-1), `verify: FAIL ${first}`, a.out);
     assert.ok(!fs.existsSync(PASSF()), first);
     const L = log(), after = L.findIndex((l) => /verify-serve .* (push|clean|gone)$|sync-(make|clean) /.test(l));
     assert.equal(L.some((l) => ON(RCU).test(l)), false, first);
@@ -2162,10 +2176,11 @@ test('claude-vm verify, the sync step: each failure fails verify; its test branc
   // the exact line passes and is counted; none is a line, not counted
   fresh();
   verifyReady();
-  w(r('home/owner/.ssh/authorized_keys'), `from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\nrestrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(43)} pc-sync\n`);
+  ak(`from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\nrestrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${KA} pc-sync\n`);
   const p = cli(['verify'], root);
-  assert.equal(tail(p.out), 'verify: PASS (60 of 60)', p.out);
+  assert.equal(tail(p.out), 'verify: PASS (61 of 61)', p.out);
   assert.match(p.out, /^verify: sync: the PC key's line is the forced command: ok$/m);
+  assert.match(p.out, /^verify: sync: PC_TS_NAME names the PC \(its dead-unit alert\): ok$/m);
   fresh();
   verifyReady();
   const q = cli(['verify'], root);

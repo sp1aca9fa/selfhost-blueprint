@@ -85,7 +85,7 @@ case "${1:-}" in
     echo "PC key (paste it into the box's: claude-vm add-pc-key, without sudo):"; cat "$KEY.pub"; exit 0 ;;
   --uninstall)
     [ $# = 1 ] || usage; systemctl --user disable --now pc-box-sync.timer 2>/dev/null || true
-    [ ! -d "$ST" ] || flock -w 300 "$ST/.lock" true || die "a run still holds $ST/.lock after 300 s; nothing removed"
+    [ ! -d "$DATA" ] || flock -w 300 "$DATA/.lock" true || die "a run still holds $DATA/.lock after 300 s; nothing removed"
     $SUDO rm -f "$UNITS/pc-box-sync.service" "$UNITS/pc-box-sync.timer" "$LIB/pc-box-sync.sh" "$LIB/claude-vm-git.sh" "$CONF" "$KH"
     [ ! -d "$LIB" ] || $SUDO rmdir "$LIB"
     systemctl --user daemon-reload || true
@@ -105,6 +105,9 @@ BOX="$1" BU="$2" HK="$4" HC="$5"
 command -v node >/dev/null || die "node is missing"
 u="$(systemctl --user is-system-running 2>&1)" || true
 [ "$u" = running ] || [ "$u" = degraded ] || die "systemd user units do not run here ($u): set systemd=true in /etc/wsl.conf, restart WSL"
+# The sync runs its git on the work repos in bwrap (fix 1): the same jail, tried once.
+bwrap --die-with-parent --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs "$HOME" -- true >/dev/null 2>&1 ||
+  die "bwrap does not run here: sudo apt install bubblewrap, then rerun"
 js apply </dev/null >/dev/null # the settings read before anything changes
 
 # The conf: each repo of repos.conf with a checkout (git folder or a submodule's .git file) under ~/code.

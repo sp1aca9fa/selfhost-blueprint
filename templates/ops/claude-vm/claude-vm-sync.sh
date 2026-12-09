@@ -214,12 +214,19 @@ dir_vmin() {
   res vm-in ok
 }
 
-# send <whole 0|1>: one bundle of every pc/ branch to recv. Bases: the VM's commits pub has, none reaching a head.
+# send <whole 0|1>: one bundle of every pc/ branch to recv. Bases: the VM's commits pub has, none reaching a head;
+# for a head inside a VM tip (a pc/ branch at the VM's main), its parents reaching no head (fix 8: else the
+# bundle held its whole history). Those parents are in the VM: ancestors of a VM tip.
 send() {
-  local f="$SD/tmp/out.bundle" negs=() s h ok rc=0 out hs=("${!PCS[@]}")
+  local f="$SD/tmp/out.bundle" negs=() s h ok rc=0 out hs=("${!PCS[@]}") dh=()
   if [ "$1" = 0 ]; then
     for s in $(printf '%s\n' "${VMV[@]}" "${VPC[@]}" "$VMAIN" "$VORIG" | grep -E '^[0-9a-f]{40}$' | sort -u | head -64); do
       [ -n "$(ref "$s")" ] || continue
+      ok=1
+      for h in "${PCS[@]}"; do ! pg merge-base --is-ancestor "$h" "$s" || { ok=0; dh+=("$h"); }; done
+      [ "$ok" = 0 ] || negs+=("$s")
+    done
+    for s in $(for h in ${dh[@]+"${dh[@]}"}; do pg rev-parse "$h^@"; done | grep -E '^[0-9a-f]{40}$' | sort -u | head -64); do
       ok=1
       for h in "${PCS[@]}"; do ! pg merge-base --is-ancestor "$h" "$s" || { ok=0; break; }; done
       [ "$ok" = 0 ] || negs+=("$s")
@@ -326,5 +333,12 @@ for i in "${ORDER[@]}"; do
 done
 s=$(($(date +%s) - T0))
 echo "last-run $(date +%s) $s" >"$STD/.last-run.new" && mv -f "$STD/.last-run.new" "$STD/.last-run"
+# A repo gone from repos.conf: its status and contact files go (fix 11: the check alerted on them each day).
+for x in "$STD"/* "$STD"/.pc-*; do
+  n="${x##*/}" k="" && n="${n#.pc-}"
+  [ -f "$x" ] && [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$n" != *.new ]] || continue
+  for y in "${ALLREPOS[@]}"; do [ "$y" != "$n" ] || k=1; done
+  [ -n "$k" ] || rm -f "$x"
+done
 [ "$NF" = 0 ] || fail "$NF direction(s) failing:$FAILS (claude-vm sync-status)"
 echo "$NAME: OK: ${#ALLREPOS[@]} repo(s) in $s s${DOWN:+ ($DOWN: VM directions skipped)}"

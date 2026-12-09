@@ -91,20 +91,22 @@ if [ "$UN" = 1 ]; then
   # The checks first (fix 1b item 20): a claude-vm-check run during the uninstall would reload the table or
   # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
   hasunits=0
+  # going <unit>: a run under way; a oneshot's run is "activating", which is-active does not count (fix 9).
+  going() { case "$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" in activating | deactivating) return 0 ;; esac; return 1; }
   for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
   # The sync first, a run under way waited for (2 min at most): its scripts go below.
   [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-sync.timer
   if [ "$DRY" = 0 ]; then
-    for ((i = 0; i < 60; i++)); do systemctl is-active --quiet claude-vm-sync.service || break; sleep 2; done
-    ! systemctl is-active --quiet claude-vm-sync.service || fail "claude-vm-sync.service still runs after 2 minutes: nothing more removed; run this again"
+    for ((i = 0; i < 60; i++)); do going claude-vm-sync.service || break; sleep 2; done
+    ! going claude-vm-sync.service || fail "claude-vm-sync.service still runs after 2 minutes: nothing more removed; run this again"
   fi
   # Only the check's timer before the wait (fix 2 item 9): a wait that fails then leaves the Wi-Fi watchdog
   # and the backups check running; the others go after it.
   if [ "$hasunits" = 1 ]; then
     [ "$(systemctl is-enabled claude-vm-check.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-check.timer
     if [ "$DRY" = 0 ]; then
-      for ((i = 0; i < 60; i++)); do systemctl is-active --quiet claude-vm-check.service || break; sleep 2; done
-      ! systemctl is-active --quiet claude-vm-check.service ||
+      for ((i = 0; i < 60; i++)); do going claude-vm-check.service || break; sleep 2; done
+      ! going claude-vm-check.service ||
         fail "claude-vm-check.service still runs after 2 minutes: nothing more removed (its timer is off until this runs again; sudo systemctl enable --now claude-vm-check.timer turns it back on); run this again"
     fi
     for u in "${TIMERS[@]}"; do

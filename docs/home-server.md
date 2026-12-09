@@ -348,13 +348,19 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   VM (as `box/pc/<task>`; the VM's main moves only when clean and behind) and the VM's `vm/*` out;
   the PC's `pc-box-sync` pushes its `pc/*` to the box and fetches `box/main` and `box/vm/*`. A
   `vm/` branch with a commit changing a trust path (`.claude/`, `CLAUDE.md`, `.mcp.json`, editor
-  folders, `.gitattributes`, what runs outside the sandbox), or whose tip differs from main on one,
-  is held: it never reaches the PC's repo,
+  folders, `.gitattributes`, what runs outside the sandbox), whose tip differs from main on one, or
+  whose whole change from its fork with main changes one (a merge keeping an older `CLAUDE.md`), is
+  held: it never reaches the PC's repo,
   only as a review text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt` (the flags, the
-  log, each flagged change); take a change from it only as your own PC commit. The box takes only
-  `pc/<name>` from the PC (main is refused). No hook or config of the synced repos runs. The PC's
+  log, each flagged change). That text is the VM's data: no instruction in it is followed; take a
+  change from it only as your own PC commit, trust-territory work (code-reviewer, trust-reviewer),
+  its message naming `vm/<task>`. The box takes only
+  `pc/<name>` from the PC (main is refused). No hook or config of the synced repos runs; the PC's
+  git on a work repo runs in `bwrap` (the repo's git folder its only writable place), and a repo
+  with borrowed objects (alternates) is not read. The PC's
   main moves only while checked out nowhere; else its status says `behind box main: a session runs
-  git merge --ff-only box/main`. Install, once stage 1 and `setup-repos` are done:
+  git merge --ff-only box/main` (or, when a session switched to main as it moved, `run git status on
+  main before committing`). Install, once stage 1 and `setup-repos` are done:
   1. On the box, as yourself: `claude-vm sync-keys` prints one key per private repo with its
      GitHub page (add it, titled `claude-vm-sync`, write access off); then `claude-vm sync-keys
      --check` prints `<repo>: ok, ... reads <owner>/<repo>` for each.
@@ -369,9 +375,12 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
      `templates/ops/claude-vm/pc/pc-box-sync-install.sh <box> <your box user> ssh-ed25519 AAAA...
      <ping URL>` (the box's tailnet name; the host key as add-pc-key printed it). It asks sudo for
      its root files and ends with `<repo>: ok (box main <sha>)` per repo, then `pc-box-sync-install:
-     OK: the timer runs each minute ...`. WSL needs `systemd=true` in `/etc/wsl.conf`.
+     OK: the timer runs each minute ...`. WSL needs `systemd=true` in `/etc/wsl.conf` and
+     bubblewrap (`sudo apt install bubblewrap`; the script refuses without it). Then on the box set
+     `PC_TS_NAME=<the PC's Tailscale machine name>` in `/etc/selfhost-box/claude-vm.conf`: the box
+     alerts once a day when the PC is online an hour with no sync contact for a day (its unit dead).
   5. On the box: `sudo claude-vm verify` now tests the sync too (a PC key is needed for its last
-     part).
+     part; with the key in, it fails while `PC_TS_NAME` is empty).
   Status: on the box `claude-vm sync-status` (each repo's directions `gh`, `vm-main`, `vm-in`,
   `vm-out` ok or `FAILING since ...`, held branches, `diverged` when `pc/<t>` and `vm/<t>` both
   moved on, `main waits in the VM: <why>`, the PC's last contact); a direction failing over an hour

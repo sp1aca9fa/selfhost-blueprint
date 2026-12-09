@@ -212,6 +212,39 @@ test('gate_vm merge rule: a path taken from one parent is checked there; changed
   assert.match(r.out, new RegExp(`^${m2.slice(0, 12)}: \\.claude/settings\\.json: a trust folder \\(\\.claude\\)$`, 'm'));
 });
 
+test('gate_vm fix 2: a merge that keeps an older CLAUDE.md than main\'s is held on the whole change from the fork', () => {
+  const main0 = g(A, 'rev-parse', 'main');
+  branch('vm/s', 'main');
+  commit('mine', { 'src/s.txt': 's\n' });
+  branch('main', 'main');
+  commit('main1', { 'CLAUDE.md': 'rules v2\n' });
+  // merge -s ours: main1 merged, CLAUDE.md kept at v1
+  g(A, 'checkout', '-q', 'vm/s');
+  g(A, '-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-edit', '-s', 'ours', 'main');
+  const r = gate(['gate_vm', 'app', 'vm/s', 'main']);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.equal(r.out, "changes main's version: CLAUDE.md: a trust file");
+  // two VM branches, one on main0 and one on main1, merged keeping v1
+  branch('vm/p', main0);
+  commit('p', { 'src/p.txt': 'p\n' });
+  branch('vm/q', 'main');
+  commit('q', { 'src/q.txt': 'q\n' });
+  branch('vm/pq', 'vm/p');
+  g(A, '-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-edit', '-s', 'ours', 'vm/q');
+  assert.equal(g(A, 'show', 'vm/pq:CLAUDE.md'), 'rules v1');
+  const q = gate(['gate_vm', 'app', 'vm/pq', 'main']);
+  assert.equal(q.code, 1, q.out);
+  assert.match(q.out, /^changes main's version: CLAUDE\.md: a trust file$/m);
+  // passes: a normal merge of main (main1's file taken), a branch on main0 with no merge
+  branch('vm/n', 'vm/p');
+  g(A, '-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-edit', 'main');
+  assert.equal(g(A, 'show', 'vm/n:CLAUDE.md'), 'rules v2');
+  const n = gate(['gate_vm', 'app', 'vm/n', 'main']);
+  assert.equal(n.code, 0, n.out);
+  const o = gate(['gate_vm', 'app', 'vm/p', 'main']);
+  assert.equal(o.code, 0, o.out);
+});
+
 test('gate_vm F2: a held tip relabelled pc/ and extended in the VM is held on the held commit; a passed vm/ tip is not checked again', () => {
   branch('vm/bad', 'main');
   const bad = commit('weaken', { '.claude/settings.json': '{"v":"weak"}\n' });
@@ -228,7 +261,7 @@ test('gate_vm F2: a held tip relabelled pc/ and extended in the VM is held on th
   branch('vm/a2', 'vm/a');
   const c = commit('a2', { 'src/CLAUDE.md': 'x\n' });
   const a2 = gate(['gate_vm', 'app', 'vm/a2', 'main', 'vm/a']);
-  assert.equal(a2.out, `${c.slice(0, 12)}: src/CLAUDE.md: a trust file`);
+  assert.equal(a2.out, `${c.slice(0, 12)}: src/CLAUDE.md: a trust file\nchanges main's version: src/CLAUDE.md: a trust file`);
 });
 
 test('gate_commits: over GATE_MAX commits is one flag; no limit when unset', () => {

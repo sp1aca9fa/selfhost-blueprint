@@ -88,5 +88,6 @@ PUSH_KEY=.ssh/github-push
 # takes from the VM per repo a day. Empty: 4 x PUSH_MAX_MB.
 SYNC_DAY_MB=800
 # Your PC's Tailscale name (the first part of its MagicDNS name, as `tailscale status` lists it): online for an
-# hour with no sync contact alerts once a day (its sync unit is dead). Empty: not checked.
+# hour with no sync contact for a day alerts once a day (its sync unit is dead). Empty: not checked, and verify
+# fails once the PC's key is in.
 PC_TS_NAME=
