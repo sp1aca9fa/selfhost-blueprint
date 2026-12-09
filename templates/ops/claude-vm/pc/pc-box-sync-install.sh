@@ -144,7 +144,7 @@ echo "installed: $LIB, $CONF, $KH, $UNITS/pc-box-sync.{service,timer}"
   printf 'deny\t%s(~/.local/state/pc-box-sync/**)\n' Edit Write
 } | js apply
 
-PC_BOX_SYNC_ROOT="$R" "$LIB/pc-box-sync.sh" --check || die "a repo did not answer on the box (above); fix it and rerun; the timer is not started"
+PC_BOX_SYNC_ROOT="$R" "$LIB/pc-box-sync.sh" --check || die "a repo failed its check (above: the box did not answer, or FAIL jail: bwrap with its git folder); fix it and rerun; the timer is not started"
 curl -fsS -m 10 -o /dev/null --data-raw "pc-box-sync: installed" "$HC/log" || die "the ping URL did not answer 2xx; check it and rerun; the timer is not started"
 systemctl --user daemon-reload && systemctl --user enable --now pc-box-sync.timer
 echo "$NAME: OK: the timer runs each minute (systemctl --user status pc-box-sync.timer); undo: $0 --uninstall"

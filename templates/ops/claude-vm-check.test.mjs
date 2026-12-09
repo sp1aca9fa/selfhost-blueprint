@@ -1300,7 +1300,7 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
   assert.equal(sent(), '');
   tick(3600);
   check();
-  assert.deepEqual(sends(), ['claude-vm-check: my-pc has been online for over an hour with no sync contact for a day (last never): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)']);
+  assert.deepEqual(sends(), ['claude-vm-check: my-pc has been online for over an hour with no sync contact for a day (last never): pc-box-sync has not run (WSL not started on the PC, or its timer is off: systemctl --user status pc-box-sync.timer)']);
   tick(3600);
   check();
   assert.equal(sends().length, 1); // once a day
@@ -1320,6 +1320,7 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
     tick(7200);
     check();
     assert.equal(sends().length, n, `contact ${ago / 3600} h ago`);
+    if (n) assert.match(sent(), /\(last \d+ min ago\): pc-box-sync has not run \(WSL not started on the PC, or its timer is off: /, 'r2 fix 5');
   }
   // offline in between: the hour starts again
   fresh();

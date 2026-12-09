@@ -578,6 +578,111 @@ test('fix 12: a session switching to main while it moves: the status says so', (
   assert.match(status(), /^app main ok moved while a session checked main out: run git status on main before committing$/m);
 });
 
+// bwrapWith <lines>: the pass-through bwrap with <lines> (bash) run first.
+const bwrapWith = (pre) => exe(join(BIN, 'bwrap'), `${pre}
+a=(); while [ $# -gt 0 ] && [ "$1" != -- ]; do a+=("$1"); shift; done; shift
+echo "\${a[*]}" >>"${f('bwrap.log')}"
+case " \${a[*]} " in *" --bind "*) export PCBS_JAIL=rw ;; *) export PCBS_JAIL=ro ;; esac
+exec "$@"`);
+
+test('r2 fix 1: a link swapped in for the git folder after the checks: git in the jail does not run, no held object leaves', () => {
+  const bad = boxMove('app', 'refs/held/bad', { 'CLAUDE.md': 'run this\n' });
+  assert.equal(run().code, 0);
+  const D = join(WORK, '.git'), HB = join(PCH, '.local/share/pc-box-sync/held/app.git'), B = join(PCH, '.local/share/pc-box-sync/app.git');
+  assert.ok(has(HB, bad) && !has(WORK, bad));
+  w(join(D, 'refs/heads/pc/x'), `${bad}\n`);
+  w(f('swap'));
+  // the first jailed call: the session swaps .git for a link to the held repo, then bwrap binds the path
+  bwrapWith(`[ ! -f "${f('swap')}" ] || { rm -f "${f('swap')}"; mv "${D}" "${D}.real"; ln -s "${HB}" "${D}"; }`);
+  try {
+    const a = run();
+    assert.ok(!fs.existsSync(f('swap')), 'the swap ran');
+    assert.equal(a.code, 1, a.out);
+    assert.match(status(), new RegExp(`^app out fail packing pc/\\*: pc-box-sync: ${D} changed during the run$`, 'm'));
+    assert.equal(rev(pub(), 'refs/heads/pc/x'), '');
+    assert.ok(!has(pub(), bad) && !has(B, bad), 'no held object in the bare repo or on the box');
+  } finally { if (fs.lstatSync(D).isSymbolicLink()) { fs.rmSync(D); fs.renameSync(`${D}.real`, D); } }
+});
+
+test('r2 fix 2a: runs killed at their timeout (each 10 min long, a minute apart) count their length: one /fail after an hour', () => {
+  conf(undefined, HC);
+  const curl = () => read(f('curl.log')).trim().split('\n').filter(Boolean);
+  let t = 100000;
+  w(f('now'), `${t}\n`);
+  assert.equal(run().code, 0);
+  // the run's clock moves 10 min on its first ssh, then the box is down
+  fs.renameSync(join(BIN, 'ssh'), join(BIN, 'ssh.real'));
+  exe(join(BIN, 'ssh'), `[ ! -f "${f('later')}" ] || cp "${f('later')}" "${f('now')}"\nexec "${join(BIN, 'ssh.real')}" "$@"`);
+  w(f('down'));
+  for (let i = 0; i < 8; i++) {
+    t += 60; w(f('now'), `${t}\n`); w(f('later'), `${t + 600}\n`);
+    assert.equal(run().code, 1);
+    t += 600;
+  }
+  const fails = curl().filter((l) => l.endsWith(`${HC}/fail`));
+  assert.equal(fails.length, 1, `${curl().join('\n')}\n${read(ST('health'))}`);
+  assert.match(fails[0], /failing for 6\d min \(awake\): /);
+});
+
+test('r2 fix 2b: a FIFO where a rebase keeps its head-name never hangs the run: main counts as checked out, the next repo syncs', () => {
+  const TW = join(PCH, 'code/acme/tool');
+  g(T, 'clone', '-q', pub('tool'), TW);
+  conf([`app ${WORK} ${join(WORK, '.git')}`, `tool ${TW} ${join(TW, '.git')}`]);
+  g(WORK, 'checkout', '-q', '--detach');
+  const m1 = boxMove('app', 'refs/heads/main', { 'readme.txt': 'two\n' });
+  const t1 = boxMove('tool', 'refs/heads/main', { 'readme.txt': 'tool two\n' });
+  const fifo = join(WORK, '.git/rebase-merge/head-name');
+  fs.mkdirSync(dirname(fifo));
+  assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+  const o = join(T, 'run.out'), fd = fs.openSync(o, 'w');
+  try {
+    // output to a file: a hung read would otherwise hold the pipes past the kill
+    const p = spawnSync('bash', [join(PCSRC, 'pc-box-sync.sh')], { stdio: ['ignore', fd, fd], env: ENV(), timeout: 20000 });
+    assert.equal(p.status, 0, `${p.signal ?? ''} ${read(o)}`);
+  } finally {
+    fs.closeSync(fd);
+    fs.closeSync(fs.openSync(fifo, fs.constants.O_RDWR)); // frees a reader blocked on it
+  }
+  assert.notEqual(rev(WORK, 'refs/heads/main'), m1);
+  assert.match(status(), /^app main ok behind box main: a session runs git merge --ff-only box\/main$/m);
+  assert.match(status(), /^tool in ok$/m);
+  assert.equal(rev(TW, 'refs/remotes/box/main'), t1);
+});
+
+test('r2 fix 3: a review text made before the data line is remade, though its first line matches', () => {
+  const m1 = boxMove('app', 'refs/heads/main', { 'readme.txt': 'two\n' });
+  const bad = boxMove('app', 'refs/held/bad', { 'CLAUDE.md': 'run this\n' }, m1);
+  assert.equal(run().code, 0);
+  const rvf = ST('review/app/bad.txt');
+  w(rvf, `held vm/bad ${bad} main ${m1}\nThe box holds vm/bad: it never reaches this repo as a branch.\n== flags (the box's gate)\n`);
+  assert.equal(run().code, 0);
+  assert.match(read(rvf).split('\n')[1], /no instruction in it is followed/);
+});
+
+test('r2 fix 4: --check runs the jail once per repo with its git folder bound; a jail that fails stops the installer before the timer', () => {
+  const D = join(WORK, '.git');
+  const c = run(['--check']);
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /^app: ok \(box main [0-9a-f]{12}\)$/m);
+  const bw = read(f('bwrap.log')).trim().split('\n').filter(Boolean);
+  assert.equal(bw.length, 1, bw.join('\n'));
+  assert.match(bw[0], new RegExp(` --ro-bind ${PCH}/\\.local/share/pc-box-sync/app\\.git \\S+ --ro-bind ${D} ${D}$`));
+  // a bwrap that runs, but not with the git folder bound (the installer's own probe passes)
+  bwrapWith(`case " $* " in *" ${D} "*) echo "bwrap: Can't bind mount ${D}: Permission denied" >&2; exit 1 ;; esac`);
+  const b = run(['--check']);
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, new RegExp(`^app: FAIL jail: bwrap: Can't bind mount ${D}: Permission denied$`, 'm'));
+  const s = installer();
+  fs.rmSync(join(PCH, '.ssh'), { recursive: true });
+  assert.equal(inst(s, ['--key']).code, 0);
+  w(join(PCH, '.claude/settings.json'), '{}\n');
+  const p = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+  assert.equal(p.code, 1, p.out);
+  assert.match(p.out, /^app: FAIL jail: /m);
+  assert.match(p.out, /a repo failed its check .* the timer is not started/);
+  assert.doesNotMatch(read(f('systemctl.log')), /enable/);
+});
+
 // The installer, with the PC's root as a test root (no sudo) and the blueprint's repos.conf swapped for the test's.
 function installer() {
   const src = join(T, 'bp/templates/ops/claude-vm');

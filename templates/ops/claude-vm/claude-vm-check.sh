@@ -345,7 +345,7 @@ print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
           t="$(val "$P.pc-online")" || { t="$NOW"; put "$P.pc-online" "$NOW"; }
           c=0; for x in "$STD"/.pc-*; do v="$(val "$x")" || continue; [ "$v" -le "$c" ] || c="$v"; done
           if [ $((NOW - t)) -ge 3600 ] && [ $((NOW - c)) -ge 86400 ]; then
-            alert_once sync-pc "$PC_TS_NAME has been online for over an hour with no sync contact for a day (last $([ "$c" = 0 ] && echo never || echo "$(ago $((NOW - c))) ago")): its pc-box-sync timer is not running (on the PC: systemctl --user status pc-box-sync.timer)"
+            alert_once sync-pc "$PC_TS_NAME has been online for over an hour with no sync contact for a day (last $([ "$c" = 0 ] && echo never || echo "$(ago $((NOW - c))) ago")): pc-box-sync has not run (WSL not started on the PC, or its timer is off: systemctl --user status pc-box-sync.timer)"
           fi ;;
         offline) rm -f "$P.pc-online" ;;
         absent) rm -f "$P.pc-online"; alert_once sync-pc-name "PC_TS_NAME=$PC_TS_NAME is not a machine of the tailnet (tailscale status): the PC's sync is unchecked" ;;

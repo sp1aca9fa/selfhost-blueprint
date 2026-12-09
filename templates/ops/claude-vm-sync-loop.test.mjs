@@ -434,19 +434,21 @@ test('the rehearsal: PC -> box -> VM and back, held branches, main moves, a swap
     assert.ok(!fs.existsSync(f('swap')), 'the swap happened');
     assert.ok(fs.existsSync(join(WORK, '.git-real')));
     assert.equal(pwned(), '', 'a planted command ran');
-    // app's run went on into the swapped folder, as data; sub's git folder went away with the old .git (its
-    // modules/), so sub fails, named, nothing written for it.
+    // app's out ran before the swap; its in then found another folder at .git (r2 fix 1, the dev:ino pin): no
+    // jailed git ran there, held and main skipped. sub's git folder went away with the old .git (its modules/),
+    // so sub fails, named, nothing written for it.
     assert.equal(p8.code, 1, p8.out);
-    assert.equal(p8.last, 'pc-box-sync: FAIL: sub out,sub in (~/.local/state/pc-box-sync/status)');
-    for (const d of ['out', 'in', 'held']) assert.match(pstat(), new RegExp(`^app ${d} ok$`, 'm'));
-    // the swapped folder's HEAD names pc/t1 (cloned from the work repo): its main, checked out nowhere, moves
-    assert.match(pstat(), new RegExp(`^app main ok moved ${s12(M2)} -> ${s12(M3)}$`, 'm'));
+    assert.equal(p8.last, 'pc-box-sync: FAIL: app in,sub out,sub in (~/.local/state/pc-box-sync/status)');
+    assert.match(pstat(), /^app out ok$/m);
+    const GD = join(WORK, '.git');
+    assert.ok(pstat().split('\n').includes(`app in fail cannot read ${GD}/objects: pc-box-sync: ${GD} changed during the run`), pstat());
+    for (const d of ['held', 'main']) assert.match(pstat(), new RegExp(`^app ${d} skipped \\(in failed\\)$`, 'm'));
     assert.match(pstat(), new RegExp(`^sub out fail no git folder at ${join(WORK, '.git/modules/sub')}$`, 'm'));
-    assert.equal(rev(join(WORK, '.git'), 'refs/remotes/box/main'), M3);
+    assert.notEqual(rev(GD, 'refs/remotes/box/main'), M3, 'nothing written into the swapped folder');
     fs.rmSync(join(WORK, '.gitattributes'));
     fs.rmSync(join(WORK, '.git'), { recursive: true });
     fs.renameSync(join(WORK, '.git-real'), join(WORK, '.git'));
-    say(`pc .git swapped for one with a filter, insteadOf and sshCommand, mid-run: nothing runs (app went on into the swapped folder as data; sub failed, named, as its git folder left with the old .git: ${p8.last})`);
+    say(`pc .git swapped for one with a filter, insteadOf and sshCommand, mid-run: nothing runs (app's in stopped: the folder at .git changed during the run, the dev:ino pin; nothing ran or was written there; sub failed, named, as its git folder left with the old .git: ${p8.last})`);
 
     step = 9;
     const T1B = commit(WORK, 'pc/t1: more', { 'src/t1b.txt': 'more\n' });
