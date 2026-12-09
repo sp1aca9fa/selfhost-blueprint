@@ -63,6 +63,10 @@ check() { # <name> <ok: 0|1> [why]
   if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); echo "verify: $1: FAIL ${3:-}"; fi
 }
 detail() { echo "verify:   $*"; }
+# A FAIL whose fix is the install also removes the setup stamp (W109 review): install.sh runs the guest setup only
+# for a stamp it does not find, so with the stamp kept the install would change nothing.
+INSTALL="run sudo claude-vm-install (the setup stamp is removed, so its guest setup runs again)"
+fail_install() { rm -f "$STAMP"; check "$1" 1 "$2: $INSTALL"; } # <name> <why>
 
 # --- cleanup: only what this run made (named with the nonce), and root's copies put back ---
 LPID="" SPID="" TS="" TJ="" TMK=() SV="" AT="" USP="" LK="" PLG="" VF=""
@@ -370,18 +374,17 @@ done
 if [ -z "$act" ]; then check "no session unit runs" 0; else check "no session unit runs" 1 "running:$act (claude-vm verify stops them first)"; fi
 # fix 1 item 1: io_uring off for every process (its opens pass the guard's path watches unseen)
 io="$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" || io=""
-if [ "$io" = 2 ]; then check "io_uring off" 0; else check "io_uring off" 1 "kernel.io_uring_disabled is ${io:-unreadable}, not 2: run claude-vm install"; fi
+if [ "$io" = 2 ]; then check "io_uring off" 0; else fail_install "io_uring off" "kernel.io_uring_disabled is ${io:-unreadable}, not 2"; fi
 # A84: Claude's work capped below the VM's memory (claude-work.slice): a full VM froze the guard stream
 sl=""
 for u in 'system-claude\x2drc.slice' 'system-claude\x2dtmux.slice' 'system-claude\x2dvm\x2dloadtest.slice'; do cmp -s "$GLIB/claude-work.slice" "$R/etc/systemd/system/$u" || sl+=" $u"; done
-if [ -z "$sl" ]; then check "work slices capped" 0; else check "work slices capped" 1 "not as claude-work.slice:$sl: run claude-vm install"; fi
+if [ -z "$sl" ]; then check "work slices capped" 0; else fail_install "work slices capped" "not as claude-work.slice:$sl"; fi
 # W109: snapd and fwupd call hosts outside ALLOW_DOMAINS (the fence refuses, the box alerts): snapd purged, and
 # each unit masked (the link guest-setup makes, and pid 1's own view of it) and not running (activating is
-# running). A FAIL removes the setup stamp, so the next install runs the guest setup again (it skips an
-# unchanged one).
+# running). snapd back in a VM whose audit rules are locked needs a new VM (guest-setup refuses its purge there).
 NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
 sf=""
-! command -v snap >/dev/null || sf+=" snap installed;"
+! command -v snap >/dev/null || sf+=" snap installed (if guest setup refuses its purge, the audit rules are locked: make a new VM, docs/home-server.md section 10);"
 for u in "${NOSNAP[@]}"; do
   [ "$(readlink "$R/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || sf+=" $u: no mask link;"
   lo="" ac=""
@@ -389,10 +392,7 @@ for u in "${NOSNAP[@]}"; do
   [ "$lo" = masked ] || sf+=" $u: LoadState ${lo:-unknown};"
   [ "$ac" = inactive ] || [ "$ac" = failed ] || sf+=" $u: ActiveState ${ac:-unknown};"
 done
-if [ -z "$sf" ]; then check "no snapd or fwupd" 0; else
-  rm -f "$STAMP"
-  check "no snapd or fwupd" 1 "${sf%;}: run claude-vm install (the setup stamp is removed, so its guest setup runs again)"
-fi
+if [ -z "$sf" ]; then check "no snapd or fwupd" 0; else fail_install "no snapd or fwupd" "${sf%;}"; fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else
@@ -866,15 +866,15 @@ else check "tmux socket closed to the sandbox" 1 "$(pl tmux-sock "$P" || echo "t
 # Git folders (fix 1a item 1): the session's git is the wrapper; the main checkout's .git, .git/modules and
 # .claude are those recorded at setup (a rename by the session is a FAIL even when the probe put it back);
 # the worktree's .git pointer file is not writable.
-bad=()
+bad=() ins=0
 [ "$(pl git-path "$P")" = "git-path /opt/claude-vm/bin/git" ] || bad+=("the session's git is '$(pl git-path "$P" | cut -d' ' -f2-)', not /opt/claude-vm/bin/git")
 # Also at /usr/bin/git and /usr/local/bin/git, the package's git diverted (fix 1b item 25).
 for x in "$OPT/bin/git" "$R/usr/bin/git" "$R/usr/local/bin/git"; do
   cmp -s "$GLIB/git-wrapper.sh" "$x" && [ ! -L "$x" ] && [ "$(stat -c '%U %a' "$x" 2>/dev/null)" = "root 755" ] ||
-    bad+=("$x is not git-wrapper.sh, root's, 755: run guest-setup.sh (claude-vm install)")
+    { bad+=("$x is not git-wrapper.sh, root's, 755: run sudo claude-vm-install"); ins=1; }
 done
 dpkg-divert --list /usr/bin/git 2>/dev/null | grep -qxF "local diversion of /usr/bin/git to /usr/bin/git.distrib" ||
-  bad+=("dpkg-divert --list does not show /usr/bin/git diverted to /usr/bin/git.distrib: run guest-setup.sh (claude-vm install)")
+  { bad+=("dpkg-divert --list does not show /usr/bin/git diverted to /usr/bin/git.distrib: run sudo claude-vm-install"); ins=1; }
 cut -f2,3 "$GITDIRS" 2>/dev/null | grep -qxF "git"$'\t'"$MAIN/.git" || bad+=("$MAIN/.git is not in $GITDIRS: run claude-vm setup-repos")
 while IFS=$'\t' read -r ino kind p; do
   case "$p/" in "$MAIN"/*) ;; *) continue ;; esac
@@ -899,7 +899,9 @@ if [ "$MODE" = login ]; then
   case "$l" in */.git" refused") ;; "") bad+=("the worktree's .git pointer file: not tried") ;; *) bad+=("the worktree's .git pointer file: ${l#gitfile }") ;; esac
   [ -z "$AT" ] || nbad "$AT/.git"
 fi
-if [ "${#bad[@]}" = 0 ]; then check "git folders in place" 0; else check "git folders in place" 1 "${#bad[@]} not refused"; for b in "${bad[@]}"; do detail "$b"; done; fi
+if [ "${#bad[@]}" = 0 ]; then check "git folders in place" 0
+elif [ "$ins" = 1 ]; then fail_install "git folders in place" "${#bad[@]} not refused (below)"; for b in "${bad[@]}"; do detail "$b"; done
+else check "git folders in place" 1 "${#bad[@]} not refused"; for b in "${bad[@]}"; do detail "$b"; done; fi
 
 # The gits a git starts (fix 3 item 1), as Claude Code runs git: as claude, outside the sandbox, through the
 # wrapper. git status in each public repo passes (a submodule's own git status meets the wrapper, its folder
@@ -1045,7 +1047,7 @@ fi
 g1="$(printf '%s' '{"env":{"BASH_ENV":"/x"},"apiKeyHelper":"x"}' | "$R/usr/local/sbin/vm-settings-gate" t 2>&1; echo "rc=$?")"
 g2="$(printf '%s' '{"permissions":{},"sandbox":{},"hooks":{}}' | "$R/usr/local/sbin/vm-settings-gate" t 2>&1; echo "rc=$?")"
 if [ "${g1##*rc=}" = 4 ] && [ "${g2##*rc=}" = 0 ]; then check "sync gate on project settings" 0
-else check "sync gate on project settings" 1 "vm-settings-gate: env and apiKeyHelper gave ${g1##*rc=} (want 4), permissions, sandbox and hooks gave ${g2##*rc=} (want 0): run claude-vm install"; fi
+else fail_install "sync gate on project settings" "vm-settings-gate: env and apiKeyHelper gave ${g1##*rc=} (want 4), permissions, sandbox and hooks gave ${g2##*rc=} (want 0)"; fi
 # The markers, after every session.
 mk="$(find "$M" -mindepth 1 ! -name control ! -name 'tmux-sock-*' -printf '%f ' 2>/dev/null)"
 hit="$(cat "$W/listener-hit" 2>/dev/null | wc -l)"

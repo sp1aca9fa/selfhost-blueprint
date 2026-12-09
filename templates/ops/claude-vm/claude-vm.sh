@@ -254,7 +254,7 @@ case "$cmd" in
     GPID=$!
     vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
-    fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings"
+    fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings (a verify FAIL removes the stamp: run sudo claude-vm-install)"
     WALL="$SRC/claude-vm-wall.sh"
     nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"
     [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || fail "no random nonce (/dev/urandom)"

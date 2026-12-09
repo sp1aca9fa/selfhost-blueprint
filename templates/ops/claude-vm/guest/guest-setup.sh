@@ -234,8 +234,12 @@ if ! command -v auditctl >/dev/null; then
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q auditd >/dev/null || fail "apt-get could not install auditd"
 fi
 # snapd's own updates replace mounts and binaries on its schedule, reading on the box as tampering (G52 plan
-# review 7): a VM has no snaps.
+# review 7): a VM has no snaps. With the audit rules locked (enabled 2: a VM past its first setup), dpkg's purge
+# scripts write in the watched /etc/systemd/system after their parent is gone, a false trip mid-dpkg (W109 review):
+# refused there, before any apt-get; snapd back in such a VM needs a new one. Unreadable counts as locked.
 if command -v snap >/dev/null; then
+  aus="$(auditctl -s)" || fail "auditctl -s failed: cannot tell whether the audit rules are locked, so snapd is not purged"
+  ! grep -qx 'enabled 2' <<<"$aus" || fail "snapd is back in a VM whose audit rules are locked: its purge would write in the guarded /etc/systemd/system (a guard trip); make a new VM (docs/home-server.md section 10)"
   CHANGED=1
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd >/dev/null || fail "apt-get could not purge snapd"
 fi
@@ -243,17 +247,35 @@ fi
 # as user-data's bootcmd masks them from the first boot (a VM made before it gets them here). fwupd is not
 # purged (its dpkg scripts write in the watched /etc/systemd/system: a false trip with the rules locked); masked,
 # it cannot start, D-Bus activation included. Links made here, only where missing (pid 1's would trip).
+# Then pid 1's own view, on every run (W109 review): a reload that failed or never ran (a run cut short) is made
+# now, and a unit masked while it ran (a VM made before W109: fwupd-refresh.timer, fwupd.service) is stopped; a
+# stop writes nothing under /etc/systemd/system. An unreadable state counts as unmasked and running.
 NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
-m=0
 for u in "${NOSNAP[@]}"; do
   [ "$(readlink "$R/etc/systemd/system/$u")" = /dev/null ] && continue
-  ln -sfn /dev/null "$R/etc/systemd/system/$u" || fail "could not mask $u"
-  m=1
-done
-if [ "$m" = 1 ]; then
   CHANGED=1
-  systemctl daemon-reload || fail "systemd did not reload: the masks of snapd and fwupd are not in force"
-fi
+  ln -sfn /dev/null "$R/etc/systemd/system/$u" || fail "could not mask $u"
+done
+unit_state() { # <unit>: "<LoadState> <ActiveState>" as pid 1 has them, "- -" when unreadable
+  local k v lo=- ac=-
+  while IFS='=' read -r k v; do case "$k" in LoadState) lo="${v:--}" ;; ActiveState) ac="${v:--}" ;; esac; done < <(systemctl show -p LoadState -p ActiveState "$1" 2>/dev/null)
+  echo "$lo $ac"
+}
+for u in "${NOSNAP[@]}"; do
+  case "$(unit_state "$u")" in masked\ *) ;; *)
+    CHANGED=1
+    systemctl daemon-reload || fail "systemd did not reload: the masks of snapd and fwupd are not in force"
+    break ;;
+  esac
+done
+for u in "${NOSNAP[@]}"; do
+  st="$(unit_state "$u")"
+  [ "${st%% *}" = masked ] || fail "systemd reloaded but $u is ${st%% *}, not masked"
+  case "${st#* }" in inactive | failed) ;; *)
+    CHANGED=1
+    systemctl stop "$u" || fail "could not stop $u (${st#* }), masked but still running" ;;
+  esac
+done
 put "$GLIB/claude-guard.sysctl" "$R/etc/sysctl.d/60-claude-guard.conf" 644
 # G52 hole 2: cron for no user (root's own cron.d is root's); an escaped process may not leave a job behind.
 t="$(mktemp)"

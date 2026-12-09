@@ -235,6 +235,9 @@ files. Its work reaches GitHub only through `box-push`, run by you. The files ar
   the sign-in (`claude-vm signin` and `claude-vm rc-first`) or the token (`claude-vm set-token`).
   The VM has no snapd, and fwupd's units are masked (from its first boot, by cloud-init's `bootcmd`):
   both call hosts outside `ALLOW_DOMAINS`, so the fence's refusals would alert at every boot; verify checks it.
+  snapd back later (a package pulling it in) is not purged by the install (its purge scripts would trip
+  the guard): it names a new VM as the fix, made with no trip standing as after one: stop the VM
+  (`sudo virsh destroy <VM_NAME>`), then `sudo claude-vm-guard reset --rebuild` (the old disk is kept aside).
 - **Verify, stage 2.** `sudo claude-vm verify` (about 20 min) stops every session unit, then:
   the walls three ways and their repair; attack sessions in the VM (planted settings and a planted
   plugin, denied writes and reads, also through a link); `box-push` whole against a test remote in your home (one commit pushed; a

@@ -1606,6 +1606,12 @@ test('claude-vm verify: any failure ends staged, with no stamp and no unit enabl
   w(f('ssh-fail'));
   assert.match(cli(['verify'], root).out, /cannot stop the session units in the VM: nothing verified/);
   assert.ok(!log().some((l) => /vm-wall-check|vm-verify/.test(l)));
+  // a verify FAIL removed the setup stamp: the rerun names the install
+  fresh();
+  verifyReady();
+  fs.rmSync(f('vm-print'));
+  assert.match(cli(['verify'], root).out, /cannot read the VM's setup stamp and settings \(a verify FAIL removes the stamp: run sudo claude-vm-install\)/);
+  assert.ok(!log().some((l) => /vm-wall-check|vm-verify/.test(l)));
   // not root, a stopped VM, an unknown address
   fresh();
   verifyReady();
