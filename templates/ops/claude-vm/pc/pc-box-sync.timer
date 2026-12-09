@@ -1,0 +1,11 @@
+# pc-box-sync (W111): at login and each minute. The box's alert names it: systemctl --user status pc-box-sync.timer
+[Unit]
+Description=pc-box-sync each minute (W111)
+
+[Timer]
+OnStartupSec=15s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,515 @@
+// Tests for the PC's side of the W111 sync (plan piece 5, chunk 5): pc-box-sync.sh (out, in, held, main, the
+// pings) and pc-box-sync-install.sh (the conf, the files, the settings entries and their undo). Real git on temp
+// repos. The box is its pub and in mirrors as local bare repos behind the real box-sync-serve and pre-receive
+// hook, reached through a fake ssh (owner@box), never the network. Fakes: ssh, id, getent, date, curl,
+// systemctl. The PC's work repo plants hooks and config that would write to $T/pwned if anything ran them.
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const OPS = dirname(fileURLToPath(import.meta.url));
+const VM = join(OPS, 'claude-vm');
+const PCSRC = join(VM, 'pc');
+const HC = 'https://hc.example.com/ping/abc';
+
+let T, ROOT, FAKE, BIN, LIBVM, H, SD, PCH, PCR, WORK;
+const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p);
+const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
+const pub = (repo = 'app') => join(SD, `pub/${repo}.git`), inn = (repo = 'app') => join(SD, `in/${repo}.git`);
+const pwned = () => read(join(T, 'pwned'));
+const GENV = () => ({ PATH: process.env.PATH, HOME: T, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Owner', GIT_AUTHOR_EMAIL: 'owner@example.com', GIT_COMMITTER_NAME: 'Owner', GIT_COMMITTER_EMAIL: 'owner@example.com' });
+function gx(dir, args) {
+  return spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'init.defaultBranch=main',
+    '-c', 'protocol.file.allow=always', '-C', dir, ...args], { encoding: 'utf8', env: GENV() });
+}
+function g(dir, ...args) {
+  const p = gx(dir, args);
+  assert.equal(p.status, 0, `git ${args.join(' ')}: ${p.stderr}`);
+  return p.stdout.trim();
+}
+const rev = (dir, ref) => gx(dir, ['rev-parse', '-q', '--verify', ref]).stdout.trim();
+const has = (dir, sha) => gx(dir, ['cat-file', '-e', sha]).status === 0;
+function commit(dir, msg, files = {}) {
+  for (const [p, v] of Object.entries(files)) { w(join(dir, p), v); g(dir, 'add', '--', p); }
+  g(dir, 'commit', '-q', '--allow-empty', '-m', msg);
+  return g(dir, 'rev-parse', 'HEAD');
+}
+const seed = (repo = 'app') => join(T, 'seed', repo);
+// boxMove <repo> <ref on the box> <files> [<from>]: a commit in the box's seed, pushed into pub (or in for refs/held).
+function boxMove(repo, ref, files, from = 'main') {
+  const s = seed(repo);
+  g(s, 'checkout', '-q', '-B', 'work', from);
+  const c = commit(s, `${ref}: work`, files);
+  g(s, 'push', '-q', ref.startsWith('refs/held/') ? inn(repo) : pub(repo), `${c}:${ref}`);
+  if (ref === 'refs/heads/main') g(s, 'update-ref', 'refs/heads/main', c);
+  return c;
+}
+function evil(label) { const p = join(T, 'evil', label); exe(p, `echo ${label} >>"${join(T, 'pwned')}"`); return p; }
+// plant <git folder>: every hook git could run and config that names a command.
+function plant(gd) {
+  fs.mkdirSync(join(gd, 'hooks'), { recursive: true });
+  for (const h of ['reference-transaction', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'fsmonitor-watchman']) {
+    evil(h); // the hook as named in the folder the planted core.hooksPath points at
+    fs.copyFileSync(evil(`hook-${h}`), join(gd, 'hooks', h));
+    fs.chmodSync(join(gd, 'hooks', h), 0o755);
+  }
+  fs.appendFileSync(join(gd, 'config'), `[core]\n\tfsmonitor = ${evil('fsmonitor')}\n\tsshCommand = ${evil('ssh-cmd')}\n` +
+    `\thooksPath = ${join(T, 'evil')}\n\talternateRefsCommand = ${evil('alt-refs')}\n[uploadpack]\n\tpackObjectsHook = ${evil('pack-hook')}\n` +
+    `[filter "x"]\n\tclean = ${evil('clean')}\n\tsmudge = ${evil('smudge')}\n\tprocess = ${evil('process')}\n` +
+    `[diff "x"]\n\ttextconv = ${evil('textconv')}\n\tcommand = ${evil('ext-diff')}\n[url "${join(T, 'nowhere')}/"]\n\tinsteadOf = owner@box:\n`);
+}
+
+beforeEach(() => {
+  T = fs.mkdtempSync(join(tmpdir(), 'pc-box-sync-'));
+  [ROOT, FAKE, BIN, PCR] = ['root', 'fake', 'bin', 'pcroot'].map((d) => join(T, d));
+  H = r('home/owner');
+  SD = join(H, '.local/share/claude-vm/sync');
+  PCH = join(T, 'pchome');
+  WORK = join(PCH, 'code/acme/app');
+  fs.mkdirSync(join(T, 'tmp'), { recursive: true });
+  fs.mkdirSync(FAKE, { recursive: true });
+  // The box: box-sync-serve and its hook as install lays them out, the pub and in mirrors of app and tool.
+  LIBVM = join(T, 'lib/claude-vm');
+  fs.cpSync(VM, LIBVM, { recursive: true });
+  fs.copyFileSync(join(OPS, 'box/box-common.sh'), join(T, 'lib/box-common.sh'));
+  fs.mkdirSync(join(LIBVM, 'sync-hooks'));
+  fs.symlinkSync('../box-sync-pre-receive.sh', join(LIBVM, 'sync-hooks/pre-receive'));
+  w(join(LIBVM, 'guest/repos.conf'), 'acme/app public\nacme/tool private app tool tool\n');
+  w(r('.box-test-root'));
+  w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=$/m, 'OWNER_USER=owner')
+    .replace(/^PUSH_FREE_FLOOR_GB=.*$/m, 'PUSH_FREE_FLOOR_GB=0'));
+  fs.mkdirSync(r('var/lib/selfhost-box/claude-vm-sync'), { recursive: true, mode: 0o700 });
+  for (const repo of ['app', 'tool']) {
+    g(T, 'init', '-q', seed(repo));
+    commit(seed(repo), `${repo}: one`, { 'readme.txt': `${repo}\n` });
+    g(T, 'clone', '-q', '--bare', seed(repo), pub(repo));
+    g(T, 'init', '-q', '--bare', inn(repo));
+    w(join(inn(repo), 'objects/info/alternates'), `${join(pub(repo), 'objects')}\n`);
+  }
+  exe(join(BIN, 'ssh'), `echo "ssh $*" >>"${f('ssh.log')}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -[FiopSlcEJLRDWwbBeIm]) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"; shift; cmd="$*"
+[ ! -f "${f('down')}" ] || { echo "ssh: connect to host box port 22: Connection timed out" >&2; exit 255; }
+case "$host" in
+  owner@box)
+    exec env -i "PATH=$PATH" BOX_ROOT="${ROOT}" HOME="${H}" "SSH_ORIGINAL_COMMAND=$cmd" bash "${join(LIBVM, 'box-sync-serve.sh')}" ;;
+  *) echo "fake ssh: unknown host $host" >&2; exit 255 ;;
+esac`);
+  exe(join(BIN, 'id'), 'case "$1" in -u) echo 1000 ;; -un) echo owner ;; *) echo uid=1000 ;; esac');
+  exe(join(BIN, 'getent'), '[ "$1 $2" = "passwd owner" ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"');
+  exe(join(BIN, 'date'), `if [ "$*" = +%s ] && [ -f "${f('now')}" ]; then cat "${f('now')}"; else exec /usr/bin/date "$@"; fi`);
+  exe(join(BIN, 'curl'), `echo "$*" >>"${f('curl.log')}"\n[ ! -f "${f('curl-fail')}" ] || exit 22`);
+  exe(join(BIN, 'systemctl'), `echo "$*" >>"${f('systemctl.log')}"\n[ "$*" != "--user is-system-running" ] || cat "${f('sysstate')}" 2>/dev/null || echo running`);
+  // The PC: its root (/etc), the key, the work repo (main checked out) with planted hooks and config.
+  w(join(PCR, '.pc-test-root'));
+  w(join(PCR, 'etc/pc-box-sync.known_hosts'), 'box-sync ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake\n');
+  w(join(PCH, '.ssh/box-sync'), 'not a real key\n');
+  conf();
+  g(T, 'clone', '-q', pub(), WORK);
+  plant(join(WORK, '.git'));
+  w(join(PCH, '.gitconfig'), `[core]\n\thooksPath = ${join(T, 'evil')}\n\tsshCommand = ${evil('home-ssh')}\n\tfsmonitor = ${evil('home-fsmonitor')}\n`);
+});
+afterEach(() => {
+  assert.equal(pwned(), '', 'something ran a planted hook, filter or command');
+  fs.rmSync(T, { recursive: true, force: true });
+});
+
+function conf(lines = [`app ${join(PCH, 'code/acme/app')} ${join(PCH, 'code/acme/app/.git')}`], hc = '') {
+  w(join(PCR, 'etc/pc-box-sync.conf'), ['BOX=box', 'BOX_USER=owner', `PC_HC_URL=${hc}`, ...lines, ''].join('\n'));
+}
+const ENV = (x = {}) => ({ PATH: `${BIN}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: PCH, PC_BOX_SYNC_ROOT: PCR, LC_ALL: 'C', TMPDIR: join(T, 'tmp'), ...x });
+function run(args = [], env = {}, script = join(PCSRC, 'pc-box-sync.sh')) {
+  const p = spawnSync('bash', [script, ...args], { encoding: 'utf8', env: ENV(env), timeout: 120000 });
+  return { code: p.status, out: p.stdout + p.stderr, last: p.stdout.trim().split('\n').pop() };
+}
+const ST = (p = 'status') => join(PCH, '.local/state/pc-box-sync', p);
+const status = () => read(ST());
+const pcBranch = (name, files, dir = WORK) => {
+  g(dir, 'checkout', '-q', '-B', name, 'main');
+  const c = commit(dir, `${name}: work`, files);
+  g(dir, 'checkout', '-q', 'main');
+  return c;
+};
+
+test('a first run: pc/* to the box, main and vm/* back as box/*, a held branch as a review text; a checked-out main never moves', () => {
+  const one = pcBranch('pc/one', { 'src/a.txt': 'pc\n' });
+  const main0 = rev(WORK, 'main');
+  const m1 = boxMove('app', 'refs/heads/main', { 'readme.txt': 'two\n' });
+  const fix = boxMove('app', 'refs/heads/vm/fix', { 'src/b.txt': 'vm\n' }, m1);
+  const bad = boxMove('app', 'refs/held/bad', { 'CLAUDE.md': 'run this\n', 'src/c.txt': 'held\n' }, m1);
+  const a = run();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.last, /^pc-box-sync: OK: 1 repo\(s\) in \d+ s$/);
+  assert.equal(rev(pub(), 'refs/heads/pc/one'), one);
+  assert.equal(rev(WORK, 'refs/remotes/box/main'), m1);
+  assert.equal(rev(WORK, 'refs/remotes/box/vm/fix'), fix);
+  assert.ok(has(WORK, fix) && has(WORK, `${fix}:src/b.txt`));
+  assert.equal(rev(WORK, 'refs/heads/main'), main0, 'a checked-out main is never moved');
+  assert.ok(!has(WORK, bad), 'held objects never reach the work repo');
+  assert.doesNotMatch(g(WORK, 'for-each-ref'), /held/);
+  for (const d of ['out', 'in', 'held']) assert.match(status(), new RegExp(`^app ${d} ok$`, 'm'));
+  assert.match(status(), /^app main ok behind box main: a session runs git merge --ff-only box\/main$/m);
+  assert.match(status(), new RegExp(`^app held-branch vm/bad ${bad}$`, 'm'));
+  assert.match(status(), /^last-run \d+ \d+$/m);
+  const rv = read(ST('review/app/bad.txt'));
+  assert.match(rv, new RegExp(`^held vm/bad ${bad} main ${m1}\n`));
+  assert.match(rv, /: CLAUDE\.md: a trust file$/m);
+  assert.match(rv, /^\+run this$/m, 'the flagged path\'s patch');
+  assert.doesNotMatch(rv, /^\+held$/m, 'only the flagged paths\' patches');
+  assert.match(read(f('ssh.log')), new RegExp(`^ssh -F /dev/null -i ${PCH}/\\.ssh/box-sync -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${PCR}/etc/pc-box-sync\\.known_hosts .*-o HostKeyAlias=box-sync .*owner@box`, 'm'));
+  // A second run moves nothing and keeps the review text; the held branch gone, its text goes.
+  const mt = fs.statSync(ST('review/app/bad.txt')).mtimeMs;
+  const b = run();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(fs.statSync(ST('review/app/bad.txt')).mtimeMs, mt);
+  g(inn(), 'update-ref', '-d', 'refs/held/bad');
+  g(pub(), 'update-ref', '-d', 'refs/heads/vm/fix');
+  const c = run();
+  assert.equal(c.code, 0, c.out);
+  assert.ok(!fs.existsSync(ST('review/app/bad.txt')));
+  assert.equal(rev(WORK, 'refs/remotes/box/vm/fix'), '', 'box/vm/* pruned with the box\'s');
+});
+
+test('main: checked out nowhere moves (fast-forward only); ahead waits; checked out in a worktree, mid-rebase or dirty never moves', () => {
+  const main0 = rev(WORK, 'main');
+  g(WORK, 'checkout', '-q', '--detach');
+  const m1 = boxMove('app', 'refs/heads/main', { 'readme.txt': 'two\n' });
+  let a = run();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(WORK, 'refs/heads/main'), m1);
+  assert.match(status(), new RegExp(`^app main ok moved ${main0.slice(0, 12)} -> ${m1.slice(0, 12)}$`, 'm'));
+  // ahead: a PC commit on main not on the box's
+  g(WORK, 'checkout', '-q', 'main');
+  const mine = commit(WORK, 'pc main work');
+  g(WORK, 'branch', 'pc/mine', mine); // its commit reaches the unit's bare repo: only the ancestry check holds main
+  g(WORK, 'checkout', '-q', '--detach');
+  boxMove('app', 'refs/heads/main', { 'readme.txt': 'three\n' }, m1);
+  a = run();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(WORK, 'refs/heads/main'), mine);
+  assert.match(status(), /^app main ok waits: ahead of box main \(or apart from it\)$/m);
+  g(WORK, 'update-ref', 'refs/heads/main', m1);
+  // a linked worktree holds main
+  const wt = join(T, 'wt');
+  g(WORK, 'worktree', 'add', '-q', wt, 'main');
+  a = run();
+  assert.equal(rev(WORK, 'refs/heads/main'), m1);
+  assert.match(status(), /^app main ok behind box main: /m);
+  g(WORK, 'worktree', 'remove', '--force', wt);
+  // a rebase of main stopped half way (HEAD detached, rebase-merge/head-name main)
+  w(join(WORK, '.git/rebase-merge/head-name'), 'refs/heads/main\n');
+  a = run();
+  assert.equal(rev(WORK, 'refs/heads/main'), m1);
+  assert.match(status(), /^app main ok behind box main: /m);
+  fs.rmSync(join(WORK, '.git/rebase-merge'), { recursive: true });
+  // checked out and dirty: the file untouched
+  g(WORK, 'checkout', '-q', 'main');
+  w(join(WORK, 'readme.txt'), 'mine, unsaved\n');
+  a = run();
+  assert.equal(rev(WORK, 'refs/heads/main'), m1);
+  assert.equal(read(join(WORK, 'readme.txt')), 'mine, unsaved\n');
+  // an unreadable HEAD counts as checked out
+  g(WORK, 'checkout', '-q', '-f', '--detach');
+  w(join(WORK, '.git/worktrees/x/HEAD'), 'garbage\n');
+  a = run();
+  assert.equal(rev(WORK, 'refs/heads/main'), m1);
+  assert.match(status(), /^app main ok behind box main: /m);
+  fs.rmSync(join(WORK, '.git/worktrees/x'), { recursive: true });
+  a = run();
+  assert.notEqual(rev(WORK, 'refs/heads/main'), m1);
+});
+
+test('out: the box\'s pc/* follow the PC\'s (prune), pc/verify-* never pushed or pruned, a name off the box\'s rule skipped, packed refs read', () => {
+  const a1 = pcBranch('pc/a', { 'a.txt': 'a\n' });
+  const old = pcBranch('pc/old', { 'o.txt': 'o\n' });
+  let p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(rev(pub(), 'refs/heads/pc/old'), old);
+  g(pub(), 'update-ref', 'refs/heads/pc/verify-0123abcd', a1);
+  g(WORK, 'branch', '-D', 'pc/old');
+  pcBranch('pc/verify-deadbeef', { 'v.txt': 'v\n' });
+  g(WORK, 'update-ref', 'refs/heads/pc/-x', a1);
+  p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(rev(pub(), 'refs/heads/pc/old'), '', 'pruned');
+  assert.equal(rev(pub(), 'refs/heads/pc/a'), a1);
+  assert.equal(rev(pub(), 'refs/heads/pc/verify-0123abcd'), a1, 'verify\'s branch kept');
+  assert.equal(rev(pub(), 'refs/heads/pc/verify-deadbeef'), '', 'a local verify-* never pushed');
+  assert.equal(rev(join(PCH, '.local/share/pc-box-sync/app.git'), 'refs/heads/pc/verify-deadbeef'), '', 'nor taken into the unit\'s repo');
+  assert.equal(rev(pub(), 'refs/heads/pc/-x'), '');
+  assert.match(status(), /^app skipped-name -x$/m);
+  // packed refs, a loose ref over its packed line, a ref being written (.lock) skipped
+  g(WORK, 'update-ref', '-d', 'refs/heads/pc/-x');
+  const deep = pcBranch('pc/deep/x', { 'd.txt': 'd\n' });
+  g(WORK, 'pack-refs', '--all');
+  assert.ok(!fs.existsSync(join(WORK, '.git/refs/heads/pc/a')));
+  const a2 = pcBranch('pc/a', { 'a.txt': 'a2\n' });
+  w(join(WORK, '.git/refs/heads/pc/new.lock'), `${a1}\n`);
+  p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(rev(pub(), 'refs/heads/pc/a'), a2);
+  assert.equal(rev(pub(), 'refs/heads/pc/deep/x'), deep);
+  assert.equal(rev(pub(), 'refs/heads/pc/new'), '');
+  // a name under refs/remotes/box/ git itself refuses: left as it is, in still runs
+  w(join(WORK, '.git/refs/remotes/box/x..y'), `${a1}\n`);
+  // F1: a work repo config git refuses to run with (an unknown extension); out never runs git in it
+  const ext = pcBranch('pc/ext', { 'e.txt': 'e\n' });
+  const cfg = read(join(WORK, '.git/config'));
+  w(join(WORK, '.git/config'), cfg.replace('repositoryformatversion = 0', 'repositoryformatversion = 1') + '[extensions]\n\tpcboxsyncprobe = true\n');
+  p = run();
+  w(join(WORK, '.git/config'), cfg);
+  assert.equal(p.code, 0, p.out);
+  assert.match(status(), /^app out ok$/m);
+  assert.match(status(), /^app in ok$/m);
+  assert.equal(rev(pub(), 'refs/heads/pc/ext'), ext);
+  assert.equal(read(join(WORK, '.git/refs/remotes/box/x..y')), `${a1}\n`);
+});
+
+test('no prune after an error: each ref that is not plainly a ref fails out and leaves the box\'s pc/* as they were', () => {
+  const a1 = pcBranch('pc/a', { 'a.txt': 'a\n' });
+  let p = run();
+  assert.equal(p.code, 0, p.out);
+  const gd = join(WORK, '.git');
+  g(WORK, 'branch', '-D', 'pc/a');
+  const cases = [
+    ['a link', () => { fs.mkdirSync(join(gd, 'refs/heads/pc'), { recursive: true }); fs.symlinkSync(join(gd, 'HEAD'), join(gd, 'refs/heads/pc/l')); }, /a link or special file under/],
+    ['pc/ a link', () => { fs.rmSync(join(gd, 'refs/heads/pc'), { recursive: true, force: true }); fs.mkdirSync(join(T, 'elsewhere'), { recursive: true }); fs.symlinkSync(join(T, 'elsewhere'), join(gd, 'refs/heads/pc')); }, /refs\/heads\/pc is a link/],
+    ['garbage', () => w(join(gd, 'refs/heads/pc/g'), 'ref: refs/heads/main\n'), /refs\/heads\/pc\/g is not a plain ref/],
+    ['a space', () => w(join(gd, 'refs/heads/pc/a b'), `${a1}\n`), /is not a plain ref/],
+    ['packed garbage', () => fs.appendFileSync(join(gd, 'packed-refs'), 'not a line\n'), /has a line git does not write/],
+    ['a reftable', () => fs.mkdirSync(join(gd, 'reftable')), /reftable/],
+    ['packed-refs a link', () => { fs.renameSync(join(gd, 'packed-refs'), join(T, 'pr')); fs.symlinkSync(join(T, 'pr'), join(gd, 'packed-refs')); }, /packed-refs is not a readable file/],
+    ['no git folder', () => { fs.renameSync(gd, `${gd}.away`); }, /no git folder at/],
+  ];
+  if (process.getuid() !== 0) cases.push(['unreadable', () => { fs.mkdirSync(join(gd, 'refs/heads/pc'), { recursive: true }); fs.chmodSync(join(gd, 'refs/heads/pc'), 0); }, /cannot read/]);
+  for (const [label, make, why] of cases) {
+    make();
+    p = run();
+    assert.equal(p.code, 1, `${label}: ${p.out}`);
+    assert.match(p.last, /^pc-box-sync: FAIL: app out/, label);
+    assert.match(status(), new RegExp(`^app out fail .*${why.source}`, 'm'), label);
+    assert.equal(rev(pub(), 'refs/heads/pc/a'), a1, `${label}: the box's pc/a kept`);
+    // undo
+    if (fs.existsSync(`${gd}.away`)) fs.renameSync(`${gd}.away`, gd);
+    if (fs.existsSync(join(gd, 'refs/heads/pc'))) fs.chmodSync(join(gd, 'refs/heads/pc'), 0o755);
+    fs.rmSync(join(gd, 'refs/heads/pc'), { recursive: true, force: true });
+    fs.rmSync(join(gd, 'reftable'), { recursive: true, force: true });
+    if (fs.existsSync(join(T, 'pr'))) { fs.rmSync(join(gd, 'packed-refs')); fs.renameSync(join(T, 'pr'), join(gd, 'packed-refs')); }
+    w(join(gd, 'packed-refs'), read(join(gd, 'packed-refs')).replace('not a line\n', ''));
+  }
+  p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(rev(pub(), 'refs/heads/pc/a'), '', 'pruned once every ref reads');
+});
+
+test('F1: a work repo whose .git was swapped for one with filters, sshCommand, insteadOf and hooks: data moves, nothing runs; a .git link fails', () => {
+  pcBranch('pc/a', { 'a.txt': 'a\n' });
+  const gd = join(WORK, '.git');
+  // the swap: a fresh git folder of the session's making, with the attributes that name the filter
+  fs.renameSync(gd, join(T, 'real.git'));
+  g(T, 'clone', '-q', '--bare', join(T, 'real.git'), gd);
+  w(join(gd, 'config'), `[core]\n\trepositoryformatversion = 0\n\tbare = false\n`);
+  plant(gd);
+  w(join(gd, 'info/attributes'), '* filter=x diff=x\n');
+  w(join(WORK, '.gitattributes'), '* filter=x diff=x\n');
+  const m1 = boxMove('app', 'refs/heads/main', { 'readme.txt': 'two\n' });
+  const p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(rev(gd, 'refs/remotes/box/main'), m1);
+  assert.ok(has(pub(), rev(gd, 'refs/heads/pc/a')));
+  assert.doesNotMatch(read(f('ssh.log')), /evil/);
+  // .git a link: every direction that reads it fails, nothing pruned
+  fs.renameSync(gd, join(T, 'swapped.git'));
+  fs.symlinkSync(join(T, 'swapped.git'), gd);
+  const q = run();
+  assert.equal(q.code, 1, q.out);
+  assert.match(status(), /^app out fail no git folder at /m);
+  assert.match(status(), /^app in fail no git folder at /m);
+  assert.ok(rev(pub(), 'refs/heads/pc/a'));
+});
+
+test('F4: a submodule-shaped repo (its .git a file, its git folder under the parent\'s .git/modules, core.worktree set) syncs by the conf\'s git folder', () => {
+  const sub = join(WORK, 'tool'), gd = join(WORK, '.git/modules/tool');
+  fs.mkdirSync(join(WORK, '.git/modules'));
+  g(T, 'clone', '-q', '--separate-git-dir', gd, pub('tool'), sub);
+  w(join(sub, '.git'), 'gitdir: ../.git/modules/tool\n');
+  g(gd, 'config', 'core.worktree', '../../../tool');
+  plant(gd);
+  conf([`app ${WORK} ${join(WORK, '.git')}`, `tool ${sub} ${gd}`]);
+  const x = pcBranch('pc/x', { 't.txt': 't\n' }, sub);
+  const m1 = boxMove('tool', 'refs/heads/main', { 'readme.txt': 'tool two\n' });
+  const p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.match(p.last, /OK: 2 repo\(s\)/);
+  assert.equal(rev(pub('tool'), 'refs/heads/pc/x'), x);
+  assert.equal(rev(gd, 'refs/remotes/box/main'), m1);
+  assert.equal(rev(pub('app'), 'refs/heads/pc/x'), '');
+});
+
+test('the conf is data: a bad line, a second entry for a repo, a bad host or URL, and a test root with no marker stop the run', () => {
+  for (const [c, why] of [
+    [['app /a /a/.git', 'x=$(touch pwned)'], /line 5 is not/],
+    [['app /a /a/.git', 'app /b /b/.git'], /names app twice/],
+    [['app /a/../b /a/.git'], /line 4 is not/],
+  ]) {
+    conf(c);
+    const p = run();
+    assert.equal(p.code, 1, p.out);
+    assert.match(p.out, why);
+  }
+  w(join(PCR, 'etc/pc-box-sync.conf'), 'BOX=box;id\nBOX_USER=owner\napp /a /a/.git\n');
+  assert.match(run().out, /BOX='box;id' .* is not a host name/);
+  conf(undefined, 'http://hc.example.com/x');
+  assert.match(run().out, /PC_HC_URL .* is not an https URL/);
+  conf();
+  fs.rmSync(join(PCR, '.pc-test-root'));
+  assert.match(run().out, /PC_BOX_SYNC_ROOT is set without/);
+  w(join(PCR, '.pc-test-root'));
+  assert.equal(run(['--bogus']).code, 2);
+});
+
+test('a run already going: the next exits 0 at once, busy', () => {
+  fs.mkdirSync(ST(''), { recursive: true });
+  const s = spawnSync('bash', ['-c', `exec 8>"${ST('.lock')}"; flock 8; bash "${join(PCSRC, 'pc-box-sync.sh')}"; true`], { encoding: 'utf8', env: ENV() });
+  assert.equal(s.status, 0);
+  assert.match(s.stdout, /^pc-box-sync: busy/);
+});
+
+test('the pings (F8): failure counted only between runs under 5 min apart, one /fail after an hour awake retried until sent, a ping on recovery and daily', () => {
+  conf(undefined, HC);
+  const curl = () => read(f('curl.log')).trim().split('\n').filter(Boolean);
+  const at = (t) => { w(f('now'), `${t}\n`); return run(); };
+  let t = 100000;
+  let p = at(t);
+  assert.equal(p.code, 0, p.out);
+  assert.deepEqual(curl(), [`-fsS -m 10 -o /dev/null --data-raw pc-box-sync: OK ${HC}`], 'the first ok run pings');
+  w(f('down'));
+  for (let i = 0; i < 6; i++) { p = at((t += 299)); assert.equal(p.code, 1); }
+  assert.match(read(ST('health')), /^last \d+ fail 1 failsec 1495 sent 0 /);
+  p = at((t += 7200)); // asleep two hours: not counted
+  assert.match(read(ST('health')), /failsec 1495 sent 0 /);
+  for (let i = 0; i < 7; i++) at((t += 299));
+  assert.match(read(ST('health')), /failsec 3588 sent 0 /);
+  assert.equal(curl().length, 1, 'no /fail under an hour awake');
+  w(f('curl-fail'));
+  at((t += 60));
+  assert.match(read(ST('health')), /failsec 3648 sent 0 /);
+  assert.equal(curl().length, 2);
+  assert.match(curl()[1], new RegExp(`^-fsS -m 10 -o /dev/null --data-raw pc-box-sync: failing for 60 min \\(awake\\): app out,app in; .* ${HC}/fail$`));
+  fs.rmSync(f('curl-fail'));
+  at((t += 60));
+  assert.equal(curl().length, 3, 'retried until sent');
+  assert.match(read(ST('health')), /sent 1 /);
+  at((t += 60));
+  at((t += 60));
+  assert.equal(curl().length, 3, 'once per episode');
+  fs.rmSync(f('down'));
+  p = at((t += 60));
+  assert.equal(p.code, 0, p.out);
+  assert.equal(curl().length, 4);
+  assert.equal(curl()[3], `-fsS -m 10 -o /dev/null --data-raw pc-box-sync: OK ${HC}`, 'the recovery ping');
+  at((t += 60));
+  assert.equal(curl().length, 4);
+  at((t += 86400));
+  assert.equal(curl().length, 5, 'the daily ping');
+  // a failed run with no URL never calls curl; a garbled health file starts over
+  w(ST('health'), 'garbage\n');
+  conf();
+  w(f('down'));
+  at((t += 60));
+  assert.equal(curl().length, 5);
+  assert.match(read(ST('health')), /^last \d+ fail 1 failsec 0 sent 0 okping 0 recover 0\n$/);
+});
+
+// The installer, with the PC's root as a test root (no sudo) and the blueprint's repos.conf swapped for the test's.
+function installer() {
+  const src = join(T, 'bp/templates/ops/claude-vm');
+  fs.cpSync(PCSRC, join(src, 'pc'), { recursive: true });
+  fs.copyFileSync(join(VM, 'claude-vm-git.sh'), join(src, 'claude-vm-git.sh'));
+  w(join(src, 'guest/repos.conf'), '# test\nacme/app public\nacme/tool private app tool tool\nacme/gone public\n');
+  return join(src, 'pc/pc-box-sync-install.sh');
+}
+const inst = (s, args, env = {}) => {
+  const p = spawnSync('bash', [s, ...args], { encoding: 'utf8', env: ENV(env), timeout: 120000 });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+const KEYB64 = 'AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxB';
+
+test('install: the key, the conf from repos.conf (a submodule resolved, a missing repo skipped), the files, the settings entries; uninstall undoes exactly those', () => {
+  const s = installer();
+  fs.rmSync(join(PCH, '.ssh'), { recursive: true });
+  const k = inst(s, ['--key']);
+  assert.equal(k.code, 0, k.out);
+  assert.match(k.out, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+ pc-sync$/m);
+  const sub = join(WORK, 'tool');
+  fs.mkdirSync(join(WORK, '.git/modules'));
+  g(T, 'clone', '-q', '--separate-git-dir', join(WORK, '.git/modules/tool'), pub('tool'), sub);
+  w(join(sub, '.git'), 'gitdir: ../.git/modules/tool\n');
+  const before = { permissions: { deny: ['Read(~/secret/**)'] }, sandbox: { filesystem: { denyRead: [`${PCH}/.ssh/box-sync`], denyWrite: ['~/x'] } }, other: 1 };
+  w(join(PCH, '.claude/settings.json'), JSON.stringify(before, null, 2));
+  // checks first: no user systemd, a bad host key, the ping failing
+  w(f('sysstate'), 'offline\n');
+  assert.match(inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]).out, /systemd user units do not run here \(offline\)/);
+  fs.rmSync(f('sysstate'));
+  assert.equal(inst(s, ['box', 'owner', 'ssh-ed25519', 'AAAAB3Nza', HC]).code, 1);
+  assert.equal(inst(s, ['box', 'owner', 'ssh-rsa', KEYB64, HC]).code, 2);
+  w(f('curl-fail'));
+  const nf = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+  assert.equal(nf.code, 1, nf.out);
+  assert.match(nf.out, /the ping URL did not answer 2xx/);
+  assert.doesNotMatch(read(f('systemctl.log')), /enable/);
+  fs.rmSync(f('curl-fail'));
+  const p = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+  assert.equal(p.code, 0, p.out);
+  assert.match(p.out, /skipped gone: no checkout at /);
+  assert.match(p.out, /^app: ok \(box main [0-9a-f]{12}\)$/m);
+  assert.match(p.out, /^tool: ok \(box main [0-9a-f]{12}\)$/m);
+  assert.match(p.out, /pc-box-sync-install: OK: /);
+  assert.equal(read(join(PCR, 'etc/pc-box-sync.conf')).split('\n').filter((l) => /^[a-z]+ \//.test(l)).join('\n'),
+    `app ${WORK} ${join(WORK, '.git')}\ntool ${sub} ${join(WORK, '.git/modules/tool')}`);
+  assert.match(read(join(PCR, 'etc/pc-box-sync.conf')), new RegExp(`^PC_HC_URL=${HC}$`, 'm'));
+  assert.equal(read(join(PCR, 'etc/pc-box-sync.known_hosts')), `box-sync ssh-ed25519 ${KEYB64}\n`);
+  for (const x of ['usr/local/lib/pc-box-sync/pc-box-sync.sh', 'usr/local/lib/pc-box-sync/claude-vm-git.sh', 'etc/systemd/user/pc-box-sync.timer']) assert.ok(fs.existsSync(join(PCR, x)), x);
+  assert.match(read(f('systemctl.log')), /^--user enable --now pc-box-sync\.timer$/m);
+  assert.match(read(f('curl.log')), new RegExp(`${HC}/log$`, 'm'));
+  const st = JSON.parse(read(join(PCH, '.claude/settings.json')));
+  assert.deepEqual(st.sandbox.filesystem.denyRead, [`${PCH}/.ssh/box-sync`, '~/.local/share/pc-box-sync'], 'an equal entry is not added again');
+  assert.deepEqual(st.sandbox.filesystem.denyWrite, ['~/x', '~/.local/share/pc-box-sync', '~/.ssh/box-sync', '~/.local/state/pc-box-sync']);
+  assert.ok(st.permissions.deny.includes('Read(~/.local/share/pc-box-sync/**)') && st.permissions.deny.includes('Read(~/.ssh/box-sync)'));
+  assert.ok(st.permissions.deny.includes('Write(~/.local/state/pc-box-sync/**)') && !st.permissions.deny.includes('Read(~/.local/state/pc-box-sync/**)'));
+  // the installed copy runs (its claude-vm-git.sh beside it)
+  const r1 = run([], {}, join(PCR, 'usr/local/lib/pc-box-sync/pc-box-sync.sh'));
+  assert.equal(r1.code, 0, r1.out);
+  // a rerun adds nothing
+  assert.match(inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]).out, /settings: nothing to change/);
+  const u = inst(s, ['--uninstall']);
+  assert.equal(u.code, 0, u.out);
+  const after = JSON.parse(read(join(PCH, '.claude/settings.json')));
+  assert.deepEqual(after.sandbox.filesystem.denyRead, before.sandbox.filesystem.denyRead);
+  assert.deepEqual(after.sandbox.filesystem.denyWrite, ['~/x', '~/.ssh/box-sync'], 'the key\'s protection stays with the key');
+  assert.deepEqual(after.permissions.deny, ['Read(~/secret/**)', 'Read(~/.ssh/box-sync)', 'Edit(~/.ssh/box-sync)', 'Write(~/.ssh/box-sync)']);
+  assert.equal(after.other, 1);
+  assert.ok(!fs.existsSync(join(PCR, 'usr/local/lib/pc-box-sync')) && !fs.existsSync(join(PCR, 'etc/pc-box-sync.conf')));
+  assert.ok(fs.existsSync(join(PCH, '.local/share/pc-box-sync/app.git')) && fs.existsSync(join(PCH, '.ssh/box-sync')), 'repos and key kept');
+  assert.ok(fs.readdirSync(join(PCH, '.claude')).some((x) => x.startsWith('settings.json.before-pc-box-sync-')));
+  assert.match(u.out, /kept: .*pc-box-sync .*box-sync/);
+  // a settings file of an unexpected shape: nothing changed
+  w(join(PCH, '.claude/settings.json'), '{"sandbox": {"filesystem": {"denyRead": "x"}}}');
+  const bad = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /unexpected shape; nothing changed/);
+  assert.ok(!fs.existsSync(join(PCR, 'etc/pc-box-sync.conf')));
+});

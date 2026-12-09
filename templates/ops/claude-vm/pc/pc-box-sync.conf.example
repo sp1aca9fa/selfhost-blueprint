@@ -1,0 +1,11 @@
+# /etc/pc-box-sync.conf (W111): pc-box-sync-install.sh writes it (root-owned); pc-box-sync.sh reads it as data,
+# never sources it. A rerun of the installer replaces it.
+# The box's tailnet name and its owner user (the one whose authorized_keys holds the pc-sync line).
+BOX=box
+BOX_USER=owner
+# The healthchecks.io check for the PC: /fail after an hour of failures while awake, a ping on recovery and daily.
+PC_HC_URL=https://hc-ping.com/00000000-0000-0000-0000-000000000000
+# <repo> <worktree> <git folder>: the repo's name on the box (repos.conf), its checkout, its git folder
+# (a submodule's is under the parent's .git/modules; its config is never read).
+app /home/me/code/acme/app /home/me/code/acme/app/.git
+tool /home/me/code/acme/app/tool /home/me/code/acme/app/.git/modules/tool

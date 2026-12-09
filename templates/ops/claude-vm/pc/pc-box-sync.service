@@ -1,0 +1,14 @@
+# pc-box-sync (W111): one run of the PC's branch sync with the box, outside Claude's sandbox. A user unit:
+# pc-box-sync-install.sh puts it in /etc/systemd/user and starts pc-box-sync.timer.
+[Unit]
+Description=pc-box-sync: the PC's branches to and from the box (W111)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/pc-box-sync/pc-box-sync.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=10min
+Nice=10
+NoNewPrivileges=yes
+UMask=0077
