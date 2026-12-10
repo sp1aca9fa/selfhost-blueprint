@@ -98,12 +98,14 @@ def admin_cred(e, st, now):
     (BUN_BE_BUN=1 makes it a plain JavaScript runtime that would run anything, say from a git filter in a sync).
     A84: one that passed so and then reads again while exiting (its exe already unreadable, 2026-12-09 trip of
     `claude auth status` in the load test) still counts, for CLEARED_FOR s: the same pid, parent, binary and uid
-    as the process cleared alive (a zombie keeps its pid, so no other process holds it meanwhile)."""
+    as the process cleared alive (a zombie keeps its pid, so no other process holds it meanwhile). W115
+    (2026-12-10 trip of the hourly `claude auth status`): its last reads, still in flight, reached the guard after
+    it was reaped (chain: gone); they count likewise when its parent as the record names it is still there."""
     u = str(e.get('uid') or '')
     if u.isdigit() and u in ('0', str(e.get('auid') or '')):
         return True
     c = e.get('chain') or []
-    if not str(e.get('exe') or '').startswith(VERSIONS) or not c or not isinstance(c[0], dict) or c[0].get('gone') or c[0].get('env'):
+    if not str(e.get('exe') or '').startswith(VERSIONS) or not c or not isinstance(c[0], dict) or c[0].get('env'):
         return False
     key = f'{e.get("pid")} {e.get("ppid")} {e.get("exe")} {e.get("uid")}'
     cl = st.setdefault('cleared', {})
@@ -112,7 +114,11 @@ def admin_cred(e, st, now):
     if same_proc(e):
         cl[key] = now
         return True
-    return c[0].get('exe') is None and c[0].get('pid') == e.get('pid') and key in cl
+    if c[0].get('pid') != e.get('pid') or key not in cl:
+        return False
+    if c[0].get('gone'):  # reaped: its parent, alive, is the one the record names
+        return len(c) > 1 and isinstance(c[1], dict) and not c[1].get('gone') and c[1].get('pid') == e.get('ppid')
+    return c[0].get('exe') is None
 
 
 CLEARED_FOR = 60

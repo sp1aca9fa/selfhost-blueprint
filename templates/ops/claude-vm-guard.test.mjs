@@ -623,6 +623,14 @@ test('G52 guard: in vmadmin\'s session another uid reads the sign-in only as Cla
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], dying, o9)]))[0] ?? '', /the sign-in read by .*\(pid 9, 9 <- /);
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), beat(40, 3), beat(70, 4), ev(70, 5, ['g52-cred'], dying, o9)]))[0] ?? '', /the sign-in read by/, 'after 60 s');
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], dying, { ...o9, ppid: 5 })]))[0] ?? '', /the sign-in read by/, 'another parent');
+  // W115 (2026-12-10 trip): reads in flight reach the guard after the process was reaped (chain: gone): its own for
+  // 60 s while the parent the record names is there; never cleared alive, its parent gone or another: it trips
+  const reaped = [{ pid: 9, gone: true }, ...live.slice(1)];
+  assert.deepEqual(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], dying, o9), ev(4, 4, ['g52-cred'], reaped, o9)]), [['arm']]);
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], reaped, o9)]))[0] ?? '', /the sign-in read by/, 'reaped, never cleared');
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], [{ pid: 9, gone: true }, { pid: 8, gone: true }, SYSD], o9)]))[0] ?? '', /the sign-in read by/, 'reaped, parent gone');
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), ev(3, 3, ['g52-cred'], reaped, { ...o9, ppid: 5 })]))[0] ?? '', /the sign-in read by/, 'reaped, another parent');
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-cred'], live, o9), beat(40, 3), beat(70, 4), ev(70, 5, ['g52-cred'], reaped, o9)]))[0] ?? '', /the sign-in read by/, 'reaped, after 60 s');
   // the binaries or launcher written as claude outside maintenance: the VM's own act
   const tr = (acts) => acts.filter((a) => a[0] === 'trip').map((a) => [a[1].replace(/ by .*/, ''), a[2]]);
   assert.deepEqual(tr(judge([beat(1, 1), { ...inst, now: 2, seq: 2 }])), [['what Claude Code runs at its start written', true]], 'one trip: the first key');

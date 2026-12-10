@@ -155,7 +155,8 @@ VM's lookups and its connections.
 **Trips** stop the VM within seconds (`virsh destroy`) and alert through `GUARD_HC_URL`: "Claude VM
 stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". A trip is:
 - the sign-in read by anything but Claude Code in its session (a Claude Code process already cleared
-  may read it again for 60 s while it exits: same pid, parent, binary and user);
+  may read it again for 60 s while it exits, or reads that reach the guard just after it is gone while its parent
+  is still there: same pid, parent, binary and user; W115);
 - a memory read that went through;
 - a guard file, a watched folder or Claude Code's binaries or launcher folder changed (outside the
   admin's maintenance);
