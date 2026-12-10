@@ -859,6 +859,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
     ['claude-guard.sysctl', 'etc/sysctl.d/60-claude-guard.conf'], ['claude-guard-stream.py', 'usr/local/sbin/claude-guard-stream'],
+    ['claude-guard-journald.conf', 'etc/systemd/journald.conf.d/60-claude-guard.conf'], // W114 gap 5: restarted below, not on a re-run
     ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service'],
     // upgrades restart neither auditd nor the stream (either stops the VM)
     ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf'],
@@ -884,7 +885,8 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
   for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
   for (const l of [`sysctl -q -p ${r('etc/sysctl.d/60-claude-guard.conf')}`, 'augenrules --load', 'systemctl kill -s HUP auditd.service',
-    'systemctl restart claude-guard-stream.service']) assert.ok(L.includes(l), l);
+    'systemctl restart claude-guard-stream.service', 'systemctl restart systemd-journald']) assert.ok(L.includes(l), l);
+  assert.match(read(join(GUEST, 'claude-guard-journald.conf')), /^\[Journal\]\nStorage=persistent\nSystemMaxUse=4G$/m);
   // the stream enabled by its link, made here (G52 fix 1 item 8), before the reload
   assert.equal(fs.readlinkSync(r('etc/systemd/system/multi-user.target.wants/claude-guard-stream.service')), '/etc/systemd/system/claude-guard-stream.service');
   assert.ok(L.includes(`chown -R root:root ${r('opt/claude-vm/corepack.new')}`));
@@ -1008,7 +1010,9 @@ test('guest-setup: a missing Claude Code is installed from its downloaded instal
 test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of its line, the rest kept; applied as a rule change is; no file stops setup', () => {
   let a = setup();
   assert.equal(a.code, 0, a.out);
-  const want = AUDITD_CONF.replace('q_depth = 2000\n', 'q_depth = 8192\n').replace('q_depth=1200\n \tq_depth = 1600\n', '');
+  // W114 gap 5: num_logs in place, max_log_file (no line) added at the end
+  const want = AUDITD_CONF.replace('q_depth = 2000\n', 'q_depth = 8192\n').replace('q_depth=1200\n \tq_depth = 1600\n', '')
+    .replace('num_logs = 5\n', 'num_logs = 30\nmax_log_file = 32\n');
   assert.equal(read(r('etc/audit/auditd.conf')), want);
   assert.equal(fs.statSync(r('etc/audit/auditd.conf')).mode & 0o777, 0o640);
   assert.match(read(join(GUEST, 'auditd-claude-guard.conf')), /^q_depth = 8192$/m);
@@ -1023,7 +1027,7 @@ test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of it
   fs.rmSync(r('var/lib/claude-vm/setup.sha'));
   a = setup();
   assert.equal(a.code, 0, a.out);
-  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 5\nq_depth = 8192\n');
+  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 30\nq_depth = 8192\nmax_log_file = 32\n');
   assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot \(the install reboots it now\)/);
   // not locked (a new VM's first setup): the rules loaded, then auditd's HUP
   w(r('etc/audit/auditd.conf'), AUDITD_CONF);

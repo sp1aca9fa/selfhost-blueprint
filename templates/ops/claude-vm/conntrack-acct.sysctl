@@ -1,0 +1,3 @@
+# W114 (docs/claude-vm.md section 3): the box counts each flow's packets and bytes, so the guard's record
+# says how much each allowed connection of the VM carried. Needs nf_conntrack loaded first (conntrack.modules).
+net.netfilter.nf_conntrack_acct = 1

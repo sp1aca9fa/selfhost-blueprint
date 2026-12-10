@@ -286,6 +286,11 @@ rm -f "$t"
 # reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
 put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
 put "$GLIB/claude-guard-needrestart.conf" "$R/etc/needrestart/conf.d/claude-guard.conf" 644
+# W114 gap 5: the VM journal kept on disk about 30 days (reset copies it); journald restarted only when it changed
+c1="$CHANGED"; CHANGED=0
+put "$GLIB/claude-guard-journald.conf" "$R/etc/systemd/journald.conf.d/60-claude-guard.conf" 644
+[ "$CHANGED" = 0 ] || systemctl restart systemd-journald || fail "systemd-journald did not restart with 60-claude-guard.conf"
+CHANGED=$((c1 | CHANGED))
 # The file's values live now too (fix 1 items 1 and 2: io_uring off, core files nowhere); ptrace_scope 3 cannot be
 # lowered, and setting it again to 3 is allowed.
 if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ] || [ "$(cat "$R/proc/sys/kernel/io_uring_disabled" 2>/dev/null)" != 2 ] ||

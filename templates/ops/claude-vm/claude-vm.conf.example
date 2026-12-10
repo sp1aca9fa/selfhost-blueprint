@@ -63,6 +63,12 @@ GUARD_ACT=stop
 # down cannot hide a trip; set its period to 1 hour and its grace to 30 minutes (claude-vm-check pings it each
 # hour the guard runs with no trip). Required: the install refuses an empty one (its first run stops here).
 GUARD_HC_URL=
+# W114: at reset, the stopped VM's transcripts and logs are copied (read only) into the trip's incident folder
+# under /var/log/claude-vm-guard/incidents, up to this many MB; past INCIDENTS_MAX_GB for all incident folders
+# together, a new trip's folder holds only trip.json and why nothing came (the alert says so), and reset copies
+# only what fits (a rerun copies the rest once there is room). Nothing deletes them: you do, when done.
+FORENSIC_COPY_MAX_MB=4096
+INCIDENTS_MAX_GB=20
 
 # Your user on the box: it keeps the push key and runs box-push and `claude-vm` (a first install with sudo fills it).
 OWNER_USER=

@@ -8,7 +8,8 @@
 #   run               the daemon (claude-vm-guard.service)
 #   replay [--act]    events as JSON lines on stdin, judge()'s actions as JSON lines on stdout (tests; a
 #                     record replayed); --act also carries them out
-import copy, json, os, re, signal, socket, subprocess, sys, threading, time
+#   incident-copy, incident-folder, vm-copy, incident   W114: a trip's evidence (docs/claude-vm.md section 6)
+import copy, datetime, gzip, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 
 E = os.environ.get
@@ -296,7 +297,11 @@ def judge(st, ev):
         weak(f'reader-{ev.get("name")}', f"the guard's {ev.get('name')} follower ({ev.get('cmd')}) keeps ending: no run of "
              f"{FOLLOW_DOWN // 60} min for {int(ev.get('down') or 0) // 60} min (claude-vm-guard record has its errors)")
         return out
-    if t not in STREAM_TYPES:
+    if t == 'lost':  # W114: the box's own (a follower's events lost: conntrack's ENOBUFS)
+        weak(f'{ev.get("name")}-lost', f"the guard's {ev.get('name')} follower lost events ({str(ev.get('why'))[:120]}): "
+             'its record misses some (claude-vm-guard record)')
+        return out
+    if t not in STREAM_TYPES:  # a connend (W114) too: recorded, never judged
         return out
     # A line of the guard stream: one sequence each connection, the beats' baseline each boot.
     if not st['base']:
@@ -578,7 +583,9 @@ def act(actions, ev):
         if ev.get('test'):  # verify's real trip: the plug pulled; healthchecks gets a log line, the owner no alert
             record({'time': now, 'test': list(a)})
             if a[0] == 'trip':
-                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2])}. Nothing to do.')
+                how = pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2])
+                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {how}. Nothing to do.')
+                incident_start(a[1], len(a) > 2 and a[2], how, True, now)
             continue
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'log':  # W113: a weak sign under the maintenance mark: healthchecks' log only
@@ -587,6 +594,7 @@ def act(actions, ev):
             alert(a[1], a[2])
         elif ACT == 'alert':  # only that word keeps the VM running; any other value stops it
             alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
+            incident_start(a[1], len(a) > 2 and a[2], 'the VM keeps running (GUARD_ACT=alert)', False, now)
         else:
             own = len(a) > 2 and a[2]
             how = pull_plug(a[1], now, own)
@@ -596,6 +604,193 @@ def act(actions, ev):
                 'first install, about an hour; work since the last bundle stays only in the old disk, kept aside)'
                 if own else "Then, at the PC: ssh box 'sudo claude-vm-guard reset'") +
                 ", then sign in again: ssh -t box 'claude-vm signin' (token mode: a new token, claude-vm set-token)")
+            incident_start(a[1], own, how, False, now)
+
+
+# --- W114: the trip's evidence (an incident folder per trip; docs/claude-vm.md section 6) ---
+
+INCIDENTS = f'{LOGDIR}/incidents'
+GIB = 1 << 30
+INCIDENT_FLOOR = int(E('GUARD_INCIDENT_FLOOR', str(2 * GIB)))  # free space kept on the box (env: tests only)
+INCIDENTS_MAX = int(E('INCIDENTS_MAX_GB', '20')) * GIB         # all incident folders together (conf key)
+JOURNAL_MAX = int(E('GUARD_JOURNAL_MAX', str(GIB)))            # the box journal's 24 h, uncompressed
+COPY_MAX_S = int(E('GUARD_COPY_MAX_S', '600'))                 # the copy's unit is killed past this
+INCIDENT_WAIT = float(E('GUARD_INCIDENT_WAIT', '0.5'))        # lets the trip's own event line reach the record
+FOLDER = re.compile(r'[0-9]{8}T[0-9]{6}Z(-test|-reset)?(-[0-9]+)?')
+# BUSY: the journal exports running now; ALERTING: GUARD_ACT=alert incidents running now. Both changed only under
+# INCIDENT_LOCK with the space check (triage 1 item 4: two trips at once never both pass it).
+COPYING, BUSY, ALERTING, INCIDENT_LOCK = [], [], [], threading.Lock()
+DAY = 86400
+
+
+def clean(s):
+    return ''.join(c if c == '\n' or ' ' <= c <= '~' else '?' for c in str(s))
+
+
+def new_folder(now, tag=''):
+    os.makedirs(INCIDENTS, mode=0o750, exist_ok=True)
+    base = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now)) + tag
+    for i in range(1, 1000):  # never reuses one: two trips in one second get -2, -3...
+        name = base if i == 1 else f'{base}-{i}'
+        try:
+            os.mkdir(f'{INCIDENTS}/{name}', 0o750)
+            return name
+        except FileExistsError:
+            continue
+    raise OSError(f'no free folder name for {base}')
+
+
+def du(path):
+    n = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                n += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+def incident_start(why, own, how, test, now):
+    """Only starts the thread: the destroy and the alert are done before; nothing here can delay them."""
+    t = threading.Thread(target=incident, args=(why, bool(own), how, test, now), daemon=True)
+    t.start()
+    COPYING[:] = [x for x in COPYING if x.is_alive()] + [t]
+
+
+def incident(why, own, how, test, now):
+    """Triage 1 item 4: under the free floor or past INCIDENTS_MAX nothing is copied (trip.json and skipped.txt
+    only); a second copy while one exports the journal copies the record only; in GUARD_ACT=alert (the VM runs on,
+    each trip kind can come again) one folder a day, counted from the last whose copy finished (item 14)."""
+    name, d, mine, alerting = None, None, False, False
+    try:
+        daily = ACT == 'alert' and not test
+        with INCIDENT_LOCK:
+            os.makedirs(INCIDENTS, mode=0o750, exist_ok=True)
+            last = mark_age(f'{INCIDENTS}/.alert-last', now) if daily else None
+            if daily and (ALERTING or (last is not None and last < DAY)):
+                record({'time': time.time(), 'incident': None, 'skipped': 'GUARD_ACT=alert: one incident folder a day ('
+                        + ('one is being copied' if ALERTING else 'the last copy finished under 24 h ago') + ')'})
+                return
+            st = os.statvfs(INCIDENTS)
+            free = st.f_bavail * st.f_frsize
+            busy = 'another copy runs' if BUSY else None
+            # the record files as they are now, this journal export (none while another runs) and the ones running
+            need = (sum(os.path.getsize(f'{LOGDIR}/{x}') for x in ('record.jsonl', 'record.jsonl.1') if os.path.exists(f'{LOGDIR}/{x}'))
+                    + JOURNAL_MAX * (len(BUSY) + (not busy)))
+            skip = (f'{free >> 20} MiB free: under the {INCIDENT_FLOOR >> 20} MiB floor with the copy' if free - need < INCIDENT_FLOOR
+                    else f'the incident folders hold over {INCIDENTS_MAX >> 30} GiB (INCIDENTS_MAX_GB)' if du(INCIDENTS) + need > INCIDENTS_MAX
+                    else None)
+            name = new_folder(now, '-test' if test else '')
+            d = f'{INCIDENTS}/{name}'
+            if not skip:
+                with RECORD_LOCK:  # a rotation after this keeps both inodes whole in the folder
+                    for s, t in (('record.jsonl.1', '.record.1'), ('record.jsonl', '.record')):
+                        try:
+                            os.link(f'{LOGDIR}/{s}', f'{d}/{t}')
+                        except FileNotFoundError:  # a missing file stays absent
+                            pass
+                if not busy:
+                    BUSY.append(name)
+                    mine = True
+                if daily:
+                    ALERTING.append(name)
+                    alerting = True
+        with open(f'{d}/trip.json', 'w') as f:
+            json.dump({'time': now, 'why': why, 'rebuild': own, 'result': how, 'test': test, 'mode': ACT}, f)
+        record({'time': now, 'trip_result': how, 'rebuild': own, 'test': test, 'incident': name})
+        if ACT != 'alert' or test:  # plan-fix 7: the gone VM's flows with their counts, then their ends at once
+            out = run_cmd(['conntrack', '-L', '-s', VM_IP, '-o', 'extended'], 30)
+            if not skip:
+                with gzip.open(f'{d}/flows.txt.gz', 'wt') as f:
+                    f.write(out if out is not None else 'conntrack -L failed\n')
+            run_cmd(['conntrack', '-D', '-s', VM_IP], 30)
+        if skip or busy:
+            what = f'nothing was copied: {skip}' if skip else f'the box journal was not copied: {busy}'
+            with open(f'{d}/skipped.txt', 'w') as f:
+                f.write(what + '\n')
+            record({'time': time.time(), 'incident': name, 'skipped': what})
+            alert('+' if test else 'incident-space', f"Claude VM guard: the trip's evidence: {what} ({d})")
+        if skip:
+            return
+        time.sleep(INCIDENT_WAIT)
+        t0 = time.monotonic()
+        r = subprocess.run(['systemd-run', f'--unit=claude-vm-incident-{name}', '--collect', '--wait', '--quiet',
+                            '-p', f'RuntimeMaxSec={COPY_MAX_S}', '-p', 'Nice=10', '/usr/bin/python3', '-I',
+                            os.path.abspath(__file__), 'incident-copy', d] + (['--no-journal'] if busy else []),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, errors='replace', timeout=COPY_MAX_S + 60)
+        if r.returncode:  # triage 1 item 12: a unit stopped at RuntimeMaxSec makes systemd-run --wait exit 1
+            raise RuntimeError(f'the copy was killed past {COPY_MAX_S} s' if time.monotonic() - t0 >= COPY_MAX_S - 1 else
+                               f'the copy ended with code {r.returncode}: {clean(r.stderr[-300:]).strip()}')
+        record({'time': time.time(), 'incident': name, 'copy': 'done'})
+        if alerting:  # only a finished copy starts the day (item 14): a failed one lets the next trip copy
+            open(f'{INCIDENTS}/.alert-last', 'w').close()
+    except Exception as e:  # plan-fix 6: never silent
+        record({'time': time.time(), 'incident': name, 'error': f'{type(e).__name__}: {e}'})
+        alert('+' if test else 'incident-copy', f"Claude VM guard: the trip's evidence copy failed "
+              f'({INCIDENTS}/{name or "?"}): {type(e).__name__}: {str(e)[:300]}')
+    finally:
+        with INCIDENT_LOCK:
+            if mine:
+                BUSY.remove(name)
+            if alerting:
+                ALERTING.remove(name)
+
+
+# Triage 1 item 10: the important lines first (notice or worse, and the guard's and libvirtd's own lines whatever
+# their priority), so a flood of info lines (dnsmasq's lookups) cannot push them out of the cap; then everything
+# within what the cap has left. Both newest first (plan-fix 8: a cut drops the oldest); both together JOURNAL_MAX.
+JOURNAL_PASSES = (('journal-notice.txt.gz', [f'PRIORITY={i}' for i in range(6)] + ['+', '_SYSTEMD_UNIT=claude-vm-guard.service',
+                                                                                   '_SYSTEMD_UNIT=libvirtd.service']),
+                  ('journal.txt.gz', []))
+
+
+def incident_copy(d, journal):
+    """In its own transient unit (outlives a guard restart or stop). The record links gzipped whole (plan-fix 2),
+    then the box journal's last 24 h in two passes, then copy.json; no copy.json: the copy did not finish."""
+    files, errors, cut = {}, [], False
+    for s, t in (('.record.1', 'record.jsonl.1.gz'), ('.record', 'record.jsonl.gz')):
+        try:
+            with open(f'{d}/{s}', 'rb') as i, gzip.open(f'{d}/{t}.part', 'wb') as o:
+                shutil.copyfileobj(i, o)
+            os.replace(f'{d}/{t}.part', f'{d}/{t}')
+            files[t] = [os.path.getsize(f'{d}/{s}'), os.path.getsize(f'{d}/{t}')]
+            os.unlink(f'{d}/{s}')
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            errors.append(f'{t}: {e}')
+    room = JOURNAL_MAX
+    for t, match in JOURNAL_PASSES if journal else ():
+        if room <= 0:
+            cut = True
+            break
+        try:
+            n, c, p = 0, False, subprocess.Popen(['journalctl', '--since', '-24h', '-n', '2000000', '--reverse', '-o',
+                                                  'short-iso-precise', '--no-pager'] + match,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            with gzip.open(f'{d}/{t}.part', 'wb') as o:
+                for b in iter(lambda: p.stdout.read(1 << 16), b''):
+                    if n + len(b) > room:
+                        o.write(b[:room - n])
+                        n, c = room, True
+                        p.kill()
+                        break
+                    o.write(b)
+                    n += len(b)
+            if p.wait() and not c:
+                errors.append(f'journalctl ({t}) ended with code {p.returncode}')
+            os.replace(f'{d}/{t}.part', f'{d}/{t}')
+            files[t], room, cut = [n, os.path.getsize(f'{d}/{t}')], room - n, cut or c
+        except OSError as e:
+            errors.append(f'journal ({t}): {e}')
+    with open(f'{d}/copy.json.part', 'w') as f:
+        json.dump({'done': time.time(), 'files': files, 'cut': cut, 'errors': errors}, f)
+    os.replace(f'{d}/copy.json.part', f'{d}/copy.json')
+    for e in errors:
+        print(f'claude-vm-guard incident-copy: {e}', file=sys.stderr)
+    return 1 if errors else 0
 
 
 # --- reading ---
@@ -775,7 +970,8 @@ def follow(g, cmd, parse):
     while True:
         p, t0 = None, time.monotonic()
         try:  # bytes that are not UTF-8 are replaced, never an error that drops the lines after them
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace')
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='replace')
+            threading.Thread(target=follow_err, args=(g, cmd[0], name, p.stderr), daemon=True).start()
             for l in p.stdout:
                 try:  # a line its parser cannot take is recorded; the next lines are still read
                     ev = parse(l.rstrip('\n'))
@@ -799,6 +995,14 @@ def follow(g, cmd, parse):
         time.sleep(FOLLOW_WAIT)
 
 
+def follow_err(g, who, name, f):
+    """W114 plan-fix 7: a follower's stderr goes to the record; conntrack's ENOBUFS (events lost) to the judge."""
+    for l in f:
+        record({'time': time.time(), 'reader': who, 'stderr': l.rstrip('\n')[:300]})
+        if 'ENOBUFS' in l or 'No buffer space' in l:
+            g.feed({'t': 'lost', 'name': name, 'why': l.strip()[:200]})
+
+
 QUERY = re.compile(r'query\[\w+\] (\S+) from (\S+)')
 
 
@@ -815,6 +1019,646 @@ def parse_conn(l):
     return {'t': 'conn', 'line': l[:400]} if l else None
 
 
+PROTOS = ('tcp', 'udp', 'icmp', 'icmpv6', 'sctp', 'dccp', 'gre', 'udplite', 'unknown')
+PAIR = re.compile(r'packets=(\d+) bytes=(\d+)')
+FLOWS_EVERY, FLOWS_MAX = 600, 500
+
+
+def ct_fields(l):
+    """A conntrack line's protocol, destination, its port, and the original then reply direction's packets and
+    bytes. A count that is not in the line (accounting was off when the flow began) stays None: never 0."""
+    kv = {}
+    for k, v in re.findall(r'(\w+)=(\S+)', l):
+        kv.setdefault(k, v)
+    pairs = PAIR.findall(l)
+    n = (lambda i, j: int(pairs[i][j])) if len(pairs) == 2 else (lambda i, j: None)
+    dp = kv.get('dport', '')
+    return (next((w for w in l.split() if w in PROTOS), None), kv.get('dst'), int(dp) if dp.isdigit() else None,
+            n(0, 0), n(0, 1), n(1, 0), n(1, 1))
+
+
+HOST_IP = E('HOST_IP', '')  # the bridge's address: dnsmasq, the VM's only resolver (run refuses without it)
+IPV4 = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}')
+
+
+def parse_connend(l):
+    """A flow's end with its counts. Triage 1 item 10: not the VM's lookups to dnsmasq on the bridge (port 53):
+    each is already a 'dns' line, and a lookup loop would otherwise rotate the record within minutes. Port 53
+    anywhere else is refused by the wall (a refused flow never ends in conntrack), so nothing else is dropped."""
+    if 'DESTROY' not in l:
+        return None
+    m = re.match(r'\s*\[(\d+(?:\.\d+)?)\]', l)
+    pr, dst, dp, op, ob, ip, ib = ct_fields(l)
+    if HOST_IP and dst == HOST_IP and dp == 53:
+        return None
+    ev = {'t': 'connend', 'ts': float(m[1]) if m else None, 'proto': pr, 'dst': dst, 'dport': dp,
+          'out_pk': op, 'out_b': ob, 'in_pk': ip, 'in_b': ib}
+    return ev | ({'line': l[:400]} if None in (op, ib) else {})  # the raw line kept: nothing guessed
+
+
+def flows_line(text, now):
+    fl = [[f[0], f[1], f[2], f[4], f[6]] for f in map(ct_fields, text.splitlines()) if f[1]]
+    return {'time': now, 't': 'flows', 'n': len(fl), 'flows': fl[:FLOWS_MAX], 'more': max(0, len(fl) - FLOWS_MAX)}
+
+
+def flows():
+    """Every 10 min the VM's open flows with their counts so far: a long flow's bytes before it ends."""
+    while True:
+        time.sleep(FLOWS_EVERY)
+        try:
+            r = subprocess.run(['conntrack', '-L', '-s', VM_IP, '-o', 'extended'], capture_output=True, text=True,
+                               errors='replace', timeout=30)
+            record(flows_line(r.stdout, time.time()) if r.returncode == 0 else
+                   {'time': time.time(), 't': 'flows', 'error': f'conntrack -L code {r.returncode}: {r.stderr[:200]}'})
+        except Exception as e:
+            record({'time': time.time(), 't': 'flows', 'error': f'{type(e).__name__}: {e}'})
+
+
+# --- W114: the VM's own logs at reset (vm-copy), read only, never mounted on the box ---
+
+# plan-fix 1, triage 1 item 1: each guestfish in a transient unit; libguestfs's appliance (its own small VM)
+# parses the disk, never the box's kernel. guestfish gets the disk file itself (-a, read only, format fixed: never
+# probed), resolved outside the cage, so nothing in it talks to libvirt. It runs as root (uid 0) with no capability:
+# a DynamicUser could not read the disk (root's, 0600, in a root-only folder) nor write the incident folder without
+# a grant on both left behind if the guard died mid-copy (and the disk readable to a whole group meanwhile).
+# Triage 2 items 1-3: the appliance is the fixed one the install built (libguestfs-make-fixed-appliance, outside
+# the cage, root's, 0700), read only here: nothing is built in the cage (ProtectKernelModules hides
+# /usr/lib/modules, which supermin would need) and nothing persists from one launch to the next (no cache folder a
+# hostile disk could poison). /run and /var are empty read-only tmpfs (root may connect() to any socket it can
+# see, read only mounts included: tailscaled's, udev's), /dev/shm too, /tmp a 256 MiB tmpfs (libguestfs's
+# overlays and sockets, charged to MemoryMax); only the disk and the appliance are bound in, read only, and an
+# item's staging folder read-write (systemd.exec 255: a bind under TemporaryFileSystem=/var:ro is mounted after it
+# and keeps its own mode). Also: no network (abstract sockets are per network namespace too), homes hidden, the
+# system read only, kernel tunables and modules closed, only AF_UNIX sockets, the system-service calls only (others
+# fail with EPERM), memory capped (a hostile disk's millions of names). The guard then takes only regular files it
+# expects from the staging folder (no link of any kind).
+APPLIANCE = E('GUARD_APPLIANCE', os.path.dirname(os.path.realpath(__file__)) + '/appliance')
+GF_UNIT = ['-p', 'PrivateNetwork=yes', '-p', 'ProtectSystem=strict', '-p', 'PrivateIPC=yes',
+           '-p', 'TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M',
+           '-p', 'CapabilityBoundingSet=', '-p', 'NoNewPrivileges=yes', '-p', 'DevicePolicy=closed', '-p', 'DeviceAllow=/dev/kvm rw', '-p', 'ReadOnlyPaths=/dev',
+           '-p', 'ProtectHome=yes', '-p', 'InaccessiblePaths=-/root -/home',
+           '-p', 'ProtectKernelTunables=yes', '-p', 'ProtectKernelModules=yes', '-p', 'ProtectKernelLogs=yes',
+           '-p', 'ProtectControlGroups=yes', '-p', 'RestrictAddressFamilies=AF_UNIX', '-p', 'RestrictSUIDSGID=yes',
+           '-p', 'SystemCallFilter=@system-service', '-p', 'SystemCallErrorNumber=EPERM', '-p', 'MemoryMax=3G', '-p', 'KillSignal=SIGKILL',
+           f'--setenv=LIBGUESTFS_PATH={APPLIANCE}', '--setenv=LIBGUESTFS_TMPDIR=/tmp', '--setenv=LIBGUESTFS_CACHEDIR=/tmp',
+           '--setenv=TMPDIR=/tmp', '--setenv=LIBGUESTFS_BACKEND=direct']
+LAUNCH_MAX = int(E('GUARD_LAUNCH_MAX_S', '300'))  # plan-fix 3: per launch; a timed-out item is noted, the next runs
+COPY_ALL_S = 1200
+NAMES_ITEM = 2000  # triage 1 item 6: journal or syslog files looked at per item (the newest)
+SAFE = re.compile(r'[A-Za-z0-9._@~:+-]{1,200}')  # guest names used in a script or a local name: only these
+SYSLOG = re.compile(r'syslog(\.[0-9]+)?(\.gz)?')
+DISK = re.compile(r'/[A-Za-z0-9._/-]{1,250}\.qcow2')  # the install's disk.qcow2 (a name with a space is refused)
+# priority order (transcripts, history, audit, journal, syslog); verify adds /etc/audit, a small fixed folder
+ITEMS = [('transcripts', '/home/claude/.claude/projects', 'vm-transcripts.tar.gz'),
+         ('history', '/home/claude/.claude/history.jsonl', 'vm-history.jsonl.gz'),
+         ('audit', '/var/log/audit', 'vm-audit.tar.gz'), ('journal', '/var/log/journal', 'vm-journal'),
+         ('syslog', '/var/log', 'vm-syslog')]
+
+
+def vm_disk():
+    """The VM's one disk file, from libvirt's list (outside the cage)."""
+    x = run_cmd(VIRSH + ['domblklist', VM_NAME, '--details'], 30)
+    if x is None:
+        raise OSError(f'virsh domblklist {VM_NAME} failed')
+    disks = [w[3] for w in (l.split() for l in x.splitlines()) if len(w) == 4 and w[:2] == ['file', 'disk']]
+    if len(disks) != 1 or not DISK.fullmatch(disks[0]) or '..' in disks[0]:
+        raise OSError(f'the VM has no single qcow2 disk file: {clean(" ".join(disks))[:200] or "none"}')
+    return disks[0]
+
+
+def gf_size(paths):
+    n = 0
+    for x in paths:
+        try:
+            n += du(x) if os.path.isdir(x) else os.lstat(x).st_size
+        except OSError:
+            pass
+    return n
+
+
+def gf_entries(stage, limit):
+    """The names in the staging folder, its subfolders' included, counted up to limit + 1 (a hostile disk's
+    millions of empty files cost nothing in bytes)."""
+    n, todo = 0, [stage]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                for x in it:
+                    n += 1
+                    if n > limit:
+                        return n
+                    if x.is_dir(follow_symlinks=False):
+                        todo.append(x.path)
+        except OSError:
+            pass
+    return n
+
+
+BINDABLE = re.compile(r'/[A-Za-z0-9._/@:+-]{1,400}')  # a path systemd-run takes as one word in a Bind* list
+
+
+def guestfish(d, disk, script, budget, n, stage=None, want=0, tail=None, inspect=True):
+    """One launch: (code, stdout, why). Killed when its output (stdout included) passes the budget (a hostile
+    disk's sizes can lie), when the staging folder holds more names than the `want` expected (triage 2 item 3), or
+    past LAUNCH_MAX. Only `stage` is writable in the cage. `tail`: only the output's last bytes are read (an item's
+    launch can write up to its budget; triage 2 item 5)."""
+    unit, gf = f'claude-vm-copy-{os.getpid()}-{n}', f'{d}/.gf-out'
+    if not all(os.path.isfile(f'{APPLIANCE}/{x}') for x in ('README.fixed', 'kernel', 'initrd', 'root')):
+        return 1, '', f'the libguestfs appliance is missing ({clean(APPLIANCE)[:200]}): sudo claude-vm-install builds it'
+    if not all(BINDABLE.fullmatch(x) and '..' not in x for x in [disk, APPLIANCE] + ([stage] if stage else [])):
+        return 1, '', 'a path the cage binds has a character systemd-run would split on'
+    watch = [gf] + ([stage] if stage else [])
+    with open(gf, 'w+b') as o:
+        p = subprocess.Popen(['systemd-run', f'--unit={unit}', '--wait', '--pipe', '--collect', '--quiet', '-p',
+                              f'RuntimeMaxSec={LAUNCH_MAX}', '-p', f'BindReadOnlyPaths={disk} {APPLIANCE}'] +
+                             (['-p', f'BindPaths={stage}'] if stage else []) + GF_UNIT +
+                             ['guestfish', '--ro', '--format=qcow2', '-a', disk] + (['-i'] if inspect else []),
+                             stdin=subprocess.PIPE, stdout=o, stderr=subprocess.STDOUT, text=True)
+        try:
+            p.stdin.write(script)
+            p.stdin.close()
+        except OSError:
+            pass
+        t0, why = time.monotonic(), None
+        over = lambda: (stage and gf_entries(stage, want) > want) or gf_size(watch) > budget
+        while p.poll() is None:
+            time.sleep(0.2)
+            if over():
+                why = 'over its budget'
+            elif time.monotonic() - t0 > LAUNCH_MAX + 30:
+                why = f'over {LAUNCH_MAX} s'
+            if why:
+                run_cmd(['systemctl', 'stop', unit], 30)
+                p.kill()
+        rc = p.wait()
+        if not why and over():  # it may end before a look caught it
+            why = 'over its budget'
+        if not why and rc and time.monotonic() - t0 >= LAUNCH_MAX - 1:  # item 12: stopped at RuntimeMaxSec: exit 1
+            why = f'over {LAUNCH_MAX} s'
+        if tail:
+            o.seek(max(0, o.seek(0, 2) - tail))
+            raw = o.read(tail)
+        else:
+            o.seek(0)
+            raw = o.read(budget)
+    os.unlink(gf)
+    return rc, raw.decode(errors='replace'), why
+
+
+def sections(text, mark):
+    out, cur = {}, None
+    for l in text.splitlines():
+        if l.startswith(mark):
+            cur = l[len(mark):]
+            out[cur] = []
+        elif cur is not None:
+            out[cur].append(l)
+    return out
+
+
+def newest_names(n, names):
+    """At most NAMES_ITEM names, newest first by name: the journal's active files, then archived ones by the
+    head time in their name (hex, fixed width); syslog by its rotation number."""
+    if n == 'syslog':
+        return sorted(names, key=lambda x: int(m[1]) if (m := re.search(r'\.([0-9]+)', x)) else 0)[:NAMES_ITEM]
+    live = [x for x in names if '@' not in x.rsplit('/', 1)[-1]]
+    return (live + sorted((x for x in names if x not in live), key=lambda x: x.rsplit('-', 1)[-1], reverse=True))[:NAMES_ITEM]
+
+
+def take(stage, want):
+    """The staging folder holds exactly the expected names, each a regular file with one link (root in the cage
+    could leave a symlink or a hard link to a box file there)."""
+    got = sorted(os.listdir(stage))
+    if got != sorted(want):
+        raise OSError(f'the copy left other files than expected: {clean(" ".join(got))[:200] or "none"}')
+    for x in got:
+        st = os.lstat(f'{stage}/{x}')
+        if not (st.st_mode & 0o170000 == 0o100000 and st.st_nlink == 1):
+            raise OSError(f'{clean(x)} is not a plain file')
+
+
+def drop(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def vm_copy(args):
+    """reset's copy of the stopped VM's logs into the trip's folder (claude-vm-guard.sh checks the VM is shut
+    off). Exit 1 when launch 1 or a chosen item failed, or one was left out for the box's room (a rerun copies
+    it); vm-copy.json, written after each item, says what came, what was left out, why, and earlier runs' errors.
+    Each item goes to <out>.part (one folder per item, the only path the cage can write) and gets its name only
+    once whole (triage 1 item 3); a rerun keeps only what an earlier run says it copied."""
+    if len(args) not in (1, 3) or not FOLDER.fullmatch(args[0]) or (len(args) == 3 and (args[1] != '--skip' or
+                                                                        args[2] not in ('no-copy', 'no domain'))):
+        return 'usage: claude-vm-guard.py vm-copy <folder> [--skip no-copy|no domain]'
+    d, now = f'{INCIDENTS}/{args[0]}', time.time()
+    try:
+        with open(f'{d}/vm-copy.json') as f:
+            earlier = json.load(f)
+        assert isinstance(earlier, dict)
+    except (OSError, ValueError, AssertionError):
+        earlier = {}
+    if earlier.get('done'):
+        print(f'claude-vm-guard: the VM logs are already in {d}')
+        return 0
+    prev = earlier.get('items') if isinstance(earlier.get('items'), dict) else {}
+    old = [x for x in earlier.get('earlier_errors') or [] if isinstance(x, str)] + [
+        f"{earlier.get('time')}: {x}" for x in earlier.get('errors') or [] if isinstance(x, str)]
+    res = {'time': now, 'items': {}, 'left_out': [], 'errors': [], 'earlier_errors': old[-50:]}
+    if len(args) == 3:
+        res |= {'skipped': args[2], 'done': now}
+        return save_copy(d, res)
+    st = os.statvfs(d)
+    # item 5 and 7: the cap is the owner's bound (left out over it: said, not an error); the box's room (the free
+    # floor, all folders under INCIDENTS_MAX) is not: left out for it is an error, so the reset asks and a rerun
+    # copies it once there is room
+    cap, room = int(E('GUARD_COPY_MAX_MB', '4096')) << 20, min(st.f_bavail * st.f_frsize - INCIDENT_FLOOR, INCIDENTS_MAX - du(INCIDENTS))
+    items = ([('etc-audit', '/etc/audit', 'vm-etc-audit.tar.gz')] if E('GUARD_COPY_VERIFY') == '1' else []) + ITEMS
+    mark = f'@{os.urandom(6).hex()}-'  # the guest's names cannot fake a section
+    s1 = ''.join(f'echo {mark}{n}\n' + ('-filesize' if n == 'history' else '-find' if n == 'journal' else
+                                        '-ls' if n == 'syslog' else '-du') + f' {p}\n' for n, p, _ in items)
+    try:
+        disk = vm_disk()
+        rc, text, why = guestfish(d, disk, s1, 1 << 20, 1)
+    except OSError as e:
+        rc, text, why = 1, '', str(e)
+    sec = sections(text, mark)
+    if (rc and not sec) or why:
+        res['errors'].append(f'launch 1 (sizes) failed: {why or "code " + str(rc)}: {clean(text[-300:]).strip()}')
+        print(f'claude-vm-guard: cannot read the VM disk: {res["errors"][-1]}')
+        return save_copy(d, res) or 1
+    files, l2bad = {}, False  # item: [(guest path, local name)]
+    for n, p, _ in items:
+        if n in ('journal', 'syslog'):
+            names = [x.strip() for x in sec.get(n, []) if x.strip()]
+            ok = [x for x in names if (SYSLOG.fullmatch(x) if n == 'syslog' else
+                                       all(SAFE.fullmatch(y) for y in x.split('/')) and x.count('/') <= 1 and '.journal' in x)]
+            if len(ok) > NAMES_ITEM:
+                res['left_out'].append(f'{n}: {len(ok) - NAMES_ITEM} older files not looked at (over {NAMES_ITEM})')
+            files[n] = [(f'{p}/{x}', x.replace('/', '_')) for x in newest_names(n, ok)]
+    if files['journal'] or files['syslog']:  # their sizes and times: one more launch (about 300 bytes a file)
+        s2 = ''.join(f'echo {mark}{i}\n-lstatns {g}\n' for i, (g, _) in enumerate(files['journal'] + files['syslog']))
+        rc2, text2, why2 = guestfish(d, disk, s2, 4 << 20, 2)
+        sec2 = sections(text2, mark)
+        if rc2 or why2:  # triage 2 item 4: never read as "over the budget"; each file's size is then unknown
+            res['errors'].append(f'launch 2 (journal sizes) failed: {why2 or "code " + str(rc2)}: {clean(text2[-300:]).strip()}')
+            print(f'claude-vm-guard: {res["errors"][-1]}')
+            sec2, l2bad = {}, True
+        stat = [{k.strip(): v.strip() for k, _, v in (x.partition(':') for x in sec2.get(str(i), []))}
+                for i in range(len(files['journal'] + files['syslog']))]
+        num = lambda x, k: int(x[k]) if x.get(k, '').isdigit() else None
+        sized = [(g, l, num(x, 'st_size'), num(x, 'st_mtime_sec')) for (g, l), x in zip(files['journal'] + files['syslog'], stat)]
+        k = len(files['journal'])
+        files['journal'], files['syslog'] = sorted(sized[:k], key=lambda x: -(x[3] or 0)), sized[k:]  # plan-fix 9: newest first
+    t_all, n = time.monotonic(), 2
+    for name, path, out in items:
+        n += 1
+        final, stage, unknown = f'{d}/{out}', f'{d}/{out}.part', 0
+        drop(stage)  # what a killed run left: never taken
+        if os.path.lexists(final):
+            if isinstance(prev.get(name), dict) and prev[name].get('status') in ('copied', 'kept from an earlier copy'):
+                res['items'][name] = {'status': 'kept from an earlier copy'}  # never written over
+                continue
+            os.replace(final, f'{final}.unconfirmed-{int(now)}')  # whole (it got its name) but not said so: kept aside
+        fit = max(0, min(cap, room))
+        if name in ('journal', 'syslog'):
+            pick, size, short, unknown = [], 0, False, 0
+            for g, l, b, _ in files.get(name, []):
+                if b is not None and b <= fit - size:
+                    pick.append((g, l))
+                    size += b
+                elif b is None:  # triage 2 item 4: a size not read is an error (a rerun reads it), never left out quietly
+                    unknown += 1
+                    if not l2bad:  # else launch 2's error says it once
+                        res['errors'].append(f'{name}: {clean(g)}: size unknown')
+                    res['left_out'].append(f'{name}: {clean(g)} (size unknown)')
+                else:
+                    short = short or (b is not None and b <= cap - size)  # the cap would take it: the room is short
+                    res['left_out'].append(f'{name}: {clean(g)} ({b} bytes)')
+            item = {'kib_in_vm': size >> 10, 'files': len(pick)}
+            if short:
+                item['status'] = 'left out (no room on the box)'
+            elif not pick:
+                item['status'] = ('none' if not files.get(name) else 'failed: size unknown' if unknown else
+                                  'left out (over the budget)')
+            if 'status' in item:
+                res['items'][name] = item
+                if short:
+                    res['errors'].append(f'{name}: {item["status"]}')
+                save_copy(d, res)
+                continue
+            want = [f'{i:03d}-{l}' + ('' if l.endswith('.gz') else '.gz') for i, (_, l) in enumerate(pick)]
+            script = ''.join((f'download {g} {stage}/{w}\n' if l.endswith('.gz') else f'compress-out gzip {g} {stage}/{w}\n')
+                             for (g, l), w in zip(pick, want))
+        else:
+            v = (sec.get(name) or [''])[0].strip()
+            size = int(v) * (1 if name == 'history' else 1024) if v.isdigit() else None
+            item = {'kib_in_vm': size >> 10 if size is not None else None}
+            if size is None:
+                item['status'] = 'none (not in the VM)'
+            elif size > room:
+                item['status'] = 'left out (no room on the box)'
+                res['errors'].append(f'{name}: {item["status"]}')
+            elif size > cap:
+                item['status'] = 'left out (over the budget)'
+            if 'status' in item:
+                res['items'][name] = item
+                if size is not None:
+                    res['left_out'].append(f'{name}: {path} ({size >> 10} KiB)')
+                save_copy(d, res)
+                continue
+            want = [out]
+            script = (f'compress-out gzip {path} {stage}/{out}\n' if name == 'history' else  # item 7: never raw on the box
+                      f'tar-out {path} {stage}/{out} compress:gzip\n')
+        if time.monotonic() - t_all > COPY_ALL_S:
+            rc, text, why = 1, '', f'the copy passed {COPY_ALL_S // 60} min'
+        else:
+            try:
+                os.mkdir(stage, 0o700)
+                rc, text, why = guestfish(d, disk, script, fit, n, stage, len(want), 4096)
+            except OSError as e:
+                rc, text, why = 1, '', f'{e}'
+        if rc == 0 and not why:
+            try:
+                take(stage, want)
+                if out in want:  # one file: its name; a folder: the folder's
+                    os.rename(f'{stage}/{out}', final)
+                    os.rmdir(stage)
+                else:
+                    os.rename(stage, final)
+                item['status'] = 'copied'
+            except OSError as e:
+                why = f'{e}'
+        drop(stage)  # a failed or killed launch's partial files are never kept
+        if item.get('status') != 'copied':
+            item['status'] = f'failed: {why or "code " + str(rc)}'
+            res['errors'].append(f'{name}: {item["status"]}: {clean(text[-200:]).strip()}')
+        done = gf_size([final]) if item['status'] == 'copied' else 0
+        if item['status'] == 'copied' and unknown:  # not 'copied': a rerun copies the item again (this one kept aside, never lost)
+            item['status'] = f'copied without {unknown} files of unknown size'
+        item['bytes'] = done
+        cap, room = cap - done, room - done
+        res['items'][name] = item
+        save_copy(d, res)
+        print(f'claude-vm-guard: VM {name}: {item["status"]} ({done >> 10} KiB)')
+    for x in res['left_out']:
+        print(f'claude-vm-guard: left out: {x}')
+    if not res['errors']:
+        res['done'] = time.time()
+    return save_copy(d, res) or (1 if res['errors'] else 0)
+
+
+def save_copy(d, res):
+    with open(f'{d}/vm-copy.json.part', 'w') as f:
+        json.dump(res, f)
+    os.replace(f'{d}/vm-copy.json.part', f'{d}/vm-copy.json')
+    return 0
+
+
+def incident_folder(args):
+    """reset's folder (plan-fix 5): the one whose trip.json time is the trip file's, else a new <stamp>-reset."""
+    if args:
+        return 'usage: claude-vm-guard.py incident-folder'
+    try:
+        with open(TRIPPED) as f:
+            trip = json.load(f)
+        assert isinstance(trip, dict)
+    except (OSError, ValueError, AssertionError):
+        trip = {}
+    try:
+        names = sorted((x for x in os.listdir(INCIDENTS) if FOLDER.fullmatch(x)), reverse=True)
+    except FileNotFoundError:
+        names = []
+    for x in names:
+        try:
+            with open(f'{INCIDENTS}/{x}/trip.json') as f:
+                if trip.get('time') is not None and json.load(f).get('time') == trip['time']:
+                    print(x)
+                    return 0
+        except (OSError, ValueError, AttributeError):
+            continue
+    x = new_folder(time.time(), '-reset')
+    with open(f'{INCIDENTS}/{x}/trip.json', 'w') as f:
+        json.dump({'time': trip.get('time'), 'why': trip.get('why'), 'rebuild': trip.get('rebuild'), 'result': None,
+                   'test': False, 'mode': 'reset', 'from': 'the trip file'}, f)
+    print(x)
+    return 0
+
+
+
+# --- W114: `claude-vm-guard incident`: one read of an outage (reads only) ---
+
+QEMU_LOG = E('GUARD_QEMU_LOG', f'/var/log/libvirt/qemu/{VM_NAME}.log')
+QEMU_TIME = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)?([+-]\d{4}):\s*(.*)')
+
+
+def rec_event(j):
+    """A record line as (time, text), or None for the lines an outage read does not need."""
+    t, x = j.get('time'), lambda a: list(a) + ['', '', '']
+    # triage 1 item 2: a line fed to the judge (the VM's stream, a lookup, a tick: each has 't', and feed gives it
+    # 'now') is never the guard's own act, whatever else it holds (root in the VM can send any keys)
+    if not isinstance(t, (int, float)) or 't' in j or 'now' in j:
+        return None
+    if j.get('guard') == 'started':
+        return t, f"guard started (GUARD_ACT={j.get('act')}{', a trip stands' if j.get('tripped') else ''})"
+    if j.get('guard') == 'refused':
+        return t, f"guard refused to start: {j.get('why')}"
+    if 'act' in j and isinstance(j['act'], list):
+        a = x(j['act'])
+        return t, {'trip': f"TRIP: {a[1]}{' (the VM own act: reset --rebuild)' if a[2] is True else ''}",
+                   'alert': f'weak alert {a[1]}: {a[2]}', 'log': f'maintenance log {a[1]}: {a[2]}'}.get(a[0])
+    for k in ('test', 'drill'):  # item 13: named by what it was (verify looks for a test trip, not an alert)
+        if isinstance(j.get(k), list) and j[k][:1] in (['trip'], ['alert']):
+            a = x(j[k])
+            return t, f'{k} trip (verify): {a[1]}' if a[0] == 'trip' else f'{k} weak alert (verify) {a[1]}: {a[2]}'
+    if 'trip_result' in j:
+        return t, f"trip result: {j['trip_result']}; folder {j.get('incident')}"
+    if 'reset' in j:
+        return t, f"reset {j['reset']}: the VM logs copy: {j.get('copy')}"
+    if 'incident' in j and ('error' in j or 'skipped' in j):
+        return t, f"incident {j['incident'] or '(no folder)'}: {'copy error: ' + str(j['error']) if 'error' in j else 'skipped: ' + str(j['skipped'])}"
+    return None
+
+
+def folder_event(name):
+    d = f'{INCIDENTS}/{name}'
+    with open(f'{d}/trip.json') as f:
+        trip = json.load(f)
+    t = trip.get('time') if isinstance(trip.get('time'), (int, float)) else os.stat(d).st_mtime
+    has = []
+    for j, w in (('copy.json', 'box copy'), ('vm-copy.json', 'VM logs')):
+        try:
+            with open(f'{d}/{j}') as f:
+                c = json.load(f)
+            has.append(f"{w}: {'skipped (' + str(c['skipped']) + ')' if c.get('skipped') else 'done' if c.get('done') else 'errors: ' + '; '.join(map(str, c.get('errors', [])))}")
+        except FileNotFoundError:
+            has.append(f'{w}: none' if j == 'vm-copy.json' else f'{w}: copy not finished')
+    return t, f'incident folder {name} ({du(d) / (1 << 20):.1f} MiB): ' + ', '.join(has)
+
+
+def incident_report(args):
+    days, full = 7, '--full' in args
+    a = [x for x in args if x != '--full']
+    if a[:1] == ['--since'] and len(a) == 2 and a[1].isdigit() and 1 <= int(a[1]) <= 3650:
+        days = int(a[1])
+    elif a or args.count('--full') > 1:
+        return 'usage: claude-vm-guard incident [--since <days 1-3650>] [--full]'
+    since, ev, bad, seen = time.time() - days * 86400, [], [], set()
+
+    def source(what, fn):  # each source in its own try: one that fails is named, the others still read
+        try:
+            fn()
+        except Exception as e:
+            bad.append(f'cannot read {what}: {type(e).__name__}: {e}')
+
+    def folder_time(x):  # its name's UTC time (the trip's, or the reset's for a -reset folder)
+        return datetime.datetime.strptime(x[:16], '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc).timestamp()
+
+    def take(lines):  # triage 1 item 8: streamed; a line out of the window is dropped before it is kept or parsed
+        for l in lines:
+            l = l.rstrip('\n')
+            try:
+                j = json.loads(l)
+                t = j.get('time')
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(t, (int, float)) or t < since or (h := hash(l)) in seen:
+                continue  # seen: the same line in the live record and an incident's copy
+            seen.add(h)
+            try:
+                e = rec_event(j)
+            except (AttributeError, TypeError):
+                continue
+            if e and e[1]:
+                ev.append(e)
+
+    def records():
+        for p in (f'{LOGDIR}/record.jsonl.1', f'{LOGDIR}/record.jsonl'):
+            try:
+                with open(p, errors='replace') as f:
+                    take(f)
+            except FileNotFoundError:
+                pass
+        # a folder made over a day before the window is never opened (its record copies end at its trip)
+        names = sorted(x for x in os.listdir(INCIDENTS) if FOLDER.fullmatch(x) and folder_time(x) >= since - DAY) if os.path.isdir(INCIDENTS) else []
+        for x in names:
+            for g in ('record.jsonl.1.gz', 'record.jsonl.gz'):
+                if os.path.exists(f'{INCIDENTS}/{x}/{g}'):  # a missing one is absent (no older file, copy not done)
+                    source(f'{INCIDENTS}/{x}/{g}', lambda: _gztake(f'{INCIDENTS}/{x}/{g}', take))
+        for x in names:  # after the record lines: at the same second the trip comes first
+            source(f'{INCIDENTS}/{x}', lambda: ev.append(folder_event(x)))
+
+    def journal(what, args, keep=lambda l: True):
+        r = subprocess.run(['journalctl', '--no-pager', '-q', '-o', 'short-unix', '--since', f'-{days}d'] + args,
+                           capture_output=True, text=True, errors='replace', timeout=120)
+        if r.returncode:
+            raise OSError(f'journalctl code {r.returncode}: {r.stderr.strip()[:200]}')
+        for l in r.stdout.splitlines():
+            t, _, rest = l.partition(' ')
+            try:
+                if keep(rest):
+                    ev.append((float(t), f'{what}: {rest}'))
+            except ValueError:
+                pass
+
+    def boots():  # each box boot; for the one before it, how it ended (journald's last word at a clean stop)
+        r = subprocess.run(['journalctl', '--list-boots', '-o', 'json', '--no-pager'], capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise OSError(f'journalctl --list-boots code {r.returncode}')
+        bl = json.loads(r.stdout or '[]')
+        for i, b in enumerate(bl):
+            ev.append((b['first_entry'] / 1e6, 'box booted'))
+            if i < len(bl) - 1:
+                last = run_cmd(['journalctl', f"_BOOT_ID={b['boot_id']}", '-n', '1', '-o', 'cat', '--no-pager'], 60) or ''
+                ev.append((b['last_entry'] / 1e6, 'box stopped: clean shutdown' if 'Journal stopped' in last
+                           else 'box stopped: no clean shutdown (power cut, crash or freeze)'))
+
+    def qemu():
+        for p in [QEMU_LOG, QEMU_LOG + '.1'] + [f'{QEMU_LOG}.{i}.gz' for i in range(2, 10)]:
+            if not os.path.lexists(p):
+                continue
+            sig = None
+            for l in _gzlines(p) if p.endswith('.gz') else _lines(p):
+                if 'terminating on signal' in l:
+                    sig = l.strip()[:160]
+                m = QEMU_TIME.match(l)
+                if m and ('starting up' in m[3] or 'shutting down' in m[3]):
+                    t = datetime.datetime.strptime(m[1] + m[2], '%Y-%m-%d %H:%M:%S%z').timestamp()
+                    ev.append((t, 'VM qemu: ' + ('starting up' if 'starting up' in m[3] else m[3].strip()[:80]) +
+                               (f' ({sig})' if sig and 'shutting down' in m[3] else '')))
+                    sig = None
+
+    source(f'the record ({LOGDIR})', records)
+    source('the guard unit journal', lambda: journal('guard unit', ['-u', 'claude-vm-guard.service']))
+    source('the libvirtd journal', lambda: journal('libvirtd', ['-u', 'libvirtd.service', '-p', 'warning']))
+    source('the hook journal', lambda: journal('qemu hook', ['-t', 'claude-vm-hook']))
+    # plan-fix 10: the kernel's lines of every boot (-k would keep only this one)
+    # item 9: journalctl picks the lines (the fence's drop lines alone are up to 1.7 million a day)
+    source('the kernel journal', lambda: journal('kernel', ['_TRANSPORT=kernel', '--grep=Out of memory|oom-kill'], lambda l: (
+        'Out of memory' in l or 'oom-kill' in l) and 'qemu' in l))
+    source('the box boots', boots)
+    source(QEMU_LOG, qemu)
+    for b in bad:
+        print(clean(b)[:None if full else 160])
+    for t, text in sorted((e for e in ev if e[0] >= since), key=lambda e: e[0]):  # stable: same second, source order
+        line = clean(time.strftime('%Y-%m-%d %H:%M:%S ', time.localtime(t)) + str(text).replace('\n', ' '))
+        print(line if full else line[:160])
+    if not ev and not bad:
+        print(f'nothing in the last {days} days')
+    return 0
+
+
+def _lines(p):
+    with open(p, errors='replace') as f:
+        return f.read().splitlines()
+
+
+def _gzlines(p):
+    with gzip.open(p, 'rt', errors='replace') as f:
+        return f.read().splitlines()
+
+
+def _gztake(p, take):
+    with gzip.open(p, 'rt', errors='replace') as f:
+        take(f)
+
+
+def gf_selftest(args):
+    """install's check (triage 2): one launch in vm-copy's cage, as an item's (a disk and the appliance bound in
+    read only under the hidden /var, a staging folder read-write), on a blank 1 MiB disk: it reads the disk's device
+    into the staging folder. Exit 1, with why, when anything in that chain fails on this box."""
+    if args:
+        return 'usage: claude-vm-guard.py gf-selftest'
+    os.makedirs(LOGDIR, mode=0o750, exist_ok=True)
+    d = tempfile.mkdtemp(prefix='.gf-selftest-', dir=LOGDIR)
+    try:
+        disk, stage = f'{d}/scratch.qcow2', f'{d}/stage'
+        r = subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', disk, '1M'], capture_output=True, text=True,
+                           errors='replace', timeout=60)
+        if r.returncode:
+            print(f'claude-vm-guard: the libguestfs self-test failed: qemu-img create: {clean(r.stderr[-300:]).strip()}')
+            return 1
+        os.mkdir(stage, 0o700)
+        rc, text, why = guestfish(d, disk, f'run\ndownload /dev/sda {stage}/sda\n', 4 << 20, 0, stage, 1, 4096, False)
+        if not rc and not why:
+            try:
+                take(stage, ['sda'])
+            except OSError as e:
+                why = f'{e}'
+        if rc or why:
+            print(f'claude-vm-guard: the libguestfs self-test failed: {why or "code " + str(rc)}: {clean(text[-300:]).strip()}')
+            return 1
+        return 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+SUBS = {'incident-folder': incident_folder, 'vm-copy': vm_copy, 'incident': incident_report, 'gf-selftest': gf_selftest}
+
+
+
 def main():
     if sys.argv[1:2] == ['replay']:
         st, do = new_state(), '--act' in sys.argv
@@ -827,18 +1671,33 @@ def main():
                     print(json.dumps(list(a)), flush=True)
                 if do:
                     act(acts, ev)
+        for t in COPYING:
+            t.join(COPY_MAX_S + 90)
         for t in SENDING:
             t.join(70)
         return
+    if sys.argv[1:2] == ['incident-copy'] and len(sys.argv) in (3, 4):
+        sys.exit(incident_copy(sys.argv[2], sys.argv[3:] != ['--no-journal']))
+    if sys.argv[1:2] in (['incident-folder'], ['vm-copy'], ['incident'], ['gf-selftest']):
+        sys.exit(SUBS[sys.argv[1]](sys.argv[2:]))
     if sys.argv[1:] != ['run'] or not VM_IP:
         sys.exit('usage: claude-vm-guard run (from claude-vm-guard.sh) | replay [--act]')
+    if not IPV4.fullmatch(HOST_IP) or any(int(x) > 255 for x in HOST_IP.split('.')):
+        # triage 2 item 6: without the bridge's address the VM's lookups would each become a connend line again
+        why = f'HOST_IP is not an IPv4 address ({clean(HOST_IP)[:40]!r}): claude-vm-guard.sh exports it from the conf'
+        record({'time': time.time(), 'guard': 'refused', 'why': why})
+        sys.exit(f'claude-vm-guard: {why}')
     g = Guard()
     record({'time': time.time(), 'guard': 'started', 'act': ACT, 'tripped': g.st['tripped']})
     for target, args in ((stream_reader, ()), (ticker, ()),
                          (follow, (['journalctl', '-f', '-n', '0', '-o', 'cat', '-t', 'dnsmasq'], parse_dnsmasq)),
                          (follow, (['journalctl', '-k', '-f', '-n', '0', '-o', 'cat'], parse_kernel)),
-                         (follow, (['conntrack', '-E', '-e', 'NEW', '-s', VM_IP, '-o', 'timestamp'], parse_conn))):
+                         (follow, (['conntrack', '-E', '-e', 'NEW', '-s', VM_IP, '-o', 'timestamp'], parse_conn)),
+                         # W114: each flow's end with its byte counts; a larger buffer (an ENOBUFS loss is told)
+                         (follow, (['conntrack', '-E', '-e', 'DESTROY', '-s', VM_IP, '-o', 'timestamp', '-b', '8388608'],
+                                   parse_connend))):
         threading.Thread(target=target, args=(g, *args), daemon=True).start()
+    threading.Thread(target=flows, daemon=True).start()
     threading.Event().wait()
 
 

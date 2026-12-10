@@ -92,6 +92,19 @@ enable; one that changes nothing leaves them running. To take changed scripts, r
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns
 the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf change only).
 
+For the trips' evidence (W114, section 6) the install adds `libguestfs-tools` in its own apt run without
+recommended packages (it still brings libguestfs's appliance and its dependencies, a few hundred MB),
+builds libguestfs's fixed appliance (the small Linux libguestfs boots to read a disk) once into
+`/usr/local/lib/selfhost-box/claude-vm/appliance` with `libguestfs-make-fixed-appliance` (a few
+minutes; again only when the installed `libguestfs-tools` version changes or a part is missing; a
+failed build keeps the old one; the uninstall removes it), then on every install has the guard read a
+1 MB scratch disk through the same unit the reset uses (`claude-vm-guard.py gf-selftest`): a failure
+fails the install, so a box where the reset's copy could not work is found then, not after a trip.
+It adds three host drop-ins: `/etc/modules-load.d/claude-vm-conntrack.conf` and
+`/etc/sysctl.d/60-claude-vm-acct.conf` (conntrack counts each connection's bytes and packets, from boot)
+and `/etc/systemd/journald.conf.d/60-claude-vm.conf` (the box journal persistent, up to 8 GB, about 30
+days). In the VM, the guest setup keeps its journal up to 4 GB and auditd 30 files of 32 MB.
+
 The install also refuses a box without one Wi-Fi interface, one network manager and a router that
 answers (`wifi-watchdog --check`).
 
@@ -188,6 +201,51 @@ the VM instead (only when the trip was shown false); a plain `reset` is refused.
 (silence, the fence, the stream's or the guard's own fault) `sudo claude-vm-guard reset` and `sudo
 virsh start <VM_NAME>`; that reset takes the VM as it is (its next boot sets the wall and rules later
 restarts must keep).
+
+**Evidence (W114).** Each trip, verify's test trip included (`-test`), gets a folder in
+`/var/log/claude-vm-guard/incidents/<UTC time>` (root only): `trip.json`, both record files as they
+were at the trip (`record.jsonl*.gz`), the VM's open connections with their byte counts
+(`flows.txt.gz`, after which they are ended at once), the box journal's last 24 h newest first, up to
+1 GB in all: first its notice-or-worse lines with every guard and libvirtd line (`journal-notice.txt.gz`,
+so a flood of lookups cannot push them out), then all lines in what is left (`journal.txt.gz`), and
+`copy.json` (no `copy.json`: the copy did not finish). The copy runs after the VM is stopped and the
+alert sent, in its own unit (10 minutes at most). When the box would keep under 2 GB free with the copy,
+or the folders pass `INCIDENTS_MAX_GB` (20), nothing is copied: the folder holds `trip.json` and
+`skipped.txt` (alert `incident-space`); while another trip's copy reads the journal, a second trip's
+copy leaves its journal out the same way. In `GUARD_ACT=alert` (the VM runs on) one folder a day,
+counted from the last copy that finished; a later trip that day gets a record line only. Folders are
+never deleted by the guard.
+
+The reset then copies the stopped VM's own logs into the same folder, before anything else changes:
+its Claude Code transcripts and history, the audit log, the journal (newest files first) and syslog,
+read only through libguestfs (`guestfish --ro --format=qcow2 -a <the disk file>`; the file is found
+through `virsh domblklist` before, so nothing in the unit talks to libvirt), `FORENSIC_COPY_MAX_MB`
+(4096) at most. The unit runs as root with no capabilities (a separate user could neither read the
+root-only disk nor write the folder without a grant left behind if the copy died): no network; `/run`
+(every socket: libvirt, systemd, D-Bus), `/var` and `/dev/shm` replaced by empty read-only folders and
+`/tmp` by a private 256 MB one (libguestfs's scratch and cache); the homes hidden; the system read only;
+only the disk file and the appliance put back, read only, and the item's own staging folder, writable;
+kernel settings and modules closed (the fixed appliance brings its own); Unix sockets only, the usual
+service system calls only, 3 GB of memory. Each item lands in `<name>.part` and takes its name only once
+whole and checked (plain files with the expected names only); each launch is killed past its byte
+budget, past one entry more than the files it was asked for, or past 5 minutes, and what it left is
+deleted. A file whose size cannot be read (journal or syslog) is left out and named; its item counts
+as not copied, so a later run tries it again. The guard refuses to run without the host's IPv4
+address (`HOST_IP`, `VM_SUBNET`.1 from the conf) rather than watch with an empty one. `vm-copy.json`, written after each item, names what came, what was left
+out and why, and earlier runs' errors. Left out over the cap is said, not an error; left out because
+the box has no room (the 2 GB floor, `INCIDENTS_MAX_GB`) is an error, like a failed item. A running VM
+is refused (stop it first); an error asks whether to go on without the VM's logs; run again, the reset
+keeps only what an earlier run said it copied (a file it did not is kept aside as
+`<name>.unconfirmed-<time>`) and copies the rest; `reset --no-copy` skips it. The record and the
+journal say which copy each reset made.
+
+`sudo claude-vm-guard incident [--since <days>] [--full]` lists, oldest first: trips, weak alerts,
+resets, incident folders, guard restarts, box boots and unclean stops, out-of-memory kills, libvirtd
+warnings and the VM's starts and stops (7 days by default; lines cut at 160 characters unless
+`--full`); a source it cannot read is named first. To look inside a copy, as the owner, into an empty
+folder: `sudo cat <folder>/vm-transcripts.tar.gz | tar -xzf - --no-same-owner --no-same-permissions -C
+<empty folder>` (`tar -tvzf` lists it first). The VM's files are untrusted data: never run anything
+from them.
 
 ## 7. Verify (stage 2) and enable
 
@@ -308,7 +366,10 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   alerts), restarts the VM once a day after an out-of-memory kill, and alerts on: the VM down 3 minutes
   (a deliberate shutdown included), a sign-in or token gone, units restarting, bundles over 36 h old or
   a branch skipped, the other timers not running, a sync direction failing an hour, and (hourly) the
-  VM's own wall missing (not while verify runs or in the VM's first 5 minutes). Once per boot it runs
+  VM's own wall missing (not while verify runs or in the VM's first 5 minutes), conntrack's byte counts
+  off (`conntrack-acct`), and (hourly) a box journal full before it keeps 30 days (`journal-short`).
+  The guard adds `incident-copy` (a trip's evidence copy failed), `incident-space` (its evidence or its
+  journal left out for room or another copy) and `connend-lost` (conntrack dropped connection-end lines under a flood). Once per boot it runs
   `claude-vm wall-check`. With `VM_HC_URL` it pings that check each hour nothing alerts, so a VM
   problem fixed lets it go up again and the next alert is seen.
 - `wifi-watchdog` (every 30 s) restarts Wi-Fi after `WIFI_RESTART_MIN` (7) minutes without the
@@ -340,6 +401,14 @@ Part 5 of G52 and the owner's decision G55 answer these:
   user `claude` outside the sandbox (accepted at A84).
 - Under a heavy event flood the guard reads the VM's audit log, about half a second later; a process
   gone by then is judged as no one's and stops the VM (the safe side).
+
+- No memory dump of the VM is taken at a trip (W114 gap 4, not built): the VM is stopped within
+  seconds instead, and a dump would hold the sign-in itself.
+- Connection ends are recorded, not judged; under a flood conntrack drops some (`connend-lost`), and
+  the flows list at the trip is the fallback. The VM's lookups to dnsmasq on the bridge (port 53) are
+  not recorded as connection ends: each is already a lookup line.
+- Verify checks the VM's journald and auditd settings as they act (another drop-in or line setting a
+  smaller size, a time limit or no rotation fails it), not only the days kept so far.
 
 A one-off test of a proxy that keeps the sign-in on the box (only fakes in the VM): `sudo
 templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in `~/signin-proxy-kit-result.txt`;

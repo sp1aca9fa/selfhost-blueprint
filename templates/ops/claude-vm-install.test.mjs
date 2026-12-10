@@ -16,13 +16,16 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock sha256sum readlink dirname grep cp awk stat cmp install ln ' +
-  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch tee').split(' ');
+  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch tee gzip zcat find').split(' ');
 const IMG = 'noble-server-cloudimg-amd64.img';
 const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
-const MUTATING = /^(apt-get|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+const MUTATING = /^(apt-get|libguestfs-make-fixed-appliance|modprobe|sysctl|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+// W114 triage 2 item 1: every install's libguestfs self-test makes a 1 MB scratch disk in the guard's log folder
+// (exactly this line, asserted in its own test); every other qemu-img call works on the VM's disk.
+const vmDiskImg = (l) => /^qemu-img /.test(l) && !/^qemu-img create -q -f qcow2 \S+\/var\/log\/claude-vm-guard\/\.gf-selftest-\w+\/scratch\.qcow2 1M$/.test(l);
 
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
@@ -68,7 +71,41 @@ case "$1" in
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
     "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
 esac`,
-  'apt-get': 'echo "apt-get $* NEEDRESTART_SUSPEND=${NEEDRESTART_SUSPEND:-}" >>"$FAKE/log"',
+  // W114: libguestfs-tools brings guestfish, virt-copy-out and libguestfs-make-fixed-appliance (a test holds the fake
+  // one aside as <name>.held: put back)
+  'apt-get': `echo "apt-get $* NEEDRESTART_SUSPEND=\${NEEDRESTART_SUSPEND:-}" >>"$FAKE/log"
+case "$*" in *libguestfs-tools*) for c in guestfish virt-copy-out libguestfs-make-fixed-appliance; do b="$FAKE/../bin/$c"
+  if [ -f "$b.held" ]; then mv "$b.held" "$b"; else printf '#!/bin/sh\\n' >"$b"; chmod +x "$b"; fi; done ;; esac`,
+  // W114: reset's copy of the stopped VM's logs (verify's real trip): systemd-run runs its command with
+  // RuntimeMaxSec as a timeout; guestfish answers from a small VM (its own tests: claude-vm-check.test.mjs)
+  // W114 gap 6: the incident command's reads; nothing in the box journal
+  journalctl: `case "$1" in --list-boots) echo '[]' ;; esac`,
+  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600
+while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,
+  guestfish: `echo "guestfish $*" >>"$FAKE/log"
+while read -r c a b e _; do
+  case "$c" in
+    run) [ ! -f "$FAKE/gf-run-fail" ] || { echo "libguestfs: error: cannot find any suitable libguestfs supermin appliance"; exit 1; } ;;
+    echo) echo "$a" ;;
+    -du) echo 4 ;;
+    -filesize) echo 100 ;;
+    -find) printf 'mid\\nmid/system.journal\\n' ;;
+    -ls) printf 'syslog\\n' ;;
+    -lstatns) echo "st_size: 2000"; echo "st_mtime_sec: 9" ;;
+    download) echo "content of $a" >"$b" ;;
+    compress-out) echo "content of $b" | gzip >"$e" ;;
+    tar-out) echo "tar of $a" >"$b" ;;
+  esac
+done`,
+  'virt-copy-out': 'true',
+  // triage 2 item 1: the fixed appliance ($FAKE/mfa-fail: its build fails) and libguestfs-tools's version ($FAKE/gfver)
+  'libguestfs-make-fixed-appliance': `echo "libguestfs-make-fixed-appliance $*" >>"$FAKE/log"; [ ! -f "$FAKE/mfa-fail" ] || exit 1
+mkdir "$1" && for x in README.fixed kernel initrd root; do echo "$x" >"$1/$x"; done`,
+  'dpkg-query': `[ "$*" = '-W -f=\${Version} libguestfs-tools' ] || exit 1; cat "$FAKE/gfver" 2>/dev/null || echo 1:1.52.0-6`,
+  modprobe: 'echo "modprobe $*" >>"$FAKE/log"',
+  // as sysctl -p on the acct drop-in: the counter on
+  sysctl: 'echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$BOX_ROOT/proc/sys/net/netfilter"; echo 1 >"$BOX_ROOT/proc/sys/net/netfilter/nf_conntrack_acct"',
   // fix 1b item 23: what dpkg --audit reports ($FAKE/dpkg-audit); item 21: the free bytes df reports ($FAKE/df)
   dpkg: 'echo "dpkg $*" >>"$FAKE/log"; [ "$1" != --audit ] || cat "$FAKE/dpkg-audit" 2>/dev/null; true',
   df: 'printf \' Avail\\n%s\\n\' "$(cat "$FAKE/df" 2>/dev/null || echo 1099511627776)"',
@@ -675,7 +712,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.match(a.out, /kept [^\n]*\S+\.ssh\/claude-vm-fetch, \S+home\/owner\/\.local\/share\/claude-vm \(the box-push and sync mirrors\)/);
   assert.match(a.out, /kept \S+claude-vm\.conf, \S+claude-vm \(the VM's disk: it may hold unpushed work\)/);
   assert.match(a.out, /to remove those too: sudo rm -rf \S+images\/claude-vm /);
-  assert.match(a.out, /var\/log\/claude-vm-guard \(the guard's record\)/); // G52: the record and a standing trip are kept
+  assert.match(a.out, /var\/log\/claude-vm-guard \(the guard's record and the trips' incident folders\)/); // G52, W114: the record, a standing trip and the evidence kept
   assert.match(a.out, /and the packages: sudo apt remove qemu-kvm /);
   assert.equal(tail(a.out), 'claude-vm-install: OK: stage 1 uninstalled');
   // the installed copy uninstalls too (sudo claude-vm-install --uninstall), and a second time has nothing to do
@@ -842,7 +879,7 @@ test('G52: a dnsmasq built without nftset stops the install before the network a
   const a = install();
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /dnsmasq on this box has no nftset support \(dnsmasq --version\): the G52 fence cannot work/);
-  assert.ok(!log().some((l) => /^(virsh net-define|qemu-img|virt-install)/.test(l)), log().join('\n'));
+  assert.ok(!log().some((l) => /^(virsh net-define|virt-install)/.test(l) || vmDiskImg(l)), log().join('\n'));
   fs.rmSync(f('dnsmasq-no-nftset'));
 });
 
@@ -861,7 +898,7 @@ test('a bad signature, a bad sum or no sum stops before the disk; a later run wi
     const a = install();
     assert.notEqual(a.code, 0, a.out);
     assert.match(a.out, re);
-    assert.ok(!log().some((l) => /^(qemu-img|cloud-localds|virt-install)/.test(l)), log().join('\n'));
+    assert.ok(!log().some((l) => /^(cloud-localds|virt-install)/.test(l) || vmDiskImg(l)), log().join('\n'));
     assert.ok(!fs.existsSync(r(`${VD}/disk.qcow2`)) && !fs.existsSync(r(`${VD}/disk.qcow2.part`)));
   }
   fs.rmSync(f('gpgv-fail'), { force: true });
@@ -874,7 +911,7 @@ test('an existing disk is never replaced: no download, no convert; the VM is def
   w(r(`${VD}/disk.qcow2`), 'work in progress');
   installed();
   assert.equal(read(r(`${VD}/disk.qcow2`)), 'work in progress');
-  assert.ok(!log().some((l) => /^(curl|gpgv|qemu-img)/.test(l)));
+  assert.ok(!log().some((l) => /^(curl|gpgv)/.test(l) || vmDiskImg(l)), log().join('\n'));
   assert.ok(log().some((l) => l.startsWith('virt-install ')));
 });
 
@@ -916,7 +953,7 @@ test('cloud-init not done stops with the seed kept and the way back printed; a w
   a = install();
   assert.equal(a.code, 1);
   assert.match(a.out, /the VM did not take ssh at 192\.168\.123\.10 for 10 minutes/);
-  assert.equal(log().filter((l) => / true$/.test(l)).length, 60);
+  assert.equal(log().filter((l) => /^ssh .* true$/.test(l)).length, 60); // the ssh tries
 });
 
 // fix 2 item 4: the way back, its lines run as printed and in order, ends in a fresh VM.
@@ -1576,8 +1613,18 @@ case "$c" in
     if [ -e "$FAKE/guard-down" ] && [ -f "$FAKE/late-lost" ]; then :
     elif [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"']}' >>"$g/record.jsonl"
     elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
-      echo '{"time":1,"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
-      printf '{"time": 1, "why": "the test trip: x", "rebuild": %s}\\n' "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
+      n="$(date +%s)"; echo '{"time":'"$n"',"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
+      printf '{"time": %s, "why": "the test trip: x", "rebuild": %s}\\n' "$n" "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
+      # W114 gap 1: the trip's incident folder ($FAKE/no-incident: none; $FAKE/old-journal: its journal copy cut
+      # the newest lines)
+      if [ ! -f "$FAKE/no-incident" ]; then
+        i="$g/incidents/$(date -u -d "@$n" +%Y%m%dT%H%M%SZ)-test"; mkdir -p "$i"
+        printf '{"time": %s, "why": "the test trip: x", "rebuild": %s, "test": true}\\n' "$n" "$o" >"$i/trip.json"
+        gzip -c "$g/record.jsonl" >"$i/record.jsonl.gz"
+        j="$n"; [ ! -f "$FAKE/old-journal" ] || j=$((n - 3600))
+        echo "$(date -u -d "@$j" +%Y-%m-%dT%H:%M:%S).123456+0000 box kernel: x" | gzip >"$i/journal.txt.gz"
+        echo '{"record": "copied", "journal": "copied"}' >"$i/copy.json"
+      fi
       for d in "$FAKE"/dom/*; do echo "shut off" >"$d/state"; done
     fi ;;
   *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
@@ -1628,6 +1675,18 @@ case "$c" in
   # G52 fix 1 item 11: an allowed name looked up from the VM ($FAKE/no-getent: no answer)
   "getent ahostsv4 api.anthropic.com") [ ! -f "$FAKE/no-getent" ] || exit 2; printf '160.79.104.10   STREAM api.anthropic.com\n160.79.104.10   DGRAM\n' ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
+  # W114 gap 5: the VM's journal size, its oldest line and its audit files, oldest first as sort -n gives them
+  # ($FAKE/vmlogs: other figures)
+  "sudo journalctl --disk-usage; "*) if [ -f "$FAKE/vmlogs" ]; then cat "$FAKE/vmlogs"; else
+    n="$(date +%s)"; echo "Archived and active journals take up 1.2G in the file system."; echo "$((n - 40 * 86400)).5 vm kernel: x"
+    for i in 3 2 1; do echo "$((n - i * 86400)).5 8388608"; done; fi ;;
+  # triage 1 item 11: the journald and auditd settings as they act ($FAKE/jd-extra: a later drop-in, $FAKE/ad-extra:
+  # later auditd lines, $FAKE/no-logconf: nothing)
+  "sudo systemd-analyze cat-config systemd/journald.conf; echo @@auditd; sudo cat /etc/audit/auditd.conf") [ ! -f "$FAKE/no-logconf" ] || exit 1
+    printf '# /etc/systemd/journald.conf\n[Journal]\n#Storage=auto\n#SystemMaxUse=\n\n# /etc/systemd/journald.conf.d/60-claude-guard.conf\n[Journal]\nStorage=persistent\nSystemMaxUse=4G\n'
+    [ ! -f "$FAKE/jd-extra" ] || { printf '\n# /etc/systemd/journald.conf.d/99-other.conf\n[Journal]\n'; cat "$FAKE/jd-extra"; }
+    printf '@@auditd\nlog_file = /var/log/audit/audit.log\nmax_log_file = 8\nnum_logs = 5\nmax_log_file_action = ROTATE\nq_depth = 8192\nmax_log_file = 32\nnum_logs = 30\n'
+    cat "$FAKE/ad-extra" 2>/dev/null; true ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
   # needrestart: $FAKE/nr-restarts restarts the stream (a new pid), $FAKE/nr-fail fails
@@ -1638,6 +1697,8 @@ case "$c" in
     g="$BOX_ROOT/var/log/claude-vm-guard"; mkdir -p "$g"
     [ -f "$FAKE/no-dns" ] || printf '{"t":"dns","name":"api.anthropic.com","from":"192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
     [ -f "$FAKE/no-conn" ] || printf '{"t":"conn","line":"[1765000000.1] [NEW] tcp 6 120 SYN_SENT src=192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
+    # W114 gap 3: a connection's end with its byte counts
+    [ -f "$FAKE/no-connend" ] || printf '{"t":"connend","proto":"tcp","src":"192.168.123.10","dst":"203.0.113.3","dport":443,"out_b":120,"in_b":4000,"now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
     [ -f "$FAKE/no-allow4" ] || : >"$FAKE/allow4-filled"
     [ ! -f "$FAKE/ssh-fail" ] ;;
   *) [ ! -f "$FAKE/ssh-fail" ] ;;
@@ -1691,7 +1752,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (59 of 59)');
+  assert.equal(tail(a.out), 'verify: PASS (63 of 63)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'sync: the timer enabled and in selfhost-apps.target', 'sync: its last run under 5 min ago', 'sync: test branches made in the VM',
@@ -1706,7 +1767,11 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     'escape drill: strace as claude -> weak alert', "escape drill: a write to Claude Code's launcher folder as claude -> trip",
     "escape drill: Claude Code's launcher folder moved away as claude -> trip",
     'guard drill: a sign-in read while the guard was down -> trip once it is back',
-    'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back']) {
+    'guard real trip: the VM stopped in \\d+ s', 'guard real trip: a start refused while the trip stands', 'guard real trip: reset, the VM back',
+    // W114 gaps 5, 1, 2 and 6
+    'VM logs kept about 30 days \\(journal and audit\\)', 'VM log settings as they act: journal persistent, its size, no age limit; audit files and size, rotated',
+    "guard real trip: its incident folder holds the record, the box journal and the VM's /etc/audit",
+    'incident: every source read; the test trip listed']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
   // fix 1 item 6: the environment script itself, run here as this user: a process of this uid holding a token-like
@@ -1960,13 +2025,14 @@ test('claude-vm verify: no strace in the VM skips its escape drill with a line s
   w(f('no-strace'));
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (58 of 58)');
+  assert.equal(tail(a.out), 'verify: PASS (62 of 62)');
   assert.match(a.out, /^verify: {3}no strace in the VM: its drill skipped \(the memory-read drill above is the same refused attach\)$/m);
   assert.ok(!read(f('drills')).includes('strace'));
 });
 
 test('claude-vm verify, G52: a drill or the real trip that misses fails verify; the marks go whatever happens; no guard, no verify', () => {
   // [arrange, first failure, why, then]
+  const now = Math.floor(Date.now() / 1000);
   const cases = [
     // G52 third round (G34): after a missed drill the mark stays on 60 s more, so the drill's late lines are
     // still judged as a drill; one sleep 60 under the mark per missed drill, none other (the loop below checks
@@ -2002,6 +2068,25 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
       ['no-getent', /the VM's lookup of api\.anthropic\.com failed/], ['allow4-timeout', /allow4 has a timeout/],
       ['allow4-lost', /160\.79\.104\.10 \(api\.anthropic\.com, looked up twice\) not in allow4/]].map(([k, why]) =>
       [() => w(f(k)), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", why]),
+    // W114 gap 1: no incident folder for the test trip; its journal copy without the newest lines
+    [() => w(f('no-incident')), "guard real trip: its incident folder holds the record, the box journal and the VM's /etc/audit", /: FAIL no \*-test incident folder in \S+$/m],
+    [() => w(f('old-journal')), "guard real trip: its incident folder holds the record, the box journal and the VM's /etc/audit", /: FAIL its journal copy's newest line is not within 2 min of the trip/m],
+    // W114 gap 3: no connection end with a byte count, or conntrack's accounting off
+    [() => w(f('no-connend')), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", /no connection end with a byte count/],
+    [() => w(r('proc/sys/net/netfilter/nf_conntrack_acct'), '0\n'), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", /conntrack accounting off/],
+    // W114 gap 5: a full journal or 30 full audit files with under 30 days kept; figures that cannot be read
+    ...[[`Archived and active journals take up 3.9G in the file system.\n${now - 5 * 86400}.1 vm x\n${now - 86400}.1 8388608\n`, /its journal is full with under 30 days kept/],
+      [`Archived and active journals take up 800.0M in the file system.\n${now - 5 * 86400}.1 vm x\n${Array.from({ length: 30 }, (_, i) => `${now - (30 - i) * 3600}.1 33554432\n`).join('')}`, /its audit logs are full with under 30 days kept/],
+      ['No journal files were found.\n', /cannot read the VM's journal and audit figures/]].map(([x, why]) =>
+      [() => w(f('vmlogs'), x), 'VM logs kept about 30 days (journal and audit)', why]),
+    // triage 1 item 11: another drop-in or auditd line that would keep fewer days, or settings not read
+    ...[[() => w(f('jd-extra'), 'SystemMaxUse=50M\n'), /journald SystemMaxUse=50M \(wants 4G\)/],
+      [() => w(f('jd-extra'), 'Storage=volatile\n'), /journald Storage=volatile \(wants persistent\)/],
+      [() => w(f('jd-extra'), 'MaxRetentionSec=1week\n'), /journald MaxRetentionSec=1week \(deletes or cuts by age\)/],
+      [() => w(f('ad-extra'), 'num_logs = 5\n'), /auditd num_logs=5 \(wants 30\)/],
+      [() => w(f('ad-extra'), 'max_log_file_action = keep_logs\n'), /auditd max_log_file_action=keep_logs \(not ROTATE\)/],
+      [() => w(f('no-logconf')), /cannot read the VM's journald and auditd settings/]].map(([arrange, why]) =>
+      [arrange, 'VM log settings as they act: journal persistent, its size, no age limit; audit files and size, rotated', why]),
   ];
   for (const [arrange, first, why, then] of cases) {
     fresh();
@@ -2178,7 +2263,7 @@ test('claude-vm verify, the sync step: each failure fails verify; its test branc
   verifyReady();
   ak(`from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\nrestrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${KA} pc-sync\n`);
   const p = cli(['verify'], root);
-  assert.equal(tail(p.out), 'verify: PASS (61 of 61)', p.out);
+  assert.equal(tail(p.out), 'verify: PASS (65 of 65)', p.out);
   assert.match(p.out, /^verify: sync: the PC key's line is the forced command: ok$/m);
   assert.match(p.out, /^verify: sync: PC_TS_NAME names the PC \(its dead-unit alert\): ok$/m);
   fresh();
@@ -2363,4 +2448,97 @@ test('claude-vm-sampler: one line a second; what it cannot read is "-", a page w
   }
   fs.rmSync(r('.box-test-root'));
   assert.equal(run([out, 'http://127.0.0.1:3000/']).status, 1);
+});
+
+test('W114 triage 2 item 1: the fixed libguestfs appliance is built once, outside the cage, root\'s 0700; again on a version change; the self-test runs in the cage; uninstall removes it', () => {
+  const APPL = r(`${LIB}/claude-vm/appliance`), mk = () => log().filter((l) => l.startsWith('libguestfs-make-fixed-appliance'));
+  installed();
+  assert.deepEqual(mk(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
+  assert.deepEqual(fs.readdirSync(APPL).sort(), ['.version', 'README.fixed', 'initrd', 'kernel', 'root']);
+  assert.equal(read(join(APPL, '.version')), '1:1.52.0-6\n');
+  assert.equal(fs.statSync(APPL).mode & 0o777, 0o700);
+  // the self-test: one launch in the copy's cage (the appliance and a blank disk read only, a staging folder
+  // read-write), the disk's device read into it; its folder removed after
+  const st = log().filter((l) => l.startsWith('systemd-run') && l.includes('.gf-selftest-'));
+  assert.equal(st.length, 1, log().join('\n'));
+  assert.match(st[0], new RegExp(`-p BindReadOnlyPaths=\\S+/var/log/claude-vm-guard/\\.gf-selftest-\\w+/scratch\\.qcow2 ${APPL} -p BindPaths=\\S+/stage .*--setenv=LIBGUESTFS_PATH=${APPL} .*guestfish --ro --format=qcow2 -a \\S+/scratch\\.qcow2$`));
+  assert.ok(log().some((l) => /^qemu-img create -q -f qcow2 \S+\/scratch\.qcow2 1M$/.test(l)));
+  assert.deepEqual(fs.readdirSync(r('var/log/claude-vm-guard')).filter((x) => x.startsWith('.gf-')), []);
+  assert.ok(mk().length === 1 && log().indexOf(mk()[0]) < log().indexOf(st[0]), 'built before the self-test');
+  // a re-run: not built again, nothing to change
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(mk(), []);
+  // libguestfs-tools upgraded: built again, swapped in whole
+  w(f('gfver'), '1:1.52.0-6ubuntu1\n');
+  fs.rmSync(f('log'));
+  installed();
+  assert.deepEqual(mk(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
+  assert.equal(read(join(APPL, '.version')), '1:1.52.0-6ubuntu1\n');
+  assert.ok(!fs.existsSync(`${APPL}.new`));
+  // a part missing: built again
+  fs.rmSync(join(APPL, 'README.fixed'));
+  fs.rmSync(f('log'));
+  installed();
+  assert.equal(mk().length, 1);
+  // the self-test fails: the install fails, saying why
+  w(f('gf-run-fail'));
+  let a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed: code 1: .*cannot find any suitable libguestfs supermin appliance/);
+  fs.rmSync(f('gf-run-fail'));
+  // the build fails: the install fails, the appliance in use is kept until a new one is whole; the next run builds it
+  w(f('gfver'), '1:1.52.1-1\n');
+  w(f('mfa-fail'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /FAIL: libguestfs-make-fixed-appliance \S+appliance\.new failed \(its output above\); the appliance in use is unchanged$/);
+  assert.equal(read(join(APPL, '.version')), '1:1.52.0-6ubuntu1\n');
+  fs.rmSync(f('mfa-fail'));
+  installed();
+  assert.equal(read(join(APPL, '.version')), '1:1.52.1-1\n');
+  // uninstall removes it with the commands' folder
+  a = install(['--uninstall']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(APPL) && !fs.existsSync(`${APPL}.new`));
+});
+
+test('W114 triage 2 item 1: the install refuses without libguestfs-make-fixed-appliance after apt-get', () => {
+  exe(join(BIN, 'apt-get'), 'echo "apt-get $*" >>"$FAKE/log"; for c in guestfish virt-copy-out; do printf "#!/bin/sh\\n" >"$FAKE/../bin/$c"; chmod +x "$FAKE/../bin/$c"; done');
+  for (const c of ['guestfish', 'virt-copy-out', 'libguestfs-make-fixed-appliance']) fs.rmSync(join(BIN, c));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: FAIL: libguestfs-make-fixed-appliance is still missing after apt-get install');
+  assert.ok(!fs.existsSync(r(`${LIB}/claude-vm/appliance`)));
+});
+
+test('W114: libguestfs-tools in its own apt call without recommends; conntrack counts on and the box journal kept 30 days, each once; uninstall keeps the journal drop-in', () => {
+  for (const c of ['guestfish', 'virt-copy-out', 'libguestfs-make-fixed-appliance']) fs.renameSync(join(BIN, c), join(BIN, `${c}.held`));
+  installed();
+  const apt = log().filter((l) => l.startsWith('apt-get'));
+  assert.deepEqual(apt, ['apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends libguestfs-tools NEEDRESTART_SUSPEND=1'], 'only it missing: the main packages are not asked for');
+  const ACCT = 'etc/sysctl.d/60-claude-vm-acct.conf', CT = 'etc/modules-load.d/claude-vm-conntrack.conf', JD = 'etc/systemd/journald.conf.d/60-claude-vm.conf';
+  assert.equal(read(r(ACCT)), read(join(VM, 'conntrack-acct.sysctl')));
+  assert.match(read(r(ACCT)), /^net\.netfilter\.nf_conntrack_acct = 1$/m);
+  assert.match(read(r(CT)), /^nf_conntrack$/m);
+  assert.match(read(r(JD)), /^\[Journal\]\nStorage=persistent\nSystemMaxUse=8G$/m);
+  const L = log();
+  assert.ok(L.includes('modprobe nf_conntrack') && L.includes(`sysctl -q -p ${r(ACCT)}`), L.join('\n'));
+  assert.ok(L.indexOf('modprobe nf_conntrack') < L.indexOf(`sysctl -q -p ${r(ACCT)}`));
+  assert.equal(L.filter((l) => l === 'systemctl restart systemd-journald').length, 1);
+  // a re-run: nothing to change (the counter on, the drop-ins equal)
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  // the journald drop-in changed by hand: put back, journald restarted
+  w(r(JD), '[Journal]\nSystemMaxUse=1G\n');
+  fs.rmSync(f('log'), { force: true });
+  install();
+  assert.ok(log().includes('systemctl restart systemd-journald'));
+  assert.ok(!log().some((l) => /^(modprobe|sysctl)/.test(l)));
+  // uninstall: the sysctl and module drop-ins go; the journal's 30 days stay
+  const a = install(['--uninstall']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(r(ACCT)) && !fs.existsSync(r(CT)));
+  assert.ok(fs.existsSync(r(JD)));
+  assert.match(a.out, /\/etc\/systemd\/journald\.conf\.d\/60-claude-vm\.conf \(the box journal's 30 days/);
 });

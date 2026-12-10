@@ -2,4 +2,8 @@
 # /etc/libvirt/hooks/qemu.d/50-claude-vm-wall (A75 plan section 2): libvirt runs it for every guest
 # operation, the domain XML on stdin. The wall loads before the Claude VM starts and when libvirtd
 # reconnects to it; non-zero stops (prepare) or kills (reconnect) the guest. It never calls libvirt.
-exec "${BOX_ROOT:-}/usr/local/sbin/claude-vm-wall" hook "$@"
+# W114: a refusal (a trip, a wall that would not load) also goes to the journal for `claude-vm-guard incident`.
+rc=0
+"${BOX_ROOT:-}/usr/local/sbin/claude-vm-wall" hook "$@" || rc=$?
+[ "$rc" = 0 ] || logger -t claude-vm-hook "$1 $2 $3: exit $rc" || true
+exit "$rc"

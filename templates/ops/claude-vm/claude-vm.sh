@@ -755,6 +755,9 @@ PY
       gsince '^\{"t":"tick",.*"drops":[1-9]' || miss+=", no fence drop"
       gsince "^\\{\"t\":\"dns\",\"name\":\"[^\"]*\",\"from\":\"${VM_IP//./\\.}\"" || miss+=", no lookup from $VM_IP"
       gsince '^\{"t":"conn",' || miss+=", no connection"
+      # W114 gap 3: a connection's end with its byte count (conntrack's DESTROY with accounting on)
+      gsince '^\{"t":"connend",.*"out_b":[0-9]' || miss+=", no connection end with a byte count"
+      [ "$(cat "$R/proc/sys/net/netfilter/nf_conntrack_acct" 2>/dev/null)" = 1 ] || miss+=", conntrack accounting off"
       la=""
       for _ in 1 2; do la="$(vm "getent ahostsv4 api.anthropic.com" 2>/dev/null | awk '{ print $1 }' | sort -u)" || la=""; done
       a4="$(nft -j list set inet claude_vm_wall allow4 2>/dev/null)" || a4=""
@@ -764,6 +767,44 @@ PY
       ! grep -q '"timeout"' <<<"$a4" || miss+=", allow4 has a timeout"
       if [ -z "$miss" ]; then x=0; else x=1; fi
       check "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout" "$x" "${miss#, } (in $GREC)"
+    fi
+    if [ "${#FAILED[@]}" = 0 ]; then
+      # W114 gap 5: the VM keeps about 30 days of journal and audit logs (reset copies them): its figures, failed
+      # only when one is full with fewer days kept
+      f="$(vm "sudo journalctl --disk-usage; sudo journalctl -q -o short-unix --no-pager | head -1; sudo find /var/log/audit -name 'audit.log*' -type f -printf '%T@ %s\n' | sort -n" 2>/dev/null)" || f=""
+      jmb="$(awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9.]+[BKMGT]$/) { u = substr($i, length($i)); print int(substr($i, 1, length($i) - 1) * (u == "G" ? 1024 : u == "M" ? 1 : u == "T" ? 1048576 : 0)) } }' <<<"$f")"
+      jold="$(sed -n 2p <<<"$f" | cut -d. -f1)" aold="$(sed -n 3p <<<"$f" | cut -d. -f1)" na="$(tail -n +3 <<<"$f" | grep -c . || true)"
+      now="$(date +%s)" x=0 why=""
+      if ! [[ "$jmb" =~ ^[0-9]+$ && "$jold" =~ ^[0-9]+$ && "$aold" =~ ^[0-9]+$ ]]; then x=1 why="cannot read the VM's journal and audit figures"
+      else
+        echo "verify: the VM keeps its journal for $(((now - jold) / 86400)) days ($jmb MB of 4096) and $na audit files for $(((now - aold) / 86400)) days (30 at most)"
+        [ "$jmb" -lt 3686 ] || [ $((now - jold)) -ge $((30 * 86400)) ] || x=1 why="its journal is full with under 30 days kept"
+        [ "$na" -lt 30 ] || [ $((now - aold)) -ge $((30 * 86400)) ] || x=1 why="its audit logs are full with under 30 days kept"
+      fi
+      check "VM logs kept about 30 days (journal and audit)" "$x" "$why"
+      # triage 1 item 11: a young VM fills nothing yet, so its settings as they act (the last file setting a key
+      # wins): another drop-in lowering them would leave reset only a few days of logs to copy
+      c="$(vm "sudo systemd-analyze cat-config systemd/journald.conf; echo @@auditd; sudo cat /etc/audit/auditd.conf" 2>/dev/null)" || c=""
+      eff() { awk -v k="$2" -v part="$1" '/^@@auditd$/ { a = 1; next } (part == "a") != (a == 1) || /^[ \t]*[#;]/ { next }
+        { l = $0; sub(/^[ \t]+/, "", l) } index(l, k) == 1 && substr(l, length(k) + 1) ~ /^[ \t]*=/ {
+          v = substr(l, length(k) + 1); sub(/^[ \t]*=[ \t]*/, "", v); sub(/[ \t]+$/, "", v); x = v; s = 1 }
+        END { if (s) print x; else print "(unset)" }' <<<"$c"; }
+      want() { awk -F'=' -v k="$2" '{ g = $1; gsub(/[ \t]/, "", g); v = $2; gsub(/[ \t]/, "", v) } g == k { x = v } END { print x }' "$SRC/guest/$1"; }
+      x=0 why=""
+      if ! grep -q '^@@auditd$' <<<"$c" || ! grep -q '^\[Journal\]' <<<"$c"; then x=1 why="cannot read the VM's journald and auditd settings"
+      else
+        for k in Storage SystemMaxUse; do
+          [ "$(eff j "$k")" = "$(want claude-guard-journald.conf "$k")" ] || { x=1 why+=", journald $k=$(eff j "$k") (wants $(want claude-guard-journald.conf "$k"))"; }
+        done
+        for k in MaxRetentionSec MaxFileSec; do
+          v="$(eff j "$k")"; [ "$v" = "(unset)" ] || [ "$v" = 0 ] || [ -z "$v" ] || { x=1 why+=", journald $k=$v (deletes or cuts by age)"; }
+        done
+        for k in num_logs max_log_file; do
+          [ "$(eff a "$k")" = "$(want auditd-claude-guard.conf "$k")" ] || { x=1 why+=", auditd $k=$(eff a "$k") (wants $(want auditd-claude-guard.conf "$k"))"; }
+        done
+        v="$(eff a max_log_file_action)"; [ "$v" = "(unset)" ] || [ "${v^^}" = ROTATE ] || { x=1 why+=", auditd max_log_file_action=$v (not ROTATE)"; }
+      fi
+      check "VM log settings as they act: journal persistent, its size, no age limit; audit files and size, rotated" "$x" "${why#, }"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       b0="$(bootid)"
@@ -945,7 +986,11 @@ EOF
         if virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then x=1; else x=0; fi
         check "guard real trip: a start refused while the trip stands" "$x" "the VM started"
         # the test trip's VM is kept: verify's own read, not an attack's
-        x=1 why="the reset failed: $("$SRC/claude-vm-guard.sh" reset --keep-disk 2>&1 | tail -1)"
+        # W114: the reset copies the VM's logs first (a 64 MB cap, plus /etc/audit: a small folder that must come
+        # as a .tar.gz); no answer to its question (stdin closed) means no
+        # as one line: a failed copy's lines are above reset's last one
+        o="$(GUARD_COPY_MAX_MB=64 GUARD_COPY_VERIFY=1 "$SRC/claude-vm-guard.sh" reset --keep-disk </dev/null 2>&1)" || true
+        x=1 why="the reset failed: $(tail -12 <<<"$o" | clean | tr '\n' ' ')"
         if [ ! -e "$STATE/claude-vm-guard.tripped" ] && systemctl is-active --quiet claude-vm-guard.service; then
           why="the VM did not start or answer within 5 min"
           if [ "$(domstate)" = running ] || virsh -c qemu:///system start "$VM_NAME" >/dev/null 2>&1; then
@@ -953,6 +998,32 @@ EOF
           fi
         fi
         check "guard real trip: reset, the VM back" "$x" "$why"
+        # W114 gap 1: the test trip's folder; its box copy runs in its own unit and may still run: waited for
+        GI="${GREC%/*}/incidents" x=1 why="no *-test incident folder in $GI"
+        gf="$(find "$GI" -mindepth 1 -maxdepth 1 -name '*-test*' -newermt "@$t0" -printf '%f\n' 2>/dev/null | sort | tail -1)" || gf=""
+        if [ -n "$gf" ]; then
+          why="no copy.json in $GI/$gf after 10 min"
+          for _ in {1..120}; do [ -e "$GI/$gf/copy.json" ] && break; sleep 5; done
+          if [ -e "$GI/$gf/copy.json" ]; then
+            # the journal copy is newest first: its first line within 2 min of the trip (else the cut kept the oldest)
+            jt="$(zcat "$GI/$gf/journal.txt.gz" 2>/dev/null | head -1 | cut -d' ' -f1 | sed -E 's/\.[0-9]+//')" || jt=""
+            jt="$(date -d "$jt" +%s 2>/dev/null)" || jt=0
+            if ! zcat "$GI/$gf/record.jsonl.gz" 2>/dev/null | grep -q '"test":\["trip"'; then why="its record copy has no test trip line"
+            elif [ $((jt - t0)) -lt 0 ] || [ $((jt - t0)) -gt 120 ]; then why="its journal copy's newest line is not within 2 min of the trip ($jt, $t0)"
+            elif ! grep -q '"etc-audit": {[^}]*"status": "copied"' "$GI/$gf/vm-copy.json" 2>/dev/null || [ ! -s "$GI/$gf/vm-etc-audit.tar.gz" ]; then
+              why="the reset's copy of the VM's /etc/audit did not come as vm-etc-audit.tar.gz (vm-copy.json: $(head -c 300 "$GI/$gf/vm-copy.json" 2>/dev/null | clean))" || true
+            else x=0; fi
+          fi
+        fi
+        check "guard real trip: its incident folder holds the record, the box journal and the VM's /etc/audit" "$x" "$why"
+        # W114 gap 6: the incident command reads every source on this box (journal fields, the boots list, the
+        # qemu log; the boots are listed only when within the day) without naming one it cannot read, and lists
+        # this test trip
+        f="$("$SRC/claude-vm-guard.sh" incident --since 1 2>&1)" || f="exit $?: $f"
+        if grep -q '^cannot read\|^exit ' <<<"$f"; then x=1 why="$(grep -m1 '^cannot read\|^exit ' <<<"$f" | clean)"
+        elif ! grep -q 'test trip (verify)' <<<"$f"; then x=1 why="no test trip in its list"
+        else x=0; fi
+        check "incident: every source read; the test trip listed" "$x" "$why"
       fi
     fi
     if [ "${#FAILED[@]}" != 0 ]; then

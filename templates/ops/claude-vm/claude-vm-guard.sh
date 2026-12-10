@@ -5,12 +5,16 @@
 #                     '+' a log line only (verify's test trip: proves the URL, changes no check state);
 #                     the trips go to GUARD_HC_URL when set (a check of their own, so a weak alert that left
 #                     the VM's check down does not swallow the trip's notice), else VM_HC_URL, else the box's
-#   reset [--rebuild|--keep-disk]  after a trip, once the owner signed out of all devices at claude.ai:
+#   reset [--rebuild|--keep-disk] [--no-copy]  after a trip, once the owner signed out of all devices at claude.ai:
 #                     clears the trip, marks the trips' check up again (else the next trip would not notify),
 #                     restarts the guard; the VM starts again with `sudo virsh start <vm>`. After a trip for
 #                     the VM's own act ("rebuild": true in the state file, G52 hole 10) only with --rebuild:
 #                     the VM undefined, its disk moved aside (kept, never deleted: work since the last bundle
-#                     is only there), then the install makes a new one; --keep-disk keeps the VM as it is
+#                     is only there), then the install makes a new one; --keep-disk keeps the VM as it is.
+#                     W114: first the stopped VM's transcripts and logs are copied read only into the trip's
+#                     incident folder (refused while it runs); --no-copy skips that on purpose
+#   incident [--since <days>] [--full]  an outage in one read: trips, alerts, resets, guard and box restarts,
+#                     the VM's starts and stops, the incident folders (reads only; default 7 days)
 #   status            the trip (if any) and the record's last lines
 #   maint on|off      install's mark around the guest setup (a stream restart and new baseline allowed,
 #                     at most 30 min); drill: verify's mark (trips only recorded, 2 min); test: verify's
@@ -22,7 +26,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 . "$SRC/claude-vm-common.sh"
 TRIPPED="$STATE/claude-vm-guard.tripped" MAINT="$RUN/claude-vm-guard.maint" DRILL="$RUN/claude-vm-guard.drill" TEST="$RUN/claude-vm-guard.test"
 RECORD="$R/var/log/claude-vm-guard/record.jsonl"
-usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset [--rebuild|--keep-disk] | status | maint on|off | drill | test" >&2; exit 2; }
+usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset [--rebuild|--keep-disk] [--no-copy] | incident [--since <days>] [--full] | status | maint on|off | drill | test" >&2; exit 2; }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 mark() { mkdir -p "$RUN" && : >"$1.new" && mv -f "$1.new" "$1"; }
 # The trips' healthchecks URL and queue: GUARD_HC_URL, else VM_HC_URL, else the box's (the conf unread or bad:
@@ -41,7 +45,7 @@ case "$1" in
   run)
     [ $# = 1 ] || usage
     load_vm_conf || fail "$VMWHY"
-    export VM_NAME VM_IP ALLOW_DOMAINS GUARD_ACT GUARD_RUN="$RUN" GUARD_STATE="$STATE" GUARD_LOG="${RECORD%/*}" GUARD_ALERT="$(readlink -f "$0")"
+    export VM_NAME VM_IP HOST_IP ALLOW_DOMAINS GUARD_ACT INCIDENTS_MAX_GB GUARD_RUN="$RUN" GUARD_STATE="$STATE" GUARD_LOG="${RECORD%/*}" GUARD_ALERT="$(readlink -f "$0")"
     exec /usr/bin/python3 -I "$SRC/claude-vm-guard.py" run ;;
   alert)
     [ $# = 3 ] || usage
@@ -50,11 +54,40 @@ case "$1" in
     [ "$2" = - ] || [ "$2" = + ] || { BOX_HC_UPDATES_URL="$BOXURL" OUTBOX="$BOXOUT"; [ -z "$VMURL" ] || BOX_HC_UPDATES_URL="$VMURL" OUTBOX="$STATE/claude-vm-alerts-pending"; }
     case "$2" in -) alert "$3" ;; +) echo "$NAME: $3"; [ "$DRY" = 1 ] || hc_log "$NAME: $3" ;; *) alert_once "guard-$2" "$3" ;; esac ;;
   reset)
-    [ $# = 1 ] || { [ $# = 2 ] && { [ "$2" = --rebuild ] || [ "$2" = --keep-disk ]; }; } || usage
+    how="" nocopy=""
+    for a in "${@:2}"; do
+      case "$a" in --rebuild|--keep-disk) [ -z "$how" ] || usage; how="$a" ;; --no-copy) [ -z "$nocopy" ] || usage; nocopy=1 ;; *) usage ;; esac
+    done
     load_vm_conf || fail "$VMWHY"
-    how="${2:-}" V=(virsh -c qemu:///system) VD="$R$VM_DIR"
+    V=(virsh -c qemu:///system) VD="$R$VM_DIR"
     if [ -z "$how" ] && grep -q '"rebuild": *true' "$TRIPPED" 2>/dev/null; then
       fail "the trip was for the VM's own act ($(head -c 300 "$TRIPPED" | clean | tr '\n' ' ')), so its disk is not trusted. sudo claude-vm-guard reset --rebuild makes a new VM through the install (then deploy keys, sign-in, verify and enable as at the first install, about an hour; the old disk is kept aside for any work since the last bundle); --keep-disk keeps this VM as it is. Nothing changed"
+    fi
+    # W114 gap 2: the VM's own logs and transcripts into the trip's incident folder, before its disk is moved or
+    # the trip cleared (the hook refuses a start meanwhile); read only, from a stopped VM, inside libguestfs
+    copied=none
+    if [ -e "$TRIPPED" ]; then
+      cap="$FORENSIC_COPY_MAX_MB"  # verify's env lowers it, never raises it
+      [[ "${GUARD_COPY_MAX_MB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$GUARD_COPY_MAX_MB" -lt "$cap" ] && cap="$GUARD_COPY_MAX_MB"
+      PY=(env GUARD_LOG="${RECORD%/*}" GUARD_STATE="$STATE" GUARD_APPLIANCE="$R/usr/local/lib/selfhost-box/claude-vm/appliance" VM_NAME="$VM_NAME" INCIDENTS_MAX_GB="$INCIDENTS_MAX_GB" GUARD_COPY_MAX_MB="$cap" /usr/bin/python3 -I "$SRC/claude-vm-guard.py")
+      F="$("${PY[@]}" incident-folder)" && [[ "$F" =~ ^[0-9]{8}T[0-9]{6}Z(-test|-reset)?(-[0-9]+)?$ ]] ||
+        fail "cannot make the trip's incident folder in ${RECORD%/*}/incidents: nothing changed"
+      if ! "${V[@]}" dominfo "$VM_NAME" >/dev/null 2>&1; then
+        "${V[@]}" list --all --name >/dev/null 2>&1 || fail "cannot reach libvirt (virsh list): nothing changed"
+        "${PY[@]}" vm-copy "$F" --skip "no domain" >/dev/null || true
+      elif [ -n "$nocopy" ]; then
+        "${PY[@]}" vm-copy "$F" --skip no-copy >/dev/null || true; copied=no-copy
+      else
+        st="$("${V[@]}" domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
+        [ "$st" = "shut off" ] || fail "$VM_NAME is ${st:-in an unknown state}: stop it first (sudo virsh destroy $VM_NAME; its logs are copied only from a stopped VM) or add --no-copy. Nothing changed"
+        echo "$NAME: copying the VM's logs into ${RECORD%/*}/incidents/$F (read only, a few minutes)"
+        if "${PY[@]}" vm-copy "$F"; then copied="$F"
+        else
+          printf '%s' "$NAME: the VM's logs were not all copied (above). go on without the VM's logs? [y/N] "
+          ans=""; read -r -t 900 ans || true; echo
+          case "$ans" in y|Y|yes|Yes|YES) copied=failed ;; *) fail "nothing changed; sudo claude-vm-guard reset ${how:+$how }--no-copy goes on without them" ;; esac
+        fi
+      fi
     fi
     if [ "$how" = --rebuild ]; then
       dom=0
@@ -79,6 +112,9 @@ case "$1" in
     # VM it could not see (none yet in a rebuild: an unknown state counts as running) as one started past the
     # trip and tripped again (2026-12-08); stopped, the hook refuses any start until it runs again
     systemctl stop claude-vm-guard.service || fail "the guard did not stop (systemctl status claude-vm-guard): the trip stands"
+    # the guard stopped: no record write races this one (fixed words and a checked folder name only)
+    form="${how#--}"; echo "{\"time\":$(date +%s),\"reset\":\"${form:-plain}\",\"copy\":\"$copied\"}" >>"$RECORD" || true
+    logger -t claude-vm-guard "reset ${form:-plain}: the VM logs copy: $copied" || true
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
     # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
@@ -100,7 +136,13 @@ case "$1" in
     echo "guard: $(systemctl is-active claude-vm-guard.service 2>/dev/null || true)"
     # the older file too: just after a rotation the current one holds only a few lines
     if [ -e "$RECORD" ] || [ -e "$RECORD.1" ]; then cat "$RECORD.1" "$RECORD" 2>/dev/null | tail -n 20 | clean || true
-    else echo "no record yet ($RECORD)"; fi ;;
+    else echo "no record yet ($RECORD)"; fi
+    I="${RECORD%/*}/incidents"
+    [ ! -d "$I" ] || echo "incidents: $(find "$I" -mindepth 1 -maxdepth 1 -type d | wc -l) folders, $(du -sm "$I" | cut -f1) MiB ($I)" ;;
+  incident)
+    load_vm_conf || fail "$VMWHY"
+    GUARD_LOG="${RECORD%/*}" GUARD_QEMU_LOG="${GUARD_QEMU_LOG:-$R/var/log/libvirt/qemu/$VM_NAME.log}" VM_NAME="$VM_NAME" \
+      exec /usr/bin/python3 -I "$SRC/claude-vm-guard.py" incident "${@:2}" ;;
   maint)
     [ $# = 2 ] || usage
     case "$2" in on) mark "$MAINT" ;; off) rm -f "$MAINT" ;; *) usage ;; esac ;;

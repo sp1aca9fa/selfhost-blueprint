@@ -191,6 +191,11 @@ elif [ "$UP" -ge 300 ]; then
   [ $((NOW - s)) -lt 180 ] || alert_once vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo virsh start $VM_NAME"
 fi
 
+# W114 gap 3: the guard's byte counts of the VM's connections need conntrack's accounting (its modules-load line
+# keeps it on across reboots)
+a="$(cat "$R/proc/sys/net/netfilter/nf_conntrack_acct" 2>/dev/null)" || a=""
+[ "$a" = 1 ] || alert_once conntrack-acct "conntrack's byte counts are off (nf_conntrack_acct is ${a:-unreadable}): the guard's record has none for the VM's connections (sudo sysctl -p /etc/sysctl.d/60-claude-vm-acct.conf)"
+
 # 4. hourly
 x="$(val "$P.hourly")" || x=""
 if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -lt "$x" ]; }; then
@@ -247,6 +252,14 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
   }
   stale wifi-watchdog.timer "$RUN/wifi-watchdog.last" 300 "$UP"
   stale backups-check.timer "$STATE/backups-check.last" $((26 * 3600)) $((NOW - f0))
+  # W114 gap 5: the box journal is kept for outages up to 8 GB; full with under 30 days kept, the owner hears it
+  # (its real rate: the 30 days rest on an estimate). Unreadable: nothing said (no guess).
+  jmb="$(journalctl --disk-usage 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9.]+[BKMGT]$/) {
+    u = substr($i, length($i)); print int(substr($i, 1, length($i) - 1) * (u == "T" ? 1048576 : u == "G" ? 1024 : u == "M" ? 1 : 0)); exit } }')" || jmb=""
+  jold="$({ journalctl -q -o short-unix --no-pager 2>/dev/null || true; } | head -1 | cut -d. -f1)"
+  if num "$jmb" && num "$jold" && [ "$jmb" -ge $((8192 * 9 / 10)) ] && [ $((NOW - jold)) -lt $((30 * 86400)) ]; then
+    alert_once journal-short "the box journal is full ($jmb MB of 8 GB) and keeps only $(((NOW - jold) / 86400)) days (under 30): an outage's logs roll out sooner; raise SystemMaxUse in /etc/systemd/journald.conf.d/60-claude-vm.conf"
+  fi
 fi
 
 # The VM's own wall, whenever it runs (fix 1b item 9): an interrupted verify, or anything else, may leave

@@ -288,16 +288,18 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `repos.conf`), read the commits, type `yes`; a refused one goes through the PC instead |
 | After signing out of all devices | `claude-vm signin` (token mode: a new token, `claude-vm set-token`) |
 | After a change to the scripts | the first row's copy and `install.sh` again; a conf change alone: `sudo claude-vm-install`. If it ends saying to run verify, verify and enable |
+| After the box's updates bring a new `libguestfs-tools` | `sudo claude-vm-install`: it rebuilds the appliance the reset reads the VM's logs with (a few minutes) and tests it; until then a reset's copy may fail |
 | Stop or reboot the box | `sudo box-stop --reboot` or `--poweroff` shuts the VM down cleanly; `--stop-only` leaves it running (section 8) |
 
 **When something trips.**
 
 | Alert or message | What to do |
 |---|---|
-| "Claude VM stopped: ... sign out of all devices" | 1. At claude.ai, Settings, sign out of all devices. 2. If the reason names the sign-in, memory, a guard file, Claude Code, the wall or the audit rules, or you cannot tell: `sudo claude-vm-guard reset --rebuild` (a new VM, then the first-install row from `setup-repos` on, about an hour; the old disk is kept aside with any work not yet bundled: tell Claude to recover it). If it names silence, the stream, the fence or the guard itself: `sudo claude-vm-guard reset`, then `sudo virsh start <VM_NAME>`, then `claude-vm signin`. |
+| "Claude VM stopped: ... sign out of all devices" | 1. At claude.ai, Settings, sign out of all devices. 2. The reset first copies the VM's logs (a few minutes); if it asks whether to go on without them, answer `y` only after telling Claude. 3. If the reason names the sign-in, memory, a guard file, Claude Code, the wall or the audit rules, or you cannot tell: `sudo claude-vm-guard reset --rebuild` (a new VM, then the first-install row from `setup-repos` on, about an hour; the old disk is kept aside with any work not yet bundled: tell Claude to recover it). If it names silence, the stream, the fence or the guard itself: `sudo claude-vm-guard reset`, then `sudo virsh start <VM_NAME>`, then `claude-vm signin`. |
 | A weak alert (a refused name, refused packets, a kernel module) | Nothing stops. The same one two days in a row: tell Claude. |
 | "wall reloaded" | Expected while `claude-vm verify` runs. At any other time: tell Claude. |
-| VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status`. |
+| VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status` and `sudo claude-vm-guard incident` (what happened, oldest first). |
+| "evidence copy failed", "nothing was copied" or "box journal was not copied" | Nothing stops; the trip itself is in the guard's record. "Nothing was copied": the box is short of room (under 2 GB free, or the incident folders past `INCIDENTS_MAX_GB`); free some before the reset, which then copies the VM's logs. Tell Claude. |
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
 | Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
 | A branch skipped by the bundle (named) | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. |

@@ -53,6 +53,8 @@ load_vm_conf() {
   # G52 part 4: what a tripwire does (stop pulls the VM's plug; alert only tells, for a first week of watching)
   # and the trips' own healthchecks check (install refuses it empty; the guard then falls back to VM_HC_URL's).
   GUARD_ACT="${GUARD_ACT:-stop}" GUARD_HC_URL="${GUARD_HC_URL:-}"
+  # W114: the VM logs a reset copies (MB), and all the trips' incident folders together (GB)
+  FORENSIC_COPY_MAX_MB="${FORENSIC_COPY_MAX_MB:-4096}" INCIDENTS_MAX_GB="${INCIDENTS_MAX_GB:-20}"
   VM_HC_URL="${VM_HC_URL:-}" VM_IO_BYTES_SEC="${VM_IO_BYTES_SEC:-157286400}" VM_IO_IOPS="${VM_IO_IOPS:-3000}"
   local pats=("SIGNIN_MODE:^(login|token)$" "VM_NAME:^[a-z][a-z0-9-]{0,30}$" "VM_NET:^[a-z][a-z0-9-]{0,30}$"
     "VM_BRIDGE:^virbr-[a-z0-9]{1,9}$" "VM_SUBNET:^$octet\.$octet\.$octet$" "VM_MAC:^52:54:00(:[0-9a-f]{2}){3}$"
@@ -61,7 +63,8 @@ load_vm_conf() {
     "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$"
     "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$"
     "VM_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$" "VM_IO_BYTES_SEC:^[1-9][0-9]{6,10}$" "VM_IO_IOPS:^[1-9][0-9]{2,6}$"
-    "GUARD_ACT:^(stop|alert)$" "GUARD_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$")
+    "GUARD_ACT:^(stop|alert)$" "GUARD_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$"
+    "FORENSIC_COPY_MAX_MB:^[1-9][0-9]{1,5}$" "INCIDENTS_MAX_GB:^[1-9][0-9]{0,4}$")
   for v in "${pats[@]}"; do
     k="${v%%:*}"
     [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }

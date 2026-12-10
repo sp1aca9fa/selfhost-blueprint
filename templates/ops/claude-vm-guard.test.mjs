@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -367,8 +368,10 @@ test('G52 stream: while the port takes nothing, sends after the first failed one
 test('G52 auditd piece: the plugin queue is 8192 deep or more; no overflow action is set (halt would stop a healthy VM)', () => {
   const kv = Object.fromEntries(fs.readFileSync(join(HERE, 'claude-vm/guest/auditd-claude-guard.conf'), 'utf8').split('\n')
     .filter((l) => l.trim() && !l.startsWith('#')).map((l) => { const m = l.match(/^(\w+) = (\S+)$/); assert.ok(m, `key = value: ${l}`); return [m[1], m[2]]; }));
-  assert.deepEqual(Object.keys(kv), ['q_depth']);
+  assert.deepEqual(Object.keys(kv), ['q_depth', 'max_log_file', 'num_logs']);
   assert.ok(Number(kv.q_depth) >= 8192, kv.q_depth);
+  // W114 gap 5: about 30 days (32 MB x 30); max_log_file_action not set (stays ROTATE)
+  assert.deepEqual([kv.max_log_file, kv.num_logs], ['32', '30']);
 });
 
 // --- the box's guard: judge() through `replay`, one event per line, its actions out ---
@@ -762,6 +765,7 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   w(join(bin, 'virsh'), '#!/bin/sh\necho "virsh $*" >>"$T/log"\n[ ! -f "$T/no-destroy" ]\n');
   w(join(bin, 'alert'), '#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >>"$T/log"\n');
   fs.chmodSync(join(bin, 'virsh'), 0o755), fs.chmodSync(join(bin, 'alert'), 0o755);
+  forensicFakes(bin, 'flog');
   const bad = ev(10, 2, ['g52-cred'], [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'x.service' }, SYSD]);
   const run = (evs, env = {}) => {
     for (const x of ['log', 'state/claude-vm-guard.tripped', 'rec/record.jsonl']) fs.rmSync(join(T, x), { force: true });
@@ -1141,4 +1145,300 @@ print(json.dumps(out))
   { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_ACT: 'alert', GUARD_LOG: join(T, 'rec'), GUARD_RUN: T, GUARD_STATE: join(T, 'state') } });
   assert.equal(q.status, 0, q.stderr);
   assert.equal(JSON.parse(q.stdout.trim()).length, 1, q.stdout);
+});
+
+// --- W114: the trip's evidence (an incident folder), byte counts, `incident` ---
+
+// systemd-run runs its command (RuntimeMaxSec as timeout); journalctl and conntrack answer from $T; all log to $T/<log>
+function forensicFakes(bin, log = 'log') {
+  const fk = {
+    'systemd-run': `echo "systemd-run $*" >>"$T/${log}"; m=600
+while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,  // systemd-run --wait: a unit stopped at RuntimeMaxSec gives 1
+    journalctl: `echo "journalctl $*" >>"$T/${log}"; [ ! -f "$T/jhang" ] || exec sleep 30; [ ! -f "$T/jslow" ] || sleep 2; [ ! -f "$T/jfail" ] || { rm -f "$T/jfail"; exit 1; }; cat "$T/journal" 2>/dev/null || echo "2026-12-10T10:00:00.000000+0000 box kernel: newest line"`,
+    conntrack: `echo "conntrack $*" >>"$T/${log}"; [ "$1" != -L ] || cat "$T/flows" 2>/dev/null`,
+  };
+  for (const [n, b] of Object.entries(fk)) { w(join(bin, n), `#!/bin/bash\n${b}\n`); fs.chmodSync(join(bin, n), 0o755); }
+}
+const gz = (p) => (fs.existsSync(p) ? zlib.gunzipSync(fs.readFileSync(p)).toString() : '');
+// a python harness over the guard module: the fakes in PATH, the folders in T
+function harness(T, body, env = {}) {
+  const bin = join(T, 'bin');
+  w(join(bin, 'virsh'), '#!/bin/sh\necho "virsh $*" >>"$T/log"\n');
+  w(join(bin, 'alert'), '#!/bin/sh\nprintf "alert %s|%s\\n" "$2" "$3" >>"$T/log"\n');
+  fs.chmodSync(join(bin, 'virsh'), 0o755), fs.chmodSync(join(bin, 'alert'), 0o755);
+  forensicFakes(bin);
+  const py = `import importlib.util, json, sys, time, threading, copy
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+def done():
+    for t in list(g.COPYING): t.join(30)
+    for t in list(g.SENDING): t.join(30)
+${body}`;
+  const p = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 60000, env: { PATH: `${bin}:/usr/bin:/bin`, T, VM_IP: VMIP, HOST_IP: '192.168.123.1',
+    VM_NAME: 'claude-vm', GUARD_RUN: join(T, 'run'), GUARD_STATE: join(T, 'state'), GUARD_LOG: join(T, 'rec'), GUARD_ALERT: join(bin, 'alert'),
+    GUARD_INCIDENT_FLOOR: '0', ...env } });
+  assert.equal(p.status, 0, p.stderr);
+  const rd = (x) => (fs.existsSync(join(T, x)) ? fs.readFileSync(join(T, x), 'utf8') : '');
+  return { out: p.stdout, log: rd('log'), rec: rd('rec/record.jsonl'), inc: (x = '') => join(T, 'rec/incidents', x) };
+}
+const BAD = ev(10, 2, ['g52-cred'], [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'x.service' }, SYSD]);
+
+test('W114 gap 1: a trip copies both record files and 24 h of the box journal into its own folder after the destroy; the test trip\'s is marked; a drill copies nothing', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-g1-'));
+  w(join(T, 'rec/record.jsonl.1'), '{"older":1}\n');
+  w(join(T, 'flows'), 'tcp 6 10 ESTABLISHED src=192.168.123.10 dst=203.0.113.9 sport=1 dport=443 packets=3 bytes=300 src=203.0.113.9 dst=192.168.123.10 sport=443 dport=1 packets=2 bytes=900\n');
+  // plan-fix 2: through Guard.feed: the trip's own event line (recorded after act) is in the copy
+  const evs = JSON.stringify([{ ...beat(1, 1), mono: 1 }, { ...BAD, mono: 10 }]);
+  const o = harness(T, `a = g.Guard()
+for e in json.loads(${JSON.stringify(evs)}): a.feed(e)
+done(); g.incident_start('again', False, 'x', False, 10.0); done()`);
+  const L = o.log.split('\n');
+  const [dI, sI, lI, kI] = ['virsh -c qemu:///system destroy', 'systemd-run --unit=claude-vm-incident-', 'conntrack -L -s 192.168.123.10', 'conntrack -D -s 192.168.123.10']
+    .map((x) => L.findIndex((l) => l.startsWith(x)));
+  assert.ok(dI >= 0 && dI < lI && lI < kI && kI < sI, o.log); // destroy, the flows saved, their ends forced, then the copy
+  // triage 1 item 10: the notice-or-worse lines and the guard's and libvirtd's first, then all within what is left
+  assert.match(o.log, /^journalctl --since -24h -n 2000000 --reverse -o short-iso-precise --no-pager PRIORITY=0 PRIORITY=1 PRIORITY=2 PRIORITY=3 PRIORITY=4 PRIORITY=5 \+ _SYSTEMD_UNIT=claude-vm-guard.service _SYSTEMD_UNIT=libvirtd.service\n(.|\n)*^journalctl --since -24h -n 2000000 --reverse -o short-iso-precise --no-pager$/m);
+  const names = fs.readdirSync(o.inc()).filter((x) => !x.startsWith('.')).sort();
+  assert.deepEqual(names, ['19700101T000010Z', '19700101T000010Z-2']); // the second at the same second: -2, never reused
+  const d = o.inc(names[0]);
+  assert.deepEqual(fs.readdirSync(d).sort(), ['copy.json', 'flows.txt.gz', 'journal-notice.txt.gz', 'journal.txt.gz', 'record.jsonl.1.gz', 'record.jsonl.gz', 'trip.json']);
+  const trip = JSON.parse(fs.readFileSync(join(d, 'trip.json'), 'utf8'));
+  assert.deepEqual([trip.why.slice(0, 18), trip.rebuild, trip.result, trip.test, trip.mode], ['the sign-in read b', true, 'the VM was stopped (virsh destroy)', false, 'stop']);
+  const r = gz(join(d, 'record.jsonl.gz'));
+  assert.match(r, /"act":\["trip","the sign-in read/);
+  assert.match(r, /^\{"t":"event","now":10,"seq":2,/m, 'the trip\'s own event line, recorded after the act');
+  assert.match(r, /"trip_result":"the VM was stopped \(virsh destroy\)","rebuild":true,"test":false,"incident":"19700101T000010Z"/);
+  assert.equal(gz(join(d, 'record.jsonl.1.gz')), '{"older":1}\n');
+  assert.match(gz(join(d, 'journal.txt.gz')), /newest line/);
+  assert.match(gz(join(d, 'flows.txt.gz')), /bytes=900/);
+  const c = JSON.parse(fs.readFileSync(join(d, 'copy.json'), 'utf8'));
+  assert.deepEqual([Object.keys(c.files).sort(), c.cut, c.errors], [['journal-notice.txt.gz', 'journal.txt.gz', 'record.jsonl.1.gz', 'record.jsonl.gz'], false, []]);
+  // verify's test trip: its folder marked -test, its alert a log line; a drill: no folder
+  const T2 = fs.mkdtempSync(join(tmpdir(), 'w114-g1t-'));
+  const t = harness(T2, `g.act([('trip', 'x', True)], {'now': 20.0, 'test': True}); g.act([('trip', 'y', True)], {'now': 30.0, 'drill': True}); done()`);
+  assert.deepEqual(fs.readdirSync(t.inc()).filter((x) => !x.startsWith('.')), ['19700101T000020Z-test']);
+  assert.equal(JSON.parse(fs.readFileSync(t.inc('19700101T000020Z-test/trip.json'), 'utf8')).test, true);
+  // GUARD_ACT=alert: the VM runs on: a folder, no flow deletion
+  const T3 = fs.mkdtempSync(join(tmpdir(), 'w114-g1a-'));
+  const a = harness(T3, `g.act([('trip', 'x', False)], {'now': 20.0}); done()`, { GUARD_ACT: 'alert' });
+  assert.doesNotMatch(a.log, /conntrack|virsh/);
+  assert.equal(JSON.parse(fs.readFileSync(a.inc('19700101T000020Z/trip.json'), 'utf8')).result, 'the VM keeps running (GUARD_ACT=alert)');
+});
+
+test('W114 gap 1: a hanging copy delays neither the destroy, the alert nor the next record line; past its limit it is killed and recorded', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-hang-'));
+  w(join(T, 'jhang'));
+  const o = harness(T, `t0 = time.monotonic(); g.act([('trip', 'x', False)], {'now': 50.0}); dt = time.monotonic() - t0
+g.record({'next': 1}); n1 = '"next":1' in open(g.LOGDIR + '/record.jsonl').read()
+t1 = time.monotonic(); done(); print(json.dumps([dt, n1, time.monotonic() - t1]))`, { GUARD_COPY_MAX_S: '2' });
+  const [dt, next, waited] = JSON.parse(o.out.trim().split('\n').pop());
+  assert.ok(dt < 1, `act took ${dt} s`);
+  assert.ok(next && waited < 5, `${next} ${waited}`);
+  assert.match(o.log, /destroy claude-vm\n(.|\n)*alert -\|Claude VM stopped/);
+  assert.match(o.rec, /"incident":"19700101T000050Z","error":"RuntimeError: the copy was killed past 2 s"/); // item 12: exit 1, by its time
+  assert.match(o.log, /alert incident-copy\|Claude VM guard: the trip's evidence copy failed/);
+  assert.ok(!fs.existsSync(o.inc('19700101T000050Z/copy.json')), 'no copy.json: the copy did not finish');
+});
+
+test('W114 gap 1: under the free floor nothing is copied (trip.json and why), with a record line and a weak alert; a failure before the copy is never silent', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-floor-'));
+  const o = harness(T, `g.record({'before': 1}); g.act([('trip', 'x', False)], {'now': 60.0}); done()`, { GUARD_INCIDENT_FLOOR: String(2 ** 60) });
+  const d = o.inc('19700101T000100Z');
+  // triage 1 item 4: no record links (a hard link pins a rotated file's blocks), no flows file, no copy unit
+  assert.deepEqual(fs.readdirSync(d).sort(), ['skipped.txt', 'trip.json']);
+  assert.match(fs.readFileSync(join(d, 'skipped.txt'), 'utf8'), /^nothing was copied: \d+ MiB free: under the \d+ MiB floor with the copy/);
+  assert.match(o.log, /alert incident-space\|Claude VM guard: the trip's evidence: nothing was copied/);
+  assert.doesNotMatch(o.log, /^journalctl|^systemd-run/m);
+  assert.match(o.log, /^conntrack -D -s 192.168.123.10/m); // the flows' ends are still forced
+  assert.match(o.rec, /"skipped":"nothing was copied: \d+ MiB free/);
+  // past INCIDENTS_MAX_GB (1 GiB here, the export alone needs as much): the same
+  const T4 = fs.mkdtempSync(join(tmpdir(), 'w114-max-'));
+  const m = harness(T4, `g.act([('trip', 'x', False)], {'now': 60.0}); done()`, { INCIDENTS_MAX_GB: '1' });
+  assert.deepEqual(fs.readdirSync(m.inc('19700101T000100Z')).sort(), ['skipped.txt', 'trip.json']);
+  assert.match(m.rec, /"skipped":"nothing was copied: the incident folders hold over 1 GiB/);
+  // plan-fix 6: the folder cannot be made (a file in its place): a record line and the weak alert
+  const T2 = fs.mkdtempSync(join(tmpdir(), 'w114-fail-'));
+  w(join(T2, 'rec/incidents'), 'not a folder');
+  const f = harness(T2, `g.act([('trip', 'x', False)], {'now': 60.0}); done()`);
+  assert.match(f.rec, /"incident":null,"error":"(FileExistsError|NotADirectoryError)/);
+  assert.match(f.log, /alert incident-copy\|Claude VM guard: the trip's evidence copy failed/);
+});
+
+test('W114 triage 1 item 4: two trips at once: one exports the journal, the other copies its record only and says why', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-two-'));
+  w(join(T, 'jslow'));
+  const o = harness(T, `g.record({'before': 1}); g.incident_start('a', False, 'x', False, 10.0); g.incident_start('b', False, 'x', False, 11.0); done()`, { GUARD_INCIDENT_WAIT: '0.3' });
+  assert.equal(o.log.split('\n').filter((l) => l.startsWith('journalctl')).length, 2, o.log); // one export, its two passes
+  const got = ['19700101T000010Z', '19700101T000011Z'].map((x) => fs.readdirSync(o.inc(x)).sort().join(' '));
+  assert.deepEqual(got.sort(), ['copy.json flows.txt.gz journal-notice.txt.gz journal.txt.gz record.jsonl.gz trip.json',
+    'copy.json flows.txt.gz record.jsonl.gz skipped.txt trip.json'], got.join('\n'));
+  assert.match(o.rec, /"skipped":"the box journal was not copied: another copy runs"/);
+});
+
+test('W114 triage 1 items 4 and 14: GUARD_ACT=alert keeps one folder a day, counted from a copy that finished', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-day-'));
+  w(join(T, 'jfail'));  // the first export fails: its trip leaves the day open
+  const o = harness(T, `n = time.time()
+g.incident_start('a', False, 'x', False, n); done()
+g.incident_start('b', False, 'x', False, n + 1); done()
+g.incident_start('c', False, 'x', False, n + 3600); done()
+g.incident_start('t', False, 'x', True, n + 3601); done()`, { GUARD_ACT: 'alert' });
+  const names = fs.readdirSync(o.inc()).filter((x) => !x.startsWith('.')).sort();
+  assert.equal(names.length, 3, names.join(' ')); // a (failed), b (copied), the test trip's; c: none
+  assert.ok(names[2].endsWith('-test'));
+  assert.match(o.rec, /"incident":"[0-9TZ]+","error":"RuntimeError: the copy ended with code 1/);
+  assert.match(o.rec, /"incident":"[0-9TZ]+","copy":"done"/);
+  assert.match(o.rec, /"incident":null,"skipped":"GUARD_ACT=alert: one incident folder a day \(the last copy finished under 24 h ago\)"/);
+  assert.ok(fs.existsSync(o.inc('.alert-last')));
+});
+
+test('W114 gap 1: records rotating during the copy lose no line up to the trip', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-rot-'));
+  // the folder links both files at once; rotations after it (100 lines over a 2000-byte limit) lose none of them
+  const o = harness(T, `for i in range(40): g.record({'i': i, 'pad': 'x' * 40})
+g.act([('trip', 'x', False)], {'now': 70.0}); time.sleep(0.3)
+before = [l for p in ('.1', '') for l in open(g.LOGDIR + '/record.jsonl' + p).read().splitlines()]
+for i in range(100): g.record({'after': i, 'pad': 'y' * 40})
+done(); print(json.dumps(before))`, { GUARD_RECORD_MAX: '2000', GUARD_INCIDENT_WAIT: '1' });
+  const before = JSON.parse(o.out.trim().split('\n').pop());
+  const d = o.inc('19700101T000110Z');
+  const got = new Set((gz(join(d, 'record.jsonl.1.gz')) + gz(join(d, 'record.jsonl.gz'))).split('\n'));
+  assert.ok(before.length > 10 && before.some((l) => l.includes('"act":["trip"')), before.join('\n'));
+  for (const l of before) assert.ok(got.has(l), l);
+});
+
+test('W114 gap 3: connection ends carry byte and packet counts (null when unknown); a flood of 5000 trips nothing and leaves the judge\'s state unchanged; the flows snapshot keeps 500 and counts the rest', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-ct-'));
+  const full = '[1765360000.123456]\t[DESTROY] tcp      6 src=192.168.123.10 dst=203.0.113.9 sport=40000 dport=443 packets=12 bytes=3400 src=203.0.113.9 dst=192.168.123.10 sport=443 dport=40000 packets=10 bytes=56000 [ASSURED]';
+  const off = '[1765360001.5]\t[DESTROY] udp      17 src=192.168.123.10 dst=198.51.100.7 sport=5353 dport=53 src=198.51.100.7 dst=192.168.123.10 sport=53 dport=5353';
+  // triage 1 item 10: the VM's lookups to dnsmasq on the bridge (each already a dns line) are no connend
+  const dns = '[1765360002.{i}]\t[DESTROY] udp      17 src=192.168.123.10 dst=192.168.123.1 sport={p} dport=53 packets=1 bytes=60 src=192.168.123.1 dst=192.168.123.10 sport=53 dport={p} packets=1 bytes=90';
+  const dnsTcp = '[1765360003.1]\t[DESTROY] tcp      6 src=192.168.123.10 dst=192.168.123.1 sport=4000 dport=22 packets=1 bytes=60 src=192.168.123.1 dst=192.168.123.10 sport=22 dport=4000 packets=1 bytes=90';
+  const flow = (i) => `ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.123.10 dst=203.0.113.${i % 250} sport=${1000 + i} dport=443 packets=1 bytes=${i} src=203.0.113.1 dst=192.168.123.10 sport=443 dport=${1000 + i} packets=1 bytes=${2 * i} [ASSURED]`;
+  const o = harness(T, `lines = json.loads(sys.argv[2]) if False else ${JSON.stringify([full, off, 'not a destroy line'])}
+print(json.dumps([g.parse_connend(l) for l in lines]))
+flood = [${JSON.stringify(dns)}.format(i=i, p=5000 + i) for i in range(1000)] + [${JSON.stringify(dnsTcp)}]
+print(json.dumps([sum(g.parse_connend(l) is not None for l in flood[:-1]), g.parse_connend(flood[-1])['dport']]))
+st = g.new_state(); acts = []
+for i in range(5000):
+    if i == 1: st0 = copy.deepcopy(st)  # after the first event (its time starts the state's 'since')
+    e = g.parse_connend(lines[0]); e.update(now=1000.0 + i, mono=1000.0 + i, maint=False, drill=False); acts += g.judge(st, e)
+print(json.dumps([acts, st == st0]))
+f = g.flows_line(${JSON.stringify(Array.from({ length: 600 }, (_, i) => flow(i)).join('\n'))}, 5.0)
+print(json.dumps([f['n'], len(f['flows']), f['more'], f['flows'][3]]))
+# plan-fix 7: a follower's stderr is recorded; ENOBUFS tells the judge, which alerts once an hour
+fed = []
+class G:
+    def feed(self, ev): fed.append(ev)
+src = "import sys; sys.stderr.write('WARNING: We have hit ENOBUFS! We are losing events.\\\\n')"
+th = threading.Thread(target=g.follow, args=(G(), [sys.executable, '-c', src], g.parse_connend), daemon=True); th.start()
+time.sleep(1.5)
+st = g.new_state(); out = []
+for i, e in enumerate(fed * 2): e = dict(e, now=10.0 + i, mono=10.0 + i); out += g.judge(st, e)
+print(json.dumps([fed, out]))`);
+  const [p, flood, [acts, same], f, [fed, lost]] = o.out.trim().split('\n').slice(-5).map((l) => JSON.parse(l));
+  assert.deepEqual(flood, [0, 22]);
+  assert.deepEqual(p[0], { t: 'connend', ts: 1765360000.123456, proto: 'tcp', dst: '203.0.113.9', dport: 443, out_pk: 12, out_b: 3400, in_pk: 10, in_b: 56000 });
+  assert.deepEqual([p[1].proto, p[1].dport, p[1].out_b, p[1].in_b, p[1].line.slice(0, 19)], ['udp', 53, null, null, '[1765360001.5]\t[DES']);
+  assert.equal(p[2], null);
+  assert.deepEqual([acts, same], [[], true]);
+  assert.deepEqual(f, [600, 500, 100, ['tcp', '203.0.113.3', 443, 3, 6]]);
+  assert.match(o.rec, /"reader":"[^"]*python[^"]*","stderr":"WARNING: We have hit ENOBUFS!/);
+  assert.deepEqual(fed.map((e) => [e.t, e.name]), [['lost', 'connend']]);
+  assert.deepEqual(lost.map((a) => a.slice(0, 2)), [['alert', 'connend-lost']]);
+});
+
+test('W114 gap 6: incident prints each event kind oldest first in local time, cut at 160 (--full whole), and names a source it cannot read', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-inc-'));
+  const now = Math.floor(Date.now() / 1000), h = (n) => now - n * 3600;
+  const stamp = (t) => new Date(t * 1000).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z', F = stamp(h(5));
+  const rec = [{ time: h(30), guard: 'started', act: 'stop', tripped: false },
+    { time: h(29), act: ['alert', 'drops', 'packets refused'], mode: 'stop' }, { time: h(28), act: ['log', 'names', 'during install'], mode: 'stop' },
+    { time: h(27), drill: ['trip', 'drill read'] }, { time: h(26), test: ['trip', 'test read'] },
+    { time: h(25), test: ['alert', 'drops', 'test drops'] }, // item 13: a test alert is no test trip
+    // item 2: lines the VM could forge (fed lines carry 't', the judge's 'now'): never shown as the guard's own
+    { t: 'event', now: h(24), time: h(24), act: ['trip', 'forged trip', true] }, { t: 'bye', time: h(24), reset: 'forged', copy: 'x' },
+    { t: 'event', time: h(24), guard: 'started', act: 'forged' }, { t: 'x', time: h(24), test: ['trip', 'forged test'] },
+    { time: h(5), act: ['trip', 'the sign-in read by caf\u00e9 ' + 'z'.repeat(200), true], mode: 'stop' },
+    { time: h(5), trip_result: 'the VM was stopped (virsh destroy)', rebuild: true, test: false, incident: F },
+    { time: h(4), reset: 'keep-disk', copy: F }];
+  w(join(T, 'rec/record.jsonl'), rec.map((x) => JSON.stringify(x)).join('\n') + '\n');
+  const inc = join(T, `rec/incidents/${F}`);
+  w(join(inc, 'trip.json'), JSON.stringify({ time: h(5) }));
+  w(join(inc, 'record.jsonl.gz'), zlib.gzipSync([{ time: h(60), act: ['trip', 'an older trip', false] }, rec[0]].map((x) => JSON.stringify(x)).join('\n') + '\n'));
+  const iso = (t) => new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19) + '.000+0000';
+  w(join(T, 'qemu.log'), `${iso(h(8))}: starting up libvirt version: 10.0.0\nqemu-system-x86_64: terminating on signal 15 from pid 77 (/usr/sbin/libvirtd)\n${iso(h(5))}: shutting down, reason=destroyed\n`);
+  const bin = join(T, 'bin');
+  w(join(bin, 'journalctl'), `#!/bin/bash
+echo "journalctl $*" >>"$T/log"
+case "$*" in
+  *"--list-boots"*) echo '[{"index":-2,"boot_id":"b1","first_entry":${h(100)}000000,"last_entry":${h(90)}000000},{"index":-1,"boot_id":"b2","first_entry":${h(89)}000000,"last_entry":${h(70)}000000},{"index":0,"boot_id":"b3","first_entry":${h(69)}000000,"last_entry":${now}000000}]' ;;
+  *_BOOT_ID=b1*) echo "Journal stopped" ;;
+  *_BOOT_ID=b2*) echo "some last line" ;;
+  *claude-vm-guard.service*) echo "${h(6)}.5 box systemd[1]: claude-vm-guard.service: Watchdog timeout (limit 1min)!" ;;
+  *libvirtd.service*) echo "${h(7)}.1 box libvirtd[9]: internal error: guest crashed" ;;
+  *claude-vm-hook*) echo "${h(3)}.0 box claude-vm-hook[5]: claude-vm prepare begin: exit 1" ;;
+  *"_TRANSPORT=kernel --grep=Out of memory|oom-kill"*) echo "${h(9)}.0 box kernel: Out of memory: Killed process 4242 (qemu-system-x86)"; echo "${h(9)}.1 box kernel: Out of memory: Killed process 1 (other)" ;;
+esac`);
+  fs.chmodSync(join(bin, 'journalctl'), 0o755);
+  const run = (args, q = join(T, 'qemu.log')) => spawnSync('python3', ['-I', GUARD, 'incident', ...args], { encoding: 'utf8', timeout: 30000,
+    env: { PATH: `${bin}:/usr/bin:/bin`, T, TZ: 'UTC', GUARD_LOG: join(T, 'rec'), GUARD_QEMU_LOG: q, VM_NAME: 'claude-vm' } });
+  let p = run(['--since', '30']);
+  assert.equal(p.status, 0, p.stderr);
+  const L = p.stdout.trim().split('\n');
+  const want = ['box booted', 'box stopped: clean shutdown', 'box booted', 'box stopped: no clean shutdown (power cut, crash or freeze)', 'box booted', 'TRIP: an older trip',
+    'guard started (GUARD_ACT=stop)', 'weak alert drops: packets refused',  'maintenance log names: during install', 'drill trip (verify): drill read',
+    'test trip (verify): test read', 'test weak alert (verify) drops: test drops', 'kernel: box kernel: Out of memory: Killed process 4242 (qemu', 'VM qemu: starting up', 'libvirtd: box libvirtd', 'guard unit: box systemd[1]: claude-vm-guard.service: Watchdog',
+    'TRIP: the sign-in read by caf? zz', 'trip result: the VM was stopped', `incident folder ${F} (`, 'VM qemu: shutting down, reason=destroyed (qemu-system-x86_64: terminating on signal 15 from pid 77',
+    `reset keep-disk: the VM logs copy: ${F}`, 'qemu hook: box claude-vm-hook[5]: claude-vm prepare begin: exit 1'];
+  assert.equal(L.length, want.length, p.stdout);
+  want.forEach((x, i) => assert.ok(L[i].slice(20).startsWith(x), `${i}: ${L[i]} / ${x}\n${p.stdout}`));
+  assert.match(L[5], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d TRIP: an older trip/);
+  assert.ok(L.every((l) => l.length <= 160 && /^[ -~]*$/.test(l)));
+  assert.ok(p.stdout.includes(`incident folder ${F} (`) && /\([0-9.]+ MiB\): box copy: copy not finished, VM logs: none/.test(p.stdout), p.stdout);
+  assert.doesNotMatch(p.stdout, /forged/);
+  assert.equal(p.stdout.split('test trip (verify)').length, 2, 'the test alert is named as one');
+  assert.equal(p.stdout.split('guard started').length, 2, 'the line in both the live record and the copy: once');
+  assert.ok(run(['--since', '30', '--full']).stdout.split('\n').some((l) => l.length > 200));
+  assert.doesNotMatch(fs.readFileSync(join(T, 'log'), 'utf8'), / -k | -b |-k$|-b$/m); // plan-fix 10: every boot's lines
+  // item 8: a folder from 20 days ago is never opened by --since 1 (unreadable here: no trip.json, its record a folder)
+  const old = join(T, `rec/incidents/${stamp(h(480))}`);
+  fs.mkdirSync(join(old, 'record.jsonl.gz'), { recursive: true });
+  p = run(['--since', '1'], T); // the qemu log a folder: named, the rest still read
+  assert.match(p.stdout, /^cannot read .*: IsADirectoryError/);
+  assert.equal(p.stdout.split('cannot read').length, 2, p.stdout);
+  assert.doesNotMatch(p.stdout, /an older trip|guard started/);
+  assert.match(p.stdout, /reset keep-disk/);
+  assert.equal(run(['--since', '0']).status, 1);
+});
+
+test('W114 triage 2 item 5: an item launch reads only its output\'s last 4 KiB, however much it wrote', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w114-tail-'));
+  for (const x of ['README.fixed', 'kernel', 'initrd', 'root']) w(join(T, 'appl', x), 'x');
+  w(join(T, 'bin/guestfish'), '#!/bin/sh\necho "guestfish $*" >>"$T/log"\nhead -c 2097152 /dev/zero | tr "\\0" a; echo; echo "the last line"\n');
+  fs.chmodSync(join(T, 'bin/guestfish'), 0o755);
+  fs.mkdirSync(join(T, 'stage'));
+  const o = harness(T, `for tail in (4096, None):
+    rc, text, why = g.guestfish(${JSON.stringify(T)}, '/x/disk.qcow2', 'run\\n', 8 << 20, 3, ${JSON.stringify(join(T, 'stage'))}, 1, tail)
+    print(json.dumps([rc, why, len(text), text.splitlines()[-1]]))`, { GUARD_APPLIANCE: join(T, 'appl') });
+  const [a, b] = o.out.trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(a, [0, null, 4096, 'the last line']);
+  assert.deepEqual([b[2] > 2097152, b[3]], [true, 'the last line'], 'launches 1 and 2 still read it whole (to their budget)');
+  assert.match(o.log, /^systemd-run .* -p BindPaths=\S+\/stage -p PrivateNetwork=yes .*guestfish --ro --format=qcow2 -a \/x\/disk.qcow2 -i$/m);
+  fs.rmSync(T, { recursive: true, force: true });
+});
+
+test('W114 triage 2 item 6: run refuses, in the record and on stderr, without a valid HOST_IP (the VM\'s lookups would each be a connend line)', () => {
+  for (const ip of [undefined, '', '192.168.123', '300.1.1.1', '192.168.123.1 ']) {
+    const T = fs.mkdtempSync(join(tmpdir(), 'w114-hostip-'));
+    const env = { PATH: '/usr/bin:/bin', VM_IP: VMIP, GUARD_RUN: join(T, 'run'), GUARD_STATE: join(T, 'state'), GUARD_LOG: join(T, 'rec') };
+    if (ip !== undefined) env.HOST_IP = ip;
+    const p = spawnSync('python3', ['-I', GUARD, 'run'], { encoding: 'utf8', timeout: 20000, env });
+    assert.notEqual(p.status, 0, `${ip}: ${p.stderr}`);
+    assert.equal(p.signal, null, `${ip}: refused at once, not killed by the timeout`);
+    assert.match(p.stderr, /HOST_IP is not an IPv4 address/);
+    const rec = fs.readFileSync(join(T, 'rec/record.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(rec.map((j) => j.guard), ['refused'], ip);
+    fs.rmSync(T, { recursive: true, force: true });
+  }
 });

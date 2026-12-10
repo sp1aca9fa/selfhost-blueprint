@@ -46,6 +46,12 @@ AAP="$R/etc/apparmor.d/usr.sbin.libvirtd" AAL="$R/etc/apparmor.d/local/usr.sbin.
 AALINE="${VMLIB#"$R"}/claude-vm-wall.sh PUx,"
 PKGS=(qemu-kvm qemu-utils libvirt-daemon-system dnsmasq-base virtinst cloud-image-utils ubuntu-cloudimage-keyring bind9-dnsutils nftables conntrack)
 TOOLS=(virsh virt-install qemu-img cloud-localds gpgv nft dig ssh-keygen dnsmasq conntrack)
+# W114: libguestfs (reset's read-only copy of the stopped VM's logs) without its recommends (mdadm, lvm2 and
+# the like: docs/claude-vm.md section 3); conntrack's byte counts on at every boot; the box journal kept 30 days
+# Triage 2 item 1: libguestfs-make-fixed-appliance (libguestfs-tools, /usr/sbin) builds the copy's appliance
+GFTOOLS=(guestfish virt-copy-out libguestfs-make-fixed-appliance)
+ACCT="$R/etc/sysctl.d/60-claude-vm-acct.conf" CTMOD="$R/etc/modules-load.d/claude-vm-conntrack.conf"
+JDROP="$R/etc/systemd/journald.conf.d/60-claude-vm.conf"
 IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-amd64.img
 V=(virsh -c qemu:///system)
 CHANGED=0
@@ -158,6 +164,7 @@ if [ "$UN" = 1 ]; then
     change install -m 644 "$W/not-apps" "$NOTAPPS"
   fi
   [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
+  for f in "$ACCT" "$CTMOD"; do [ ! -e "$f" ] || change rm -f "$f"; done
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   # The PC key's line: only one with exactly add-pc-key's options and marker (the file's owner and mode kept).
@@ -167,10 +174,10 @@ if [ "$UN" = 1 ]; then
     change cp "$W/ak" "$ak"
   fi
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record and the trips' incident folders), ${JDROP#"$R"} (the box journal's 30 days: removed, journald would delete its logs past its 4 GB default), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
   echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-*}"
   echo "$NAME: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %(refname)' refs/remotes/box | git update-ref --stdin (in each repo, as claude)"
-  echo "$NAME: and the packages: sudo apt remove ${PKGS[*]}"
+  echo "$NAME: and the packages: sudo apt remove ${PKGS[*]} libguestfs-tools"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi
   exit 0
 fi
@@ -236,6 +243,9 @@ need=$((grow + floor))
 # Packages: only when a tool or the image keyring is missing; never on a dpkg left half done (fix 1b item 23).
 missing=""
 for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || missing+=" $c"; done
+gfmiss=""
+for c in "${GFTOOLS[@]}"; do command -v "$c" >/dev/null || gfmiss+=" $c"; done
+missing+="$gfmiss"
 [ -r "$KEYRING" ] || missing+=" ${KEYRING#"$R"}"
 if [ -n "$missing" ]; then
   a="$(dpkg --audit 2>&1)" || true
@@ -315,9 +325,10 @@ fi
 # shared library upgrades; a held dpkg lock (unattended-upgrades) is waited for up to 10 min (fix 1b item 23).
 if [ -n "$missing" ]; then
   echo "$NAME: missing:$missing"
-  change env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y "${PKGS[@]}"
+  [ "$missing" = "$gfmiss" ] || change env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y "${PKGS[@]}"
+  [ -z "$gfmiss" ] || change env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends libguestfs-tools
   if [ "$DRY" = 0 ]; then
-    for c in "${TOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
+    for c in "${TOOLS[@]}" "${GFTOOLS[@]}"; do command -v "$c" >/dev/null || fail "$c is still missing after apt-get install"; done
     [ -r "$KEYRING" ] || fail "${KEYRING#"$R"} is still missing after apt-get install"
   fi
 fi
@@ -338,8 +349,40 @@ for l in "${LINKS[@]}"; do
   [ -d "$(dirname "${l#*:}")" ] || change mkdir -p "$(dirname "${l#*:}")"
   change ln -sfn "$VMLIB/${l%%:*}" "${l#*:}"
 done
+# W114 triage 2 items 1-3: libguestfs's fixed appliance (kernel, initrd, root), built here, outside reset's
+# cage, which hides the kernel's modules and keeps nothing from one launch to the next; root's, 0700, read only in
+# the cage. Rebuilt when a part is missing or libguestfs-tools changed (its packages come from one source, upgraded
+# together); the uninstall removes it with this folder. Then one launch in the cage on a blank disk proves the copy
+# can work on this box (claude-vm-guard.py gf-selftest): the install fails, with why, when it cannot.
+APPL="$VMLIB/appliance"
+gfver="$(dpkg-query -W -f='${Version}' libguestfs-tools 2>/dev/null)" || gfver=""
+[ -n "$gfver" ] || [ "$DRY" = 1 ] || fail "cannot read libguestfs-tools's version (dpkg-query -W libguestfs-tools)"
+if [ ! -f "$APPL/README.fixed" ] || [ ! -s "$APPL/kernel" ] || [ ! -s "$APPL/initrd" ] || [ ! -s "$APPL/root" ] || [ "$(cat "$APPL/.version" 2>/dev/null)" != "$gfver" ]; then
+  echo "$NAME: building libguestfs's appliance for libguestfs-tools ${gfver:-(not installed yet)} in ${APPL#"$R"} (a few minutes)"
+  [ ! -e "$APPL.new" ] || change rm -rf "$APPL.new"
+  change libguestfs-make-fixed-appliance "$APPL.new" || fail "libguestfs-make-fixed-appliance ${APPL#"$R"}.new failed (its output above); the appliance in use is unchanged"
+  printf '%s\n' "$gfver" >"$W/gfver"
+  change install -m 600 "$W/gfver" "$APPL.new/.version"
+  change chmod 700 "$APPL.new"
+  [ ! -e "$APPL" ] || change rm -rf "$APPL"
+  change mv -T "$APPL.new" "$APPL"
+fi
+if [ "$DRY" = 0 ]; then
+  x="$(GUARD_LOG="$R/var/log/claude-vm-guard" GUARD_APPLIANCE="$APPL" /usr/bin/python3 -I "$VMLIB/claude-vm-guard.py" gf-selftest 2>&1)" ||
+    fail "reset's copy of the VM's logs cannot work on this box (claude-vm-guard.py gf-selftest): $(head -c 600 <<<"${x:-no output}" | clean | tr '\n' ' ')"
+fi
 put "$SRC/qemu-hook" "$HOOK" 755
 HOOKNEW="$PUT"
+# W114: conntrack's accounting (the key exists only once the module is loaded: its modules-load line keeps it on
+# after a reboot) and the box journal's 30 days (journald restarted only when its drop-in changed)
+put "$SRC/conntrack.modules" "$CTMOD" 644
+put "$SRC/conntrack-acct.sysctl" "$ACCT" 644
+if [ "$(cat "$R/proc/sys/net/netfilter/nf_conntrack_acct" 2>/dev/null)" != 1 ]; then
+  change modprobe nf_conntrack
+  change sysctl -q -p "$ACCT"
+fi
+put "$SRC/journald-box.conf" "$JDROP" 644
+[ "$PUT" = 0 ] || change systemctl restart systemd-journald
 put "$SRC/box-sync-pre-receive.sh" "$VMLIB/sync-hooks/pre-receive" 755
 # All the units: not-apps lines first (box-stop refuses a unit it cannot place), the units with the owner
 # filled in; the guard started now, before any VM start (the hook refuses one without it).

@@ -8,7 +8,7 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock readlink dirname grep cp awk stat head tail sort tr paste ls ' +
-  'timeout gzip wc mktemp touch basename python3').split(' ');
+  'timeout gzip wc mktemp touch basename python3 find du').split(' ');
 const ST = 'var/lib/selfhost-box', RN = 'run/selfhost-box';
 const DAY = 86400;
 
@@ -60,9 +60,36 @@ case "$1" in
   destroy) echo "virsh $*" >>"$FAKE/log"; echo "shut off" >"$FAKE/vmstate" ;;
   dominfo) [ ! -f "$FAKE/virsh-fail" ] && [ -f "$FAKE/vmstate" ] ;;
   list) [ ! -f "$FAKE/virsh-fail" ] ;;
+  domblklist) printf ' Type   Device   Target   Source\n------------------------------------\n file   disk     vda      /var/lib/libvirt/images/claude-vm/disk.qcow2\n file   cdrom    sda      -\n' ;;
   undefine) echo "virsh $*" >>"$FAKE/log"; rm -f "$FAKE/vmstate" ;;
   *) exit 1 ;;
 esac`,
+  // W114: systemd-run runs its command (RuntimeMaxSec as a timeout); guestfish answers its script from a fixed
+  // small VM: transcripts 8 KiB, history 100 bytes, audit 4 KiB, two journal files and two syslogs of 2 MB
+  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600
+while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,
+  guestfish: `echo "guestfish $*" >>"$FAKE/log"
+while read -r c a b e _; do
+  echo "gf $c $a" >>"$FAKE/gf"
+  case "$c" in
+    echo) echo "$a" ;;
+    -du) case "$a" in /home/claude/.claude/projects) echo 8 ;; /var/log/audit) echo 4 ;; /etc/audit) echo 1 ;; *) echo "libguestfs: error: du: $a: No such file" >&2 ;; esac ;;
+    -filesize) echo 100 ;;
+    -find) [ ! -f "$FAKE/many-names" ] || { head -c 2200000 /dev/zero | tr -c a a; echo; }; printf 'mid\nmid/system.journal\nmid/user-1001.journal\nmid/bad name.journal\n' ;;
+    -ls) printf 'syslog\nsyslog.2.gz\nauth.log\n' ;;
+    -lstatns) [ ! -f "$FAKE/gf-lstat-fail" ] || { echo "libguestfs: error: lstatns: broken"; exit 1; }
+      echo "st_size: 2000000"; case "$a" in *system.journal) echo "st_mtime_sec: 9" ;; *) echo "st_mtime_sec: 5" ;; esac ;;
+    download) echo "content of $a" >"$b" ;;
+    compress-out) [ "$a" = gzip ] || exit 1
+      case "$b" in /var/log/journal/*) [ ! -f "$FAKE/gf-journal-fail" ] || { echo partial >"$e"; exit 1; } ;; esac
+      if [ -f "$FAKE/history-big" ] && [ "$b" = /home/claude/.claude/history.jsonl ]; then head -c 3000000 /dev/urandom >"$e"; sleep 1; exit 0; fi
+      echo "content of $b" | gzip >"$e" ;;
+    tar-out) [ ! -f "$FAKE/gf-hang" ] || [ "$a" != /home/claude/.claude/projects ] || exec /bin/sleep 30
+      [ ! -f "$FAKE/gf-many-files" ] || [ "$a" != /home/claude/.claude/projects ] || { for ((i = 0; i < 5000; i++)); do : >"\${b%/*}/f$i"; done; /bin/sleep 2; }
+      echo "tar of $a" | gzip >"$b" ;;
+  esac
+done`,
   dig: 'echo "dig $*" >>"$FAKE/log"; cat "$FAKE/dig" 2>/dev/null || echo 203.0.113.7',
   tailscale: '[ "$*" = "status --json" ] && cat "$FAKE/ts"',
   'claude-vm-wall': `echo "claude-vm-wall $*" >>"$FAKE/log"
@@ -124,7 +151,10 @@ function fresh() {
   // the VM, its wall and the router's public address
   w(f('vmstate'), 'running\n');
   w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
+  w(r('proc/sys/net/netfilter/nf_conntrack_acct'), '1\n');
   w(r('sys/fs/cgroup/machine.slice/memory.events'), 'low 0\nhigh 4\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n');
+  // W114 triage 2: the fixed libguestfs appliance the install builds
+  for (const x of ['README.fixed', 'kernel', 'initrd', 'root']) w(r(`usr/local/lib/selfhost-box/claude-vm/appliance/${x}`), 'x');
 }
 beforeEach(fresh);
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
@@ -1027,6 +1057,7 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   fs.rmSync(f('log'), { force: true });
   w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"x"}\n');
   w(r('var/lib/selfhost-box/claude-vm-guard.expect'), '{"wall":"w","rules":30}');
+  w(f('vmstate'), 'shut off\n');
   // the guard stops before the trip is cleared (the old one, the file gone, tripped again): no stop, no clear
   w(f('systemctl-fail'));
   a = g(['reset']);
@@ -1047,6 +1078,7 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   g(['reset']);
   assert.deepEqual(urls(), []);
   // status: the last 20 record lines across both files (just after a rotation the current one is short)
+  fs.rmSync(r('var/log/claude-vm-guard'), { recursive: true, force: true }); // the resets' lines and copies (W114)
   assert.match(g(['status']).out, /no record yet/);
   w(r('var/log/claude-vm-guard/record.jsonl.1'), Array.from({ length: 30 }, (_, i) => `{"n":${i}}`).join('\n') + '\n');
   w(r('var/log/claude-vm-guard/record.jsonl'), '{"n":30}\n');
@@ -1059,7 +1091,7 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
 test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --rebuild (disk kept aside, a new VM through the install) or --keep-disk; each names the sign-in after', () => {
   // a copy of the lib, so $SRC/install.sh is a fake that logs (the real one would build a VM)
   const lib = join(T, 'lib'), TR = r('var/lib/selfhost-box/claude-vm-guard.tripped');
-  for (const n of ['claude-vm-guard.sh', 'claude-vm-common.sh']) w(join(lib, 'claude-vm', n), read(join(VM, n)));
+  for (const n of ['claude-vm-guard.sh', 'claude-vm-common.sh', 'claude-vm-guard.py']) w(join(lib, 'claude-vm', n), read(join(VM, n)));
   w(join(lib, 'box', 'box-common.sh'), read(join(OPS, 'box', 'box-common.sh')));
   exe(join(lib, 'claude-vm', 'install.sh'), 'echo "install $*" >>"$FAKE/log"; [ -e "$BOX_ROOT/var/lib/libvirt/images/claude-vm/disk.qcow2" ] && echo "disk there" >>"$FAKE/log"; [ ! -f "$FAKE/install-fail" ]');
   const g = (args) => {
@@ -1085,6 +1117,7 @@ test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --
   w(f('vmstate'), 'running\n');
   a = g(['reset', '--rebuild']);
   assert.match(a.out, /claude-vm is running: stop it first .*Nothing changed/);
+  assert.ok(!fs.existsSync(f('gf')), 'no copy from a running VM');
   w(f('vmstate'), 'shut off\n');
   w(f('virsh-fail'));
   a = g(['reset', '--rebuild']);
@@ -1110,6 +1143,9 @@ test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --
   assert.ok(!fs.existsSync(TR));
   assert.deepEqual(log().filter((l) => /^(virsh|systemctl|install|disk)/.test(l)),
     ['virsh undefine claude-vm', 'systemctl stop claude-vm-guard.service', 'systemctl start claude-vm-guard.service', 'install ']);
+  // W114 gap 2: the VM's logs copied before its disk is moved or the VM undefined
+  const gi = log().findIndex((l) => l.startsWith('guestfish'));
+  assert.ok(gi >= 0 && gi < log().indexOf('virsh undefine claude-vm'), log().join('\n'));
   assert.match(a.out, /OK: a new VM; then, as at the first install: .*claude-vm signin, sudo claude-vm verify, sudo claude-vm enable/);
   // a failed install says to run it again (the trip is already cleared, the old disk aside)
   w(f('install-fail'));
@@ -1354,4 +1390,220 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
     if (want) assert.match(sent(), want); else assert.equal(sent(), '', a.out);
     assert.doesNotMatch(a.out, /unexpected error/);
   }
+});
+
+// --- W114: the reset copies the stopped VM's logs (gap 2); the new hourly and minute alerts ---
+
+const TR_P = 'var/lib/selfhost-box/claude-vm-guard.tripped', INC_P = 'var/log/claude-vm-guard/incidents';
+function guard(args, { input = '', env = {} } = {}) {
+  const p = spawnSync(join(ALLOW, 'bash'), [join(VM, 'claude-vm-guard.sh'), ...args], { encoding: 'utf8', env: ENV(env), timeout: 120000, input });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+const folders = () => (fs.existsSync(r(INC_P)) ? fs.readdirSync(r(INC_P)).filter((x) => !x.startsWith('.')) : []);
+const vmCopy = (x) => JSON.parse(read(join(r(INC_P), x, 'vm-copy.json')));
+const recLines = () => read(r('var/log/claude-vm-guard/record.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+test('W114 gap 2: the reset copies the stopped VM\'s logs read only, inside the hardened unit, before the guard stops; the record and the journal say which', () => {
+  w(r(TR_P), '{"time": 1, "why": "no word from the VM for 200 s", "rebuild": false}\n');
+  w(f('vmstate'), 'shut off\n');
+  const a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  const L = log();
+  const gf = L.filter((l) => l.startsWith('guestfish'));
+  assert.ok(gf.length >= 4, L.join('\n'));
+  // triage 1 item 1: the disk file itself, found outside the cage; nothing in the cage talks to libvirt
+  for (const l of gf) assert.equal(l, 'guestfish --ro --format=qcow2 -a /var/lib/libvirt/images/claude-vm/disk.qcow2 -i');
+  const units = L.filter((x) => x.startsWith('systemd-run'));
+  // triage 2 items 1-3: the install's fixed appliance, read only; /run, /var and /dev/shm empty read-only tmpfs, /tmp a
+  // small one; nothing kept between launches (no cache folder); the disk and the appliance bound in read only
+  const APPL = r('usr/local/lib/selfhost-box/claude-vm/appliance');
+  for (const l of units) {
+    for (const p of ['-p PrivateNetwork=yes', '-p ProtectSystem=strict', '-p CapabilityBoundingSet= ', '-p NoNewPrivileges=yes', '-p DevicePolicy=closed',
+      '-p DeviceAllow=/dev/kvm rw ', '-p ReadOnlyPaths=/dev ', '-p KillSignal=SIGKILL ', // adversarial 3 findings A and B
+      '-p TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M ', '-p InaccessiblePaths=-/root -/home ', '-p ProtectHome=yes', '-p ProtectKernelTunables=yes',
+      '-p ProtectKernelModules=yes', '-p RestrictAddressFamilies=AF_UNIX', '-p SystemCallFilter=@system-service', '-p MemoryMax=',
+      `-p BindReadOnlyPaths=/var/lib/libvirt/images/claude-vm/disk.qcow2 ${APPL} `, `--setenv=LIBGUESTFS_PATH=${APPL} `,
+      '--setenv=LIBGUESTFS_TMPDIR=/tmp ', '--setenv=LIBGUESTFS_CACHEDIR=/tmp ', '--setenv=LIBGUESTFS_BACKEND=direct', '--wait --pipe'])
+      assert.ok(l.includes(p), `${p}: ${l}`);
+    assert.doesNotMatch(l, / -c qemu| -d claude-vm|DynamicUser|CacheDirectory|PrivateTmp|ReadWritePaths|\/var\/cache/);
+  }
+  // the size launches write nothing; each item only its own staging folder
+  assert.deepEqual(units.map((l) => (l.match(/BindPaths=(\S+)/) || [, ''])[1].replace(/.*\//, '')),
+    ['', '', 'vm-transcripts.tar.gz.part', 'vm-history.jsonl.gz.part', 'vm-audit.tar.gz.part', 'vm-journal.part', 'vm-syslog.part']);
+  assert.doesNotMatch(L.join('\n') + read(join(VM, 'claude-vm-guard.py')), /qemu-nbd|guestmount|\bmount -o/);
+  assert.ok(L.findLastIndex((l) => l.startsWith('guestfish')) < L.indexOf('systemctl stop claude-vm-guard.service'));
+  const [F] = folders();
+  assert.match(F, /^\d{8}T\d{6}Z-reset$/);
+  const d = join(r(INC_P), F);
+  assert.deepEqual(fs.readdirSync(d).sort(), ['trip.json', 'vm-audit.tar.gz', 'vm-copy.json', 'vm-history.jsonl.gz', 'vm-journal', 'vm-syslog', 'vm-transcripts.tar.gz']);
+  assert.deepEqual(fs.readdirSync(join(d, 'vm-journal')), ['000-mid_system.journal.gz', '001-mid_user-1001.journal.gz'], 'newest first; a name with a space is never used');
+  assert.deepEqual(fs.readdirSync(join(d, 'vm-syslog')).sort(), ['000-syslog.gz', '001-syslog.2.gz']);
+  assert.equal(gunzipSync(fs.readFileSync(join(d, 'vm-history.jsonl.gz'))).toString(), 'content of /home/claude/.claude/history.jsonl\n');
+  const c = vmCopy(F);
+  assert.ok(c.done && c.errors.length === 0, JSON.stringify(c));
+  assert.deepEqual(Object.values(c.items).map((i) => i.status), ['copied', 'copied', 'copied', 'copied', 'copied']);
+  assert.deepEqual(JSON.parse(read(join(d, 'trip.json'))).from, 'the trip file');
+  assert.deepEqual(recLines().pop(), { time: now(), reset: 'plain', copy: F });
+  assert.match(journal(), new RegExp(`reset plain: the VM logs copy: ${F}`));
+  assert.match(guard(['status']).out, /incidents: 1 folders, \d+ MiB \(.*incidents\)/);
+  // a reset with no trip: no copy, said in the record
+  fs.rmSync(f('gf'));
+  guard(['reset']);
+  assert.ok(!fs.existsSync(f('gf')));
+  assert.deepEqual(recLines().pop(), { time: now(), reset: 'plain', copy: 'none' });
+});
+
+test('W114 gap 2: the copy keeps under its cap (the journal left out, named); a running VM is refused unless --no-copy; plan-fix 3: a hanging item is cut at its launch limit, the others still copy', () => {
+  w(r(TR_P), '{"time": 2, "why": "x", "rebuild": false}\n');
+  w(f('vmstate'), 'running\n');
+  let a = guard(['reset']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /claude-vm is running: stop it first .*or add --no-copy\. Nothing changed/);
+  assert.ok(fs.existsSync(r(TR_P)) && !fs.existsSync(f('gf')));
+  a = guard(['reset', '--no-copy']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(vmCopy(folders()[0]).skipped, 'no-copy');
+  assert.equal(recLines().pop().copy, 'no-copy');
+  // 1 MB: the 2 MB journal and syslog files are left out, the rest copied; not an error
+  fresh();
+  w(r(TR_P), '{"time": 3, "why": "x", "rebuild": false}\n');
+  w(f('vmstate'), 'shut off\n');
+  a = guard(['reset'], { env: { GUARD_COPY_MAX_MB: '1' } });
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /left out: journal: \/var\/log\/journal\/mid\/system\.journal \(2000000 bytes\)/);
+  let c = vmCopy(folders()[0]);
+  assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, c.left_out.length], ['left out (over the budget)', 'left out (over the budget)', 'copied', 4]);
+  // the first item hangs: killed at GUARD_LAUNCH_MAX_S, the others copied; no answer: nothing changed, the trip kept
+  fresh();
+  w(r(TR_P), '{"time": 4, "why": "x", "rebuild": false}\n');
+  w(f('vmstate'), 'shut off\n');
+  w(f('gf-hang'));
+  const t0 = Date.now();
+  a = guard(['reset'], { env: { GUARD_LAUNCH_MAX_S: '1' } });
+  assert.ok(Date.now() - t0 < 20000);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /VM transcripts: failed: over 1 s[^]*VM history: copied[^]*VM syslog: copied[^]*go on without the VM's logs\? \[y\/N\][^]*nothing changed; sudo claude-vm-guard reset --no-copy goes on without them/);
+  assert.ok(fs.existsSync(r(TR_P)));
+  assert.ok(!log().includes('systemctl stop claude-vm-guard.service'));
+  // run again, answered y: the same folder, what came kept, the reset goes on
+  a = guard(['reset'], { input: 'y\n', env: { GUARD_LAUNCH_MAX_S: '1' } });
+  assert.equal(a.code, 0, a.out);
+  assert.equal(folders().length, 1);
+  c = vmCopy(folders()[0]);
+  assert.deepEqual([c.items.history.status, c.items.transcripts.status.slice(0, 7), c.done], ['kept from an earlier copy', 'failed:', undefined]);
+  assert.equal(recLines().pop().copy, 'failed');
+  assert.ok(!fs.existsSync(r(TR_P)));
+});
+
+test('W114 triage 1 items 3, 5, 6, 7: a failed item is never kept; no room fails, a rerun copies; oversized output is cut and dropped', () => {
+  const trip = (n) => { fresh(); w(r(TR_P), `{"time": ${n}, "why": "x", "rebuild": false}\n`); w(f('vmstate'), 'shut off\n'); };
+  // item 3: the journal's launch fails after a partial write: nothing of it stays; the rerun copies it, never "kept"
+  trip(5);
+  w(f('gf-journal-fail'));
+  let a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  const d = () => join(r(INC_P), folders()[0]);
+  assert.match(vmCopy(folders()[0]).items.journal.status, /^failed: code 1/);
+  assert.deepEqual(fs.readdirSync(d()).filter((x) => x.startsWith('vm-journal')), [], 'no partial journal');
+  fs.rmSync(f('gf-journal-fail'));
+  fs.mkdirSync(join(d(), 'vm-journal')); // as a run killed before its vm-copy.json said so would leave it
+  a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  let c = vmCopy(folders()[0]);
+  assert.deepEqual([c.items.journal.status, c.items.history.status, !!c.done], ['copied', 'kept from an earlier copy', true]);
+  assert.equal(fs.readdirSync(join(d(), 'vm-journal')).length, 2);
+  assert.ok(fs.readdirSync(d()).some((x) => /^vm-journal\.unconfirmed-\d+$/.test(x)), 'the unconfirmed one kept aside');
+  assert.match(c.earlier_errors.join('\n'), /journal: failed: code 1/);
+  // item 5: no room on the box (the free floor): every item left out, an error, done unset; the rerun copies
+  trip(6);
+  a = guard(['reset'], { env: { GUARD_INCIDENT_FLOOR: String(2 ** 60) } });
+  assert.equal(a.code, 1, a.out);
+  c = vmCopy(folders()[0]);
+  assert.deepEqual([c.items.transcripts.status, c.items.journal.status, c.done], ['left out (no room on the box)', 'left out (no room on the box)', undefined]);
+  assert.ok(!fs.readdirSync(d()).some((x) => x.startsWith('vm-') && x !== 'vm-copy.json'));
+  a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(vmCopy(folders()[0]).done);
+  // item 6: 2 MiB of names from a hostile disk: launch 1 is cut at its budget, an error
+  trip(7);
+  w(f('many-names'));
+  a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(vmCopy(folders()[0]).errors.join('\n'), /launch 1 \(sizes\) failed: over its budget/);
+  assert.ok(!fs.existsSync(join(d(), '.gf-out')));
+  // item 7: the history says 100 bytes but sends 3 MB: cut at the 1 MB cap, nothing of it left, an error
+  trip(8);
+  w(f('history-big'));
+  a = guard(['reset'], { env: { GUARD_COPY_MAX_MB: '1' } });
+  assert.equal(a.code, 1, a.out);
+  c = vmCopy(folders()[0]);
+  assert.equal(c.items.history.status, 'failed: over its budget');
+  assert.ok(!fs.readdirSync(d()).some((x) => x.startsWith('vm-history')), fs.readdirSync(d()).join(' '));
+});
+
+test('W114 triage 2 items 3, 4: a staging folder holding more names than expected is cut and dropped; a failed size launch is an error, a rerun copies', () => {
+  const trip = (n) => { fresh(); w(r(TR_P), `{"time": ${n}, "why": "x", "rebuild": false}\n`); w(f('vmstate'), 'shut off\n'); };
+  const d = () => join(r(INC_P), folders()[0]);
+  // item 3: 5000 empty files (no bytes) in the transcripts' staging folder: over its budget, nothing of it kept
+  trip(9);
+  w(f('gf-many-files'));
+  let a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  let c = vmCopy(folders()[0]);
+  assert.equal(c.items.transcripts.status, 'failed: over its budget');
+  assert.equal(c.items.history.status, 'copied');
+  assert.ok(!fs.readdirSync(d()).some((x) => x.startsWith('vm-transcripts')), fs.readdirSync(d()).join(' '));
+  // item 4: launch 2 (the journal's and syslog's sizes) fails: an error naming it, never "left out", done unset
+  trip(10);
+  w(f('gf-lstat-fail'));
+  a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  c = vmCopy(folders()[0]);
+  assert.match(c.errors.join('\n'), /^launch 2 \(journal sizes\) failed: code 1: [^]*lstatns: broken/m);
+  assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, c.done], ['failed: size unknown', 'failed: size unknown', 'copied', undefined]);
+  assert.match(a.out, /launch 2 \(journal sizes\) failed/);
+  assert.ok(fs.existsSync(r(TR_P)), 'no answer: the trip kept');
+  fs.rmSync(f('gf-lstat-fail'));
+  a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  c = vmCopy(folders()[0]);
+  assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, !!c.done], ['copied', 'copied', 'kept from an earlier copy', true]);
+  // the appliance missing: launch 1 fails with what to do
+  trip(11);
+  fs.rmSync(r('usr/local/lib/selfhost-box/claude-vm/appliance/root'));
+  a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the libguestfs appliance is missing .*sudo claude-vm-install builds it/);
+  assert.ok(!fs.existsSync(f('gf')));
+});
+
+test('W114 triage 2 item 6: claude-vm-guard.sh run exports HOST_IP, the bridge\'s address from the conf', () => {
+  const S = join(T, 'sh');
+  for (const x of ['claude-vm', 'box']) fs.mkdirSync(join(S, x), { recursive: true });
+  for (const x of ['claude-vm/claude-vm-guard.sh', 'claude-vm/claude-vm-common.sh', 'box/box-common.sh']) fs.copyFileSync(join(OPS, x), join(S, x));
+  w(join(S, 'claude-vm/claude-vm-guard.py'), "import os, sys\nprint('argv', sys.argv[1:], 'HOST_IP=' + os.environ.get('HOST_IP', '(unset)'), 'VM_IP=' + os.environ.get('VM_IP', '(unset)'))\n");
+  const p = spawnSync(join(ALLOW, 'bash'), [join(S, 'claude-vm/claude-vm-guard.sh'), 'run'], { encoding: 'utf8', env: ENV(), timeout: 30000 });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.equal(p.stdout.trim(), "argv ['run'] HOST_IP=192.168.123.1 VM_IP=192.168.123.10");
+});
+
+test('W114: claude-vm-check alerts conntrack counts off (each minute, once a day) and a box journal too full to keep 30 days (hourly)', () => {
+  w(r('proc/sys/net/netfilter/nf_conntrack_acct'), '0\n');
+  check();
+  assert.match(sent(), /conntrack's byte counts are off \(nf_conntrack_acct is 0\)/);
+  fresh();
+  exe(join(BIN, 'journalctl'), `case "$*" in *--disk-usage*) echo "Archived and active journals take up \${JU:-7.6G} in the file system." ;; *) echo "$((\${JOLD:-$(cat "$FAKE/clock")} )).5 box kernel: first" ;; esac`);
+  const jenv = (JU, days) => ({ JU, JOLD: String(now() - days * DAY) });
+  check(jenv('7.6G', 31));
+  assert.equal(sent(), '', '30 days kept: quiet');
+  tick(3600);
+  check(jenv('6.0G', 10));
+  assert.equal(sent(), '', 'not full: quiet');
+  tick(3600);
+  check(jenv('7.6G', 10));
+  assert.match(sent(), /the box journal is full \(7782 MB of 8 GB\) and keeps only 10 days \(under 30\)/);
+  const n = sent().length;
+  tick(3600);
+  check(jenv('7.6G', 10));
+  assert.equal(sent().length, n, 'once a day');
 });
