@@ -18,11 +18,11 @@ Usage:
   proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
       --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
-  proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...]
+  proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, hashlib, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
+import argparse, base64, hashlib, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -181,9 +181,20 @@ class State:
 
     def record_json(s, body):
         names = []
+        def inner(v):    # A96 run 1: a credential packed as base64 JSON (work/poll "secret"); its leaves are issued too
+            if len(v) > BODY_CAP: return None
+            try: o = json.loads(base64.urlsafe_b64decode(v.replace('+', '-').replace('/', '_') + '=' * (-len(v) % 4)))
+            except (ValueError, RecursionError): return None
+            return o if isinstance(o, (dict, list)) else None
+        def leaves(o):
+            for v in (o.values() if isinstance(o, dict) else o if isinstance(o, list) else ()):
+                if isinstance(v, str): s.record(v)
+                else: leaves(v)
         def walk(o):
             for k, v in (o.items() if isinstance(o, dict) else enumerate(o) if isinstance(o, list) else ()):
-                if isinstance(v, str) and isinstance(k, str) and CRED_KEY.search(k): names.append(k); s.record(v)
+                if isinstance(v, str) and isinstance(k, str) and CRED_KEY.search(k):
+                    names.append(k); s.record(v)
+                    if (d := inner(v)) is not None: leaves(d)
                 else: walk(v)
         try: walk(json.loads(body))
         except (ValueError, RecursionError): pass
@@ -595,14 +606,16 @@ def scan(a):
     skant = re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}')
     out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0, 'extras': 0}
 
+    skip = tuple(os.path.join(os.path.abspath(d), '') for d in a.sk_ant_skip or [])
+
     def scan_file(path, label):
-        found, tail = set(), b''
+        found, tail, sk = set(), b'', not os.path.abspath(path).startswith(skip)
         try:
             with open(path, 'rb') as f:
                 while True:
                     chunk = f.read(1 << 20); data = tail + chunk; tot['bytes'] += len(chunk)
                     found |= {k for p, k in pats if p in data}
-                    if any(m.group() not in fakes and (m.end() < len(data) or not chunk) for m in skant.finditer(data)): found.add('unknown-sk-ant')
+                    if sk and any(m.group() not in fakes and (m.end() < len(data) or not chunk) for m in skant.finditer(data)): found.add('unknown-sk-ant')
                     if not chunk: break
                     tail = data[-512:]
         except FileNotFoundError: return
@@ -654,6 +667,7 @@ def main():
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)
     for o in ('--root', '--extra', '--secret-file'): p.add_argument(o, action='append')
+    p.add_argument('--sk-ant-skip', action='append')    # A96 run 1: Claude Code's own program holds an sk-ant-shaped text; real values are still looked for there
     p.add_argument('--pid', type=int, action='append'); p.add_argument('--procs', action='store_true')
     a = ap.parse_args()
     if a.cmd == 'ca': make_ca(a.ca_dir)

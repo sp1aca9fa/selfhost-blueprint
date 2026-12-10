@@ -403,6 +403,32 @@ test('R10 WebSocket: the stub sees the real token in the upgrade, frames echo un
 
 test('R11 upstream-issued: a session credential from a reply passes unchanged, also after a restart; one never issued is 403', () => r11());
 
+test('R31 A96 run 1: a session credential packed as base64 JSON under "secret" passes unchanged; one never issued is still 403', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, API, { path: '/v1/sessions/new-packed', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 200);
+    const v = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString()).session_ingress_token;
+    assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
+    const poll = async (tok) => http(w, API, { path: '/v1/sessions/poll', headers: bearer(tok) });
+    assert.equal((await poll(v)).status, 200);
+    assert.equal(lastSeen(w).headers.authorization, `Bearer ${v}`, 'passed unchanged');
+    assert.equal((await poll(rnd('sess-'))).status, 403, 'a value never issued is foreign');
+  });
+});
+
+test('R32 A96 run 1: --sk-ant-skip drops only the sk-ant-shape check there; a real value in the same folder is still a HIT', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const root = join(w.d, 'skroot'), ver = join(root, 'versions');
+    fs.mkdirSync(ver, { recursive: true });
+    fs.writeFileSync(join(ver, 'prog'), `literal sk-ant-${'x'.repeat(30)} in the program`);
+    const scan = (...a) => py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root, ...a], PROXY);
+    assert.match(scan().stdout, /HIT .*prog unknown-sk-ant\n/, 'without the skip: a HIT');
+    assert.match(scan('--sk-ant-skip', ver).stdout, /^scan: OK files=1 /);
+    fs.writeFileSync(join(ver, 'leak'), `x${w.real.access}y`);
+    assert.match(scan('--sk-ant-skip', ver).stdout, /HIT .*leak first16,last16,whole\n/);
+  });
+});
+
 test('R12 an unreadable 2xx refresh reply (not JSON, brotli) gives 502 REAL REFRESH UNREADABLE and no real value; the next refresh is a local 400, never resent', async () => {
   for (const mode of ['nonjson', 'brotli']) {
     await inWorld(PROXY, ['--replay-s', '0'], async (w) => {

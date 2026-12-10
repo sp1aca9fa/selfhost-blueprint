@@ -205,7 +205,7 @@ run() {
   { nft list chain $TBL out 2>/dev/null | grep -o 'packets [0-9]*' || echo "packets unknown"
     journalctl -k -o cat --since "@$T0" 2>/dev/null | grep 'spkit-reject' | sed -nE 's/.*DST=([^ ]+).*DPT=([0-9]+).*/\1:\2/p' | sort | uniq -c || true; } >"$W/nft.txt"
   say "leak scan: files of $FU on ${MOUNTS[*]}, its processes, the kit's files (a few minutes)"
-  local args=(scan --state-dir "$REAL" --uid "$FUID" --secret-file "$CA/ca.key" --secret-file "$CA/leaf.key" --root "$FH")
+  local args=(scan --state-dir "$REAL" --uid "$FUID" --secret-file "$CA/ca.key" --secret-file "$CA/leaf.key" --root "$FH" --sk-ant-skip "$FH/.local/share/claude/versions")
   : >"$W/scan.txt"
   # Stopped, sp-fake's processes cannot swap a file between the scan's check and its read (adversarial r2 fix 5);
   # their /proc entries stay readable for --procs, and cleanup kills them.

@@ -6,6 +6,7 @@
 //                             a body with `echo_tool_input` gets it back as a tool_use input (model output a
 //                             client can steer, for the inference-path rule)
 //   GET  /v1/sessions/new     issues a session credential in a JSON reply (Remote Control's kind, D22)
+//   GET  /v1/sessions/new-packed  the same, packed as base64 JSON under "secret" (Remote Control's work/poll, A96)
 //   GET  /v1/sessions/poll    needs that session credential as Authorization
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
 //                             st.mode 'reject' | 'nonjson' | 'brotli' | 'empty' | 'gateway' (both after a rotation) changes the reply; st.delay holds it back
@@ -81,6 +82,12 @@ export async function startStub({ caDir, real }) {
         const v = rand('sess-');
         st.sessions.add(v);
         return send(res, 200, { session: { id: 'cse_1', session_token: v } });
+      }
+      if (path === '/v1/sessions/new-packed') { // A96 run 1: Remote Control's work/poll reply packs the credential as base64 JSON
+        if (!realOk(req)) return send(res, 401, { error: 'auth' });
+        const v = rand('sess-');
+        st.sessions.add(v);
+        return send(res, 200, { data: { id: 'cse_2', secret: Buffer.from(JSON.stringify({ version: 1, session_ingress_token: v })).toString('base64url') } });
       }
       if (path === '/v1/sessions/poll') return send(res, st.sessions.has(bearer(req)) ? 200 : 401, { ok: st.sessions.has(bearer(req)) });
       return send(res, 404, { error: 'not found' });
