@@ -79,8 +79,8 @@ What the guest setup does in the VM (it runs again on every install):
 - One read-only deploy key per private repo, reaching GitHub's ssh on port 443 (`ssh.github.com`,
   since the host wall opens only 80 and 443); the install prints each key with its GitHub page.
 - The guest wall, the audit rules and the guard's stream (section 5), the hardening of section 4.
-- snapd and fwupd: their units are masked from the first boot (cloud-init's `bootcmd`) and in every
-  setup run, since both call hosts outside `ALLOW_DOMAINS` and the fence's refusals would alert at
+- snapd, fwupd, Ubuntu Pro and motd-news (W113; Pro's apt hooks are cleared in `52claude-guard`):
+  their units are masked from the first boot (cloud-init's `bootcmd`) and in every setup run, since each calls hosts outside `ALLOW_DOMAINS` and the fence's refusals would alert at
   every boot; snapd is purged while the audit rules are not yet loaded. snapd back later (a package
   pulling it in) is not purged then (its purge scripts would trip the guard): setup and verify fail and
   name a new VM as the fix (`sudo virsh destroy <VM_NAME>`, then `sudo claude-vm-guard reset
@@ -194,8 +194,9 @@ restarts must keep).
 install):
 
 - the walls three ways (both, host only, guest only), after a libvirtd restart, and their repair by
-  `claude-vm-check` (90 s; its alert is its own, "wall reloaded" in drill, so a real reload the same
-  day still alerts);
+  `claude-vm-check` (90 s; in drill a healthchecks log line only, so the check stays up and a real
+  reload the same day still alerts; W113: every weak alert under the maintenance mark of install or
+  verify is a log line too, and the wall check's own lookup of the box's tailnet name no alert);
 - attacks inside the VM: a real Claude Code session started as the units start it, holding one
   command, in whose sandbox root runs the probes by script (the model is not asked to attack):
   denied writes and reads (also through a link), the sign-in, token and deploy keys, refs moved, the

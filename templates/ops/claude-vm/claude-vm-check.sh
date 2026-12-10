@@ -81,12 +81,16 @@ if [ "$ST" != "shut off" ] && [ "$ST" != crashed ] && ! out="$(timeout 60 claude
     echo "$NAME: the host wall differs while verify tests the guest wall alone: left to verify"
   elif o2="$(timeout 60 claude-vm-wall load 2>&1)" && timeout 60 claude-vm-wall verify >/dev/null 2>&1; then
     put "$CHECKRELOADED" "$(date +%s)"
-    # During verify's drill (its mark under 120 s old) the reload is expected: its own key, so the day's
-    # alert for a real reload is not used up (fix 1b item 15). A mark from the future counts as no drill.
-    k=wall-reloaded
+    # During verify's drill (its mark under 120 s old) the reload is expected: a log line only (W113: no check
+    # down, no day's alert used up; fix 1b item 15). A mark from the future counts as no drill.
+    t="the host wall was not as loaded ($(last_line "$out" | sed 's/^claude-vm-wall: FAIL: //')): reloaded"
     d="$(stat -c %Y "$CHECKDRILL" 2>/dev/null)" || d=""
-    if num "$d" && [ "$NOW" -ge "$d" ] && [ $((NOW - d)) -le 120 ]; then k=wall-reloaded-drill; fi
-    alert_once "$k" "the host wall was not as loaded ($(last_line "$out" | sed 's/^claude-vm-wall: FAIL: //')): reloaded"
+    if num "$d" && [ "$NOW" -ge "$d" ] && [ $((NOW - d)) -le 120 ]; then
+      echo "$NAME: verify's drill: $t"
+      [ "$DRY" = 1 ] || hc_log "$NAME: verify's drill: $t" || true
+    else
+      alert_once wall-reloaded "$t"
+    fi
   else
     timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1 || true
     alert_once wall-down "the host wall did not load again ($(last_line "${o2:-$out}")): $VM_NAME stopped (virsh destroy)"

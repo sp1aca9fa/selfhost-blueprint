@@ -30,7 +30,7 @@ ssh_keys:
     @HOSTKEY_PRIV@
   ed25519_public: @HOSTKEY_PUB@
 # W109: snapd and fwupd call hosts outside ALLOW_DOMAINS (the snap store, fwupd's CDN): the fence refuses and
-# the box alerts, at every boot. bootcmd runs at every boot before them (cloud-init's init stage, before
+# the box alerts, at every boot. W113: Ubuntu Pro's and motd-news's units likewise (contracts.canonical.com). bootcmd runs at every boot before them (cloud-init's init stage, before
 # sysinit.target): each unit masked by a link made here, never `systemctl mask` (pid 1 would write it under
 # /etc/systemd/system, a guard trip once the rules load), and only where missing, so a later boot writes
 # nothing. No stop: nothing listed runs yet, and a queued start of a masked unit fails. guest-setup.sh and
@@ -38,7 +38,7 @@ ssh_keys:
 bootcmd:
   - |
     m=0
-    for u in snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service; do
+    for u in snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service apt-news.service esm-cache.service ua-timer.timer ua-timer.service motd-news.timer motd-news.service ubuntu-advantage.service; do
       [ "$(readlink /etc/systemd/system/$u)" = /dev/null ] || { ln -sfn /dev/null /etc/systemd/system/$u || exit 1; m=1; }
     done
     [ $m = 0 ] || systemctl daemon-reload || exit 1

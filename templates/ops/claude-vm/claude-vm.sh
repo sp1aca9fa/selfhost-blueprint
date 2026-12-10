@@ -77,9 +77,14 @@ wall_args() {
   for v in "lan:$lan" "gateway:$gw" "wan:$wan" "tailnet:$ts"; do valid_ip4 "${v#*:}" || fail "the host's ${v%%:*} address is unknown ('${v#*:}'): no wall-check"; done
   [[ "$tn" =~ ^[A-Za-z0-9.-]+$ ]] || fail "the box's tailnet name is unknown (tailscale status)"
   [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5})*$ ]] || fail "the apps' ports are unknown (tailscale serve status)"
-  WARGS="$HOST_IP $lan $gw $wan $ts $tn $ports"
+  WARGS="$HOST_IP $lan $gw $wan $ts $tn $ports" WTN="$tn"
 }
-wall_check() { vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"; }
+# W113: the probe looks up the box's tailnet name on purpose (refused); the guard's mark names it, so that lookup
+# is no alert for 10 min (claude-vm-guard.py PROBE). Not root (no mark): the lookup alerts as any other.
+wall_check() {
+  { printf '%s\n' "$WTN" >"$RUN/claude-vm-guard.probe.new" && mv -f "$RUN/claude-vm-guard.probe.new" "$RUN/claude-vm-guard.probe"; } 2>/dev/null || true
+  vm "sudo -u claude /usr/local/sbin/vm-wall-check $WARGS ${1:-}"
+}
 
 # The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
 units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }

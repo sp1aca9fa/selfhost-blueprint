@@ -383,7 +383,8 @@ if [ -z "$sl" ]; then check "work slices capped" 0; else fail_install "work slic
 # each unit masked (the link guest-setup makes, and pid 1's own view of it) and not running (activating is
 # running). snapd back in a VM whose audit rules are loaded, locked or unreadable (audit_guarded, as guest-setup
 # judges it) needs a new VM: guest-setup refuses its purge there, so the stamp is kept and the install not named.
-NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
+# W113: Ubuntu Pro's and motd-news's units are masked the same way (contracts.canonical.com).
+NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service apt-news.service esm-cache.service ua-timer.timer ua-timer.service motd-news.timer motd-news.service ubuntu-advantage.service)
 sf="" newvm=""
 if command -v snap >/dev/null; then
   if audit_guarded; then newvm=1; sf+=" snap installed and the audit rules are loaded, locked or unreadable: make a new VM (docs/home-server.md section 10);"

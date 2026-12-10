@@ -366,7 +366,7 @@ test('guest-setup: snapd purged where it is installed (its own updates read as t
 
 // W109: snapd's and fwupd's units masked by links guest-setup makes itself (pid 1's would trip the guard), only
 // where missing, then one reload; fwupd is not purged (its dpkg scripts write in the watched unit folder).
-const NOSNAP = ['snapd.socket', 'snapd.service', 'snapd.seeded.service', 'snapd.snap-repair.timer', 'fwupd.service', 'fwupd-refresh.timer', 'fwupd-refresh.service'];
+const NOSNAP = ['snapd.socket', 'snapd.service', 'snapd.seeded.service', 'snapd.snap-repair.timer', 'fwupd.service', 'fwupd-refresh.timer', 'fwupd-refresh.service', 'apt-news.service', 'esm-cache.service', 'ua-timer.timer', 'ua-timer.service', 'motd-news.timer', 'motd-news.service', 'ubuntu-advantage.service'];
 const listIn = (text, re) => { const m = text.match(re); assert.ok(m, String(re)); return m[1].trim().split(/\s+/); };
 test('guest-setup: snapd and fwupd units masked by its own links, reloaded by pid 1\'s view on every run; a failed reload stops it and the next run makes it (W109)', () => {
   assert.deepEqual(listIn(read(join(GUEST, 'guest-setup.sh')), /^NOSNAP=\(([^)]*)\)$/m), NOSNAP);
@@ -401,7 +401,7 @@ test('guest-setup: snapd and fwupd units masked by its own links, reloaded by pi
   w(f('reload-fail'));
   a = setup();
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /FAIL: systemd did not reload: the masks of snapd and fwupd are not in force/);
+  assert.match(a.out, /FAIL: systemd did not reload: the masks of snapd, fwupd and Ubuntu Pro are not in force/);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   // the next run: every link already there, but pid 1 still has fwupd.service unmasked: reloaded once, all 7 masked
   fs.rmSync(f('reload-fail'));

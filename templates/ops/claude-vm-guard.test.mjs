@@ -122,6 +122,21 @@ test('A84 run 25: a g52 event the audit socket dropped goes out from auditd\'s l
   assert.deepEqual([beats[0].missed, beats.at(-1).missed, beats.at(-1).log], [0, 4, 'ok']);
 });
 
+test('W113 stream: a module event names the module, from the running modprobe\'s arguments or the KERN_MODULE record', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'], 70: [2, '/usr/bin/kmod', 0, '/init.scope'] });
+  w(join(T, 'proc/70/cmdline'), '/sbin/modprobe\0-q\0--\0net-pf-38\0');
+  const input = [
+    'type=SYSCALL msg=audit(1765000000.1:51): syscall=313 success=no pid=70 ppid=2 auid=4294967295 uid=0 comm="modprobe" exe="/usr/bin/kmod" key="g52-mod"',
+    'type=EOE msg=audit(1765000000.1:51): ',
+    'type=SYSCALL msg=audit(1765000000.2:52): syscall=313 success=yes pid=71 ppid=2 auid=4294967295 uid=0 comm="modprobe" exe="/usr/bin/kmod" key="g52-mod"',
+    'type=KERN_MODULE msg=audit(1765000000.2:52): name="af_alg"',
+    'type=EOE msg=audit(1765000000.2:52): ',
+    '',
+  ].join('\n');
+  const evs = stream(input).lines.filter((l) => l.t === 'event');
+  assert.deepEqual(evs.map((e) => e.module), ['net-pf-38', 'af_alg']);
+});
+
 test('G52 stream: the top process carries its unit\'s MainPID (asked once for the main and an orphan within the second); a process gone is followed by the parent the record names', () => {
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
@@ -488,13 +503,14 @@ test('G52 guard: audit records the kernel lost within one boot trip, as a fault;
   ]) {
     a = judge(evs);
     assert.deepEqual(tr(a), [], what);
-    assert.deepEqual(al(a), ['klost'], what);
+    // W113: under maintenance a log line, not an alert
+    assert.deepEqual(what === 'under maintenance' ? a.filter((x) => x[0] === 'log').map((x) => x[1]) : al(a), ['klost'], what);
   }
   assert.deepEqual(tr(judge([beat(1, 1), beat(3, 2, { klost: 'error' }), beat(5, 3, { klost: 0 })])), [], 'an unread count is no rise');
   a = judge([beat(1, 1), beat(3, 2, { dropped: 0 }), beat(5, 3, { dropped: 4 })]);
   assert.deepEqual(tr(a), [["event lines the VM's stream dropped: 4 (its queue was full while the box read none; an event may be missing)", false]]);
   a = judge([beat(1, 1), beat(3, 2, { dropped: 4, maint: true })]);
-  assert.deepEqual([tr(a), al(a)], [[], ['dropped']], 'under maintenance (install, verify) an alert');
+  assert.deepEqual([tr(a), al(a), a.filter((x) => x[0] === 'log').map((x) => x[1])], [[], [], ['dropped']], 'under maintenance (install, verify) a log line (W113)');
   a = judge([beat(1, 1), beat(3, 2, { lost: 6 })]);
   assert.deepEqual([tr(a), al(a)], [[], ['lost']], 'beats the stream could not send: an alert');
 });
@@ -715,6 +731,23 @@ test('G52 guard: fence drops (packets) alert past 21 in 10 min and trip at 140 i
   assert.doesNotMatch(a[1][2], /x\.example|anthropic/);
 });
 
+test('W113 guard: a weak sign under the maintenance mark is a log line (no hour held); the wall check\'s own lookup of the box\'s tailnet name is no alert; a module alert names the module', () => {
+  const tick = (now, drops, o = {}) => ({ t: 'tick', now, state: 'running', started: 0, drops, armed: false, ...o });
+  const m = (x) => ({ ...x, maint: true });
+  // beats under maintenance: verify's flood (event lines dropped) is a log line; a real one right after still alerts
+  const b = judge([m(beat(1, 1, { dropped: 0 })), m(beat(2, 2, { dropped: 5 })), beat(3, 3, { dropped: 0 }), beat(4, 4, { dropped: 0, missed: 0 }), beat(5, 5, { missed: 2 })]);
+  assert.deepEqual(b.filter((a) => a[0] !== 'arm').map((a) => a.slice(0, 2)), [['log', 'dropped'], ['alert', 'missed']]);
+  const up = [{ pid: 50, ppid: 40, exe: '/usr/bin/kmod', uid: 0, unit: 'x.service' }, SYSD];
+  assert.deepEqual(judge([beat(1, 1), m(ev(2, 2, ['g52-mod'], up)), ev(3, 3, ['g52-mod'], up)]).map((a) => a.slice(0, 2)), [['arm'], ['log', 'mod'], ['alert', 'mod']], 'the log line holds no hour');
+  const dns = (now, name, probe) => ({ t: 'dns', now, name, from: VMIP, ...(probe ? { probe } : {}) });
+  assert.deepEqual(judge([dns(0, 'Box.tail1.ts.net.', 'box.tail1.ts.net'), tick(10, 0)]), [], 'the probe mark names it');
+  assert.equal(judge([dns(0, 'other.tail1.ts.net', 'box.tail1.ts.net'), tick(10, 0)]).length, 1, 'another name still alerts');
+  assert.equal(judge([dns(0, 'box.tail1.ts.net'), tick(10, 0)]).length, 1, 'no mark: alerts');
+  const kt = [{ pid: 60, ppid: 2, exe: '/usr/bin/kmod', uid: 0, unit: 'init.scope' }, { pid: 2, ppid: 0, exe: null, uid: 0, unit: 'init.scope' }];
+  const [mod] = judge([beat(1, 1), ev(2, 2, ['g52-mod'], kt, { module: 'nf_tables', success: 'no' })]).filter((a) => a[1] === 'mod');
+  assert.match(mod[2], /^a kernel module \(nf_tables\) loaded or removed \(refused\) in the VM by \/usr\/bin\/kmod/);
+});
+
 test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sign out; a drill only records; verify\'s test trip stops the VM with a log line; GUARD_ACT=alert keeps it running', () => {
   const T = fs.mkdtempSync(join(tmpdir(), 'g52-act-'));
   const bin = join(T, 'bin');
@@ -767,6 +800,10 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   assert.match(o.log, /^virsh .*destroy claude-vm$/m);
   assert.match(o.log, /^alert\|\+\|Claude VM guard test \(claude-vm verify\): the sign-in read .*Nothing to do\.$/m);
   assert.doesNotMatch(o.log, /sign out/);
+  // W113: a weak sign under the maintenance mark: a log line ('+'), never the check's /fail
+  o = run([beat(1, 1), { ...ev(10, 2, ['g52-mod'], [{ pid: 9, ppid: 1, exe: '/usr/bin/kmod', uid: 0, unit: 'x.service' }, SYSD]), maint: true }]);
+  assert.match(o.log, /^alert\|\+\|during install or verify \(maintenance mark\): a kernel module loaded or removed/m);
+  assert.doesNotMatch(o.log, /^alert\|guard-|^alert\|mod/m);
   o = run([beat(1, 1), bad], { GUARD_ACT: 'alert' });
   assert.equal(o.tripped, '');
   assert.doesNotMatch(o.log, /destroy/);

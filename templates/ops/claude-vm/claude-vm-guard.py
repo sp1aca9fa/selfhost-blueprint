@@ -19,6 +19,8 @@ TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.a
 EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall, rules and folders every VM restart must keep (kept across guard restarts)
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
+# W113: claude-vm wall-check's mark, holding the box's tailnet name its probe looks up on purpose (refused)
+PROBE, PROBE_MAX = f'{RUN}/claude-vm-guard.probe', 600
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
 PORT = 'org.selfhost.guard.0'
 STREAM_TYPES = ('beat', 'event', 'audit', 'audit-lost', 'bye')  # the VM's lines; tick, dns, drop, conn, reader are the box's
@@ -217,6 +219,8 @@ def judge(st, ev):
     def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held, none heeded
         if ev.get('drill') or ev.get('test'):  # A84: a real alert's hour (a drill's process past its mark) hid the next drill's
             out.append(('alert', kind, text))
+        elif maint:  # W113: install's or verify's own (a flood, a reload, a probe): a log line, no check down, no hour held
+            out.append(('log', kind, text))
         elif mono - st['sent'].get(kind, -1e12) >= every:
             st['sent'][kind] = mono
             out.append(('alert', kind, text))
@@ -269,6 +273,8 @@ def judge(st, ev):
         return out
     if t == 'dns':
         n = ev.get('name', '')
+        if ev.get('probe') and n.lower().rstrip('.') == ev['probe']:
+            return out  # W113: claude-vm wall-check's own lookup of the box's tailnet name (its mark names it)
         if ev.get('from') == VM_IP and n and not allowed_name(n) and n not in st['names']:
             # at most NAMES_MAX kept until the day's alert: lookups of new names without end (no root needed)
             # must not slow the judging of the lines behind them
@@ -447,7 +453,10 @@ def judge(st, ev):
             else:
                 weak('run', f'a write to what Claude Code runs at its start tried and refused by {who}: {paths}')
         elif k == 'g52-mod':
-            weak('mod', f'a kernel module loaded or removed in the VM by {who}')
+            # W113: the module the kernel asked for (modprobe's arguments) or loaded (KERN_MODULE), when the VM read it
+            mod = f' ({ev.get("module")})' if ev.get('module') else ''
+            how = ' (refused)' if ev.get('success') == 'no' else ''
+            weak('mod', f'a kernel module{mod} loaded or removed{how} in the VM by {who}')
     return out
 
 
@@ -566,7 +575,9 @@ def act(actions, ev):
                 alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2])}. Nothing to do.')
             continue
         record({'time': now, 'act': list(a), 'mode': ACT})
-        if a[0] == 'alert':
+        if a[0] == 'log':  # W113: a weak sign under the maintenance mark: healthchecks' log only
+            alert('+', f'during install or verify (maintenance mark): {a[2]}')
+        elif a[0] == 'alert':
             alert(a[1], a[2])
         elif ACT == 'alert':  # only that word keeps the VM running; any other value stops it
             alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
@@ -601,6 +612,12 @@ class Guard:
         m, d, x = mark_age(MAINT, now), mark_age(DRILL, now), mark_age(TEST, now)
         ev['maint'], ev['drill'] = m is not None and m <= MAINT_MAX, d is not None and d <= DRILL_MAX
         ev['test'] = not ev['drill'] and x is not None and x <= DRILL_MAX
+        if ev.get('t') == 'dns' and (p := mark_age(PROBE, now)) is not None and p <= PROBE_MAX:
+            try:
+                with open(PROBE) as f:
+                    ev['probe'] = f.read(256).strip().lower().rstrip('.') or None
+            except OSError:
+                pass
         with self.lock:
             x0 = copy.deepcopy(self.st['expect'])  # judge may change it in place (a maintenance beat with an error)
             try:

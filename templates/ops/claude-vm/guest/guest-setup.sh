@@ -246,10 +246,11 @@ fi
 # as user-data's bootcmd masks them from the first boot (a VM made before it gets them here). fwupd is not
 # purged (its dpkg scripts write in the watched /etc/systemd/system: a false trip with the rules locked); masked,
 # it cannot start, D-Bus activation included. Links made here, only where missing (pid 1's would trip).
+# W113: Ubuntu Pro's units (apt-news, esm-cache, ua-timer, ubuntu-advantage) and motd-news's too (contracts.canonical.com).
 # Then pid 1's own view, on every run (W109 review): a reload that failed or never ran (a run cut short) is made
 # now, and a unit masked while it ran (a VM made before W109: fwupd-refresh.timer, fwupd.service) is stopped; a
 # stop writes nothing under /etc/systemd/system. An unreadable state counts as unmasked and running.
-NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service)
+NOSNAP=(snapd.socket snapd.service snapd.seeded.service snapd.snap-repair.timer fwupd.service fwupd-refresh.timer fwupd-refresh.service apt-news.service esm-cache.service ua-timer.timer ua-timer.service motd-news.timer motd-news.service ubuntu-advantage.service)
 for u in "${NOSNAP[@]}"; do
   [ "$(readlink "$R/etc/systemd/system/$u")" = /dev/null ] && continue
   CHANGED=1
@@ -263,7 +264,7 @@ unit_state() { # <unit>: "<LoadState> <ActiveState>" as pid 1 has them, "- -" wh
 for u in "${NOSNAP[@]}"; do
   case "$(unit_state "$u")" in masked\ *) ;; *)
     CHANGED=1
-    systemctl daemon-reload || fail "systemd did not reload: the masks of snapd and fwupd are not in force"
+    systemctl daemon-reload || fail "systemd did not reload: the masks of snapd, fwupd and Ubuntu Pro are not in force"
     break ;;
   esac
 done

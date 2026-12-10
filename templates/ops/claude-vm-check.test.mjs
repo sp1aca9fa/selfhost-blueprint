@@ -431,21 +431,23 @@ test("claude-vm-check: verify's pause leaves the wall to verify for 5 min at mos
 
 // Fix 1b item 15: verify's 90 s drill reloads the wall through this check; under its own key it does not use
 // up the day's real alert.
-test("claude-vm-check: a reload during verify's drill alerts under its own key; a real reload after it still alerts", () => {
+test("claude-vm-check: a reload during verify's drill is a log line only (W113); a real reload after it still alerts", () => {
   const D = r(`${RN}/claude-vm-check.drill`);
   w(D, `${now()}\n`);
   fileTime(D, now() - 30);
   w(f('wall-bad'));
   check();
   assert.ok(log().includes('claude-vm-wall load'));
-  assert.equal(sent().split('\n').filter(Boolean).length, 1);
+  assert.match(log().join('\n'), /^curl .*verify's drill: the host wall was not as loaded.*\/log$/m);
+  assert.doesNotMatch(log().join('\n'), /\/fail$/m, 'the check is not marked down');
+  assert.equal(sent().split('\n').filter(Boolean).length, 0);
   // the drill is over (its mark over 120 s old): a real reload the same day alerts
   fileTime(D, now() - 121);
   tick(60);
   w(f('wall-bad'));
   check();
-  assert.equal(sent().split('\n').filter(Boolean).length, 2, sent());
-  assert.match(sent().split('\n').filter(Boolean)[1], /^claude-vm-check: the host wall was not as loaded/);
+  assert.equal(sent().split('\n').filter(Boolean).length, 1, sent());
+  assert.match(sent().split('\n').filter(Boolean)[0], /^claude-vm-check: the host wall was not as loaded/);
 });
 
 // Fix 1b item 9: an interrupted verify, or anything else, can leave the VM without its own wall.

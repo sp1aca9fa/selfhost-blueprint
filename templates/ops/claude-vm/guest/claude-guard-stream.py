@@ -127,6 +127,18 @@ def main_pid(unit, pid):
     return MAIN[unit][0]
 
 
+def modname(pid):
+    """W113: the module a modprobe was asked for (the kernel's own request runs `modprobe -q -- <name>`), read
+    while it still runs; None once gone or unreadable. Only text for the alert: nothing is judged on it."""
+    try:
+        with open(f'{PROC}/{pid}/cmdline', 'rb') as f:
+            a = [x.decode('utf-8', 'replace') for x in f.read(4096).split(b'\0') if x]
+    except OSError:
+        return None
+    a = a[a.index('--') + 1:] if '--' in a else [x for x in a[1:] if not x.startswith('-')]
+    return ' '.join(a)[:120] or None
+
+
 def chain(pid, ppid=None):
     """The process and its parents up to pid 1. One gone before it was read: then its parent as the audit
     record names it (ppid), whose cgroup it was born in."""
@@ -289,8 +301,12 @@ class Events:
                                             'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid, 'ppid': ppid,
                                             'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'exe': f.get('exe'),
                                             'comm': f.get('comm'), 'paths': [], 'chain': chain(pid, ppid), 'seen': time.monotonic()}
+                    if 'g52-mod' in keys and (m := modname(pid)):
+                        self.pending[serial]['module'] = m
             elif rtype == 'PATH' and serial in self.pending:
                 self.pending[serial]['paths'].append(f.get('name'))
+            elif rtype == 'KERN_MODULE' and serial in self.pending and f.get('name'):
+                self.pending[serial]['module'] = str(f['name'])[:120]  # W113: a load that went through names it
             elif rtype == 'EOE' and serial in self.pending:
                 self.flush(serial)
             elif rtype in TRAIL:
@@ -355,6 +371,8 @@ def log_reader(ev):
                                            'exe': fl.get('exe'), 'comm': fl.get('comm'), 'paths': [], 'seen': time.monotonic()}
                 elif rtype == 'PATH' and serial in pending:
                     pending[serial]['paths'].append(fl.get('name'))
+                elif rtype == 'KERN_MODULE' and serial in pending and fl.get('name'):
+                    pending[serial]['module'] = str(fl['name'])[:120]
             ev.from_log(pending)
         except OSError as e:
             if f is not None:
