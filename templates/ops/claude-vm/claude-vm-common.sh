@@ -190,7 +190,7 @@ gf_stale() {
 gf_selftest() {
   local x fd="$4"
   x="$(GUARD_LOG="$3" GUARD_APPLIANCE="$1" /usr/bin/python3 -I "$2" gf-selftest 2>&1 {fd}>&-)" && return 0
-  GFWHY="reset's copy of the VM's logs cannot work on this box (claude-vm-guard.py gf-selftest): $(head -c 600 <<<"${x:-no output}" | clean | tr '\n' ' ')"
+  GFWHY="reset's copy of the VM's logs cannot work on this box (claude-vm-guard.py gf-selftest): $(head -c 900 <<<"${x:-no output}" | clean | tr '\n' ' ')"
   return 1
 }
 gf_end() { local fd="$1"; exec {fd}>&-; return "$2"; }
