@@ -85,7 +85,7 @@ export async function startStub({ caDir, real }) {
       }
       if (path === '/v1/sessions/new-packed') { // A96 run 1: Remote Control's work/poll reply packs the credential as base64 JSON
         if (!realOk(req)) return send(res, 401, { error: 'auth' });
-        const v = rand('sess-');
+        const v = rand('sk-ant-si-')  // A96 run 2: shaped like the real one, for the leak scan (R33);
         st.sessions.add(v);
         return send(res, 200, { data: { id: 'cse_2', secret: Buffer.from(JSON.stringify({ version: 1, session_ingress_token: v })).toString('base64url') } });
       }

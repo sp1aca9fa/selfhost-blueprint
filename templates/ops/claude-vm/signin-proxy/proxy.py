@@ -595,7 +595,7 @@ def init(a):
 
 def scan(a):
     """Leak scan (F3, F4): each real value whole and the first and last 16 characters of its random part, and any
-    sk-ant- value that is not an issued fake, in the files owned by --uid under each root (one filesystem per root),
+    sk-ant- value that is neither an issued fake nor Anthropic-issued (printed as its kind and 8 hex of its SHA-256), in the files owned by --uid under each root (one filesystem per root),
     in --extra files, and in the environ and cmdline of the processes of --uid. Prints names and pids, never values."""
     with open(os.path.join(a.state_dir, 'state.json')) as f: st = json.load(f)
     vals = [v for v in [(st['real'] or {}).get('access'), (st['real'] or {}).get('refresh'), (st['token'] or {}).get('real')] + st['spent'] if v]
@@ -604,6 +604,10 @@ def scan(a):
     pats = [(p.encode(), k) for v in vals for p, k in ((v, 'whole'), (core(v)[:16], 'first16'), (core(v)[-16:], 'last16'))]
     fakes = {p[k].encode() for p in (st['cur'], st['prev']) if p for k in ('access', 'refresh')} | ({st['token']['fake'].encode()} if st['token'] else set())
     skant = re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}')
+    hp = os.path.join(a.state_dir, 'issued.hashes')    # A96 run 2: an Anthropic-issued value (Remote Control's session token) is known
+    issued = set(open(hp).read().split()) if os.path.exists(hp) else set()
+    reals = {v.encode() for v in vals}    # a real value is already a 'whole' HIT; never print even a hash of it
+    def unknown(m): return m not in fakes and not any(r in m for r in reals) and sha(m) not in issued
     out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0, 'extras': 0}
 
     skip = tuple(os.path.join(os.path.abspath(d), '') for d in a.sk_ant_skip or [])
@@ -615,7 +619,8 @@ def scan(a):
                 while True:
                     chunk = f.read(1 << 20); data = tail + chunk; tot['bytes'] += len(chunk)
                     found |= {k for p, k in pats if p in data}
-                    if sk and any(m.group() not in fakes and (m.end() < len(data) or not chunk) for m in skant.finditer(data)): found.add('unknown-sk-ant')
+                    if sk: found |= {f'unknown-sk-ant({re.match(rb"sk-ant-([a-z0-9]+)-", m.group()).group(1).decode() if re.match(rb"sk-ant-[a-z0-9]+-", m.group()) else "?"} {sha(m.group())[:8]})'
+                                     for m in skant.finditer(data) if unknown(m.group()) and (m.end() < len(data) or not chunk)}
                     if not chunk: break
                     tail = data[-512:]
         except FileNotFoundError: return

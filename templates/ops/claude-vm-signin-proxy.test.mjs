@@ -297,8 +297,8 @@ async function r8(file = PROXY) {
     const scan = (...a) => py(['scan', '--state-dir', w.state, ...a], file);
     const p = scan('--uid', String(UID), '--root', r1d, '--root', r2d, '--root', r3d, '--pid', String(child.pid));
     assert.equal(p.status, 1, p.stderr);
-    for (const want of [`HIT ${join(r1d, 'home/.cache/.session')} first16,last16,unknown-sk-ant,whole\n`, `HIT ${join(r2d, 'piece')} first16\n`,
-      `HIT pid ${child.pid} environ first16,last16,unknown-sk-ant,whole\n`]) assert.ok(p.stdout.includes(want), `${want} in ${p.stdout}`);
+    for (const want of [`HIT ${join(r1d, 'home/.cache/.session')} first16,last16,whole\n`, `HIT ${join(r2d, 'piece')} first16\n`,
+      `HIT pid ${child.pid} environ first16,last16,whole\n`]) assert.ok(p.stdout.includes(want), `${want} in ${p.stdout}`);
     assert.match(p.stdout, /scan: FAIL real value found files=3 bytes=\d+ procs=1 hits=3\n$/);
     assert.ok(!leaked(p.stdout + p.stderr, [w.real.access, w.real.refresh]), 'the scan prints names, never values');
     const ok = scan('--uid', String(UID), '--root', clean);
@@ -422,10 +422,24 @@ test('R32 A96 run 1: --sk-ant-skip drops only the sk-ant-shape check there; a re
     fs.mkdirSync(ver, { recursive: true });
     fs.writeFileSync(join(ver, 'prog'), `literal sk-ant-${'x'.repeat(30)} in the program`);
     const scan = (...a) => py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root, ...a], PROXY);
-    assert.match(scan().stdout, /HIT .*prog unknown-sk-ant\n/, 'without the skip: a HIT');
+    assert.match(scan().stdout, /HIT .*prog unknown-sk-ant\(\? [0-9a-f]{8}\)\n/, 'without the skip: a HIT');
     assert.match(scan('--sk-ant-skip', ver).stdout, /^scan: OK files=1 /);
     fs.writeFileSync(join(ver, 'leak'), `x${w.real.access}y`);
     assert.match(scan('--sk-ant-skip', ver).stdout, /HIT .*leak first16,last16,whole\n/);
+  });
+});
+
+test('R33 A96 run 2: the leak scan treats an Anthropic-issued sk-ant value (Remote Control\'s session token) as known; any other is a HIT with its kind', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, API, { path: '/v1/sessions/new-packed', headers: bearer(w.fake.access) });
+    const v = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString()).session_ingress_token;
+    assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
+    const root = join(w.d, 'envroot'); fs.mkdirSync(root);
+    fs.writeFileSync(join(root, 'environ'), `A=1\0TOKEN=${v}\0B=2\0`);
+    const scan = () => py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root], PROXY);
+    assert.match(scan().stdout, /^scan: OK files=1 /, 'issued: known');
+    fs.writeFileSync(join(root, 'other'), `${rnd('sk-ant-si-')}\0`);
+    assert.match(scan().stdout, /HIT .*other unknown-sk-ant\(si [0-9a-f]{8}\)\n/, 'never issued: a HIT');
   });
 });
 
