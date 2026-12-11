@@ -173,12 +173,22 @@ changes hook inputs.
 per task; sessions skipped it (44 of 245 descriptions had it, 2026-11-30 to 12-07, W103).
 `tools/agent-slug-gate.mjs`, a PreToolUse hook on the Agent tool, refuses a start whose description
 does not match `^[a-z0-9][a-z0-9-]*: `, and Claude retries with one (outside `/build`, a short topic
-slug). It lets the call through on any error or bad input: it counts spend, it guards nothing.
+slug). It lets the call through on any error or bad input: neither rule is a security guard (the
+slug rule counts spend; the usage line below is a backstop).
+
+The same hook holds the usage stop line (W101, the owner's "say 95%"), in code so no session reads
+it differently: after the slug, it refuses a new agent while the 5-hour or weekly window is at 95% or
+more (the stored value, unrounded; the status line rounds) before its reset, telling the session to
+work alone until the reset, never ending its run. It is the backstop to `/build` section 5's
+per-agent cost check, which still decides first. It reads
+`tools/usage.mjs`'s `assess` in-process (an old reading counts) and allows on any error or after 3 s;
+its test drives the real `usage.mjs`, so a renamed field fails CHECKS. No rewire: the same hook line.
 
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
 `"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.
 Check it once after wiring (a renamed Agent tool would let every call through unseen):
-`echo '{"tool_name":"Agent","tool_input":{"description":"x"}}' | node <blueprint>/tools/agent-slug-gate.mjs; echo $?` prints the refusal and `2`.
+`echo '{"tool_name":"Agent","tool_input":{"description":"x"}}' | node <blueprint>/tools/agent-slug-gate.mjs; echo $?` prints the refusal and `2`; the usage line, with a test file at 96%:
+`echo "{\"version\":1,\"five_hour\":{\"used_percentage\":96,\"resets_at\":$(( $(date +%s) + 3600 ))}}" > /tmp/w101-usage.json; echo '{"tool_name":"Agent","tool_input":{"description":"w101: x"}}' | CLAUDE_USAGE_FILE=/tmp/w101-usage.json node <blueprint>/tools/agent-slug-gate.mjs; echo $?; rm /tmp/w101-usage.json` prints the W101 refusal and `2`.
 
 ### Brief first (one-week trial, I38)
 
