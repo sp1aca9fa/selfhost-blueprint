@@ -1197,7 +1197,8 @@ def flows():
 # hostile disk could poison). /run and /var are empty read-only tmpfs (root may connect() to any socket it can
 # see, read only mounts included: tailscaled's, udev's), /dev/shm too, /tmp a 256 MiB tmpfs (libguestfs's
 # overlays and sockets, charged to MemoryMax), /var/tmp another (A105: qemu puts the appliance's snapshot=on
-# overlay in /var/tmp whatever TMPDIR says); only the disk and the appliance are bound in, read only, and an
+# overlay in /var/tmp whatever TMPDIR says); /dev a read-only bind (A105: with ProtectSystem=strict on systemd 255,
+# ReadOnlyPaths=/dev left the box's own /dev writable, the cage probe caught it); only the disk and the appliance are bound in, read only, and an
 # item's staging folder read-write (systemd.exec 255: a bind under TemporaryFileSystem=/var:ro is mounted after it
 # and keeps its own mode). Also: no network (abstract sockets are per network namespace too), homes hidden, the
 # system read only, kernel tunables and modules closed, only AF_UNIX sockets, the system-service calls only (others
@@ -1206,7 +1207,7 @@ def flows():
 APPLIANCE = E('GUARD_APPLIANCE', os.path.dirname(os.path.realpath(__file__)) + '/appliance')
 GF_UNIT = ['-p', 'PrivateNetwork=yes', '-p', 'ProtectSystem=strict', '-p', 'PrivateIPC=yes',
            '-p', 'TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M /var/tmp:size=256M',
-           '-p', 'CapabilityBoundingSet=', '-p', 'NoNewPrivileges=yes', '-p', 'DevicePolicy=closed', '-p', 'DeviceAllow=/dev/kvm rw', '-p', 'ReadOnlyPaths=/dev',
+           '-p', 'CapabilityBoundingSet=', '-p', 'NoNewPrivileges=yes', '-p', 'DevicePolicy=closed', '-p', 'DeviceAllow=/dev/kvm rw', '-p', 'BindReadOnlyPaths=/dev',
            '-p', 'ProtectHome=yes', '-p', 'InaccessiblePaths=-/root -/home',
            '-p', 'ProtectKernelTunables=yes', '-p', 'ProtectKernelModules=yes', '-p', 'ProtectKernelLogs=yes',
            '-p', 'ProtectControlGroups=yes', '-p', 'RestrictAddressFamilies=AF_UNIX', '-p', 'RestrictSUIDSGID=yes',
