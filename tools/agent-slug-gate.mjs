@@ -2,9 +2,10 @@
 // Agent slug gate (W103) and usage line (W101): a Claude Code PreToolUse hook on the Agent tool.
 // 1. It refuses an agent start whose description does not begin `<slug>: ` (`/build` section 5
 //    step 4), so tools/spend-view.mjs can count spend per task.
-// 2. It then refuses a new agent while the 5-hour or the weekly usage is at USAGE_LINE (95) or
-//    more: the owner's "say 95%" (W101, 2026-12-07), the backstop to `/build` section 5's
-//    per-agent cost check, so no session reads the stop line differently.
+// 2. It then refuses a new agent while the 5-hour usage is at USAGE_LINE (95) or more: the
+//    owner's "say 95%" (W101, 2026-12-07), the backstop to `/build` section 5's per-agent cost
+//    check, so no session reads the stop line differently. The weekly window is not judged: the
+//    owner's C56 answer "no weekly line" (W125, 2026-12-12).
 // Wired once per machine in ~/.claude/settings.json (hooks.PreToolUse, matcher `Agent|Task`,
 // command `node <blueprint>/tools/agent-slug-gate.mjs`); docs/claude-setup.md "Agent slug gate".
 //
@@ -36,7 +37,7 @@ export const USAGE_LINE = 95;
 export const READ_BUDGET_MS = 2000;
 export const CAP_MS = 3000;
 export const MAX_FILE_BYTES = 64 * 1024;
-const WINDOWS = [['fiveHour', '5-hour'], ['sevenDay', 'weekly']];
+const WINDOWS = [['fiveHour', '5-hour']]; // weekly (sevenDay) not judged: C56, W125
 const isAgentCall = (i) => !!i && typeof i === 'object' && (i.tool_name === 'Agent' || i.tool_name === 'Task');
 
 export function judge(input) {

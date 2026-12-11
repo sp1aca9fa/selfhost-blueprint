@@ -177,8 +177,9 @@ slug). It lets the call through on any error or bad input: neither rule is a sec
 slug rule counts spend; the usage line below is a backstop).
 
 The same hook holds the usage stop line (W101, the owner's "say 95%"), in code so no session reads
-it differently: after the slug, it refuses a new agent while the 5-hour or weekly window is at 95% or
-more (the stored value, unrounded; the status line rounds) before its reset, telling the session to
+it differently: after the slug, it refuses a new agent while the 5-hour window is at 95% or more (the
+stored value, unrounded; the status line rounds) before its reset (the weekly window is not judged:
+the owner's C56 "no weekly line", W125), telling the session to
 work alone until the reset, never ending its run. It is the backstop to `/build` section 5's
 per-agent cost check, which still decides first. It reads
 `tools/usage.mjs`'s `assess` in-process (an old reading counts) and allows on any error or after 3 s;

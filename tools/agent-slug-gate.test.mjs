@@ -75,16 +75,15 @@ test('usage: 94 allows and 95 refuses, 5-hour window', () => {
   assert.doesNotMatch(m, /weekly/);
 });
 
-test('usage: 94 allows and 95 refuses, weekly window', () => {
-  assert.equal(judgeUsage(reading(win(10), win(94, 3 * 86400)), NOW), null);
-  const m = judgeUsage(reading(win(10), win(95, 3 * 86400 + 90)), NOW);
-  assert.match(m ?? '', /^agent-slug-gate \(W101\): usage weekly 95% \(resets 2026-12-14T12:01:30\.000Z, in 3 d 2 min\)/);
-  assert.doesNotMatch(m, /5-hour/);
+test('usage: the weekly window never refuses, at any value (C56 "no weekly line", W125)', () => {
+  for (const p of [94, 95, 100, 103]) assert.equal(judgeUsage(reading(win(10), win(p, 3 * 86400)), NOW), null, String(p));
+  assert.equal(judgeUsage(reading(null, win(99, 86400)), NOW), null);
 });
 
-test('usage: the message names both windows over the line and the fixed instruction', () => {
+test('usage: the message names the 5-hour window only, with the fixed instruction', () => {
   const m = judgeUsage(reading(win(96, 2400), win(103, 86400)), NOW);
-  assert.match(m, /^agent-slug-gate \(W101\): usage 5-hour 96% \(resets [^)]+, in 40 min\), weekly 103% \(resets [^)]+, in 1 d\): /);
+  assert.match(m, /^agent-slug-gate \(W101\): usage 5-hour 96% \(resets [^)]+, in 40 min\): /);
+  assert.doesNotMatch(m, /weekly/);
   assert.ok(m.endsWith('no new agents; work alone (build, specs, filing, self-review) until the reset; never end the run.'));
 });
 
@@ -96,8 +95,8 @@ test('usage: a reset at or before now has passed; one second later still counts'
 });
 
 test('usage: a null window counts the other only; malformed readings and windows allow', () => {
-  assert.match(judgeUsage(reading(null, win(96, 86400)), NOW) ?? '', /weekly 96%/);
-  assert.equal(judgeUsage(reading(null, win(50, 86400)), NOW), null);
+  assert.match(judgeUsage(reading(win(96), null), NOW) ?? '', /5-hour 96%/);
+  assert.equal(judgeUsage(reading(null, win(96, 86400)), NOW), null);
   assert.equal(judgeUsage(reading(null, null), NOW), null);
   for (const bad of [null, undefined, 'x', 5, [], {}]) assert.equal(judgeUsage(bad, NOW), null, String(bad));
   const broken = [{ pct: '99', resetsAt: at(60) }, { resetsAt: at(60) }, { pct: 99 }, { pct: 99, resetsAt: 'soon' },
@@ -159,13 +158,13 @@ function writeUsage(file, five, seven, nowS = Date.now() / 1000) {
 let fileCount = 0;
 const freshFile = () => path.join(TMP, `usage-${fileCount += 1}.json`);
 
-test('contract: the real usage.mjs reading refuses at 95 and allows at 94, per window', async () => {
+test('contract: the real usage.mjs reading refuses at 95 and allows at 94 on the 5-hour window; weekly never', async () => {
   const ok = call('w101: x');
   const through = (file, now = Date.now) => decide(ok, { now, read: (n) => readUsageReading(n, { load: () => usage, env: { CLAUDE_USAGE_FILE: file } }) });
   assert.equal(await through(writeUsage(freshFile(), 94, 94)), null);
   assert.match(await through(writeUsage(freshFile(), 95, 10)) ?? '', /5-hour 95%/);
-  assert.match(await through(writeUsage(freshFile(), 10, 95)) ?? '', /weekly 95%/);
-  assert.match(await through(writeUsage(freshFile(), null, 97)) ?? '', /weekly 97%/);
+  assert.equal(await through(writeUsage(freshFile(), 10, 95)), null);
+  assert.equal(await through(writeUsage(freshFile(), null, 97)), null);
   const passed = writeUsage(freshFile(), 99, null);
   assert.equal(await through(passed, () => Date.now() + 2 * H * 1000), null);
 });
