@@ -162,9 +162,10 @@ together, under `"hooks"` beside any already there, only once that checkout hold
 and
 `"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]`.
 Without the PostToolUse entry the gate still runs, but only a HEAD move after the hand-off trips it.
-First-use check: after wiring, have a subagent (a `/build` builder) make one Edit; its path must
-appear in the parent session's `.agent-runs/.stop-gate/<session_id>.list`. Until that has been seen
-and noted here, it is unverified that subagent edits reach the parent's list.
+First-use check (done 2026-12-11, W117): a subagent's Write appeared in the parent session's
+`.agent-runs/.stop-gate/<session_id>.list` (the hook input carries the parent's session_id), so
+subagent edits count toward the parent's gate. Repeat the check after a Claude Code update that
+changes hook inputs.
 
 ### Agent slug gate
 
