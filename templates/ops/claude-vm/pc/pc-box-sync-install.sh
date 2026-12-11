@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pc-box-sync-install (W111 plan piece 5; docs/home-server.md section 10): the owner runs it in a WSL terminal
+# pc-box-sync-install (W111 plan piece 5; docs/claude-vm.md section 9): the owner runs it in a WSL terminal
 # from the blueprint's main checkout, outside any Claude session.
 #   pc-box-sync-install.sh --key     makes ~/.ssh/box-sync if missing, prints its .pub line (for claude-vm add-pc-key)
 #   pc-box-sync-install.sh <box> <box user> ssh-ed25519 <b64> <ping url>     the box's tailnet name, its owner
@@ -105,8 +105,10 @@ BOX="$1" BU="$2" HK="$4" HC="$5"
 command -v node >/dev/null || die "node is missing"
 u="$(systemctl --user is-system-running 2>&1)" || true
 [ "$u" = running ] || [ "$u" = degraded ] || die "systemd user units do not run here ($u): set systemd=true in /etc/wsl.conf, restart WSL"
-# The sync runs its git on the work repos in bwrap (fix 1): the same jail, tried once.
-bwrap --die-with-parent --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs "$HOME" -- true >/dev/null 2>&1 ||
+# The sync runs its git on the work repos in bwrap (fix 1): the same jail, tried once, with no new privileges as
+# the unit has them (NoNewPrivileges=yes: a setuid bwrap that works only by its setuid bit fails here, as there).
+command -v setpriv >/dev/null || die "setpriv is missing: sudo apt install util-linux, then rerun"
+setpriv --no-new-privs bwrap --die-with-parent --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs "$HOME" -- true >/dev/null 2>&1 ||
   die "bwrap does not run here: sudo apt install bubblewrap, then rerun"
 js apply </dev/null >/dev/null # the settings read before anything changes
 
@@ -144,7 +146,12 @@ echo "installed: $LIB, $CONF, $KH, $UNITS/pc-box-sync.{service,timer}"
   printf 'deny\t%s(~/.local/state/pc-box-sync/**)\n' Edit Write
 } | js apply
 
-PC_BOX_SYNC_ROOT="$R" "$LIB/pc-box-sync.sh" --check || die "a repo failed its check (above: the box did not answer, or FAIL jail: bwrap with its git folder); fix it and rerun; the timer is not started"
+# W112 fix round 1: the check runs as the unit does: no new privileges, an empty environment, the unit's PATH (a
+# git or bwrap first in the owner's PATH, unseen by the timer, never passes it). Under a test root the PATH stays,
+# so the tests' fakes are found.
+P=/usr/local/bin:/usr/bin:/bin
+[ -z "$R" ] || P="$PATH"
+setpriv --no-new-privs env -i HOME="$HOME" PATH="$P" PC_BOX_SYNC_ROOT="$R" "$LIB/pc-box-sync.sh" --check || die "a repo failed its check (above: the box did not answer; FAIL: a repo the timer refuses; or FAIL jail: bwrap with its git folder); fix it and rerun; a first install's timer is not started, an installed one keeps running and refuses the same repo each run"
 curl -fsS -m 10 -o /dev/null --data-raw "pc-box-sync: installed" "$HC/log" || die "the ping URL did not answer 2xx; check it and rerun; the timer is not started"
 systemctl --user daemon-reload && systemctl --user enable --now pc-box-sync.timer
 echo "$NAME: OK: the timer runs each minute (systemctl --user status pc-box-sync.timer); undo: $0 --uninstall"

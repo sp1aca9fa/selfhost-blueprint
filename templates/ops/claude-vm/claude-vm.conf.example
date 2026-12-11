@@ -1,5 +1,5 @@
 # /etc/selfhost-box/claude-vm.conf, root-owned, readable (no secret: claude-vm reads it as your user). The
-# claude-vm install writes it from this file once and never overwrites it (docs/home-server.md section 10).
+# claude-vm install writes it from this file once and never overwrites it (docs/claude-vm.md section 2).
 # Each value is checked; a bad one stops the scripts.
 
 # How the VM's Claude signs in (G50): login = `claude-vm signin` (claude auth login) and Remote Control

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # qrun: runs a heavy check (a test suite, a typecheck, a build) once one of the VM's check slots is free,
-# so the box's apps and the other sessions keep their share (A75 plan section 9; docs/home-server.md
-# section 10). Installed as /usr/local/bin/qrun.
+# so the box's apps and the other sessions keep their share (A75 plan section 9; docs/claude-vm.md
+# section 5). Installed as /usr/local/bin/qrun.
 #   qrun <command> [args...]   waits for a free slot, then runs the command holding it; exits with its code
 #   qrun --status              how many slots are busy
 # The slots: QRUN_SLOTS in /etc/claude-vm/qrun.conf (root's, from the host's claude-vm.conf) and one lock

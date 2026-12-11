@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# claude-vm: the owner's commands for Claude's VM (A75 plan sections 0, 2, 5, 7; docs/home-server.md
-# section 10). Runs as OWNER_USER; reaches the VM as vmadmin with ~/.ssh/claude-vm and the host key
-# pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs commands with an empty environment and no
-# login shell: a session can write files in claude's home that a login shell would run unsandboxed.
+# claude-vm: the owner's commands for Claude's VM (A75 plan sections 0, 2, 5, 7; docs/claude-vm.md;
+# the owner's routine: docs/home-server.md section 10). Runs as OWNER_USER; reaches the VM as vmadmin
+# with ~/.ssh/claude-vm and the host key pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs
+# commands with an empty environment and no login shell: a session can write files in claude's home
+# that a login shell would run unsandboxed.
 #   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
 #   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
 #   login mode: signin | signout | rc-first [repo]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-vm-guard (G52 parts 3 and 4; docs/home-server.md section 10): the box's guard over Claude's VM.
+# claude-vm-guard (G52 parts 3 and 4; docs/claude-vm.md section 6): the box's guard over Claude's VM.
 #   run               the daemon (claude-vm-guard.service): claude-vm-guard.py with the checked conf
 #   alert <key|-|+> <text>  one alert: '-' at once (a trip), a key at most once a day (box-common's queue),
 #                     '+' a log line only (verify's test trip: proves the URL, changes no check state);

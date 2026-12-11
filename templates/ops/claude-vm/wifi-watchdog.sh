@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wifi-watchdog: brings the box back when its router stops answering (A75 plan section 10; docs/home-server.md
+# wifi-watchdog: brings the box back when its router stops answering (A75 plan section 10; docs/claude-vm.md
 # section 10). Root; wifi-watchdog.timer runs it every 30 s.
 #   (none)   one probe: the default gateway answers ping, or the time it has not is counted on the uptime
 #            clock (a clock jump cannot shorten it). Down WIFI_RESTART_MIN: the Wi-Fi restarted, at most once

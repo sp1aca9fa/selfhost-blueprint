@@ -1351,7 +1351,9 @@ test('claude-vm add-pc-key: the exact forced-command line, once, one PC key; the
 // W111 plan piece 7: the sync's status files read as data, every line kind; unknown stays unknown.
 test('claude-vm sync-status: each line kind in words; a failing direction, no status or an unreadable line exits 1', () => {
   installed();
-  const SY = `${ST}/claude-vm-sync`, now = Math.floor(Date.now() / 1000), M = 'f'.repeat(40);
+  // W112: the clock is fixed (a fake date for +%s), so ages are exact, never a second late on a slow run
+  const SY = `${ST}/claude-vm-sync`, now = 1800000000, M = 'f'.repeat(40);
+  exe(join(BIN, 'date'), `[ "$*" = +%s ] && echo ${now} || exec "${join(ALLOW, 'date')}" "$@"`);
   const none = cli(['sync-status']);
   assert.equal(none.code, 1, none.out);
   assert.match(none.out, /^last run: none recorded \(systemctl status claude-vm-sync\.timer\)\nselfhost-blueprint: no status yet\n/);
@@ -1360,7 +1362,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
   for (const rp of ['selfhost-blueprint', 'tora-v2', 'saku', 'kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private']) ok(rp);
   const a = cli(['sync-status']);
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /^last run: (30|31) s ago, took 12 s\nselfhost-blueprint:\n  gh: ok, 4\d s ago\n  vm-main: ok/);
+  assert.match(a.out, /^last run: 30 s ago, took 12 s\nselfhost-blueprint:\n  gh: ok, 40 s ago\n  vm-main: ok/);
   w(r(`${SY}/saku`), [`dir gh fail ${now - 600} ${now - 30} cannot reach GitHub`, `dir vm-main skip ${now} the VM is not running`,
     `dir vm-in fail ${now - 9000} ${now - 30} vm/x is over PUSH_MAX_MB`, `last-ok vm-in ${now - 9100}`, `dir vm-out ok ${now}`,
     `held vm/fix ${M} each .claude/settings.json`, `held vm/t ${M} tip CLAUDE.md`, 'diverged fix', 'main-wait the VM has uncommitted work',
@@ -2746,4 +2748,35 @@ test('W114: libguestfs-tools in its own apt call without recommends; conntrack c
   assert.ok(!fs.existsSync(r(ACCT)) && !fs.existsSync(r(CT)));
   assert.ok(fs.existsSync(r(JD)));
   assert.match(a.out, /\/etc\/systemd\/journald\.conf\.d\/60-claude-vm\.conf \(the box journal's 30 days/);
+});
+
+// W112 criterion 6 (A98 item 9): the claude-vm scripts point to docs/claude-vm.md for their detail; the old pointer
+// to docs/home-server.md section 10 stays only on these lines (the guard-tested texts, the owner's routine, and the
+// lockdown unit, kept so the guard's stream is not restarted), and every claude-vm.md section named exists.
+test('claude-vm script pointers: home-server.md section 10 only on the kept lines; each claude-vm.md section named is a heading', () => {
+  const KEPT = [
+    'claude-vm.sh: # the owner\'s routine: docs/home-server.md section 10). Runs as OWNER_USER; reaches the VM as vmadmin',
+    'guest/claude-guard-lockdown.service: # Root in the VM is still not contained (docs/home-server.md section 10): this takes away two ways to hide',
+    'guest/guest-setup.sh:   ! audit_guarded || fail "snapd is back in a VM whose audit rules are loaded, locked or unreadable: its purge would write in the guarded /etc/systemd/system (a guard trip); make a new VM (docs/home-server.md section 10)"',
+    'guest/vm-verify.sh:   if audit_guarded; then newvm=1; sf+=" snap installed and the audit rules are loaded, locked or unreadable: make a new VM (docs/home-server.md section 10);"',
+  ];
+  const heads = new Set([...read(join(OPS, '../../docs/claude-vm.md')).matchAll(/^## (\d+)\. /gm)].map((m) => m[1]));
+  const hits = [], named = [];
+  const walk = (d, rel) => {
+    for (const n of fs.readdirSync(d).sort()) {
+      const p = join(d, n), k = rel ? `${rel}/${n}` : n;
+      if (n === '__pycache__') continue;
+      if (fs.lstatSync(p).isDirectory()) { walk(p, k); continue; }
+      if (!fs.lstatSync(p).isFile()) continue;
+      // whole text, so a pointer wrapped onto the next comment line is found (`[\s#]*`); a hit names its first line
+      const t = read(p), lines = t.split('\n'), lineOf = (i) => lines[t.slice(0, i).split('\n').length - 1];
+      for (const m of t.matchAll(/home-server\.md[\s#]*section 10\b/g)) hits.push(`${k}: ${lineOf(m.index)}`);
+      for (const m of t.matchAll(/docs\/claude-vm\.md[\s#]*section (\d+)/g)) named.push([k, m[1]]);
+    }
+  };
+  walk(VM, '');
+  assert.deepEqual(hits, KEPT);
+  assert.ok(named.length >= 7, JSON.stringify(named));
+  assert.ok(named.some(([k, n]) => k === 'guest/qrun.sh' && n === '5'), 'a wrapped pointer is read');
+  for (const [k, n] of named) assert.ok(heads.has(n), `${k} names docs/claude-vm.md section ${n}, not a heading`);
 });

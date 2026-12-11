@@ -359,7 +359,8 @@ Install, once stage 1 and `setup-repos` are done:
    `templates/ops/claude-vm/pc/pc-box-sync-install.sh <box> <box user> ssh-ed25519 AAAA... <ping URL>`
    (the box's tailnet name; the host key as add-pc-key printed it). It asks sudo for its root files and
    ends with `<repo>: ok (box main <sha>)` per repo, then `pc-box-sync-install: OK: the timer runs each
-   minute ...`. WSL needs `systemd=true` in `/etc/wsl.conf` and bubblewrap (`sudo apt install
+   minute ...`. A repo the timer would refuse (a link or reftable in its refs, borrowed objects) prints
+   `<repo>: FAIL: <why>` instead, and the install stops until it is fixed. WSL needs `systemd=true` in `/etc/wsl.conf` and bubblewrap (`sudo apt install
    bubblewrap`; the script refuses without it). Then on the box set `PC_TS_NAME=<the PC's Tailscale
    machine name>` in the conf: the box alerts once a day when the PC is online an hour with no sync
    contact for a day (its unit dead).
@@ -368,8 +369,9 @@ Install, once stage 1 and `setup-repos` are done:
 Status: on the box `claude-vm sync-status` (each repo's directions `gh`, `vm-main`, `vm-in`, `vm-out`
 ok or `FAILING since ...`, held branches, `diverged` when `pc/<t>` and `vm/<t>` both moved on, `main
 waits in the VM: <why>`, the PC's last contact); a direction failing over an hour alerts once through
-`claude-vm-check`. On the PC `~/.local/state/pc-box-sync/status` (`<repo> <out|in|held|main> ok|fail
-<why>`) and `systemctl --user status pc-box-sync.timer`. Undo on the PC: `pc-box-sync-install.sh
+`claude-vm-check`. On the PC `~/.local/state/pc-box-sync/status` (`last-run <time> <seconds>`, then
+`<repo> <out|in|held|main> ok|fail <why>`, or `<repo> <step> stopped by SIGTERM` for a run the unit's
+timeout or a shutdown stopped) and `systemctl --user status pc-box-sync.timer`. Undo on the PC: `pc-box-sync-install.sh
 --uninstall` (keeps the key, status and the sync's repos; the box's key line stays until you remove
 the line ending `pc-sync` in `~/.ssh/authorized_keys`).
 

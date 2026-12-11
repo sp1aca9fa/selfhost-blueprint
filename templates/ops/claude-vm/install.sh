@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude's VM, stage 1 (A75 plan sections 1-3 and 12; docs/home-server.md section 10). Root only.
+# Claude's VM, stage 1 (A75 plan sections 1-3 and 12; docs/claude-vm.md section 3). Root only.
 #   install.sh [--dry-run]              host steps, the VM and its first boot; then `claude-vm verify`
 #   install.sh --uninstall [--dry-run]  undoes them; keeps the conf, the disk, bundles and state
 # Refuses before any change: not root, no box tooling, a trial kernel, busy (75), no /dev/kvm, another

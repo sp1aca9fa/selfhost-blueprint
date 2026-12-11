@@ -386,12 +386,19 @@ write_binds() {
 # auditctl -l: the watches, not the lock, make a trip), audit locked (enabled 2), or either state unreadable (fail
 # closed). A VM's first setup loads its rules only after its purge, so there it is false. guest-setup and vm-verify
 # both use it, so verify names the fix that will work.
+# W112: -l's stdout is read; on a non-zero exit, stdout and stderr together (fix round 1: a warning on stderr
+# beside an exit 0 is not part of the listing). It is named unguarded only in two known shapes: exactly
+# `No rules` (auditctl's text for none loaded, whatever its exit code or stream), or exit 0 with every line a rule
+# (`-a ...` or `-w ...`) and none with a g52- key. Empty output, an error text, `No rules` with more, or a line
+# that is not a rule are guarded (fail closed): a purge there could trip the guard.
 audit_guarded() {
-  local s l
+  local s l rc=0
   s="$(auditctl -s 2>/dev/null)" || return 0
   grep -qx 'enabled [01]' <<<"$s" || return 0
-  l="$(auditctl -l 2>/dev/null)" || return 0
-  grep -qE -- '(-k |key=)g52-' <<<"$l"
+  l="$(auditctl -l 2>/dev/null)" || { rc=$?; l="$(auditctl -l 2>&1)" || true; }
+  [ "$l" != "No rules" ] || return 1
+  [ "$rc" = 0 ] && [ -n "$l" ] && ! grep -qvE -- '^-[aw] ' <<<"$l" && ! grep -qE -- '(-k |key=)g52-' <<<"$l" && return 1
+  return 0
 }
 
 # settings_args: vm-settings.py's options from $ETC/sandbox.conf (G51: SANDBOX_ALLOW_GITHUB, from setup.env).

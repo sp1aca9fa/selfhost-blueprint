@@ -8,7 +8,10 @@ After=network-online.target
 Type=oneshot
 ExecStart=/usr/local/lib/pc-box-sync/pc-box-sync.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# pc-box-sync.sh's RUNMAX (700 s) is this plus the default TimeoutStopSec (90 s) plus 10 s; pc-box-sync.test.mjs checks it
 TimeoutStartSec=10min
+# KillMode and KillSignal are the defaults (control-group, SIGTERM), relied on: the timeout's SIGTERM reaches every process of the run, so a
+# child bash waits on ends at once and the script's trap records the run; pc-box-sync.test.mjs checks it
 Nice=10
 NoNewPrivileges=yes
 UMask=0077

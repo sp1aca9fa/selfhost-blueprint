@@ -691,7 +691,7 @@ test('r2 fix 4: --check runs the jail once per repo with its git folder bound; a
   const p = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
   assert.equal(p.code, 1, p.out);
   assert.match(p.out, /^app: FAIL jail: /m);
-  assert.match(p.out, /a repo failed its check .* the timer is not started/);
+  assert.match(p.out, /a repo failed its check .* a first install's timer is not started/);
   assert.doesNotMatch(read(f('systemctl.log')), /enable/);
 });
 
@@ -788,4 +788,221 @@ test('fix 5: uninstall waits for a run\'s lock in the data folder', () => {
   const p = spawnSync('bash', ['-c', `{ exec 8>"${DL}"; flock 8; sleep 2; } & sleep 0.5; bash "${s}" --uninstall`], { encoding: 'utf8', env: ENV() });
   assert.equal(p.status, 0, p.stdout + p.stderr);
   assert.ok(Date.now() - t0 >= 1900, 'it waited for the lock');
+});
+
+// --- W112 ---
+const curlLog = () => read(f('curl.log')).trim().split('\n').filter(Boolean);
+const failPings = () => curlLog().filter((l) => l.endsWith(`${HC}/fail`));
+// sshClock: the fake ssh, on its first call in a run, moves the run's clock to $FAKE/later (then removes it), marks
+// $FAKE/in-ssh and, while $FAKE/hang exists, hangs (a run the unit's timeout will stop).
+function sshClock() {
+  fs.renameSync(join(BIN, 'ssh'), join(BIN, 'ssh.real'));
+  exe(join(BIN, 'ssh'), `[ ! -f "${f('later')}" ] || { cp "${f('later')}" "${f('now')}"; rm -f "${f('later')}"; }
+: >"${f('in-ssh')}"
+[ ! -f "${f('hang')}" ] || exec sleep 30
+exec "${join(BIN, 'ssh.real')}" "$@"`);
+}
+const health = () => read(ST('health'));
+
+test('W112 crit 1: a failing run with the clock jumping 8 h inside it (the PC asleep) adds no run time; the next counts from the wake', () => {
+  conf(undefined, HC);
+  let t = 100000;
+  w(f('now'), `${t}\n`);
+  assert.equal(run().code, 0);
+  sshClock();
+  w(f('down'));
+  w(f('now'), `${(t += 60)}\n`);
+  assert.equal(run().code, 1);
+  assert.match(health(), /^last 100060 fail 1 failsec 0 sent 0 /);
+  w(f('now'), `${(t += 55)}\n`);
+  w(f('later'), `${t + 28800}\n`);
+  assert.equal(run().code, 1);
+  assert.ok(!fs.existsSync(f('later')), 'the jump ran');
+  assert.match(health(), new RegExp(`^last ${t + 28800} fail 1 failsec 55 sent 0 `));
+  assert.deepEqual(failPings(), [], 'no /fail for a sleep inside a run');
+  w(f('now'), `${(t += 28800 + 60)}\n`);
+  assert.equal(run().code, 1);
+  assert.match(health(), /failsec 115 sent 0 /);
+  assert.deepEqual(failPings(), []);
+});
+
+test('W112 crit 1: a failing run of RUNMAX (700 s) adds its length; one of 701 s adds only the gap before it', () => {
+  conf(undefined, HC);
+  let t = 100000;
+  w(f('now'), `${t}\n`);
+  assert.equal(run().code, 0);
+  sshClock();
+  w(f('down'));
+  w(f('now'), `${(t += 60)}\n`);
+  run();
+  w(f('now'), `${(t += 60)}\n`);
+  w(f('later'), `${(t += 700)}\n`);
+  run();
+  assert.match(health(), /failsec 760 sent 0 /);
+  w(f('now'), `${(t += 60)}\n`);
+  w(f('later'), `${t + 701}\n`);
+  run();
+  assert.match(health(), /failsec 820 sent 0 /);
+});
+
+test('W112 crit 1: RUNMAX is the unit\'s TimeoutStartSec plus the default TimeoutStopSec (90 s) plus 10 s', () => {
+  const unit = read(join(PCSRC, 'pc-box-sync.service')), sh = read(join(PCSRC, 'pc-box-sync.sh'));
+  const m = unit.match(/^TimeoutStartSec=(\d+)(min|s)?$/m);
+  assert.ok(m, 'TimeoutStartSec in the unit');
+  assert.doesNotMatch(unit, /^Timeout(Stop)?Sec=/m, 'the stop timeout is systemd\'s default');
+  // fix round 1: the default KillMode (control-group): mixed or process would leave the script waiting on a child
+  assert.doesNotMatch(unit, /^KillMode=(?!control-group$)/m);
+  // W112 round 2: another KillSignal would bypass the TERM trap: no record, every 1b test still green
+  assert.doesNotMatch(unit, /^KillSignal=(?!SIGTERM$)/m);
+  const start = Number(m[1]) * (m[2] === 'min' ? 60 : 1);
+  assert.equal(Number((sh.match(/^RUNMAX=(\d+)$/m) || [])[1]), start + 90 + 10);
+});
+
+test('W112 1b: runs stopped by SIGTERM (the unit timeout, 10 min each, a minute apart) count: one /fail after an hour, naming the repo', () => {
+  conf(undefined, HC);
+  let t = 100000;
+  w(f('now'), `${t}\n`);
+  assert.equal(run().code, 0);
+  sshClock();
+  w(f('hang'));
+  // as systemd does at the timeout: SIGTERM to every process of the run (its session here, its cgroup there)
+  const killed = () => {
+    fs.rmSync(f('in-ssh'), { force: true });
+    const p = spawnSync('bash', ['-c', `setsid bash "${join(PCSRC, 'pc-box-sync.sh')}" >/dev/null 2>&1 & p=$!
+for i in $(seq 200); do [ -f "${f('in-ssh')}" ] && break; sleep 0.1; done
+[ -f "${f('in-ssh')}" ] || echo "no ssh call"
+pkill -TERM -s "$p"; wait "$p"; echo "rc=$?"`], { encoding: 'utf8', env: ENV(), timeout: 60000 });
+    return p.stdout.trim();
+  };
+  // the first failing run counts its own length too (fix round 1): killed at 600 s, it records 600
+  w(f('now'), `${(t += 60)}\n`);
+  w(f('later'), `${(t += 600)}\n`);
+  assert.equal(killed(), 'rc=143');
+  assert.match(health(), new RegExp(`^last ${t} fail 1 failsec 600 sent 0 `), 'the killed run is recorded');
+  // and its status names the step it stopped in (fix round 1)
+  const st = read(ST('status')).split('\n');
+  assert.match(st[0], /^last-run \d+ \d+$/);
+  assert.ok(st.includes('app out stopped by SIGTERM'), st.join('\n'));
+  for (let i = 0; i < 7; i++) {
+    w(f('now'), `${(t += 60)}\n`);
+    w(f('later'), `${(t += 600)}\n`);
+    assert.equal(killed(), 'rc=143');
+  }
+  const fails = failPings();
+  assert.equal(fails.length, 1, `${curlLog().join('\n')}\n${health()}`);
+  assert.match(fails[0], /failing for 6\d min \(awake\): exit 143: stopped by SIGTERM during app out \(the unit timeout or a shutdown\);/);
+  // 600 s, then 660 s a run: over an hour on the sixth killed run, never before
+  assert.match(fails[0], /failing for 65 min /);
+});
+
+test('W112 F10: a SIGTERM during a good run\'s ping leaves the run recorded as good', () => {
+  conf(undefined, HC);
+  w(f('down'));
+  w(f('now'), '100000\n');
+  assert.equal(run().code, 1);
+  assert.match(health(), / fail 1 /);
+  fs.rmSync(f('down'));
+  exe(join(BIN, 'curl'), `echo "$*" >>"${f('curl.log')}"; kill -TERM "$PPID"`);
+  w(f('now'), '100060\n');
+  const p = run();
+  assert.equal(p.code, 0, p.out);
+  assert.match(health(), /^last 100060 fail 0 failsec 0 sent 0 okping 100060 recover 0$/m);
+});
+
+test('W112 F8: a T0 in the environment never reaches the count (a run that stops before its start time)', () => {
+  conf(undefined, HC);
+  fs.renameSync(join(PCH, '.ssh/box-sync'), join(PCH, '.ssh/box-sync.away'));
+  w(f('now'), '100000\n');
+  assert.equal(run([], { T0: 'abc' }).code, 1);
+  w(f('now'), '100060\n');
+  assert.equal(run([], { T0: 'abc' }).code, 1);
+  assert.match(health(), /^last 100060 fail 1 failsec 60 sent 0 /);
+});
+
+test('W112 crit 2: --check refuses what the timer refuses, before the jail, its reason cleaned; a clean repo passes', () => {
+  const D = join(WORK, '.git');
+  const check = () => { fs.rmSync(f('bwrap.log'), { force: true }); return run(['--check']); };
+  const refused = (why, re, undo) => {
+    const c = check();
+    assert.equal(c.code, 1, `${why}: ${c.out}`);
+    assert.match(c.out, new RegExp(`^app: FAIL: ${re.source}`, 'm'), why);
+    assert.equal(read(f('bwrap.log')), '', `${why}: the jail ran`);
+    assert.doesNotMatch(c.out, /\x1b/, `${why}: a control byte printed`);
+    undo();
+  };
+  let c = check();
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /^app: ok \(box main [0-9a-f]{12}\)$/m);
+  w(join(D, 'objects/info/alternates'), ''); // Claude Code's sandbox leaves this one
+  c = check();
+  assert.equal(c.code, 0, c.out);
+  w(join(D, 'objects/info/alternates'), `${join(pub(), 'objects')}\n`);
+  refused('alternates', /borrowed objects not read: /, () => fs.rmSync(join(D, 'objects/info/alternates')));
+  fs.mkdirSync(join(D, 'reftable'));
+  refused('a reftable', /\S+ keeps its refs in a reftable/, () => fs.rmSync(join(D, 'reftable'), { recursive: true }));
+  fs.mkdirSync(join(T, 'pcrefs'));
+  fs.symlinkSync(join(T, 'pcrefs'), join(D, 'refs/heads/pc'));
+  refused('refs/heads/pc a link', /a link or special file under \S+refs\/heads\//, () => fs.rmSync(join(D, 'refs/heads/pc')));
+  fs.appendFileSync(join(D, 'packed-refs'), 'not a ref line\n');
+  const packed = read(join(D, 'packed-refs'));
+  refused('a packed-refs line', /\S+packed-refs has a line git does not write/, () => w(join(D, 'packed-refs'), packed.replace('not a ref line\n', '')));
+  fs.rmSync(join(D, 'refs/remotes/box'), { recursive: true, force: true });
+  fs.mkdirSync(join(D, 'refs/remotes'), { recursive: true });
+  fs.symlinkSync(join(T, 'pcrefs'), join(D, 'refs/remotes/box'));
+  refused('refs/remotes/box a link', /\S+refs\/remotes\/box is a link/, () => fs.rmSync(join(D, 'refs/remotes/box')));
+  // a tool that prints a session-made file name raw (here a fake head): the FAIL line is cleaned
+  const odd = join(D, 'refs/heads/odd\x1b[31m');
+  w(odd, 'x\n');
+  exe(join(BIN, 'head'), `case "$*" in *odd*) printf 'head: cannot open %s\\n' "$3" >&2; exit 1 ;; esac; exec /usr/bin/head "$@"`);
+  refused('a raw control byte in a reason', /head: cannot open \S+refs\/heads\/odd\?\[31m$/, () => { fs.rmSync(odd); fs.rmSync(join(BIN, 'head')); });
+  // two repos, one refused: the other is still checked
+  const TW = join(PCH, 'code/acme/tool');
+  g(T, 'clone', '-q', pub('tool'), TW);
+  conf([`app ${WORK} ${D}`, `tool ${TW} ${join(TW, '.git')}`]);
+  fs.mkdirSync(join(D, 'reftable'));
+  c = check();
+  assert.equal(c.code, 1, c.out);
+  assert.match(c.out, /^app: FAIL: .* keeps its refs in a reftable/m);
+  assert.match(c.out, /^tool: ok \(box main [0-9a-f]{12}\)$/m);
+  assert.doesNotMatch(read(f('bwrap.log')), new RegExp(` ${D} `));
+});
+
+test('W112 F4: the installer rerun with its arguments read from the installed conf (the owner step\'s line) changes nothing and checks again', () => {
+  const s = installer();
+  fs.rmSync(join(PCH, '.ssh'), { recursive: true });
+  assert.equal(inst(s, ['--key']).code, 0);
+  w(join(PCH, '.claude/settings.json'), '{}\n');
+  const first = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+  assert.equal(first.code, 0, first.out);
+  const E = join(PCR, 'etc');
+  const p = spawnSync('bash', ['-c', `"${s}" $(sed -n 's/^BOX=//p' ${E}/pc-box-sync.conf) $(sed -n 's/^BOX_USER=//p' ${E}/pc-box-sync.conf) $(cut -d' ' -f2,3 ${E}/pc-box-sync.known_hosts) $(sed -n 's/^PC_HC_URL=//p' ${E}/pc-box-sync.conf)`],
+    { encoding: 'utf8', env: ENV(), timeout: 120000 });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  const out = p.stdout.trim().split('\n');
+  assert.equal(out[0], `installed: ${PCR}/usr/local/lib/pc-box-sync, ${E}/pc-box-sync.conf, ${E}/pc-box-sync.known_hosts, ${PCR}/etc/systemd/user/pc-box-sync.{service,timer}`);
+  assert.equal(out[1], 'settings: nothing to change');
+  assert.match(out[2], /^app: ok \(box main [0-9a-f]{12}\)$/);
+  assert.match(out[out.length - 1], /^pc-box-sync-install: OK: the timer runs each minute \(systemctl --user status pc-box-sync\.timer\); undo: \S+ --uninstall$/);
+  assert.equal(read(join(E, 'pc-box-sync.known_hosts')), `box-sync ssh-ed25519 ${KEYB64}\n`);
+  assert.match(read(join(E, 'pc-box-sync.conf')), new RegExp(`^BOX=box\nBOX_USER=owner\nPC_HC_URL=${HC}$`, 'm'));
+});
+
+test('W112 fix round 1: the installer\'s bwrap probe and --check run as the unit does: no new privileges, an empty environment, the unit\'s PATH', () => {
+  const s = installer();
+  fs.rmSync(join(PCH, '.ssh'), { recursive: true });
+  assert.equal(inst(s, ['--key']).code, 0);
+  w(join(PCH, '.claude/settings.json'), '{}\n');
+  exe(join(BIN, 'setpriv'), `printf '%s|' "$@" >>"${f('setpriv.log')}"; echo >>"${f('setpriv.log')}"; exec /usr/bin/setpriv "$@"`);
+  const p = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC], { LEAK: 'x' });
+  assert.equal(p.code, 0, p.out);
+  const log = read(f('setpriv.log')).trim().split('\n');
+  assert.equal(log.length, 2, log.join('\n'));
+  assert.match(log[0], /^--no-new-privs\|bwrap\|--die-with-parent\|/);
+  assert.equal(log[1], `--no-new-privs|env|-i|HOME=${PCH}|PATH=${ENV().PATH}|PC_BOX_SYNC_ROOT=${PCR}|${PCR}/usr/local/lib/pc-box-sync/pc-box-sync.sh|--check|`);
+  // with no test root, the unit's PATH, never the caller's
+  const src = read(s), unit = read(join(PCSRC, 'pc-box-sync.service'));
+  const fixed = (src.match(/^P=(\S+)$/m) || [])[1];
+  assert.equal(`Environment=PATH=${fixed}`, (unit.match(/^Environment=PATH=.*$/m) || [])[0]);
+  assert.match(src, /^\[ -z "\$R" \] \|\| P="\$PATH"$/m);
+  assert.match(src, /^setpriv --no-new-privs env -i HOME="\$HOME" PATH="\$P" PC_BOX_SYNC_ROOT="\$R" "\$LIB\/pc-box-sync\.sh" --check \|\| die /m);
 });

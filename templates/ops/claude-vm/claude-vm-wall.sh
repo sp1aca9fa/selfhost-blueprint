@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The host wall for the Claude VM (A75 plan section 2; docs/home-server.md section 10). Root only.
+# The host wall for the Claude VM (A75 plan section 2; docs/claude-vm.md section 4). Root only.
 #   load            renders claude-vm-wall.nft, adds the router's last known public address to wan4 in
 #                   the same nft transaction, checks both chains, saves the hash of `nft -j list table`
 #   verify          0 when the table, both chains and the saved hash match the live table; else 1, why

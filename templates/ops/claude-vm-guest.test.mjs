@@ -160,11 +160,13 @@ case " $* " in
   *" capture-pane "*) echo "> status" ;;
 esac`,
   // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent; $FAKE/audit-status, if there, is -s's whole
-  // output); a load locks it as -e 2 does. -l prints the loaded rules from $FAKE/audit-rules (none if absent).
+  // output); a load locks it as -e 2 does. -l prints the loaded rules from $FAKE/audit-rules, or `No rules` as
+  // auditctl does when none are loaded; then $FAKE/audit-l-err (if there) on stderr; it exits $FAKE/audit-l-rc (0).
   auditctl: `echo "auditctl $*" >>"$FAKE/log"
 case "$1" in
   -s) if [ -f "$FAKE/audit-status" ]; then cat "$FAKE/audit-status"; else echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"; fi ;;
-  -l) cat "$FAKE/audit-rules" 2>/dev/null || true ;;
+  -l) cat "$FAKE/audit-rules" 2>/dev/null || echo "No rules"; [ ! -f "$FAKE/audit-l-err" ] || cat "$FAKE/audit-l-err" >&2
+      exit "$(cat "$FAKE/audit-l-rc" 2>/dev/null || echo 0)" ;;
 esac`,
   augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
   sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
@@ -364,10 +366,39 @@ test('guest-setup: snapd purged where it is installed (its own updates read as t
   refused('rules loaded, not locked', () => { fs.rmSync(f('audit-status')); w(f('audit-enabled'), '1'); w(f('audit-rules'), '-w /etc/claude-vm -p wa -k g52-guard\n'); });
   refused('a syscall rule loaded', () => w(f('audit-rules'), '-a always,exit -F arch=b64 -S init_module -F key=g52-mod\n'));
   // not locked and no guard rule loaded: purged
-  fs.rmSync(f('audit-rules'));
-  fs.rmSync(f('log'));
-  assert.equal(setup().code, 0);
-  assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd'), log().join('\n'));
+  const purged = (why, arrange) => {
+    exe(join(BIN, 'snap'), 'exit 0');
+    w(f('audit-enabled'), '1');
+    for (const k of ['audit-rules', 'audit-l-err', 'audit-l-rc', 'log']) fs.rmSync(f(k), { force: true });
+    arrange();
+    const b = setup();
+    assert.equal(b.code, 0, `${why}: ${b.out}`);
+    assert.ok(log().includes('apt-get -o DPkg::Lock::Timeout=600 purge -y -q snapd'), `${why}: ${log().join('\n')}`);
+  };
+  purged('no rules', () => {});
+  // W112 (F9): -l's text is read whole: `No rules` alone, on either stream with any exit code, or exit 0 with only
+  // rules none of them the guard's, is unguarded; anything else (empty, an error, a stray line) is guarded
+  purged('No rules, exit 1', () => w(f('audit-l-rc'), '1'));
+  purged('No rules on stderr, exit 1', () => { w(f('audit-rules'), ''); w(f('audit-l-err'), 'No rules\n'); w(f('audit-l-rc'), '1'); });
+  // fix round 1: on exit 0 only stdout is the listing; a warning on stderr is not a line of it
+  purged('No rules, a warning on stderr, exit 0', () => w(f('audit-l-err'), 'WARNING - 32/64 bit syscall mismatch, you should specify an arch\n'));
+  purged('a rule, a warning on stderr, exit 0', () => { w(f('audit-rules'), '-w /etc/passwd -p wa -k identity\n'); w(f('audit-l-err'), 'WARNING - 32/64 bit syscall mismatch\n'); });
+  purged('another tool\'s rule only', () => w(f('audit-rules'), '-w /etc/passwd -p wa -k identity\n-a always,exit -F arch=b64 -S mount -F key=mounts\n'));
+  const guarded = (why, arrange) => refused(why, () => {
+    exe(join(BIN, 'snap'), 'exit 0');
+    w(f('audit-enabled'), '1');
+    for (const k of ['audit-rules', 'audit-l-err', 'audit-l-rc']) fs.rmSync(f(k), { force: true });
+    arrange();
+  });
+  guarded('-l an error, exit 1', () => { w(f('audit-rules'), ''); w(f('audit-l-err'), 'Error sending rule list data request (Operation not permitted)\n'); w(f('audit-l-rc'), '1'); });
+  guarded('-l empty, exit 1', () => { w(f('audit-rules'), ''); w(f('audit-l-rc'), '1'); });
+  guarded('-l empty, exit 0', () => w(f('audit-rules'), ''));
+  guarded('No rules plus a line', () => w(f('audit-rules'), 'No rules\nError receiving audit netlink packet\n'));
+  guarded('No rules plus a line, exit 1', () => { w(f('audit-rules'), 'No rules\n'); w(f('audit-l-err'), 'Error receiving audit netlink packet\n'); w(f('audit-l-rc'), '1'); });
+  guarded('a line that is not a rule, exit 0', () => w(f('audit-rules'), '-w /etc/passwd -p wa -k identity\nError receiving audit netlink packet\n'));
+  guarded('a rule exit 1', () => { w(f('audit-rules'), '-w /etc/passwd -p wa -k identity\n'); w(f('audit-l-rc'), '1'); });
+  guarded('a g52 rule among others', () => w(f('audit-rules'), '-w /etc/passwd -p wa -k identity\n-w /etc/claude-vm -p wa -k g52-guard\n'));
+  for (const k of ['audit-rules', 'audit-l-err', 'audit-l-rc']) fs.rmSync(f(k), { force: true });
   // an auditctl that cannot tell: no purge either
   refused('auditctl fails', () => { exe(join(BIN, 'snap'), 'exit 0'); w(f('audit-enabled'), '1'); exe(join(BIN, 'auditctl'), 'exit 1'); });
 });
@@ -468,6 +499,25 @@ test('guest-setup: a listed unit running or starting when masked is stopped, and
   assert.match(verify().out, /^verify: no snapd or fwupd: ok$/m); // its own line (a second verify run here trips a later, unrelated check)
 });
 
+// W112 criterion 5: a verify FAIL that names the install as its fix also removes the setup stamp (else install.sh
+// skips the guest setup and the fix never runs). Each line naming the install is the INSTALL text or sets ins=1,
+// which ends in fail_install; $INSTALL is used only by fail_install, which removes the stamp.
+test('vm-verify: every FAIL that names the install goes through fail_install, which removes the stamp (W112)', () => {
+  const code = (n) => read(join(GUEST, n)).split('\n').map((l, i) => [`${n}:${i + 1}`, l]).filter(([, l]) => !/^\s*#/.test(l));
+  const lines = [...code('vm-verify.sh'), ...code('vm-verify-ops.sh')];
+  // fix round 1: any wording of the install as a fix (run, rerun or re-run the install(er), claude-vm install)
+  const names = lines.filter(([, l]) => /\b(re-?run|run)\s+(sudo\s+)?(the\s+)?(claude-vm[- ])?install(\b|er)|claude-vm[- ]install|install\.sh/i.test(l));
+  assert.ok(names.length >= 3, names.join('\n'));
+  for (const [at, l] of names) assert.ok(/^INSTALL="run sudo claude-vm-install /.test(l) || /\bins=1\b/.test(l), `${at} names the install outside fail_install: ${l}`);
+  const fi = lines.filter(([, l]) => /^fail_install\(\)/.test(l));
+  assert.equal(fi.length, 1);
+  assert.match(fi[0][1], /^fail_install\(\) \{ rm -f "\$STAMP"; check "\$1" 1 "\$2: \$INSTALL"; \}/);
+  assert.deepEqual(lines.filter(([, l]) => /\$\{?INSTALL\b/.test(l)).map(([at]) => at), [fi[0][0]], '$INSTALL used only in fail_install');
+  const ins = lines.filter(([, l]) => /"\$ins"/.test(l));
+  assert.equal(ins.length, 1, ins.join('\n'));
+  assert.match(ins[0][1], /^elif \[ "\$ins" = 1 \]; then fail_install /);
+});
+
 // W109 review 2: snapd back where the purge would trip the guard (rules loaded, locked or unreadable): verify names a
 // new VM and keeps the stamp (the install cannot purge there); where it would not, it names the install.
 test('vm-verify: snap installed names a new VM when audit_guarded, keeping the stamp; else the install (W109)', () => {
@@ -486,6 +536,21 @@ test('vm-verify: snap installed names a new VM when audit_guarded, keeping the s
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /^verify: no snapd or fwupd: FAIL snap installed: run sudo claude-vm-install \(the setup stamp is removed, so its guest setup runs again\)$/m);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')), 'the stamp removed');
+  // W112 (F9): verify reads -l as the install does: `No rules` with exit 1 names the install; an error text a new VM
+  const named = (why, arrange, re, stamp) => {
+    fresh();
+    verifyReady();
+    exe(join(BIN, 'snap'), 'exit 0');
+    w(f('audit-enabled'), '1');
+    arrange();
+    const v = verify();
+    assert.equal(v.code, 1, `${why}: ${v.out}`);
+    assert.match(v.out, re, why);
+    assert.equal(fs.existsSync(r('var/lib/claude-vm/setup.sha')), stamp, `${why}: the stamp`);
+  };
+  named('No rules, exit 1', () => w(f('audit-l-rc'), '1'), /^verify: no snapd or fwupd: FAIL snap installed: run sudo claude-vm-install /m, false);
+  named('-l an error', () => { w(f('audit-rules'), ''); w(f('audit-l-err'), 'Error sending rule list data request\n'); w(f('audit-l-rc'), '1'); },
+    /^verify: no snapd or fwupd: FAIL snap installed and the audit rules are loaded, locked or unreadable: make a new VM /m, true);
 });
 
 // fix 1b items 25 and 11: the wrapper at /usr/bin/git and /usr/local/bin/git over the diverted package git;

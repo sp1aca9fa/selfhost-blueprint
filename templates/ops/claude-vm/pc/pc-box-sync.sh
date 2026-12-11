@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pc-box-sync: the PC's side of the branch sync (W111 plan piece 5; docs/home-server.md section 10), run by
+# pc-box-sync: the PC's side of the branch sync (W111 plan piece 5; docs/claude-vm.md section 9), run by
 # the user unit pc-box-sync.timer (at login, each minute) outside Claude's sandbox, root-owned in
 # /usr/local/lib/pc-box-sync. Per repo of /etc/pc-box-sync.conf, over ~/.ssh/box-sync (the box's host key pinned):
 #   out   the work repo's pc/* -> the unit's bare repo -> the box (push --prune; pc/verify-* are verify's: never
@@ -17,8 +17,9 @@
 # folder (dev:ino) seen at the repo's start, or git does not run (a link swapped in after the checks).
 # F8: failure time counts between runs under 5 min apart; over an hour awake, one PC_HC_URL/fail per episode
 # (retried until sent); a success ping on recovery and daily; any other non-zero exit counts as a failed run
-# too, and a health file that cannot be written pings /fail at once. Exit 0 well or busy, 1 a failure, 2 usage.
-#   pc-box-sync.sh [--check]     --check: each repo's box main (the installer's test)
+# too (a SIGTERM, the unit's timeout, included: W112), and a health file that cannot be written pings /fail at
+# once. Exit 0 well or busy, 1 a failure, 2 usage, 143 stopped by SIGTERM.
+#   pc-box-sync.sh [--check]     --check: each repo's box main and the timer's refusals (the installer's test)
 set -euo pipefail
 export LC_ALL=C; umask 077; NAME=pc-box-sync
 fail() { FW="$*"; echo "$NAME: FAIL: $*"; exit 1; }
@@ -53,15 +54,28 @@ done <"$CONF"
 [ "${#NAMES[@]}" -gt 0 ] || fail "$CONF lists no repo"
 # The ping (F8): health holds "last <t> fail <0|1> failsec <s> sent <0|1> okping <t> recover <0|1>".
 ping() { [ -n "$PC_HC_URL" ] && curl -fsS -m 10 -o /dev/null --data-raw "$2" "$PC_HC_URL$1" 2>/dev/null; }
+# W112 (W111 adversarial-3 finding 1): a failing run adds the gap before it (from its start, r2 fix 2a) and its own
+# length, the length only up to RUNMAX: the unit's TimeoutStartSec (600 s), plus systemd's default TimeoutStopSec
+# (90 s, the time this script's exit trap has after the timeout's SIGTERM), plus 10 s. A longer run can only have
+# been suspended (the PC slept): its length is not awake time. A run by hand, awake past RUNMAX, adds no length
+# either (a later /fail, never a false one). pc-box-sync.test.mjs ties RUNMAX to pc-box-sync.service.
+RUNMAX=700
 health() {
-  local now last=0 fl=0 fs=0 sent=0 okp=0 rec=0 h g
+  # W112: a SIGTERM from here on is ignored, by this call and by the children it starts (curl inherits the ignore;
+  # its -m 10 bounds it), so this run's record is always written; systemd's SIGKILL 90 s on is the only stop.
+  trap '' TERM
+  local now last=0 fl=0 fs=0 sent=0 okp=0 rec=0 h g d t0
   now="$(date +%s)"
   h="$(head -c 200 "$ST/health" 2>/dev/null)" || h=""
   [[ "$h" =~ ^last\ ([0-9]{1,12})\ fail\ ([01])\ failsec\ ([0-9]{1,12})\ sent\ ([01])\ okping\ ([0-9]{1,12})\ recover\ ([01])$ ]] &&
     read -r last fl fs sent okp rec <<<"${BASH_REMATCH[*]:1}"
   if [ "$1" = 1 ]; then
-    # The gap from this run's start (r2 fix 2a): a run killed at its timeout still counts its whole length.
-    if [ "$fl" = 1 ]; then g=$((${T0:-$now} - last)); [ "$g" -lt 0 ] || [ "$g" -ge 300 ] || fs=$((fs + now - last)); else fs=0 sent=0; fi
+    # The gap from this run's start (r2 fix 2a), after a failed run only; the run's own length always (the first
+    # failing run included: a run killed at its timeout still counts its whole length), up to RUNMAX.
+    t0="${T0:-$now}" && g=$((t0 - last)) && d=$((now - t0))
+    [ "$d" -ge 0 ] && [ "$d" -le "$RUNMAX" ] || d=0
+    if [ "$fl" = 1 ]; then [ "$g" -lt 0 ] || [ "$g" -ge 300 ] || fs=$((fs + g)); else fs=0 sent=0; fi
+    fs=$((fs + d))
     fl=1
     if [ "$fs" -gt 3600 ] && [ "$sent" = 0 ] && ping /fail "$NAME: failing for $((fs / 60)) min (awake): $2; status in ~/.local/state/pc-box-sync/status"; then sent=1 rec=0; fi
   else
@@ -75,8 +89,19 @@ health() {
 }
 
 # Fix 7a: from here a non-zero exit with no health call (a missing key, set -e on a full disk) is a failed run.
-HDONE="" FW=""
+# W112: T0 (the run's start) never comes from the environment.
+HDONE="" FW="" T0="" NEWST="" r="" dir=""
 [ -n "$CHECK" ] || trap 'rc=$?; [ "$rc" = 0 ] || [ -n "$HDONE" ] || { mkdir -p "$ST" 2>/dev/null; health 1 "exit $rc: ${FW:-a step failed}"; } || true' EXIT
+# W112 1b: bash runs the EXIT trap with $? = 0 when a SIGTERM (the unit's timeout, a shutdown) ends it, so the
+# run would count nothing; this exits 143 instead, naming where it stood (health ignores TERM once it starts).
+# Fix round 1: once the run's status is being gathered, the status is written too, with the step it stopped in.
+on_term() {
+  FW="stopped by SIGTERM during ${r:-setup}${dir:+ $dir} (the unit timeout or a shutdown)"
+  [ ! -f "${NEWST:-}" ] || { echo "$r${dir:+ $dir} stopped by SIGTERM" >>"$NEWST"; t=$(date +%s)
+    { echo "last-run $t $((t - T0))"; cat "$NEWST"; } >"$ST/status.tmp" && mv -f "$ST/status.tmp" "$ST/status"; } 2>/dev/null || true
+  exit 143
+}
+[ -n "$CHECK" ] || trap on_term TERM
 [ -r "$KEY" ] || fail "no key $KEY (run pc-box-sync-install.sh --key)"
 [ -s "$KH" ] || fail "no pinned box host key $KH (run pc-box-sync-install.sh)"
 URL="$BOX_USER@$BOX"
@@ -122,19 +147,6 @@ bare_reset() {
     rm -rf "$1/hooks" "$1/info/attributes" "$1/info/grafts" "$1/FETCH_HEAD"
 }
 
-# --check (the installer's test): each repo's box main, then the jail run once for real (r2 fix 4: a read of the
-# work repo's objects with both binds and the dev:ino pin).
-if [ -n "$CHECK" ]; then
-  rc=0
-  for i in "${!NAMES[@]}"; do
-    r="${NAMES[$i]}" D="${DIRS[$i]}" B="$DATA/${NAMES[$i]}.git"
-    o="$(gx -- ls-remote "$URL:$r" refs/heads/main 2>&1)" && [[ "$o" =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]] ||
-      { echo "$r: FAIL $(grep -m1 . <<<"$o" | clean | cut -c1-160)"; rc=1; continue; }
-    m="${BASH_REMATCH[1]:0:12}" DI="$(stat -c %d:%i "$D" 2>/dev/null)" || DI=none
-    o="$(bare_reset "$B" 2>&1 || echo "cannot set up $B"; wo count-objects 2>&1 >/dev/null)" && [ -z "$o" ] && echo "$r: ok (box main $m)" && continue
-    echo "$r: FAIL jail: $(grep -m1 . <<<"$o" | clean | cut -c1-160)"; rc=1
-  done; exit "$rc"
-fi
 no() { echo "$*" >&2; return 1; }
 # packed <git folder> <prefix>: "<name> <sha>" of packed-refs under the prefix; any line not a header, a
 # peeled line or "<sha> refs/..." fails.
@@ -175,6 +187,23 @@ borrowed() {
   [ ! -L "$o" ] && [ ! -L "$a" ] && { [ ! -e "$a" ] || { [ -f "$a" ] && [ ! -s "$a" ]; }; } && [ ! -e "$o/info/http-alternates" ] &&
     [ ! -L "$o/info/http-alternates" ] && x="$(find "$o" -maxdepth 2 -type l -print -quit 2>&1)" && [ -z "$x" ] || { WHY="borrowed objects not read: $o has alternates or a link"; return 1; }
 }
+# --check (the installer's test): each repo's box main, then the refusals the timer makes (W112: refs_of on
+# refs/heads/ and refs/remotes/box/, borrowed), then the jail run once for real (r2 fix 4: a read of the work
+# repo's objects with both binds and the dev:ino pin).
+if [ -n "$CHECK" ]; then
+  rc=0
+  for i in "${!NAMES[@]}"; do
+    r="${NAMES[$i]}" D="${DIRS[$i]}" B="$DATA/${NAMES[$i]}.git" WHY=""
+    o="$(gx -- ls-remote "$URL:$r" refs/heads/main 2>&1)" && [[ "$o" =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]] ||
+      { echo "$r: FAIL $(grep -m1 . <<<"$o" | clean | cut -c1-160)"; rc=1; continue; }
+    m="${BASH_REMATCH[1]:0:12}"
+    o="$(refs_of "$D" refs/heads/ 2>&1 >/dev/null && refs_of "$D" refs/remotes/box/ 2>&1 >/dev/null)" && o="" && borrowed ||
+      { echo "$r: FAIL: $(grep -m1 . <<<"${o:-$WHY}" | clean | cut -c1-160)"; rc=1; continue; }
+    DI="$(stat -c %d:%i "$D" 2>/dev/null)" || DI=none
+    o="$(bare_reset "$B" 2>&1 || echo "cannot set up $B"; wo count-objects 2>&1 >/dev/null)" && [ -z "$o" ] && echo "$r: ok (box main $m)" && continue
+    echo "$r: FAIL jail: $(grep -m1 . <<<"$o" | clean | cut -c1-160)"; rc=1
+  done; exit "$rc"
+fi
 # The box's branch-name rule (box-sync-pre-receive.sh).
 okname() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,195}$ ]] && [[ "$1/" != *..* && "$1/" != *//* && "$1/" != */.* && "$1/" != *./ && "$1/" != *.lock/* ]]; }
 # tab <lines> <array name>: "<name> <sha>" lines into an associative array, names of the rule only.
@@ -308,7 +337,7 @@ flock -n 8 || { echo "$NAME: busy (a run is going)"; exit 0; }
 T0="$(date +%s)" E="$ST/.err" NEWST="$ST/status.new" FAILS=()
 : >"$NEWST"
 for i in "${!NAMES[@]}"; do
-  r="${NAMES[$i]}" D="${DIRS[$i]}" B="$DATA/${NAMES[$i]}.git" HB="" ok_in=""
+  r="${NAMES[$i]}" D="${DIRS[$i]}" B="$DATA/${NAMES[$i]}.git" HB="" ok_in="" dir=""
   DI="$(stat -c %d:%i "$D" 2>/dev/null)" || DI=none # an lstat: a link's own inode never equals the folder's
   for dir in out in held main; do
     WHY="" MAIN=""
@@ -320,6 +349,7 @@ for i in "${!NAMES[@]}"; do
     else echo "$r $dir fail ${WHY:-$(first)}" >>"$NEWST"; FAILS+=("$r $dir"); fi
   done
 done
+r=finishing dir=""
 T1="$(date +%s)"; { echo "last-run $T1 $((T1 - T0))"; cat "$NEWST"; } >"$ST/status.tmp" && mv -f "$ST/status.tmp" "$ST/status"
 rm -f "$NEWST" "$E"
 [ "${#FAILS[@]}" -gt 0 ] || { health 0 ""; echo "$NAME: OK: ${#NAMES[@]} repo(s) in $((T1 - T0)) s"; exit 0; }
