@@ -349,28 +349,8 @@ for l in "${LINKS[@]}"; do
   [ -d "$(dirname "${l#*:}")" ] || change mkdir -p "$(dirname "${l#*:}")"
   change ln -sfn "$VMLIB/${l%%:*}" "${l#*:}"
 done
-# W114 triage 2 items 1-3: libguestfs's fixed appliance (kernel, initrd, root), built here, outside reset's
-# cage, which hides the kernel's modules and keeps nothing from one launch to the next; root's, 0700, read only in
-# the cage. Rebuilt when a part is missing or libguestfs-tools changed (its packages come from one source, upgraded
-# together); the uninstall removes it with this folder. Then one launch in the cage on a blank disk proves the copy
-# can work on this box (claude-vm-guard.py gf-selftest): the install fails, with why, when it cannot.
+# W114 triage 2 items 1-3, W118.1: libguestfs's fixed appliance, kept current and self-tested at the end (below).
 APPL="$VMLIB/appliance"
-gfver="$(dpkg-query -W -f='${Version}' libguestfs-tools 2>/dev/null)" || gfver=""
-[ -n "$gfver" ] || [ "$DRY" = 1 ] || fail "cannot read libguestfs-tools's version (dpkg-query -W libguestfs-tools)"
-if [ ! -f "$APPL/README.fixed" ] || [ ! -s "$APPL/kernel" ] || [ ! -s "$APPL/initrd" ] || [ ! -s "$APPL/root" ] || [ "$(cat "$APPL/.version" 2>/dev/null)" != "$gfver" ]; then
-  echo "$NAME: building libguestfs's appliance for libguestfs-tools ${gfver:-(not installed yet)} in ${APPL#"$R"} (a few minutes)"
-  [ ! -e "$APPL.new" ] || change rm -rf "$APPL.new"
-  change libguestfs-make-fixed-appliance "$APPL.new" || fail "libguestfs-make-fixed-appliance ${APPL#"$R"}.new failed (its output above); the appliance in use is unchanged"
-  printf '%s\n' "$gfver" >"$W/gfver"
-  change install -m 600 "$W/gfver" "$APPL.new/.version"
-  change chmod 700 "$APPL.new"
-  [ ! -e "$APPL" ] || change rm -rf "$APPL"
-  change mv -T "$APPL.new" "$APPL"
-fi
-if [ "$DRY" = 0 ]; then
-  x="$(GUARD_LOG="$R/var/log/claude-vm-guard" GUARD_APPLIANCE="$APPL" /usr/bin/python3 -I "$VMLIB/claude-vm-guard.py" gf-selftest 2>&1)" ||
-    fail "reset's copy of the VM's logs cannot work on this box (claude-vm-guard.py gf-selftest): $(head -c 600 <<<"${x:-no output}" | clean | tr '\n' ' ')"
-fi
 put "$SRC/qemu-hook" "$HOOK" 755
 HOOKNEW="$PUT"
 # W114: conntrack's accounting (the key exists only once the module is loaded: its modules-load line keeps it on
@@ -661,7 +641,15 @@ else
 fi
 # The sync's timer once the VM has its side (vm-sync-ops.sh, above).
 [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-sync.timer
+# W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
+# is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
+# logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,
+# so a failure here leaves the rest in place; the install fails, with why. Uninstall removes it with $VMLIB.
+gf_appliance "$APPL" "$VMLIB/claude-vm-guard.py" "$R/var/log/claude-vm-guard" install || fail "$GFWHY"
 
+# W118 triage 1 item 1: a new appliance alone needs no new verify; a VM not enabled (a changed guest setup took
+# the mark, even on a run that failed after it) always does
 if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"
-elif [ "$CHANGED" = 0 ]; then echo "$NAME: nothing to change"
-else echo "$NAME: stage 1 done, run verify"; fi
+elif [ ! -e "$VMENABLED" ] || [ "$CHANGED" = 1 ]; then echo "$NAME: stage 1 done, run verify"
+elif [ "$GF_BUILT" = 1 ]; then echo "$NAME: appliance rebuilt and self-tested; nothing else to change"
+else echo "$NAME: nothing to change"; fi

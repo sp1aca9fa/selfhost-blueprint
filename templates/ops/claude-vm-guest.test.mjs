@@ -4,7 +4,7 @@
 // bare repos under $FAKE/remotes; a push is refused as GitHub refuses a read-only key), id, systemctl,
 // systemd-tmpfiles, chown, apparmor_parser, bwrap, curl; node, corepack and claude are fake programs in the
 // fake home. Real: git, ssh-keygen, python3, coreutils.
-import { test, before, beforeEach, afterEach } from 'node:test';
+import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -14,6 +14,14 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
+// W118 criterion 4: the scripts run in each test's own folder (run() below). This process works in a trap folder
+// holding an empty .claude/settings.json, as the sandbox's placeholder at the repo root: a script started without
+// its own folder would load it (the fake claude reads .claude/settings.json from where it runs), wherever node runs.
+const CWD0 = process.cwd(), TRAP = fs.mkdtempSync(join(tmpdir(), 'claude-vm-guest-cwd-'));
+fs.mkdirSync(join(TRAP, '.claude'));
+fs.writeFileSync(join(TRAP, '.claude', 'settings.json'), '');
+process.chdir(TRAP);
+after(() => { process.chdir(CWD0); fs.rmSync(TRAP, { recursive: true, force: true }); });
 const GUEST = join(OPS, 'claude-vm', 'guest');
 const which = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash env cat sed cut mkdir rm mv readlink dirname grep cp awk cmp install ln chmod mktemp tail head ' +
@@ -253,7 +261,7 @@ afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, GUEST_ROOT: ROOT, FAKE, BIN, TZ: 'UTC', LC_ALL: 'C', HOME: '/nonexistent', TMPDIR: join(T, 'tmp'), ...extra });
 const STAMP = 'a'.repeat(64);
 function run(script, args, env = {}) {
-  const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, script), ...args], { encoding: 'utf8', env: ENV(env), timeout: 120000 });
+  const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, script), ...args], { cwd: T, encoding: 'utf8', env: ENV(env), timeout: 120000 });
   return { code: p.status, out: p.stdout + p.stderr };
 }
 const setup = (env) => run('guest-setup.sh', ['--stamp', STAMP], env);

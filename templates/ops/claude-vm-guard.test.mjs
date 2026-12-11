@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
@@ -1152,9 +1152,15 @@ print(json.dumps(out))
 // systemd-run runs its command (RuntimeMaxSec as timeout); journalctl and conntrack answer from $T; all log to $T/<log>
 function forensicFakes(bin, log = 'log') {
   const fk = {
+    // W118 triage 1 item 2: an export's unit starts with its lock held (exportlock 1: an exclusive try fails)
     'systemd-run': `echo "systemd-run $*" >>"$T/${log}"; m=600
+case "$1" in --unit=claude-vm-incident-*) flock -n "$GUARD_LOG/incidents/.export.lock" true; echo "exportlock $?" >>"$T/${log}" ;; esac
 while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
 timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,  // systemd-run --wait: a unit stopped at RuntimeMaxSec gives 1
+    // W118 triage 1 item 3: only the exact query of the running export units is answered ($T/incident-units)
+    systemctl: `echo "systemctl $*" >>"$T/sysctl"; [ ! -f "$T/list-units-fail" ] || exit 1
+[ "$*" = 'list-units --state=active,activating --plain --no-legend claude-vm-incident-*' ] && { cat "$T/incident-units" 2>/dev/null; exit 0; }
+exit 0`,
     journalctl: `echo "journalctl $*" >>"$T/${log}"; [ ! -f "$T/jhang" ] || exec sleep 30; [ ! -f "$T/jslow" ] || sleep 2; [ ! -f "$T/jfail" ] || { rm -f "$T/jfail"; exit 1; }; cat "$T/journal" 2>/dev/null || echo "2026-12-10T10:00:00.000000+0000 box kernel: newest line"`,
     conntrack: `echo "conntrack $*" >>"$T/${log}"; [ "$1" != -L ] || cat "$T/flows" 2>/dev/null`,
   };
@@ -1441,4 +1447,133 @@ test('W114 triage 2 item 6: run refuses, in the record and on stderr, without a 
     assert.deepEqual(rec.map((j) => j.guard), ['refused'], ip);
     fs.rmSync(T, { recursive: true, force: true });
   }
+});
+
+test('W118.5: a trip\'s journal export leaves room for a VM-log copy that holds its lock (its cap, or all the room when unreadable); a lock file nobody holds counts nothing', () => {
+  const run = (content, hold) => {
+    const T = fs.mkdtempSync(join(tmpdir(), 'w118-5-'));
+    const lock = join(T, 'rec/incidents/.copy.lock');
+    if (content !== undefined) w(lock, content);
+    const h = hold ? spawn('flock', ['-s', lock, 'sleep', '30'], { stdio: 'ignore' }) : null;
+    for (let i = 0; h && i < 100 && spawnSync('flock', ['-n', lock, 'true']).status === 0; i++) spawnSync('sleep', ['0.05']);
+    try {
+      const o = harness(T, `g.act([('trip', 'x', False)], {'now': 60.0}); done()`, { INCIDENTS_MAX_GB: '2' });
+      return { files: fs.readdirSync(o.inc('19700101T000100Z')).sort(), rec: o.rec, export: fs.existsSync(join(T, 'rec/incidents/.export.lock')) };
+    } finally {
+      if (h) h.kill();
+      fs.rmSync(T, { recursive: true, force: true });
+    }
+  };
+  // 2 GiB for all folders, the export's 1 GiB fits; a copy holding a 1 GiB cap does not leave room for it
+  assert.ok(!run(undefined, false).files.includes('skipped.txt'));
+  const held = run(`${2 ** 30}\n`, true);
+  assert.deepEqual(held.files, ['skipped.txt', 'trip.json']);
+  assert.match(held.rec, /"skipped":"nothing was copied: the incident folders hold over 2 GiB/);
+  assert.deepEqual(run(`${2 ** 20}\n`, true).files.includes('skipped.txt'), false, 'a 1 MiB cap still leaves room');
+  assert.deepEqual(run('garbage\n', true).files, ['skipped.txt', 'trip.json'], 'an unreadable cap counts as all the room');
+  assert.deepEqual(run('-5\n', true).files, ['skipped.txt', 'trip.json'], 'a negative cap counts as all the room');
+  const free = run(`${2 ** 30}\n`, false);
+  assert.ok(!free.files.includes('skipped.txt'), 'a lock file no copy holds counts nothing');
+  assert.ok(free.export, 'the export holds its own lock for the copy to see');
+});
+
+test('W118.3: the staging check takes exactly the expected names, each a plain file with one link, never followed', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w118-take-'));
+  const S = join(T, 'stage'), out = join(T, 'outside');
+  const py = `import importlib.util, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+try:
+    g.take(sys.argv[2], sys.argv[3:]); print('ok')
+except OSError as e:
+    print(e)`;
+  const take = (want) => spawnSync('python3', ['-I', '-c', py, GUARD, S, ...want], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } }).stdout.trim();
+  const reset = () => { fs.rmSync(S, { recursive: true, force: true }); fs.mkdirSync(S); };
+  reset();
+  w(join(S, 'sda'), 'x');
+  assert.equal(take(['sda']), 'ok');
+  assert.equal(take(['sda', 'x']), 'the copy left other files than expected: sda');
+  assert.equal(take(['y']), 'the copy left other files than expected: sda');
+  reset();
+  assert.equal(take(['sda']), 'the copy left other files than expected: none');
+  w(out, 'box file');
+  fs.symlinkSync(out, join(S, 'sda'));
+  assert.equal(take(['sda']), 'sda is not a plain file', 'a symlink to a box file');
+  reset();
+  fs.linkSync(out, join(S, 'sda'));
+  assert.equal(take(['sda']), 'sda is not a plain file', 'a hard link to a box file');
+  reset();
+  fs.mkdirSync(join(S, 'sda'));
+  assert.equal(take(['sda']), 'sda is not a plain file', 'a folder');
+  fs.rmSync(T, { recursive: true, force: true });
+});
+
+test('W118.6: the cage write probe names every path it could write in and its staging folder, under dash and POSIX bash, and ends 0', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w118-probe-'));
+  const [W1, W2] = [join(T, 'w1'), join(T, 'w2')];
+  fs.mkdirSync(W1), fs.mkdirSync(W2);
+  const py = 'import importlib.util, sys\nspec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\nprint(g.PROBE_SH)';
+  const sh = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } }).stdout.replace(/\n$/, '');
+  assert.match(sh, /^for p in \/ .* "\$2" "\$1"; do /);
+  // the same loop over a path no one can write in (twice) and a writable one: a failed redirection skips only its path
+  const t = sh.replace(/^for p in [^;]*;/, `for p in /proc/sys ${W1} /proc/sys "$1";`);
+  for (const shell of [['/bin/sh', '-c'], ['bash', '--posix', '-c']]) {
+    const p = spawnSync(shell[0], [...shell.slice(1), t, 'sh', W2], { encoding: 'utf8', timeout: 20000 });
+    assert.deepEqual([p.status, p.stdout], [0, `${W1}\n${W2}\n`], `${shell.join(' ')}: ${p.stderr}`);
+    assert.deepEqual([fs.readdirSync(W1), fs.readdirSync(W2)], [[], []], 'the probe file is removed');
+  }
+  fs.rmSync(T, { recursive: true, force: true });
+});
+
+test('W118 triage 1 items 2-4: an export holds its lock, naming its unit, before it reads the copy\'s and while its unit runs; it asks systemd only for the running export units and counts each one an earlier daemon left (a failed query as one)', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w118-t1-'));
+  const o = harness(T, `seen = []
+orig = g.held
+def held(p):
+    if p == g.COPY_LOCK:
+        seen.append(orig(g.EXPORT_LOCK))
+    return orig(p)
+g.held = held
+g.act([('trip', 'x', False)], {'now': 60.0}); done(); print(json.dumps(seen))`);
+  assert.equal(o.out.trim().split('\n').pop(), '[true]', 'the export lock is held when the copy lock is read');
+  assert.match(o.log, /^systemd-run --unit=claude-vm-incident-19700101T000100Z --collect /m);
+  assert.match(o.log, /^exportlock 1$/m);
+  assert.equal(fs.readFileSync(o.inc('.export.lock'), 'utf8'), 'claude-vm-incident-19700101T000100Z\n');
+  assert.deepEqual(fs.readFileSync(join(T, 'sysctl'), 'utf8').trim().split('\n'), ['systemctl list-units --state=active,activating --plain --no-legend claude-vm-incident-*']);
+  fs.rmSync(T, { recursive: true, force: true });
+  // 2 GiB for all folders: this export's 1 GiB fits; another unit's most (1 GiB + 2 x 50 MiB) does not
+  const trip = (setup, pre = '') => {
+    const U = fs.mkdtempSync(join(tmpdir(), 'w118-t1-'));
+    setup(U);
+    const m = harness(U, `${pre}g.act([('trip', 'x', False)], {'now': 60.0}); done()`, { INCIDENTS_MAX_GB: '2' });
+    const sk = m.inc('19700101T000100Z/skipped.txt');
+    const none = fs.existsSync(sk) && fs.readFileSync(sk, 'utf8').startsWith('nothing was copied'); // a busy trip skips only its journal
+    fs.rmSync(U, { recursive: true, force: true });
+    return none;
+  };
+  assert.equal(trip(() => {}), false);
+  assert.equal(trip((U) => w(join(U, 'incident-units'), 'claude-vm-incident-19700101T000000Z.service loaded active running x\n')), true, 'a unit an earlier daemon left');
+  assert.equal(trip((U) => w(join(U, 'list-units-fail'))), true, 'a failed query');
+  assert.equal(trip((U) => w(join(U, 'incident-units'), 'other.service loaded active running x\n')), false, 'only export units count');
+  // this daemon's own export still running: counted once (in BUSY), never again as its unit; a second one does not fit
+  const own = (U) => w(join(U, 'incident-units'), 'claude-vm-incident-19700101T000000Z.service loaded active running x\n');
+  assert.equal(trip(own, "g.BUSY.append('19700101T000000Z')\n"), false, 'its own unit counted once');
+  assert.equal(trip(own, "g.BUSY.extend(['19700101T000000Z', '19700101T000001Z'])\n"), true, 'two running exports');
+});
+
+test('W118 triage 1 item 8: the probe also tries to open the scratch disk for writing, adding nothing to it', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w118-probe3-'));
+  const W = join(T, 'w'), disk = join(T, 'disk');
+  fs.mkdirSync(W);
+  w(disk, 'qcow');
+  const py = 'import importlib.util, sys\nspec = importlib.util.spec_from_file_location("g", sys.argv[1]); g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\nprint(g.PROBE_SH)';
+  const sh = spawnSync('python3', ['-I', '-c', py, GUARD], { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', GUARD_LOG: join(T, 'rec') } }).stdout.replace(/\n$/, '');
+  const t = sh.replace(/^for p in [^;]*;/, 'for p in "$1";');
+  for (const shell of [['/bin/sh', '-c'], ['bash', '--posix', '-c']]) {
+    let p = spawnSync(shell[0], [...shell.slice(1), t, 'sh', W, '/nonexistent', disk], { encoding: 'utf8', timeout: 20000 });
+    assert.deepEqual([p.status, p.stdout], [0, `${W}\n${disk}\n`], shell.join(' '));
+    assert.equal(fs.readFileSync(disk, 'utf8'), 'qcow');
+    p = spawnSync(shell[0], [...shell.slice(1), t, 'sh', W, '/nonexistent', join(T, 'none/disk')], { encoding: 'utf8', timeout: 20000 });
+    assert.deepEqual([p.status, p.stdout], [0, `${W}\n`], shell.join(' '));
+  }
+  fs.rmSync(T, { recursive: true, force: true });
 });

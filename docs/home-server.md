@@ -288,7 +288,6 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `repos.conf`), read the commits, type `yes`; a refused one goes through the PC instead |
 | After signing out of all devices | `claude-vm signin` (token mode: a new token, `claude-vm set-token`) |
 | After a change to the scripts | the first row's copy and `install.sh` again; a conf change alone: `sudo claude-vm-install`. If it ends saying to run verify, verify and enable |
-| After the box's updates bring a new `libguestfs-tools` | `sudo claude-vm-install`: it rebuilds the appliance the reset reads the VM's logs with (a few minutes) and tests it; until then a reset's copy may fail |
 | Stop or reboot the box | `sudo box-stop --reboot` or `--poweroff` shuts the VM down cleanly; `--stop-only` leaves it running (section 8) |
 
 **When something trips.**

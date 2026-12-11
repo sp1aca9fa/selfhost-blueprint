@@ -107,3 +107,104 @@ render() {
   ! [[ "$out" =~ @[A-Z0-9_]+@ ]] || { echo "$NAME: FAIL: ${BASH_REMATCH[0]} left unfilled in $1" >&2; return 1; }
   printf '%s\n' "$out"
 }
+
+# W118.1: libguestfs's fixed appliance (kernel, initrd, root; root's, 0700, read only in reset's cage), kept
+# current by the install and by claude-vm-guard reset before each VM-log copy. It is stale when a part is
+# missing or empty, or when dpkg's status file's time differs from the build's (any package upgrade,
+# libguestfs's or the kernel's: .version carries the status file's time as it was read before the build, so a
+# change during a build makes the next call build again; W118 triage 1 item 5: any difference, also a status file
+# older than the build after a restore or a clock step, never only a newer one). A build goes to <appl>.new and is self-tested there (one launch in
+# the cage on a blank disk, claude-vm-guard.py gf-selftest); only a passing build replaces the one in use, and
+# a failed one is removed. The 4th argument: `install` also self-tests the appliance in use when current;
+# `reset` self-tests only a new build (W118 plan fix 9) and builds none while apt, dpkg or a backup pull is busy
+# (box-common's busy; W118 triage 1 item 6: the install refuses to start then, a reset goes on with the one in
+# place). One build at a time (<appl>.lock, exclusive, up to 1 h; reset's copy holds it shared, gf_read_lock).
+# Sets GF_BUILT (1 when a new appliance went in) and, on failure, GFWHY. Under DRY it only reads.
+# The lock's fd is closed in every child it starts, so no child keeps the lock past the call.
+gf_appliance() {
+  local a="$1" py="$2" logs="$3" mode="${4:-}" fd snap gfver why
+  GF_BUILT=0 GFWHY=""
+  if [ "$DRY" = 1 ]; then
+    gf_stale "$a" || return 1
+    # a current appliance's self-test changes nothing, so a dry run with nothing to change says only that
+    [ -z "$GFSTALE" ] || echo "would build libguestfs's appliance in ${a#"$R"} ($GFSTALE), then self-test it"
+    return 0
+  fi
+  exec {fd}>>"$a.lock" || { GFWHY="cannot open ${a#"$R"}.lock"; return 1; }
+  if ! flock -n "$fd"; then
+    echo "$NAME: waiting for another build of the appliance (up to 1 h)"
+    flock -w 3600 "$fd" || { GFWHY="another build of the appliance held ${a#"$R"}.lock for 1 h"; gf_end "$fd" 1; return; }
+  fi
+  # W118 plan fix 10: a swap cut between its two moves leaves only <appl>.old; it goes back first
+  if [ ! -e "$a" ] && [ -d "$a.old" ]; then
+    mv -T "$a.old" "$a" || { GFWHY="cannot move ${a#"$R"}.old, left by a cut swap, back to ${a#"$R"}"; gf_end "$fd" 1; return; }
+  fi
+  gf_stale "$a" || { gf_end "$fd" 1; return; }
+  if [ -z "$GFSTALE" ]; then
+    [ "$mode" != install ] || gf_selftest "$a" "$py" "$logs" "$fd" || { gf_end "$fd" 1; return; }
+    gf_end "$fd" 0; return
+  fi
+  if [ "$mode" = reset ]; then
+    why="$(busy {fd}>&-)"
+    [ -z "$why" ] || { GFWHY="busy: $why; the build waits for the next reset or install"; gf_end "$fd" 1; return; }
+  fi
+  snap="$(stat -c %.9Y "$R/var/lib/dpkg/status" {fd}>&-)" && [ -n "$snap" ] ||
+    { GFWHY="cannot read the time of ${R}/var/lib/dpkg/status"; gf_end "$fd" 1; return; }
+  gfver="$(dpkg-query -W -f='${Version}' libguestfs-tools 2>/dev/null {fd}>&-)" || gfver=""
+  [ -n "$gfver" ] || { GFWHY="cannot read libguestfs-tools's version (dpkg-query -W libguestfs-tools)"; gf_end "$fd" 1; return; }
+  echo "$NAME: building libguestfs's appliance for libguestfs-tools $gfver in ${a#"$R"} ($GFSTALE; a few minutes)"
+  rm -rf "$a.new" "$a.old" {fd}>&- || { GFWHY="cannot remove the leftover ${a#"$R"}.new or ${a#"$R"}.old"; gf_end "$fd" 1; return; }
+  libguestfs-make-fixed-appliance "$a.new" {fd}>&- ||
+    { rm -rf "$a.new" {fd}>&-; GFWHY="libguestfs-make-fixed-appliance ${a#"$R"}.new failed (its output above); the appliance in use is unchanged"; gf_end "$fd" 1; return; }
+  if ! { chmod 700 "$a.new" {fd}>&- && (umask 077 && printf '%s\n' "$gfver" >"$a.new/.version") &&
+         touch -d "@$snap" "$a.new/.version" {fd}>&-; }; then
+    rm -rf "$a.new" {fd}>&-; GFWHY="cannot set up ${a#"$R"}.new (chmod, .version or touch failed); the appliance in use is unchanged"; gf_end "$fd" 1; return
+  fi
+  gf_selftest "$a.new" "$py" "$logs" "$fd" || { rm -rf "$a.new" {fd}>&-; gf_end "$fd" 1; return; }
+  if [ -e "$a" ] && ! mv -T "$a" "$a.old" {fd}>&-; then
+    rm -rf "$a.new" {fd}>&-; GFWHY="cannot move ${a#"$R"} aside for the new build; the appliance in use is unchanged"; gf_end "$fd" 1; return
+  fi
+  if ! mv -T "$a.new" "$a" {fd}>&-; then
+    [ ! -e "$a.old" ] || mv -T "$a.old" "$a" {fd}>&-
+    rm -rf "$a.new" {fd}>&-; GFWHY="cannot move ${a#"$R"}.new into place; the appliance in use is unchanged"; gf_end "$fd" 1; return
+  fi
+  GF_BUILT=1
+  rm -rf "$a.old" {fd}>&- || echo "$NAME: warning: cannot remove ${a#"$R"}.old (the next build removes it)"
+  gf_end "$fd" 0
+}
+# Sets GFSTALE to why <appl> $1 needs a build, or empty when it is current; fails with GFWHY when dpkg's status
+# file cannot be read (then nobody can tell whether libguestfs changed: never taken as current).
+gf_stale() {
+  local p
+  GFSTALE=""
+  [ -r "$R/var/lib/dpkg/status" ] || { GFWHY="cannot read ${R}/var/lib/dpkg/status, so cannot tell whether libguestfs changed"; return 1; }
+  for p in README.fixed kernel initrd root .version; do
+    [ -s "$1/$p" ] || { GFSTALE="${p} missing or empty"; return 0; }
+  done
+  local s v
+  s="$(stat -c %.9Y "$R/var/lib/dpkg/status")" v="$(stat -c %.9Y "$1/.version")" || v=""
+  [ -n "$s" ] && [ "$s" = "$v" ] || GFSTALE="packages changed since the last build"
+}
+# One launch in reset's cage with appliance $1 (claude-vm-guard.py $2 gf-selftest, logs under $3), the lock fd $4
+# closed in it; fails with GFWHY naming the self-test's first 600 characters.
+gf_selftest() {
+  local x fd="$4"
+  x="$(GUARD_LOG="$3" GUARD_APPLIANCE="$1" /usr/bin/python3 -I "$2" gf-selftest 2>&1 {fd}>&-)" && return 0
+  GFWHY="reset's copy of the VM's logs cannot work on this box (claude-vm-guard.py gf-selftest): $(head -c 600 <<<"${x:-no output}" | clean | tr '\n' ' ')"
+  return 1
+}
+gf_end() { local fd="$1"; exec {fd}>&-; return "$2"; }
+# W118 triage 1 item 7: reset's copy reads appliance $1 under a shared lock on <appl>.lock, so a build elsewhere
+# swaps it only after the copy (waits up to 1 h for one running, then goes on without: the copy may then fail and
+# asks). Sets GFLK to the fd, empty when not held; the caller closes it (exec {GFLK}>&-) before any prompt.
+gf_read_lock() {
+  local fd
+  GFLK=""
+  [ "$DRY" = 0 ] || return 0
+  { exec {fd}>>"$1.lock"; } 2>/dev/null || { echo "$NAME: warning: cannot open ${1#"$R"}.lock: a build during the copy is not held off"; return 0; }
+  if ! flock -s -n "$fd"; then
+    echo "$NAME: waiting for a build of the appliance to end (up to 1 h)"
+    flock -s -w 3600 "$fd" || { echo "$NAME: warning: a build of the appliance held ${1#"$R"}.lock for 1 h; the copy goes on without the lock"; exec {fd}>&-; return 0; }
+  fi
+  GFLK="$fd"
+}

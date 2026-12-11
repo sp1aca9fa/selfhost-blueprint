@@ -6,7 +6,7 @@
 // stat, timeout, coreutils. BOX_ROOT prefixes every path.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock readlink dirname grep cp awk stat head tail sort tr paste ls ' +
-  'timeout gzip wc mktemp touch basename python3 find du').split(' ');
+  'timeout gzip wc mktemp touch basename python3 find du chmod').split(' ');
 const ST = 'var/lib/selfhost-box', RN = 'run/selfhost-box';
 const DAY = 86400;
 
@@ -31,8 +31,16 @@ const FAKES = {
   logger: 'shift 2; [ "$1" != -- ] || shift; echo "$*" >>"$FAKE/journal"',
   curl: `echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7
 for a; do case "$a" in @*) cat "\${a#@}" >>"$FAKE/sent" ;; esac; done`,
+  // W118.5: list-units answers the running incident units from $FAKE/incident-units ($FAKE/list-units-fail: fails),
+  // only to the exact query (triage 1 item 3; each call in $FAKE/sysctl), and notes whether the copy's lock is
+  // held as it asks (item 2: a free lock is taken, so 0, else 1; in $FAKE/locks)
   systemctl: `sd="$FAKE/sd"
 case "$1" in
+  list-units) echo "systemctl $*" >>"$FAKE/sysctl"
+    flock -n "$BOX_ROOT/var/log/claude-vm-guard/incidents/.copy.lock" true 2>/dev/null; echo "query copylock $?" >>"$FAKE/locks"
+    [ ! -f "$FAKE/list-units-fail" ] || exit 1
+    [ "$*" = 'list-units --state=active,activating --plain --no-legend claude-vm-incident-*' ] || exit 0
+    cat "$FAKE/incident-units" 2>/dev/null || true ;;
   show) if [ -f "$sd/$5.$3" ]; then cat "$sd/$5.$3"; elif [ "$3" = LoadState ]; then echo not-found; else echo; fi ;;
   is-active) s="$(cat "$sd/$2.state" 2>/dev/null || echo inactive)"; echo "$s"; [ "$s" = active ] ;;
   is-enabled) s="$(cat "$sd/$2.enabled" 2>/dev/null || echo disabled)"; echo "$s"; [ "$s" = enabled ] ;;
@@ -66,20 +74,34 @@ case "$1" in
 esac`,
   // W114: systemd-run runs its command (RuntimeMaxSec as a timeout); guestfish answers its script from a fixed
   // small VM: transcripts 8 KiB, history 100 bytes, audit 4 KiB, two journal files and two syslogs of 2 MB
-  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600
-while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+  // W118.6: the self-test's cage write probe never runs here: it answers its staging folder ($5)
+  // W118 triage 1 items 2, 4c and 7: each launch of reset's copy (not the self-test's) notes in $FAKE/locks whether
+  // the copy's lock and the appliance's are held (1) or free (0), and what the copy's lock reserves
+  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600 u= all="$*"
+while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; --unit=*) u="\${1#--unit=}"; shift ;; -*) shift ;; *) break ;; esac; done
+case "$u" in *-probe) echo "$5"; exit 0 ;; esac
+case "$u $all" in claude-vm-copy-*.gf-selftest-*) ;; claude-vm-copy-*)
+  i="$BOX_ROOT/var/log/claude-vm-guard/incidents" a="$BOX_ROOT/usr/local/lib/selfhost-box/claude-vm/appliance.lock"
+  flock -n "$i/.copy.lock" true 2>/dev/null; c=$?; flock -n "$a" true 2>/dev/null
+  echo "launch \${u##*-} copylock $c appllock $? reserve $(cat "$i/.copy.lock" 2>/dev/null | tr -d '\\n')" >>"$FAKE/locks" ;; esac
 timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,
+  // W118.1: reset brings the appliance up to date ($FAKE/mfa-fail: the build fails); the self-test's scratch disk
+  'libguestfs-make-fixed-appliance': `echo "libguestfs-make-fixed-appliance $*" >>"$FAKE/log"; [ ! -f "$FAKE/mfa-fail" ] || exit 1
+mkdir "$1" && for x in README.fixed kernel initrd root; do echo "$x new" >"$1/$x"; done`,
+  'dpkg-query': `[ "$*" = '-W -f=\${Version} libguestfs-tools' ] || exit 1; echo 1:1.52.0-6`,
+  'qemu-img': 'echo "qemu-img $*" >>"$FAKE/log"; [ "$1" = create ] && : >"$5"',
   guestfish: `echo "guestfish $*" >>"$FAKE/log"
 while read -r c a b e _; do
   echo "gf $c $a" >>"$FAKE/gf"
   case "$c" in
+    run) [ ! -f "$FAKE/gf-run-fail" ] || { echo "libguestfs: error: cannot find any suitable libguestfs supermin appliance"; exit 1; } ;;
     echo) echo "$a" ;;
     -du) case "$a" in /home/claude/.claude/projects) echo 8 ;; /var/log/audit) echo 4 ;; /etc/audit) echo 1 ;; *) echo "libguestfs: error: du: $a: No such file" >&2 ;; esac ;;
     -filesize) echo 100 ;;
     -find) [ ! -f "$FAKE/many-names" ] || { head -c 2200000 /dev/zero | tr -c a a; echo; }; printf 'mid\nmid/system.journal\nmid/user-1001.journal\nmid/bad name.journal\n' ;;
     -ls) printf 'syslog\nsyslog.2.gz\nauth.log\n' ;;
     -lstatns) [ ! -f "$FAKE/gf-lstat-fail" ] || { echo "libguestfs: error: lstatns: broken"; exit 1; }
-      echo "st_size: 2000000"; case "$a" in *system.journal) echo "st_mtime_sec: 9" ;; *) echo "st_mtime_sec: 5" ;; esac ;;
+      case "$a" in */user-1001.journal) [ -f "$FAKE/gf-nosize" ] || echo "st_size: 2000000" ;; *) echo "st_size: 2000000" ;; esac; case "$a" in *system.journal) echo "st_mtime_sec: 9" ;; *) echo "st_mtime_sec: 5" ;; esac ;;
     download) echo "content of $a" >"$b" ;;
     compress-out) [ "$a" = gzip ] || exit 1
       case "$b" in /var/log/journal/*) [ ! -f "$FAKE/gf-journal-fail" ] || { echo partial >"$e"; exit 1; } ;; esac
@@ -153,8 +175,11 @@ function fresh() {
   w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
   w(r('proc/sys/net/netfilter/nf_conntrack_acct'), '1\n');
   w(r('sys/fs/cgroup/machine.slice/memory.events'), 'low 0\nhigh 4\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n');
-  // W114 triage 2: the fixed libguestfs appliance the install builds
-  for (const x of ['README.fixed', 'kernel', 'initrd', 'root']) w(r(`usr/local/lib/selfhost-box/claude-vm/appliance/${x}`), 'x');
+  // W114 triage 2: the fixed libguestfs appliance the install builds; W118.1: current (.version carries dpkg's
+  // status file's time; triage 1 item 5: any other time is stale)
+  for (const x of ['README.fixed', 'kernel', 'initrd', 'root', '.version']) w(r(`usr/local/lib/selfhost-box/claude-vm/appliance/${x}`), 'x');
+  w(r('var/lib/dpkg/status'), 'Package: libguestfs-tools\n');
+  for (const x of ['var/lib/dpkg/status', 'usr/local/lib/selfhost-box/claude-vm/appliance/.version']) fs.utimesSync(r(x), 1000000, 1000000);
 }
 beforeEach(fresh);
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
@@ -1568,13 +1593,238 @@ test('W114 triage 2 items 3, 4: a staging folder holding more names than expecte
   assert.equal(a.code, 0, a.out);
   c = vmCopy(folders()[0]);
   assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, !!c.done], ['copied', 'copied', 'kept from an earlier copy', true]);
-  // the appliance missing: launch 1 fails with what to do
+  // the appliance missing and its build failing (W118.1): a warning, then launch 1 fails with what to do
   trip(11);
   fs.rmSync(r('usr/local/lib/selfhost-box/claude-vm/appliance/root'));
+  w(f('mfa-fail'));
   a = guard(['reset']);
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /the libguestfs appliance is missing .*sudo claude-vm-install builds it/);
+  assert.match(a.out, /warning: the appliance could not be brought up to date \(libguestfs-make-fixed-appliance \S+appliance\.new failed \(its output above\); the appliance in use is unchanged\); the copy goes on with the one in place\n[^]*the libguestfs appliance is missing .*sudo claude-vm-install builds it/);
   assert.ok(!fs.existsSync(f('gf')));
+});
+
+// --- W118: the appliance kept current at reset; a size not read; the copy and a trip's journal export share the room ---
+const APPL_C = 'usr/local/lib/selfhost-box/claude-vm/appliance';
+const staleAppl = () => { const t = Date.now() / 1000 + 10; fs.utimesSync(r('var/lib/dpkg/status'), t, t); };
+const tripped = (n) => { fresh(); w(r(TR_P), `{"time": ${n}, "why": "x", "rebuild": false}\n`); w(f('vmstate'), 'shut off\n'); };
+const built = () => log().filter((l) => l.startsWith('libguestfs-make-fixed-appliance'));
+
+test('W118.1: reset brings a stale appliance up to date before the copy (built, self-tested as appliance.new, swapped in), --keep-disk too; a current one launches nothing; --no-copy, no domain and a running VM build nothing', () => {
+  const APPL = () => r(APPL_C);
+  tripped(20);
+  staleAppl();
+  let a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  const L = log();
+  const [mk, st, c1] = [/^libguestfs-make-fixed-appliance /, /^systemd-run .*\.gf-selftest-/, /^systemd-run --unit=claude-vm-copy-\d+-1 /].map((re) => L.findIndex((l) => re.test(l)));
+  assert.ok(mk >= 0 && mk < st && st < c1, L.join('\n'));
+  assert.equal(L[mk], `libguestfs-make-fixed-appliance ${APPL()}.new`);
+  assert.ok(L[st].includes(`--setenv=LIBGUESTFS_PATH=${APPL()}.new `), L[st]);
+  assert.ok(L[c1].includes(`--setenv=LIBGUESTFS_PATH=${APPL()} `), L[c1]);
+  assert.equal(read(join(APPL(), 'kernel')), 'kernel new\n');
+  assert.equal(read(join(APPL(), '.version')), '1:1.52.0-6\n');
+  assert.ok(!fs.existsSync(`${APPL()}.new`) && !fs.existsSync(`${APPL()}.old`));
+  assert.doesNotMatch(a.out, /warning/);
+  assert.ok(vmCopy(folders()[0]).done);
+  tripped(21);
+  staleAppl();
+  a = guard(['reset', '--keep-disk']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(built().length, 1, log().join('\n'));
+  tripped(26);
+  staleAppl();
+  a = guard(['reset', '--rebuild']);
+  assert.equal(built().length, 1, a.out + log().join('\n'));
+  assert.ok(log().findIndex((l) => l.startsWith('libguestfs-make')) < log().findIndex((l) => /^systemd-run --unit=claude-vm-copy-\d+-1 /.test(l)), log().join('\n'));
+  // current: no build, no launch before the copy's
+  tripped(22);
+  a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(built(), []);
+  assert.ok(!log().some((l) => l.includes('.gf-selftest-')), log().join('\n'));
+  // no copy: nothing built
+  tripped(23);
+  staleAppl();
+  assert.equal(guard(['reset', '--no-copy']).code, 0);
+  assert.deepEqual(built(), []);
+  tripped(24);
+  staleAppl();
+  w(f('vmstate'), 'running\n');
+  assert.equal(guard(['reset']).code, 1);
+  assert.deepEqual(built(), []);
+  tripped(25);
+  staleAppl();
+  fs.rmSync(f('vmstate'));
+  a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(vmCopy(folders()[0]).skipped, 'no domain');
+  assert.deepEqual(built(), []);
+});
+
+test('W118.1: a reset whose appliance cannot be brought up to date (the build or its self-test fails) warns why and copies with the one in place', () => {
+  const APPL = () => r(APPL_C);
+  for (const [flag, why] of [['mfa-fail', /libguestfs-make-fixed-appliance \S+appliance\.new failed \(its output above\); the appliance in use is unchanged/],
+    ['gf-run-fail', /reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed: code 1: .*cannot find any suitable libguestfs supermin appliance/]]) {
+    tripped(30);
+    staleAppl();
+    w(f(flag));
+    const a = guard(['reset']);
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /^claude-vm-guard: warning: the appliance could not be brought up to date \(.*\); the copy goes on with the one in place$/m);
+    assert.match(a.out.split('\n').find((l) => l.includes('warning: the appliance')), why);
+    assert.equal(read(join(APPL(), 'kernel')), 'x', flag);
+    assert.ok(!fs.existsSync(`${APPL()}.new`), flag);
+    assert.ok(vmCopy(folders()[0]).done, flag);
+  }
+});
+
+test('W118.3: a journal file whose size launch 2 did not give: an error naming it, the item copied without it (never "copied"), done unset; a rerun keeps one aside', () => {
+  tripped(40);
+  w(f('gf-nosize'));
+  let a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  const c = vmCopy(folders()[0]);
+  assert.ok(c.errors.includes('journal: /var/log/journal/mid/user-1001.journal: size unknown'), c.errors.join('\n'));
+  assert.equal(c.items.journal.status, 'copied without 1 files of unknown size');
+  assert.equal(c.items.journal.files, 1);
+  assert.ok(!('done' in c), JSON.stringify(c));
+  assert.ok(c.left_out.includes('journal: /var/log/journal/mid/user-1001.journal (size unknown)'));
+  a = guard(['reset']);
+  assert.equal(a.code, 1, a.out);
+  const d = join(r(INC_P), folders()[0]);
+  assert.equal(fs.readdirSync(d).filter((x) => /^vm-journal\.unconfirmed-\d+$/.test(x)).length, 1, fs.readdirSync(d).join(' '));
+});
+
+test('W118.5: the VM copy leaves room for each trip journal export still running (a unit, a failed query, or a daemon\'s held lock) and shows its cap in its lock', () => {
+  const noRoom = (setup) => {
+    tripped(50);
+    conf('INCIDENTS_MAX_GB', '1');
+    const undo = setup();
+    const a = guard(['reset']);
+    if (undo) undo();
+    assert.equal(a.code, 1, a.out);
+    const c = vmCopy(folders()[0]);
+    assert.deepEqual([c.items.transcripts.status, c.items.journal.status, c.done], ['left out (no room on the box)', 'left out (no room on the box)', undefined]);
+  };
+  // 1 GiB for all folders: with no export running, the copy fits
+  tripped(51);
+  conf('INCIDENTS_MAX_GB', '1');
+  let a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(vmCopy(folders()[0]).done);
+  // what it may still write (triage 1 item 4c): at most the 1 GiB less what it copied
+  const c0 = vmCopy(folders()[0]), got = Object.values(c0.items).reduce((t, x) => t + (x.bytes || 0), 0);
+  assert.match(read(join(r(INC_P), '.copy.lock')), /^\d{20}\n$/);
+  assert.ok(got > 0 && Number(read(join(r(INC_P), '.copy.lock'))) <= 2 ** 30 - got);
+  const first = locks().find((l) => l.startsWith('launch'));
+  assert.ok(Number(first.split(' reserve ')[1]) <= 2 ** 30, first); // the room, not the 4 GiB cap, from launch 1
+  noRoom(() => w(f('incident-units'), 'claude-vm-incident-20261211T000000Z-test.service loaded active running /usr/bin/python3 -I x incident-copy\n'));
+  noRoom(() => w(f('list-units-fail')));
+  noRoom(() => {
+    const lock = join(r(INC_P), '.export.lock'), flock = join(ALLOW, 'flock');
+    fs.mkdirSync(r(INC_P), { recursive: true });
+    const h = spawn(flock, ['-s', lock, which('sleep'), '30'], { stdio: 'ignore' });
+    for (let i = 0; i < 100 && spawnSync(flock, ['-n', lock, 'true']).status === 0; i++) spawnSync(which('sleep'), ['0.05']);
+    return () => h.kill();
+  });
+});
+
+// W118 triage 1: what $FAKE/locks noted; a shared lock held by another process until the returned undo
+const locks = () => (fs.existsSync(f('locks')) ? read(f('locks')).split('\n').filter(Boolean) : []);
+const holdShared = (lock, text) => {
+  const flock = join(ALLOW, 'flock');
+  fs.mkdirSync(dirname(lock), { recursive: true });
+  if (text !== undefined) w(lock, text);
+  const h = spawn(flock, ['-s', lock, which('sleep'), '30'], { stdio: 'ignore' });
+  for (let i = 0; i < 100 && spawnSync(flock, ['-n', lock, 'true']).status === 0; i++) spawnSync(which('sleep'), ['0.05']);
+  return () => h.kill();
+};
+const XU = (n) => `claude-vm-incident-2026121${n}T000000Z`;
+
+test('W118 triage 1 items 2-4: the copy holds its lock before it asks systemd and launches with it held, asks only for the export units, counts a unit once by its name, takes an export\'s records too, and its lock shows what it may still write', () => {
+  // items 2-3: one query, the exact one, asked with the copy's lock held; every launch with it held
+  tripped(60);
+  let a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(read(f('sysctl')).split('\n').filter(Boolean), ['systemctl list-units --state=active,activating --plain --no-legend claude-vm-incident-*']);
+  const L = locks();
+  assert.deepEqual(L.filter((l) => l.startsWith('query')), ['query copylock 1']);
+  const launches = L.filter((l) => l.startsWith('launch'));
+  assert.ok(launches.length >= 3 && launches.every((l) => / copylock 1 /.test(l)), L.join('\n'));
+  // item 4a: an export is 510 MiB of journal and 2 x 1 MiB of records (512 MiB); 1 GiB for all folders. A running
+  // unit and a daemon's held lock naming another: 2 exports, no room; naming the same unit: 1, room
+  const env = { GUARD_JOURNAL_MAX: String(510 * 2 ** 20), GUARD_RECORD_MAX: String(2 ** 20) };
+  const run = (n, lockName, extra = {}) => {
+    tripped(n);
+    conf('INCIDENTS_MAX_GB', '1');
+    w(f('incident-units'), `${XU(1)}.service loaded active running /usr/bin/python3 -I x incident-copy\n`);
+    const undo = lockName ? holdShared(join(r(INC_P), '.export.lock'), `${lockName}\n`) : null;
+    const b = guard(['reset'], { env: { ...env, ...extra } });
+    if (undo) undo();
+    return [b, vmCopy(folders()[0])];
+  };
+  let [b, c] = run(61, XU(2));
+  assert.equal(b.code, 1, b.out);
+  assert.deepEqual([c.items.transcripts.status, c.items.journal.status, c.done], ['left out (no room on the box)', 'left out (no room on the box)', undefined]);
+  [b, c] = run(62, XU(1));
+  assert.equal(b.code, 0, b.out);
+  assert.ok(c.done, JSON.stringify(c));
+  // item 4b: the same unit alone, its records at 300 MiB each (an export's most is 1110 MiB): no room
+  [b, c] = run(63, null);
+  assert.equal(b.code, 0, b.out);
+  [b, c] = run(64, null, { GUARD_RECORD_MAX: String(300 * 2 ** 20) });
+  assert.equal(b.code, 1, b.out);
+  assert.equal(c.items.journal.status, 'left out (no room on the box)');
+  // item 4c: a 100 MiB cap: each launch sees the cap less what the items before it copied; the lock ends there
+  tripped(65);
+  fs.rmSync(f('locks'), { force: true });
+  a = guard(['reset'], { env: { GUARD_COPY_MAX_MB: '100' } });
+  assert.equal(a.code, 0, a.out);
+  const cap = 100 * 2 ** 20, bytes = Object.values(vmCopy(folders()[0]).items).map((x) => x.bytes || 0).filter((x) => x > 0);
+  const left = [cap];
+  for (const x of bytes) left.push(left.at(-1) - x);
+  const seen = locks().filter((l) => l.startsWith('launch')).map((l) => Number(l.split(' reserve ')[1])).filter((x, i, v) => i === 0 || x !== v[i - 1]);
+  assert.ok(bytes.length >= 2 && seen.length >= 2, locks().join('\n'));
+  assert.deepEqual(seen, left.slice(0, seen.length));
+  assert.equal(read(join(r(INC_P), '.copy.lock')), `${String(left.at(-1)).padStart(20, '0')}\n`);
+});
+
+test('W118 triage 1 item 6: a reset while apt runs builds no appliance (a warning says why) and copies with the one in place', () => {
+  tripped(80);
+  staleAppl();
+  w(f('sd/apt-daily.service.state'), 'active\n');
+  const a = guard(['reset']);
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(built(), []);
+  assert.ok(!log().some((l) => l.includes('.gf-selftest-')), log().join('\n'));
+  assert.match(a.out, /^claude-vm-guard: warning: the appliance could not be brought up to date \(busy: apt-daily\.service is running; the build waits for the next reset or install\); the copy goes on with the one in place$/m);
+  assert.ok(vmCopy(folders()[0]).done);
+  // the next reset, apt done, builds it
+  fs.rmSync(f('sd/apt-daily.service.state'));
+  tripped(81);
+  staleAppl();
+  assert.equal(guard(['reset']).code, 0);
+  assert.equal(built().length, 1);
+});
+
+test('W118 triage 1 item 7: the copy holds the appliance shared while it launches, and lets go before the question', async () => {
+  tripped(90);
+  assert.equal(guard(['reset']).code, 0);
+  const L = locks().filter((l) => l.startsWith('launch'));
+  assert.ok(L.length >= 3 && L.every((l) => / appllock 1 /.test(l)), L.join('\n'));
+  // a copy that fails (no room): at the y/N question a build could take the appliance
+  tripped(91);
+  const p = spawn(join(ALLOW, 'bash'), [join(VM, 'claude-vm-guard.sh'), 'reset'], { env: ENV({ GUARD_INCIDENT_FLOOR: String(2 ** 60) }) });
+  let out = '';
+  p.stdout.on('data', (x) => { out += x; });
+  p.stderr.on('data', (x) => { out += x; });
+  const exited = new Promise((res) => p.on('exit', res));
+  for (let i = 0; i < 1200 && !out.includes('[y/N]'); i++) await new Promise((res) => setTimeout(res, 50));
+  assert.ok(out.includes('[y/N]'), out);
+  const free = spawnSync(join(ALLOW, 'flock'), ['-n', r(`${APPL_C}.lock`), 'true']).status;
+  p.stdin.end('n\n');
+  assert.equal(await exited, 1, out);
+  assert.equal(free, 0, 'the appliance lock is free at the question');
 });
 
 test('W114 triage 2 item 6: claude-vm-guard.sh run exports HOST_IP, the bridge\'s address from the conf', () => {

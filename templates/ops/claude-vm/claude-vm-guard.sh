@@ -80,8 +80,18 @@ case "$1" in
       else
         st="$("${V[@]}" domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
         [ "$st" = "shut off" ] || fail "$VM_NAME is ${st:-in an unknown state}: stop it first (sudo virsh destroy $VM_NAME; its logs are copied only from a stopped VM) or add --no-copy. Nothing changed"
+        # W118.1: libguestfs's appliance brought up to date first (a build takes minutes, only after a package
+        # change); when it cannot be, the copy still runs with the one in place, and with none its failure asks below.
+        # Triage 1 item 7: the copy holds the appliance's lock shared, so no build swaps it meanwhile; let go before
+        # the question, so a build is never held off by an answer that waits
+        appl="$R/usr/local/lib/selfhost-box/claude-vm/appliance"
+        gf_appliance "$appl" "$SRC/claude-vm-guard.py" "${RECORD%/*}" reset ||
+          echo "$NAME: warning: the appliance could not be brought up to date ($GFWHY); the copy goes on with the one in place"
+        gf_read_lock "$appl"
         echo "$NAME: copying the VM's logs into ${RECORD%/*}/incidents/$F (read only, a few minutes)"
-        if "${PY[@]}" vm-copy "$F"; then copied="$F"
+        rc=0; "${PY[@]}" vm-copy "$F" || rc=$?
+        [ -z "$GFLK" ] || exec {GFLK}>&-
+        if [ "$rc" = 0 ]; then copied="$F"
         else
           printf '%s' "$NAME: the VM's logs were not all copied (above). go on without the VM's logs? [y/N] "
           ans=""; read -r -t 900 ans || true; echo

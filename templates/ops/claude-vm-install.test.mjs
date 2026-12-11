@@ -80,8 +80,11 @@ case "$*" in *libguestfs-tools*) for c in guestfish virt-copy-out libguestfs-mak
   // RuntimeMaxSec as a timeout; guestfish answers from a small VM (its own tests: claude-vm-check.test.mjs)
   // W114 gap 6: the incident command's reads; nothing in the box journal
   journalctl: `case "$1" in --list-boots) echo '[]' ;; esac`,
-  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600
-while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; -*) shift ;; *) break ;; esac; done
+  // W118.6: the self-test's cage write probe never runs here: it answers $FAKE/probe-out, else its staging folder ($5)
+  // and, with $FAKE/probe-disk, the scratch disk ($7: triage 1 item 8)
+  'systemd-run': `echo "systemd-run $*" >>"$FAKE/log"; m=600 u=
+while [ $# -gt 0 ]; do case "$1" in -p) [[ "$2" != RuntimeMaxSec=* ]] || m="\${2#*=}"; shift 2 ;; --unit=*) u="\${1#--unit=}"; shift ;; -*) shift ;; *) break ;; esac; done
+case "$u" in *-probe) if [ -f "$FAKE/probe-out" ]; then cat "$FAKE/probe-out"; else echo "$5"; fi; [ ! -f "$FAKE/probe-disk" ] || echo "$7"; exit 0 ;; esac
 timeout "$m" "$@"; r=$?; [ $r != 124 ] || exit 1; exit $r`,
   guestfish: `echo "guestfish $*" >>"$FAKE/log"
 while read -r c a b e _; do
@@ -93,15 +96,21 @@ while read -r c a b e _; do
     -find) printf 'mid\\nmid/system.journal\\n' ;;
     -ls) printf 'syslog\\n' ;;
     -lstatns) echo "st_size: 2000"; echo "st_mtime_sec: 9" ;;
-    download) echo "content of $a" >"$b" ;;
+    download) echo "content of $a" >"$b"
+      # W118 triage 1 item 9: root in the cage leaves a link to a box file, or a name more, in the staging folder
+      [ ! -f "$FAKE/gf-sda-link" ] || { rm -f "$b"; ln -s /etc/hostname "$b"; }
+      [ ! -f "$FAKE/gf-extra" ] || echo x >"\${b%/*}/extra"
+      [ ! -f "$FAKE/gf-rename" ] || mv "$b" "\${b%/*}/other" ;;
     compress-out) echo "content of $b" | gzip >"$e" ;;
     tar-out) echo "tar of $a" >"$b" ;;
   esac
 done`,
   'virt-copy-out': 'true',
   // triage 2 item 1: the fixed appliance ($FAKE/mfa-fail: its build fails) and libguestfs-tools's version ($FAKE/gfver)
+  // W118.1: $FAKE/mfa-touch: a package changes during the build (dpkg's status file touched)
   'libguestfs-make-fixed-appliance': `echo "libguestfs-make-fixed-appliance $*" >>"$FAKE/log"; [ ! -f "$FAKE/mfa-fail" ] || exit 1
-mkdir "$1" && for x in README.fixed kernel initrd root; do echo "$x" >"$1/$x"; done`,
+[ ! -f "$FAKE/mfa-touch" ] || { s="$BOX_ROOT/var/lib/dpkg/status"; touch -d "@$(($(stat -c %Y "$s") + 5))" "$s"; }
+mkdir "$1" && for x in README.fixed kernel initrd root; do echo "$x $(cat "$FAKE/gfver" 2>/dev/null)" >"$1/$x"; done`,
   'dpkg-query': `[ "$*" = '-W -f=\${Version} libguestfs-tools' ] || exit 1; cat "$FAKE/gfver" 2>/dev/null || echo 1:1.52.0-6`,
   modprobe: 'echo "modprobe $*" >>"$FAKE/log"',
   // as sysctl -p on the acct drop-in: the counter on
@@ -216,6 +225,8 @@ const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.wri
 const exe = (p, body) => { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); };
 const log = () => read(f('log')).split('\n').filter(Boolean);
 const changes = () => log().filter((l) => MUTATING.test(l));
+// what claude-vm enable leaves (W118 triage 1 item 1: an install's end names verify until then)
+const enable = () => w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const IMGDATA = 'a fake cloud image\n';
 const TIMERS = ['claude-vm-bundle.timer', 'claude-vm-check.timer', 'wifi-watchdog.timer', 'backups-check.timer'];
@@ -245,6 +256,8 @@ function fresh() {
   fs.symlinkSync(join(OPS, 'box', 'box-common.sh'), r(`${LIB}/box-common.sh`));
   w(r('dev/.keep'));
   fs.symlinkSync('/dev/null', r('dev/kvm'));
+  // W118.1: dpkg's status file, its time the appliance's key
+  w(r('var/lib/dpkg/status'), 'Package: libguestfs-tools\n');
   w(r('usr/share/keyrings/ubuntu-cloudimage-keyring.gpg'), 'keyring');
   // Ubuntu's libvirtd AppArmor profile and its local include (fix 1b item 18)
   w(r('etc/apparmor.d/usr.sbin.libvirtd'), 'profile libvirtd /usr/sbin/libvirtd {\n  #include <local/usr.sbin.libvirtd>\n}\n');
@@ -440,8 +453,13 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   for (const d of ['home/owner/.local', 'home/owner/.local/share', 'home/owner/.local/share/claude-vm']) assert.ok(L.includes(`chown owner: ${r(d)}`), d);
   assert.ok(at(/^systemctl enable --now claude-vm-sync\.timer$/) > at(/guest-setup\.sh --stamp /), L.join('\n'));
   assert.doesNotMatch(a.out, /FAIL/);
-  // a re-run
+  // a re-run before verify and enable says to run verify (W118 triage 1 item 1), changing nothing; once enabled, nothing
   fs.rmSync(f('log'));
+  const s0v = snap();
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: stage 1 done, run verify\n' });
+  assert.deepEqual(changes(), []);
+  assert.deepEqual(snap(), s0v);
+  enable();
   const s1 = snap();
   const b = install();
   assert.deepEqual(b, { code: 0, out: 'claude-vm-install: nothing to change\n' });
@@ -485,6 +503,7 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
   // the same files: nothing runs; a dry run only reads the stamp
   fs.rmSync(f('log'));
+  enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   assert.equal(install(['--dry-run']).out, 'claude-vm-install: dry run, nothing changed\n');
   assert.deepEqual(changes(), []);
@@ -798,6 +817,7 @@ test('the disk caps: a conf change is set on the domain (saved config, and live 
   const conf = r('etc/selfhost-box/claude-vm.conf'), io = f('dom/claude-vm/iotune');
   assert.equal(read(io), 'total_bytes_sec: 157286400\nread_bytes_sec : 0\ntotal_iops_sec : 3000\n');
   fs.rmSync(f('log'));
+  enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   w(conf, read(conf).replace(/^VM_IO_IOPS=.*$/m, 'VM_IO_IOPS=1500'));
   const d = install(['--dry-run']);
@@ -835,6 +855,7 @@ test('the disk caps: a conf change is set on the domain (saved config, and live 
 
 test('refuses another libvirt domain, a claude-vm unlike the conf (prints the diff) and a network unlike the XML', () => {
   installed();
+  enable(); // W118 triage 1 item 1: verified and enabled, so the last re-run has nothing to change
   const s0 = snap();
   const dom = (n) => f(`dom/${n}`);
   fs.cpSync(dom('claude-vm'), dom('win11'), { recursive: true });
@@ -1039,6 +1060,7 @@ test('install adds the wall script to libvirtd\'s AppArmor local profile once an
   const i = L.findIndex((l) => l === `apparmor_parser -r ${r('etc/apparmor.d/usr.sbin.libvirtd')}`);
   assert.ok(i >= 0 && i < L.findIndex((l) => l.startsWith('virt-install ')), L.join('\n'));
   fs.rmSync(f('log'));
+  enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   const u = install(['--uninstall']);
   assert.equal(u.code, 0, u.out);
@@ -2450,57 +2472,239 @@ test('claude-vm-sampler: one line a second; what it cannot read is "-", a page w
   assert.equal(run([out, 'http://127.0.0.1:3000/']).status, 1);
 });
 
-test('W114 triage 2 item 1: the fixed libguestfs appliance is built once, outside the cage, root\'s 0700; again on a version change; the self-test runs in the cage; uninstall removes it', () => {
-  const APPL = r(`${LIB}/claude-vm/appliance`), mk = () => log().filter((l) => l.startsWith('libguestfs-make-fixed-appliance'));
+// W118.1: the appliance kept current (claude-vm-common.sh gf_appliance): keyed on dpkg's status file's time, built
+// into appliance.new and self-tested there, swapped in only after a pass; any failure keeps the one in use.
+const APPL_P = `${LIB}/claude-vm/appliance`;
+const mkLines = () => log().filter((l) => l.startsWith('libguestfs-make-fixed-appliance'));
+const cageLines = () => log().filter((l) => l.startsWith('systemd-run') && l.includes('.gf-selftest-'));
+const applParts = () => Object.fromEntries(['.version', 'README.fixed', 'initrd', 'kernel', 'root'].map((x) => [x, read(r(`${APPL_P}/${x}`))]));
+const mtimeNs = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+const bumpStatus = () => { const t = Number(mtimeNs(r('var/lib/dpkg/status')) / 1000000n) / 1000 + 10; fs.utimesSync(r('var/lib/dpkg/status'), t, t); };
+// an enabled VM whose install only rebuilt the appliance (W118 triage 1 item 1)
+const rebuilt = () => {
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: appliance rebuilt and self-tested; nothing else to change');
+};
+const noLeftovers = () => { for (const x of ['.new', '.old']) assert.ok(!fs.existsSync(r(`${APPL_P}${x}`)), x); };
+
+test('W118.1: the appliance is built into appliance.new and self-tested there (the write probe too), then swapped in; keyed on dpkg\'s status time; each install self-tests it; uninstall removes it', () => {
+  const APPL = r(APPL_P);
   installed();
-  assert.deepEqual(mk(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
+  enable();
+  assert.deepEqual(mkLines(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
   assert.deepEqual(fs.readdirSync(APPL).sort(), ['.version', 'README.fixed', 'initrd', 'kernel', 'root']);
   assert.equal(read(join(APPL, '.version')), '1:1.52.0-6\n');
   assert.equal(fs.statSync(APPL).mode & 0o777, 0o700);
-  // the self-test: one launch in the copy's cage (the appliance and a blank disk read only, a staging folder
-  // read-write), the disk's device read into it; its folder removed after
-  const st = log().filter((l) => l.startsWith('systemd-run') && l.includes('.gf-selftest-'));
-  assert.equal(st.length, 1, log().join('\n'));
-  assert.match(st[0], new RegExp(`-p BindReadOnlyPaths=\\S+/var/log/claude-vm-guard/\\.gf-selftest-\\w+/scratch\\.qcow2 ${APPL} -p BindPaths=\\S+/stage .*--setenv=LIBGUESTFS_PATH=${APPL} .*guestfish --ro --format=qcow2 -a \\S+/scratch\\.qcow2$`));
+  assert.equal(fs.statSync(join(APPL, '.version')).mode & 0o777, 0o600);
+  assert.equal(mtimeNs(join(APPL, '.version')), mtimeNs(r('var/lib/dpkg/status')), 'the status time read before the build');
+  noLeftovers();
+  // the self-test ran on appliance.new, before the swap: the launch, then the cage write probe with the same flags
+  let st = cageLines();
+  assert.equal(st.length, 2, log().join('\n'));
+  assert.match(st[0], new RegExp(`--wait --pipe --collect --quiet -p RuntimeMaxSec=300 -p BindReadOnlyPaths=\\S+/var/log/claude-vm-guard/\\.gf-selftest-\\w+/scratch\\.qcow2 ${APPL}\\.new -p BindPaths=\\S+/stage .*--setenv=LIBGUESTFS_PATH=${APPL}\\.new .*guestfish --ro --format=qcow2 -a \\S+/scratch\\.qcow2$`));
+  assert.match(st[1], new RegExp(`^systemd-run --unit=claude-vm-copy-\\d+-probe --wait --pipe --collect --quiet -p RuntimeMaxSec=300 -p BindReadOnlyPaths=\\S+/scratch\\.qcow2 ${APPL}\\.new -p BindPaths=(\\S+/stage) .*-p TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M .*-p ReadOnlyPaths=/dev .*--setenv=LIBGUESTFS_PATH=${APPL}\\.new .*/bin/sh -c for p in / /etc /dev /dev/shm /run /var /usr /root /home "\\$2" "\\$1"; do true 2>/dev/null >"\\$p/\\.cage-probe" && rm -f "\\$p/\\.cage-probe" && echo "\\$p"; done; true 2>/dev/null >>"\\$3" && echo "\\$3"; true sh \\1 ${APPL}\\.new \\S+/\\.gf-selftest-\\w+/scratch\\.qcow2$`));
   assert.ok(log().some((l) => /^qemu-img create -q -f qcow2 \S+\/scratch\.qcow2 1M$/.test(l)));
   assert.deepEqual(fs.readdirSync(r('var/log/claude-vm-guard')).filter((x) => x.startsWith('.gf-')), []);
-  assert.ok(mk().length === 1 && log().indexOf(mk()[0]) < log().indexOf(st[0]), 'built before the self-test');
-  // a re-run: not built again, nothing to change
+  assert.ok(log().indexOf(mkLines()[0]) < log().indexOf(st[0]), 'built before the self-test');
+  // a re-run: not built again, nothing to change, the appliance in use self-tested
   fs.rmSync(f('log'));
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
-  assert.deepEqual(mk(), []);
-  // libguestfs-tools upgraded: built again, swapped in whole
+  assert.deepEqual(mkLines(), []);
+  st = cageLines();
+  assert.equal(st.length, 2, log().join('\n'));
+  assert.ok(st.every((l) => l.includes(`--setenv=LIBGUESTFS_PATH=${APPL} `)), st.join('\n'));
+  // a package changed (dpkg's status file newer than .version): built again, swapped in whole
+  // (W118 triage 1 item 1: on an enabled VM a new appliance alone needs no verify)
   w(f('gfver'), '1:1.52.0-6ubuntu1\n');
+  bumpStatus();
   fs.rmSync(f('log'));
-  installed();
-  assert.deepEqual(mk(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
+  let a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /\nclaude-vm-install: appliance rebuilt and self-tested; nothing else to change\n$/);
+  assert.doesNotMatch(a.out, /run verify/);
+  assert.deepEqual(mkLines(), [`libguestfs-make-fixed-appliance ${APPL}.new`]);
   assert.equal(read(join(APPL, '.version')), '1:1.52.0-6ubuntu1\n');
-  assert.ok(!fs.existsSync(`${APPL}.new`));
-  // a part missing: built again
+  assert.equal(mtimeNs(join(APPL, '.version')), mtimeNs(r('var/lib/dpkg/status')));
+  noLeftovers();
+  // a package changed during the build: the next install builds again, then the one after has nothing to change
+  bumpStatus();
+  w(f('mfa-touch'));
+  rebuilt();
+  fs.rmSync(f('mfa-touch'));
+  fs.rmSync(f('log'));
+  rebuilt();
+  assert.equal(mkLines().length, 1, 'the change during the build is seen');
+  fs.rmSync(f('log'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  // W118 triage 1 item 5: any other time than the status file's (here .version 1 h after it): built again
+  const sv = Number(mtimeNs(r('var/lib/dpkg/status')) / 1000000n) / 1000 + 3600;
+  fs.utimesSync(join(APPL, '.version'), sv, sv);
+  fs.rmSync(f('log'));
+  rebuilt();
+  assert.equal(mkLines().length, 1, 'a .version newer than the status file');
+  assert.equal(mtimeNs(join(APPL, '.version')), mtimeNs(r('var/lib/dpkg/status')));
+  // a part missing or empty: built again
   fs.rmSync(join(APPL, 'README.fixed'));
   fs.rmSync(f('log'));
-  installed();
-  assert.equal(mk().length, 1);
-  // the self-test fails: the install fails, saying why
-  w(f('gf-run-fail'));
-  let a = install();
-  assert.equal(a.code, 1, a.out);
-  assert.match(tail(a.out), /^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed: code 1: .*cannot find any suitable libguestfs supermin appliance/);
-  fs.rmSync(f('gf-run-fail'));
-  // the build fails: the install fails, the appliance in use is kept until a new one is whole; the next run builds it
-  w(f('gfver'), '1:1.52.1-1\n');
-  w(f('mfa-fail'));
-  a = install();
-  assert.equal(a.code, 1, a.out);
-  assert.match(tail(a.out), /FAIL: libguestfs-make-fixed-appliance \S+appliance\.new failed \(its output above\); the appliance in use is unchanged$/);
-  assert.equal(read(join(APPL, '.version')), '1:1.52.0-6ubuntu1\n');
-  fs.rmSync(f('mfa-fail'));
-  installed();
-  assert.equal(read(join(APPL, '.version')), '1:1.52.1-1\n');
-  // uninstall removes it with the commands' folder
+  rebuilt();
+  assert.equal(mkLines().length, 1);
+  fs.writeFileSync(join(APPL, 'kernel'), '');
+  fs.rmSync(f('log'));
+  rebuilt();
+  assert.equal(mkLines().length, 1);
+  // the lock file goes with the commands' folder at the uninstall
+  assert.ok(fs.existsSync(`${APPL}.lock`));
   a = install(['--uninstall']);
   assert.equal(a.code, 0, a.out);
-  assert.ok(!fs.existsSync(APPL) && !fs.existsSync(`${APPL}.new`));
+  assert.ok(!fs.existsSync(APPL) && !fs.existsSync(`${APPL}.new`) && !fs.existsSync(`${APPL}.lock`));
+});
+
+test('W118.1: a failed build, a failed self-test of appliance.new or a failed step keeps the appliance in use byte for byte and leaves no appliance.new; the install fails saying why', () => {
+  const APPL = r(APPL_P);
+  installed();
+  const kept = applParts();
+  const failsKeeping = (re) => {
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), re);
+    assert.deepEqual(applParts(), kept);
+    noLeftovers();
+  };
+  // the self-test of the appliance in use fails: the install fails, saying why
+  w(f('gf-run-fail'));
+  failsKeeping(/^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed: code 1: .*cannot find any suitable libguestfs supermin appliance/);
+  // a new build fails its self-test: the same message, the build removed
+  w(f('gfver'), '1:1.52.1-1\n');
+  bumpStatus();
+  fs.rmSync(f('log'));
+  failsKeeping(/^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed: code 1: .*cannot find any suitable libguestfs supermin appliance/);
+  assert.equal(mkLines().length, 1);
+  assert.ok(cageLines().every((l) => l.includes(`${APPL}.new `)), cageLines().join('\n'));
+  fs.rmSync(f('gf-run-fail'));
+  // the build fails
+  w(f('mfa-fail'));
+  failsKeeping(/FAIL: libguestfs-make-fixed-appliance \S+appliance\.new failed \(its output above\); the appliance in use is unchanged$/);
+  fs.rmSync(f('mfa-fail'));
+  // a step after the build fails (plan fix 4: each is checked): .version's time, then the swap's second move
+  exe(join(BIN, 'touch'), `case "$*" in *appliance.new/.version) exit 1 ;; esac; exec ${join(ALLOW, 'touch')} "$@"`);
+  failsKeeping(/FAIL: cannot set up \S+appliance\.new \(chmod, \.version or touch failed\); the appliance in use is unchanged$/);
+  fs.rmSync(join(BIN, 'touch'));
+  exe(join(BIN, 'mv'), `[ "$*" != "-T ${APPL}.new ${APPL}" ] || exit 1; exec ${join(ALLOW, 'mv')} "$@"`);
+  failsKeeping(/FAIL: cannot move \S+appliance\.new into place; the appliance in use is unchanged$/);
+  fs.rmSync(join(BIN, 'mv'));
+  // then a good run builds it
+  installed();
+  assert.equal(read(join(APPL, '.version')), '1:1.52.1-1\n');
+  // dpkg's status file unreadable: nobody can tell whether libguestfs changed, so the install fails naming it
+  fs.rmSync(r('var/lib/dpkg/status'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), `claude-vm-install: FAIL: cannot read ${ROOT}/var/lib/dpkg/status, so cannot tell whether libguestfs changed`);
+});
+
+test('W118.1: a swap cut between its two moves (only appliance.old) is put back before anything else; a build waits for another one\'s lock', () => {
+  const APPL = r(APPL_P);
+  installed();
+  const kept = applParts();
+  fs.renameSync(APPL, `${APPL}.old`);
+  fs.rmSync(f('log'));
+  let a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(mkLines(), [], 'put back, not built');
+  assert.deepEqual(applParts(), kept);
+  noLeftovers();
+  // plan fix 11: another build holds the lock: said, then waited for
+  const flock = join(ALLOW, 'flock'), lock = `${APPL}.lock`;
+  const h = spawn(flock, [lock, which('sleep'), '3'], { stdio: 'ignore' });
+  for (let i = 0; i < 100 && spawnSync(flock, ['-n', lock, 'true']).status === 0; i++) spawnSync(which('sleep'), ['0.05']);
+  bumpStatus();
+  fs.rmSync(f('log'));
+  a = install();
+  h.kill();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^claude-vm-install: waiting for another build of the appliance \(up to 1 h\)$/m);
+  assert.equal(mkLines().length, 1);
+});
+
+test('W118.2: the appliance and its self-test come last: a failed self-test on a first install fails it after the hook, the units, the guard and the guest setup', () => {
+  w(f('gf-run-fail'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): /);
+  const L = log();
+  const at = (re) => L.findIndex((l) => re.test(l)), last = (re) => L.findLastIndex((l) => re.test(l));
+  const test1 = at(/^systemd-run .*\.gf-selftest-/);
+  assert.ok(test1 > 0, L.join('\n'));
+  assert.ok(at(/^systemctl enable --now claude-vm-guard\.service$/) >= 0 && at(/^systemctl enable --now claude-vm-guard\.service$/) < test1, L.join('\n'));
+  assert.ok(last(/^ssh .*guest-setup\.sh --stamp /) >= 0 && last(/^ssh .*guest-setup\.sh --stamp /) < test1, L.join('\n'));
+  assert.ok(at(/^systemctl enable --now claude-vm-sync\.timer$/) < test1, L.join('\n'));
+  assert.ok(fs.existsSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')) && fs.existsSync(r('etc/systemd/system/claude-vm-guard.service')));
+  assert.ok(!fs.existsSync(r(APPL_P)) && !fs.existsSync(r(`${APPL_P}.new`)));
+  // W118 triage 1 item 1: a guest setup change takes the enable mark even when the run fails after it; the next
+  // run, with nothing else to do, still ends saying to run verify
+  fs.rmSync(f('gf-run-fail'));
+  installed();
+  enable();
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
+  w(f('gf-run-fail'));
+  assert.equal(install().code, 1);
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-enabled`)));
+  fs.rmSync(f('gf-run-fail'));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(b.out, 'claude-vm-install: stage 1 done, run verify\n');
+  assert.deepEqual(changes(), []);
+});
+
+test('W118 triage 1 items 8-9: the self-test fails, and with it the install, when the cage lets the scratch disk be opened for writing, or the launch leaves a link, another name or a name more in its staging folder', () => {
+  installed();
+  for (const [flag, why] of [['probe-disk', /the cage lets a launch write in: \S+\/\.gf-selftest-\w+\/scratch\.qcow2:/],
+    ['gf-sda-link', /: sda is not a plain file:/], ['gf-rename', /: the copy left other files than expected: other:/],
+    ['gf-extra', /: over its budget:/]]) { // a name more is already over the launch's one-file budget
+    w(f(flag));
+    const a = install();
+    assert.equal(a.code, 1, flag);
+    assert.match(tail(a.out), /^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): claude-vm-guard: the libguestfs self-test failed/, flag);
+    assert.match(tail(a.out), why, flag);
+    fs.rmSync(f(flag));
+  }
+  assert.equal(install().code, 0);
+});
+
+test('W118.1 plan fix 2: a dry run only reads: it says a stale appliance would be built, and nothing launches or locks', () => {
+  let a = install(['--dry-run']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^would build libguestfs's appliance in \/usr\/local\/lib\/selfhost-box\/claude-vm\/appliance \(README\.fixed missing or empty\), then self-test it$/m);
+  assert.deepEqual(cageLines(), []);
+  assert.ok(!fs.existsSync(r(`${APPL_P}.lock`)));
+  installed();
+  bumpStatus();
+  fs.rmSync(f('log'));
+  fs.rmSync(r(`${APPL_P}.lock`));
+  const s1 = snap();
+  a = install(['--dry-run']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^would build libguestfs's appliance in \S+ \(packages changed since the last build\), then self-test it$/m);
+  assert.deepEqual(cageLines(), []);
+  assert.deepEqual(mkLines(), []);
+  assert.deepEqual(snap(), s1);
+});
+
+test('W118.6: the self-test\'s cage write probe: a write anywhere but its staging folder, the appliance\'s included, or none there, fails the install', () => {
+  const APPL = r(APPL_P);
+  installed();
+  for (const [out, re] of [['/dev\n', /the libguestfs self-test failed: the cage lets a launch write in: \/dev:/], [`${APPL}\n`, new RegExp(`the cage lets a launch write in: ${APPL}:`)],
+    ['', /the libguestfs self-test failed: the probe could not write in its own staging folder: code 0:/]]) {
+    w(f('probe-out'), out);
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), /^claude-vm-install: FAIL: reset's copy of the VM's logs cannot work on this box \(claude-vm-guard\.py gf-selftest\): /);
+    assert.match(tail(a.out), re);
+  }
 });
 
 test('W114 triage 2 item 1: the install refuses without libguestfs-make-fixed-appliance after apt-get', () => {
@@ -2528,6 +2732,7 @@ test('W114: libguestfs-tools in its own apt call without recommends; conntrack c
   assert.equal(L.filter((l) => l === 'systemctl restart systemd-journald').length, 1);
   // a re-run: nothing to change (the counter on, the drop-ins equal)
   fs.rmSync(f('log'));
+  enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   // the journald drop-in changed by hand: put back, journald restarted
   w(r(JD), '[Journal]\nSystemMaxUse=1G\n');

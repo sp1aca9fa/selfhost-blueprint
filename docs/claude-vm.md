@@ -94,12 +94,23 @@ the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf
 
 For the trips' evidence (W114, section 6) the install adds `libguestfs-tools` in its own apt run without
 recommended packages (it still brings libguestfs's appliance and its dependencies, a few hundred MB),
-builds libguestfs's fixed appliance (the small Linux libguestfs boots to read a disk) once into
+builds libguestfs's fixed appliance (the small Linux libguestfs boots to read a disk) into
 `/usr/local/lib/selfhost-box/claude-vm/appliance` with `libguestfs-make-fixed-appliance` (a few
-minutes; again only when the installed `libguestfs-tools` version changes or a part is missing; a
-failed build keeps the old one; the uninstall removes it), then on every install has the guard read a
-1 MB scratch disk through the same unit the reset uses (`claude-vm-guard.py gf-selftest`): a failure
-fails the install, so a box where the reset's copy could not work is found then, not after a trip.
+minutes). It is rebuilt by itself, at the end of an install and at the start of a reset's copy, when the
+box's packages changed since the last build (dpkg's status file's time differs from the appliance's
+`.version`'s, which the build sets to it) or a part is missing or empty: built into `appliance.new`, tested
+there, then swapped in, so a failed build or test keeps the one in use (the uninstall removes it). The test
+has the guard read a 1 MB scratch disk through the same unit the reset uses (`claude-vm-guard.py
+gf-selftest`) and checks that the unit's cage lets a launch write only in its staging folder (the scratch
+disk itself cannot be opened for writing either) and leaves there only the one plain file it named. At the
+end of every install the appliance in use is tested too: a failure fails the install, so a box where the
+reset's copy could not work is found then, not after a trip. An install that only rebuilt the appliance on
+an enabled VM ends "appliance rebuilt and self-tested; nothing else to change" (no new verify). At a reset a
+failed rebuild is a warning and the copy goes on with the one in place; while apt or a backup pull runs
+the reset builds nothing (a warning says which; the next reset or install builds it). Two builds never run
+at once (a lock beside the appliance; the second waits up to an hour), and the reset's copy holds the same
+lock shared while it reads, so a build never swaps the appliance under it (it waits for a running build up
+to an hour, then copies without the lock and says so).
 It adds three host drop-ins: `/etc/modules-load.d/claude-vm-conntrack.conf` and
 `/etc/sysctl.d/60-claude-vm-acct.conf` (conntrack counts each connection's bytes and packets, from boot)
 and `/etc/systemd/journald.conf.d/60-claude-vm.conf` (the box journal persistent, up to 8 GB, about 30
@@ -233,7 +244,10 @@ deleted. A file whose size cannot be read (journal or syslog) is left out and na
 as not copied, so a later run tries it again. The guard refuses to run without the host's IPv4
 address (`HOST_IP`, `VM_SUBNET`.1 from the conf) rather than watch with an empty one. `vm-copy.json`, written after each item, names what came, what was left
 out and why, and earlier runs' errors. Left out over the cap is said, not an error; left out because
-the box has no room (the 2 GB floor, `INCIDENTS_MAX_GB`) is an error, like a failed item. A running VM
+the box has no room (the 2 GB floor, `INCIDENTS_MAX_GB`) is an error, like a failed item. The copy and
+a trip's journal copy running at the same time share that room: each counts the other at its most (a
+journal copy: its 1 GB and both record files; this copy: its cap less what it already wrote, or the room
+left if smaller), and one whose state cannot be read counts as running. A running VM
 is refused (stop it first); an error asks whether to go on without the VM's logs; run again, the reset
 keeps only what an earlier run said it copied (a file it did not is kept aside as
 `<name>.unconfirmed-<time>`) and copies the rest; `reset --no-copy` skips it. The record and the

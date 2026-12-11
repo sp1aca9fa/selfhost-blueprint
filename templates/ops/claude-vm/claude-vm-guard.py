@@ -9,7 +9,7 @@
 #   replay [--act]    events as JSON lines on stdin, judge()'s actions as JSON lines on stdout (tests; a
 #                     record replayed); --act also carries them out
 #   incident-copy, incident-folder, vm-copy, incident   W114: a trip's evidence (docs/claude-vm.md section 6)
-import copy, datetime, gzip, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import copy, datetime, fcntl, gzip, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 
 E = os.environ.get
@@ -614,12 +614,14 @@ GIB = 1 << 30
 INCIDENT_FLOOR = int(E('GUARD_INCIDENT_FLOOR', str(2 * GIB)))  # free space kept on the box (env: tests only)
 INCIDENTS_MAX = int(E('INCIDENTS_MAX_GB', '20')) * GIB         # all incident folders together (conf key)
 JOURNAL_MAX = int(E('GUARD_JOURNAL_MAX', str(GIB)))            # the box journal's 24 h, uncompressed
+EXPORT_MAX = JOURNAL_MAX + 2 * RECORD_MAX  # W118 triage 1 item 4b: one export's most (the journal and both records)
 COPY_MAX_S = int(E('GUARD_COPY_MAX_S', '600'))                 # the copy's unit is killed past this
 INCIDENT_WAIT = float(E('GUARD_INCIDENT_WAIT', '0.5'))        # lets the trip's own event line reach the record
 FOLDER = re.compile(r'[0-9]{8}T[0-9]{6}Z(-test|-reset)?(-[0-9]+)?')
 # BUSY: the journal exports running now; ALERTING: GUARD_ACT=alert incidents running now. Both changed only under
 # INCIDENT_LOCK with the space check (triage 1 item 4: two trips at once never both pass it).
 COPYING, BUSY, ALERTING, INCIDENT_LOCK = [], [], [], threading.Lock()
+COPY_FD = None
 DAY = 86400
 
 
@@ -651,6 +653,106 @@ def du(path):
     return n
 
 
+# W118.5: the trip's journal export (this daemon) and reset's VM-log copy (its own process) share the box's room.
+# An export holds a shared lock on .export.lock, naming its unit, from its space check to its end; a copy holds one
+# on .copy.lock from before its room check to its exit. Each side, after taking its own, tries the other's
+# exclusively: whichever checks second sees the first, and counts the other's most as taken. Both also count the
+# running claude-vm-incident-* units (they outlive a restarted daemon), each once by its name (triage 1 item 4a).
+# The copy's lock holds what it may still write: min(cap, room) after its room check, less each item's bytes once
+# in its folder (they are then in du; item 4c), as a fixed-width number.
+EXPORT_LOCK, COPY_LOCK, EXPORT_UNIT = f'{INCIDENTS}/.export.lock', f'{INCIDENTS}/.copy.lock', 'claude-vm-incident-'
+
+
+def held(path):
+    """True when another process holds a lock on path, False when nobody does or it is missing, None when unknown."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def hold_shared(path, text=None):
+    """A shared lock on path (made 0600), its fd kept open by the caller; `text` written first. None on failure."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        if text is not None:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, text.encode(), 0)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def lock_name(path):
+    """The unit an export's lock names, None when unreadable or not a claude-vm-incident-<folder> name."""
+    try:
+        with open(path) as f:
+            x = f.read(100).strip()
+    except OSError:
+        return None
+    return x if x.startswith(EXPORT_UNIT) and FOLDER.fullmatch(x[len(EXPORT_UNIT):]) else None
+
+
+def incident_units():
+    """The running export units' names (claude-vm-incident-<folder>), None when the query failed."""
+    out = run_cmd(['systemctl', 'list-units', '--state=active,activating', '--plain', '--no-legend', f'{EXPORT_UNIT}*'], 30)
+    if out is None:
+        return None
+    return {w[0].removesuffix('.service') for w in (l.split() for l in out.splitlines()) if w and w[0].startswith(EXPORT_UNIT)}
+
+
+def reserve(n):
+    """What this copy may still write, into its lock (fixed width: a reader never sees a stale tail)."""
+    if COPY_FD is not None:
+        try:
+            os.pwrite(COPY_FD, f'{max(n, 0):020d}\n'.encode(), 0)
+        except OSError:  # the larger number stays: more room taken, never less
+            pass
+
+
+def copy_reserved():
+    """Bytes a running VM-log copy may still write: its cap from .copy.lock; INCIDENTS_MAX when a copy runs and its
+    cap cannot be read, or when nobody can tell (unknown never counts as 0); 0 when none runs."""
+    h = held(COPY_LOCK)
+    if h is False:
+        return 0
+    try:
+        with open(COPY_LOCK) as f:
+            n = int(f.read(32).strip())
+        return n if h and n >= 0 else INCIDENTS_MAX
+    except (OSError, ValueError):
+        return INCIDENTS_MAX
+
+
+def exports_running():
+    """Exports that may still write: the running claude-vm-incident-* units and the one a daemon's held
+    .export.lock names, each once; a failed query counts as one, a held lock naming nothing readable (or a lock
+    nobody can tell about) as one more."""
+    units, h = incident_units(), held(EXPORT_LOCK)
+    if units is None:
+        return 1 + (h is not False)
+    if h is False:
+        return len(units)
+    name = lock_name(EXPORT_LOCK) if h else None
+    return len(units | {name}) if name else len(units) + 1
+
+
 def incident_start(why, own, how, test, now):
     """Only starts the thread: the destroy and the alert are done before; nothing here can delay them."""
     t = threading.Thread(target=incident, args=(why, bool(own), how, test, now), daemon=True)
@@ -662,9 +764,10 @@ def incident(why, own, how, test, now):
     """Triage 1 item 4: under the free floor or past INCIDENTS_MAX nothing is copied (trip.json and skipped.txt
     only); a second copy while one exports the journal copies the record only; in GUARD_ACT=alert (the VM runs on,
     each trip kind can come again) one folder a day, counted from the last whose copy finished (item 14)."""
-    name, d, mine, alerting = None, None, False, False
+    name, d, mine, alerting, xfd = None, None, False, False, None
     try:
         daily = ACT == 'alert' and not test
+        units = incident_units()  # W118 triage 1 item 4a: outside the lock (up to 30 s); one ending meanwhile counts
         with INCIDENT_LOCK:
             os.makedirs(INCIDENTS, mode=0o750, exist_ok=True)
             last = mark_age(f'{INCIDENTS}/.alert-last', now) if daily else None
@@ -675,14 +778,19 @@ def incident(why, own, how, test, now):
             st = os.statvfs(INCIDENTS)
             free = st.f_bavail * st.f_frsize
             busy = 'another copy runs' if BUSY else None
-            # the record files as they are now, this journal export (none while another runs) and the ones running
+            name = new_folder(now, '-test' if test else '')
+            d = f'{INCIDENTS}/{name}'
+            if not busy:  # W118.5: held, naming its unit, before the copy's lock is tried (above EXPORT_LOCK)
+                xfd = hold_shared(EXPORT_LOCK, f'{EXPORT_UNIT}{name}\n')
+            # this export (the record files as they are now, the journal unless another runs), each other export
+            # running (this daemon's, and units an earlier daemon left: a failed query counts one) at its most, and a
+            # running VM-log copy's reserve (W118.5, triage 1 item 4)
+            others = len(BUSY) + (1 if units is None else len(units - {f'{EXPORT_UNIT}{b}' for b in BUSY}))
             need = (sum(os.path.getsize(f'{LOGDIR}/{x}') for x in ('record.jsonl', 'record.jsonl.1') if os.path.exists(f'{LOGDIR}/{x}'))
-                    + JOURNAL_MAX * (len(BUSY) + (not busy)))
+                    + JOURNAL_MAX * (not busy) + EXPORT_MAX * others + copy_reserved())
             skip = (f'{free >> 20} MiB free: under the {INCIDENT_FLOOR >> 20} MiB floor with the copy' if free - need < INCIDENT_FLOOR
                     else f'the incident folders hold over {INCIDENTS_MAX >> 30} GiB (INCIDENTS_MAX_GB)' if du(INCIDENTS) + need > INCIDENTS_MAX
                     else None)
-            name = new_folder(now, '-test' if test else '')
-            d = f'{INCIDENTS}/{name}'
             if not skip:
                 with RECORD_LOCK:  # a rotation after this keeps both inodes whole in the folder
                     for s, t in (('record.jsonl.1', '.record.1'), ('record.jsonl', '.record')):
@@ -715,7 +823,7 @@ def incident(why, own, how, test, now):
             return
         time.sleep(INCIDENT_WAIT)
         t0 = time.monotonic()
-        r = subprocess.run(['systemd-run', f'--unit=claude-vm-incident-{name}', '--collect', '--wait', '--quiet',
+        r = subprocess.run(['systemd-run', f'--unit={EXPORT_UNIT}{name}', '--collect', '--wait', '--quiet',
                             '-p', f'RuntimeMaxSec={COPY_MAX_S}', '-p', 'Nice=10', '/usr/bin/python3', '-I',
                             os.path.abspath(__file__), 'incident-copy', d] + (['--no-journal'] if busy else []),
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -731,6 +839,8 @@ def incident(why, own, how, test, now):
         alert('+' if test else 'incident-copy', f"Claude VM guard: the trip's evidence copy failed "
               f'({INCIDENTS}/{name or "?"}): {type(e).__name__}: {str(e)[:300]}')
     finally:
+        if xfd is not None:
+            os.close(xfd)
         with INCIDENT_LOCK:
             if mine:
                 BUSY.remove(name)
@@ -1157,6 +1267,13 @@ def gf_entries(stage, limit):
 BINDABLE = re.compile(r'/[A-Za-z0-9._/@:+-]{1,400}')  # a path systemd-run takes as one word in a Bind* list
 
 
+def cage(unit, disk, stage):
+    """systemd-run's words for one launch in the cage (W118 plan fix 1: guestfish's and the self-test's write probe
+    share them): the disk and the appliance bound read only, `stage` read-write, past LAUNCH_MAX stopped."""
+    return (['systemd-run', f'--unit={unit}', '--wait', '--pipe', '--collect', '--quiet', '-p', f'RuntimeMaxSec={LAUNCH_MAX}',
+             '-p', f'BindReadOnlyPaths={disk} {APPLIANCE}'] + (['-p', f'BindPaths={stage}'] if stage else []) + GF_UNIT)
+
+
 def guestfish(d, disk, script, budget, n, stage=None, want=0, tail=None, inspect=True):
     """One launch: (code, stdout, why). Killed when its output (stdout included) passes the budget (a hostile
     disk's sizes can lie), when the staging folder holds more names than the `want` expected (triage 2 item 3), or
@@ -1169,10 +1286,7 @@ def guestfish(d, disk, script, budget, n, stage=None, want=0, tail=None, inspect
         return 1, '', 'a path the cage binds has a character systemd-run would split on'
     watch = [gf] + ([stage] if stage else [])
     with open(gf, 'w+b') as o:
-        p = subprocess.Popen(['systemd-run', f'--unit={unit}', '--wait', '--pipe', '--collect', '--quiet', '-p',
-                              f'RuntimeMaxSec={LAUNCH_MAX}', '-p', f'BindReadOnlyPaths={disk} {APPLIANCE}'] +
-                             (['-p', f'BindPaths={stage}'] if stage else []) + GF_UNIT +
-                             ['guestfish', '--ro', '--format=qcow2', '-a', disk] + (['-i'] if inspect else []),
+        p = subprocess.Popen(cage(unit, disk, stage) + ['guestfish', '--ro', '--format=qcow2', '-a', disk] + (['-i'] if inspect else []),
                              stdin=subprocess.PIPE, stdout=o, stderr=subprocess.STDOUT, text=True)
         try:
             p.stdin.write(script)
@@ -1270,11 +1384,18 @@ def vm_copy(args):
     if len(args) == 3:
         res |= {'skipped': args[2], 'done': now}
         return save_copy(d, res)
-    st = os.statvfs(d)
     # item 5 and 7: the cap is the owner's bound (left out over it: said, not an error); the box's room (the free
     # floor, all folders under INCIDENTS_MAX) is not: left out for it is an error, so the reset asks and a rerun
-    # copies it once there is room
-    cap, room = int(E('GUARD_COPY_MAX_MB', '4096')) << 20, min(st.f_bavail * st.f_frsize - INCIDENT_FLOOR, INCIDENTS_MAX - du(INCIDENTS))
+    # copies it once there is room. W118.5: the room leaves EXPORT_MAX for each export still running; the lock
+    # (kept to this process's exit) shows a trip's new export what this copy may still write
+    cap = int(E('GUARD_COPY_MAX_MB', '4096')) << 20
+    global COPY_FD
+    COPY_FD = hold_shared(COPY_LOCK, f'{cap:020d}\n')
+    if COPY_FD is None:
+        print(f'claude-vm-guard: warning: cannot hold {COPY_LOCK}: a trip during this copy does not see its room taken')
+    st, x = os.statvfs(d), exports_running()
+    room = min(st.f_bavail * st.f_frsize - INCIDENT_FLOOR, INCIDENTS_MAX - du(INCIDENTS)) - EXPORT_MAX * x
+    reserve(min(cap, room))
     items = ([('etc-audit', '/etc/audit', 'vm-etc-audit.tar.gz')] if E('GUARD_COPY_VERIFY') == '1' else []) + ITEMS
     mark = f'@{os.urandom(6).hex()}-'  # the guest's names cannot fake a section
     s1 = ''.join(f'echo {mark}{n}\n' + ('-filesize' if n == 'history' else '-find' if n == 'journal' else
@@ -1400,6 +1521,7 @@ def vm_copy(args):
             item['status'] = f'copied without {unknown} files of unknown size'
         item['bytes'] = done
         cap, room = cap - done, room - done
+        reserve(min(cap, room))
         res['items'][name] = item
         save_copy(d, res)
         print(f'claude-vm-guard: VM {name}: {item["status"]} ({done >> 10} KiB)')
@@ -1647,12 +1769,39 @@ def gf_selftest(args):
                 take(stage, ['sda'])
             except OSError as e:
                 why = f'{e}'
+        if not rc and not why:
+            why = cage_probe(disk, stage)
         if rc or why:
             print(f'claude-vm-guard: the libguestfs self-test failed: {why or "code " + str(rc)}: {clean(text[-300:]).strip()}')
             return 1
         return 0
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+# W118.6: the cage's write probe, run by /bin/sh (dash) in the cage: `true`, a regular builtin, whose failed
+# redirection fails only that command (`:` is a special builtin: there a failed redirection ends the whole shell,
+# so the first refused path would end the probe with nothing said). Each place a launch must not write in, then the
+# appliance ($2) and the staging folder ($1), the one place it may, then the scratch disk itself ($3, bound read
+# only at its own path; W118 triage 1 item 8: `>>` adds nothing to it): only "$1" may be printed.
+PROBE_SH = ('for p in / /etc /dev /dev/shm /run /var /usr /root /home "$2" "$1"; do '
+            'true 2>/dev/null >"$p/.cage-probe" && rm -f "$p/.cage-probe" && echo "$p"; done; '
+            'true 2>/dev/null >>"$3" && echo "$3"; true')
+
+
+def cage_probe(disk, stage):
+    """None when, in the cage, only the staging folder took a write; else why."""
+    try:
+        r = subprocess.run(cage(f'claude-vm-copy-{os.getpid()}-probe', disk, stage) + ['/bin/sh', '-c', PROBE_SH, 'sh', stage, APPLIANCE, disk],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=LAUNCH_MAX + 60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f'the cage write probe did not run: {e}'
+    if r.returncode == 0 and r.stdout == f'{stage}\n':
+        return None
+    bad = [x for x in r.stdout.splitlines() if x != stage]
+    if bad:
+        return f'the cage lets a launch write in: {clean(" ".join(bad))[:300]}'
+    return f'the probe could not write in its own staging folder: {clean((r.stdout + r.stderr)[-300:]).strip() or "code " + str(r.returncode)}'
 
 
 SUBS = {'incident-folder': incident_folder, 'vm-copy': vm_copy, 'incident': incident_report, 'gf-selftest': gf_selftest}
