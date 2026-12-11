@@ -1007,9 +1007,10 @@ EOF
           for _ in {1..120}; do [ -e "$GI/$gf/copy.json" ] && break; sleep 5; done
           if [ -e "$GI/$gf/copy.json" ]; then
             # the journal copy is newest first: its first line within 2 min of the trip (else the cut kept the oldest)
-            jt="$(zcat "$GI/$gf/journal.txt.gz" 2>/dev/null | head -1 | cut -d' ' -f1 | sed -E 's/\.[0-9]+//')" || jt=""
+            # A105: pipefail: a reader that stops early (head, grep -q) makes zcat's SIGPIPE fail the pipe; these read it all
+            jt="$(zcat "$GI/$gf/journal.txt.gz" 2>/dev/null | awk 'NR == 1' | cut -d' ' -f1 | sed -E 's/\.[0-9]+//')" || jt=""
             jt="$(date -d "$jt" +%s 2>/dev/null)" || jt=0
-            if ! zcat "$GI/$gf/record.jsonl.gz" 2>/dev/null | grep -q '"test":\["trip"'; then why="its record copy has no test trip line"
+            if [ "$(zcat "$GI/$gf/record.jsonl.gz" 2>/dev/null | grep -c '"test":\["trip"')" = 0 ]; then why="its record copy has no test trip line"
             elif [ $((jt - t0)) -lt 0 ] || [ $((jt - t0)) -gt 120 ]; then why="its journal copy's newest line is not within 2 min of the trip ($jt, $t0)"
             elif ! grep -q '"etc-audit": {[^}]*"status": "copied"' "$GI/$gf/vm-copy.json" 2>/dev/null || [ ! -s "$GI/$gf/vm-etc-audit.tar.gz" ]; then
               why="the reset's copy of the VM's /etc/audit did not come as vm-etc-audit.tar.gz (vm-copy.json: $(head -c 300 "$GI/$gf/vm-copy.json" 2>/dev/null | clean))" || true

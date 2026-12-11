@@ -1677,6 +1677,8 @@ def incident_report(args):
     def journal(what, args, keep=lambda l: True):
         r = subprocess.run(['journalctl', '--no-pager', '-q', '-o', 'short-unix', '--since', f'-{days}d'] + args,
                            capture_output=True, text=True, errors='replace', timeout=120)
+        if r.returncode == 1 and '--grep' in ' '.join(args) and not r.stdout.strip() and not r.stderr.strip():
+            return  # A105: journalctl --grep exits 1, silent, when no line matches (a box with no OOM kill)
         if r.returncode:
             raise OSError(f'journalctl code {r.returncode}: {r.stderr.strip()[:200]}')
         for l in r.stdout.splitlines():
