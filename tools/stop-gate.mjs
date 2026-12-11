@@ -2,13 +2,14 @@
 // Stop gate (W64): a Claude Code Stop hook that enforces the auto-wrap rule (A52's sentence in the
 // global rules: when a piece of work is finished, run /wrap's steps unasked; skip it for answers
 // that changed nothing). Wired once per machine in ~/.claude/settings.json (hooks.Stop, command
-// `node <blueprint>/tools/stop-gate.mjs`); docs/claude-setup.md "Stop gate" says how.
+// `node <blueprint>/tools/stop-gate.mjs`, beside the tracker tools/stop-gate-track.mjs on
+// PostToolUse); docs/claude-setup.md "Stop gate" says how.
 //
 // Input: the hook JSON on stdin (session_id, transcript_path, cwd, stop_hook_active, ...).
 // Output: nothing and exit 0 lets the stop through; {"decision":"block","reason":...} on stdout and
 // exit 0 refuses it, and Claude Code hands the reason to Claude.
 //
-// It decides from facts, never from the model's judgment. Rules (W64):
+// It decides from facts, never from the model's judgment. Rules (W64, narrowed by W117):
 // - stop_hook_active set: allow. Claude Code sets it when this stop follows a refusal, so the gate
 //   refuses at most once in a row and can never loop.
 // - Any error, bad input, git missing or slow, or the time budget (BUDGET_MS, no network) used up:
@@ -18,26 +19,35 @@
 //   so without CLAUDE_PROJECT_DIR the root climbs to the superproject of a submodule, and from a
 //   repo named in NESTED (the blueprint's or Saku's `private/`) to the repo around it.
 //   Not in a git repo: allow.
+// - This session's edits (W117): tools/stop-gate-track.mjs, a PostToolUse hook on Edit, Write and
+//   NotebookEdit, appends each edited file's path to the session's list (listPath: under the
+//   project's git-ignored `.agent-runs/`, keyed by session_id). Only a path on that list can count,
+//   so another session's edits never trip this one. Edits made through Bash are not on it (accepted;
+//   the written auto-wrap rule covers them). No list (the tracker not wired, nothing edited, or a
+//   session_id that does not match SESSION_ID): no path counts, only HEAD.
 // - Otherwise refuse when something changed since the hand-off was last written (its mtime):
 //   * a path in `git status` (tracked or untracked) of the root repo, of each nested repo the
 //     project names (NESTED, a separate repo the outer one ignores) and of each git submodule,
-//     whose mtime is newer than the hand-off. Only regular files and symlinks count (a nested
-//     repo, a submodule folder or a device is not a change in itself); a deleted file counts by
-//     its folder's mtime. Git-ignored paths never show in git status; the hand-off itself never
-//     counts. An untracked entry that is empty or not a regular file never counts, anywhere: the
-//     sandbox's stand-ins (at a repo root: .bashrc, .profile, .zshrc...; under .claude/: agents,
-//     commands, settings.json...) are like that, so is a new empty file, which holds no work.
+//     that is on this session's list and whose mtime is newer than the hand-off. Only regular
+//     files and symlinks count (a nested repo, a submodule folder or a device is not a change in
+//     itself); a deleted file counts by its folder's mtime. Git-ignored paths never show in git
+//     status; the hand-off itself never counts. An untracked entry that is empty or not a regular
+//     file never counts, anywhere: the sandbox's stand-ins (at a repo root: .bashrc, .profile,
+//     .zshrc...; under .claude/: agents, commands, settings.json...) are like that, so is a new
+//     empty file, which holds no work.
 //   * HEAD moved in one of those repos after the hand-off (a commit, merge, pull, reset, checkout):
 //     the mtime of HEAD's reflog (`git rev-parse --git-path logs/HEAD`), which every such move
 //     appends to; a fast-forward to an older commit or a reset back has no newer commit time.
-//     Without a reflog (core.logAllRefUpdates off), the HEAD commit's time instead.
-// - Hand-off missing: any status path counts as changed (no HEAD check: there is no time to
+//     Without a reflog (core.logAllRefUpdates off), the HEAD commit's time instead. This counts
+//     whoever moved HEAD (W117 keeps it).
+// - Hand-off missing: any listed status path counts as changed (no HEAD check: there is no time to
 //   compare with). But a repo whose hand-off path is not git-ignored is not set up for hand-offs
 //   (/wrap step 5 would not create it there), so it is never gated: allow.
 // A hand-off written after the last change makes the next stop pass: that is the intended path.
+// The reason is one neutral line (W117: the old paragraph read like an error in every session).
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The hand-off path from the global rules, relative to the repo root. A project whose rules name
@@ -50,8 +60,48 @@ export const NESTED = ['private'];
 // The whole run stays under about 2 s (W64); every git call gets only what is left of it.
 export const BUDGET_MS = 1800;
 const EXAMPLES = 3;
+// W117: the session's list of edited files, under the project root (git-ignored there through
+// `.agent-runs/`), one canonical() absolute path per line. A session_id outside SESSION_ID gets no
+// list: it could name a path outside that folder.
+export const LIST_DIR = '.agent-runs/.stop-gate';
+export const SESSION_ID = /^[A-Za-z0-9-]+$/;
+export const listPath = (top, sessionId) => join(top, ...LIST_DIR.split('/'), `${sessionId}.list`);
 
-function makeGit(deadline) {
+// A path with its folders' symlinks resolved, the file itself left as named (a symlink stays the
+// link's path, as git status shows it). Folders that no longer exist are kept as named below the
+// nearest one that does. The tracker writes these; the gate builds the same paths from the
+// repo's real path (git never reports a path through a symlinked folder).
+export function canonical(p) {
+  const abs = resolve(p);
+  let dir = dirname(abs);
+  const tail = [basename(abs)];
+  for (;;) {
+    try {
+      return join(realpathSync(dir), ...tail);
+    } catch (e) {
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+    }
+    const up = dirname(dir);
+    if (up === dir) return abs;
+    tail.unshift(basename(dir));
+    dir = up;
+  }
+}
+
+// This session's edited paths, or null when it has no list.
+function sessionEdits(top, sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return null;
+  let text;
+  try {
+    text = readFileSync(listPath(top, sessionId), 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw e;
+  }
+  return new Set(text.split('\n').filter(Boolean));
+}
+
+export function makeGit(deadline) {
   return (dir, args) => {
     const left = deadline - Date.now();
     if (left <= 0) throw new Error('time budget used up');
@@ -132,8 +182,9 @@ function nestedRepos(top, git, env) {
   return [...new Set(found)].filter((d) => existsSync(join(d, '.git')));
 }
 
-// The repo whose hand-off decides (see the rules above), or null outside a git repo.
-function projectRoot(cwd, git, env) {
+// The repo whose hand-off decides (see the rules above), or null outside a git repo. The tracker
+// (tools/stop-gate-track.mjs) uses it too, so the list lands where the gate looks.
+export function projectRoot(cwd, git, env) {
   const toplevel = (dir) => {
     const r = git(dir, ['rev-parse', '--show-toplevel']);
     return r.status === 0 && r.stdout.trim() ? resolve(r.stdout.trim()) : null;
@@ -197,37 +248,58 @@ export function decide(input, { env = process.env, deadline = Date.now() + BUDGE
     }
   }
 
-  const changes = [];
+  // Only paths this session edited can count (W117); without a list, only HEAD.
+  const edits = sessionEdits(top, input.session_id);
+  const files = [];
+  const heads = [];
   for (const repo of [top, ...nestedRepos(top, git, env)]) {
     const label = (p) => relative(top, join(repo, p)).split(sep).join('/');
     const st = git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
     if (st.status !== 0) throw new Error(`git status exited ${st.status} in ${repo}`);
+    // The list holds canonical() paths. Git never reports a path through a symlinked folder inside
+    // the repo, so the repo's real path once is enough (W117 review F7: no realpath per entry).
+    const realRepo = edits ? realpathSync(repo) : null;
     for (const entry of parseStatus(st.stdout)) {
+      if (!edits || !edits.has(join(realRepo, entry.path))) continue;
       const t = changeTime(repo, entry, handoffAbs);
-      if (t !== null && (handoffMs === null || t > handoffMs)) changes.push(label(entry.path));
+      if (t !== null && (handoffMs === null || t > handoffMs)) files.push(label(entry.path));
     }
     if (handoffMs !== null) {
       const moved = headMoved(repo, git);
       if (moved !== null && moved > handoffMs) {
         const where = relative(top, repo).split(sep).join('/');
-        changes.push(`HEAD moved${where ? ` in ${where}/` : ''}`);
+        heads.push(`HEAD moved${where ? ` in ${where}/` : ''}`);
       }
     }
   }
-  if (!changes.length) return { block: false, why: 'nothing changed since the hand-off' };
+  const changes = [...files, ...heads];
+  if (!changes.length) return { block: false, why: 'nothing this session changed since the hand-off' };
+  return { block: true, reason: reasonLine(files, heads.length > 0, handoffMs === null), changes };
+}
 
-  const shown = changes.slice(0, EXAMPLES).join(', ') + (changes.length > EXAMPLES ? ` and ${changes.length - EXAMPLES} more` : '');
-  const handoffShown = relative(top, handoffAbs).split(sep).join('/');
-  const reason = [
-    `Stop gate (W64): files or HEAD changed since the hand-off (${handoffShown}) was last written`,
-    `${handoffMs === null ? ' (there is none yet)' : ''}: ${shown}.`,
-    ' The auto-wrap rule applies (global rules: run /wrap\'s steps unasked when a piece of work is finished).',
-    ' If the task is finished, run /wrap steps 1-5 now and fold its report into your final reply.',
-    ' If work is still in progress (agents running, waiting on the owner or on a usage reset), do only',
-    ' /wrap step 3 (list the agents) and step 5 (rewrite the hand-off). Then stop.',
-    ' Changes this session did not make (another session, the owner): name them in the hand-off; do not commit them.',
-  ].join('');
-  return { block: true, reason, changes };
+// The refusal's reason: one neutral line of at most REASON_MAX characters (W117), naming up to
+// EXAMPLES files, fewer when long names would not fit (the rest counted). A HEAD move may be
+// another session's (W117 review F2: commits, `git stash`, a nested private/ repo), so the line
+// says so instead of implying this session made them. Claude Code puts its own header above it;
+// that is not ours to change.
+export const REASON_MAX = 200;
+export function reasonLine(files, headMovedToo, noHandoff) {
+  const tail = ' (and run /wrap if the task is done).';
+  const commits = 'commits were made since the hand-off (this or another session)';
+  const line = (shown) => {
+    let what;
+    if (noHandoff) what = `files changed and there is no hand-off yet (${shown}); write it`;
+    else if (!files.length) what = `${commits}; update it`;
+    else if (headMovedToo) what = `files changed (${shown}) and ${commits}; update it`;
+    else what = `files changed since the hand-off (${shown}); update it`;
+    return `Routine check: ${what}${tail}`;
+  };
+  if (!files.length) return line('');
+  for (let k = Math.min(EXAMPLES, files.length); k >= 1; k -= 1) {
+    const r = line(files.slice(0, k).join(', ') + (files.length > k ? ` and ${files.length - k} more` : ''));
+    if (r.length <= REASON_MAX) return r;
+  }
+  return line(`${files.length} ${files.length === 1 ? 'file' : 'files'}`);
 }
 
 function readStdin() {

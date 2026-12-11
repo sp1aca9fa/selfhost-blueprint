@@ -121,24 +121,50 @@ status line run; deleting `~/.claude/usage.json` is safe.
 
 The global rules ask Claude to run `/wrap`'s steps unasked when a piece of work is finished, and to
 skip them for answers that changed nothing. `tools/stop-gate.mjs`, a Claude Code Stop hook, enforces
-that from facts rather than judgment (W64). Each time Claude ends a turn it checks whether anything
-changed since the hand-off (`.agent-runs/handoff.md`) was last written, in the session's project
-(the repo of `CLAUDE_PROJECT_DIR`; else of the shell's folder, climbing out of a submodule or a
-nested `private/`): a regular file in `git status` of that repo, its nested `private/` repo or a
-submodule newer than the hand-off, or HEAD moved after it (commit, merge, pull, reset: the date of
-HEAD's reflog). Git-ignored paths, the hand-off itself and untracked files that are empty or not
-regular (the sandbox's stand-ins) never count. If something changed it refuses the stop once,
-telling Claude to run `/wrap` steps 1-5 (task finished: commit, then the hand-off naming the
-commits) or only steps 3 and 5 (work in progress: agents, hand-off), to name changes it did not make
-in the hand-off without committing them, then stop; the rewritten hand-off makes the next stop
-pass. It never refuses twice in a row, and lets
-the stop through on any error, after about 2 s, outside a git repo, and in a repo whose hand-off path
-is not git-ignored (not set up for hand-offs). What it cannot see (an idea or decision raised in chat
-with no file change) stays with the rule. A project whose rules name another hand-off path sets
-`STOP_GATE_HANDOFF`; `STOP_GATE_NESTED` (comma-separated) replaces the nested repo list.
+that from facts rather than judgment (W64), counting only what the session itself changed (W117).
+A second hook, `tools/stop-gate-track.mjs` (PostToolUse on Edit, Write, MultiEdit and
+NotebookEdit), appends each edited file's path to the session's list,
+`.agent-runs/.stop-gate/<session_id>.list` in the session's project (the repo of
+`CLAUDE_PROJECT_DIR`; else of the shell's folder, climbing out of a submodule or a nested
+`private/`); for a file that is a symlink it also records the target, when that is inside the
+project. It never blocks, and writes nothing on any error (also when `stop-gate.mjs` beside it is
+missing or older than W117), after about 1 s, for a session id other than letters, digits and
+dashes, for a file outside the project, or where that list path is not git-ignored. Each time Claude
+ends a turn the gate checks whether anything changed since the hand-off (`.agent-runs/handoff.md`)
+was last written: a regular file on the session's list that is in `git status` of the project, its
+nested `private/` repo or a submodule and newer than the hand-off, or HEAD moved after it (commit,
+merge, pull, reset, stash: the date of HEAD's reflog). Git-ignored paths, the hand-off itself and
+untracked files that are empty or not regular (the sandbox's stand-ins) never count; with no list
+(the tracker not wired, or nothing edited) only HEAD counts. If something changed it refuses the
+stop once with one neutral line of at most 200 characters, for example "Routine check: files
+changed since the hand-off (docs/a.md); update it (and run /wrap if the task is done)." (Claude Code
+adds its own header above it). Claude then runs `/wrap` steps 1-5 if the task is finished, or only
+steps 3 and 5 (agents, hand-off) while work is in progress; the rewritten hand-off makes the next
+stop pass. It never refuses twice in a row, and lets the stop through on any error, after about
+2 s, outside a git repo, and in a repo whose hand-off path is not git-ignored (not set up for
+hand-offs). A project whose rules name another hand-off path sets `STOP_GATE_HANDOFF`;
+`STOP_GATE_NESTED` (comma-separated) replaces the nested repo list. Old lists stay in
+`.agent-runs/.stop-gate/` (a few KB each); deleting them is safe.
 
-Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it):
-`"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]}`.
+Known limits (the written rule covers them):
+- Not seen: edits made through Bash; edits made before `/clear` (it starts a new session id, so
+  the next stop reads a new, empty list); a nested repo or submodule folder that is itself a
+  symlink (its files resolve outside the project and are skipped); an idea or decision raised in
+  chat with no file change.
+- Seen from any session: a HEAD move by another session still trips it (its commits, a
+  `git stash`, a commit in `private/`). The line then says "commits were made since the hand-off
+  (this or another session)", so Claude notes them in the hand-off rather than taking them on.
+
+Wiring, once per machine, in `~/.claude/settings.json` (the owner's step; Claude may not edit it).
+Hooks run from the live checkout (on the PC, `selfhost-blueprint-base`), so add both entries
+together, under `"hooks"` beside any already there, only once that checkout holds the W117 commit:
+`"PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate-track.mjs || true", "timeout": 5}]}]`
+and
+`"Stop": [{"hooks": [{"type": "command", "command": "node <blueprint>/tools/stop-gate.mjs", "timeout": 10}]}]`.
+Without the PostToolUse entry the gate still runs, but only a HEAD move after the hand-off trips it.
+First-use check: after wiring, have a subagent (a `/build` builder) make one Edit; its path must
+appear in the parent session's `.agent-runs/.stop-gate/<session_id>.list`. Until that has been seen
+and noted here, it is unverified that subagent edits reach the parent's list.
 
 ### Agent slug gate
 
