@@ -262,8 +262,12 @@ afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 
 const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, GUEST_ROOT: ROOT, FAKE, BIN, TZ: 'UTC', LC_ALL: 'C', HOME: '/nonexistent', TMPDIR: join(T, 'tmp'), ...extra });
 const STAMP = 'a'.repeat(64);
+// W122: a run is capped by GNU timeout, which signals its whole process group: spawnSync's own timeout ends
+// only the child, and a grandchild left holding the output pipe (a stub's sleep) kept spawnSync waiting forever.
+const TIMEOUT = spawnSync('bash', ['-c', 'type -P timeout'], { encoding: 'utf8' }).stdout.trim();
+const capped = (sec, cmd, args) => [TIMEOUT, ['-k', '5', String(sec), cmd, ...args]];
 function run(script, args, env = {}) {
-  const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, script), ...args], { cwd: T, encoding: 'utf8', env: ENV(env), timeout: 120000 });
+  const p = spawnSync(...capped(120, join(ALLOW, 'bash'), [join(LIBD, script), ...args]), { cwd: T, encoding: 'utf8', env: ENV(env), timeout: 130000 });
   return { code: p.status, out: p.stdout + p.stderr };
 }
 const setup = (env) => run('guest-setup.sh', ['--stamp', STAMP], env);

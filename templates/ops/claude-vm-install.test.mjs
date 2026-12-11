@@ -281,8 +281,12 @@ beforeEach(fresh);
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 
 const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, BOX_ROOT: ROOT, FAKE, TZ: 'UTC', LC_ALL: 'C', SUDO_USER: 'owner', HOME: '/nonexistent', TMPDIR: T, ...extra });
+// W122: a run is capped by GNU timeout, which signals its whole process group: spawnSync's own timeout ends
+// only the child, and a grandchild left holding the output pipe (a stub's sleep) kept spawnSync waiting forever.
+const TIMEOUT = spawnSync('bash', ['-c', 'type -P timeout'], { encoding: 'utf8' }).stdout.trim();
+const capped = (sec, cmd, args) => [TIMEOUT, ['-k', '5', String(sec), cmd, ...args]];
 function install(args = [], { env = {}, input = '' } = {}) {
-  const p = spawnSync(join(ALLOW, 'bash'), [join(VM, 'install.sh'), ...args], { encoding: 'utf8', input, env: ENV(env), timeout: 120000 });
+  const p = spawnSync(...capped(120, join(ALLOW, 'bash'), [join(VM, 'install.sh'), ...args]), { encoding: 'utf8', input, env: ENV(env), timeout: 130000 });
   return { code: p.status, out: p.stdout + p.stderr };
 }
 // Every path under the root with its kind, mode and content: a dry run or a refusal must leave it equal.
@@ -995,7 +999,7 @@ test('cloud-init not done: the four printed lines, run in order, end in a new VM
     else if (cmd === 'rm' && args[0] === '-f') { fs.rmSync(r(args[1].slice(1)), { force: true }); p = { status: 0, stdout: '', stderr: '' }; }
     else {
       const x = r(`usr/local/sbin/${cmd}`); // as sudo finds it (secure_path)
-      p = fs.existsSync(x) ? spawnSync(join(ALLOW, 'bash'), [x, ...args], { encoding: 'utf8', env: ENV(), timeout: 120000 })
+      p = fs.existsSync(x) ? spawnSync(...capped(120, join(ALLOW, 'bash'), [x, ...args]), { encoding: 'utf8', env: ENV(), timeout: 130000 })
         : { status: 127, stdout: '', stderr: `sudo: ${cmd}: command not found` };
     }
     ran.push(`${cmd} ${args.join(' ')}: exit ${p.status}${p.status ? ` ${p.stdout}${p.stderr}` : ''}`);
@@ -1159,7 +1163,7 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
 
 // --- claude-vm ---
 function cli(args, { input = '', env = {} } = {}) {
-  const p = spawnSync(r('usr/local/bin/claude-vm'), args, { encoding: 'utf8', input, env: ENV(env), timeout: 60000 });
+  const p = spawnSync(...capped(60, r('usr/local/bin/claude-vm'), args), { encoding: 'utf8', input, env: ENV(env), timeout: 70000 });
   return { code: p.status, out: p.stdout + p.stderr };
 }
 const sshLog = () => log().filter((l) => l.startsWith('ssh '));
@@ -2505,7 +2509,7 @@ test('W118.1: the appliance is built into appliance.new and self-tested there (t
   let st = cageLines();
   assert.equal(st.length, 2, log().join('\n'));
   assert.match(st[0], new RegExp(`--wait --pipe --collect --quiet -p RuntimeMaxSec=300 -p BindReadOnlyPaths=\\S+/var/log/claude-vm-guard/\\.gf-selftest-\\w+/scratch\\.qcow2 ${APPL}\\.new -p BindPaths=\\S+/stage .*--setenv=LIBGUESTFS_PATH=${APPL}\\.new .*guestfish --ro --format=qcow2 -a \\S+/scratch\\.qcow2$`));
-  assert.match(st[1], new RegExp(`^systemd-run --unit=claude-vm-copy-\\d+-probe --wait --pipe --collect --quiet -p RuntimeMaxSec=300 -p BindReadOnlyPaths=\\S+/scratch\\.qcow2 ${APPL}\\.new -p BindPaths=(\\S+/stage) .*-p TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M .*-p ReadOnlyPaths=/dev .*--setenv=LIBGUESTFS_PATH=${APPL}\\.new .*/bin/sh -c for p in / /etc /dev /dev/shm /run /var /usr /root /home "\\$2" "\\$1"; do true 2>/dev/null >"\\$p/\\.cage-probe" && rm -f "\\$p/\\.cage-probe" && echo "\\$p"; done; true 2>/dev/null >>"\\$3" && echo "\\$3"; true sh \\1 ${APPL}\\.new \\S+/\\.gf-selftest-\\w+/scratch\\.qcow2$`));
+  assert.match(st[1], new RegExp(`^systemd-run --unit=claude-vm-copy-\\d+-probe --wait --pipe --collect --quiet -p RuntimeMaxSec=300 -p BindReadOnlyPaths=\\S+/scratch\\.qcow2 ${APPL}\\.new -p BindPaths=(\\S+/stage) .*-p TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M .*-p BindReadOnlyPaths=/dev .*--setenv=LIBGUESTFS_PATH=${APPL}\\.new .*/bin/sh -c for p in / /etc /dev /dev/shm /run /var /usr /root /home "\\$2" "\\$1"; do true 2>/dev/null >"\\$p/\\.cage-probe" && rm -f "\\$p/\\.cage-probe" && echo "\\$p"; done; true 2>/dev/null >>"\\$3" && echo "\\$3"; true sh \\1 ${APPL}\\.new \\S+/\\.gf-selftest-\\w+/scratch\\.qcow2$`));
   assert.ok(log().some((l) => /^qemu-img create -q -f qcow2 \S+\/scratch\.qcow2 1M$/.test(l)));
   assert.deepEqual(fs.readdirSync(r('var/log/claude-vm-guard')).filter((x) => x.startsWith('.gf-')), []);
   assert.ok(log().indexOf(mkLines()[0]) < log().indexOf(st[0]), 'built before the self-test');
