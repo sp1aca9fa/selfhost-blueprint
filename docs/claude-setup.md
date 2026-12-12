@@ -167,6 +167,38 @@ First-use check (done 2026-12-11, W117): a subagent's Write appeared in the pare
 subagent edits count toward the parent's gate. Repeat the check after a Claude Code update that
 changes hook inputs.
 
+### Nested git check
+
+A `.git` inside a project repo that is not one of the protected repos (a scratch clone left behind,
+or one a session planted) makes any git run there outside the sandbox (the owner's shell, a prompt
+showing the branch, an editor's git panel) obey a config and hooks a session wrote (G56). Two
+layers (C58 a, W126):
+- The Edit and Write tools: `Edit(~/code/**/.git)`, `Edit(~/code/**/.git/**)` and the same two as
+  `Write(...)` in the user settings' `permissions.deny`. Claude never needs those tools inside a git
+  folder (commits go through git). Shell commands are not covered: on Linux the sandbox skips glob
+  paths and paths that do not exist yet, so no settings entry can stop `git init` in a subfolder.
+- `tools/nested-git-check.mjs`, a second Stop hook: it scans every protected repo (a repo whose
+  `.git/commondir` is on both deny lists, docs/sandbox.md) and refuses the stop, naming what it
+  found: a `.git` that is not a protected nested repo, a protected submodule `.git` file or a
+  linked worktree in git's own shape; any folder shaped like a bare repo (HEAD, objects, refs); a
+  link to a folder outside the repos; a folder it cannot list. Claude Code marks a stop that follows
+  any Stop hook's refusal (`stop_hook_active`), so the check keeps the paths it refused per session
+  (`~/.local/state/nested-git-check/`, outside every sandbox root) and refuses again only for a new
+  one. The session deletes what it made; anything else is filed for the owner. A scan past 3 s
+  refuses with "scan incomplete"; any other error lets the stop through. `--list` prints what it
+  flags; `--disable` makes each inert, reversibly (`.git` renamed `.git-off-w126`, a git folder's
+  `HEAD` renamed `HEAD-off-w126`).
+- The owner's git: `git config --global safe.bareRepository explicit`, so git never takes a bare
+  repo it walks into (the shell, a prompt, an editor); `--git-dir` still works.
+- Scratch repos (rehearsals, test clones) go in `$TMPDIR`, never inside a project repo.
+Known gaps: a git run during the session that planted one (before its stop) or after a background
+job planted one following the last stop; a repo outside the protected list (an old project) is not
+scanned; a read that blocks is cut only by the hook's 10 s timeout, which lets the stop through.
+
+Wiring, once per machine (the owner's step, after the live copy holds the check and `--list`
+prints `none`), beside the Stop gate's entry in the same `"Stop"` list:
+`{"hooks": [{"type": "command", "command": "node <blueprint-base>/tools/nested-git-check.mjs", "timeout": 10}]}`.
+
 ### Agent slug gate
 
 `/build` asks every agent description to start `<slug>: ` so `tools/spend-view.mjs` can count spend
