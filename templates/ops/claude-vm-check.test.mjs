@@ -1444,7 +1444,7 @@ test('W114 gap 2: the reset copies the stopped VM\'s logs read only, inside the 
   const APPL = r('usr/local/lib/selfhost-box/claude-vm/appliance');
   for (const l of units) {
     for (const p of ['-p PrivateNetwork=yes', '-p ProtectSystem=strict', '-p CapabilityBoundingSet= ', '-p NoNewPrivileges=yes', '-p DevicePolicy=closed',
-      '-p DeviceAllow=/dev/kvm rw ', '-p ReadOnlyPaths=/dev ', '-p KillSignal=SIGKILL ', // adversarial 3 findings A and B
+      '-p DeviceAllow=/dev/kvm rw ', '-p BindReadOnlyPaths=/dev ', '-p KillSignal=SIGKILL ', // adversarial 3 findings A and B
       '-p TemporaryFileSystem=/run:ro /var:ro /dev/shm:ro /tmp:size=256M ', '-p InaccessiblePaths=-/root -/home ', '-p ProtectHome=yes', '-p ProtectKernelTunables=yes',
       '-p ProtectKernelModules=yes', '-p RestrictAddressFamilies=AF_UNIX', '-p SystemCallFilter=@system-service', '-p MemoryMax=',
       `-p BindReadOnlyPaths=/var/lib/libvirt/images/claude-vm/disk.qcow2 ${APPL} `, `--setenv=LIBGUESTFS_PATH=${APPL} `,
