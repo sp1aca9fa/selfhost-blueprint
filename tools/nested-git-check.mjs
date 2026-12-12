@@ -40,8 +40,8 @@
 // - Hook mode: a scan that runs past BUDGET_MS refuses with "scan incomplete" (a session filling a
 //   repo with folders must not switch the check off). BUDGET_MS stays under the hook's 10 s
 //   timeout with room for node's start (W130: a warm scan of about 370k entries took 1.4 s; the
-//   old 3 s refused once at a cold stop). The refusal says it is a timeout, not a find. Any other error, bad input or unreadable
-//   settings: allow (a broken check must never trap a session).
+//   old 3 s refused once at a cold stop). The refusal says it is a timeout, not a find. Any other
+//   error, bad input or unreadable settings: allow (a broken check must never trap a session).
 // - Loops: Claude Code sets stop_hook_active after any Stop hook refused (the Stop gate's too), so
 //   the flag alone says nothing. The paths this hook refused for a session are kept in
 //   STATE_DIR/<session_id>.json (outside every sandbox write root; the hook runs outside the
