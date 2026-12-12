@@ -1586,6 +1586,12 @@ test('claude-vm status: the base, rules and links lines from the VM; a red line,
   assert.equal(a.code, 1);
   assert.match(a.out, /^links: ~\/.claude\/agents is not root's link/m);
   assert.doesNotMatch(a.out, /vm-sync-ops: FAIL/);
+  // fix round 1 items 4 and 5: a STALE line (red) and the hooks line pass through
+  w(f('base-out'), 'base: 1111111 installed (the pin)\nbase: pin behind origin/main by 3\nbase: STALE: pin 1111111 behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)\nrules: 2222222 installed (the pin)\nlinks: ok\nhooks: stop gate errors in 24 h: 2 (each allowed a stop; journalctl -t claude-vm-hook in the VM)\nvm-sync-ops: FAIL: base status: not all as it should be (above)\n');
+  a = cli(['status']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^base: STALE: pin 1111111 behind origin\/main for over 24 h/m);
+  assert.match(a.out, /^hooks: stop gate errors in 24 h: 2 /m);
   // exit 0 but no OK verdict, or no lines at all: unknown is a fail
   w(f('base-rc'), '0');
   w(f('base-out'), 'base: 1111111 installed (the pin)\n');

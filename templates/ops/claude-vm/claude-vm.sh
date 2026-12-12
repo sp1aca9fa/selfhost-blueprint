@@ -146,7 +146,7 @@ case "$cmd" in
     brc=0
     b="$(vm "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh base status" 2>&1)" || brc=$?
     b="$(clean <<<"$b")"
-    l="$(grep -E '^(base|rules|links): ' <<<"$b")" || l=""
+    l="$(grep -E '^(base|rules|links|hooks): ' <<<"$b")" || l=""
     if [ -n "$l" ]; then printf '%s
 ' "$l"; else echo "base: unknown ($(tail -1 <<<"${b:-no answer from the VM}"))"; fi
     [ "$brc" = 0 ] && [ -n "$l" ] && grep -qx 'vm-sync-ops: OK: base status' <<<"$b" || ok=1

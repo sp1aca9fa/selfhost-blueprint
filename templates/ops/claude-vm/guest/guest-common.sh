@@ -334,6 +334,11 @@ check_gitdirs() {
 # can (tora-v2/.git/modules moved takes collectors along), hence the folders between. The checkout itself is
 # not bound: renaming it needs a write in $CODE, which the sandbox does not allow. Guest paths, sorted, one a
 # line. Run bind_check first (bind_paths runs in a pipe: a fail there would not stop the caller).
+# Fix round 1 item 2 (adversarial review 1 finding 2): in a main checkout's git folder (not a submodule's under
+# .git/modules) also refs, refs/heads, refs/remotes and refs/remotes/origin, the folders above the ref files the
+# sandbox denies (vm-settings.py GIT_DENY): renamed, a new folder with a planted origin/main or main would stand
+# where the deny was. These binds are read-write (BindPaths): only the folder itself can no longer be renamed, so
+# sessions still make, move and delete refs/heads/vm/* and commit on their branches.
 bind_paths() {
   local ino kind p rest q c parts
   [ -f "$GITDIRS" ] || return 0
@@ -343,6 +348,9 @@ bind_paths() {
     q="$CODE/${rest%%/*}"
     IFS=/ read -ra parts <<<"${rest#*/}"
     for c in "${parts[@]}"; do q="$q/$c"; echo "${q#"$R"}"; done
+    [ "$kind" = git ] || continue
+    case "$p" in */.git/modules/*) continue ;; esac
+    for c in refs refs/heads refs/remotes refs/remotes/origin; do echo "${p#"$R"}/$c"; done
   done <"$GITDIRS" | sort -u
 }
 # bind_check: every recorded path under $CODE has only A-Za-z0-9._/- (systemd would split or unquote others).
@@ -433,14 +441,15 @@ BASE_REPO=selfhost-blueprint RULES_REPO=selfhost-blueprint-private VMSTATE="$R/v
 LINKS=("agents /opt/claude-vm/base/current/claude/agents" "commands /opt/claude-vm/base/current/claude/commands"
   "CLAUDE.md /opt/claude-vm/rules/current/claude-global/global-rules.md")
 # base_git <kind>: KG, the git folder of that kind's repo (repos.conf; a submodule's under its parent's
-# .git/modules), or 1 when the repo is not in repos.conf. Needs read_repos.
+# .git/modules; KMOD its submodule name, empty for a clone), or 1 when the repo is not in repos.conf. Needs
+# read_repos.
 base_git() {
   local want=$BASE_REPO i
   [ "$1" = base ] || want=$RULES_REPO
-  KG=""
+  KG="" KMOD=""
   for i in "${!REPO[@]}"; do
     [ "${REPO[$i]}" = "$want" ] || continue
-    KG="$(repo_dir "$i")/.git"
+    KG="$(repo_dir "$i")/.git" KMOD="${MOD[$i]}"
     [ -z "${MOD[$i]}" ] || KG="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
     return 0
   done
@@ -451,8 +460,50 @@ hex40() { local s; s="$(rdf "$1" 128 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ 
 # origin_sha: origin/main's commit name in KG (loose or packed; a submodule's git folder keeps it packed), as
 # claude, the ref only (no object read), or 1.
 origin_sha() { local s; s="$(gitc "$KG" --git-dir="$KG" rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ ]] && echo "$s"; }
+# fetch_pre <git folder> (vm-parity fix round 1 item 3): before any fetch root starts (git runs as claude and
+# writes refs wherever a link points): no link at refs, refs/remotes, refs/remotes/origin or refs/remotes/box,
+# nor anywhere under the last two. True, or one line why and 1 (the caller fails or reports it).
+fetch_pre() {
+  local g="$1" x l
+  for x in refs refs/remotes refs/remotes/origin refs/remotes/box; do
+    [ ! -L "$g/$x" ] || { echo "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; return 1; }
+  done
+  for x in refs/remotes/origin refs/remotes/box; do
+    [ -d "$g/$x" ] || continue
+    l="$(find "$g/$x" -type l -print -quit)" || { echo "cannot search ${g#"$R"}/$x for links"; return 1; }
+    [ -z "$l" ] || { echo "$(printf %s "${l#"$R"}" | tr -c '\40-\176' '?') is a link: someone planted it (remove it in the VM)"; return 1; }
+  done
+}
+# fetch_post <git folder> <main checkout: 1|0> <name>: after the fetch, a main checkout's two refs the sandbox
+# denies are still loose files (fix 1a item 12: a packed one is not covered by the deny). True, or one line, 1.
+fetch_post() {
+  local x
+  [ "$2" = 1 ] || return 0
+  for x in refs/heads/main refs/remotes/origin/main; do
+    [ -f "$1/$x" ] && [ ! -L "$1/$x" ] || { echo "$x is no longer a loose file in $3 (run claude-vm setup-repos to put it back)"; return 1; }
+  done
+}
+# base_fetch <kind> (fix round 1 items 1 and 3): GitHub's main for a pin, on stdout. KG fetched from origin with
+# fetch_pre and fetch_post around it, then main asked of GitHub itself (ls-remote): that answer is what a pin may
+# take. The clone's origin/main must equal it: a session writes the clone's objects and, were a refs folder
+# renamed, its origin/main, so a differing one is a FAIL, never a pin. One FAIL line on stdout and 1 otherwise.
+base_fetch() {
+  local k="$1" e r o mn=1
+  [ -z "$KMOD" ] || mn=0
+  e="$(fetch_pre "$KG")" || { echo "$e"; return 1; }
+  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-recurse-submodules origin >/dev/null 2>&1 ||
+    { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
+  e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
+  r="$(gitc "$KG" --git-dir="$KG" ls-remote origin refs/heads/main 2>/dev/null)" || { echo "cannot ask GitHub for main (ls-remote origin)"; return 1; }
+  r="${r%%[[:space:]]*}"
+  [[ "$r" =~ ^[0-9a-f]{40}$ ]] || { echo "GitHub named no main for ${KG#"$R"} (ls-remote origin)"; return 1; }
+  o="$(origin_sha)" || o=none
+  [ "$o" = "$r" ] || { echo "origin/main in ${KG#"$R"} is ${o:0:7} after the fetch, GitHub's main is ${r:0:7}: moved in the VM? (claude-vm sync, then pin again)"; return 1; }
+  echo "$r"
+}
 # base_do <kind> install|first|pin [<sha>]: install the pinned copy (install), or pin first when no pin is
-# there (first: origin/main), or pin <sha> or origin/main (pin; the caller fetched). The pin is written only
+# there (first), or pin <sha> or GitHub's main (pin). A pin (first or pin) fetches and checks GitHub's main
+# first (base_fetch); install takes root's pin only, against the clone's origin/main. The pin is written only
 # once its copy installed. One line "<kind> <sha> installed|current", "<kind>: not pinned ..." or
 # "<kind>: FAIL: <why>" (return 1); the last result kept in <kind>.last for base_status. Run check_gitdirs first.
 base_do() {
@@ -463,10 +514,13 @@ base_do() {
   [ -d "$KG" ] && [ ! -L "$KG" ] || { echo "$k: not installed: ${KG#"$R"} is not cloned yet"; [ "$m" != pin ]; return; }
   p="$(hex40 "$VMSTATE/$k.pin")" || p=""
   if [ "$m" = install ] && [ -z "$p" ]; then echo "$k: not pinned (claude-vm base-advance pins it)"; return 0; fi
-  o="$(origin_sha)" || { base_last "$k" "FAIL no origin/main in ${KG#"$R"}"; echo "$k: FAIL: no origin/main in ${KG#"$R"} (claude-vm sync)"; return 1; }
-  t="$p"
-  [ "$m" != first ] || [ -n "$t" ] || t="$o"
-  [ "$m" != pin ] || t="${3:-$o}"
+  if [ "$m" = pin ] || { [ "$m" = first ] && [ -z "$p" ]; }; then
+    o="$(base_fetch "$k")" || { base_last "$k" "FAIL ${o:0:200}"; echo "$k: FAIL: $o (pin and copy unchanged)"; return 1; }
+    t="${3:-$o}"
+  else
+    o="$(origin_sha)" || { base_last "$k" "FAIL no origin/main in ${KG#"$R"}"; echo "$k: FAIL: no origin/main in ${KG#"$R"} (claude-vm sync)"; return 1; }
+    t="$p"
+  fi
   install -d -m 755 "$VMSTATE" "$OPT" "$OPT/$k" && [ ! -L "$OPT/$k" ] || { echo "$k: FAIL: cannot make ${OPT#"$R"}/$k"; return 1; }
   out="$(python3 -I "$GLIB/vm-base.py" "$k" "$KG" "$t" "$o" "$OPT/$k" "$VMSTATE" 2>&1)" || s=$?
   out="$(tail -1 <<<"$out" | tr -c '\40-\176\n' '?')"
@@ -532,8 +586,28 @@ os.symlink(target, name, dir_fd=fd)
       fail "cannot make the link ~/.claude/${l%% *} (above): nothing followed"
   done
 }
+# base_stale <kind> <pin> <origin/main>: fix round 1 item 4 (code review 1 finding 1). True when the pin has
+# been behind origin/main with a change in the paths its copy takes (vm-base.py paths; a change elsewhere in the
+# repo never counts) for over STALE_S seconds. The clock is $VMSTATE/<kind>.behind, "<pin> <epoch>": started
+# the first time this pin is seen behind with such a change, removed once it is not (the owner's base-advance
+# moves the pin). A diff git cannot answer counts as a change (the alert errs toward showing).
+STALE_S=86400
+base_stale() {
+  local k="$1" p="$2" o="$3" tp=() s=0 f="$VMSTATE/$1.behind" b now
+  mapfile -t tp < <(python3 -I "$GLIB/vm-base.py" paths "$k")
+  [ "${#tp[@]}" -gt 0 ] || s=2
+  [ "$s" != 0 ] || gitc "$KG" --no-replace-objects --git-dir="$KG" diff --quiet --no-ext-diff --no-textconv "$p" "$o" -- "${tp[@]}" >/dev/null 2>&1 || s=$?
+  if [ "$s" = 0 ]; then rm -f "$f"; return 1; fi
+  now="$(date +%s)"
+  b="$(rdf "$f" 256 2>/dev/null)" || b=""
+  if ! [[ "$b" =~ ^$p\ ([0-9]{1,12})$ ]] || [ "${BASH_REMATCH[1]}" -gt "$now" ]; then
+    install -d -m 755 "$VMSTATE" && printf '%s %s\n' "$p" "$now" >"$VMSTATE/.$k.behind.new" && mv -f "$VMSTATE/.$k.behind.new" "$f"
+    return 1
+  fi
+  [ $((now - BASH_REMATCH[1])) -gt "$STALE_S" ]
+}
 # base_status: the lines claude-vm status shows (R-3, R-7); return 1 when any is red. A pin behind origin/main
-# is information only.
+# is information only, until base_stale holds: then a red STALE line (claude-vm-check alerts on it).
 base_status() {
   local k p i c o l n red=0
   for k in base rules; do
@@ -549,9 +623,26 @@ base_status() {
     if [ -n "$p" ] && base_git "$k" && [ -d "$KG" ] && [ ! -L "$KG" ] && o="$(origin_sha)" && [ "$o" != "$p" ]; then
       n="$(gitc "$KG" --git-dir="$KG" rev-list --count --first-parent "$p..$o" 2>/dev/null)" || n=unknown
       echo "$k: pin behind origin/main by $n"
+      if base_stale "$k" "$p" "$o"; then
+        echo "$k: STALE: pin ${p:0:7} behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)"; red=1
+      fi
+    else rm -f "$VMSTATE/$k.behind"
     fi
   done
   l="$(links_bad)"
   if [ -z "$l" ]; then echo "links: ok"; else sed 's/^/links: /' <<<"$l"; red=1; fi
+  hooks_line
   return "$red"
+}
+# hooks_line (fix round 1 item 5): the stop gate's "allowed after an error" lines that hook-dispatch put in the
+# journal (tag claude-vm-hook) over the last 24 h, counted. Information, never red: claude-vm-check alerts on a
+# count over 0 under its own key, so these do not hold back the status alert of anything else that day. The
+# journal unreadable: unknown, never 0.
+hooks_line() {
+  local j n
+  if j="$(journalctl -q --no-pager -o cat -t claude-vm-hook --since=-24h 2>/dev/null)"; then
+    n="$(grep -c 'stop-gate: allowed after an error' <<<"$j" || true)"
+    if [ "$n" = 0 ]; then echo "hooks: stop gate errors in 24 h: 0"
+    else echo "hooks: stop gate errors in 24 h: $n (each allowed a stop; journalctl -t claude-vm-hook in the VM)"; fi
+  else echo "hooks: unknown (the journal could not be read)"; fi
 }

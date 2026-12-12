@@ -171,7 +171,8 @@ subagent edits count toward the parent's gate. Repeat the check after a Claude C
 changes hook inputs.
 Claude's VM runs the same gate, tracker and slug gate as managed hooks from root's pinned copy of
 this repo's `tools/`, with its own tracker (`templates/ops/claude-vm/guest/hooks/all/`); its Stop
-entry keeps `|| true` ([claude-vm.md](claude-vm.md) section 5).
+entry keeps `|| true`, and each "allowed after an error" goes to the VM's journal, counted by
+`claude-vm status` ([claude-vm.md](claude-vm.md) section 5).
 
 ### Nested git check
 

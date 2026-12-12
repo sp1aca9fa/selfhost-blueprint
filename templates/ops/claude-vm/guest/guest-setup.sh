@@ -503,7 +503,8 @@ elif [ "$rc" != 0 ]; then
 fi
 fix claude 600 "$TR"
 
-# vm-parity: the base and rules copies at their pins; the first pin (none yet) is origin/main. A failure is
+# vm-parity: the base and rules copies at their pins; the first pin (none yet) is GitHub's main, fetched and
+# asked of GitHub (base_fetch: never the clone's own origin/main, fix round 1 item 1). A failure is
 # shown here and in claude-vm status, and never holds the setup back (the last good copy stays).
 for k in base rules; do base_do "$k" first || echo "$NAME: WARN: the $k copy was not installed (above)"; done
 write_settings

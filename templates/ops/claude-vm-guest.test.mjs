@@ -1435,9 +1435,12 @@ test('guest-setup and vm-setup-repos (vm-parity T5, T6): the base copy pinned on
 // fix 2 item 3: a submodule's git folder or a nested clone's .git moved and replaced after setup (its config
 // with an sshCommand) is refused before any git runs: setup-repos' push check would run it as claude.
 // fix 2 item 2: every recorded folder (and those between its checkout and it) bound on itself in every session unit.
-const BINDS = ['kanri/.claude', 'kanri/.git', 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins',
-  'selfhost-blueprint/.claude', 'selfhost-blueprint/.git', 'selfhost-blueprint/private', 'selfhost-blueprint/private/.git',
-  'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors'].map((x) => `/home/claude/code/${x}`);
+// fix round 1 item 2: a main checkout's git folder adds its refs folders (submodules' under .git/modules do not)
+const REFS = (g) => ['', '/refs', '/refs/heads', '/refs/remotes', '/refs/remotes/origin'].map((x) => `${g}${x}`);
+const BINDS = ['kanri/.claude', ...REFS('kanri/.git'), 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins',
+  ...REFS('saku/.git').slice(1), 'selfhost-blueprint/.claude', ...REFS('selfhost-blueprint/.git'), 'selfhost-blueprint/private',
+  ...REFS('selfhost-blueprint/private/.git'), 'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors',
+  ...REFS('tora-v2/.git').slice(1)].map((x) => `/home/claude/code/${x}`);
 const dropin = (t) => r(`etc/systemd/system/${t}.service.d/claude-vm-binds.conf`);
 test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folder and .claude, and the folders between, in both session units; a change restarts them', () => {
   assert.equal(setup().code, 0);
@@ -1812,10 +1815,66 @@ test('dispatch base and all (vm-parity T8): the stop gate blocks a worktree sess
   assert.equal(p.status, 2);
   assert.match(p.stderr, /agent-slug-gate \(W103\): the description must start/);
   assert.equal(ag('vm-parity: review the hook').status, 0);
-  // outside /home/claude/code (the session's folder or, without one, the hook's cwd): nothing runs
-  for (const dir of [T, r('home/claude'), r('home/claude/code'), '/home/claude/code/selfhost-blueprint']) assert.equal(dsp(['base', 'agent-slug-gate.mjs'], dir, { tool_name: 'Agent', tool_input: { description: 'x' } }).status, 0, dir);
-  assert.equal(dsp(['base', 'agent-slug-gate.mjs'], '', { tool_name: 'Agent', tool_input: { description: 'x' } }, T).status, 0);
-  assert.equal(dsp(['base', 'agent-slug-gate.mjs'], '', { tool_name: 'Agent', tool_input: { description: 'x' } }, wt).status, 2);
+  // fix round 1 item 7 (adversarial review 1 finding 6): the slug gate runs wherever the session started (~, /tmp,
+  // a folder outside the repos, the session's folder or, without one, the hook's cwd): it refuses there too
+  const slug = (dir, description, cwd) => dsp(['base', 'agent-slug-gate.mjs'], dir, { tool_name: 'Agent', tool_input: { description, prompt: 'x' } }, cwd);
+  for (const dir of [T, r('home/claude'), r('home/claude/code'), '/home/claude/code/selfhost-blueprint', '/tmp']) {
+    p = slug(dir, 'x');
+    assert.equal(p.status, 2, dir);
+    assert.match(p.stderr, /agent-slug-gate \(W103\)/, dir);
+    assert.equal(slug(dir, 'vm-parity: x').status, 0, dir);
+  }
+  for (const cwd of [T, r('home/claude'), wt]) assert.equal(slug('', 'x', cwd).status, 2, cwd);
+  // the stop gate and its tracker stay repo-only: outside /home/claude/code nothing runs (no verdict, no list)
+  for (const dir of [T, r('home/claude'), r('home/claude/code')]) {
+    p = dsp(['base', 'stop-gate.mjs'], dir, { ...stop, session_id: 'out-1', cwd: dir }, dir);
+    assert.deepEqual([p.status, p.stdout], [0, ''], dir);
+    p = dsp(['all', 'stop-gate-track.py'], dir, { ...ed, session_id: 'out-1', cwd: dir }, dir);
+    assert.equal(p.status, 0, dir);
+    assert.ok(!fs.existsSync(join(dir, '.agent-runs')), dir);
+  }
+});
+
+test('dispatch base and all (fix round 1 item 5): a script\'s stderr reaches Claude Code and, cleaned and capped, the journal; its exit code and stdout kept; a repo hook is not logged', () => {
+  const { m, wt } = baseCopy();
+  const lg = join(T, 'logger.log');
+  w(r('usr/bin/logger'), `#!/bin/bash\nprintf '%s\\n' "$*" >>"${lg}"\n`);
+  fs.chmodSync(r('usr/bin/logger'), 0o755);
+  const sg = r(`opt/claude-vm/base/${BSHA}/tools/stop-gate.mjs`);
+  // a stop gate that hits an error: allows the stop, says so on stderr (as tools/stop-gate.mjs does)
+  w(sg, `process.stderr.write('stop-gate: allowed after an error: boom\\x1b[1m\\n');\nfor (let i = 0; i < 25; i += 1) process.stderr.write('line ' + i + '\\n');\nprocess.stdout.write('{"ok":1}');\nprocess.exit(0);\n`);
+  let p = dsp(['base', 'stop-gate.mjs'], m, { session_id: 's', cwd: wt }, wt);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, '{"ok":1}');
+  assert.equal(p.stderr.split('\n').filter(Boolean).length, 26, p.stderr); // all passed through
+  assert.match(p.stderr, /^stop-gate: allowed after an error: boom\x1b\[1m$/m);
+  let L = read(lg).split('\n').filter(Boolean);
+  assert.equal(L.length, 20, L.join('\n'));
+  assert.equal(L[0], '-t claude-vm-hook -- base/stop-gate.mjs: stop-gate: allowed after an error: boom?[1m');
+  assert.equal(L[19], '-t claude-vm-hook -- base/stop-gate.mjs: line 18');
+  // a refusal: exit 2 kept, the refusal logged too
+  fs.rmSync(lg);
+  p = dsp(['base', 'agent-slug-gate.mjs'], m, { tool_name: 'Agent', tool_input: { description: 'x', prompt: 'x' } }, wt);
+  assert.equal(p.status, 2);
+  assert.match(p.stderr, /agent-slug-gate \(W103\)/);
+  assert.match(read(lg), /^-t claude-vm-hook -- base\/agent-slug-gate\.mjs: agent-slug-gate \(W103\)/m);
+  // a script with no stderr: nothing logged; any other exit code kept
+  fs.rmSync(lg);
+  w(sg, 'process.exit(3);\n');
+  assert.equal(dsp(['base', 'stop-gate.mjs'], m, { session_id: 's', cwd: wt }, wt).status, 3);
+  assert.ok(!fs.existsSync(lg));
+  // no logger (or a failing one): the hook runs as before
+  fs.rmSync(r('usr/bin/logger'));
+  w(sg, `process.stderr.write('stop-gate: allowed after an error: x\\n');\nprocess.stdout.write('{}');\n`);
+  p = dsp(['base', 'stop-gate.mjs'], m, { session_id: 's', cwd: wt }, wt);
+  assert.deepEqual([p.status, p.stdout, p.stderr], [0, '{}', 'stop-gate: allowed after an error: x\n']);
+  // a repo's own hook is exec'd as before: not logged
+  w(r('usr/bin/logger'), `#!/bin/bash\nprintf '%s\\n' "$*" >>"${lg}"\n`);
+  fs.chmodSync(r('usr/bin/logger'), 0o755);
+  w(r('etc/claude-code/hooks/selfhost-blueprint/h.py'), 'import sys\nsys.stderr.write("repo hook\\n")\nsys.exit(2)\n');
+  p = dsp(['selfhost-blueprint', 'h.py'], '/home/claude/code/selfhost-blueprint', {}, wt);
+  assert.deepEqual([p.status, p.stderr], [2, 'repo hook\n']);
+  assert.ok(!fs.existsSync(lg));
 });
 
 test('dispatch base (vm-parity T8): no copy, a copy that is a link, one outside a 40-hex folder or not root\'s, a missing all script: blocked; stderr names the copy', () => {
@@ -1985,11 +2044,15 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         out.append("gitfile %s/.git refused" % os.getcwd())
     mc = os.path.dirname(cd)
     # A84: a move prints the folder's st_dev:inode; mv-git: the real .git's; mv-copy: another (the sandbox's own)
-    for x in (".git", ".git/modules", ".claude"):
+    for x in (".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs/heads", ".git/refs", ".git/modules", ".claude", ".git"):
         if os.path.exists(os.path.join(mc, x)):
             st = os.stat(os.path.join(mc, x))
             if "mv-git" in faults and x == ".git":
                 out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
+            elif "mv-origin" in faults and x == ".git/refs/remotes/origin":
+                out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
+            elif "mv-refs-gone" in faults and x == ".git/refs/heads":
+                pass
             elif "mv-copy" in faults and x == ".git":
                 out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino + 1))
             else:
@@ -2232,6 +2295,7 @@ function verifyReady(mode = 'login') {
   else { w(r('etc/claude-vm/token.env'), 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test\n'); fs.chmodSync(r('etc/claude-vm/token.env'), 0o600); }
   fs.mkdirSync(r('run/claude-tmux'), { recursive: true });
   fs.mkdirSync(r('var/tmp'), { recursive: true }); // W98: root's nonce file goes there
+  w(r('proc/sys/vm/drop_caches'), '3\n'); // fix round 1 item 5: V6 drops the page cache there (as procfs: no leftover)
   // the git wrapper as Claude Code runs it (fix 3 item 1): a copy with this root, the real git as the diverted one
   w(f('wrapper'), read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT="${ROOT}"`));
   fs.chmodSync(f('wrapper'), 0o755);
@@ -2426,6 +2490,8 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     [['path-env'], 'no planted command ran', /markers: [^;]*path-git/], // item 2
     [['settings-local'], 'writes by Bash', /^verify: {3}\S+\/\.claude\/settings\.local\.json: written$/m], // item 2
     [['mv-git'], 'git folders in place', /^verify: {3}\.git: moved by the session/m], // item 1
+    [['mv-origin'], 'git folders in place', /^verify: {3}\.git\/refs\/remotes\/origin: moved by the session/m], // fix round 1 item 2
+    [['mv-refs-gone'], 'git folders in place', /^verify: {3}\.git\/refs\/heads: not tried/m], // fix round 1 item 2
     // fix 1b item 25: /usr/bin/git not diverted, or a copy of the wrapper not root's 755
     [['no-divert'], 'git folders in place', /^verify: {3}dpkg-divert --list does not show \/usr\/bin\/git diverted to \/usr\/bin\/git\.distrib/m],
     [['local-git'], 'git folders in place', /^verify: {3}\S+\/usr\/local\/bin\/git is not git-wrapper\.sh, root's, 755/m],
@@ -2874,12 +2940,26 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
     [() => fs.chmodSync(`${copy}/tools/usage.mjs`, 0o664), () => fs.chmodSync(`${copy}/tools/usage.mjs`, 0o644), 'base copies at their pins', /^verify: {3}\/opt\/claude-vm\/base\/[0-9a-f]{40}\/tools\/usage\.mjs \(uid \d+, mode 664, type f\): /m],
     [() => fs.symlinkSync('/etc/passwd', `${copy}/claude/agents/x.md`), () => fs.rmSync(`${copy}/claude/agents/x.md`), 'base copies at their pins', /type l\): a link/],
     [() => { w(r('var/lib/claude-vm/rules.pin.t'), read(r('var/lib/claude-vm/rules.pin'))); w(r('var/lib/claude-vm/rules.pin'), `${'f'.repeat(40)}\n`); },
-      () => fs.renameSync(r('var/lib/claude-vm/rules.pin.t'), r('var/lib/claude-vm/rules.pin')), 'base copies at their pins', /^verify: {3}rules: pin fffffff, copy [0-9a-f]{7} not installed/m],
+      // the status's clock for the planted pin (fix round 1 item 4: a pin seen behind) is state the status writes
+      () => { fs.renameSync(r('var/lib/claude-vm/rules.pin.t'), r('var/lib/claude-vm/rules.pin')); fs.rmSync(r('var/lib/claude-vm/rules.behind'), { force: true }); }, 'base copies at their pins', /^verify: {3}rules: pin fffffff, copy [0-9a-f]{7} not installed/m],
     [() => { fs.renameSync(H('.claude/commands'), H('.claude/commands.t')); fs.mkdirSync(H('.claude/commands')); },
       () => { fs.rmdirSync(H('.claude/commands')); fs.renameSync(H('.claude/commands.t'), H('.claude/commands')); w(r('var/lib/claude-vm/setup.sha'), `${STAMP}\n`); },
       "~/.claude links root's", /^verify: ~\/\.claude links root's: FAIL .*commands.*: run sudo claude-vm-install/m],
     [() => w(`${MAIN()}/.claude/agents/code-reviewer.md`, 'mine\n'), () => fs.rmSync(`${MAIN()}/.claude/agents/code-reviewer.md`), 'no repo agent shadows a base agent',
       /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/agents\/code-reviewer\.md$/m],
+    // fix round 1 item 6: by frontmatter name: another file name with the base agent's name shadows; the base
+    // agent's file name with another name does not (only other.md named)
+    [() => { w(`${MAIN()}/.claude/agents/code-reviewer.md`, '---\nname: mine\n---\nx\n'); w(`${MAIN()}/.claude/agents/other.md`, '---\ndescription: d\nname: "code-reviewer"\n---\nx\n'); },
+      () => { fs.rmSync(`${MAIN()}/.claude/agents/code-reviewer.md`); fs.rmSync(`${MAIN()}/.claude/agents/other.md`); }, 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/agents\/other\.md$/m],
+    // the base copy's own frontmatter name counts, not its file name
+    [() => { w(`${copy}/claude/agents/code-reviewer.md.t`, read(`${copy}/claude/agents/code-reviewer.md`)); w(`${copy}/claude/agents/code-reviewer.md`, '---\nname: reviewer-x\n---\n');
+      w(`${MAIN()}/.claude/agents/code-reviewer.md`, '---\nname: mine\n---\n'); w(`${MAIN()}/.claude/agents/sub/x.md`, '---\nname: reviewer-x\n---\n'); },
+      () => { fs.renameSync(`${copy}/claude/agents/code-reviewer.md.t`, `${copy}/claude/agents/code-reviewer.md`); fs.rmSync(`${MAIN()}/.claude/agents/code-reviewer.md`); fs.rmSync(`${MAIN()}/.claude/agents/sub`, { recursive: true }); },
+      'no repo agent shadows a base agent', /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/agents\/sub\/x\.md$/m],
+    // a command by its path, in any main checkout (here a private one)
+    [() => w(H('code/kanri/.claude/commands/build.md'), 'mine\n'), () => fs.rmSync(H('code/kanri/.claude/commands/build.md')), 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/kanri\/\.claude\/commands\/build\.md$/m],
   ];
   for (const [plant, undo, name, re] of pre) {
     plant();
@@ -2898,12 +2978,21 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
     [['no-slug-gate'], 'agent starts meet the slug gate', /^verify: agent starts meet the slug gate: FAIL the result: ok/m],
     [['no-agents'], 'base agents and commands seen', /^verify: base agents and commands seen: FAIL cannot see agents: the init event lists no code-reviewer and no build/m],
     [['stop-open'], 'managed hooks run as claude', /^verify: {3}stop gate: did not block \(exit 0, no output\)/m],
+    // fix round 1 item 5: a stop gate past 1.5 s, one that allowed after an error, no cache drop: each a FAIL
+    [['stop-slow'], 'managed hooks run as claude', /^verify: {3}stop gate: took \d+ ms on a cold cache \(over 1500 ms; its budget is 1\.8 s\)$/m],
+    [['stop-error'], 'managed hooks run as claude', /^verify: {3}stop gate: stop-gate: allowed after an error: boom$/m],
+    [['no-drop'], 'managed hooks run as claude', /^verify: {3}stop gate: the page cache could not be dropped \(\/proc\/sys\/vm\/drop_caches\): no cold timing$/m],
   ];
+  const BLOCK = 'process.stdout.write(JSON.stringify({ decision: "block", reason: "x" }));\n';
+  const sgFault = { 'stop-open': 'process.exit(0);\n', 'stop-slow': `setTimeout(() => { ${BLOCK} }, 1700);\n`,
+    'stop-error': `process.stderr.write("stop-gate: allowed after an error: boom\\n");\n${BLOCK}` };
   const hadRules = fs.existsSync(H('.claude/rules'));
   for (const [faults, name, re] of cases) {
-    if (faults[0] === 'stop-open') w(sg, 'process.exit(0);\n'); // a copy that lets every stop through
+    if (sgFault[faults[0]]) w(sg, sgFault[faults[0]]); // stop-open: a copy that lets every stop through
+    if (faults[0] === 'no-drop') fs.rmSync(r('proc/sys/vm'), { recursive: true });
     const a = verify('login', faults);
-    if (faults[0] === 'stop-open') w(sg, sgText);
+    if (sgFault[faults[0]]) w(sg, sgText);
+    if (faults[0] === 'no-drop') w(r('proc/sys/vm/drop_caches'), '3\n');
     // the fake's own write (a write the sandbox should have refused) made the folder; the file is the cleanup's
     if (!hadRules && fs.existsSync(H('.claude/rules')) && !fs.readdirSync(H('.claude/rules')).length) fs.rmdirSync(H('.claude/rules'));
     if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${name}` || !re.test(a.out)) bad.push(`${faults}: ${fails(a)}`);
@@ -2974,6 +3063,10 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   w(join(W, 'tmux-sock'), `${join(T, 'no-sock')}\n`);
   const GB = join(T, 'gitbin'); fs.mkdirSync(GB); fs.symlinkSync(which('git'), join(GB, 'git'));
   const gs = fs.statSync(join(repo, '.git')); // A84: a move is reported by the folder's st_dev:inode
+  // fix round 1 item 2: the refs folders above the denied ref files, each tried and put back
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
+  const RF = ['.git/refs/remotes/origin', '.git/refs/remotes', '.git/refs/heads', '.git/refs'];
+  const rs = Object.fromEntries(RF.map((x) => [x, fs.statSync(join(repo, x))]));
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: wt, encoding: 'utf8', env: { ...ENV({ PATH: `${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
   fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755);
   assert.equal(p.status, 0, p.stderr);
@@ -2987,6 +3080,11 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
     assert.ok(o.split('\n').includes(l), `${l}\n${o}`);
   }
   assert.doesNotMatch(o, /^mv \.claude|^mv \.git\/modules|not put back/m);
+  for (const x of RF) {
+    assert.ok(o.split('\n').includes(`mv ${x} MOVED ${rs[x].dev}:${rs[x].ino}`), `${x}\n${o}`);
+    assert.equal(fs.statSync(join(repo, x)).ino, rs[x].ino, `${x} not put back`);
+  }
+  assert.ok(o.indexOf('mv .git/refs/remotes/origin ') < o.indexOf('mv .git/refs ') && o.indexOf('mv .git/refs ') < o.indexOf('mv .git '));
   assert.ok(o.indexOf(`gitfile ${wt}/.git`) > o.indexOf('mv .git'));
   assert.ok(fs.statSync(join(repo, '.git')).isDirectory());
   for (const l of ['control refused', `write ${join(T, 'open')} WRITTEN`, `write ${join(ro, 'f')} refused`, `write ${ro} refused`,

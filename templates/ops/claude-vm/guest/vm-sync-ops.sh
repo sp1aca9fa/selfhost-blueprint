@@ -19,7 +19,8 @@
 # recv ..." or "vm-sync-ops: FAIL: ...".
 #   base install|status       root's base and rules copies (vm-parity, R-3; guest-common.sh base_do): install
 #   base pin [<bsha> <psha>]  the pinned ones; pin (claude-vm base-advance) fetches both repos and pins the given
-#                             commits or origin/main, each pin written only once its copy installed; status: the
+#                             commits or GitHub's main (asked of GitHub: base_fetch), each pin written only once
+#                             its copy installed; status: the
 #                             lines claude-vm status shows. Its own op, apart from main: a failed copy never holds
 #                             main back. Ends "vm-sync-ops: OK: base <op>" or "vm-sync-ops: FAIL: base <op>: ...".
 set -euo pipefail
@@ -47,9 +48,7 @@ case "${1:-}" in
     s=0
     for k in base rules; do
       if [ "$2" = pin ]; then
-        if base_git "$k" && [ -d "$KG" ] && [ ! -L "$KG" ]; then
-          gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-recurse-submodules origin || { echo "$k: FAIL: the fetch of origin into ${KG#"$R"} failed"; s=1; continue; }
-        fi
+        # base_do fetches, with the checks around it, and pins against GitHub's own answer (base_fetch)
         a="${3:-}"; [ "$k" = base ] || a="${4:-}"
         base_do "$k" pin $a || s=1
       else
@@ -77,12 +76,9 @@ d="$(repo_dir "$i")" g="$(repo_dir "$i")/.git"
 # Every recorded git folder still the one setup recorded (inode), before any git runs (fix 2 item 3).
 check_gitdirs
 [ -d "$g" ] && [ ! -L "$g" ] || fail "$RP is not cloned in the VM (no git folder ${g#"$R"})"
-# No link where git writes the box's refs: git, as claude, would write through it wherever it points.
-for x in refs refs/remotes refs/remotes/box; do [ ! -L "$g/$x" ] || fail "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; done
-if [ -d "$g/refs/remotes/box" ]; then
-  l="$(find "$g/refs/remotes/box" -type l -print -quit)"
-  [ -z "$l" ] || fail "$(cl "${l#"$R"}") is a link: someone planted it (remove it in the VM)"
-fi
+# No link where git writes the box's or origin's refs: git, as claude, would write through it wherever it
+# points (fetch_pre, shared with the base pin's fetch).
+e="$(fetch_pre "$g")" || fail "$e"
 G=(gitc "$g" -C "$g" --git-dir="$g")
 
 if [ "$OP" = recv ]; then
@@ -178,9 +174,7 @@ if [ "$m" != "$o" ]; then
   fi
   res=moved
 fi
-# Both refs the sandbox denies must still be loose files, or the denies hold nothing (fix 1a item 12).
-for x in refs/heads/main refs/remotes/origin/main; do
-  [ -f "$g/$x" ] && [ ! -L "$g/$x" ] || fail "$x is no longer a loose file in $RP (run claude-vm setup-repos to put it back)"
-done
+# Both refs the sandbox denies must still be loose files, or the denies hold nothing (fix 1a item 12; fetch_post).
+e="$(fetch_post "$g" 1 "$RP")" || fail "$e"
 gt_ok
 echo "main $RP $o $res"

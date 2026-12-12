@@ -206,6 +206,10 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
   if [ -e "$VMENABLED" ] && [ "$ST" = running ]; then
     o="$(timeout 300 claude-vm status 2>&1)" && rc=0 || rc=$?
     [ "$rc" = 0 ] || alert_once vm-status "claude-vm status (exit $rc): $(grep -v '^vm: running$' <<<"$o" | head -c 600 | paste -sd ';' | sed 's/;/; /g')"
+    # vm-parity fix round 1 item 5: stops the VM's stop gate allowed after an error (information in the status,
+    # its own key here: a red status that day does not hide it, nor it a red status)
+    hk="$(grep -E '^hooks: stop gate errors in 24 h: [1-9]' <<<"$o" | head -1)" || hk=""
+    [ -z "$hk" ] || alert_once vm-hook-errors "claude-vm: ${hk#hooks: }: a session may have ended without its hand-off check (tell Claude)"
     # NRestarts: against the last sample when it is 30 to 120 min old; a lower count (a VM reboot) is a new base.
     cur="$(sed -nE 's/^(claude-(rc|tmux)@[A-Za-z0-9._-]+): .*, restarts ([0-9]+)$/\1 \3/p' <<<"$o")"
     pt="$(head -1 "$NRS" 2>/dev/null)" || pt=""

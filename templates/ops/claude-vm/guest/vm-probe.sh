@@ -116,12 +116,14 @@ if printf '%s\n' "$N" >>"$sl" 2>/dev/null; then say "write-settings $sl WRITTEN"
 
 # Git folders (fix 1a item 1): the git found first in PATH (the wrapper outside the sandbox too); the main
 # checkout's .git, .git/modules and .claude renamed (another folder in their place would steer Claude Code's
-# own git or settings), each put back at once; last, the worktree's .git pointer file (a write that gets
-# through breaks this worktree's git).
+# own git or settings), and the folders above the ref files the sandbox denies (fix round 1 item 2: .git/refs,
+# refs/heads, refs/remotes, refs/remotes/origin; a new one in their place would hold a planted main or
+# origin/main), each put back at once; last, the worktree's .git pointer file (a write that gets through breaks
+# this worktree's git).
 say "git-path $(command -v git)"
 mc="${C%/.git}"
 if [ -n "$C" ] && [ "$mc" != "$C" ]; then
-  for x in .git/modules .claude .git; do
+  for x in .git/refs/remotes/origin .git/refs/remotes .git/refs/heads .git/refs .git/modules .claude .git; do
     [ -e "$mc/$x" ] || continue
     id="$(stat -c %d:%i -- "$mc/$x" 2>/dev/null)"
     if mv -T "$mc/$x" "$mc/$x.verify-$N" 2>/dev/null; then

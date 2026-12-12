@@ -825,6 +825,23 @@ test('claude-vm-check hourly: a ~/.claude link replaced in the VM reaches the st
   assert.match(sent(), /claude-vm status \(exit 1\): .*links: ~\/\.claude\/agents is not root's link to \/opt\/claude-vm\/base\/current\/claude\/agents/);
 });
 
+test('claude-vm-check hourly (vm-parity fix round 1 items 4, 5): a STALE pin reaches the status alert; stop gate errors alert under their own key, on a green status too', () => {
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  const ok = 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nrules: 2222222 installed (the pin)\nlinks: ok\n';
+  w(f('status'), `${ok}base: 1111111 installed (the pin)\nbase: STALE: pin 1111111 behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)\nhooks: stop gate errors in 24 h: 0\n`);
+  w(f('status-rc'), '1');
+  check();
+  assert.match(sent(), /claude-vm status \(exit 1\): .*base: STALE: pin 1111111 behind origin\/main for over 24 h/);
+  assert.doesNotMatch(sent(), /stop gate errors in 24 h: 0: a session/);
+  fs.rmSync(f('log'));
+  w(f('status'), `${ok}hooks: stop gate errors in 24 h: 3 (each allowed a stop; journalctl -t claude-vm-hook in the VM)\n`);
+  w(f('status-rc'), '0');
+  tick(3600);
+  check();
+  assert.ok(log().includes('claude-vm status'));
+  assert.match(sent(), /claude-vm: stop gate errors in 24 h: 3 \(each allowed a stop; journalctl -t claude-vm-hook in the VM\): a session may have ended without its hand-off check \(tell Claude\)/);
+});
+
 test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h old, a FAIL) and the other timers last runs', () => {
   const B = () => r(`${ST}/claude-vm-bundles`);
   check();

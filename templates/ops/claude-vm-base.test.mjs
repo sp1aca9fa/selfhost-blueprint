@@ -57,6 +57,22 @@ function ops(args, env = {}) {
     env: { PATH: `${join(FAKE, 'bin')}:/usr/bin:/bin`, GUEST_ROOT: GROOT, TMPDIR: join(T, 'tmp'), FAKE, ...env } });
   return { code: p.status, out: p.stdout + p.stderr };
 }
+// base_do <kind> first, as guest-setup and setup-repos run it (no pin yet: the first pin)
+function first(k) {
+  const p = spawnSync('bash', ['-c', 'NAME=t; set -euo pipefail; . "$1"; read_repos; base_do "$2" first', '_', join(GUEST, 'guest-common.sh'), k],
+    { cwd: T, timeout: 60000, encoding: 'utf8', env: { PATH: `${join(FAKE, 'bin')}:/usr/bin:/bin`, GUEST_ROOT: GROOT, TMPDIR: join(T, 'tmp'), FAKE } });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+// A session's commit C' planted in the clone (its objects are writable to sessions) with the clone's origin/main
+// naming it, GitHub's main still C (adversarial review 1 finding 1).
+function plantOrigin(r) {
+  const gd = r === BP ? vm(BP, '.git') : vm(BP, 'private/.git');
+  const c = g(gd, 'rev-parse', 'refs/remotes/origin/main');
+  const tree = g(gd, 'rev-parse', `${c}^{tree}`);
+  const evil = g(gd, 'commit-tree', '-p', c, '-m', 'planted', tree);
+  w(join(gd, 'refs/remotes/origin/main'), `${evil}\n`);
+  return { c, evil };
+}
 function exe(p, body) { w(p, `#!/bin/bash\n${body}\n`); fs.chmodSync(p, 0o755); }
 function plant(gd) {
   const evil = join(T, 'evil');
@@ -95,6 +111,10 @@ while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift;
 if [ "$1 $2 $4" = "/bin/sh -c _" ] && [ "$3" = '"$@"; s=$?; sleep 1; exit $s' ]; then shift 4; fi
 exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$@"`);
   exe(join(FAKE, 'bin/chown'), 'echo "chown $*" >>"$FAKE/log"');
+  // fix round 1 item 5: the VM's journal, the hook-dispatch lines only ($FAKE/journal; $FAKE/journal-fail: unreadable)
+  exe(join(FAKE, 'bin/journalctl'), `echo "journalctl $*" >>"$FAKE/log"
+[ ! -f "$FAKE/journal-fail" ] || exit 1
+cat "$FAKE/journal" 2>/dev/null; exit 0`);
   exe(join(FAKE, 'bin/stat'), `if [ "$1 $2" = "-c %U %a" ]; then
   o="$(awk -v p="$3" '$1 == p { o = $2 } END { print o }' "$FAKE/owners" 2>/dev/null)"
   echo "\${o:-root} $(/usr/bin/stat -c %a "$3")"
@@ -111,6 +131,10 @@ else exec /usr/bin/stat "$@"; fi`);
   g(T, 'clone', '-q', join(GH, `${PV}.git`), vm(BP, 'private'));
   plant(vm(BP, '.git'));
   plant(vm(BP, 'private/.git'));
+  // fix round 1 item 3: main and origin/main loose, as setup's ensure_gitdir leaves a main checkout's clone
+  for (const d of [vm(BP, '.git'), vm(BP, 'private/.git')]) {
+    for (const r of ['refs/heads/main', 'refs/remotes/origin/main']) w(join(d, r), `${g(d, 'rev-parse', r)}\n`);
+  }
 });
 afterEach(() => {
   assert.equal(read(join(T, 'pwned')), '', 'a planted hook or fsmonitor ran');
@@ -155,7 +179,7 @@ test('base install follows only the pin, never origin/main; status shows the pin
   links();
   a = ops(['base', 'status']);
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /^links: ok\nvm-sync-ops: OK: base status\n$/m);
+  assert.match(a.out, /^links: ok\nhooks: stop gate errors in 24 h: 0\nvm-sync-ops: OK: base status\n$/m);
   // R-7: a link replaced by a folder, a link to elsewhere, a link a session made (claude's)
   const ag = join(GROOT, 'home/claude/.claude/agents');
   fs.rmSync(ag); fs.mkdirSync(ag);
@@ -326,4 +350,128 @@ test('read_repos refuses a repo named base or all (the dispatcher\'s modes); the
     assert.equal(a.code, 1);
     assert.match(a.out, /may not be named base or all/);
   }
+});
+
+test('fix round 1 item 1: a first pin and base pin take GitHub\'s main (fetched, asked by ls-remote), never a commit planted as the clone\'s origin/main', () => {
+  // first: no pin yet, the clone's origin/main names C' (old code pinned it with no fetch)
+  let { c, evil } = plantOrigin(BP);
+  let a = first('base');
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `base ${c} installed\n`);
+  assert.equal(st('base.pin'), c);
+  assert.notEqual(st('base.pin'), evil);
+  // pin, with the fetch leaving the planted origin/main (a refspec that skips main, standing in for a ref moved
+  // between the fetch and the read): GitHub's answer differs, a FAIL, pin and copy kept
+  ({ c, evil } = plantOrigin(BP));
+  const cfg = vm(BP, '.git/config');
+  const cfg0 = read(cfg);
+  fs.writeFileSync(cfg, cfg0.replace('fetch = +refs/heads/*:refs/remotes/origin/*', 'fetch = +refs/heads/main:refs/remotes/origin/other'));
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`^base: FAIL: origin/main in /home/claude/code/selfhost-blueprint/\\.git is ${evil.slice(0, 7)} after the fetch, GitHub's main is ${c.slice(0, 7)}: moved in the VM\\? \\(claude-vm sync, then pin again\\) \\(pin and copy unchanged\\)$`, 'm'));
+  assert.equal(st('base.pin'), c);
+  assert.equal(fs.readlinkSync(opt('base/current')), c);
+  assert.match(st('base.last'), /^FAIL origin\/main in /);
+  // an explicit sha: same refusal (its chain check would run against the planted commit)
+  a = ops(['base', 'pin', evil, origin(PV)]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: origin\/main in .* after the fetch, GitHub's main is /m);
+  assert.equal(st('base.pin'), c);
+  fs.writeFileSync(cfg, cfg0);
+  // the fetch puts origin/main back: the pin is GitHub's main
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(st('base.pin'), c);
+});
+
+test('fix round 1 item 3: a link at refs/remotes (or under origin) or a packed main stops the pin\'s fetch; nothing written through it', () => {
+  const gd = vm(BP, '.git');
+  const away = join(T, 'away');
+  fs.renameSync(join(gd, 'refs/remotes'), away);
+  fs.symlinkSync(away, join(gd, 'refs/remotes'));
+  const before = fs.readFileSync(join(away, 'origin/main'), 'utf8');
+  ghMove(BP, 'two', { 'claude/agents/two.md': '2\n' }, [], { fetch: false });
+  let a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: \/home\/claude\/code\/selfhost-blueprint\/\.git\/refs\/remotes is a link: someone planted it \(remove it in the VM\) \(pin and copy unchanged\)$/m);
+  assert.match(a.out, /^rules [0-9a-f]{40} installed$/m);
+  assert.equal(fs.readFileSync(join(away, 'origin/main'), 'utf8'), before);
+  assert.ok(!fs.existsSync(join(GROOT, 'var/lib/claude-vm/base.pin')));
+  assert.ok(!read(join(FAKE, 'log')).split('\n').some((l) => l.includes(`--git-dir=${gd} `) && / fetch /.test(l)), 'a fetch ran');
+  fs.rmSync(join(gd, 'refs/remotes'));
+  fs.renameSync(away, join(gd, 'refs/remotes'));
+  // a link under refs/remotes/origin
+  fs.symlinkSync('/etc', join(gd, 'refs/remotes/origin/x'));
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: \/home\/claude\/code\/selfhost-blueprint\/\.git\/refs\/remotes\/origin\/x is a link: /m);
+  fs.rmSync(join(gd, 'refs/remotes/origin/x'));
+  // main packed (the deny on the loose file then holds nothing): refused after the fetch
+  g(gd, 'pack-refs', '--all', '--prune');
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: refs\/heads\/main is no longer a loose file in \/home\/claude\/code\/selfhost-blueprint\/\.git \(run claude-vm setup-repos to put it back\) \(pin and copy unchanged\)$/m);
+  assert.ok(!fs.existsSync(join(GROOT, 'var/lib/claude-vm/base.pin')));
+});
+
+const behind = (k) => join(GROOT, 'var/lib/claude-vm', `${k}.behind`);
+const ago = (k, s) => { const [p] = read(behind(k)).split(' '); w(behind(k), `${p} ${Math.floor(Date.now() / 1000) - s}\n`); };
+test('fix round 1 item 4: a pin behind origin/main for over 24 h with a change in its copied files is a red STALE line; a change elsewhere never is', () => {
+  ops(['base', 'pin']);
+  links();
+  const b1 = st('base.pin'), p1 = st('rules.pin');
+  // (c) only files the copy does not take changed: behind, information only, no clock, even after days
+  ghMove(BP, 'untaken', { 'README.md': 'changed\n', 'tools/other.mjs': 'changed\n' });
+  let a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^base: pin behind origin\/main by 1$/m);
+  assert.doesNotMatch(a.out, /STALE/);
+  assert.ok(!fs.existsSync(behind('base')));
+  // (a) a copied file changed: the clock starts; under 24 h information only
+  ghMove(BP, 'taken', { 'claude/commands/build.md': 'build two\n' });
+  a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^base: pin behind origin\/main by 2$/m);
+  assert.doesNotMatch(a.out, /STALE/);
+  assert.match(read(behind('base')), new RegExp(`^${b1} \\d+\n$`));
+  ago('base', 86000);
+  assert.equal(ops(['base', 'status']).code, 0);
+  // (b) over 24 h: red, named, the clock kept
+  ago('base', 86401);
+  a = ops(['base', 'status']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`^base: STALE: pin ${b1.slice(0, 7)} behind origin/main for over 24 h with changes in its copied files \\(run sudo claude-vm base-advance on the box\\)$`, 'm'));
+  assert.match(a.out, /^vm-sync-ops: FAIL: base status: /m);
+  // a clock in the future or for another pin starts again (information only)
+  w(behind('base'), `${b1} ${Math.floor(Date.now() / 1000) + 999}\n`);
+  assert.equal(ops(['base', 'status']).code, 0);
+  w(behind('base'), `${'a'.repeat(40)} 1\n`);
+  assert.equal(ops(['base', 'status']).code, 0);
+  assert.match(read(behind('base')), new RegExp(`^${b1} `));
+  // the rules too: its one file changed
+  ghMove(PV, 'rules two', { 'claude-global/global-rules.md': '- rule two\n' });
+  assert.equal(ops(['base', 'status']).code, 0);
+  ago('rules', 90000);
+  a = ops(['base', 'status']);
+  assert.match(a.out, new RegExp(`^rules: STALE: pin ${p1.slice(0, 7)} `, 'm'));
+  // base-advance: no longer behind, both clocks gone, green
+  assert.equal(ops(['base', 'pin']).code, 0);
+  a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, /behind|STALE/);
+  assert.ok(!fs.existsSync(behind('base')) && !fs.existsSync(behind('rules')));
+});
+
+test('fix round 1 item 5: base status counts the stop gate\'s "allowed after an error" lines of 24 h: information, never red; unreadable is unknown', () => {
+  ops(['base', 'pin']);
+  links();
+  w(join(FAKE, 'journal'), 'base/stop-gate.mjs: stop-gate: allowed after an error: boom\nbase/agent-slug-gate.mjs: agent-slug-gate (W103): x\nbase/stop-gate.mjs: stop-gate: allowed after an error: again\n');
+  let a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^hooks: stop gate errors in 24 h: 2 \(each allowed a stop; journalctl -t claude-vm-hook in the VM\)$/m);
+  assert.ok(read(join(FAKE, 'log')).split('\n').includes('journalctl -q --no-pager -o cat -t claude-vm-hook --since=-24h'));
+  w(join(FAKE, 'journal-fail'));
+  a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^hooks: unknown \(the journal could not be read\)$/m);
 });
