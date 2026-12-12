@@ -10,6 +10,7 @@
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
 #   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
+#   base-advance [<blueprint sha> <private sha>]: pin and install the VM's base and rules copies (vm-parity);
 #   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
 #   loadtest, then sudo apply-loadtest: the check queue's slots and the sessions per server, measured
 #   (plan section 9, W40)
@@ -23,7 +24,7 @@ usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]" >&2
   echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
-  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo>" >&2
+  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -140,7 +141,26 @@ case "$cmd" in
       echo "$unit@$x: ${s:-unknown}, restarts $n"
       [[ "$s" == active* ]] || ok=1
     done
+    # vm-parity: root's base and rules copies against their pins, and ~/.claude's links to them (R-3, R-7;
+    # claude-vm-check alerts on a non-zero exit). No lines or no OK verdict is a fail, never a pass.
+    brc=0
+    b="$(vm "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh base status" 2>&1)" || brc=$?
+    b="$(clean <<<"$b")"
+    l="$(grep -E '^(base|rules|links): ' <<<"$b")" || l=""
+    if [ -n "$l" ]; then printf '%s
+' "$l"; else echo "base: unknown ($(tail -1 <<<"${b:-no answer from the VM}"))"; fi
+    [ "$brc" = 0 ] && [ -n "$l" ] && grep -qx 'vm-sync-ops: OK: base status' <<<"$b" || ok=1
     exit "$ok" ;;
+  base-advance)
+    # The only way the VM's base and rules copies move (vm-parity F-3, R-3): the VM fetches both repos and pins
+    # the commits given, or GitHub's main of each; each pin is written only once its copy installed.
+    [ $# = 0 ] || { [ $# = 2 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] && [[ "$2" =~ ^[0-9a-f]{40}$ ]]; } || usage
+    [ "$me" = root ] || fail "run with sudo: it changes what the VM's sessions load"
+    set +e
+    vm "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh base pin${1:+ $1 $2}" 2>&1 | clean
+    rc="${PIPESTATUS[0]}"
+    set -e
+    exit "$rc" ;;
   wall-check)
     # The probes run in the VM as claude (guest/vm-wall-check.sh); the host gives what only it knows.
     args $# 0 1

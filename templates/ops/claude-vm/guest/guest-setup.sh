@@ -387,6 +387,9 @@ o="$(find "$H/.config/git" -mindepth 1 ! -user root -print -quit)"
 printf 'github.com %s\n' "$GH_HOSTKEY" >"$H/.ssh/known_hosts.new"
 put "$H/.ssh/known_hosts.new" "$H/.ssh/known_hosts" 644
 rm -f "$H/.ssh/known_hosts.new"
+# vm-parity gap 1 and 2: ~/.claude/{agents,commands,CLAUDE.md}, root's links to root's copies (an entry a
+# session left there is renamed aside, never deleted). The copies come below; a link waits dangling till then.
+claude_links
 
 # --- public clones over https; every protected path made ---
 for i in "${!REPO[@]}"; do
@@ -500,6 +503,9 @@ elif [ "$rc" != 0 ]; then
 fi
 fix claude 600 "$TR"
 
+# vm-parity: the base and rules copies at their pins; the first pin (none yet) is origin/main. A failure is
+# shown here and in claude-vm status, and never holds the setup back (the last good copy stays).
+for k in base rules; do base_do "$k" first || echo "$NAME: WARN: the $k copy was not installed (above)"; done
 write_settings
 record_gitdirs
 write_binds

@@ -816,6 +816,15 @@ test('claude-vm-check hourly: status and NRestarts only once enabled; a rise of 
   assert.ok(!log().some((l) => l.startsWith('claude-vm status')));
 });
 
+test('claude-vm-check hourly: a ~/.claude link replaced in the VM reaches the status alert by name (vm-parity R-7)', () => {
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  w(f('status'), "vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nbase: 1111111 installed (the pin)\nrules: 2222222 installed (the pin)\nlinks: ~/.claude/agents is not root's link to /opt/claude-vm/base/current/claude/agents\n");
+  w(f('status-rc'), '1');
+  check();
+  assert.ok(log().includes('claude-vm status'));
+  assert.match(sent(), /claude-vm status \(exit 1\): .*links: ~\/\.claude\/agents is not root's link to \/opt\/claude-vm\/base\/current\/claude\/agents/);
+});
+
 test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h old, a FAIL) and the other timers last runs', () => {
   const B = () => r(`${ST}/claude-vm-bundles`);
   check();

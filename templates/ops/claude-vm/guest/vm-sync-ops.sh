@@ -17,12 +17,48 @@
 # 6 "main waits: <why>" (main ahead of or apart from origin/main, local changes, checked out in a linked
 # worktree): nothing moved, not a failure. Ends "main <repo> <sha> moved|current|fetched", "vm-sync-ops: OK:
 # recv ..." or "vm-sync-ops: FAIL: ...".
+#   base install|status       root's base and rules copies (vm-parity, R-3; guest-common.sh base_do): install
+#   base pin [<bsha> <psha>]  the pinned ones; pin (claude-vm base-advance) fetches both repos and pins the given
+#                             commits or origin/main, each pin written only once its copy installed; status: the
+#                             lines claude-vm status shows. Its own op, apart from main: a failed copy never holds
+#                             main back. Ends "vm-sync-ops: OK: base <op>" or "vm-sync-ops: FAIL: base <op>: ...".
 set -euo pipefail
 export LC_ALL=C
 NAME=vm-sync-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>]" >&2; exit 2; }
+usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
+H40='^[0-9a-f]{40}$'
 case "${1:-}" in
+  base)
+    case "${2:-}" in
+      install | status) [ $# = 2 ] ;;
+      pin) [ $# = 2 ] || { [ $# = 4 ] && [[ "$3" =~ $H40 ]] && [[ "$4" =~ $H40 ]]; } ;;
+      *) false ;;
+    esac || usage
+    [ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
+    read_repos
+    check_gitdirs
+    if [ "$2" = status ]; then
+      s=0; base_status || s=$?
+      gt_ok
+      [ "$s" = 0 ] || fail "base status: not all as it should be (above)"
+      echo "$NAME: OK: base status"; exit 0
+    fi
+    s=0
+    for k in base rules; do
+      if [ "$2" = pin ]; then
+        if base_git "$k" && [ -d "$KG" ] && [ ! -L "$KG" ]; then
+          gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-recurse-submodules origin || { echo "$k: FAIL: the fetch of origin into ${KG#"$R"} failed"; s=1; continue; }
+        fi
+        a="${3:-}"; [ "$k" = base ] || a="${4:-}"
+        base_do "$k" pin $a || s=1
+      else
+        base_do "$k" install || s=1
+      fi
+    done
+    gt_ok
+    [ "$s" = 0 ] || fail "base $2: a copy was not installed (above)"
+    echo "$NAME: OK: base $2"; exit 0 ;;
   recv) { [ $# = 3 ] || { [ $# = 4 ] && [ "$4" = none ]; }; } && [[ "$3" =~ ^[1-9][0-9]{0,4}$ ]] || usage ;;
   main) [ $# = 2 ] || { [ $# = 3 ] && [[ "$3" =~ ^[0-9a-f]{40}$ ]]; } || usage ;;
   *) usage ;;

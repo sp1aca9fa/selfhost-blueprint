@@ -143,7 +143,8 @@ outside_run() {
 # trust_why <path>: box-push's list (A75 plan section 8; the bare folder names since W111).
 trust_why() {
   local p="${1,,}" s
-  if path_in "$p" .github claude tools templates/ops ops || [ "$p" = docs/agents.md ]; then echo "a trust path"; return; fi
+  # claude-global: the private repo's global rules, every machine's ~/.claude/CLAUDE.md (vm-parity F-10, R-2)
+  if path_in "$p" .github claude claude-global tools templates/ops ops || [ "$p" = docs/agents.md ]; then echo "a trust path"; return; fi
   if s="$(seg_in "$p" .claude .github hooks .husky .githooks .vscode .idea .devcontainer .git)"; then echo "a trust folder ($s)"; return; fi
   case "${p##*/}" in
     .gitmodules | .gitattributes | .lfsconfig | .mcp.json | claude.md | claude.local.md | agents.md | codeowners | .npmrc | .pnpmfile.cjs | \
@@ -162,6 +163,8 @@ each_why() {
   local p="${2,,}" s
   if s="$(seg_in "$p" .claude .vscode .idea .devcontainer .git)"; then echo "a trust folder ($s)"; return; fi
   case "${p##*/}" in .mcp.json | claude.md | claude.local.md | .gitattributes | .gitmodules | .envrc) echo "a trust file"; return ;; esac
+  # the global rules every session loads (vm-parity F-10, R-2): changed only on the PC
+  [ "$1" != selfhost-blueprint-private ] || ! path_in "$p" claude-global || { echo "the global rules"; return; }
   # shellcheck disable=SC2046 # the list is fixed words
   path_in "$p" $(outside_run "$1") && echo "run outside the sandbox"
 }

@@ -144,6 +144,8 @@ read_repos() {
       [ "$ok" = 1 ] || fail "$REPOS_CONF line $n: parent '$parent' is not a public repo listed above"
     fi
     for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "${slug#*/}" ] || fail "$REPOS_CONF line $n: ${slug#*/} is listed twice"; done
+    # the hook dispatcher's two reserved first arguments (vm-parity): a repo by that name would be ambiguous there
+    case "${slug#*/}" in base | all) fail "$REPOS_CONF line $n: a repo may not be named base or all (the hook dispatcher's modes)" ;; esac
     SLUG+=("$slug") REPO+=("${slug#*/}") KIND+=("$kind") PARENT+=("$parent") SUB+=("$sub") MOD+=("$mod")
   done <"$REPOS_CONF"
   [ "${#REPO[@]}" -gt 0 ] || fail "$REPOS_CONF lists no repo"
@@ -420,4 +422,136 @@ write_settings() {
   put "$t/m.json" "$CC/managed-settings.json" 644
   put "$t/p.json" "$CC/phone-settings.json" 644
   rm -rf "$t"
+}
+
+# --- The base and rules copies (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3, R-7) ---
+# Root's copies under /opt/claude-vm/{base,rules}/<sha>, from the VM's clones of these two repos at a pinned
+# commit (vm-base.py says how); <kind>.pin moves only by `claude-vm base-advance` (the owner, on the box) or, when
+# none is there yet, at the owner's install or setup-repos (the first pin: origin/main then). Each kind on its
+# own: a rules failure never touches the base copy (F-8). ~/.claude's three links point at the current copies.
+BASE_REPO=selfhost-blueprint RULES_REPO=selfhost-blueprint-private VMSTATE="$R/var/lib/claude-vm"
+LINKS=("agents /opt/claude-vm/base/current/claude/agents" "commands /opt/claude-vm/base/current/claude/commands"
+  "CLAUDE.md /opt/claude-vm/rules/current/claude-global/global-rules.md")
+# base_git <kind>: KG, the git folder of that kind's repo (repos.conf; a submodule's under its parent's
+# .git/modules), or 1 when the repo is not in repos.conf. Needs read_repos.
+base_git() {
+  local want=$BASE_REPO i
+  [ "$1" = base ] || want=$RULES_REPO
+  KG=""
+  for i in "${!REPO[@]}"; do
+    [ "${REPO[$i]}" = "$want" ] || continue
+    KG="$(repo_dir "$i")/.git"
+    [ -z "${MOD[$i]}" ] || KG="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
+    return 0
+  done
+  return 1
+}
+# hex40 <file>: the file's one 40-hex line (rdf: a link or a FIFO is refused), or 1.
+hex40() { local s; s="$(rdf "$1" 128 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ ]] && echo "$s"; }
+# origin_sha: origin/main's commit name in KG (loose or packed; a submodule's git folder keeps it packed), as
+# claude, the ref only (no object read), or 1.
+origin_sha() { local s; s="$(gitc "$KG" --git-dir="$KG" rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ ]] && echo "$s"; }
+# base_do <kind> install|first|pin [<sha>]: install the pinned copy (install), or pin first when no pin is
+# there (first: origin/main), or pin <sha> or origin/main (pin; the caller fetched). The pin is written only
+# once its copy installed. One line "<kind> <sha> installed|current", "<kind>: not pinned ..." or
+# "<kind>: FAIL: <why>" (return 1); the last result kept in <kind>.last for base_status. Run check_gitdirs first.
+base_do() {
+  local k="$1" m="$2" o p t s=0 out
+  # Not listed or not cloned yet: nothing to install (status shows the kind as not pinned or not installed); a
+  # pin asked for fails.
+  base_git "$k" || { echo "$k: not installed: its repo is not in repos.conf"; [ "$m" != pin ]; return; }
+  [ -d "$KG" ] && [ ! -L "$KG" ] || { echo "$k: not installed: ${KG#"$R"} is not cloned yet"; [ "$m" != pin ]; return; }
+  p="$(hex40 "$VMSTATE/$k.pin")" || p=""
+  if [ "$m" = install ] && [ -z "$p" ]; then echo "$k: not pinned (claude-vm base-advance pins it)"; return 0; fi
+  o="$(origin_sha)" || { base_last "$k" "FAIL no origin/main in ${KG#"$R"}"; echo "$k: FAIL: no origin/main in ${KG#"$R"} (claude-vm sync)"; return 1; }
+  t="$p"
+  [ "$m" != first ] || [ -n "$t" ] || t="$o"
+  [ "$m" != pin ] || t="${3:-$o}"
+  install -d -m 755 "$VMSTATE" "$OPT" "$OPT/$k" && [ ! -L "$OPT/$k" ] || { echo "$k: FAIL: cannot make ${OPT#"$R"}/$k"; return 1; }
+  out="$(python3 -I "$GLIB/vm-base.py" "$k" "$KG" "$t" "$o" "$OPT/$k" "$VMSTATE" 2>&1)" || s=$?
+  out="$(tail -1 <<<"$out" | tr -c '\40-\176\n' '?')"
+  if [ "$s" = 0 ] && [[ "$out" =~ ^$k\ $t\ (installed|current)$ ]]; then
+    if [ "$t" != "$p" ]; then printf '%s\n' "$t" >"$VMSTATE/.$k.pin.new" && mv -f "$VMSTATE/.$k.pin.new" "$VMSTATE/$k.pin"; CHANGED=1; fi
+    [ "${BASH_REMATCH[1]}" = current ] || CHANGED=1
+    base_last "$k" "ok $t"
+    echo "$out"
+    return 0
+  fi
+  base_last "$k" "FAIL ${t:0:7}: ${out#vm-base: FAIL: }"
+  echo "$k: FAIL: ${out#vm-base: FAIL: } (pin and copy unchanged)"
+  return 1
+}
+base_last() { install -d -m 755 "$VMSTATE" && printf '%s\n' "$2" >"$VMSTATE/.$1.last.new" && mv -f "$VMSTATE/.$1.last.new" "$VMSTATE/$1.last"; }
+# links_bad: one line per ~/.claude link that is not root's link with its exact target (R-7); nothing when all are.
+links_bad() {
+  local l n t x
+  for l in "${LINKS[@]}"; do
+    n="${l%% *}" t="${l#* }" x="$H/.claude/${l%% *}"
+    [ -L "$x" ] && [ "$(readlink "$x")" = "$t" ] && [ "$(stat -c '%U %a' "$x" 2>/dev/null | cut -d' ' -f1)" = root ] ||
+      echo "~/.claude/$n is not root's link to $t"
+  done
+}
+# claude_links: the three links made by root in claude's ~/.claude, each opened from $R with O_NOFOLLOW (a
+# session could swap a folder for a link between a check and the write). What is there and is not our link is
+# renamed to <name>.pre-vm-parity (kept, printed), never deleted.
+claude_links() {
+  local l
+  [ -n "$(links_bad)" ] || return 0
+  CHANGED=1
+  for l in "${LINKS[@]}"; do
+    python3 -I -c '
+import os, sys
+top, home, name, target, root_link = sys.argv[1:]
+rel = os.path.relpath(home, top)
+fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+try:
+    for c in rel.split("/") + [".claude"]:
+        n = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        os.close(fd)
+        fd = n
+except OSError as e:
+    sys.exit(f"{home}/.claude: {e.strerror} (a link on the way?)")
+try:
+    st = os.lstat(name, dir_fd=fd)
+except FileNotFoundError:
+    st = None
+if st is not None:
+    if root_link == "1":
+        sys.exit(0)
+    aside, i = name + ".pre-vm-parity", 1
+    while True:
+        try:
+            os.lstat(aside, dir_fd=fd)
+        except FileNotFoundError:
+            break
+        aside, i = f"{name}.pre-vm-parity.{i}", i + 1
+    os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
+    print(f"~/.claude/{name} was not root'"'"'s link to {target}: renamed to ~/.claude/{aside} (kept)")
+os.symlink(target, name, dir_fd=fd)
+' "${R:-/}" "$H" "${l%% *}" "${l#* }" "$(links_bad | grep -qF "~/.claude/${l%% *} " && echo 0 || echo 1)" ||
+      fail "cannot make the link ~/.claude/${l%% *} (above): nothing followed"
+  done
+}
+# base_status: the lines claude-vm status shows (R-3, R-7); return 1 when any is red. A pin behind origin/main
+# is information only.
+base_status() {
+  local k p i c o l n red=0
+  for k in base rules; do
+    p="$(hex40 "$VMSTATE/$k.pin")" || p=""
+    i="$(hex40 "$VMSTATE/$k.sha")" || i=""
+    c="$(readlink "$OPT/$k/current" 2>/dev/null)" || c=""
+    l="$(rdf "$VMSTATE/$k.last" 4096 2>/dev/null | head -1 | tr -c '\40-\176\n' '?')" || l=""
+    if [ -z "$p" ]; then echo "$k: not pinned (claude-vm base-advance pins it)"; red=1
+    elif [ "$i" != "$p" ] || [ "$c" != "$p" ] || [ ! -d "$OPT/$k/$p" ] || [ -L "$OPT/$k/$p" ]; then
+      echo "$k: pin ${p:0:7}, copy ${i:0:7}${i:+ }not installed (claude-vm base-advance retries)"; red=1
+    else echo "$k: ${p:0:7} installed (the pin)"; fi
+    case "$l" in FAIL*) echo "$k: last install failed: ${l#FAIL }"; red=1 ;; esac
+    if [ -n "$p" ] && base_git "$k" && [ -d "$KG" ] && [ ! -L "$KG" ] && o="$(origin_sha)" && [ "$o" != "$p" ]; then
+      n="$(gitc "$KG" --git-dir="$KG" rev-list --count --first-parent "$p..$o" 2>/dev/null)" || n=unknown
+      echo "$k: pin behind origin/main by $n"
+    fi
+  done
+  l="$(links_bad)"
+  if [ -z "$l" ]; then echo "links: ok"; else sed 's/^/links: /' <<<"$l"; red=1; fi
+  return "$red"
 }

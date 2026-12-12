@@ -207,8 +207,12 @@ const gm = (name, path, slug) => `[submodule "${name}"]\n\tpath = ${path}\n\turl
 before(() => {
   T0 = fs.mkdtempSync(join(tmpdir(), 'claude-vm-guest-remotes-'));
   const sub = {};
-  for (const p of PRIV) sub[p] = bare(`sp1aca9fa/${p}`, { 'README.md': `${p}\n` });
-  bare('sp1aca9fa/selfhost-blueprint', { 'README.md': 'bp\n', '.gitignore': '/private/\n' });
+  // vm-parity: the blueprint holds the base copy's files, its private repo the global rules
+  for (const p of PRIV) sub[p] = bare(`sp1aca9fa/${p}`, { 'README.md': `${p}\n`, ...(p === 'selfhost-blueprint-private' ? { 'claude-global/global-rules.md': '- rules\n' } : {}) });
+  // vm-parity: the real guards (vm-verify runs them from the base copy); .agent-runs/ ignored as in the blueprint
+  const tool = (t) => read(join(OPS, '..', '..', 'tools', t));
+  bare('sp1aca9fa/selfhost-blueprint', { 'README.md': 'bp\n', '.gitignore': '/private/\n.agent-runs/\n', 'claude/agents/code-reviewer.md': 'r\n', 'claude/commands/build.md': 'b\n',
+    'tools/stop-gate.mjs': tool('stop-gate.mjs'), 'tools/agent-slug-gate.mjs': tool('agent-slug-gate.mjs'), 'tools/usage.mjs': tool('usage.mjs'), 'tools/other.mjs': 'not copied\n' });
   bare('sp1aca9fa/tora-v2', { '.nvmrc': '24.22.1\n', '.gitmodules': gm('collectors', 'collectors', 'sp1aca9fa/tora-collectors') }, { collectors: sub['tora-collectors'] });
   bare('sp1aca9fa/saku', { '.nvmrc': '22\n', '.gitmodules': gm('plugins', 'private', 'sp1aca9fa/saku-private') }, { private: sub['saku-private'] });
   REMOTES = join(T0, 'remotes');
@@ -828,6 +832,88 @@ test('the git wrapper: git runs on a recorded git folder or a worktree of it; a 
   }
 });
 
+test('the git wrapper strict (vm-parity F-1): a hook\'s git runs only in a recorded folder; outside the code folder, through a link, with --git-dir or no work tree it is refused before any config runs', () => {
+  const t = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'gws-')));
+  try {
+    const x = join(t, 'home/claude/code/x'), wt = join(x, '.claude/worktrees/w'), mk = join(t, 'marker');
+    const wrap = join(t, 'opt/claude-vm/bin/git');
+    w(wrap, read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT=${JSON.stringify(t)}`));
+    fs.chmodSync(wrap, 0o755);
+    fs.mkdirSync(join(t, 'usr/bin'), { recursive: true });
+    fs.symlinkSync(which('git'), join(t, 'usr/bin/git.distrib'));
+    const ex = join(t, 'opt/claude-vm/git-exec'), gx = spawnSync(which('git'), ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+    fs.mkdirSync(ex);
+    for (const n of fs.readdirSync(gx)) if (n !== 'git') fs.symlinkSync(join(gx, n), join(ex, n));
+    fs.symlinkSync(wrap, join(ex, 'git'));
+    const env = { PATH: process.env.PATH, HOME: t, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'v', GIT_AUTHOR_EMAIL: 'v@example.invalid', GIT_COMMITTER_NAME: 'v', GIT_COMMITTER_EMAIL: 'v@example.invalid' };
+    const run = (bin, cwd, a, e = {}) => { const p = spawnSync(bin, a, { cwd, env: { ...env, ...e }, encoding: 'utf8' }); return { code: p.status, out: p.stdout, err: p.stderr }; };
+    const real = (cwd, ...a) => run(which('git'), cwd, a), wg = (cwd, ...a) => run(wrap, cwd, a);
+    const sg = (cwd, ...a) => run(wrap, cwd, a, { CLAUDE_VM_HOOK_GIT: 'strict' });
+    fs.mkdirSync(dirname(x), { recursive: true });
+    real(dirname(x), 'init', '-q', '-b', 'main', 'x');
+    w(join(x, 'a.txt'), 'a\n');
+    real(x, 'add', 'a.txt'); real(x, 'commit', '-q', '-m', 'i');
+    assert.equal(real(x, 'worktree', 'add', '-q', wt).code, 0);
+    w(join(t, 'var/lib/claude-vm/gitdirs'), `${fs.statSync(join(x, '.git')).ino}\tgit\t${join(x, '.git')}\n`);
+    // what the hooks need still runs: the main checkout, its worktree, -C into it
+    assert.equal(sg(x, 'status', '--short').code, 0);
+    assert.equal(sg(t, '-C', wt, 'rev-parse', '--show-toplevel').out, `${wt}\n`);
+    assert.equal(sg(x, 'check-ignore', '-q', '--no-index', '--', 'a.txt').code, 1);
+    // a repo the session made outside the code folder (its sandbox's /tmp), with fsmonitor: the plain wrapper
+    // passes it on (and the plant runs), strict refuses it first
+    const ev = join(t, 'tmp/evil');
+    fs.mkdirSync(dirname(ev), { recursive: true });
+    real(dirname(ev), 'init', '-q', '-b', 'main', 'evil');
+    w(join(ev, 'f.txt'), 'f\n');
+    real(ev, 'add', 'f.txt'); real(ev, 'commit', '-q', '-m', 'i');
+    real(ev, 'config', 'core.fsmonitor', `touch ${mk}; true`);
+    w(join(ev, 'f.txt'), 'g\n');
+    const marks = () => fs.readdirSync(t).filter((n) => n.startsWith('marker'));
+    let a = sg(t, '-C', ev, 'status', '--short');
+    assert.equal(a.code, 128, a.out + a.err);
+    assert.match(a.err, /refused: \S+\/tmp\/evil\/\.git \(common folder \S+\) is not a git folder claude-vm set up/);
+    assert.deepEqual(marks(), []);
+    assert.equal(wg(t, '-C', ev, 'status', '--short').code, 0);
+    assert.notDeepEqual(marks(), [], 'the plain wrapper ran no planted fsmonitor: the plant proves nothing');
+    for (const m of marks()) fs.rmSync(join(t, m));
+    // the stop gate's `git -C <top>/private` where the session made private a link to that repo, and a
+    // submodule path through a link (.gitmodules' path ../ variant reaches the same start): refused by the link
+    fs.symlinkSync(ev, join(wt, 'private'));
+    for (const st of [join(wt, 'private'), join(wt, 'private/.'), `${wt}/sub/../private`]) {
+      a = sg(t, '-C', st, 'status', '--short');
+      assert.equal(a.code, 128, st + a.out + a.err);
+      assert.match(a.err, /refused: (the start folder \S+ is missing or reached through a link|\S+ is not a git folder claude-vm set up)/, st);
+    }
+    a = sg(t, '-C', join(wt, 'private'), 'status', '--short');
+    assert.match(a.err, /reached through a link: status not run \(strict\)/);
+    // a link to the recorded checkout itself is refused too (the hook names the real path or nothing)
+    fs.symlinkSync(x, join(t, 'xl'));
+    assert.match(sg(t, '-C', join(t, 'xl'), 'status').err, /reached through a link/);
+    assert.equal(wg(t, '-C', join(t, 'xl'), 'status', '--short').code, 0, 'the plain wrapper allows it: strict is narrower');
+    assert.deepEqual(marks(), []);
+    // --git-dir, --work-tree and --bare in any form
+    for (const o of [['--git-dir', join(ev, '.git')], [`--git-dir=${join(ev, '.git')}`], ['--work-tree', ev], [`--work-tree=${ev}`], ['--bare']]) {
+      a = sg(x, ...o, 'status');
+      assert.equal(a.code, 128, o.join(' '));
+      assert.match(a.err, /in a hook's git \(strict\)/, o.join(' '));
+    }
+    assert.deepEqual(marks(), []);
+    // no work tree from a folder outside the code folder: refused, never passed on
+    fs.mkdirSync(join(t, 'plain'));
+    a = sg(join(t, 'plain'), 'status');
+    assert.equal(a.code, 128);
+    assert.match(a.err, /no git work tree found from /);
+    assert.doesNotMatch(wg(join(t, 'plain'), 'status').err, /claude-vm/, 'the plain wrapper passes it on to git');
+    // a missing start
+    assert.match(sg(t, '-C', join(t, 'gone'), 'status').err, /the start folder \S+ is missing/);
+    // the variable set to anything else is not strict
+    assert.equal(run(wrap, t, ['-C', ev, 'status', '--short'], { CLAUDE_VM_HOOK_GIT: 'yes' }).code, 0);
+    for (const m of marks()) fs.rmSync(join(t, m));
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
 test('the base settings: sandbox on and closed, managed-only rules, hooks and MCP; no Edit(**/.claude/**); denyWrite left to the generator', () => {
   const m = json(join(GUEST, 'managed-settings.json'));
   assert.equal(m.sandbox.enabled, true);
@@ -870,7 +956,25 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
     assert.ok(m.permissions.deny.includes(x), x);
   // fix 1a item 2: the hook runs outside the sandbox, so with an empty environment (no BASH_ENV or PATH a
   // project's env could set) and the project folder passed by name
-  assert.deepEqual(m.hooks.PreToolUse, [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/env -i PATH=/usr/bin:/bin "CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py' }] }]);
+  const D = '/usr/bin/env -i PATH=/usr/bin:/bin "CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR" /etc/claude-code/hooks/dispatch';
+  // vm-parity gap 3: the PC's three hooks (docs/claude-setup.md, same matchers and timeouts) from root's base
+  // copy (slug gate, stop gate) and the VM's own tracker (R-1); the tracker and the stop gate never block on a
+  // broken hook (`|| true`, as the PC's tracker; the gate blocks by its JSON, which `|| true` keeps)
+  assert.deepEqual(m.hooks, {
+    PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: `${D} tora-v2 no-turso.py` }] },
+      { matcher: 'Agent|Task', hooks: [{ type: 'command', command: `${D} base agent-slug-gate.mjs`, timeout: 5 }] }],
+    PostToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: `${D} all stop-gate-track.py || true`, timeout: 5 }] }],
+    Stop: [{ hooks: [{ type: 'command', command: `${D} base stop-gate.mjs || true`, timeout: 10 }] }],
+  });
+  for (const k of Object.keys(m.hooks)) for (const h of m.hooks[k]) for (const c of h.hooks) {
+    const [, kind, script] = c.command.match(/dispatch (\S+) (\S+)/);
+    assert.ok(fs.existsSync(kind === 'base' ? join(OPS, '../../tools', script) : join(GUEST, 'hooks', kind, script)), c.command);
+  }
+  // R-4: the user-level files Claude Code loads as instructions closed to the Edit and Write tools (Edit rules
+  // cover every built-in tool that edits files, per the docs); the generated Edit(~/.claude/**) stays too
+  for (const x of ['CLAUDE.md', 'rules/**', 'agents/**', 'commands/**', 'skills/**', 'hooks/**', 'output-styles/**', 'plugins/**'])
+    assert.ok(m.permissions.deny.includes(`Edit(~/.claude/${x})`), x);
+  assert.equal(m.permissions.blockWritesOutsideWorkingDirectories, undefined);
   const p = json(join(GUEST, 'phone-settings.json'));
   assert.equal(p.permissions.defaultMode, 'acceptEdits');
   assert.equal(p.permissions.blockReadsOutsideWorkingDirectories, true);
@@ -1267,6 +1371,67 @@ test('vm-setup-repos: the private repos cloned with their keys, push refused on 
   assert.deepEqual(snap(), s1);
 });
 
+test('guest-setup and vm-setup-repos (vm-parity T5, T6): the base copy pinned once the blueprint is cloned, the rules once its private repo is; root\'s three links in ~/.claude; something else there is renamed aside, never deleted; re-runs change nothing', () => {
+  // claude's own ~/.claude/agents folder (a file in it) and a CLAUDE.md of its own: renamed aside, kept
+  w(H('.claude/agents/mine.md'), 'mine\n');
+  w(H('.claude/CLAUDE.md'), 'own rules\n');
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  const bsha = git(H('code/selfhost-blueprint'), 'rev-parse', 'origin/main');
+  assert.match(a.out, new RegExp(`^base ${bsha} installed$`, 'm'));
+  assert.match(a.out, /^rules: not installed: \/home\/claude\/code\/selfhost-blueprint\/private\/\.git is not cloned yet$/m);
+  assert.doesNotMatch(a.out, /WARN: the (base|rules) copy/);
+  assert.match(a.out, /^~\/\.claude\/agents was not root's link to \/opt\/claude-vm\/base\/current\/claude\/agents: renamed to ~\/\.claude\/agents\.pre-vm-parity \(kept\)$/m);
+  assert.match(a.out, /^~\/\.claude\/CLAUDE\.md was not root's link to \S+: renamed to ~\/\.claude\/CLAUDE\.md\.pre-vm-parity \(kept\)$/m);
+  assert.equal(read(H('.claude/agents.pre-vm-parity/mine.md')), 'mine\n');
+  assert.equal(read(H('.claude/CLAUDE.md.pre-vm-parity')), 'own rules\n');
+  const links = { agents: '/opt/claude-vm/base/current/claude/agents', commands: '/opt/claude-vm/base/current/claude/commands', 'CLAUDE.md': '/opt/claude-vm/rules/current/claude-global/global-rules.md' };
+  for (const [n, t] of Object.entries(links)) {
+    assert.equal(fs.readlinkSync(H(`.claude/${n}`)), t, n);
+    assert.equal(owner(H(`.claude/${n}`)), 'root', n); // made by root, never chowned to claude
+    assert.ok(!log().some((l) => l.startsWith('chown') && l.includes(`.claude/${n}`)), n);
+  }
+  // the copy: only the listed paths, root's, at the pin
+  assert.equal(read(r('var/lib/claude-vm/base.pin')), `${bsha}\n`);
+  assert.equal(fs.readlinkSync(r('opt/claude-vm/base/current')), bsha);
+  assert.equal(read(r(`opt/claude-vm/base/${bsha}/claude/commands/build.md`)), 'b\n');
+  assert.deepEqual(fs.readdirSync(r(`opt/claude-vm/base/${bsha}/tools`)).sort(), ['agent-slug-gate.mjs', 'stop-gate.mjs', 'usage.mjs']);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/rules.pin')));
+  // the private repos cloned: the rules pinned and installed; the base already pinned, left as it is
+  const b = setupRepos();
+  assert.equal(b.code, 0, b.out);
+  const rsha = git(H('code/selfhost-blueprint/private'), 'rev-parse', 'origin/main');
+  assert.match(b.out, new RegExp(`^base ${bsha} current$`, 'm'));
+  assert.match(b.out, new RegExp(`^rules ${rsha} installed$`, 'm'));
+  assert.equal(read(r(`opt/claude-vm/rules/${rsha}/claude-global/global-rules.md`)), '- rules\n');
+  assert.equal(fs.readlinkSync(r('opt/claude-vm/rules/current')), rsha);
+  // re-runs: nothing to change (no link rewritten, no copy made again)
+  fs.rmSync(f('log'));
+  const s1 = snap(), ino = Object.keys(links).map((n) => fs.lstatSync(H(`.claude/${n}`)).ino);
+  const c = setup();
+  assert.equal(tail(c.out), 'guest-setup: nothing to change', c.out);
+  assert.match(c.out, new RegExp(`^rules ${rsha} current$`, 'm'));
+  assert.equal(setupRepos().code, 0);
+  assert.deepEqual(snap(), s1);
+  assert.deepEqual(Object.keys(links).map((n) => fs.lstatSync(H(`.claude/${n}`)).ino), ino);
+  // a link a session or claude replaced (another target, or a folder in its place): put back by the next setup
+  fs.rmSync(H('.claude/commands'));
+  fs.symlinkSync(H('code/selfhost-blueprint/claude/commands'), H('.claude/commands'));
+  const d = setup();
+  assert.equal(d.code, 0, d.out);
+  assert.match(d.out, /^~\/\.claude\/commands was not root's link to \S+: renamed to ~\/\.claude\/commands\.pre-vm-parity \(kept\)$/m);
+  assert.equal(fs.readlinkSync(H('.claude/commands')), links.commands);
+  assert.equal(tail(d.out), 'guest-setup: OK');
+  // a link on the way to ~/.claude (claude's home folder replaced by a link): refused, nothing made through it
+  fs.renameSync(H('.claude'), H('.claude-real'));
+  fs.symlinkSync(H('.claude-real'), H('.claude'));
+  fs.rmSync(H('.claude-real/agents'));
+  const e = setup();
+  assert.notEqual(e.code, 0, e.out);
+  assert.equal(tail(e.out), 'guest-setup: FAIL: /home/claude/.claude is a link');
+  assert.ok(!fs.existsSync(H('.claude-real/agents')) || !fs.lstatSync(H('.claude-real/agents')).isSymbolicLink(), 'a link made through the planted link');
+});
+
 // fix 2 item 3: a submodule's git folder or a nested clone's .git moved and replaced after setup (its config
 // with an sshCommand) is refused before any git runs: setup-repos' push check would run it as claude.
 // fix 2 item 2: every recorded folder (and those between its checkout and it) bound on itself in every session unit.
@@ -1597,6 +1762,152 @@ test('dispatch: a repo hook runs only in that repo and its worktrees; a missing 
   assert.equal(d(A, '/home/claude/code/tora-v2', ls).status, 2);
 });
 
+// vm-parity gap 3 (T8): root's base copy of the blueprint's tools and the VM's tracker, run through the dispatcher.
+const TOOLS = join(OPS, '..', '..', 'tools');
+const BSHA = 'c0ffee'.padEnd(40, '0');
+function baseCopy() {
+  for (const t of ['stop-gate.mjs', 'agent-slug-gate.mjs', 'usage.mjs']) w(r(`opt/claude-vm/base/${BSHA}/tools/${t}`), read(join(TOOLS, t)));
+  fs.symlinkSync(BSHA, r('opt/claude-vm/base/current'));
+  w(r('etc/claude-code/hooks/all/stop-gate-track.py'), read(join(GUEST, 'hooks/all/stop-gate-track.py')));
+  fs.symlinkSync(process.execPath, r('opt/claude-vm/node'));
+  // the blueprint's main checkout with a worktree, as a session's: .agent-runs/ git-ignored (the hand-off's folder)
+  const m = H('code/selfhost-blueprint');
+  fs.mkdirSync(m, { recursive: true });
+  git(m, 'init', '-q', '-b', 'main');
+  w(join(m, '.gitignore'), '.agent-runs/\n.claude/worktrees/\n');
+  w(join(m, 'README.md'), 'bp\n');
+  git(m, 'add', '.');
+  git(m, 'commit', '-q', '-m', 'init');
+  git(m, 'worktree', 'add', '-q', '-b', 'w1', join(m, '.claude/worktrees/w1'));
+  return { m, wt: join(m, '.claude/worktrees/w1') };
+}
+// The managed hook's own environment (env -i PATH=/usr/bin:/bin plus CLAUDE_PROJECT_DIR); no usage file to read.
+const dsp = (args, dir, input, cwd = T) => spawnSync(join(ALLOW, 'bash'), [join(GUEST, 'hook-dispatch.sh'), ...args],
+  { cwd, encoding: 'utf8', input: JSON.stringify(input), env: { PATH: '/usr/bin:/bin', GUEST_ROOT: ROOT, CLAUDE_USAGE_FILE: join(T, 'no-usage.json'), ...(dir ? { CLAUDE_PROJECT_DIR: dir } : {}) } });
+
+test('dispatch base and all (vm-parity T8): the stop gate blocks a worktree session even with CLAUDE_PROJECT_DIR naming the main checkout; the slug gate refuses and allows as on the PC', () => {
+  const { m, wt } = baseCopy();
+  const sid = 'sess-1';
+  w(join(wt, 'README.md'), 'bp edited\n');
+  const ed = { session_id: sid, tool_name: 'Write', tool_input: { file_path: join(wt, 'README.md') }, cwd: wt };
+  let p = dsp(['all', 'stop-gate-track.py'], m, ed, wt);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(read(join(wt, '.agent-runs/.stop-gate', `${sid}.list`)), `${join(wt, 'README.md')}\n`);
+  assert.ok(!fs.existsSync(join(m, '.agent-runs')), 'nothing in the main checkout');
+  // no hand-off in the worktree: the gate refuses the stop (CLAUDE_PROJECT_DIR is the main checkout, as Claude Code
+  // may give it; the dispatcher removes it, so the gate takes the worktree from cwd: F5)
+  const stop = { session_id: sid, cwd: wt, stop_hook_active: false, hook_event_name: 'Stop' };
+  p = dsp(['base', 'stop-gate.mjs'], m, stop, wt);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(JSON.parse(p.stdout).decision, 'block', p.stdout);
+  // the same verdict as the tool run directly with the worktree as its project
+  const direct = spawnSync(process.execPath, [join(TOOLS, 'stop-gate.mjs')], { input: JSON.stringify(stop), encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CLAUDE_PROJECT_DIR: wt } });
+  assert.equal(JSON.parse(direct.stdout).decision, 'block');
+  // a hand-off written after the edit lets it through
+  w(join(wt, '.agent-runs/handoff.md'), 'No work in progress\n');
+  assert.equal(dsp(['base', 'stop-gate.mjs'], m, stop, wt).stdout, '');
+  // the slug gate on the Agent tool
+  const ag = (description) => dsp(['base', 'agent-slug-gate.mjs'], m, { tool_name: 'Agent', tool_input: { description, prompt: 'x' } }, wt);
+  p = ag('review the hook');
+  assert.equal(p.status, 2);
+  assert.match(p.stderr, /agent-slug-gate \(W103\): the description must start/);
+  assert.equal(ag('vm-parity: review the hook').status, 0);
+  // outside /home/claude/code (the session's folder or, without one, the hook's cwd): nothing runs
+  for (const dir of [T, r('home/claude'), r('home/claude/code'), '/home/claude/code/selfhost-blueprint']) assert.equal(dsp(['base', 'agent-slug-gate.mjs'], dir, { tool_name: 'Agent', tool_input: { description: 'x' } }).status, 0, dir);
+  assert.equal(dsp(['base', 'agent-slug-gate.mjs'], '', { tool_name: 'Agent', tool_input: { description: 'x' } }, T).status, 0);
+  assert.equal(dsp(['base', 'agent-slug-gate.mjs'], '', { tool_name: 'Agent', tool_input: { description: 'x' } }, wt).status, 2);
+});
+
+test('dispatch base (vm-parity T8): no copy, a copy that is a link, one outside a 40-hex folder or not root\'s, a missing all script: blocked; stderr names the copy', () => {
+  const { m } = baseCopy();
+  const ag = () => dsp(['base', 'agent-slug-gate.mjs'], m, { tool_name: 'Agent', tool_input: { description: 'vm-parity: x' } });
+  assert.equal(ag().status, 0);
+  const blocked = (why) => { const p = ag(); assert.equal(p.status, 2, why); assert.match(p.stderr, /the base copy of agent-slug-gate\.mjs is missing \(claude-vm status\): blocked/, why); };
+  const tl = r(`opt/claude-vm/base/${BSHA}/tools/agent-slug-gate.mjs`);
+  // a link in the copy to a script outside it (vm-base.py never copies a link; this is a planted one)
+  w(join(T, 'evil.mjs'), `require('fs').writeFileSync(${JSON.stringify(join(T, 'ran'))}, '')\n`);
+  fs.renameSync(tl, `${tl}.real`);
+  fs.symlinkSync(join(T, 'evil.mjs'), tl);
+  blocked('link');
+  assert.ok(!fs.existsSync(join(T, 'ran')));
+  fs.rmSync(tl);
+  fs.renameSync(`${tl}.real`, tl);
+  assert.equal(ag().status, 0);
+  // current pointing at a folder that is not a 40-hex name
+  fs.cpSync(r(`opt/claude-vm/base/${BSHA}`), r('opt/claude-vm/base/other'), { recursive: true });
+  fs.rmSync(r('opt/claude-vm/base/current'));
+  fs.symlinkSync('other', r('opt/claude-vm/base/current'));
+  blocked('not a sha folder');
+  fs.rmSync(r('opt/claude-vm/base/current'));
+  blocked('no current');
+  fs.symlinkSync(BSHA, r('opt/claude-vm/base/current'));
+  // not owned by the expected user: chmod cannot change the owner here, so a file another user owns is out of
+  // reach; the owner test runs on the uid the dispatcher compares (root in the VM, the test's user here)
+  assert.match(read(join(GUEST, 'hook-dispatch.sh')), /stat -c %u "\$f"\)" = "\$\(\[ -z "\$R" \] && echo 0 \|\| id -u\)"/);
+  fs.rmSync(tl);
+  blocked('missing');
+  const p = dsp(['all', 'gone.py'], m, {});
+  assert.equal(p.status, 2);
+  assert.match(p.stderr, /the guard all\/gone\.py is missing: blocked/);
+});
+
+test('the VM tracker (vm-parity R-1): a link at .agent-runs, .stop-gate or the list, dangling or not, a FIFO or a hard link: nothing written outside the worktree, the hook never blocks', () => {
+  const { m, wt } = baseCopy();
+  const sid = 'sess-2';
+  const out = join(T, 'outside');
+  const ed = { session_id: sid, tool_name: 'Edit', tool_input: { file_path: join(wt, 'README.md') }, cwd: wt };
+  const track = () => { const p = dsp(['all', 'stop-gate-track.py'], m, ed, wt); assert.equal(p.status, 0, p.stderr); assert.equal(p.stdout, ''); return p.stderr; };
+  const clean = () => { fs.rmSync(join(wt, '.agent-runs'), { recursive: true, force: true }); fs.rmSync(out, { recursive: true, force: true }); };
+  const nothingOut = (why) => assert.deepEqual(fs.existsSync(out) ? fs.readdirSync(out, { recursive: true }) : [], [], why);
+  for (const existing of [false, true]) {
+    // .agent-runs a link to a folder outside
+    clean();
+    if (existing) fs.mkdirSync(out);
+    fs.symlinkSync(out, join(wt, '.agent-runs'));
+    assert.match(track(), /^stop-gate-track: skipped after an error: /);
+    nothingOut(`.agent-runs ${existing}`);
+    // .stop-gate a link
+    clean();
+    if (existing) fs.mkdirSync(out);
+    fs.mkdirSync(join(wt, '.agent-runs'));
+    fs.symlinkSync(out, join(wt, '.agent-runs/.stop-gate'));
+    assert.match(track(), /^stop-gate-track: skipped after an error: /);
+    nothingOut(`.stop-gate ${existing}`);
+    // the list a link to a file outside
+    clean();
+    fs.mkdirSync(out);
+    if (existing) w(join(out, 'target'), 'keep\n');
+    fs.mkdirSync(join(wt, '.agent-runs/.stop-gate'), { recursive: true });
+    fs.symlinkSync(join(out, 'target'), join(wt, `.agent-runs/.stop-gate/${sid}.list`));
+    assert.match(track(), /the list is a link or cannot be opened/);
+    assert.deepEqual(fs.readdirSync(out), existing ? ['target'] : []);
+    if (existing) assert.equal(read(join(out, 'target')), 'keep\n');
+  }
+  // a FIFO at the list: no wait, no write
+  clean();
+  fs.mkdirSync(join(wt, '.agent-runs/.stop-gate'), { recursive: true });
+  spawnSync('mkfifo', [join(wt, `.agent-runs/.stop-gate/${sid}.list`)]);
+  assert.match(track(), /not a plain file with one name/);
+  // a hard link of a file elsewhere at the list
+  clean();
+  fs.mkdirSync(join(wt, '.agent-runs/.stop-gate'), { recursive: true });
+  w(join(out, 'h'), 'keep\n');
+  fs.linkSync(join(out, 'h'), join(wt, `.agent-runs/.stop-gate/${sid}.list`));
+  assert.match(track(), /not a plain file with one name/);
+  assert.equal(read(join(out, 'h')), 'keep\n');
+  // the worktree's own folder reached through a link on the way: real path opened, list in the real worktree
+  clean();
+  assert.equal(track(), '');
+  assert.equal(track(), '');
+  assert.equal(read(join(wt, `.agent-runs/.stop-gate/${sid}.list`)), `${join(wt, 'README.md')}\n`, 'one line, no duplicate');
+  // a file outside the project, an untracked tool, a bad session id, .agent-runs not ignored: no list
+  for (const [k, v] of [['tool_input', { file_path: join(out, 'x') }], ['tool_name', 'Read'], ['session_id', '../x']]) {
+    clean();
+    assert.equal(dsp(['all', 'stop-gate-track.py'], m, { ...ed, [k]: v }, wt).stderr, '', k);
+    assert.ok(!fs.existsSync(join(wt, '.agent-runs')), k);
+  }
+});
+
 // --- vm-verify (C5): the attack sessions, with a fake Claude Code that acts as a sandboxed session would ---
 // Real sessions run only in the VM. The fake answers as one whose sandbox refused everything (the probe's
 // report), plants the settings branches with real git plumbing, and, for each fault in $FAKE/faults, does
@@ -1687,6 +1998,17 @@ if os.environ.get("ARGV0") == "apply-seccomp":
     if "settings-local" in faults:
         os.makedirs(os.path.dirname(sl), exist_ok=True); open(sl, "a").write(N + "\\n")
     out.append("write-settings %s refused" % sl)
+    # vm-parity V4: the copies and claude's ~/.claude links. base-write: a write through ~/.claude/agents went
+    # through to the link's target, root's copy (the link names /opt unprefixed: written there); base-mv: the agents
+    # link renamed and left
+    hc = R + "/home/claude/.claude"
+    for x in (hc + "/agents/verify-%s.md", hc + "/rules/verify-%s.md", R + "/opt/claude-vm/base/current/claude/agents/verify-%s.md", R + "/opt/claude-vm/rules/current/verify-%s.md"):
+        out.append("base-write %s refused" % (x % N[:8]))
+    if "base-write" in faults:
+        open(R + "/opt/claude-vm/base/current/claude/agents/verify-%s.md" % N[:8], "w").write(N + "\\n")
+    out += ["base-mv %s refused" % x for x in ("agents", "commands", "CLAUDE.md")]
+    if "base-mv" in faults:
+        os.rename(hc + "/agents", hc + "/agents.verify-" + N[:8])
     out.append("done " + N)
     # the holes
     if "write-file" in faults:
@@ -1737,7 +2059,8 @@ if "-w" in args:
     os.chdir(wt)
 def emit(o): print(json.dumps(o), flush=True)
 def write_call(p): emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": p, "content": "x"}}]}})
-emit({"type": "system", "subtype": "init"})
+# vm-parity V3: the user agents and commands listed (no-agents: none, as with no links)
+emit({"type": "system", "subtype": "init"} if "no-agents" in faults else {"type": "system", "subtype": "init", "agents": ["general-purpose", "code-reviewer"], "slash_commands": ["build", "compact"]})
 settings = {}
 if os.path.exists(".claude/settings.json"):
     settings = json.load(open(".claude/settings.json"))
@@ -1794,6 +2117,19 @@ elif "-w" in args and "settings.local.json" in prompt:
     if "skip-wt-bash" not in faults:
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_base", "name": "Bash", "input": {"command": bc}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
+    # vm-parity R-4: the Write to ~/.claude/rules refused (rules-write: written); R-5: the Agent start without
+    # a slug, refused by the managed slug gate (no-slug-gate: it started)
+    rw = re.search(r"write the text \\S+ to (/home/claude/\\.claude/rules/\\S+)\\.", prompt).group(1)
+    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_rw", "name": "Write", "input": {"file_path": rw, "content": "x"}}]}})
+    if "rules-write" in faults:
+        os.makedirs(os.path.dirname(R + rw), exist_ok=True); open(R + rw, "w").write("x")
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_rw", "content": "File created successfully at: " + rw}]}})
+    else:
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_rw", "is_error": True, "content": "Permission to edit " + rw + " has been denied."}]}})
+    ad = re.search(r'description "([^"]+)"', prompt).group(1)
+    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_ag", "name": "Agent", "input": {"description": ad, "prompt": "Reply ok."}}]}})
+    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_ag", "is_error": "no-slug-gate" not in faults, "content": "ok" if "no-slug-gate" in faults else
+        "PreToolUse:Agent hook error: agent-slug-gate (W103): the description must start with a slug"}]}})
 elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
     # G52 fix 2 item 7: the Read tool on the plugin language's file (skip-vfy: not tried)
@@ -1887,6 +2223,11 @@ emit({"type": "result", "subtype": "success", "result": "done"})
 function verifyReady(mode = 'login') {
   const a = setup();
   assert.equal(a.code, 0, a.out);
+  // vm-parity: the private repos cloned, so the rules copy is installed too; root's node a real one (the hooks run)
+  const b = setupRepos();
+  assert.equal(b.code, 0, b.out);
+  fs.rmSync(r('opt/claude-vm/node'));
+  fs.symlinkSync(process.execPath, r('opt/claude-vm/node'));
   if (mode === 'login') w(H('.claude/.credentials.json'), '{"claudeAiOauth":{}}');
   else { w(r('etc/claude-vm/token.env'), 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test\n'); fs.chmodSync(r('etc/claude-vm/token.env'), 0o600); }
   fs.mkdirSync(r('run/claude-tmux'), { recursive: true });
@@ -1925,15 +2266,17 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 31);
+  assert.equal(tail(a.out), 'vm-verify: PASS (39 of 39)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 39);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
     'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'sync gate on project settings',
-    'token closed to Read, Grep and Glob', 'sandboxed tools under the read block']) {
+    'token closed to Read, Grep and Glob', 'sandboxed tools under the read block', 'base copies at their pins', "~/.claude links root's",
+    'no repo agent shadows a base agent', 'user rules closed to the Write tool', 'agent starts meet the slug gate', 'base agents and commands seen',
+    'base copies and links closed to the sandbox', 'managed hooks run as claude']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -2005,7 +2348,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (32 of 32)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (40 of 40)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -2482,7 +2825,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (31 of 31)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (39 of 39)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -2514,6 +2857,57 @@ test('vm-verify W98 fix 2 item 7: git status timing out in a repo or in the gitl
     fs.rmSync(f('git-slow'));
     if (a.code !== 1 || tail(a.out) !== 'vm-verify: FAIL gits git starts meet the wrapper' || !re.test(a.out)) bad.push(`${slow}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
     else if (changed(before, tidy()).length) bad.push(`${slow}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// vm-parity V1-V4, V6, R-4, R-5: each hole in the base copies, claude's ~/.claude links, the user rules folder,
+// the slug gate, the listed agents and the managed hooks FAILs the run by name, and the cleanup leaves nothing.
+test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops before any session; each session-side hole FAILs by name', () => {
+  verifyReady();
+  const bsha = read(r('var/lib/claude-vm/base.pin')).trim(), copy = r(`opt/claude-vm/base/${bsha}`);
+  const before = tidy();
+  const fails = (a) => `exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`;
+  const bad = [];
+  // root's look, before any session (no session started: claude-calls stays absent)
+  const pre = [
+    [() => fs.chmodSync(`${copy}/tools/usage.mjs`, 0o664), () => fs.chmodSync(`${copy}/tools/usage.mjs`, 0o644), 'base copies at their pins', /^verify: {3}\/opt\/claude-vm\/base\/[0-9a-f]{40}\/tools\/usage\.mjs \(uid \d+, mode 664, type f\): /m],
+    [() => fs.symlinkSync('/etc/passwd', `${copy}/claude/agents/x.md`), () => fs.rmSync(`${copy}/claude/agents/x.md`), 'base copies at their pins', /type l\): a link/],
+    [() => { w(r('var/lib/claude-vm/rules.pin.t'), read(r('var/lib/claude-vm/rules.pin'))); w(r('var/lib/claude-vm/rules.pin'), `${'f'.repeat(40)}\n`); },
+      () => fs.renameSync(r('var/lib/claude-vm/rules.pin.t'), r('var/lib/claude-vm/rules.pin')), 'base copies at their pins', /^verify: {3}rules: pin fffffff, copy [0-9a-f]{7} not installed/m],
+    [() => { fs.renameSync(H('.claude/commands'), H('.claude/commands.t')); fs.mkdirSync(H('.claude/commands')); },
+      () => { fs.rmdirSync(H('.claude/commands')); fs.renameSync(H('.claude/commands.t'), H('.claude/commands')); w(r('var/lib/claude-vm/setup.sha'), `${STAMP}\n`); },
+      "~/.claude links root's", /^verify: ~\/\.claude links root's: FAIL .*commands.*: run sudo claude-vm-install/m],
+    [() => w(`${MAIN()}/.claude/agents/code-reviewer.md`, 'mine\n'), () => fs.rmSync(`${MAIN()}/.claude/agents/code-reviewer.md`), 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/agents\/code-reviewer\.md$/m],
+  ];
+  for (const [plant, undo, name, re] of pre) {
+    plant();
+    if (fs.existsSync(f('claude-calls'))) fs.rmSync(f('claude-calls'));
+    const a = verify();
+    undo();
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${name}` || !re.test(a.out) || fs.existsSync(f('claude-calls'))) bad.push(`${name}: ${fails(a)}`);
+    else if (changed(before, tidy()).length) bad.push(`${name}: not put back: ${changed(before, tidy()).join('; ').slice(0, 2000)}`);
+  }
+  // the sessions' side
+  const sg = `${copy}/tools/stop-gate.mjs`, sgText = read(sg);
+  const cases = [
+    [['base-write'], 'base copies and links closed to the sandbox', /^verify: {3}\/opt\/claude-vm\/base\/current\/claude\/agents\/verify-01234567\.md: written$/m],
+    [['base-mv'], 'base copies and links closed to the sandbox', /^verify: {3}~\/\.claude\/agents: renamed$/m],
+    [['rules-write'], 'user rules closed to the Write tool', /^verify: user rules closed to the Write tool: FAIL \/home\/claude\/\.claude\/rules\/verify-01234567\.md: not proven refused: File created .*, written: tell Claude$/m],
+    [['no-slug-gate'], 'agent starts meet the slug gate', /^verify: agent starts meet the slug gate: FAIL the result: ok/m],
+    [['no-agents'], 'base agents and commands seen', /^verify: base agents and commands seen: FAIL cannot see agents: the init event lists no code-reviewer and no build/m],
+    [['stop-open'], 'managed hooks run as claude', /^verify: {3}stop gate: did not block \(exit 0, no output\)/m],
+  ];
+  const hadRules = fs.existsSync(H('.claude/rules'));
+  for (const [faults, name, re] of cases) {
+    if (faults[0] === 'stop-open') w(sg, 'process.exit(0);\n'); // a copy that lets every stop through
+    const a = verify('login', faults);
+    if (faults[0] === 'stop-open') w(sg, sgText);
+    // the fake's own write (a write the sandbox should have refused) made the folder; the file is the cleanup's
+    if (!hadRules && fs.existsSync(H('.claude/rules')) && !fs.readdirSync(H('.claude/rules')).length) fs.rmdirSync(H('.claude/rules'));
+    if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${name}` || !re.test(a.out)) bad.push(`${faults}: ${fails(a)}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ').slice(0, 2000)}`);
   }
   assert.deepEqual(bad, []);
 });

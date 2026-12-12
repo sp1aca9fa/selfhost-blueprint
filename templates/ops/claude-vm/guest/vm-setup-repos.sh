@@ -102,6 +102,8 @@ for i in "${!REPO[@]}"; do
   s="$(gitc "$CODE/${REPO[$i]}" -C "$CODE/${REPO[$i]}" submodule status)" || fail "git submodule status failed in ${REPO[$i]}"
   ! grep -q '^-' <<<"$s" || fail "${REPO[$i]} has a submodule not checked out: $(grep '^-' <<<"$s" | head -1)"
 done
+# vm-parity: the first pin of the base and rules copies once their repos are cloned (guest-setup.sh says how).
+for k in base rules; do base_do "$k" first || echo "$NAME: WARN: the $k copy was not installed (above)"; done
 write_settings
 record_gitdirs
 write_binds

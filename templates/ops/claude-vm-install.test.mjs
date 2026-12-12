@@ -196,6 +196,7 @@ case "$c" in
   *"sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || echo b1 >"$FAKE/boot-id"; [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot" ;;
   *"systemctl is-active --quiet claude-guard-stream.service") true ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....status: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
+  *"vm-sync-ops.sh base status") cat "$FAKE/base-out" 2>/dev/null || printf 'base: 1111111 installed (the pin)\\nrules: 2222222 installed (the pin)\\nlinks: ok\\nvm-sync-ops: OK: base status\\n'; exit "$(cat "$FAKE/base-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
   nft: `echo "nft $*" >>"$FAKE/log"
@@ -1463,7 +1464,8 @@ test('claude-vm verify-serve: the real box-sync-serve takes pc/verify-<hex>, ref
   exe(join(BIN, 'id'), 'case "${1:-}" in -un) echo owner ;; *) echo 1000 ;; esac');
   const SY = r('home/owner/.local/share/claude-vm/sync'), P = join(SY, 'pub/selfhost-blueprint.git'), I = join(SY, 'in/selfhost-blueprint.git');
   const N = '0123abcd', B = `verify-${N}`;
-  const gg = (...a) => { const p = spawnSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@example.com', '-c', 'core.hooksPath=/dev/null', ...a], { encoding: 'utf8' }); assert.equal(p.status, 0, p.stderr); return p.stdout.trim(); };
+  // the test's own git on its bare fixtures: the owner's ~/.gitconfig may set safe.bareRepository=explicit (W126)
+  const gg = (...a) => { const p = spawnSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@example.com', '-c', 'core.hooksPath=/dev/null', '-c', 'safe.bareRepository=all', ...a], { encoding: 'utf8' }); assert.equal(p.status, 0, p.stderr); return p.stdout.trim(); };
   const s = join(T, 'seed');
   gg('init', '-q', '-b', 'main', s);
   gg('-C', s, 'commit', '-q', '--allow-empty', '-m', 'one');
@@ -1491,7 +1493,7 @@ test('claude-vm verify-serve: the real box-sync-serve takes pc/verify-<hex>, ref
   assert.match(g1.out, new RegExp(`left in the box's mirrors: refs/heads/pc/${B} refs/heads/vm/${B}-ok refs/held/${B}-trust`));
   const cl = vs('clean');
   assert.equal(cl.out, `claude-vm: OK: pc/${B} removed\n`);
-  assert.equal(spawnSync('git', ['-C', P, 'rev-parse', '-q', '--verify', `refs/heads/pc/${B}`]).status, 1);
+  assert.equal(spawnSync('git', ['-c', 'safe.bareRepository=all', '-C', P, 'rev-parse', '-q', '--verify', `refs/heads/pc/${B}`]).status, 1);
   assert.equal(vs('clean').code, 0);
   gg('-C', P, 'update-ref', '-d', `refs/heads/vm/${B}-ok`);
   gg('-C', I, 'update-ref', '-d', `refs/held/${B}-trust`);
@@ -1569,6 +1571,47 @@ test('claude-vm status: each unit with its NRestarts; an unknown count or a unit
   a = cli(['status']);
   assert.equal(a.code, 1);
   assert.match(a.out, /^claude-rc@saku: activating, restarts 9$/m);
+});
+
+test('claude-vm status: the base, rules and links lines from the VM; a red line, no lines or no OK verdict fails (vm-parity R-3, R-7)', () => {
+  installed();
+  w(f('ssh-out'), '{ "loggedIn": true }\nActiveState=active\nNRestarts=0\n');
+  let a = cli(['status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^base: 1111111 installed \(the pin\)\nrules: 2222222 installed \(the pin\)\nlinks: ok$/m);
+  assert.ok(sshLog().some((l) => l.endsWith(' sudo /usr/local/lib/claude-vm/vm-sync-ops.sh base status')));
+  w(f('base-out'), 'base: 1111111 installed (the pin)\nrules: not pinned (claude-vm base-advance pins it)\nlinks: ~/.claude/agents is not root\'s link to /opt/claude-vm/base/current/claude/agents\nvm-sync-ops: FAIL: base status: not all as it should be (above)\n');
+  w(f('base-rc'), '1');
+  a = cli(['status']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^links: ~\/.claude\/agents is not root's link/m);
+  assert.doesNotMatch(a.out, /vm-sync-ops: FAIL/);
+  // exit 0 but no OK verdict, or no lines at all: unknown is a fail
+  w(f('base-rc'), '0');
+  w(f('base-out'), 'base: 1111111 installed (the pin)\n');
+  assert.equal(cli(['status']).code, 1);
+  w(f('base-out'), 'vm-sync-ops: OK: base status\n');
+  a = cli(['status']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^base: unknown \(vm-sync-ops: OK: base status\)$/m);
+});
+
+test('claude-vm base-advance: root only, two 40-hex shas or none, the VM\'s answer shown cleaned with its exit', () => {
+  installed();
+  const root = { env: { FAKE_USER: 'root' } };
+  assert.match(cli(['base-advance']).out, /run with sudo/);
+  w(f('ssh-out'), 'base 1111111111111111111111111111111111111111 installed\nrules: FAIL: x\x1b[2J\nvm-sync-ops: FAIL: base pin: a copy was not installed (above)\n');
+  w(f('ssh-rc'), '1');
+  let a = cli(['base-advance'], root);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^rules: FAIL: x\?\[2J$/m);
+  assert.match(sshLog().at(-1), / -o BatchMode=yes vmadmin@192\.168\.123\.10 sudo \/usr\/local\/lib\/claude-vm\/vm-sync-ops\.sh base pin$/);
+  const b = 'a'.repeat(40), p = 'b'.repeat(40);
+  w(f('ssh-rc'), '0');
+  a = cli(['base-advance', b, p], root);
+  assert.equal(a.code, 0, a.out);
+  assert.match(sshLog().at(-1), new RegExp(` sudo /usr/local/lib/claude-vm/vm-sync-ops\\.sh base pin ${b} ${p}$`));
+  for (const bad of [[b], [b, 'x'], ['A'.repeat(40), p], [b, p, p], ['--', b]]) assert.equal(cli(['base-advance', ...bad], root).code, 2, bad.join(' '));
 });
 
 test('install refuses, changing nothing, when the Wi-Fi watchdog could not work: no Wi-Fi, two managers, no router, bad thresholds', () => {

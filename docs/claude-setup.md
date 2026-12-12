@@ -12,7 +12,10 @@
 - **Global preferences** (every project) are in `~/.claude/CLAUDE.md`: few tokens, no em dashes,
   no emoji, restating each item before commenting on it, and reports that hold no actions: what
   the owner must do or decide goes only in the actions file, and the report says whether there is
-  anything new there.
+  anything new there. Claude's VM reads them from `private/claude-global/global-rules.md`, an exact
+  copy kept by hand: after editing `~/.claude/CLAUDE.md`, copy it over, commit `private/` and push
+  (CHECKS fails on any byte of drift, `templates/ops/claude-vm-rules.test.mjs`); the VM takes the
+  pushed copy at `sudo claude-vm base-advance` ([claude-vm.md](claude-vm.md) section 5).
 - **Permissions** (`.claude/settings.json`, committed; template in `templates/.claude/`; the
   sandbox: [sandbox.md](sandbox.md)) deny `git push`, the `gh` groups the template lists, and
   `gh run cancel`, `delete` and `rerun` (the loop uses only `gh run list` and `view`), reading
@@ -166,6 +169,9 @@ First-use check (done 2026-12-11, W117): a subagent's Write appeared in the pare
 `.agent-runs/.stop-gate/<session_id>.list` (the hook input carries the parent's session_id), so
 subagent edits count toward the parent's gate. Repeat the check after a Claude Code update that
 changes hook inputs.
+Claude's VM runs the same gate, tracker and slug gate as managed hooks from root's pinned copy of
+this repo's `tools/`, with its own tracker (`templates/ops/claude-vm/guest/hooks/all/`); its Stop
+entry keeps `|| true` ([claude-vm.md](claude-vm.md) section 5).
 
 ### Nested git check
 

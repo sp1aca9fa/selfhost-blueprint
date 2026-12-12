@@ -14,8 +14,14 @@
 # resolve is refused: what git finds a moment later is not known.
 # -p: bash reads no BASH_ENV and takes no functions from the environment. ROOT is "" in the VM (tests
 # install a copy with their own root); it is never read from the environment.
+# Strict (CLAUDE_VM_HOOK_GIT=strict, set by the hook dispatcher for the base and all hooks, vm-parity F-1):
+# those hooks run outside the sandbox on paths a session wrote (the stop gate's `git -C <top>/private`), so
+# git runs only in a recorded git folder or a worktree of one, wherever the start is (no passthrough outside
+# /home/claude/code, none when no work tree is found), never through a link on the start path, never with
+# --git-dir, --work-tree or --bare. A session setting it on its own only refuses more of its own git.
 ROOT=""
 REAL="$ROOT/usr/bin/git.distrib" LIST="$ROOT/var/lib/claude-vm/gitdirs" CODE="$ROOT/home/claude/code"
+STRICT="" && [ "${CLAUDE_VM_HOOK_GIT-}" != strict ] || STRICT=1
 no() { echo "git (claude-vm): refused: $*" >&2; exit 128; }
 under() { case "$1/" in "$CODE"/*) return 0 ;; esac; return 1; }
 
@@ -23,6 +29,7 @@ under() { case "$1/" in "$CODE"/*) return 0 ;; esac; return 1; }
 chk=() d="$PWD" i=1 sub=""
 while [ "$i" -le $# ]; do
   a="${!i}" j=$((i + 1))
+  case "$STRICT$a" in 1--git-dir* | 1--work-tree* | 1--bare) no "$a in a hook's git (strict)" ;; esac
   case "$a" in
     -C)
       v="${!j-}"
@@ -47,14 +54,19 @@ EXEC="$ROOT/opt/claude-vm/git-exec"
 export GIT_EXEC_PATH="$EXEC"
 
 sd="$(cd -- "$d" 2>/dev/null && pwd -P)" || sd=""
+if [ -n "$STRICT" ]; then
+  # the start as written, with . and .. taken by name (cd -L), must be the folder reached: no link on the way
+  sl="$(cd -L -- "$d" 2>/dev/null && pwd -L)" || sl=""
+  [ -n "$sd" ] && [ "$sl" = "$sd" ] || no "the start folder $d is missing or reached through a link: ${sub:-git} not run (strict)"
+fi
 out="$("$REAL" "${chk[@]}" rev-parse --absolute-git-dir --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null)" || out=""
 gd="" cm="" top=""
 { read -r gd; read -r cm; read -r top; } <<<"$out"
 if [ -z "$top" ]; then
-  if under "$sd" || under "$gd"; then no "no git work tree found from $d (a moved or rewritten .git?): ${sub:-git} not run"; fi
+  if [ -n "$STRICT" ] || under "$sd" || under "$gd"; then no "no git work tree found from $d (a moved or rewritten .git?): ${sub:-git} not run"; fi
   exec "$REAL" "$@"
 fi
-under "$sd" || under "$gd" || under "$cm" || under "$top" || exec "$REAL" "$@"
+[ -n "$STRICT" ] || under "$sd" || under "$gd" || under "$cm" || under "$top" || exec "$REAL" "$@"
 
 [ -f "$LIST" ] && [ ! -L "$LIST" ] || no "$LIST is missing: run claude-vm setup-repos"
 ok=""

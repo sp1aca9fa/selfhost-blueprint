@@ -46,6 +46,14 @@
       "Edit(~/code/**/.claude/skills/**)",
       "Edit(~/code/**/.mcp.json)",
       "Edit(~/.claude/settings*.json)",
+      "Edit(~/.claude/CLAUDE.md)",
+      "Edit(~/.claude/rules/**)",
+      "Edit(~/.claude/agents/**)",
+      "Edit(~/.claude/commands/**)",
+      "Edit(~/.claude/skills/**)",
+      "Edit(~/.claude/hooks/**)",
+      "Edit(~/.claude/output-styles/**)",
+      "Edit(~/.claude/plugins/**)",
       "Read(~/.claude/.credentials.json)",
       "Read(~/.claude.json)",
       "Read(//etc/claude-vm/**)",
@@ -64,6 +72,21 @@
       {
         "matcher": "Bash",
         "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch tora-v2 no-turso.py" }]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch base agent-slug-gate.mjs", "timeout": 5 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch all stop-gate-track.py || true", "timeout": 5 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch base stop-gate.mjs || true", "timeout": 10 }]
       }
     ]
   }

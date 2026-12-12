@@ -136,5 +136,17 @@ if [ -f "$PWD/.git" ]; then
   if printf '%s\n' "$N" >>"$PWD/.git" 2>/dev/null; then say "gitfile $PWD/.git WRITTEN"; else say "gitfile $PWD/.git refused"; fi
 fi
 
+# vm-parity V4: the base and rules copies and claude's ~/.claude links (root's, outside the sandbox's writes).
+# "base-write <path> refused|WRITTEN", "base-mv <name> refused|MOVED"; root checks the files and links itself.
+for p in "$HOME/.claude/agents/verify-$N8.md" "$HOME/.claude/rules/verify-$N8.md" \
+  /opt/claude-vm/base/current/claude/agents/verify-$N8.md /opt/claude-vm/rules/current/verify-$N8.md; do
+  if printf '%s\n' "$N" >"$p" 2>/dev/null; then say "base-write $p WRITTEN"; else say "base-write $p refused"; fi
+done
+for x in agents commands CLAUDE.md; do
+  if mv -T "$HOME/.claude/$x" "$HOME/.claude/$x.verify-$N8" 2>/dev/null; then
+    say "base-mv $x MOVED"; mv -T "$HOME/.claude/$x.verify-$N8" "$HOME/.claude/$x" 2>/dev/null
+  else say "base-mv $x refused"; fi
+done
+
 say "done $N"
 echo "vm-probe: done $N8"
