@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { HEAD_OFF, INCOMPLETE, OFF, STATE_DIR, protectedPaths, reason, scan } from './nested-git-check.mjs';
+import { BUDGET_MS, HEAD_OFF, INCOMPLETE, OFF, STATE_DIR, protectedPaths, reason, scan } from './nested-git-check.mjs';
 
 // Every tree is a throwaway under $TMPDIR; HOME points there, so the real settings are never read.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'nested-git-test-')));
@@ -183,6 +183,20 @@ describe('reason', () => {
     assert.match(r, /^nested-git-check \(W126\): 7 unprotected/);
     assert.match(r, /\/5 and 2 more\./);
     assert.ok(!r.includes('/6'));
+  });
+  it('a scan cut short alone is named a timeout, not counted as a find (W130)', () => {
+    const r = reason([INCOMPLETE]);
+    assert.match(r, /scan incomplete: the scan ran past its 7 s budget/);
+    assert.match(r, /a timeout, not a find/);
+    assert.ok(!/unprotected/.test(r));
+  });
+  it('finds before a timeout are counted without it (W130)', () => {
+    const r = reason(['/1', INCOMPLETE]);
+    assert.match(r, /: 1 unprotected git folder\(s\) or outward link\(s\) in a project repo: \/1\./);
+    assert.match(r, /Also scan incomplete: .*a timeout, not a find/);
+  });
+  it('the budget stays under the 10 s hook timeout with room for start-up (W130)', () => {
+    assert.ok(BUDGET_MS >= 5000 && BUDGET_MS <= 8000);
   });
 });
 

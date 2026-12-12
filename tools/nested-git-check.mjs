@@ -38,7 +38,9 @@
 // - Only regular files of at most MAX_GIT_FILE bytes are read, so a FIFO or a huge file cannot
 //   stall the scan.
 // - Hook mode: a scan that runs past BUDGET_MS refuses with "scan incomplete" (a session filling a
-//   repo with folders must not switch the check off). Any other error, bad input or unreadable
+//   repo with folders must not switch the check off). BUDGET_MS stays under the hook's 10 s
+//   timeout with room for node's start (W130: a warm scan of about 370k entries took 1.4 s; the
+//   old 3 s refused once at a cold stop). The refusal says it is a timeout, not a find. Any other error, bad input or unreadable
 //   settings: allow (a broken check must never trap a session).
 // - Loops: Claude Code sets stop_hook_active after any Stop hook refused (the Stop gate's too), so
 //   the flag alone says nothing. The paths this hook refused for a session are kept in
@@ -53,7 +55,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BUDGET_MS = 3000;
+export const BUDGET_MS = 7000;
 export const OFF = '.git-off-w126';
 export const HEAD_OFF = 'HEAD-off-w126';
 export const MAX_GIT_FILE = 4096;
@@ -164,7 +166,7 @@ export function scan(prot, deadline = Infinity) {
         if (err.code !== 'ENOENT') flagged.push(`unreadable: ${dir}`);
         continue;
       }
-      if (dir !== root && !repoSet.has(dir) && isBare(dir)) { flagged.push(dir); continue; }
+      if (dir !== root && !repoSet.has(dir) && entries.some((e) => e.name === 'HEAD') && isBare(dir)) { flagged.push(dir); continue; }
       let i = 0;
       for (const e of entries) {
         if (++i % 1000 === 0 && Date.now() > deadline) return [...flagged.sort(), INCOMPLETE];
@@ -188,12 +190,18 @@ export function scan(prot, deadline = Infinity) {
 }
 
 export function reason(flagged) {
-  const shown = flagged.slice(0, EXAMPLES).join(', ');
-  const more = flagged.length > EXAMPLES ? ` and ${flagged.length - EXAMPLES} more` : '';
-  return `nested-git-check (W126): ${flagged.length} unprotected git folder(s) or outward link(s) in a project repo: ${shown}${more}. `
+  const found = flagged.filter((p) => p !== INCOMPLETE);
+  const cut = found.length < flagged.length;
+  const timeout = `the scan ran past its ${BUDGET_MS / 1000} s budget and stopped (a timeout, not a find: check with `
+    + 'node <blueprint-base>/tools/nested-git-check.mjs --list, which has no time limit)';
+  if (!found.length) return `nested-git-check (W126): ${INCOMPLETE}: ${timeout}.`;
+  const shown = found.slice(0, EXAMPLES).join(', ');
+  const more = found.length > EXAMPLES ? ` and ${found.length - EXAMPLES} more` : '';
+  return `nested-git-check (W126): ${found.length} unprotected git folder(s) or outward link(s) in a project repo: ${shown}${more}. `
     + 'A git run there outside the sandbox would obey a config a session could write. If this session made it, '
     + 'delete it (scratch repos belong in $TMPDIR); otherwise do not run git there and file it for the owner '
-    + '(node <blueprint-base>/tools/nested-git-check.mjs --disable makes them inert).';
+    + '(node <blueprint-base>/tools/nested-git-check.mjs --disable makes them inert).'
+    + (cut ? ` Also ${INCOMPLETE}: ${timeout}.` : '');
 }
 
 // --disable: one entry made inert; returns the line to print.

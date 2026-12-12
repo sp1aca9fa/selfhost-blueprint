@@ -184,8 +184,10 @@ layers (C58 a, W126):
   link to a folder outside the repos; a folder it cannot list. Claude Code marks a stop that follows
   any Stop hook's refusal (`stop_hook_active`), so the check keeps the paths it refused per session
   (`~/.local/state/nested-git-check/`, outside every sandbox root) and refuses again only for a new
-  one. The session deletes what it made; anything else is filed for the owner. A scan past 3 s
-  refuses with "scan incomplete"; any other error lets the stop through. `--list` prints what it
+  one. The session deletes what it made; anything else is filed for the owner. A scan past 7 s
+  refuses with "scan incomplete", worded as a timeout, not a find (W130: a warm scan of the six
+  repos, about 370k entries, takes about 1 s; node_modules is scanned too, since a session can write
+  there and package scripts run git there); any other error lets the stop through. `--list` prints what it
   flags; `--disable` makes each inert, reversibly (`.git` renamed `.git-off-w126`, a git folder's
   `HEAD` renamed `HEAD-off-w126`).
 - The owner's git: `git config --global safe.bareRepository explicit`, so git never takes a bare
