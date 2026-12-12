@@ -180,28 +180,35 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   the clone and asks GitHub for its main (`git ls-remote`): a pin is never taken from an
   `origin/main` a session could have moved, and one that differs from GitHub's after the fetch
   fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes` or under them,
-  and after it requires `main` and `origin/main` still as loose files.
+  and at `logs`, `logs/refs/remotes` or under them (the reflogs a fetch appends to). It never writes
+  `FETCH_HEAD`, and afterwards it requires `main` and `origin/main` still as loose files.
 - **Links.** `~/.claude/agents`, `~/.claude/commands` and `~/.claude/CLAUDE.md` are root's links to
   `current`. A file already at one of those names is renamed to `<name>.pre-vm-parity` and kept.
   `~/.claude` is closed to the sandbox's writes. The managed settings also deny the Edit tools there
   (CLAUDE.md, `rules`, `agents`, `commands`, `skills`, `hooks`, `output-styles`, `plugins`), so a
   session cannot add its own rules or agents. Auto-memory stays off.
 - **Pins.** Setup pins GitHub's main at the first install. After that a pin moves only
-  by `sudo claude-vm base-advance` (both kinds to origin/main, once the sync has brought it; the copy
-  is made again). A rules or agent change pushed from the PC therefore waits for that command.
+  by `sudo claude-vm base-advance` (both kinds to GitHub's main; it fetches and checks origin/main
+  against GitHub first, so no sync is needed; the copy is made again). A rules or agent change pushed from the PC therefore waits for that command.
   `claude-vm status` shows each kind's pin, `pin behind origin/main by <n>`, the links, and how many
   times the stop gate allowed a stop after an error in 24 h (`hooks:`; each such line goes to the
-  VM's journal under `claude-vm-hook`, and the hourly check alerts on one). A pin behind for over
-  24 h while a file the copy takes changed shows `STALE` and turns the status red, so the hourly
-  check alerts; a change only elsewhere in the repo never does. The hourly check also alerts when a
-  link is wrong. A project agent with the same frontmatter `name:` as a base agent, or a project
-  command at a base command's path, would win over it, so verify fails on one in any main checkout.
+  VM's journal under `claude-vm-hook`, and the hourly check alerts when that count rose since its
+  last run). A pin behind for over 24 h while a file the copy takes changed shows a `STALE` line.
+  That line is information, so the status stays green, but the hourly check alerts on it on its own:
+  once for each kind and pin, then once a day while it lasts (state in `claude-vm-base-stale`). A
+  change only elsewhere in the repo never counts. The comparison rehashes every object, as the copy
+  does, so a forged object in the clone counts as a change. The hourly check also alerts when a link
+  is wrong. A base agent or command can be overridden by a project agent with the same frontmatter
+  `name:`, a project command with the same file name in any subfolder, or a project skill
+  (`.claude/skills/<name>/SKILL.md`, named by its `name:` or its folder) with a base command's or
+  agent's name. Verify fails on any of these in any main checkout.
 - **Hooks.** The managed settings run three hooks through `/etc/claude-code/hooks/dispatch`; the
   slug gate in every session, wherever it started, the other two only under `/home/claude/code`:
   - the slug gate before Agent and Task (5 s);
   - the VM's tracker after Edit, Write, MultiEdit and NotebookEdit (5 s, `|| true`);
   - the stop gate at Stop (its own 1.8 s budget inside a 10 s hook timeout, `|| true`, unlike the
-    PC; verify times it on a cold cache and fails over 1.5 s). A missing copy makes dispatch exit 2,
+    PC; verify times it on a cold cache, subtracts node's own cold start, and fails when the rest
+    is over 1.5 s; it also requires the hook's stderr in the journal). A missing copy makes dispatch exit 2,
     which blocks; on Stop that would trap every session, so the stop gate is off until the copy is
     back, and `claude-vm status` names it.
 - **How the hooks run.** `dispatch base <script>` runs root's copy of `tools/<script>`; `dispatch all
@@ -212,7 +219,8 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
     their worktrees, and refuses `--git-dir`, `--work-tree`, `--bare` and links on the way;
   - with their stderr passed on to Claude Code and copied (first 20 lines) to the journal.
   The VM's tracker writes only a plain file with one name, under a git-ignored `.agent-runs/`, and
-  refuses links, FIFOs and hard links.
+  refuses links, FIFOs and hard links. When the git wrapper refuses its folder, it records nothing
+  and says so in one stderr line (the journal).
 - **Not covered.** The PC's nested git check does not run in the VM.
   `blockWritesOutsideWorkingDirectories` is not set, since it would stop `isolation: worktree`
   subagents.
@@ -333,7 +341,8 @@ install):
   no link inside; claude's three links; no repo agent or command shadowing a base one; the session
   listing a base agent and `/build`. Refused: a Write to `~/.claude/rules`, an agent start without a slug, and Bash
   writes into the copies or renames of the links. Root runs the managed hooks as claude: the stop
-  gate blocks a new file with no hand-off, on a cold cache within 1.5 s and with no error;
+  gate blocks a new file with no hand-off, on a cold cache within 1.5 s past node's own cold start
+  and with no error, and the slug gate's refusal reaches the journal;
 - `box-push` whole against a test remote in the owner's home (one commit pushed; a rewrite, a workflow
   file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
 - the branch sync (a test branch each way, the box's refusals; with a PC key in, it fails while

@@ -206,10 +206,33 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
   if [ -e "$VMENABLED" ] && [ "$ST" = running ]; then
     o="$(timeout 300 claude-vm status 2>&1)" && rc=0 || rc=$?
     [ "$rc" = 0 ] || alert_once vm-status "claude-vm status (exit $rc): $(grep -v '^vm: running$' <<<"$o" | head -c 600 | paste -sd ';' | sed 's/;/; /g')"
-    # vm-parity fix round 1 item 5: stops the VM's stop gate allowed after an error (information in the status,
-    # its own key here: a red status that day does not hide it, nor it a red status)
-    hk="$(grep -E '^hooks: stop gate errors in 24 h: [1-9]' <<<"$o" | head -1)" || hk=""
-    [ -z "$hk" ] || alert_once vm-hook-errors "claude-vm: ${hk#hooks: }: a session may have ended without its hand-off check (tell Claude)"
+    # vm-parity fix round 2 item 5 (code review 2 finding 1): stops the VM's stop gate allowed after an error.
+    # Alerted only when the 24 h count rose since the last hourly run ($HKE: that count), so the same errors do
+    # not alert every hour nor hold the ping for a day; a run without a rise pings. Unknown (no count): nothing
+    # alerted, the last count kept. A count that fell (errors aged out of the 24 h) is kept as the new base.
+    HKE="$STATE/claude-vm-hook-errors.last"
+    if [[ "$(grep -m1 -E '^hooks: stop gate errors in 24 h: [0-9]+' <<<"$o")" =~ ^hooks:\ stop\ gate\ errors\ in\ 24\ h:\ ([0-9]{1,9})($|[^0-9]) ]]; then
+      hn="${BASH_REMATCH[1]}"
+      hp="$(val "$HKE")" || hp=0
+      [ "$hn" -le "$hp" ] || alert "claude-vm: stop gate errors in 24 h: $hn (was $hp at the last hourly check; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+      put "$HKE" "$hn"
+    fi
+    # vm-parity fix round 2 item 6 (code review 2 finding 2, adversarial 2 finding 4): a STALE pin is information
+    # in the status (it never makes the status red), alerted here under its own state ($BST: "<kind> <pin7>
+    # <epoch>" a line): once per kind and pin, again after 24 h while it stays; other runs alert nothing for it,
+    # so they ping. A kind no longer STALE leaves the file.
+    BST="$STATE/claude-vm-base-stale" bs=""
+    while IFS= read -r l; do
+      [[ "$l" =~ ^(base|rules):\ STALE:\ pin\ ([0-9a-f]{7})\  ]] || continue
+      k="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+      t="$(awk -v k="$k" '$1 " " $2 == k && $3 ~ /^[0-9]+$/ && length($3) <= 12 { print $3 }' "$BST" 2>/dev/null | head -1)" || t=""
+      if [ -z "$t" ] || [ $((NOW - t)) -ge 86400 ] || [ "$t" -gt "$NOW" ]; then
+        alert "claude-vm: ${l:0:300}"
+        t="$NOW"
+      fi
+      bs+="$k $t"$'\n'
+    done < <(grep -E '^(base|rules): STALE: ' <<<"$o")
+    if [ -n "$bs" ]; then put "$BST" "${bs%$'\n'}"; else rm -f "$BST"; fi
     # NRestarts: against the last sample when it is 30 to 120 min old; a lower count (a VM reboot) is a new base.
     cur="$(sed -nE 's/^(claude-(rc|tmux)@[A-Za-z0-9._-]+): .*, restarts ([0-9]+)$/\1 \3/p' <<<"$o")"
     pt="$(head -1 "$NRS" 2>/dev/null)" || pt=""

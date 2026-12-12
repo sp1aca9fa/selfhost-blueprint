@@ -825,21 +825,98 @@ test('claude-vm-check hourly: a ~/.claude link replaced in the VM reaches the st
   assert.match(sent(), /claude-vm status \(exit 1\): .*links: ~\/\.claude\/agents is not root's link to \/opt\/claude-vm\/base\/current\/claude\/agents/);
 });
 
-test('claude-vm-check hourly (vm-parity fix round 1 items 4, 5): a STALE pin reaches the status alert; stop gate errors alert under their own key, on a green status too', () => {
+test('claude-vm-check hourly (vm-parity fix round 2 item 5): stop gate errors alert when the 24 h count rose since the last run; the same count pings', () => {
   w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
-  const ok = 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nrules: 2222222 installed (the pin)\nlinks: ok\n';
-  w(f('status'), `${ok}base: 1111111 installed (the pin)\nbase: STALE: pin 1111111 behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)\nhooks: stop gate errors in 24 h: 0\n`);
-  w(f('status-rc'), '1');
-  check();
-  assert.match(sent(), /claude-vm status \(exit 1\): .*base: STALE: pin 1111111 behind origin\/main for over 24 h/);
-  assert.doesNotMatch(sent(), /stop gate errors in 24 h: 0: a session/);
-  fs.rmSync(f('log'));
-  w(f('status'), `${ok}hooks: stop gate errors in 24 h: 3 (each allowed a stop; journalctl -t claude-vm-hook in the VM)\n`);
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  const pings = () => log().filter((l) => /^curl .* https:\/\/hc\.example\/ping\/vm$/.test(l)).length;
+  const ok = 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nbase: 1111111 installed (the pin)\nrules: 2222222 installed (the pin)\nlinks: ok\n';
+  const hooks = (n) => w(f('status'), `${ok}hooks: stop gate errors in 24 h: ${n}${n ? ' (each allowed a stop; journalctl -t claude-vm-hook in the VM)' : ''}\n`);
+  const HKE = r(`${ST}/claude-vm-hook-errors.last`);
   w(f('status-rc'), '0');
+  hooks(0);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(pings(), 1);
+  assert.equal(read(HKE), '0\n');
+  // a rise: alerted, no ping
+  hooks(3);
   tick(3600);
   check();
-  assert.ok(log().includes('claude-vm status'));
-  assert.match(sent(), /claude-vm: stop gate errors in 24 h: 3 \(each allowed a stop; journalctl -t claude-vm-hook in the VM\): a session may have ended without its hand-off check \(tell Claude\)/);
+  assert.match(sent(), /claude-vm: stop gate errors in 24 h: 3 \(was 0 at the last hourly check; each allowed a stop\): a session may have ended without its hand-off check \(journalctl -t claude-vm-hook in the VM; tell Claude\)/);
+  assert.equal(pings(), 1);
+  // the next run, the same count: no alert, and it pings (round 1 held the ping all day)
+  fs.rmSync(f('sent'));
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(pings(), 2);
+  // another rise the same day: alerted again
+  hooks(4);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate errors in 24 h: 4 \(was 3 at the last hourly check/);
+  // fewer (aged out): no alert, the new base; unknown: nothing alerted, the base kept
+  fs.rmSync(f('sent'));
+  hooks(1);
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(read(HKE), '1\n');
+  w(f('status'), `${ok}hooks: unknown (the journal could not be read)\n`);
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(read(HKE), '1\n');
+});
+
+test('claude-vm-check hourly (vm-parity fix round 2 item 6): a STALE pin, with the status green, alerts once per kind and pin under its own state, again after 24 h; the runs between ping', () => {
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  conf('VM_HC_URL', 'https://hc.example/ping/vm');
+  const pings = () => log().filter((l) => /^curl .* https:\/\/hc\.example\/ping\/vm$/.test(l)).length;
+  const ok = 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nrules: 2222222 installed (the pin)\nlinks: ok\nhooks: stop gate errors in 24 h: 0\n';
+  const stale = (k, p) => `${k}: STALE: pin ${p} behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)\n`;
+  const BST = r(`${ST}/claude-vm-base-stale`);
+  w(f('status-rc'), '0');
+  // (a) the first STALE run: its own alert (never the vm-status one: the status exits 0)
+  w(f('status'), `${ok}base: 1111111 installed (the pin)\n${stale('base', '1111111')}`);
+  check();
+  assert.match(sent(), /^claude-vm-check: claude-vm: base: STALE: pin 1111111 behind origin\/main for over 24 h with changes in its copied files \(run sudo claude-vm base-advance on the box\)$/m);
+  assert.doesNotMatch(sent(), /claude-vm status \(exit/);
+  assert.equal(pings(), 0);
+  assert.match(read(BST), /^base 1111111 \d+\n$/);
+  // (b) the next hour, the same pin: no alert, the run pings
+  fs.rmSync(f('sent'));
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(pings(), 1);
+  // (c) 24 h after the alert: a reminder
+  tick(23 * 3600);
+  check();
+  assert.match(sent(), /claude-vm: base: STALE: pin 1111111 /);
+  // a second kind, then a new pin: each alerted at once; the old pin's entry goes
+  fs.rmSync(f('sent'));
+  w(f('status'), `${ok}base: 1111111 installed (the pin)\n${stale('base', '1111111')}${stale('rules', '2222222')}`);
+  tick(3600);
+  check();
+  assert.match(sent(), /claude-vm: rules: STALE: pin 2222222 /);
+  assert.doesNotMatch(sent(), /base: STALE/);
+  fs.rmSync(f('sent'));
+  w(f('status'), `${ok}base: 3333333 installed (the pin)\n${stale('base', '3333333')}${stale('rules', '2222222')}`);
+  tick(3600);
+  check();
+  assert.match(sent(), /claude-vm: base: STALE: pin 3333333 /);
+  assert.doesNotMatch(sent(), /rules: STALE/);
+  assert.match(read(BST), /^base 3333333 \d+\nrules 2222222 \d+\n$/);
+  // no longer STALE (base-advance): the state goes, the run pings
+  fs.rmSync(f('sent'));
+  const p0 = pings();
+  w(f('status'), `${ok}base: 3333333 installed (the pin)\n`);
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.ok(!fs.existsSync(BST));
+  assert.equal(pings(), p0 + 1);
 });
 
 test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h old, a FAIL) and the other timers last runs', () => {

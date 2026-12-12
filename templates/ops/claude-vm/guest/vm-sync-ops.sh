@@ -135,7 +135,7 @@ fi
 om() { "${G[@]}" rev-parse -q --verify 'refs/remotes/origin/main^{commit}'; }
 o="$(om)" || o=""
 if [ -z "${3:-}" ] || [ "$o" != "$3" ]; then
-  "${G[@]}" fetch --quiet --no-recurse-submodules origin || fail "the fetch of origin into $RP failed"
+  "${G[@]}" fetch --quiet --no-write-fetch-head --no-recurse-submodules origin || fail "the fetch of origin into $RP failed"
   o="$(om)" || fail "$RP has no origin/main after the fetch"
 fi
 if [ -n "${MOD[$i]}" ]; then gt_ok; echo "main $RP $o fetched"; exit 0; fi

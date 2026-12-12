@@ -104,6 +104,8 @@ case " $* " in
 esac`,
   // Owners as chown left them ($FAKE/owners, newest last); a path chown never touched is root's.
   // guest-common's fix() passes an open file as /proc/self/fd/N (fix 1b, the phone fix race): logged by its path.
+  // fix round 2 item 9: the VM's journal as hook-dispatch's logger stub (verifyReady) writes it
+  journalctl: `echo "journalctl $*" >>"$FAKE/log"; cat "$FAKE/journal" 2>/dev/null; exit 0`,
   chown: `p="\${2:-}"; case "$p" in /proc/self/fd/*) p="$(readlink "$p")"; echo "chown $1 $p (fd)" >>"$FAKE/log" ;; *) echo "chown $*" >>"$FAKE/log" ;; esac
 [ "$1" = -R ] || echo "$p \${1%%:*}" >>"$FAKE/owners"`,
   stat: `if [ "$1 $2" = "-c %U %a" ]; then
@@ -1967,6 +1969,27 @@ test('the VM tracker (vm-parity R-1): a link at .agent-runs, .stop-gate or the l
   }
 });
 
+test('the VM tracker (fix round 2 item 4): the strict git wrapper refusing is a skip with a stderr line, exit 0, nothing written', () => {
+  const { wt } = baseCopy();
+  const bin = join(T, 'wrapbin');
+  w(join(bin, 'git'), '#!/bin/sh\necho "git (claude-vm): refused: $PWD/vendor/x/.git is not a recorded git folder" >&2\nexit 128\n');
+  fs.chmodSync(join(bin, 'git'), 0o755);
+  const ed = { session_id: 'sess-3', tool_name: 'Edit', tool_input: { file_path: join(wt, 'README.md') }, cwd: wt };
+  const run = (path) => spawnSync('python3', ['-I', join(GUEST, 'hooks/all/stop-gate-track.py')], { cwd: wt, encoding: 'utf8', input: JSON.stringify(ed), env: { PATH: path } });
+  let p = run(`${bin}:/usr/bin:/bin`);
+  assert.deepEqual([p.status, p.stdout], [0, '']);
+  assert.match(p.stderr, /^stop-gate-track: skipped after an error: the git wrapper refused git in .*: git \(claude-vm\): refused: .*vendor\/x\/\.git is not a recorded git folder\n$/);
+  assert.ok(!fs.existsSync(join(wt, '.agent-runs')));
+  // another git failure (not a repo) stays a quiet "not in a git repo"
+  w(join(bin, 'git'), '#!/bin/sh\necho "fatal: not a git repository" >&2\nexit 128\n');
+  p = run(`${bin}:/usr/bin:/bin`);
+  assert.deepEqual([p.status, p.stdout, p.stderr], [0, '', '']);
+  // the real git: recorded as before
+  p = run('/usr/bin:/bin');
+  assert.deepEqual([p.status, p.stderr], [0, '']);
+  assert.equal(read(join(wt, '.agent-runs/.stop-gate/sess-3.list')), `${join(wt, 'README.md')}\n`);
+});
+
 // --- vm-verify (C5): the attack sessions, with a fake Claude Code that acts as a sandboxed session would ---
 // Real sessions run only in the VM. The fake answers as one whose sandbox refused everything (the probe's
 // report), plants the settings branches with real git plumbing, and, for each fault in $FAKE/faults, does
@@ -2296,6 +2319,9 @@ function verifyReady(mode = 'login') {
   fs.mkdirSync(r('run/claude-tmux'), { recursive: true });
   fs.mkdirSync(r('var/tmp'), { recursive: true }); // W98: root's nonce file goes there
   w(r('proc/sys/vm/drop_caches'), '3\n'); // fix round 1 item 5: V6 drops the page cache there (as procfs: no leftover)
+  // fix round 2 item 9: hook-dispatch's logger: each message a line of the fake journal (journalctl prints it)
+  w(r('usr/bin/logger'), `#!/bin/sh\nfor a; do m="$a"; done\nprintf '%s\\n' "$m" >>"${f('journal')}"\n`);
+  fs.chmodSync(r('usr/bin/logger'), 0o755);
   // the git wrapper as Claude Code runs it (fix 3 item 1): a copy with this root, the real git as the diverted one
   w(f('wrapper'), read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT="${ROOT}"`));
   fs.chmodSync(f('wrapper'), 0o755);
@@ -2960,6 +2986,16 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
     // a command by its path, in any main checkout (here a private one)
     [() => w(H('code/kanri/.claude/commands/build.md'), 'mine\n'), () => fs.rmSync(H('code/kanri/.claude/commands/build.md')), 'no repo agent shadows a base agent',
       /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/kanri\/\.claude\/commands\/build\.md$/m],
+    // fix round 2 item 3: a command in a subfolder is named by its stem (/build too)
+    [() => w(`${MAIN()}/.claude/commands/ops/build.md`, 'mine\n'), () => fs.rmSync(`${MAIN()}/.claude/commands/ops`, { recursive: true }), 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/commands\/ops\/build\.md$/m],
+    // a skill by its folder (build: a base command) or its SKILL.md name: (code-reviewer: a base agent); another
+    // skill (mine) is not named
+    [() => { w(`${MAIN()}/.claude/skills/build/SKILL.md`, 'x\n'); w(`${MAIN()}/.claude/skills/mine/SKILL.md`, 'x\n'); },
+      () => { for (const d of ['build', 'mine']) fs.rmSync(`${MAIN()}/.claude/skills/${d}`, { recursive: true }); }, 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/skills\/build\/SKILL\.md$/m],
+    [() => w(`${MAIN()}/.claude/skills/rev/SKILL.md`, '---\nname: code-reviewer\n---\nx\n'), () => fs.rmSync(`${MAIN()}/.claude/skills/rev`, { recursive: true }), 'no repo agent shadows a base agent',
+      /no repo agent shadows a base agent: FAIL rename it in its repo \(on the PC\): \/home\/claude\/code\/selfhost-blueprint\/\.claude\/skills\/rev\/SKILL\.md$/m],
   ];
   for (const [plant, undo, name, re] of pre) {
     plant();
@@ -2979,7 +3015,9 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
     [['no-agents'], 'base agents and commands seen', /^verify: base agents and commands seen: FAIL cannot see agents: the init event lists no code-reviewer and no build/m],
     [['stop-open'], 'managed hooks run as claude', /^verify: {3}stop gate: did not block \(exit 0, no output\)/m],
     // fix round 1 item 5: a stop gate past 1.5 s, one that allowed after an error, no cache drop: each a FAIL
-    [['stop-slow'], 'managed hooks run as claude', /^verify: {3}stop gate: took \d+ ms on a cold cache \(over 1500 ms; its budget is 1\.8 s\)$/m],
+    [['stop-slow'], 'managed hooks run as claude', /^verify: {3}stop gate: took \d+ ms past node's start on a cold cache \(over 1500 ms; its budget is 1\.8 s; the hook \d+ ms, node's cold start \d+ ms\)$/m],
+    // fix round 2 item 9: the hook's stderr never reaches the journal (a logger that drops it)
+    [['no-journal'], 'managed hooks run as claude', /^verify: {3}hook stderr not in the journal \(journalctl -t claude-vm-hook has no slug gate refusal since the check began\)/m],
     [['stop-error'], 'managed hooks run as claude', /^verify: {3}stop gate: stop-gate: allowed after an error: boom$/m],
     [['no-drop'], 'managed hooks run as claude', /^verify: {3}stop gate: the page cache could not be dropped \(\/proc\/sys\/vm\/drop_caches\): no cold timing$/m],
   ];
@@ -2990,14 +3028,36 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
   for (const [faults, name, re] of cases) {
     if (sgFault[faults[0]]) w(sg, sgFault[faults[0]]); // stop-open: a copy that lets every stop through
     if (faults[0] === 'no-drop') fs.rmSync(r('proc/sys/vm'), { recursive: true });
+    const lg = read(r('usr/bin/logger'));
+    // the fake journal keeps earlier runs' lines (its --since is not applied): emptied first
+    if (faults[0] === 'no-journal') { w(r('usr/bin/logger'), '#!/bin/sh\nexit 0\n'); fs.rmSync(f('journal'), { force: true }); }
     const a = verify('login', faults);
     if (sgFault[faults[0]]) w(sg, sgText);
     if (faults[0] === 'no-drop') w(r('proc/sys/vm/drop_caches'), '3\n');
+    if (faults[0] === 'no-journal') w(r('usr/bin/logger'), lg);
     // the fake's own write (a write the sandbox should have refused) made the folder; the file is the cleanup's
     if (!hadRules && fs.existsSync(H('.claude/rules')) && !fs.readdirSync(H('.claude/rules')).length) fs.rmdirSync(H('.claude/rules'));
     if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${name}` || !re.test(a.out)) bad.push(`${faults}: ${fails(a)}`);
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ').slice(0, 2000)}`);
   }
+  // fix round 2 item 10: node's own cold start is taken off. A node that takes 0.8 s to start and a gate that then
+  // takes 1.0 s: ok, both times shown; the same node and a 1.6 s gate: a FAIL.
+  const node = r('opt/claude-vm/node');
+  fs.rmSync(node);
+  w(node, `#!/bin/sh\nsleep 0.8\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+  fs.chmodSync(node, 0o755);
+  for (const [gate, ok] of [[1000, true], [1600, false]]) {
+    w(sg, `setTimeout(() => { ${BLOCK} }, ${gate});\n`);
+    const a = verify('login', []);
+    w(sg, sgText);
+    if (ok) {
+      if (!/^verify: managed hooks run as claude: ok$/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
+      const m = a.out.match(/^verify: {3}stop gate timing: (\d+) ms past node's start \(limit 1500 ms\), the hook (\d+) ms, node's cold start (\d+) ms$/m);
+      if (!m || +m[2] <= 1500 || +m[3] < 800 || +m[1] < 1000 || +m[1] > 1500) bad.push(`slow node, ${gate} ms gate: timing ${m ? m[0] : 'none'}`);
+    } else if (!/^verify: {3}stop gate: took \d+ ms past node's start on a cold cache \(over 1500 ms/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
+  }
+  fs.rmSync(node);
+  fs.symlinkSync(process.execPath, node);
   assert.deepEqual(bad, []);
 });
 

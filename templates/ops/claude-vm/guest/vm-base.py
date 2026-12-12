@@ -3,7 +3,10 @@
 in Claude's VM (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3).
 
 vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder>
-vm-base.py paths base|rules   the paths taken (PATHS), one a line: base_status's STALE check diffs only these
+vm-base.py paths base|rules   the paths taken (PATHS), one a line
+vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
+   item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
+   read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
 
 The copy is taken from the VM's own clone, never from a working tree: a session can rewrite object files in
 the clone's .git/objects and git does not rehash a loose object on a normal read. So every object read here
@@ -189,12 +192,29 @@ def write_copy(out, sha, files):
     os.rename(new, dest)
 
 
+def changed(kind, gitdir, pin, origin):
+    """0: the taken files are equal at pin and origin; 1: they differ, or a read failed or was refused (one line
+    why on stderr). A session writes the clone's objects, so a plain git diff could be fooled by a forged tree."""
+    objs = Objects(gitdir)
+    try:
+        a = take(objs, commit_fields(objs.get(pin, "commit"))[0], kind)
+        b = take(objs, commit_fields(objs.get(origin, "commit"))[0], kind)
+    except (Refused, OSError, ValueError) as e:
+        print(f"vm-base: changed: counted as a change: {e}", file=sys.stderr)
+        return 1
+    finally:
+        objs.close()
+    return 0 if a == b else 1
+
+
 def main(argv):
     if len(argv) == 3 and argv[1] == "paths" and argv[2] in PATHS:
         print("\n".join(PATHS[argv[2]]["dirs"] + PATHS[argv[2]]["files"]))
         return 0
+    if len(argv) == 6 and argv[1] == "changed" and argv[2] in PATHS:
+        return changed(*argv[2:])
     if len(argv) != 7 or argv[1] not in PATHS:
-        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | paths base|rules", file=sys.stderr)
+        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | paths base|rules | changed base|rules <git folder> <pin> <origin>", file=sys.stderr)
         return 2
     kind, gitdir, pin, origin, out, state = argv[1:]
     for s in (pin, origin):

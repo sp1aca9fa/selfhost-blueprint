@@ -368,7 +368,7 @@ test('fix round 1 item 1: a first pin and base pin take GitHub\'s main (fetched,
   fs.writeFileSync(cfg, cfg0.replace('fetch = +refs/heads/*:refs/remotes/origin/*', 'fetch = +refs/heads/main:refs/remotes/origin/other'));
   a = ops(['base', 'pin']);
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, new RegExp(`^base: FAIL: origin/main in /home/claude/code/selfhost-blueprint/\\.git is ${evil.slice(0, 7)} after the fetch, GitHub's main is ${c.slice(0, 7)}: moved in the VM\\? \\(claude-vm sync, then pin again\\) \\(pin and copy unchanged\\)$`, 'm'));
+  assert.match(a.out, new RegExp(`^base: FAIL: origin/main in /home/claude/code/selfhost-blueprint/\\.git is ${evil.slice(0, 7)} after the fetch, GitHub's main is ${c.slice(0, 7)}: GitHub's main moved during the pin, or the VM's origin/main differs: run sudo claude-vm base-advance again; the same FAIL twice: tell Claude \\(pin and copy unchanged\\)$`, 'm'));
   assert.equal(st('base.pin'), c);
   assert.equal(fs.readlinkSync(opt('base/current')), c);
   assert.match(st('base.last'), /^FAIL origin\/main in /);
@@ -416,7 +416,7 @@ test('fix round 1 item 3: a link at refs/remotes (or under origin) or a packed m
 
 const behind = (k) => join(GROOT, 'var/lib/claude-vm', `${k}.behind`);
 const ago = (k, s) => { const [p] = read(behind(k)).split(' '); w(behind(k), `${p} ${Math.floor(Date.now() / 1000) - s}\n`); };
-test('fix round 1 item 4: a pin behind origin/main for over 24 h with a change in its copied files is a red STALE line; a change elsewhere never is', () => {
+test('fix round 1 item 4, round 2 item 6: a pin behind origin/main for over 24 h with a change in its copied files is a STALE line (information: claude-vm-check alerts on it); a change elsewhere never is', () => {
   ops(['base', 'pin']);
   links();
   const b1 = st('base.pin'), p1 = st('rules.pin');
@@ -436,12 +436,12 @@ test('fix round 1 item 4: a pin behind origin/main for over 24 h with a change i
   assert.match(read(behind('base')), new RegExp(`^${b1} \\d+\n$`));
   ago('base', 86000);
   assert.equal(ops(['base', 'status']).code, 0);
-  // (b) over 24 h: red, named, the clock kept
+  // (b) over 24 h: named, the clock kept; never red (fix round 2 item 6)
   ago('base', 86401);
   a = ops(['base', 'status']);
-  assert.equal(a.code, 1, a.out);
+  assert.equal(a.code, 0, a.out);
   assert.match(a.out, new RegExp(`^base: STALE: pin ${b1.slice(0, 7)} behind origin/main for over 24 h with changes in its copied files \\(run sudo claude-vm base-advance on the box\\)$`, 'm'));
-  assert.match(a.out, /^vm-sync-ops: FAIL: base status: /m);
+  assert.doesNotMatch(a.out, /FAIL/);
   // a clock in the future or for another pin starts again (information only)
   w(behind('base'), `${b1} ${Math.floor(Date.now() / 1000) + 999}\n`);
   assert.equal(ops(['base', 'status']).code, 0);
@@ -465,7 +465,10 @@ test('fix round 1 item 4: a pin behind origin/main for over 24 h with a change i
 test('fix round 1 item 5: base status counts the stop gate\'s "allowed after an error" lines of 24 h: information, never red; unreadable is unknown', () => {
   ops(['base', 'pin']);
   links();
-  w(join(FAKE, 'journal'), 'base/stop-gate.mjs: stop-gate: allowed after an error: boom\nbase/agent-slug-gate.mjs: agent-slug-gate (W103): x\nbase/stop-gate.mjs: stop-gate: allowed after an error: again\n');
+  // fix round 2 item 7: only the dispatcher's stop gate lines count, never another hook quoting the phrase
+  w(join(FAKE, 'journal'), 'base/stop-gate.mjs: stop-gate: allowed after an error: boom\nbase/agent-slug-gate.mjs: agent-slug-gate (W103): x\n'
+    + 'base/agent-slug-gate.mjs: agent-slug-gate (W103): refused "stop-gate: allowed after an error"\nall/stop-gate-track.py: stop-gate: allowed after an error\n'
+    + 'base/stop-gate.mjs: stop-gate: allowed after an error: again\n');
   let a = ops(['base', 'status']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^hooks: stop gate errors in 24 h: 2 \(each allowed a stop; journalctl -t claude-vm-hook in the VM\)$/m);
@@ -474,4 +477,78 @@ test('fix round 1 item 5: base status counts the stop gate\'s "allowed after an 
   a = ops(['base', 'status']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^hooks: unknown \(the journal could not be read\)$/m);
+});
+
+test('fix round 2 item 1: STALE compares rehashed objects: a forged tree that makes origin/main look like the pin still counts as a change', () => {
+  ops(['base', 'pin']);
+  links();
+  const gd = vm(BP, '.git'), b1 = st('base.pin');
+  ghMove(BP, 'taken', { 'claude/commands/build.md': 'build two\n' });
+  const t2 = g(gd, 'rev-parse', 'refs/remotes/origin/main^{tree}');
+  const body = spawnSync('git', ['-C', gd, 'cat-file', 'tree', `${b1}^{tree}`], { env: GENV() }).stdout;
+  assert.ok(body.length > 0);
+  // origin/main's root tree now holds the pin's tree bytes: a plain git diff sees no change in the copied files
+  tamper(gd, t2, 'tree', body);
+  const a = ops(['base', 'status']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^base: pin behind origin\/main by 1$/m);
+  assert.match(read(behind('base')), new RegExp(`^${b1} \\d+\n$`));
+  ago('base', 86401);
+  assert.match(ops(['base', 'status']).out, new RegExp(`^base: STALE: pin ${b1.slice(0, 7)} `, 'm'));
+  // the clean case: vm-base.py changed answers 0 for equal copied files, 1 for a difference
+  const ch = (pin, o) => { const p = spawnSync('python3', ['-I', join(GUEST, 'vm-base.py'), 'changed', 'rules', vm(BP, 'private/.git'), pin, o],
+    { cwd: T, encoding: 'utf8', env: { PATH: `${join(FAKE, 'bin')}:/usr/bin:/bin`, GUEST_ROOT: GROOT, TMPDIR: join(T, 'tmp'), FAKE } }); return `${p.status} ${p.stderr}`; };
+  const p1 = st('rules.pin');
+  ghMove(PV, 'untaken', { 'actions.md': 'y\n' });
+  assert.equal(ch(p1, origin(PV)), '0 ');
+  ghMove(PV, 'taken', { 'claude-global/global-rules.md': '- rule two\n' });
+  assert.equal(ch(p1, origin(PV)), '1 ');
+});
+
+test('fix round 2 item 2: the pin\'s fetch never writes FETCH_HEAD (a link there keeps its target); a link at logs/refs/remotes or under it stops the fetch', () => {
+  const gd = vm(BP, '.git');
+  const out = join(T, 'outside');
+  w(out, 'keep\n');
+  fs.rmSync(join(gd, 'FETCH_HEAD'), { force: true });
+  fs.symlinkSync(out, join(gd, 'FETCH_HEAD'));
+  ghMove(BP, 'two', { 'claude/agents/two.md': '2\n' }, [], { fetch: false });
+  let a = ops(['base', 'pin']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(out), 'keep\n');
+  fs.rmSync(join(gd, 'FETCH_HEAD'));
+  // the reflogs a fetch appends to
+  fs.mkdirSync(join(gd, 'logs/refs/remotes/origin'), { recursive: true });
+  const away = join(T, 'away');
+  fs.renameSync(join(gd, 'logs/refs/remotes'), away);
+  fs.symlinkSync(away, join(gd, 'logs/refs/remotes'));
+  ghMove(BP, 'three', { 'claude/agents/three.md': '3\n' }, [], { fetch: false });
+  const pin = st('base.pin');
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: \/home\/claude\/code\/selfhost-blueprint\/\.git\/logs\/refs\/remotes is a link: someone planted it \(remove it in the VM\) \(pin and copy unchanged\)$/m);
+  assert.equal(st('base.pin'), pin);
+  fs.rmSync(join(gd, 'logs/refs/remotes'));
+  fs.renameSync(away, join(gd, 'logs/refs/remotes'));
+  fs.symlinkSync(join(T, 'elsewhere'), join(gd, 'logs/refs/remotes/origin/main.x'));
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: \/home\/claude\/code\/selfhost-blueprint\/\.git\/logs\/refs\/remotes\/origin\/main\.x is a link: /m);
+  fs.rmSync(join(gd, 'logs/refs/remotes/origin/main.x'));
+  assert.equal(ops(['base', 'pin']).code, 0);
+});
+
+test('fix round 2 item 8: the pin takes only GitHub\'s refs/heads/main, never another ref ending in it; no main is a FAIL', () => {
+  const gh = join(GH, `${BP}.git`);
+  const old = g(gh, 'rev-parse', 'refs/heads/main');
+  const c2 = ghMove(BP, 'two', { 'claude/agents/two.md': '2\n' }, [], { fetch: false });
+  // sorts before refs/heads/main in ls-remote's answer, and its pattern matches it
+  g(gh, 'update-ref', 'refs/heads/a/refs/heads/main', old);
+  let a = ops(['base', 'pin']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(st('base.pin'), c2);
+  g(gh, 'update-ref', '-d', 'refs/heads/main');
+  a = ops(['base', 'pin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^base: FAIL: GitHub named no main for \/home\/claude\/code\/selfhost-blueprint\/\.git \(ls-remote origin\) \(pin and copy unchanged\)$/m);
+  assert.equal(st('base.pin'), c2);
 });

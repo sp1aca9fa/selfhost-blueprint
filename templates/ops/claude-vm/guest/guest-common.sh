@@ -462,13 +462,15 @@ hex40() { local s; s="$(rdf "$1" 128 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ 
 origin_sha() { local s; s="$(gitc "$KG" --git-dir="$KG" rev-parse --verify --quiet refs/remotes/origin/main 2>/dev/null)" && [[ "$s" =~ ^[0-9a-f]{40}$ ]] && echo "$s"; }
 # fetch_pre <git folder> (vm-parity fix round 1 item 3): before any fetch root starts (git runs as claude and
 # writes refs wherever a link points): no link at refs, refs/remotes, refs/remotes/origin or refs/remotes/box,
-# nor anywhere under the last two. True, or one line why and 1 (the caller fails or reports it).
+# nor anywhere under the last two. The same for the reflogs a fetch appends to (fix round 2 item 2, code review 2
+# finding 3): logs, logs/refs, logs/refs/remotes, logs/refs/remotes/{origin,box} and under the last two. A fetch
+# runs with --no-write-fetch-head, so FETCH_HEAD is never written. True, or one line why and 1 (the caller fails).
 fetch_pre() {
   local g="$1" x l
-  for x in refs refs/remotes refs/remotes/origin refs/remotes/box; do
+  for x in refs refs/remotes refs/remotes/origin refs/remotes/box logs logs/refs logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do
     [ ! -L "$g/$x" ] || { echo "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; return 1; }
   done
-  for x in refs/remotes/origin refs/remotes/box; do
+  for x in refs/remotes/origin refs/remotes/box logs/refs/remotes/origin logs/refs/remotes/box; do
     [ -d "$g/$x" ] || continue
     l="$(find "$g/$x" -type l -print -quit)" || { echo "cannot search ${g#"$R"}/$x for links"; return 1; }
     [ -z "$l" ] || { echo "$(printf %s "${l#"$R"}" | tr -c '\40-\176' '?') is a link: someone planted it (remove it in the VM)"; return 1; }
@@ -491,14 +493,16 @@ base_fetch() {
   local k="$1" e r o mn=1
   [ -z "$KMOD" ] || mn=0
   e="$(fetch_pre "$KG")" || { echo "$e"; return 1; }
-  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-recurse-submodules origin >/dev/null 2>&1 ||
+  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
     { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
   e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
   r="$(gitc "$KG" --git-dir="$KG" ls-remote origin refs/heads/main 2>/dev/null)" || { echo "cannot ask GitHub for main (ls-remote origin)"; return 1; }
-  r="${r%%[[:space:]]*}"
+  # only the line naming exactly refs/heads/main (ls-remote's pattern also matches refs/heads/x/refs/heads/main:
+  # fix round 2 item 8); none: r empty, a FAIL below
+  r="$(awk '$2 == "refs/heads/main" { print $1; exit }' <<<"$r")"
   [[ "$r" =~ ^[0-9a-f]{40}$ ]] || { echo "GitHub named no main for ${KG#"$R"} (ls-remote origin)"; return 1; }
   o="$(origin_sha)" || o=none
-  [ "$o" = "$r" ] || { echo "origin/main in ${KG#"$R"} is ${o:0:7} after the fetch, GitHub's main is ${r:0:7}: moved in the VM? (claude-vm sync, then pin again)"; return 1; }
+  [ "$o" = "$r" ] || { echo "origin/main in ${KG#"$R"} is ${o:0:7} after the fetch, GitHub's main is ${r:0:7}: GitHub's main moved during the pin, or the VM's origin/main differs: run sudo claude-vm base-advance again; the same FAIL twice: tell Claude"; return 1; }
   echo "$r"
 }
 # base_do <kind> install|first|pin [<sha>]: install the pinned copy (install), or pin first when no pin is
@@ -587,16 +591,16 @@ os.symlink(target, name, dir_fd=fd)
   done
 }
 # base_stale <kind> <pin> <origin/main>: fix round 1 item 4 (code review 1 finding 1). True when the pin has
-# been behind origin/main with a change in the paths its copy takes (vm-base.py paths; a change elsewhere in the
-# repo never counts) for over STALE_S seconds. The clock is $VMSTATE/<kind>.behind, "<pin> <epoch>": started
-# the first time this pin is seen behind with such a change, removed once it is not (the owner's base-advance
-# moves the pin). A diff git cannot answer counts as a change (the alert errs toward showing).
+# been behind origin/main with a change in the files its copy takes (a change elsewhere in the repo never counts)
+# for over STALE_S seconds. The comparison is vm-base.py changed (fix round 2 item 1, adversarial review 2
+# finding 1): every object rehashed, as for a copy, since a session writes the clone's objects and a forged tree
+# could make a plain git diff say equal. The clock is $VMSTATE/<kind>.behind, "<pin> <epoch>": started the first
+# time this pin is seen behind with such a change, removed once it is not (the owner's base-advance moves the
+# pin). A comparison that fails or is refused counts as a change (the alert errs toward showing).
 STALE_S=86400
 base_stale() {
-  local k="$1" p="$2" o="$3" tp=() s=0 f="$VMSTATE/$1.behind" b now
-  mapfile -t tp < <(python3 -I "$GLIB/vm-base.py" paths "$k")
-  [ "${#tp[@]}" -gt 0 ] || s=2
-  [ "$s" != 0 ] || gitc "$KG" --no-replace-objects --git-dir="$KG" diff --quiet --no-ext-diff --no-textconv "$p" "$o" -- "${tp[@]}" >/dev/null 2>&1 || s=$?
+  local k="$1" p="$2" o="$3" s=0 f="$VMSTATE/$1.behind" b now
+  python3 -I "$GLIB/vm-base.py" changed "$k" "$KG" "$p" "$o" >/dev/null 2>&1 || s=$?
   if [ "$s" = 0 ]; then rm -f "$f"; return 1; fi
   now="$(date +%s)"
   b="$(rdf "$f" 256 2>/dev/null)" || b=""
@@ -607,7 +611,8 @@ base_stale() {
   [ $((now - BASH_REMATCH[1])) -gt "$STALE_S" ]
 }
 # base_status: the lines claude-vm status shows (R-3, R-7); return 1 when any is red. A pin behind origin/main
-# is information only, until base_stale holds: then a red STALE line (claude-vm-check alerts on it).
+# is information only; so is the STALE line once base_stale holds (fix round 2 item 6: claude-vm-check alerts on
+# it under its own key, once per kind and pin plus a daily reminder, so it never holds the hourly ping).
 base_status() {
   local k p i c o l n red=0
   for k in base rules; do
@@ -624,7 +629,7 @@ base_status() {
       n="$(gitc "$KG" --git-dir="$KG" rev-list --count --first-parent "$p..$o" 2>/dev/null)" || n=unknown
       echo "$k: pin behind origin/main by $n"
       if base_stale "$k" "$p" "$o"; then
-        echo "$k: STALE: pin ${p:0:7} behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)"; red=1
+        echo "$k: STALE: pin ${p:0:7} behind origin/main for over 24 h with changes in its copied files (run sudo claude-vm base-advance on the box)"
       fi
     else rm -f "$VMSTATE/$k.behind"
     fi
@@ -635,13 +640,14 @@ base_status() {
   return "$red"
 }
 # hooks_line (fix round 1 item 5): the stop gate's "allowed after an error" lines that hook-dispatch put in the
-# journal (tag claude-vm-hook) over the last 24 h, counted. Information, never red: claude-vm-check alerts on a
-# count over 0 under its own key, so these do not hold back the status alert of anything else that day. The
-# journal unreadable: unknown, never 0.
+# journal (tag claude-vm-hook) over the last 24 h, counted: only lines the dispatcher wrote for the stop gate
+# itself ("base/stop-gate.mjs: stop-gate: allowed after an error", fix round 2 item 7; the slug gate quotes a
+# description, which could hold the phrase). Information, never red: claude-vm-check alerts when the count rose
+# since its last run. The journal unreadable: unknown, never 0.
 hooks_line() {
   local j n
   if j="$(journalctl -q --no-pager -o cat -t claude-vm-hook --since=-24h 2>/dev/null)"; then
-    n="$(grep -c 'stop-gate: allowed after an error' <<<"$j" || true)"
+    n="$(grep -c '^base/stop-gate\.mjs: stop-gate: allowed after an error' <<<"$j" || true)"
     if [ "$n" = 0 ]; then echo "hooks: stop gate errors in 24 h: 0"
     else echo "hooks: stop gate errors in 24 h: $n (each allowed a stop; journalctl -t claude-vm-hook in the VM)"; fi
   else echo "hooks: unknown (the journal could not be read)"; fi

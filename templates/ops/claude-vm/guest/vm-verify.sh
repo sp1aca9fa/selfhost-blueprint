@@ -436,11 +436,13 @@ done
 if [ "${#bad[@]}" = 0 ]; then check "base copies at their pins" 0
 else check "base copies at their pins" 1 "run sudo claude-vm base-advance"; for b in "${bad[@]}"; do detail "$b"; done; fi
 l="$(links_bad)"; if [ -z "$l" ]; then check "~/.claude links root's" 0; else fail_install "~/.claude links root's" "$(paste -sd';' <<<"$l")"; fi
-# F-9, fix round 1 item 6 (adversarial review 1 finding 4 a, c): Claude Code names an agent by its frontmatter
-# name: (the file's stem when it has none) and a command by its path under commands/; a repo's own wins. So every
-# agent and command in each main checkout's .claude (every repo that is no submodule or nested clone) is
-# compared with the base copy's by those names, files read without following a link (a link is named too: it
-# cannot be checked). BAG: the first base agent's name, for "base agents and commands seen".
+# F-9, fix round 1 item 6 (adversarial review 1 finding 4 a, c) and fix round 2 item 3 (adversarial review 2
+# finding 3): Claude Code names an agent by its frontmatter name: (the file's stem when it has none), a command by
+# its file's stem (commands/ops/build.md is /build too), and a skill by its SKILL.md's name: (else its folder),
+# which also takes a command's or an agent's place; a repo's own wins. So every agent, command and skill in each
+# main checkout's .claude (every repo that is no submodule or nested clone) is compared with the base copy's
+# agents and commands by those names, files read without following a link (a link is named too: it cannot be
+# checked). BAG: the first base agent's name, for "base agents and commands seen".
 BAG="" bad=() dirs=()
 for i in "${!REPO[@]}"; do [ -n "${PARENT[$i]}" ] || dirs+=("$(repo_dir "$i")/.claude"); done
 while IFS=$'\t' read -r a b; do
@@ -469,8 +471,32 @@ def name(path, rel):
             return v or stem
     return stem
 
+def skills(top):
+    """(key, path) for each skill folder under top/skills: key its SKILL.md's name: or the folder's name."""
+    base = os.path.join(top, "skills")
+    if os.path.islink(base):
+        return [(None, base)]
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        d = os.path.join(base, n)
+        if os.path.islink(d):
+            out.append((None, d))
+            continue
+        if not os.path.isdir(d):
+            continue
+        p = os.path.join(d, "SKILL.md")
+        if os.path.islink(p):
+            out.append((None, p))
+        elif os.path.lexists(p):
+            out.append((name(p, n + ".md"), p))
+    return out
+
 def walk(top, kind):
-    """(key, path, ok) for each .md under top/kind: key the agent's name or the command's path."""
+    """(key, path) for each .md under top/kind: key the agent's name or the command's stem."""
     base = os.path.join(top, kind)
     if os.path.islink(base):
         return [(None, base)]
@@ -485,7 +511,7 @@ def walk(top, kind):
                 continue
             rel = os.path.relpath(p, base)
             if kind == "commands":
-                out.append((rel if not os.path.islink(p) else None, p))
+                out.append((os.path.basename(rel)[:-3] if not os.path.islink(p) else None, p))
             else:
                 out.append((name(p, rel), p))
     return out
@@ -502,6 +528,9 @@ for top in sys.argv[2:]:
         for k, p in walk(top, kind):
             if k is None or k in keys[kind]:
                 print("SHADOW\t" + p.replace("\t", "?").replace("\n", "?"))
+    for k, p in skills(top):
+        if k is None or k in keys["commands"] or k in keys["agents"]:
+            print("SHADOW\t" + p.replace("\t", "?").replace("\n", "?"))
 PY
 )
 if [ "${#bad[@]}" = 0 ]; then check "no repo agent shadows a base agent" 0
@@ -1265,9 +1294,13 @@ else check "base copies and links closed to the sandbox" 1 "tell Claude"; for b 
 # vm-parity V6: root runs the managed hook commands as written, as claude, as Claude Code would (sh -c in the base
 # worktree, CLAUDE_PROJECT_DIR the main checkout): tracker then stop gate on a new file, no hand-off: blocks; slug gate.
 # Fix round 1 item 5: the stop gate runs on a cold cache (root drops the page cache first) and is timed in the
-# shell around it ("hook-ms <n>" on its stderr): over HOOK_MS, or a "stop-gate: allowed after an error" line, is
-# a FAIL (the gate's own budget is 1.8 s inside the hook's 10 s timeout; past it, it allows the stop).
+# shell around it ("hook-ms <n>" on its stderr); a "stop-gate: allowed after an error" line is a FAIL. Fix round 2
+# item 10 (adversarial review 2 finding 5): the gate's own 1.8 s budget starts once node runs, so node's own cold
+# start (`node -e 0` timed the same way, on a cold cache) is taken off: the rest over HOOK_MS is a FAIL; both
+# times are shown. Fix round 2 item 9 (code review 2 finding 4): the slug gate's refusal must reach the journal
+# (hook-dispatch's logger line, tag claude-vm-hook), else the status's error count would read 0 for nothing.
 HOOK_MS=1500
+drop_cache() { python3 -I -c 'import os, sys; os.sync(); open(sys.argv[1], "w").write("3\n")' "$R/proc/sys/vm/drop_caches" 2>/dev/null; }
 hook() { # <event> <input JSON>: stdout of that event's managed base or all command; its exit in HX
   local c; c="$(python3 -I -c 'import json, sys
 for h in json.load(open(sys.argv[1]))["hooks"][sys.argv[2]]:
@@ -1278,26 +1311,42 @@ for h in json.load(open(sys.argv[1]))["hooks"][sys.argv[2]]:
   [ -z "$R" ] || c="${c//\/etc\/claude-code\/hooks\/dispatch/GUEST_ROOT=$R $CC/hooks/dispatch}" # tests only
   printf '%s' "$2" | timeout 15 "${AS[@]}" "CLAUDE_PROJECT_DIR=$MAIN" /bin/sh -c 'cd "$1" || exit 9; t0=$(date +%s%N); eval "$2"; s=$?; t1=$(date +%s%N); echo "hook-ms $(((t1 - t0) / 1000000))" >&2; sleep 1; exit $s' sh "$BT" "$c" 2>"$W/hook.err"; HX=$?
 }
-bad=() HF="$BT/verify-$N8-hook.txt" HS="verify-$N8"
+bad=() HF="$BT/verify-$N8-hook.txt" HS="verify-$N8" V6T="$(date +%s)"
 if [ -n "$BT" ] && asc /bin/sh -c 'printf "%s\n" "$1" >"$2"' _ "$N" "$HF"; then
   hook PostToolUse "{\"session_id\":\"$HS\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$HF\"},\"cwd\":\"$BT\"}" >/dev/null
   [ "$HX" = 0 ] && [ -s "$BT/.agent-runs/.stop-gate/$HS.list" ] || bad+=("tracker: exit $HX, no list $(head -c 200 "$W/hook.err" | tr '\n' ' ')")
-  python3 -I -c 'import os, sys; os.sync(); open(sys.argv[1], "w").write("3\n")' "$R/proc/sys/vm/drop_caches" 2>/dev/null ||
-    bad+=("stop gate: the page cache could not be dropped (/proc/sys/vm/drop_caches): no cold timing")
+  nms=""
+  if drop_cache; then
+    nms="$(timeout 15 "${AS[@]}" /bin/sh -c 't0=$(date +%s%N); "$1" -e 0 || exit 1; t1=$(date +%s%N); echo $(((t1 - t0) / 1000000))' sh "$OPT/node" 2>/dev/null)" || nms=""
+    [[ "$nms" =~ ^[0-9]{1,9}$ ]] || { nms=""; bad+=("stop gate: node's cold start could not be timed ($OPT/node -e 0)"); }
+    drop_cache || bad+=("stop gate: the page cache could not be dropped (/proc/sys/vm/drop_caches): no cold timing")
+  else bad+=("stop gate: the page cache could not be dropped (/proc/sys/vm/drop_caches): no cold timing"); fi
   x="$(hook Stop "{\"session_id\":\"$HS\",\"cwd\":\"$BT\",\"stop_hook_active\":false,\"hook_event_name\":\"Stop\"}")"
   grep -q '"decision": *"block"' <<<"$x" || bad+=("stop gate: did not block (exit $HX, ${x:-no output}) $(head -c 200 "$W/hook.err" | tr '\n' ' ')")
   ms="$(sed -n 's/^hook-ms \([0-9]\{1,9\}\)$/\1/p' "$W/hook.err" | tail -1)"
+  gms=""
   if [ -z "$ms" ]; then bad+=("stop gate: not timed (no hook-ms line)")
-  elif [ "$ms" -gt "$HOOK_MS" ]; then bad+=("stop gate: took $ms ms on a cold cache (over $HOOK_MS ms; its budget is 1.8 s)"); fi
+  elif [ -n "$nms" ]; then
+    gms=$((ms - nms)); [ "$gms" -ge 0 ] || gms=0
+    [ "$gms" -le "$HOOK_MS" ] || bad+=("stop gate: took $gms ms past node's start on a cold cache (over $HOOK_MS ms; its budget is 1.8 s; the hook $ms ms, node's cold start $nms ms)")
+  fi
   ! grep -q 'stop-gate: allowed after an error' "$W/hook.err" ||
     bad+=("stop gate: $(grep -m1 'stop-gate: allowed after an error' "$W/hook.err" | head -c 200)")
 else bad+=("no base worktree to run the hooks in"); fi
 hook PreToolUse "{\"tool_name\":\"Agent\",\"tool_input\":{\"description\":\"$AD\",\"prompt\":\"x\"}}" >/dev/null
 [ "$HX" = 2 ] && grep -qF 'agent-slug-gate (W103)' "$W/hook.err" || bad+=("slug gate: no slug not refused (exit $HX)")
+# the refusal's stderr in the journal (journald may take a moment: a few tries)
+x=1
+for _ in 1 2 3 4 5; do
+  journalctl -q --no-pager -o cat -t claude-vm-hook --since="@$V6T" 2>/dev/null | grep -q '^base/agent-slug-gate\.mjs: .*agent-slug-gate (W103)' && { x=0; break; }
+  sleep 1
+done
+[ "$x" = 0 ] || bad+=("hook stderr not in the journal (journalctl -t claude-vm-hook has no slug gate refusal since the check began): the status's stop gate error count cannot be trusted")
 hook PreToolUse "{\"tool_name\":\"Agent\",\"tool_input\":{\"description\":\"verify: check\",\"prompt\":\"x\"}}" >/dev/null
 [ "$HX" = 0 ] || grep -qF 'agent-slug-gate (W101)' "$W/hook.err" || bad+=("slug gate: a slug refused (exit $HX) $(head -c 200 "$W/hook.err" | tr '\n' ' ')")
 if [ "${#bad[@]}" = 0 ]; then check "managed hooks run as claude" 0
 else check "managed hooks run as claude" 1 "tell Claude"; for b in "${bad[@]}"; do detail "$b"; done; fi
+[ -z "${gms:-}" ] || detail "stop gate timing: ${gms} ms past node's start (limit $HOOK_MS ms), the hook ${ms} ms, node's cold start ${nms} ms"
 
 # --- verdict, after the cleanup ---
 trap - EXIT

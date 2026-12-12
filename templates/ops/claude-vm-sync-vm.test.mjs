@@ -224,6 +224,37 @@ test('a link under refs/remotes/box, or refs/remotes/box itself a link: refused 
   assert.equal(gitRan().length, 0);
 });
 
+test('fix round 2 item 2: main\'s fetch never writes FETCH_HEAD (a link there keeps its target); a link at logs/refs/remotes or under logs/refs/remotes/origin: refused before any git', () => {
+  const gd = join(APP(), '.git');
+  const out = join(T, 'outside');
+  w(out, 'keep\n');
+  fs.rmSync(join(gd, 'FETCH_HEAD'), { force: true });
+  fs.symlinkSync(out, join(gd, 'FETCH_HEAD'));
+  const s = ghMove('app', 'two', { 'readme.txt': 'app two\n' });
+  let a = ops(['main', 'app']);
+  assert.deepEqual(a, { code: 0, out: `main app ${s} moved\n`, err: '' });
+  assert.equal(read(out), 'keep\n');
+  fs.rmSync(join(gd, 'FETCH_HEAD'));
+  fs.mkdirSync(join(gd, 'logs/refs/remotes/origin'), { recursive: true });
+  const away = join(T, 'away');
+  fs.renameSync(join(gd, 'logs/refs/remotes'), away);
+  fs.symlinkSync(away, join(gd, 'logs/refs/remotes'));
+  fs.rmSync(join(FAKE, 'log'), { force: true });
+  for (const args of [['main', 'app'], ['recv', 'app', '5', 'none']]) {
+    a = ops(args);
+    assert.equal(a.code, 1, args.join(' '));
+    assert.match(a.out, /^vm-sync-ops: FAIL: \/home\/claude\/code\/app\/\.git\/logs\/refs\/remotes is a link: someone planted it/);
+  }
+  assert.equal(gitRan().length, 0);
+  fs.rmSync(join(gd, 'logs/refs/remotes'));
+  fs.renameSync(away, join(gd, 'logs/refs/remotes'));
+  fs.symlinkSync('/etc/passwd', join(gd, 'logs/refs/remotes/origin/x'));
+  a = ops(['main', 'app']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^vm-sync-ops: FAIL: \/home\/claude\/code\/app\/\.git\/logs\/refs\/remotes\/origin\/x is a link: /);
+  fs.rmSync(join(gd, 'logs/refs/remotes/origin/x'));
+});
+
 test('a git folder moved and replaced since setup (inode): refused before any git; a FIFO: gitc\'s timeout, named', () => {
   const gd = join(APP(), '.git');
   const ino = fs.statSync(gd).ino;

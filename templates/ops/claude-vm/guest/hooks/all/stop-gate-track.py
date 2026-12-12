@@ -38,6 +38,12 @@ def git(d, *args):
 
 def toplevel(d):
     r = git(d, "rev-parse", "--show-toplevel")
+    # The strict wrapper refusing (a session cd'd into a clone setup did not record): a skip with a stderr line,
+    # which the dispatcher puts in the journal, never a silent "not in a git repo" (fix round 2 item 4,
+    # adversarial review 2 finding 2; the gate's own half is tools/stop-gate.mjs, filed).
+    if r.returncode != 0 and "git (claude-vm): refused" in r.stderr:
+        why = next((x for x in r.stderr.splitlines() if "git (claude-vm): refused" in x), "")
+        raise Skip(f"the git wrapper refused git in {d}: {why[:300]}")
     t = r.stdout.strip()
     return os.path.normpath(t) if r.returncode == 0 and t else None
 
