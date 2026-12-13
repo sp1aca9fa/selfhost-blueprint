@@ -2,9 +2,10 @@
 """Sign-in proxy (G52 part 5; plan: .agent-runs/2026-12-07-g52-part5/plan.md, sections 3 and 4).
 
 The real Claude sign-in stays here; the client (the VM, or the kit's throwaway user) holds only fakes.
-A CONNECT proxy on 127.0.0.1. A name under the 4 Anthropic suffixes is TLS-terminated with a leaf from the
+A CONNECT proxy on 127.0.0.1 (the box: --listen on the VM bridge's address). A name under the 4 Anthropic suffixes is TLS-terminated with a leaf from the
 kit CA (name-constrained to those suffixes) and relayed to the real host with system CA verification; any
-other name is a blind tunnel, logged `unswapped`.
+other name is a blind tunnel, logged `unswapped`: with --tunnel-allow, only to the names listed (W107: github.com and
+npm by name, which closes hole 9's shared-IP exit) and never to an address that is not global (the box's LAN).
 The swap rule (plan finding 1; the only places a real value ever enters a request): the Authorization
 value of a current or previous fake, when the Host header equals the CONNECT host; and the fakes in an
 identity-encoded POST body of at most 64 KiB to platform.claude.com (token refresh and revocation, D2).
@@ -15,7 +16,8 @@ Usage:
   proxy.py ca CA_DIR                    the kit CA and the leaf key (keys 0600)
   proxy.py leaf CA_DIR HOST             make (or reuse) HOST's leaf; prints its path
   proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P] [--client-id C --scope S (the refresh pin)]
-  proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S] [--pass-revoke (the kit: the client's revoke goes upstream)]
+  proxy.py serve --state-dir D --ca-dir C --log L [--listen ADDR] [--port N] [--fake-lifetime S] [--pass-revoke (the kit: the client's revoke goes upstream)]
+      [--tunnel-allow NAME... (exact, or .SUFFIX for the names under it)]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
       --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
   proxy.py revoke --state-dir D         ends the box's grant upstream, with serve stopped (W107 A11)
@@ -23,7 +25,7 @@ Usage:
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, fcntl, hashlib, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
+import argparse, base64, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -386,11 +388,28 @@ class Handler(socketserver.BaseRequestHandler):
         except Exception as e: log(host=host, events=['error ' + type(e).__name__])
         finally: t.close()
 
+def allowed(host):
+    return A.tunnel_allow is None or any(host == n or (n.startswith('.') and host.endswith(n)) for n in A.tunnel_allow)
+
+def public_addr(host):
+    """The first address of host if every address it resolves to is global, else None (a name pointed at the LAN)."""
+    try: infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError: return None
+    addrs = [i[4][:2] for i in infos]
+    return addrs[0] if addrs and all(ipaddress.ip_address(a[0].split('%')[0]).is_global for a in addrs) else None
+
 def tunnel(c, host):
+    if not intercepted(host) and not allowed(host):
+        log(host=host, events=[f'unswapped {host}:443 refused (not allowed)'])
+        return c.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
     if A.offline and host not in MAP:
         log(host=host, events=[f'unswapped {host}:443 refused (offline)'])
         return c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
-    try: u = socket.create_connection(MAP.get(host, (host, 443)), timeout=30)
+    dest = MAP.get(host) or (public_addr(host) if A.tunnel_allow is not None else (host, 443))
+    if dest is None:
+        log(host=host, events=[f'unswapped {host}:443 refused (not a global address)'])
+        return c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+    try: u = socket.create_connection(dest, timeout=30)
     except OSError as e:
         log(host=host, events=[f'unswapped {host}:443 connect {type(e).__name__}'])
         return c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
@@ -642,7 +661,7 @@ def lock_state(d, who):
     global LOCKFD
     LOCKFD = os.open(os.path.join(d, 'state.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try: fcntl.flock(LOCKFD, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError: fail(1, f'refused: a proxy.py serve holds {d}' + ('; stop it first' if who == 'revoke' else ''))
+    except BlockingIOError: fail(1, f'refused: a proxy.py serve holds {d}' + ('; stop it first' if who != 'serve' else ''))
 
 def upstream_setup(a):
     global UPCTX
@@ -657,7 +676,7 @@ def revoke(a):
     A = a
     if (a.upstream_map or a.upstream_ca or a.expect_uid is not None) and not a.rehearsal: fail(2, 'refused: test-only options need --rehearsal')
     if a.rehearsal and EUID == 0: fail(2, 'refused: --rehearsal never runs as uid 0')
-    check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
+    check_perms(a.state_dir, EUID if a.expect_uid is None else a.expect_uid)
     lock_state(a.state_dir, 'revoke')
     S = State(a.state_dir); upstream_setup(a)
     st, pin, bad = dict(S.st), S.st.get('pin') or {}, 0
@@ -687,23 +706,27 @@ def serve(a):
         fail(2, 'refused: test-only options need --rehearsal')
     if a.rehearsal and (EUID == 0 or os.path.realpath(a.state_dir).startswith('/var/lib/')):
         fail(2, 'refused: --rehearsal never runs as uid 0 or with its state under /var/lib (finding 5)')
-    check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
+    check_perms(a.state_dir, EUID if a.expect_uid is None else a.expect_uid)    # the box: the unit's own user (W107)
     lock_state(a.state_dir, 'serve')
+    if a.tunnel_allow is not None and not all(n.lstrip('.') and valid_host(n.lstrip('.')) for n in a.tunnel_allow): fail(2, 'refused: a --tunnel-allow name is not a host name')
+    try: ipaddress.ip_address(a.listen)
+    except ValueError: fail(2, 'refused: --listen takes an IP address')
     S = State(a.state_dir)
     if a.replay_s is not None: REPLAY_S = a.replay_s
     if a.log_cap is not None: LOG_CAP = a.log_cap
     if a.leaf_max is not None: LEAF_MAX = a.leaf_max
     upstream_setup(a)
     LOGFD = os.open(a.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
-    srv = socketserver.ThreadingTCPServer(('127.0.0.1', a.port), Handler, bind_and_activate=False)
+    srv = socketserver.ThreadingTCPServer((a.listen, a.port), Handler, bind_and_activate=False)
     srv.daemon_threads = srv.allow_reuse_address = True; srv.server_bind(); srv.server_activate()
     log(events=['start'], mode='REHEARSAL' if a.rehearsal else 'box', upstream='stub' if MAP else 'real', seq=S.st['seq'])
-    print(f'listening 127.0.0.1:{srv.server_address[1]}' + (' REHEARSAL' if a.rehearsal else ''), flush=True)
+    print(f'listening {a.listen}:{srv.server_address[1]}' + (' REHEARSAL' if a.rehearsal else ''), flush=True)
     srv.serve_forever()
 
 def init(a):
     """Writes state.json from the real side's files and the fake files the client gets; no value passes argv."""
     os.makedirs(a.state_dir, 0o700, exist_ok=True)
+    lock_state(a.state_dir, 'init')    # never under a running serve, whose state in memory would overwrite it
     s = State(a.state_dir, a.fake_prefix)
     if a.login:
         with open(a.login) as f: j = json.load(f)
@@ -804,7 +827,8 @@ def main():
     p.add_argument('--fake-prefix', default='fake-')
     p = sub.add_parser('serve')
     for o in ('--state-dir', '--ca-dir', '--log'): p.add_argument(o, required=True)
-    p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int)
+    p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int); p.add_argument('--listen', default='127.0.0.1')
+    p.add_argument('--tunnel-allow', action='append', type=str.lower)
     p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca'); p.add_argument('--expect-uid', type=int)
     p.add_argument('--replay-s', type=int); p.add_argument('--log-cap', type=int); p.add_argument('--leaf-max', type=int)
     for o in ('--rehearsal', '--offline', '--crash-after-state-write', '--pass-revoke'): p.add_argument(o, action='store_true')

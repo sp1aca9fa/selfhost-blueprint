@@ -35,6 +35,9 @@ UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service c
   wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer claude-vm-guard.service)
 TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
+# W107 (G52 part 5): the sign-in proxy, an app of the box (never in not-apps), under its own system user.
+SPU=claude-signin SPD="$R/var/lib/claude-signin" SPL="$R/var/log/claude-signin"
+SPENV="$R/etc/selfhost-box/claude-signin-proxy.env" SPUNIT="$SD/claude-signin-proxy.service"
 # W111: the branch sync, an app of the box (its timer joins selfhost-apps.target, so box-stop waits for it; never
 # in not-apps); its state and mirrors folders are the owner's (ProtectHome stops it making its own), its
 # pre-receive hook root's. The PC key's line (claude-vm add-pc-key) is that marker and command only.
@@ -134,6 +137,10 @@ if [ "$UN" = 1 ]; then
     fi
     change "${V[@]}" undefine "$VM_NAME" # its disk stays: it may hold unpushed work
   fi
+  # W107: the sign-in proxy once the VM is gone; its folders stay (they hold the real sign-in: claude-vm signout
+  # before an uninstall ends it upstream), and so does its user, who owns them.
+  [ ! -e "$SPUNIT" ] || { [ "$(systemctl is-enabled claude-signin-proxy.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-signin-proxy.service; change rm -f "$SPUNIT"; change systemctl daemon-reload; }
+  [ ! -e "$SPENV" ] || change rm -f "$SPENV"
   # The guard only once the VM is gone (G52): until then it watches the VM's shutdown.
   [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-guard.service
   [ ! -x "$WALL" ] || change "$WALL" unload
@@ -174,6 +181,7 @@ if [ "$UN" = 1 ]; then
     change cp "$W/ak" "$ak"
   fi
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
+  [ ! -d "$SPD" ] || echo "$NAME: kept ${SPD#"$R"} (the real Claude sign-in, if one was made: claude-vm signout before an uninstall ends it) and ${SPL#"$R"}, owned by the system user $SPU"
   echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record and the trips' incident folders), ${JDROP#"$R"} (the box journal's 30 days: removed, journald would delete its logs past its 4 GB default), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
   echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-*}"
   echo "$NAME: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %(refname)' refs/remotes/box | git update-ref --stdin (in each repo, as claude)"
@@ -339,7 +347,7 @@ if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
 fi
 
 # This folder, the commands and the hook.
-for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/*; do
+for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py; do
   [ -f "$s" ] || continue
   m=644 && [ ! -x "$s" ] || m=755
   put "$s" "$VMLIB/${s#"$SRC"/}" "$m"
@@ -388,6 +396,30 @@ GUP=$((GUP | PUT))
 if [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-guard.service
 elif [ "$GUP" = 1 ]; then change systemctl restart claude-vm-guard.service; fi
 [ "$DRY" = 1 ] || systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service does not run (journalctl -u claude-vm-guard): no VM starts without it"
+# W107 (G52 part 5): the sign-in proxy, with SIGNIN_PROXY=on only: its user, folders (each its own, 0700, never
+# a link), CA (made once, as that user), the unit's env from the conf (the bridge's address, the port, the
+# tunnel list from ALLOW_DOMAINS) and the unit; a change to either or to proxy.py restarts a running one.
+if [ "$SIGNIN_PROXY" = on ]; then
+  getent passwd "$SPU" >/dev/null || change useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SPU"
+  for d in "$SPD" "$SPD/state" "$SPD/ca" "$SPL"; do
+    [ ! -L "$d" ] || fail "$d is a link: remove it and run this again"
+    [ "$(stat -c '%U %G %a' "$d" 2>/dev/null)" = "$SPU $SPU 700" ] || { change install -d -m 700 "$d"; change chown "$SPU:$SPU" "$d"; }
+  done
+  [ -e "$SPD/ca/ca.pem" ] || change runuser -u "$SPU" -- /usr/bin/python3 -I -B "${VMLIB#"$R"}/signin-proxy/proxy.py" ca "${SPD#"$R"}/ca"
+  ta=""
+  for d in $ALLOW_DOMAINS; do ta+=" --tunnel-allow $d --tunnel-allow .$d"; done
+  printf 'LISTEN=%s\nPORT=%s\nTUNNEL_ALLOW=%s\n' "$HOST_IP" "$SIGNIN_PROXY_PORT" "${ta# }" >"$W/sp.env"
+  put "$W/sp.env" "$SPENV" 644
+  SPUP=$PUT
+  put "$SRC/claude-signin-proxy.service" "$SPUNIT" 644
+  [ "$PUT" = 0 ] || { SPUP=1; change systemctl daemon-reload; }
+  sha256sum <"$SRC/signin-proxy/proxy.py" | cut -d' ' -f1 >"$W/sp-code"
+  put "$W/sp-code" "$STATE/claude-signin-proxy.code" 644
+  SPUP=$((SPUP | PUT))
+  # Enabled now; it starts at the first sign-in (its condition), and a running one restarts on a change.
+  [ "$(systemctl is-enabled claude-signin-proxy.service 2>/dev/null)" = enabled ] || change systemctl enable claude-signin-proxy.service
+  [ "$SPUP" = 0 ] || ! systemctl is-active --quiet claude-signin-proxy.service || change systemctl restart claude-signin-proxy.service
+fi
 if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
   { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
   change install -D -m 644 "$W/aa-local" "$AAL"

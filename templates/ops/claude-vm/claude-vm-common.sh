@@ -48,6 +48,8 @@ load_vm_conf() {
   . "$VMCONF"
   # G51: the sandboxed sessions reach github.com only when the owner sets yes; absent is no.
   SANDBOX_ALLOW_GITHUB="${SANDBOX_ALLOW_GITHUB:-no}"
+  # W107 (G52 part 5): the box's sign-in proxy; off until its box run passes and the VM is switched to it.
+  SIGNIN_PROXY="${SIGNIN_PROXY:-off}" SIGNIN_PROXY_PORT="${SIGNIN_PROXY_PORT:-3129}"
   # Fix 1b item 19: VM_HC_URL, a healthchecks check of its own for the VM's alerts; empty uses the box's.
   # Item 21: the VM disk's libvirt iotune caps; absent (a conf from before them) takes the example's values.
   # G52 part 4: what a tripwire does (stop pulls the VM's plug; alert only tells, for a first week of watching)
@@ -61,7 +63,7 @@ load_vm_conf() {
     "VM_RAM_MB:^[1-9][0-9]{3,5}$" "VM_VCPUS:^[1-9]$" "VM_DISK_GB:^[1-9][0-9]{1,3}$" "VM_DIR:^/[A-Za-z0-9._/-]+$"
     "SLICE_CPU_WEIGHT:^[1-9][0-9]{0,3}$" "SLICE_IO_WEIGHT:^[1-9][0-9]{0,3}$"
     "SLICE_MEMORY_HIGH:^[1-9][0-9]{0,6}[KMG]?$" "SLICE_MEMORY_MAX:^[1-9][0-9]{0,6}[KMG]?$"
-    "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$"
+    "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$" "SIGNIN_PROXY:^(off|on)$" "SIGNIN_PROXY_PORT:^[1-9][0-9]{3,4}$"
     "VM_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$" "VM_IO_BYTES_SEC:^[1-9][0-9]{6,10}$" "VM_IO_IOPS:^[1-9][0-9]{2,6}$"
     "GUARD_ACT:^(stop|alert)$" "GUARD_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$"
     "FORENSIC_COPY_MAX_MB:^[1-9][0-9]{1,5}$" "INCIDENTS_MAX_GB:^[1-9][0-9]{0,4}$")

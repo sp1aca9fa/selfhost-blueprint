@@ -51,6 +51,11 @@ LOADTEST_URL=http://127.0.0.1:3000/login
 # pages on github.com). npm and raw.githubusercontent.com stay open either way.
 SANDBOX_ALLOW_GITHUB=no
 
+# W107 (G52 part 5): the sign-in proxy on the box (the real Claude sign-in stays on the box; the VM holds fakes).
+# off until its box run passes; on installs claude-signin-proxy.service, listening on the bridge at this port.
+SIGNIN_PROXY=off
+SIGNIN_PROXY_PORT=3129
+
 # G52 fence: the only names the VM can look up (each with its subdomains); the box's wall lets the VM reach
 # only the addresses those lookups returned. Lower-case host names, space-separated, 1 to 30. Ubuntu (updates,
 # time) and nodejs.org (nvm at setup) serve the VM itself.

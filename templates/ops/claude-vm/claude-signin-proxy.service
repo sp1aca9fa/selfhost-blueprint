@@ -1,0 +1,48 @@
+[Unit]
+Description=Claude's VM: the sign-in proxy (G52 part 5, W107: holds the real Claude sign-in; the VM holds fakes)
+# Listens on the VM bridge's address, which exists once libvirt's network is up: until then the bind fails and
+# systemd tries again every 5 s, without end (a start limit would leave the VM without Claude for good).
+After=libvirtd.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+# Nothing to serve before the first sign-in (claude-vm signin writes it, then starts this): skipped, never failed.
+ConditionPathExists=/var/lib/claude-signin/state/state.json
+[Service]
+Type=simple
+# Its own system user (made by claude-vm-install): it owns the real sign-in; no other unprivileged user reads it.
+User=claude-signin
+Group=claude-signin
+# LISTEN (the bridge's address), PORT and TUNNEL_ALLOW (--tunnel-allow per ALLOW_DOMAINS name, exact and
+# .SUFFIX), written by claude-vm-install from claude-vm.conf. $TUNNEL_ALLOW unbraced: split into words.
+EnvironmentFile=/etc/selfhost-box/claude-signin-proxy.env
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py serve --state-dir /var/lib/claude-signin/state --ca-dir /var/lib/claude-signin/ca --log /var/log/claude-signin/proxy.jsonl --listen ${LISTEN} --port ${PORT} $TUNNEL_ALLOW
+Restart=always
+RestartSec=5
+UMask=0077
+# It needs: its state, CA and log folders, outbound TCP, openssl (a new leaf). Nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/claude-signin /var/log/claude-signin
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+[Install]
+# An app of the box (plan section 10): box-stop stops it with the others; the VM loses Claude until it is back.
+WantedBy=multi-user.target selfhost-apps.target

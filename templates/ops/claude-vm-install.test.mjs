@@ -22,14 +22,17 @@ const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
-const MUTATING = /^(apt-get|libguestfs-make-fixed-appliance|modprobe|sysctl|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
+const MUTATING = /^(useradd|runuser|apt-get|libguestfs-make-fixed-appliance|modprobe|sysctl|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
 // W114 triage 2 item 1: every install's libguestfs self-test makes a 1 MB scratch disk in the guard's log folder
 // (exactly this line, asserted in its own test); every other qemu-img call works on the VM's disk.
 const vmDiskImg = (l) => /^qemu-img /.test(l) && !/^qemu-img create -q -f qcow2 \S+\/var\/log\/claude-vm-guard\/\.gf-selftest-\w+\/scratch\.qcow2 1M$/.test(l);
 
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
-  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
+  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; }',
+  // W107: the sign-in proxy's user and its CA (made as that user)
+  useradd: 'echo "useradd $*" >>"$FAKE/log"; touch "$FAKE/signin-user"',
+  runuser: 'echo "runuser $*" >>"$FAKE/log"; d="$BOX_ROOT\${@: -1}"; mkdir -p "$d" && echo ca >"$d/ca.pem"',
   timedatectl: '[ ! -f "$FAKE/tz-fail" ] || exit 1; cat "$FAKE/tz" 2>/dev/null || echo Europe/Lisbon',
   ip: `case "$*" in
   "-4 -o addr show") cat "$FAKE/ip-addr" ;;
@@ -1124,6 +1127,43 @@ test('apt-get runs with needrestart suspended and a lock timeout; a half-configu
 });
 
 // Fix 1b item 20: the checks stop before the VM and the table go, and the uninstall waits for a running one.
+test('W107: SIGNIN_PROXY=on adds the proxy user, its folders, CA, env and unit, enabled not started; a re-run makes no user or CA again; uninstall removes unit and env, keeps the folders', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  const L = changes();
+  assert.ok(L.includes('useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin claude-signin'), L.join('\n'));
+  for (const d of ['var/lib/claude-signin', 'var/lib/claude-signin/state', 'var/lib/claude-signin/ca', 'var/log/claude-signin']) {
+    assert.ok(L.includes(`chown claude-signin:claude-signin ${r(d)}`), d);
+    assert.equal(fs.statSync(r(d)).mode & 0o777, 0o700, d);
+  }
+  assert.ok(L.some((l) => l === `runuser -u claude-signin -- /usr/bin/python3 -I -B /${LIB}/claude-vm/signin-proxy/proxy.py ca /var/lib/claude-signin/ca`), L.join('\n'));
+  assert.ok(fs.existsSync(r(`${LIB}/claude-vm/signin-proxy/proxy.py`)), 'proxy.py installed');
+  assert.equal(read(r('etc/selfhost-box/claude-signin-proxy.env')), 'LISTEN=192.168.123.1\nPORT=3129\nTUNNEL_ALLOW=' +
+    'anthropic.com claude.ai claude.com github.com githubusercontent.com npmjs.org nodejs.org ubuntu.com'.split(' ').map((d) => `--tunnel-allow ${d} --tunnel-allow .${d}`).join(' ') + '\n');
+  assert.equal(read(r('etc/systemd/system/claude-signin-proxy.service')), read(join(VM, 'claude-signin-proxy.service')));
+  assert.ok(L.includes('systemctl enable claude-signin-proxy.service'));
+  assert.ok(!L.some((l) => /^systemctl (restart|start|enable --now) claude-signin-proxy/.test(l)), 'not started: its condition waits for the first sign-in');
+  assert.ok(!read(r('etc/selfhost-box/not-apps')).includes('claude-signin-proxy'), 'an app, never in not-apps');
+  fs.writeFileSync(f('log'), '');
+  installed();
+  // (the fakes keep no owner or enabled state: chown and enable show again; a real box has nothing to change)
+  assert.ok(!changes().some((l) => /^(useradd|runuser|systemctl restart claude-signin)/.test(l)), changes().join('\n'));
+  fs.writeFileSync(f('log'), '');
+  const u = install(['--uninstall']);
+  assert.equal(u.code, 0, u.out);
+  assert.equal(fs.existsSync(r('etc/systemd/system/claude-signin-proxy.service')), false);
+  assert.equal(fs.existsSync(r('etc/selfhost-box/claude-signin-proxy.env')), false);
+  assert.ok(fs.existsSync(r('var/lib/claude-signin/ca/ca.pem')), 'the folders stay');
+  assert.match(u.out, /kept \/var\/lib\/claude-signin \(the real Claude sign-in/);
+});
+
+test('W107: SIGNIN_PROXY=off (the example) installs no proxy user, unit or env', () => {
+  installed();
+  assert.ok(!changes().some((l) => /useradd|runuser|claude-signin/.test(l)), changes().join('\n'));
+  assert.equal(fs.existsSync(r('etc/selfhost-box/claude-signin-proxy.env')), false);
+});
+
 test('uninstall stops the timers first and waits for a running claude-vm-check before the VM and the table go', () => {
   installed();
   fs.rmSync(f('log'));

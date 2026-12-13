@@ -114,6 +114,73 @@ asowner() {
 }
 LTRES="$H/.local/share/claude-vm/loadtest.result"
 
+# W107 (G52 part 5): with SIGNIN_PROXY=on the sign-in is made on the box, as the proxy's user, into the proxy's
+# state; the VM gets only the fakes (its .credentials.json) and the account's oauthAccount entry (Remote Control
+# needs it; copied only after the scan finds no real value in it). Root only: runuser, systemctl.
+SPU=claude-signin SPD="$R/var/lib/claude-signin" SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py"
+asp() { runuser -u "$SPU" -- env -i HOME="$SPD/login" PATH="$SPD/login/.local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
+  DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 "$@"; }
+spy() { asp /usr/bin/python3 -I -B "$SPY" "$@"; }
+sp_stop() { systemctl stop claude-signin-proxy.service || fail "cannot stop claude-signin-proxy.service"; }
+# The VM's claude user writes its own file (a link it planted there is replaced, never written through).
+vm_put() { vm "sudo -u claude -H /usr/bin/env -i HOME=/home/claude /bin/sh -c 'umask 077 && mkdir -p /home/claude/.claude && rm -f \"\$1.new\" && cat >\"\$1.new\" && mv -f \"\$1.new\" \"\$1\"' _ /home/claude/$1"; }
+proxy_signin() {
+  local w x
+  [ "$me" = root ] || fail "with SIGNIN_PROXY=on: sudo claude-vm signin"
+  [ -d "$SPD/state" ] && [ -f "$SPY" ] || fail "the sign-in proxy is not installed (SIGNIN_PROXY=on, then sudo claude-vm-install)"
+  vm true || fail "the VM does not answer (claude-vm status)"
+  w="$SPD/work"
+  [ ! -L "$w" ] || fail "$w is a link"
+  [ -d "$SPD/login" ] && [ ! -L "$SPD/login" ] || install -d -m 700 -o "$SPU" -g "$SPU" "$SPD/login"
+  rm -rf "$w" && install -d -m 700 -o "$SPU" -g "$SPU" "$w"
+  if [ ! -x "$SPD/login/.local/bin/claude" ]; then
+    echo "claude-vm: installing Claude Code for the box's sign-in (as $SPU)"
+    asp curl -fsSL --proto '=https' -o "$SPD/work/install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
+    asp bash "$SPD/work/install.sh" >/dev/null 2>&1 || fail "the Claude Code installer failed"
+  fi
+  sp_stop
+  # A sign-in again (after REAL REFRESH REJECTED): the old grant is ended upstream if it still lives.
+  [ ! -s "$SPD/state/state.json" ] || spy revoke --state-dir "$SPD/state" || echo "claude-vm: the old sign-in was not revoked upstream (it may have ended already)"
+  echo "claude-vm: sign in: open the URL below on the PC, sign in, paste the code here"
+  asp claude auth login || true
+  [ -f "$SPD/login/.claude/.credentials.json" ] || fail "the sign-in did not finish (no .credentials.json); nothing changed in the VM"
+  x=0
+  spy init --state-dir "$SPD/state" --login "$SPD/login/.claude/.credentials.json" --fake-login "$w/fake-creds.json" || x=$?
+  asp shred -u "$SPD/login/.claude/.credentials.json" # from here the proxy's state.json holds the only copy
+  [ "$x" = 0 ] || fail "proxy.py init failed; nothing changed in the VM"
+  if [ -f "$SPD/login/.claude.json" ]; then
+    asp /usr/bin/python3 -I -c 'import json, sys; j = json.load(open(sys.argv[1])); a = j.get("oauthAccount"); json.dump(a, open(sys.argv[2], "w")) if isinstance(a, dict) else None' \
+      "$SPD/login/.claude.json" "$w/account.json" || true
+    if [ -s "$w/account.json" ]; then
+      spy scan --state-dir "$SPD/state" --uid "$(id -u "$SPU")" --extra "$w/account.json" >/dev/null 2>&1 || fail "the account entry held a real value: not copied, nothing changed in the VM"
+    fi
+  fi
+  vm_put .claude/.credentials.json <"$w/fake-creds.json" || fail "the VM did not take the fake sign-in"
+  if [ -s "$w/account.json" ]; then
+    vm "sudo -u claude -H /usr/bin/python3 -I -c 'import json, os, sys
+p = \"/home/claude/.claude.json\"; a = json.load(sys.stdin)
+try: j = json.load(open(p))
+except FileNotFoundError: j = {}
+j[\"oauthAccount\"] = a; t = p + \".new\"
+fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600); os.write(fd, json.dumps(j, indent=2).encode()); os.close(fd); os.replace(t, p)'" <"$w/account.json" ||
+      fail "the VM did not take the account entry"
+  fi
+  rm -rf "$w"
+  systemctl start claude-signin-proxy.service && systemctl is-active --quiet claude-signin-proxy.service || fail "claude-signin-proxy.service does not run (journalctl -u claude-signin-proxy)"
+  echo "claude-vm: signed in; the real sign-in stays in the box's proxy, the VM holds fakes"
+}
+proxy_signout() {
+  [ "$me" = root ] || fail "with SIGNIN_PROXY=on: sudo claude-vm signout"
+  [ -f "$SPY" ] || fail "the sign-in proxy is not installed"
+  sp_stop
+  x=0
+  [ ! -s "$SPD/state/state.json" ] || spy revoke --state-dir "$SPD/state" || x=$?
+  [ "$x" = 0 ] || fail "the sign-in was not ended upstream: the proxy stays stopped; sign out of all devices at claude.ai, then run this again"
+  asp rm -f "$SPD/state/state.json"
+  vm "sudo -u claude rm -f /home/claude/.claude/.credentials.json" || fail "the VM did not remove its fake sign-in (the real one is ended)"
+  echo "claude-vm: signed out; the box's sign-in is ended upstream and the proxy stopped"
+}
+
 cmd="$1"
 shift
 case "$cmd" in
@@ -363,8 +430,8 @@ case "$cmd" in
     x="$(env -i "PATH=$PATH" "HOME=$H" ${R:+"BOX_ROOT=$R"} SSH_ORIGINAL_COMMAND=sh "$SV" </dev/null 2>&1)" && fail "box-sync-serve ran sh"
     [[ "$x" == "box-sync-serve: refused: only "* ]] || fail "box-sync-serve failed sh, but not by refusing it: $(clean <<<"$x" | tail -1)"
     echo "claude-vm: OK: $P pushed at $c" ;;
-  signin) args $# 0 0; mode login; vmt "$AST claude auth login" ;;
-  signout) args $# 0 0; mode login; vm "$AS claude auth logout" ;;
+  signin) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signin; else vmt "$AST claude auth login"; fi ;;
+  signout) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signout; else vm "$AS claude auth logout"; fi ;;
   rc-first)
     # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C. --spawn
     # worktree as claude-rc@ runs it (else it asks for the spawn mode too, 2026-12-08).

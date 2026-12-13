@@ -1,7 +1,7 @@
 // G52 part 5 (plan: .agent-runs/2026-12-07-g52-part5/plan.md, section 7 A): the sign-in proxy
 // (claude-vm/signin-proxy/proxy.py) against a stub Anthropic, offline, as the session user, never root.
 // A small client here stands in for Claude Code: CONNECT, TLS with the kit CA, raw HTTP/1.1.
-// R1-R14 and R16-R21 check behaviour; M1-M11 run one of them on a mutated copy of proxy.py and must see it fail.
+// R1-R14 and R16-R21 check behaviour; M1-M13 run one of them on a mutated copy of proxy.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -698,6 +698,8 @@ const MUTATIONS = [
   ['M9 inference replies recorded: R21 fails', r21, 'keys = [] if infer else S.record_json(body)', 'keys = S.record_json(body)'],
   ['M10 the pin is not compared: R35 fails (a steered refresh forwarded)', r35, 'if pin and pin != want:', 'if False:'],
   ['M11 the stream scrub replaces nothing: R37 fails', r37, 'if r in b: s.replaced += 1; b = b.replace(r, f)', 'pass'],
+  ['M12 the tunnel list is not read: R38 fails', r38, 'return A.tunnel_allow is None or any(', 'return True or any('],
+  ['M13 LAN addresses pass: R38 fails', r38, 'all(ipaddress.ip_address(a[0].split(\'%\')[0]).is_global for a in addrs)', 'True'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -804,3 +806,29 @@ async function r37(file = PROXY) {
   });
 }
 test('R37 W107 A10: a real value split across a stream\'s writes reaches the client as its fake; a spent one cuts the stream; past the cap a gzip reply is scrubbed too', () => r37());
+
+async function r38(file = PROXY) {
+  await inWorld(file, ['--tunnel-allow', 'git.example.org', '--tunnel-allow', '.npm.example.org',
+    '--upstream-map', 'git.example.org=127.0.0.1:1', '--upstream-map', 'evil.example.org=127.0.0.1:1', '--upstream-map', 'a.npm.example.org=127.0.0.1:1'], async (w) => {
+    assert.equal((await connect(w, 'evil.example.org')).status, 403, 'a name not listed: refused before any connect');
+    assert.equal((await connect(w, 'npm.example.org')).status, 403, '.SUFFIX allows the names under it, not itself');
+    assert.equal((await connect(w, 'git.example.org')).status, 502, 'a listed name is tunnelled (port 1: the connect fails, never refused)');
+    assert.equal((await connect(w, 'a.npm.example.org')).status, 502);
+    assert.ok(await until(() => w.events().includes('unswapped evil.example.org:443 refused (not allowed)')), w.events().join('|'));
+    assert.ok(w.events().some((e) => e.startsWith('unswapped git.example.org:443 connect')), w.events().join('|'));
+    const a = await connect(w, API); a.sock?.destroy();
+    assert.equal(a.status, 200, 'Anthropic names are never subject to the list');
+  });
+  const lan = spawnSync('python3', ['-I', '-B', '-c', `import importlib.util as u, sys
+s = u.spec_from_file_location('p', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+print([m.public_addr(h) for h in ('127.0.0.1', '10.1.2.3', '192.168.1.5', '169.254.1.1', '::1', '8.8.8.8')])`, file], { env: ENV, encoding: 'utf8' });
+  assert.equal(lan.stdout.trim(), "[None, None, None, None, None, ('8.8.8.8', 443)]", lan.stderr);
+}
+test('R38 W107 box: --tunnel-allow tunnels only the listed names (exact or .SUFFIX), never to a LAN address; --listen takes an IP only', async () => {
+  await r38();
+  const w = initState();
+  const bad = py(['serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log, '--rehearsal', '--expect-uid', String(UID), '--listen', 'box.lan']);
+  assert.match(bad.stderr, /--listen takes an IP address/);
+  const bad2 = py(['serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log, '--rehearsal', '--expect-uid', String(UID), '--tunnel-allow', '.']);
+  assert.match(bad2.stderr, /--tunnel-allow name is not a host name/);
+});
