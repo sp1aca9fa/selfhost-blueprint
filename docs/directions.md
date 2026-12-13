@@ -52,6 +52,9 @@ and others) wait on the owner's answers in G59.
 
 (A list, not a table: `tools/directions-check.mjs` reads every `| EA<n> |` table row as a direction.)
 
+Other numbers the specs cite (EA14 to EA19, EA21, EA27, EA29) are specs planned in W116's
+classification (`private/reports/2026-12-10-app-specs/classification.md`), not written yet.
+
 - EA6: [Updates after CI](directions/EA6.md) (deepens EA6)
 - EA20: [Web security baseline](directions/EA20.md)
 - EA22: [Claude's fence](directions/EA22.md)

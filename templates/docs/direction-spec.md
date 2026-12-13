@@ -2,8 +2,9 @@
 
 One file per every-app direction that needs more than a line (`docs/directions.md` is the index and
 links each). One or two pages. Written in the blueprint, adopted by each project in its
-`docs/agents.md` "Directions" section. A rule here changes only from the owner's words or an
-owner-approved proposal, with its source.
+`docs/agents.md` "Directions" section. A rule here changes only from the owner's words, an
+owner-approved proposal, or a judgment call Claude logged under G46 with its reason, each with its
+source; a change that departs from a direction is the owner's (W100).
 
 Depth: <spec | spec plus conformance tests | shared package> (why: <the W116 class test that put it here>)
 

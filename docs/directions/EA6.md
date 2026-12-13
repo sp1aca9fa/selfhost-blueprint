@@ -23,29 +23,36 @@ Built first in Saku (`ops/update-server.sh`), then Tora. Deepens `docs/home-serv
 2. The box runs it as `ops/update-server.sh --auto` from `<app>-update.timer` every 5 minutes. By hand
    it prints the CI status as a warning and updates anyway.
 3. In `--auto` mode it updates only to a commit whose check run named exactly `check` concluded
-   `success` on GitHub, read by `ops/ci-status.sh <sha>`, and to exactly that commit
+   `success` on GitHub, read by `ops/ci-status.sh <sha>`, and whose process check passed where the
+   app has one (`docs/ci.md`, "Process check"), and to exactly that commit
    (`git merge --ff-only <sha>`), never a later one that arrived meanwhile.
 4. The CI job id in `ci.yml` is `check`. Renaming it holds every update back.
 5. The update takes the jobs lock, `~/.local/state/<app>/locks/jobs.lock` (a file holding the
    holder's process ID), before it changes anything. While it holds the lock no job starts; while a
-   job holds the lock the update waits and tries again at the next tick.
+   job holds the lock the update waits and tries again at the next tick. A lock whose holder process
+   no longer runs is removed and taken.
 6. When any step fails, it goes back to the commit before and to the Node version before (the link
    `~/.local/share/<app>/node`), keeps that version running, tells the admins, writes
    `~/.local/state/<app>/update-failed`, and does not try that commit again until a newer push.
    Migrations are add-only, so going back needs no down-migration.
-7. A commit CI failed on is handled like a failed update at once, with step `ci` and its own admin text.
-8. When the box has gone 24 hours without updating while CI is not green (counted from the box's own
-   commit), the admins are told once, and once more if the wait moves to a process check.
+7. A commit CI (or the process check) failed on is handled like a failed update at once, with step
+   `ci` (or `process`) and its own admin text.
+8. When a commit has waited 24 hours for a passing CI run, counted from the first check that found a
+   commit waiting while the box stayed on its commit (a newer push does not restart the clock; an
+   update does), the admins are told once. If the wait then moves to a process check with no run or
+   no answer, they are told once more, naming the process check, on the same clock. A reported
+   failure starts a new wait with its own clock.
 9. A repo with uncommitted changes is not updated.
 10. The restart uses one sudoers rule that allows only `systemctl restart <app>-app`.
 11. `<APP>_UPDATE_REQUIRE_CI=0` turns the CI gate off. It is for a fork without CI; a box that runs the
     owner's own app never sets it.
-12. The script logs to `~/.local/state/<app>/update.log` (format: EA23) and the result goes to the
+12. The script logs to `update.log` in the app's log folder (place and format: EA23 rules 1-2) and the result goes to the
     app's activity log.
 13. Every app's git repo has a remote named `box`; `origin` of a public repo is its `github.com` https
     address, not an ssh alias.
 14. CI runs on every push to `main`; its tests are deterministic (no live network, no clock races); a
-    red run is fixed first and never retried until green, never skipped.
+    red run is fixed by a new commit before other work, never re-run in the hope it turns green, and
+    never skipped.
 15. The private submodule is not gated by CI; the main repo's commit is.
 16. A Go app replaces the Node steps (install Node, install packages) with its build step and keeps
     every other rule, including the lock and the rollback to the earlier binary.
@@ -57,9 +64,9 @@ section 7 names the cases).
 
 | Key | English |
 |---|---|
-| `alerts.update.failed` | Update to <<commit>> failed at step <<step>>. The box went back to the earlier version. |
-| `alerts.update.ciFailed` | CI failed on <<commit>>. The box stays on the earlier version. |
-| `alerts.update.waiting` | The box has waited 24 hours for a passing CI run on <<commit>>. |
+| `alerts.update.failed` | Update to {commit} failed at step {step}. The box went back to the earlier version. |
+| `alerts.update.ciFailed` | CI failed on {commit}. The box stays on the earlier version. |
+| `alerts.update.waiting` | The box has waited 24 hours for a passing CI run on {commit}. |
 
 ## What each app may choose
 - The extra steps (build, restart, plug-in load check, tests after install) and their order, after
