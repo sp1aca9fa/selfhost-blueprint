@@ -825,48 +825,73 @@ test('claude-vm-check hourly: a ~/.claude link replaced in the VM reaches the st
   assert.match(sent(), /claude-vm status \(exit 1\): .*links: ~\/\.claude\/agents is not root's link to \/opt\/claude-vm\/base\/current\/claude\/agents/);
 });
 
-test('claude-vm-check hourly (vm-parity fix round 2 item 5): stop gate errors alert when the 24 h count rose since the last run; the same count pings', () => {
+test('claude-vm-check hourly (vm-parity fix round 2 item 5, part 2a F-1): stop gate errors alert when the newest is later than the last run saw, also when an old one aged out the same hour; the same errors ping; a count from before F-1 is compared once', () => {
   w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
   conf('VM_HC_URL', 'https://hc.example/ping/vm');
   const pings = () => log().filter((l) => /^curl .* https:\/\/hc\.example\/ping\/vm$/.test(l)).length;
   const ok = 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nbase: 1111111 installed (the pin)\nrules: 2222222 installed (the pin)\nlinks: ok\n';
-  const hooks = (n) => w(f('status'), `${ok}hooks: stop gate errors in 24 h: ${n}${n ? ' (each allowed a stop; journalctl -t claude-vm-hook in the VM)' : ''}\n`);
+  const hooks = (n, t) => w(f('status'), `${ok}hooks: stop gate errors in 24 h: ${n}${n ? ` (last at ${t ?? 'unknown'}; each allowed a stop; journalctl -t claude-vm-hook in the VM)` : ''}\n`);
+  const at = (t) => new Date(t * 1000).toISOString().replace(/^(\S+)T(\d\d:\d\d).*/, '$1 $2 UTC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const HKE = r(`${ST}/claude-vm-hook-errors.last`);
+  const T = 1765000000;
   w(f('status-rc'), '0');
   hooks(0);
   check();
   assert.equal(sent(), '');
   assert.equal(pings(), 1);
   assert.equal(read(HKE), '0\n');
-  // a rise: alerted, no ping
-  hooks(3);
+  // a rise from the count 0 (the form before F-1): compared as a count once, then the epoch is kept
+  hooks(3, T);
   tick(3600);
   check();
-  assert.match(sent(), /claude-vm: stop gate errors in 24 h: 3 \(was 0 at the last hourly check; each allowed a stop\): a session may have ended without its hand-off check \(journalctl -t claude-vm-hook in the VM; tell Claude\)/);
+  assert.match(sent(), new RegExp(`claude-vm: stop gate errors in 24 h: 3 \\(was 0 at the last hourly check; the last at ${at(T)}; each allowed a stop\\): a session may have ended without its hand-off check \\(journalctl -t claude-vm-hook in the VM; tell Claude\\)`));
   assert.equal(pings(), 1);
-  // the next run, the same count: no alert, and it pings (round 1 held the ping all day)
+  assert.equal(read(HKE), `${T}\n`);
+  // the next run, the same errors: no alert, and it pings (round 1 held the ping all day)
   fs.rmSync(f('sent'));
   tick(3600);
   check();
   assert.equal(sent(), '');
   assert.equal(pings(), 2);
-  // another rise the same day: alerted again
-  hooks(4);
+  // a newer error: alerted with its time
+  hooks(4, T + 100);
   tick(3600);
   check();
-  assert.match(sent(), /stop gate errors in 24 h: 4 \(was 3 at the last hourly check/);
-  // fewer (aged out): no alert, the new base; unknown: nothing alerted, the base kept
+  assert.match(sent(), new RegExp(`claude-vm: stop gate error at ${at(T + 100)}, new since the last hourly check \\(4 in 24 h; each allowed a stop\\)`));
+  // F-1: an old error aged out and a new one came in the same hour: the count is unchanged, still alerted
   fs.rmSync(f('sent'));
-  hooks(1);
+  hooks(4, T + 200);
   tick(3600);
   check();
-  assert.equal(sent(), '');
-  assert.equal(read(HKE), '1\n');
+  assert.match(sent(), new RegExp(`stop gate error at ${at(T + 200)}, new since`));
+  assert.equal(read(HKE), `${T + 200}\n`);
+  // fewer, the same newest: no alert; unknown and none: nothing alerted, the epoch kept
+  fs.rmSync(f('sent'));
+  hooks(1, T + 200);
+  tick(3600);
+  check();
   w(f('status'), `${ok}hooks: unknown (the journal could not be read)\n`);
   tick(3600);
   check();
+  hooks(0);
+  tick(3600);
+  check();
   assert.equal(sent(), '');
-  assert.equal(read(HKE), '1\n');
+  assert.equal(read(HKE), `${T + 200}\n`);
+  // errors with no time: alerted every run, the epoch kept
+  hooks(2);
+  tick(3600);
+  check();
+  assert.match(sent(), /claude-vm: stop gate errors in 24 h: 2, time unknown \(each allowed a stop\)/);
+  assert.equal(read(HKE), `${T + 200}\n`);
+  // a count from before F-1 above the new count: no alert, the epoch stored
+  fs.rmSync(f('sent'));
+  w(HKE, '5\n');
+  hooks(2, T + 300);
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(read(HKE), `${T + 300}\n`);
 });
 
 test('claude-vm-check hourly (vm-parity fix round 2 item 6): a STALE pin, with the status green, alerts once per kind and pin under its own state, again after 24 h; the runs between ping', () => {

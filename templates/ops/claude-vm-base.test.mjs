@@ -114,7 +114,7 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   // fix round 1 item 5: the VM's journal, the hook-dispatch lines only ($FAKE/journal; $FAKE/journal-fail: unreadable)
   exe(join(FAKE, 'bin/journalctl'), `echo "journalctl $*" >>"$FAKE/log"
 [ ! -f "$FAKE/journal-fail" ] || exit 1
-cat "$FAKE/journal" 2>/dev/null; exit 0`);
+case " $* " in *" short-unix "*) awk '{ printf "%d.000042 vm claude-vm-hook[42]: %s\\n", 1765000000 + NR, $0 }' "$FAKE/journal" 2>/dev/null ;; *) cat "$FAKE/journal" 2>/dev/null ;; esac; exit 0`);
   exe(join(FAKE, 'bin/stat'), `if [ "$1 $2" = "-c %U %a" ]; then
   o="$(awk -v p="$3" '$1 == p { o = $2 } END { print o }' "$FAKE/owners" 2>/dev/null)"
   echo "\${o:-root} $(/usr/bin/stat -c %a "$3")"
@@ -471,8 +471,8 @@ test('fix round 1 item 5: base status counts the stop gate\'s "allowed after an 
     + 'base/stop-gate.mjs: stop-gate: allowed after an error: again\n');
   let a = ops(['base', 'status']);
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /^hooks: stop gate errors in 24 h: 2 \(each allowed a stop; journalctl -t claude-vm-hook in the VM\)$/m);
-  assert.ok(read(join(FAKE, 'log')).split('\n').includes('journalctl -q --no-pager -o cat -t claude-vm-hook --since=-24h'));
+  assert.match(a.out, /^hooks: stop gate errors in 24 h: 2 \(last at 1765000005; each allowed a stop; journalctl -t claude-vm-hook in the VM\)$/m);
+  assert.ok(read(join(FAKE, 'log')).split('\n').includes('journalctl -q --no-pager -o short-unix -t claude-vm-hook --since=-24h'));
   w(join(FAKE, 'journal-fail'));
   a = ops(['base', 'status']);
   assert.equal(a.code, 0, a.out);

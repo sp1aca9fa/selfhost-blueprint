@@ -194,9 +194,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   by `sudo claude-vm base-advance` (both kinds to GitHub's main; it fetches and checks origin/main
   against GitHub first, so no sync is needed; the copy is made again). A rules or agent change pushed from the PC therefore waits for that command.
   `claude-vm status` shows each kind's pin, `pin behind origin/main by <n>`, the links, and how many
-  times the stop gate allowed a stop after an error in 24 h (`hooks:`; each such line goes to the
-  VM's journal under `claude-vm-hook`, and the hourly check alerts when that count rose since its
-  last run). A pin behind for over 24 h while a file the copy takes changed shows a `STALE` line.
+  times the stop gate allowed a stop after an error in 24 h, with the newest one's time (`hooks:`;
+  each such line goes to the VM's journal under `claude-vm-hook`). The hourly check alerts when the
+  newest is later than the one its last run saw (state in `claude-vm-hook-errors.last`), so an old
+  error leaving the 24 h cannot hide a new one; errors with no time alert every run). A pin behind for over 24 h while a file the copy takes changed shows a `STALE` line.
   That line is information, so the status stays green, but the hourly check alerts on it on its own:
   once for each kind and pin, then once a day while it lasts (state in `claude-vm-base-stale`). A
   change only elsewhere in the repo never counts. The comparison rehashes every object, as the copy

@@ -691,13 +691,16 @@ base_status() {
 # hooks_line (fix round 1 item 5): the stop gate's "allowed after an error" lines that hook-dispatch put in the
 # journal (tag claude-vm-hook) over the last 24 h, counted: only lines the dispatcher wrote for the stop gate
 # itself ("base/stop-gate.mjs: stop-gate: allowed after an error", fix round 2 item 7; the slug gate quotes a
-# description, which could hold the phrase). Information, never red: claude-vm-check alerts when the count rose
-# since its last run. The journal unreadable: unknown, never 0.
+# description, which could hold the phrase). Part 2a F-1: also the newest one's time ("last at <epoch>", from
+# -o short-unix), since claude-vm-check alerts on a newer time, not a higher count (an old error aging out the
+# same hour hid a new one). Information, never red. The journal unreadable: unknown, never 0.
 hooks_line() {
-  local j n
-  if j="$(journalctl -q --no-pager -o cat -t claude-vm-hook --since=-24h 2>/dev/null)"; then
-    n="$(grep -c '^base/stop-gate\.mjs: stop-gate: allowed after an error' <<<"$j" || true)"
+  local j n t
+  if j="$(journalctl -q --no-pager -o short-unix -t claude-vm-hook --since=-24h 2>/dev/null)"; then
+    read -r n t < <(awk '{ e = $1; if (!sub(/^[0-9]+\.[0-9]+ [^ ]+ claude-vm-hook(\[[0-9]+\])?: /, "")) next
+      if (index($0, "base/stop-gate.mjs: stop-gate: allowed after an error") == 1) { n++; split(e, p, "."); t = p[1] } }
+      END { print n + 0, t }' <<<"$j")
     if [ "$n" = 0 ]; then echo "hooks: stop gate errors in 24 h: 0"
-    else echo "hooks: stop gate errors in 24 h: $n (each allowed a stop; journalctl -t claude-vm-hook in the VM)"; fi
+    else echo "hooks: stop gate errors in 24 h: $n (last at ${t:-unknown}; each allowed a stop; journalctl -t claude-vm-hook in the VM)"; fi
   else echo "hooks: unknown (the journal could not be read)"; fi
 }
