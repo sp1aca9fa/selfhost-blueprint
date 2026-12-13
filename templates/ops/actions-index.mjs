@@ -563,20 +563,29 @@ export function check(indexPath) {
 export const NO_COMMAND = '(no command)';
 const NUMBERED = /^\s*\d+[.)]\s/;
 export function stepWarnings(items) {
+  // W132 review: a step is its numbered line plus the lines indented under it (a code block opened in it runs to
+  // its close); a numbered line deeper than the list's first one is a sub-step, part of its parent's text; a
+  // heading, a quote or a line back at the list's indent ends the step, so text after the list excuses nothing.
   const warnings = [];
+  const indent = (l) => l.match(/^\s*/)[0].length;
+  const isFence = (l) => /^\s*(\d+[.)]\s+)?(```|~~~)/.test(l);
   for (const item of items) {
     if (item.error || item.header.kind !== 'step' || item.header.status === 'done') continue;
     const steps = [];
-    let fenced = false;
+    let fenced = false, base = null, cur = null;
     for (const line of item.body.split('\n')) {
-      const fence = /^\s*(\d+[.)]\s+)?```/.test(line);
-      if (!fenced && !/^\s*>/.test(line) && NUMBERED.test(line)) steps.push([line]);
-      else if (steps.length) steps[steps.length - 1].push(line);
-      if (fence) fenced = !fenced;
+      if (fenced) { if (cur) cur.push(line); if (isFence(line)) fenced = false; continue; }
+      const quote = /^\s*>/.test(line), heading = /^\s*#/.test(line);
+      if (!quote && !heading && NUMBERED.test(line) && (base === null || indent(line) <= base)) {
+        base = indent(line); cur = [line]; steps.push(cur);
+      } else if (cur && (quote || heading || (line.trim() && indent(line) <= base))) cur = null;
+      else if (cur) cur.push(line);
+      if (isFence(line)) fenced = true;
     }
+    if (fenced) warnings.push(`${item.file}: a code block is not closed: close it, or the steps after it are not checked`);
     for (const [first, ...rest] of steps) {
       const text = [first, ...rest].join('\n');
-      if (/`|\bClaude\b|Expected/.test(text) || text.includes(NO_COMMAND)) continue;
+      if (/`|~~~|Expected|\bClaude (?:runs|checks|does|will|reads|verifies|writes)\b|\(Claude\)/.test(text) || text.toLowerCase().includes(NO_COMMAND)) continue;
       warnings.push(`${item.file}: step "${first.trim().slice(0, 60)}" has no command: give a paste-ready block (and "Expected:"), or mark it ${NO_COMMAND}`);
     }
   }

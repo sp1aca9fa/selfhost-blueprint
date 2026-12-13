@@ -1080,10 +1080,18 @@ test('W132: check warns on a numbered line of an open step item with no command,
     '     Expected: `ok`',
     '  3. Paste `box-status` in a WSL terminal.',
     '  4. Claude checks the result.',
-    '  5. Close every Claude-free window (no command)',
+    '  5. Close every other window (No command)',
     '  6. Write repos.json by hand',
     '     as usual.',
     '> owner: 1. my note, not a step',
+    '7. Open Claude Code and log in',
+    '8. Do:',
+    '   1. open the folder',
+    '   2. `ls`',
+    '9) Paste `x`',
+    '10. Back up the db by hand',
+    '',
+    'See the Claude checks below, `cp` is fine.',
   ].join('\n');
   const { dir, index } = setup({
     'S1.md': item('S1', 'step', '', body),
@@ -1096,10 +1104,17 @@ test('W132: check warns on a numbered line of an open step item with no command,
   build(index);
   assert.deepEqual(check(index), []);
   const w = stepWarnings(readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => ({ file: f, ...parseItem(read(dir, f)) })));
-  assert.equal(w.length, 2);
+  assert.deepEqual(w.map((x) => x.match(/step "(\d+)/)[1]), ['1', '6', '7', '10']);
   assert.match(w[0], /^S1\.md: step "1\. Stop the app/);
   assert.match(w[1], /^S1\.md: step "6\. Write repos\.json/);
+  const one = (b) => stepWarnings([{ file: 'X.md', ...parseItem(item('X', 'step', '', b)) }]);
+  assert.equal(one('1. Run\n   ~~~\n   ls\n   ~~~').length, 0, 'a ~~~ block is a command');
+  assert.deepEqual(one('1. Run\n   ```\n   ls\n2. Write a file by hand').map((x) => /not closed/.test(x)), [true], 'an open block is named');
   const run = spawnSync(process.execPath, [TOOL, 'check', index], { encoding: 'utf8' });
   assert.equal(run.status, 0);
-  assert.equal(run.stdout.split('\n').filter((l) => l.startsWith('warning: S1.md: step')).length, 2);
+  assert.equal(run.stdout.split('\n').filter((l) => l.startsWith('warning: S1.md: step')).length, 4);
+  writeFileSync(join(dir, 'C1.md'), item('C1', 'decision', '', '1. Changed after the build.').replace('title: ', 'title: new '));
+  const stale = spawnSync(process.execPath, [TOOL, 'check', index], { encoding: 'utf8' });
+  assert.equal(stale.status, 1, 'a real problem still fails check');
+  assert.equal(stale.stdout.split('\n').filter((l) => l.startsWith('warning: S1.md: step')).length, 4);
 });
