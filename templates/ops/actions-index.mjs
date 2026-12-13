@@ -7,7 +7,9 @@
 //                                                    build (actions/.last-index) into the items, then
 //                                                    rebuild it (on any problem, nothing is written)
 //   node ops/actions-index.mjs check <actions.md>    exit 1 if the index is stale, a header is bad,
-//                                                    an item file passes 40 lines or the index 200
+//                                                    an item file passes 40 lines or the index 200;
+//                                                    warns (exit unchanged) on a numbered line of an
+//                                                    open step item with no command (W132)
 //   node ops/actions-index.mjs new <actions.md> <kind> <prefix> <title>
 //                                                    a new item file with the next free id,
 //                                                    created exclusively (two sessions never clash)
@@ -550,6 +552,37 @@ export function check(indexPath) {
   return problems;
 }
 
+/**
+ * W132: every numbered line of an open `step` item is a paste-ready command. A numbered line (with
+ * the lines under it, to the next numbered line) passes when it holds a backtick (an inline command
+ * or a fenced block), names Claude (a step Claude runs or checks), holds "Expected", or is marked
+ * `(no command)` by its writer (a step with nothing to paste, such as "close every Claude session").
+ * Numbered lines inside a fenced block or an owner quote are not steps. Warnings, not problems: the
+ * writer fixes or marks them, and check's exit status is unchanged (projects run check in CI).
+ */
+export const NO_COMMAND = '(no command)';
+const NUMBERED = /^\s*\d+[.)]\s/;
+export function stepWarnings(items) {
+  const warnings = [];
+  for (const item of items) {
+    if (item.error || item.header.kind !== 'step' || item.header.status === 'done') continue;
+    const steps = [];
+    let fenced = false;
+    for (const line of item.body.split('\n')) {
+      const fence = /^\s*(\d+[.)]\s+)?```/.test(line);
+      if (!fenced && !/^\s*>/.test(line) && NUMBERED.test(line)) steps.push([line]);
+      else if (steps.length) steps[steps.length - 1].push(line);
+      if (fence) fenced = !fenced;
+    }
+    for (const [first, ...rest] of steps) {
+      const text = [first, ...rest].join('\n');
+      if (/`|\bClaude\b|Expected/.test(text) || text.includes(NO_COMMAND)) continue;
+      warnings.push(`${item.file}: step "${first.trim().slice(0, 60)}" has no command: give a paste-ready block (and "Expected:"), or mark it ${NO_COMMAND}`);
+    }
+  }
+  return warnings;
+}
+
 // ---- the lock (W39): one writing run at a time per items folder ----
 
 export const LOCK = '.lock';
@@ -1018,6 +1051,7 @@ function main(argv) {
     if (cmd === 'check') {
       const problems = check(path);
       for (const p of problems) process.stdout.write(`${p}\n`);
+      for (const w of stepWarnings(loadItems(itemsDir(path)))) process.stdout.write(`warning: ${w}\n`);
       return problems.length ? 1 : 0;
     }
     return 0;

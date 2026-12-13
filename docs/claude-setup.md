@@ -294,6 +294,12 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   ---
   <the item, as before>
   ```
+  In a `step` item the owner runs (W132, the owner's words 2026-12-12: "just commands to copy and
+  paste, for security too"), every numbered step is a paste-ready command block with its
+  "Expected:" output, never "as usual", "back up X" or a file to write by hand; a step with nothing
+  to paste (a click in an app, closing a window) says so with `(no command)`. `check` prints a
+  `warning:` line for a numbered line of an open step item (with the lines under it) that holds no
+  backtick, no "Claude" and no "Expected" and is not marked; warnings leave its exit status as it is.
   The owner answers in the item file (a line starting `> owner:`), or anywhere under its index
   line: at the next build, whatever changed between the markers since the last build (recorded in
   `actions/.last-index`, committed with the items) moves into the items, each block quoted as
@@ -310,7 +316,7 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   the file is still there (build once more with the key, then delete the file). `build <index>` rebuilds; `check <index>` fails on a stale index or owner edits waiting
   in it, a bad header, a file not named `<id>.md`, a duplicate id, an item over 40 lines or an index
   over 200 (the whole file: the work log may live in a linked file), so neither grows back
-  unnoticed; detail too long for an item goes word for word in `actions/detail/` (not indexed, not
+  unnoticed (it also warns on step lines with no command, above); detail too long for an item goes word for word in `actions/detail/` (not indexed, not
   capped, never needed to decide; before shortening, the fact list of `/build` section 6). Filters
   are plain searches over the headers (for example `grep -l 'blocks: .*B4' actions/*.md`). `split
   <actions.md>` migrates a whole-text file once: it copies each item's text as it was (a `- [ ]`

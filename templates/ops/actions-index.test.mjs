@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { URL, fileURLToPath } from 'node:url';
 import {
   DEFAULT_CONFIG, END, LOCK_WAIT_ENV, START, build, testHooks, check, doneItem, formatItem, headerProblems, loadConfig, newItem, ownerWroteLast, parseItem,
-  split, titleOf,
+  split, stepWarnings, titleOf,
 } from './actions-index.mjs';
 
 function setup(items, config) {
@@ -1068,4 +1068,38 @@ test('done writes in place when the sandbox refuses the rename (EBUSY, W90), and
     assert.match(readFileSync(join(third.dir, '..', 'actions-done.md'), 'utf8'), /: C4 \(/);
     assert.deepEqual(tmps(join(third.dir, '..')), []);
   } finally { fs.renameSync = real; syncBuiltinESMExports(); }
+});
+
+test('W132: check warns on a numbered line of an open step item with no command, exit unchanged', () => {
+  const body = [
+    '- [ ] Do the thing:',
+    '  1. Stop the app and back up its database.',
+    '  2. ```bash',
+    '     1. not a step, inside the block',
+    '     ```',
+    '     Expected: `ok`',
+    '  3. Paste `box-status` in a WSL terminal.',
+    '  4. Claude checks the result.',
+    '  5. Close every Claude-free window (no command)',
+    '  6. Write repos.json by hand',
+    '     as usual.',
+    '> owner: 1. my note, not a step',
+  ].join('\n');
+  const { dir, index } = setup({
+    'S1.md': item('S1', 'step', '', body),
+    'S2.md': item('S2', 'step', 'status: done\n', '1. Done, so not checked.'),
+    'C1.md': item('C1', 'decision', '', '1. Not a step item.'),
+  }, { sections: [
+    { kind: 'step', heading: 'A. Steps', checkbox: true },
+    { kind: 'decision', heading: 'C. Decisions' },
+  ] });
+  build(index);
+  assert.deepEqual(check(index), []);
+  const w = stepWarnings(readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => ({ file: f, ...parseItem(read(dir, f)) })));
+  assert.equal(w.length, 2);
+  assert.match(w[0], /^S1\.md: step "1\. Stop the app/);
+  assert.match(w[1], /^S1\.md: step "6\. Write repos\.json/);
+  const run = spawnSync(process.execPath, [TOOL, 'check', index], { encoding: 'utf8' });
+  assert.equal(run.status, 0);
+  assert.equal(run.stdout.split('\n').filter((l) => l.startsWith('warning: S1.md: step')).length, 2);
 });
