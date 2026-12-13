@@ -48,9 +48,13 @@ HOME_DENY_WRITE = [".ssh", ".bash_profile", ".bash_login", ".bash_logout", ".pro
 # --spawn worktree) does not follow it.
 # Part 2a F-2: the reflogs root's fetch and the move of main append to (git follows a link there); fetch_pre
 # refuses a link before each fetch, and these denies close the seconds between that check and the write.
-REFLOGS = ["logs/HEAD", "logs/ORIG_HEAD", "logs/refs/heads/main", "logs/refs/remotes/origin/main"]
+# REFLOGS: the move of main's, required in a main checkout only (denied elsewhere when there). REMOTE_LOGS (part 2a review item 1): the folders under which root's fetch of origin (every
+# branch) and recv's fetch of box/pc/* append, denied whole in every git folder, submodules' included (a deny
+# on a folder holds for files made under it later; sessions never write remote reflogs).
+REFLOGS = ["logs/HEAD", "logs/ORIG_HEAD", "logs/refs/heads/main"]
+REMOTE_LOGS = ["logs/refs/remotes/origin", "logs/refs/remotes/box"]
 GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
-            "packed-refs"] + REFLOGS
+            "packed-refs"] + REFLOGS + REMOTE_LOGS
 GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs"]
 # Required only in the git folder of a main checkout (ensure_gitdir <g> 1 makes them loose refs).
 MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"] + REFLOGS
@@ -272,7 +276,7 @@ def main(argv):
             trees = []
         for g, main_ref in gits:
             for x in GIT_DENY:
-                deny(f"{g}/{x}", x in GIT_REQUIRED or (main_ref and x in MAIN_REQUIRED))
+                deny(f"{g}/{x}", x in GIT_REQUIRED or x in REMOTE_LOGS or (main_ref and x in MAIN_REQUIRED))
         for t in trees:
             for x in TREE_DENY:
                 deny(f"{t}/{x}", True)

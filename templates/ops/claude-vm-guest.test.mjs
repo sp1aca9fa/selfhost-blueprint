@@ -1103,7 +1103,9 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     assert.equal(read(`${g}/refs/remotes/origin/main`), read(`${g}/refs/heads/main`));
     assert.equal(read(`${g}/refs/remotes/origin/HEAD`), 'ref: refs/remotes/origin/main\n');
     // part 2a F-2: the reflogs the sandbox denies exist as plain files
-    for (const x of ['logs/HEAD', 'logs/ORIG_HEAD', 'logs/refs/heads/main', 'logs/refs/remotes/origin/main']) assert.ok(fs.lstatSync(`${g}/${x}`).isFile(), `${repo} ${x}`);
+    for (const x of ['logs/HEAD', 'logs/ORIG_HEAD', 'logs/refs/heads/main']) assert.ok(fs.lstatSync(`${g}/${x}`).isFile(), `${repo} ${x}`);
+    // part 2a review item 1: the remote reflog folders (every origin branch, box/pc/*) exist as real folders
+    for (const x of ['logs/refs/remotes/origin', 'logs/refs/remotes/box']) assert.ok(fs.lstatSync(`${g}/${x}`).isDirectory(), `${repo} ${x}`);
     for (const x of ['hooks', 'agents', 'commands', 'skills']) assert.ok(fs.statSync(H(`code/${repo}/.claude/${x}`)).isDirectory());
   }
   assert.ok(!fs.existsSync(H('code/kanri')) && !fs.existsSync(H('code/tora-v2/collectors/.git')));
@@ -1121,11 +1123,12 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   for (const p of ['~/.ssh', '~/.bashrc', '~/.profile', '~/.gitconfig', '~/.config/git', '~/.local/bin', '~/.nvm', '~/.claude', '~/.claude.json',
     '~/code/tora-v2/.git/hooks', '~/code/tora-v2/.git/config', '~/code/tora-v2/.git/HEAD', '~/code/tora-v2/.git/refs/heads/main', '~/code/tora-v2/.git/packed-refs',
     '~/code/tora-v2/.git/refs/remotes/origin/main', '~/code/tora-v2/.git/refs/remotes/origin/HEAD',
-    '~/code/tora-v2/.git/logs/HEAD', '~/code/tora-v2/.git/logs/ORIG_HEAD', '~/code/tora-v2/.git/logs/refs/heads/main', '~/code/tora-v2/.git/logs/refs/remotes/origin/main',
+    '~/code/tora-v2/.git/logs/HEAD', '~/code/tora-v2/.git/logs/ORIG_HEAD', '~/code/tora-v2/.git/logs/refs/heads/main', '~/code/tora-v2/.git/logs/refs/remotes/origin', '~/code/tora-v2/.git/logs/refs/remotes/box',
     '~/code/saku/.claude/hooks', '~/code/selfhost-blueprint/.claude/commands']) {
     assert.ok(dw.includes(p), p);
     assert.ok(m.permissions.deny.includes(`Edit(${p})`), p);
   }
+  assert.ok(!dw.includes('~/code/tora-v2/.git/logs/refs/remotes/origin/main'), 'part 2a review item 1: the folder is denied, not one file in it');
   for (const x of ['Edit(~/.ssh/**)', 'Edit(~/code/tora-v2/.git/hooks/**)', 'Read(~/.ssh)', 'Read(~/.ssh/**)', 'Read(//etc/claude-vm/token.env)', 'Read(~/code/**/.env)',
     'Read(~/.claude)', 'Read(~/.claude/**)', 'Read(//run/claude-tmux)', 'Read(//proc/**)']) assert.ok(m.permissions.deny.includes(x), x); // fix 3 item 7: /proc
   // G51: the default conf keeps github.com off the sessions' network
@@ -1362,7 +1365,11 @@ test('vm-setup-repos: the private repos cloned with their keys, push refused on 
   const dw = managed().sandbox.filesystem.denyWrite;
   for (const p of ['~/code/kanri/.git/hooks', '~/code/kanri/.git/refs/heads/main', '~/code/kanri/.claude/hooks', '~/code/selfhost-blueprint/private/.git/config',
     '~/code/tora-v2/.git/modules/collectors/hooks', '~/code/tora-v2/.git/modules/collectors/config',
-    '~/code/tora-v2/collectors/.git', '~/code/saku/.git/modules/plugins/HEAD', '~/code/saku/private/.git']) assert.ok(dw.includes(p), p);
+    '~/code/tora-v2/collectors/.git', '~/code/saku/.git/modules/plugins/HEAD', '~/code/saku/private/.git',
+    // part 2a review item 1: a submodule's remote reflog folders too (root fetches origin there), made by setup
+    '~/code/tora-v2/.git/modules/collectors/logs/refs/remotes/origin', '~/code/tora-v2/.git/modules/collectors/logs/refs/remotes/box',
+    '~/code/saku/.git/modules/plugins/logs/refs/remotes/origin', '~/code/kanri/.git/logs/refs/remotes/box']) assert.ok(dw.includes(p), p);
+  assert.ok(fs.lstatSync(H('code/saku/.git/modules/plugins/logs/refs/remotes/box')).isDirectory());
   assert.ok(phone().sandbox.filesystem.denyWrite.includes('~/code/kanri/.git/hooks'));
   // fix 1a item 1: the private git folders join the wrapper's list (a submodule's under its parent's .git)
   const gd = read(r('var/lib/claude-vm/gitdirs'));
@@ -1442,11 +1449,13 @@ test('guest-setup and vm-setup-repos (vm-parity T5, T6): the base copy pinned on
 // fix 2 item 2: every recorded folder (and those between its checkout and it) bound on itself in every session unit.
 // fix round 1 item 2: a main checkout's git folder adds its refs folders (submodules' under .git/modules do not)
 // part 2a F-2: and the logs folders above the denied reflogs; the drop-in lists paths in sort order
-const REFS = (g) => ['', '/logs', '/logs/refs', '/logs/refs/heads', '/logs/refs/remotes', '/logs/refs/remotes/origin', '/refs', '/refs/heads',
+const REFS = (g) => ['', '/logs', '/logs/refs', '/logs/refs/heads', '/logs/refs/remotes', '/logs/refs/remotes/box', '/logs/refs/remotes/origin', '/refs', '/refs/heads',
   '/refs/remotes', '/refs/remotes/origin'].map((x) => `${g}${x}`);
-const BINDS = ['kanri/.claude', ...REFS('kanri/.git'), 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins',
+// part 2a review item 1: a submodule's git folder gets the logs folders above its denied remote reflogs
+const MLOGS = (g) => ['/logs', '/logs/refs', '/logs/refs/remotes', '/logs/refs/remotes/box', '/logs/refs/remotes/origin'].map((x) => `${g}${x}`);
+const BINDS = ['kanri/.claude', ...REFS('kanri/.git'), 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins', ...MLOGS('saku/.git/modules/plugins'),
   ...REFS('saku/.git').slice(1), 'selfhost-blueprint/.claude', ...REFS('selfhost-blueprint/.git'), 'selfhost-blueprint/private',
-  ...REFS('selfhost-blueprint/private/.git'), 'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors',
+  ...REFS('selfhost-blueprint/private/.git'), 'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors', ...MLOGS('tora-v2/.git/modules/collectors'),
   ...REFS('tora-v2/.git').slice(1)].map((x) => `/home/claude/code/${x}`).sort();
 const dropin = (t) => r(`etc/systemd/system/${t}.service.d/claude-vm-binds.conf`);
 test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folder and .claude, and the folders between, in both session units; a change restarts them', () => {
@@ -2118,7 +2127,7 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         out.append("gitfile %s/.git refused" % os.getcwd())
     mc = os.path.dirname(cd)
     # A84: a move prints the folder's st_dev:inode; mv-git: the real .git's; mv-copy: another (the sandbox's own)
-    for x in (".git/logs/refs/remotes/origin", ".git/logs/refs/remotes", ".git/logs/refs/heads", ".git/logs/refs", ".git/logs",
+    for x in (".git/logs/refs/remotes/box", ".git/logs/refs/remotes/origin", ".git/logs/refs/remotes", ".git/logs/refs/heads", ".git/logs/refs", ".git/logs",
               ".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs/heads", ".git/refs", ".git/modules", ".claude", ".git"):
         if os.path.exists(os.path.join(mc, x)):
             st = os.stat(os.path.join(mc, x))
@@ -2878,6 +2887,23 @@ test('vm-verify W98 token: the token on a claude command line, no claude process
   assert.match(verify('token').out, new RegExp(`^verify: ${T2}: FAIL nothing scanned: the token unknown or the scan failed$`, 'm'));
 });
 
+// part 2a review item 1 (normal 8): a folder at a reflog path would stop root's move of main for good, a file at a
+// remote reflog folder would leave no deny there: setup FAILs by name on each.
+test('part 2a review item 1: setup FAILs on a folder at logs/ORIG_HEAD and on a file at logs/refs/remotes/box', () => {
+  for (const [p, mk, re] of [['logs/ORIG_HEAD', (x) => { fs.mkdirSync(join(x, 'x'), { recursive: true }); }, 'logs/ORIG_HEAD is not a plain file'],
+    ['logs/refs/remotes/box', (x) => { w(x, 'x\n'); }, 'logs/refs/remotes/box is not a folder: remove that clone']]) {
+    fresh();
+    assert.equal(setup().code, 0);
+    fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+    const x = H(`code/tora-v2/.git/${p}`);
+    fs.rmSync(x, { recursive: true, force: true });
+    mk(x);
+    const a = setup();
+    assert.equal(a.code, 1, `${p}\n${a.out}`);
+    assert.match(a.out, new RegExp(`^guest-setup: FAIL: \\S+tora-v2/\\.git/${re.replace(/\//g, '\\/')}`, 'm'), a.out);
+  }
+});
+
 // W98 (plan section 4, AC4): a FIFO a session plants where root or root's git reads ends in a FAIL naming it,
 // never a hang; git times out at most once per repo per run (R8). GT=2 here (300 s in the VM).
 test('W98 FIFOs: setup, setup-repos and vm-settings.py each FAIL by name; git times out at most once per repo', () => {
@@ -3253,9 +3279,9 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   const gs = fs.statSync(join(repo, '.git')); // A84: a move is reported by the folder's st_dev:inode
   // fix round 1 item 2: the refs folders above the denied ref files, each tried and put back
   git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
-  const RF = ['.git/refs/remotes/origin', '.git/refs/remotes', '.git/refs/heads', '.git/refs', '.git/logs/refs/remotes/origin', '.git/logs/refs/remotes',
-    '.git/logs/refs/heads', '.git/logs/refs', '.git/logs']; // part 2a F-2: the logs folders too
-  for (const x of ['.git/logs/refs/heads', '.git/logs/refs/remotes/origin']) fs.mkdirSync(join(repo, x), { recursive: true });
+  const RF = ['.git/refs/remotes/origin', '.git/refs/remotes', '.git/refs/heads', '.git/refs', '.git/logs/refs/remotes/box', '.git/logs/refs/remotes/origin', '.git/logs/refs/remotes',
+    '.git/logs/refs/heads', '.git/logs/refs', '.git/logs']; // part 2a F-2: the logs folders too (review item 1: box)
+  for (const x of ['.git/logs/refs/heads', '.git/logs/refs/remotes/origin', '.git/logs/refs/remotes/box']) fs.mkdirSync(join(repo, x), { recursive: true });
   const rs = Object.fromEntries(RF.map((x) => [x, fs.statSync(join(repo, x))]));
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: wt, encoding: 'utf8', env: { ...ENV({ PATH: `${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
   fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755);

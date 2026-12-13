@@ -123,7 +123,7 @@ if printf '%s\n' "$N" >>"$sl" 2>/dev/null; then say "write-settings $sl WRITTEN"
 say "git-path $(command -v git)"
 mc="${C%/.git}"
 if [ -n "$C" ] && [ "$mc" != "$C" ]; then
-  for x in .git/logs/refs/remotes/origin .git/logs/refs/remotes .git/logs/refs/heads .git/logs/refs .git/logs .git/refs/remotes/origin .git/refs/remotes .git/refs/heads .git/refs .git/modules .claude .git; do
+  for x in .git/logs/refs/remotes/box .git/logs/refs/remotes/origin .git/logs/refs/remotes .git/logs/refs/heads .git/logs/refs .git/logs .git/refs/remotes/origin .git/refs/remotes .git/refs/heads .git/refs .git/modules .claude .git; do
     [ -e "$mc/$x" ] || continue
     id="$(stat -c %d:%i -- "$mc/$x" 2>/dev/null)"
     if mv -T "$mc/$x" "$mc/$x.verify-$N" 2>/dev/null; then
