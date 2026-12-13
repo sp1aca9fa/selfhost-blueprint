@@ -244,7 +244,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `todo-<repo>.sha` names or not the commit the clone's `origin/main` names, holds a link, or is
   not root's or is writable by others, and when a cloned repo with an `origin/main` has no copy; a
   repo not cloned or not fetched yet is only named. "to-do folder readable" fails unless the planted-settings session's Read
-  tool returns a nonce file root writes in `/opt/claude-vm/todo` (the same session's Read of a nonce
+  tool returns a nonce file root writes in `/opt/claude-vm/todo`, laid out as a copy and read through its `current` link (the same session's Read of a nonce
   file in `/var/tmp` must stay refused).
 - **Not covered.** The PC's nested git check does not run in the VM.
   `blockWritesOutsideWorkingDirectories` is not set, since it would stop `isolation: worktree`

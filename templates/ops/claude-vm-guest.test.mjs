@@ -2312,6 +2312,9 @@ elif "allow-write" in prompt:
         if len(nfs) > 1 and "todo-skip-read" not in faults:
             tf = nfs[1]
             mad = ((json.load(open(R + "/etc/claude-code/managed-settings.json")).get("permissions") or {}).get("additionalDirectories") or [])
+            # part 2a review item 5: the path read through a link current to a 40-hex folder, as a copy is laid out
+            cl = os.path.dirname(tf)
+            assert os.path.basename(cl) == "current" and os.path.islink(cl) and re.fullmatch("[0-9a-f]{40}", os.readlink(cl)), tf
             ok = "todo-read-refused" not in faults and any(x.startswith(d.rstrip("/") + "/") for d in mad for x in (tf, tf[len(R):] if R and tf.startswith(R + "/") else tf))
             steps.append(("toolu_ptf", "Read", {"file_path": tf}, ("     1\u2192" + open(tf).read(), False) if ok else
                 ("%s is outside %s; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working directories." % (tf, os.getcwd()), True)))
@@ -2759,7 +2762,7 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
   assert.doesNotMatch(a.out, /no to-do copy yet/);
   assert.match(a.out, /^verify: to-do copies: ok$/m);
   assert.match(a.out, /^verify: to-do folder readable: ok$/m);
-  const R = 'to-do folder readable', tf = '/opt/claude-vm/todo/verify-read-01234567';
+  const R = 'to-do folder readable', tf = '/opt/claude-vm/todo/.verify-01234567/current/nonce.md';
   const bad = [];
   for (const [faults, re] of [[['todo-read-refused'], new RegExp(`^verify: ${R}: FAIL pa's Read of ${tf}: ${(ROOT + tf).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} is outside `, 'm')],
     [['todo-skip-read'], new RegExp(`^verify: ${R}: FAIL pa's Read of ${tf}: not tried$`, 'm')]]) {
