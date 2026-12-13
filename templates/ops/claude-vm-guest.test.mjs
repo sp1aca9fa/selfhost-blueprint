@@ -2789,6 +2789,9 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
   const make = () => todoCopy(repo, sha);
   const C = 'to-do copies';
   const om = `origin/main at ${sha.slice(0, 7)}`;
+  // part 2a re-review N3: origin/main's reflog moved under 10 min ago is a note; older (as here) a FAIL
+  const reflog = (gd, ago) => { const p = join(gd, 'logs/refs/remotes/origin/main'); if (!fs.existsSync(p)) w(p, 'x\n'); const t = Date.now() / 1000 - ago; fs.utimesSync(p, t, t); };
+  reflog(H('code/kanri/.git'), 1200);
   for (const [name, harm, re] of [
     ['a whole copy at another commit than origin/main', () => todoCopy(repo, 'b'.repeat(40)), new RegExp(`^verify: {3}${repo}: copy at bbbbbbb, ${om}$`, 'm')],
     ['no copy while origin/main exists', () => { fs.rmSync(o, { recursive: true }); fs.rmSync(st); }, new RegExp(`^verify: {3}${repo}: no copy, ${om}$`, 'm')],
@@ -2801,6 +2804,17 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
     make(); harm();
     const b = verify();
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${C}` || !re.test(b.out)) bad.push(`${name}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  }
+  // N3: moved under 10 min ago, in a main clone (kanri) and in a submodule's git folder (tora-collectors): a note
+  for (const [rp, gd] of [[repo, H('code/kanri/.git')], ['tora-collectors', H('code/tora-v2/.git/modules/collectors')]]) {
+    reflog(gd, 60);
+    todoCopy(rp, 'b'.repeat(40));
+    const b = verify();
+    if (!/^verify: to-do copies: ok$/m.test(b.out) || !new RegExp(`^verify: {3}${rp}: copy at bbbbbbb, origin/main at [0-9a-f]{7}, moved under 10 min ago \\(the next sync follows\\)$`, 'm').test(b.out)) bad.push(`${rp} moved now: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    reflog(gd, 1200);
+    const c = verify();
+    if (c.code !== 1 || tail(c.out) !== `vm-verify: FAIL ${C}` || !new RegExp(`^verify: {3}${rp}: copy at bbbbbbb, origin/main at [0-9a-f]{7}$`, 'm').test(c.out)) bad.push(`${rp} moved 20 min ago: exit ${c.code}\n${c.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    todoCopy(rp, todoOrigin(rp));
   }
   // no origin/main (not fetched yet) and no copy: named, not a FAIL
   make();

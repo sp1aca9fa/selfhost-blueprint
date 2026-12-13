@@ -459,7 +459,14 @@ for r in "${TODOR[@]}"; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [ -f "$s" ] && [ ! -L "$s" ] || { bad+=("$r: ${s#"$R"} names no commit"); continue; }
   [ "$(readlink "$o/current" 2>/dev/null)" = "$sha" ] && [ -d "$o/$sha" ] && [ ! -L "$o/$sha" ] && [ ! -L "$o" ] ||
     { bad+=("$r: ${o#"$R"}/current is not the copy of $sha"); continue; }
-  [ -z "$om" ] || [ "$om" = "$sha" ] || bad+=("$r: copy at ${sha:0:7}, origin/main at ${om:0:7}")
+  # part 2a re-review N3: a fetch that moved origin/main under 10 min ago (its reflog, a plain file, written then)
+  # is followed by the box's next sync: named, not a FAIL
+  if [ -n "$om" ] && [ "$om" != "$sha" ]; then
+    lg="$g/logs/refs/remotes/origin/main"
+    if [ -f "$lg" ] && [ ! -L "$lg" ] && [ -n "$(find -P "$lg" -maxdepth 0 -mmin -10 2>/dev/null)" ]; then
+      detail "$r: copy at ${sha:0:7}, origin/main at ${om:0:7}, moved under 10 min ago (the next sync follows)"
+    else bad+=("$r: copy at ${sha:0:7}, origin/main at ${om:0:7}"); fi
+  fi
   x="$(find -P "$o" "$o/$sha" \( ! -uid "$u" -o ! -path "$o/current" \( -type l -o -perm /022 \) \) -printf '%p (uid %U, mode %m, type %y)' -quit 2>&1)"
   [ -z "$x" ] || bad+=("${x#"$R"}: a link, not root's, or writable by others")
 done
