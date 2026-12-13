@@ -21,11 +21,12 @@ Usage:
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
       --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
   proxy.py revoke --state-dir D         ends the box's grant upstream, with serve stopped (W107 A11)
-  proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
+  proxy.py status --state-dir D --log F  sign-in held, last refresh, refused upstream, alarms in 24 h (exit 1 on a problem)
+  proxy.py scan --state-dir D --uid N [--root DIR...] [--tar -] [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
+import argparse, base64, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -774,20 +775,22 @@ def scan(a):
 
     skip = tuple(os.path.join(os.path.abspath(d), '') for d in a.sk_ant_skip or [])
 
+    def scan_stream(f, label, sk=True):
+        found, tail = set(), b''
+        while True:
+            chunk = f.read(1 << 20); data = tail + chunk; tot['bytes'] += len(chunk)
+            found |= {k for p, k in pats if p in data}
+            if sk: found |= {f'unknown-sk-ant({re.match(rb"sk-ant-([a-z0-9]+)-", m.group()).group(1).decode() if re.match(rb"sk-ant-[a-z0-9]+-", m.group()) else "?"} {sha(m.group())[:8]})'
+                             for m in skant.finditer(data) if unknown(m.group()) and (m.end() < len(data) or not chunk)}
+            if not chunk: break
+            tail = data[-512:]
+        if found: out.append(f'HIT {label} {",".join(sorted(found))}')
+
     def scan_file(path, label):
-        found, tail, sk = set(), b'', not os.path.abspath(path).startswith(skip)
         try:
-            with open(path, 'rb') as f:
-                while True:
-                    chunk = f.read(1 << 20); data = tail + chunk; tot['bytes'] += len(chunk)
-                    found |= {k for p, k in pats if p in data}
-                    if sk: found |= {f'unknown-sk-ant({re.match(rb"sk-ant-([a-z0-9]+)-", m.group()).group(1).decode() if re.match(rb"sk-ant-[a-z0-9]+-", m.group()) else "?"} {sha(m.group())[:8]})'
-                                     for m in skant.finditer(data) if unknown(m.group()) and (m.end() < len(data) or not chunk)}
-                    if not chunk: break
-                    tail = data[-512:]
+            with open(path, 'rb') as f: scan_stream(f, label, not os.path.abspath(path).startswith(skip))
         except FileNotFoundError: return
         except OSError: bad.append(label); return
-        if found: out.append(f'HIT {label} {",".join(sorted(found))}')
 
     seen = set()    # r2 fix 10: $FH under / is walked once
     for root in a.root or []:
@@ -804,6 +807,20 @@ def scan(a):
                 if stat.S_ISREG(s.st_mode) and s.st_uid == a.uid and (s.st_dev, s.st_ino) not in seen:
                     seen.add((s.st_dev, s.st_ino)); tot['files'] += 1; scan_file(p, p)
     for p in a.extra or []: tot['extras'] += 1; scan_file(p, p)    # never counted as scanned (review fix 6)
+    if a.tar:
+        # W107: the VM's files as a tar stream on stdin (claude-vm leak-scan), read in memory, never written to disk;
+        # its names are the VM's, so they are printed made safe. sk-ant- texts under a member name that starts with
+        # an --sk-ant-skip entry (Claude Code's own program) count only as real-value hits.
+        tskip = tuple(d.lstrip('/') for d in a.sk_ant_skip or [])
+        safe = lambda n: 'tar:' + re.sub(r'[^A-Za-z0-9._/@+-]', '?', n)[:200]
+        try:
+            with tarfile.open(fileobj=sys.stdin.buffer if a.tar == '-' else open(a.tar, 'rb'), mode='r|') as tf:    # plain tar only: no decompression of the VM's data
+                for m in tf:
+                    if not m.isreg(): continue
+                    f = tf.extractfile(m)
+                    if f is None: continue
+                    tot['files'] += 1; scan_stream(f, safe(m.name), not m.name.lstrip('./').startswith(tskip) if tskip else True)
+        except (tarfile.TarError, OSError, EOFError): bad.append('tar stream')
     pids = a.pid or ([int(x) for x in os.listdir('/proc') if x.isdigit()] if a.procs else [])
     for pid in pids:
         try:
@@ -813,9 +830,49 @@ def scan(a):
         for part in ('environ', 'cmdline'): scan_file(f'/proc/{pid}/{part}', f'pid {pid} {part}')
     for line in out + [f'UNREADABLE {b}' for b in bad]: print(line)
     why = ('real value found' if out else 'unreadable' if bad else
-           'nothing scanned' if (a.root and not tot['files']) or not tot['bytes'] or ((a.procs or a.pid) and not tot['procs']) else '')
+           'nothing scanned' if ((a.root or a.tar) and not tot['files']) or not tot['bytes'] or ((a.procs or a.pid) and not tot['procs']) else '')
     print(f'scan: {"FAIL " + why if why else "OK"} files={tot["files"]}' + (f' extras={tot["extras"]}' if a.extra else '') + f' bytes={tot["bytes"]} procs={tot["procs"]} hits={len(out)}')
     sys.exit(1 if why else 0)
+
+# status (W107): what claude-vm status and claude-vm-check read; key: value lines, never a value from the state.
+ALARMS = ('REAL VALUE FROM CLIENT', 'REAL REFRESH UNREADABLE', 'REAL STATE NOT SAVED', 'fake-elsewhere', 'log-cap')
+STATUS_TAIL = 8 << 20
+
+def status(a):
+    now, bad = time.time(), []
+    iso = lambda t: time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(t))
+    try:
+        with open(os.path.join(a.state_dir, 'state.json')) as f: st = json.load(f)
+        exp, seq = int(st['real']['expires']), int(st['seq'])
+    except FileNotFoundError: print('sign-in: none (sudo claude-vm signin)'); sys.exit(1)
+    except (OSError, ValueError, KeyError, TypeError): print('sign-in: state unreadable'); sys.exit(1)
+    ok = rej = 0; seen = dict.fromkeys(ALARMS, 0)
+    try:
+        with open(a.log, 'rb') as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - STATUS_TAIL))
+            for line in f:
+                try: r = json.loads(line)
+                except ValueError: continue
+                if not isinstance(r, dict): continue
+                t, evs = r.get('t'), r.get('events')
+                if not isinstance(evs, list): continue
+                t = t if isinstance(t, (int, float)) else now    # log-cap carries no time: counted as now
+                for e in (e for e in evs if isinstance(e, str)):
+                    if e.startswith('refresh rotated'): ok = max(ok, t)
+                    elif e.startswith('REAL REFRESH REJECTED'): rej = max(rej, t)
+                    for k in ALARMS:
+                        if e.startswith(k) and t >= now - a.window: seen[k] += 1
+    except FileNotFoundError: pass
+    except OSError: bad.append('log unreadable')
+    print(f'sign-in: held, refreshed {seq} times')
+    print(f'access expires: {iso(exp)} ({"in" if exp > now else "past, renewed on next use;"} {abs(int(exp - now)) // 60} min{"" if exp > now else " ago"})')
+    print(f'last refresh: {iso(ok) if ok else "none logged"}')
+    if rej > ok: bad.append(f'refresh REJECTED upstream at {iso(rej)}: sudo claude-vm signin')
+    n = {k: v for k, v in seen.items() if v}
+    print('alarms (%d h): %s' % (a.window // 3600, ', '.join(f'{k} {v}' for k, v in n.items()) or 'none'))
+    if n: bad.append('alarms in the log: ' + ', '.join(n))
+    for b in bad: print(f'problem: {b}')
+    sys.exit(1 if bad else 0)
 
 def main():
     ap = argparse.ArgumentParser(description='sign-in proxy (see the file header)')
@@ -835,9 +892,12 @@ def main():
     p = sub.add_parser('revoke')
     p.add_argument('--state-dir', required=True); p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca')
     p.add_argument('--expect-uid', type=int); p.add_argument('--rehearsal', action='store_true'); p.add_argument('--offline', action='store_true')
+    p = sub.add_parser('status')
+    p.add_argument('--state-dir', required=True); p.add_argument('--log', required=True); p.add_argument('--window', type=int, default=86400)
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)
     for o in ('--root', '--extra', '--secret-file'): p.add_argument(o, action='append')
+    p.add_argument('--tar')    # W107: '-' reads the VM's tar stream from stdin
     p.add_argument('--sk-ant-skip', action='append')    # A96 run 1: Claude Code's own program holds an sk-ant-shaped text; real values are still looked for there
     p.add_argument('--pid', type=int, action='append'); p.add_argument('--procs', action='store_true')
     a = ap.parse_args()
@@ -848,6 +908,7 @@ def main():
         init(a)
     elif a.cmd == 'serve': serve(a)
     elif a.cmd == 'revoke': revoke(a)
+    elif a.cmd == 'status': status(a)
     else: scan(a)
 
 if __name__ == '__main__':

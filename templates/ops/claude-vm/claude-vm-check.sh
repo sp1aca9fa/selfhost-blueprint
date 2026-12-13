@@ -422,6 +422,24 @@ print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
   fi
 fi
 
+# W107 (G52 part 5): with the box's sign-in proxy on, its sign-in refused upstream, an alarm in its log, or the
+# proxy down while a sign-in is held, alerts once a day each (the proxy's own status, never a value).
+if [ "${SIGNIN_PROXY:-off}" = on ] && [ "$HOURLY" = 1 ]; then
+  SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py" SPS="$R/var/lib/claude-signin/state"
+  if [ -s "$SPS/state.json" ]; then
+    systemctl is-active claude-signin-proxy.service >/dev/null 2>&1 ||
+      alert_once signin-proxy-down "claude-signin-proxy.service is not running while a sign-in is held: Claude in the VM cannot reach Anthropic (journalctl -u claude-signin-proxy; sudo systemctl start claude-signin-proxy)"
+    o="$(timeout 60 /usr/bin/python3 -I -B "$SPY" status --state-dir "$SPS" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || {
+      p="$(grep '^problem: ' <<<"$o" | sed 's/^problem: //' | head -3 | tr '\n' ';')"
+      case "$p" in
+        *REJECTED*) alert_once signin-rejected "the box's Claude sign-in was refused by Anthropic: sudo claude-vm signin (${p:0:200})" ;;
+        "") alert_once signin-status "the sign-in proxy's status failed: $(tail -1 <<<"$o" | head -c 200)" ;;
+        *) alert_once signin-alarm "the sign-in proxy logged: ${p:0:250} (sudo claude-vm status; tell Claude)" ;;
+      esac
+    }
+  fi
+fi
+
 # Fix 2 item 5: the hourly success ping, VM_HC_URL only (ping_ok also waits while an alert is queued).
 [ -z "$VM_HC_URL" ] || [ "$HOURLY" = 0 ] || [ "$RAISED" = 1 ] || ping_ok "$NAME: OK: nothing to alert in the hourly run"
 # G52: the trips' check gets the hourly success ping too, while the guard runs and nothing tripped (its queue

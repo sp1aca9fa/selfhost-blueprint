@@ -505,7 +505,7 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   const fpub = read(r('home/owner/.ssh/claude-vm-fetch.pub')).split(' ').slice(0, 2).join(' ');
   assert.match(fpub, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/);
   // G51 (fix 1a): SANDBOX_ALLOW_GITHUB is no when the conf leaves it out
-  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${fpub}"\nSANDBOX_ALLOW_GITHUB=no\n`);
+  assert.equal(read(join(d, 'setup.env')), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${fpub}"\nSANDBOX_ALLOW_GITHUB=no\nSIGNIN_PROXY=off\n`);
   assert.equal(read(join(d, 'vm-git-serve.sh')), read(join(VM, 'guest/vm-git-serve.sh')));
   const stamp = read(f('setup-sha')).trim();
   assert.equal(stamp, sha(fs.readFileSync(f('guest.tar'))));
@@ -1145,6 +1145,10 @@ test('W107: SIGNIN_PROXY=on adds the proxy user, its folders, CA, env and unit, 
   assert.ok(L.includes('systemctl enable claude-signin-proxy.service'));
   assert.ok(!L.some((l) => /^systemctl (restart|start|enable --now) claude-signin-proxy/.test(l)), 'not started: its condition waits for the first sign-in');
   assert.ok(!read(r('etc/selfhost-box/not-apps')).includes('claude-signin-proxy'), 'an app, never in not-apps');
+  // the VM's side: setup.env names the proxy, and the kit CA's public half goes along
+  const g = guestTar();
+  assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=192\.168\.123\.1:3129$/m);
+  assert.equal(read(join(g, 'signin-ca.pem')), read(r('var/lib/claude-signin/ca/ca.pem')));
   fs.writeFileSync(f('log'), '');
   installed();
   // (the fakes keep no owner or enabled state: chown and enable show again; a real box has nothing to change)

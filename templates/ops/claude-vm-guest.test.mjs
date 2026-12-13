@@ -1769,6 +1769,65 @@ test('guest-setup: SANDBOX_ALLOW_GITHUB=yes adds github.com and *.github.com to 
   assert.match(b.out, /FAIL: setup\.env: SANDBOX_ALLOW_GITHUB 'maybe' is not no or yes/);
 });
 
+// W107 (G52 part 5): SIGNIN_PROXY=<ip>:<port> points Claude's own traffic at the box's proxy and installs the kit CA;
+// off (or a setup.env from before it) keeps both files' proxy keys empty and no CA file.
+test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed file (the phone file holds only sandbox keys); off removes them; a bad value, a key in the CA file or a CA file changed after setup are refused', () => {
+  const CA = '-----BEGIN CERTIFICATE-----\nMIIBkit\n-----END CERTIFICATE-----\n';
+  const base = read(join(LIBD, 'setup.env'));
+  w(join(LIBD, 'setup.env'), `${base}SIGNIN_PROXY=192.168.123.1:3129\n`);
+  w(join(LIBD, 'signin-ca.pem'), CA);
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(phone().env, undefined);
+  for (const j of [managed()]) {
+    assert.equal(j.env.HTTPS_PROXY, 'http://192.168.123.1:3129');
+    assert.equal(j.env.https_proxy, 'http://192.168.123.1:3129');
+    assert.equal(j.env.HTTP_PROXY, '');
+    assert.equal(j.env.NODE_EXTRA_CA_CERTS, '/etc/claude-code/signin-ca.pem');
+    assert.equal(j.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com');
+  }
+  assert.equal(read(r('etc/claude-code/signin-ca.pem')), CA);
+  assert.equal(read(r('etc/claude-vm/signin-proxy.conf')), 'SIGNIN_PROXY=192.168.123.1:3129\n');
+  // the CA file changed after setup: the settings are not rebuilt over it
+  w(r('etc/claude-code/signin-ca.pem'), CA.replace('kit', 'other'));
+  const v = setup();
+  assert.equal(v.code, 0, v.out); // setup puts the kit CA back
+  assert.equal(read(r('etc/claude-code/signin-ca.pem')), CA);
+  w(join(LIBD, 'setup.env'), `${base}SIGNIN_PROXY=off\n`);
+  const b = setup();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(managed().env.HTTPS_PROXY, '');
+  assert.equal(managed().env.NODE_EXTRA_CA_CERTS, '/etc/ssl/certs/ca-certificates.crt');
+  assert.ok(!fs.existsSync(r('etc/claude-code/signin-ca.pem')));
+  for (const [val, ca, re] of [['proxy.example:3129', CA, /SIGNIN_PROXY 'proxy\.example:3129' is not off or <ipv4>:<port>/],
+    ['192.168.123.1:3129', `${CA}-----BEGIN PRIVATE KEY-----\n`, /signin-ca\.pem is not one certificate/],
+    ['192.168.123.1:3129', CA + CA, /signin-ca\.pem is not one certificate/]]) {
+    fresh();
+    w(join(LIBD, 'setup.env'), `${read(join(LIBD, 'setup.env'))}SIGNIN_PROXY=${val}\n`);
+    w(join(LIBD, 'signin-ca.pem'), ca);
+    const c = setup();
+    assert.equal(c.code, 1, val);
+    assert.match(c.out, re);
+  }
+});
+
+test('vm-settings.py: --signin-proxy takes <ipv4>:<port> only; a base that sets a proxy or a CA file is refused', () => {
+  assert.equal(setup().code, 0);
+  const gen = (base, extra = []) => spawnSync('python3', ['-I', join(GUEST, 'vm-settings.py'), base, join(GUEST, 'phone-settings.json'), H(''), r('etc/claude-vm/repos.conf'),
+    join(T, 'm.json'), join(T, 'p.json'), ...extra], { encoding: 'utf8' });
+  for (const bad of ['999.1.1.1:3129', '192.168.123.1:80', '192.168.123.1:99999', 'x:3129']) {
+    const p = gen(join(GUEST, 'managed-settings.json'), ['--signin-proxy', bad]);
+    assert.equal(p.status, 1, bad);
+    assert.match(p.stderr, /is not <ipv4>:<port>/);
+  }
+  const m = JSON.parse(read(join(GUEST, 'managed-settings.json')));
+  m.env.HTTPS_PROXY = 'http://elsewhere:8080';
+  w(join(T, 'env', 'managed-settings.json'), JSON.stringify(m));
+  const p = gen(join(T, 'env', 'managed-settings.json'));
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /sets a proxy or a CA file/);
+});
+
 // --- the trust edit ---
 test('vm-trust.py: keeps every key, exits 3 when a change is needed, refuses bad JSON, a link or a foreign folder without writing', () => {
   const tr = (...a) => spawnSync('python3', ['-I', join(GUEST, 'vm-trust.py'), ...a], { encoding: 'utf8' });

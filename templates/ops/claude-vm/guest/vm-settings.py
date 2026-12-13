@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """The managed and phone settings of Claude's VM (A75 plan section 4), with exact paths.
 
-vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>]
+vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--signin-proxy <ipv4>:<port>]
 
 Why generated: on Linux the sandbox skips glob patterns in denyWrite ("Skipping glob write pattern on
 Linux", Claude Code 2.1.335), so `~/code/*/.git/hooks` would protect nothing. Every write deny is spelled
@@ -154,6 +154,17 @@ def todo_dir(arg):
     return TODO
 
 
+PROXY_ENV = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
+SYSTEM_CA, SIGNIN_CA = "/etc/ssl/certs/ca-certificates.crt", "/etc/claude-code/signin-ca.pem"
+
+
+def signin_proxy(arg):
+    m = re.fullmatch(r"((?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}):([1-9][0-9]{3,4})", arg)
+    if not m or int(m.group(2)) > 65535:
+        die(f"--signin-proxy '{arg}' is not <ipv4>:<port>")
+    return arg
+
+
 def repos(conf):
     """(repo, kind, parent, path, submodule name) per line; the name is repos.conf's, written by the owner's
     install, never read from a parent's git objects, which a session can rewrite (fix 3 item 3)."""
@@ -217,15 +228,17 @@ def same_as_main(repo):
 
 
 def main(argv):
-    usage = "usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>]"
+    usage = "usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--signin-proxy <ipv4>:<port>]"
     if len(argv) < 7:
         die(usage)
     base, phone_add, home, conf, out_m, out_p = argv[1:7]
     opts, todo, i = argv[7:], None, 0
-    github = False
+    github, proxy = False, None
     while i < len(opts):
         if opts[i] == "--allow-github" and not github:
             github, i = True, i + 1
+        elif opts[i] == "--signin-proxy" and proxy is None and i + 1 < len(opts):
+            proxy, i = signin_proxy(opts[i + 1]), i + 2
         elif opts[i] == "--todo-dir" and todo is None and i + 1 < len(opts):
             todo, i = todo_dir(opts[i + 1]), i + 2
         else:
@@ -238,6 +251,13 @@ def main(argv):
         die(f"{base} lists {' or '.join(GITHUB)}: only --allow-github (SANDBOX_ALLOW_GITHUB=yes) adds them")
     if github:
         domains.extend(GITHUB)
+    env = managed.setdefault("env", {})
+    if any(env.get(k) for k in PROXY_ENV) or env.get("NODE_EXTRA_CA_CERTS") != SYSTEM_CA:
+        die(f"{base} sets a proxy or a CA file: only --signin-proxy (SIGNIN_PROXY=on on the box) sets them")
+    if proxy:
+        # W107 (G52 part 5): Claude's own traffic goes through the box's sign-in proxy, which holds the real
+        # sign-in; the VM trusts the proxy's name-constrained kit CA on top of the system's (Node adds it).
+        env.update({"HTTPS_PROXY": f"http://{proxy}", "https_proxy": f"http://{proxy}", "NODE_EXTRA_CA_CERTS": SIGNIN_CA})
     home = home.rstrip("/")
     deny_write, dirs, write_rules = [], set(), []
 

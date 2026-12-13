@@ -504,6 +504,15 @@ settings_args() {
     SANDBOX_ALLOW_GITHUB=yes) SARGS=(--allow-github) ;;
     *) fail "$ETC/sandbox.conf is not SANDBOX_ALLOW_GITHUB=no or yes: run guest-setup.sh (claude-vm install)" ;;
   esac
+  # W107 (G52 part 5): the box's sign-in proxy, from setup.env's SIGNIN_PROXY; no file is off (set up before it).
+  local p
+  p="$(cat "$ETC/signin-proxy.conf" 2>/dev/null)" || p="SIGNIN_PROXY=off"
+  case "$p" in
+    SIGNIN_PROXY=off) ;;
+    SIGNIN_PROXY=*)
+      cmp -s "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" || fail "$CC/signin-ca.pem is not the box's kit CA: run guest-setup.sh (claude-vm install)"
+      SARGS+=(--signin-proxy "${p#SIGNIN_PROXY=}") ;;
+  esac
 }
 
 # The managed and phone settings, with the exact paths that exist now (vm-settings.py says why).

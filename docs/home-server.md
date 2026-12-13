@@ -246,6 +246,9 @@ Remote Control server per repo (`claude-rc@<repo>`), which the Claude app on the
 repo's name to start a session in. Token mode instead keeps a long-lived token and sessions in tmux (a
 terminal that stays open) reached over ssh. For ssh from the phone: Tailscale and Termius on the
 phone, a key made in Termius, its public line pasted into `claude-vm add-phone-key` on the box.
+With `SIGNIN_PROXY=on` (built, off until reviewed) the sign-in stays on the box in a proxy and the VM
+holds only fakes: `sudo claude-vm signin` and `signout` then run on the box ([claude-vm.md](claude-vm.md)
+section 11).
 
 **The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
 reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
@@ -300,6 +303,8 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status` and `sudo claude-vm-guard incident` (what happened, oldest first). |
 | "evidence copy failed", "nothing was copied" or "box journal was not copied" | Nothing stops; the trip itself is in the guard's record. "Nothing was copied": the box is short of room (under 2 GB free, or the incident folders past `INCIDENTS_MAX_GB`); free some before the reset, which then copies the VM's logs. Tell Claude. |
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
+| "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
+| "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |
 | Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
 | A branch skipped by the bundle (named), or one that waits for a rebase on main | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. If that session reports "packed-refs: Device or resource busy" (the branch's ref is packed, which a session cannot change), tell a PC session: it gives the one-line route (W131). |
 | Sync: "main's project settings set what Remote Control's sessions would run outside the sandbox" | Tell Claude: a PC session removes the keys it names from the main branch's `.claude/settings.json`; then `claude-vm sync <repo>`. |

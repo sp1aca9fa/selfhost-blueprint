@@ -51,6 +51,8 @@ pattern; a bad one stops the script. The main ones:
   30 minutes, since it gets a success ping each hour nothing alerts.
 - `GUARD_ACT` (`stop`, or `alert` to keep the VM running on a trip) and `GUARD_HC_URL` (required: a
   check for the guard's trips alone, period 1 hour, grace 30 minutes).
+- `SIGNIN_PROXY` (`off` by default, or `on`: the sign-in kept on the box, section 11) and
+  `SIGNIN_PROXY_PORT` (3129).
 - `SANDBOX_ALLOW_GITHUB` (section 4); `PUSH_MAX_MB`, `PUSH_FREE_FLOOR_GB`, `PUSH_KEY` (`box-push`); `SYNC_DAY_MB`, `PC_TS_NAME` (the branch
   sync); `LOADTEST_URL`; `WIFI_RESTART_MIN`, `WIFI_REBOOT_MIN`; `TORA_BACKUP_DIR`, `SAKU_BACKUP_DIR`
   (the backup check); `OWNER_USER` (written by the install).
@@ -524,6 +526,34 @@ Part 5 of G52 and the owner's decision G55 answer these:
 A one-off test of a proxy that keeps the sign-in on the box (only fakes in the VM): `sudo
 templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in `~/signin-proxy-kit-result.txt`;
 it changes nothing of the VM, and `kit.sh cleanup` undoes it.
+
+**The sign-in proxy (G52 part 5, W107; built, off until its reviews pass and the kit run is green).**
+With `SIGNIN_PROXY=on` (login mode) the real sign-in never enters the VM:
+- The box runs `claude-signin-proxy.service` as its own system user `claude-signin`, listening on the
+  bridge address at `SIGNIN_PROXY_PORT`. Its state (`/var/lib/claude-signin`, 0700) holds the real
+  sign-in and the fakes; its log (`/var/log/claude-signin/proxy.jsonl`) never holds a value.
+- The VM's managed settings send Claude's own traffic to it (`HTTPS_PROXY`) and trust its kit CA
+  (`NODE_EXTRA_CA_CERTS=/etc/claude-code/signin-ca.pem`, a CA limited by name constraints to the
+  Anthropic names); `ANTHROPIC_BASE_URL` stays pinned. The proxy opens Anthropic's names, swaps each
+  fake for the real value on the way out and back, writes refreshes itself (client id and scope
+  pinned) and answers a revoke locally. Every other name passes as a blind tunnel, only if
+  `ALLOW_DOMAINS` lists it and only to a global address (a LAN address is refused).
+- `sudo claude-vm signin` signs in on the box (as `claude-signin`, Claude Code installed in its home on
+  first use), stores the result in the proxy's state, shreds the login copy, and gives the VM only
+  the fakes and the account entry Remote Control needs (copied after a scan finds no real value in
+  it). Signing in again ends the old grant first. `sudo claude-vm signout` ends the grant upstream,
+  then removes the state and the VM's fakes; if Anthropic does not confirm, the proxy stays stopped.
+- `sudo claude-vm status` shows the proxy's state (held, last refresh, refused upstream, alarms in 24 h);
+  `claude-vm-check` alerts hourly, once a day each: the sign-in refused upstream, an alarm in the log
+  (a real value from the VM, a fake elsewhere, an unreadable refresh, the state not saved, the log
+  full), or the proxy down while a sign-in is held.
+- `sudo claude-vm leak-scan` streams the VM's claude files, its processes' environment and command lines,
+  `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
+  scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
+  `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
+- Not built yet: the box wall that lets the VM reach only the proxy (until then the VM can still reach
+  the allowed names directly, and the fakes are all it holds), the leak scan as a verify check, and apt
+  over plain http once that wall is in (the proxy carries only port 443).
 
 ## 12. Uninstall
 

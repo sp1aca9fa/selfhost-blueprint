@@ -101,3 +101,81 @@ test('W107 signin and signout need root with the proxy on; signout with no sign-
   assert.ok(log().includes('ssh sudo -u claude rm -f /home/claude/.claude/.credentials.json'), log().join('\n'));
   assert.ok(!log().some((l) => /^systemctl start/.test(l)));
 });
+
+const PY = join(VM, 'signin-proxy', 'proxy.py');
+const pstatus = (logLines) => {
+  w(r('var/log/claude-signin/proxy.jsonl'), logLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const p = spawnSync('python3', ['-I', '-B', PY, 'status', '--state-dir', r(`${SPD}/state`), '--log', r('var/log/claude-signin/proxy.jsonl')], { encoding: 'utf8' });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+
+test('W107 proxy.py status: no sign-in, a held one, a refresh refused upstream (cleared by a later one), alarms in 24 h only; never a value', () => {
+  let s = pstatus([]);
+  assert.equal(s.code, 1);
+  assert.match(s.out, /^sign-in: none/);
+  assert.equal(cli(['signin']).code, 0);
+  const now = Date.now() / 1000;
+  s = pstatus([{ t: now - 7200, events: ['refresh rotated seq 1'] }]);
+  assert.equal(s.code, 0, s.out);
+  assert.match(s.out, /^sign-in: held, refreshed 0 times$/m);
+  assert.match(s.out, /^alarms \(24 h\): none$/m);
+  s = pstatus([{ t: now - 7200, events: ['refresh rotated seq 1'] }, { t: now - 60, events: ['REAL REFRESH REJECTED: sign in again'] }]);
+  assert.equal(s.code, 1);
+  assert.match(s.out, /^problem: refresh REJECTED upstream at .*: sudo claude-vm signin$/m);
+  s = pstatus([{ t: now - 7200, events: ['REAL REFRESH REJECTED: sign in again'] }, { t: now - 60, events: ['refresh rotated seq 2'] }]);
+  assert.equal(s.code, 0, s.out);
+  s = pstatus([{ t: now - 90000, events: ['REAL VALUE FROM CLIENT'] }, { t: now - 10, events: ['fake-elsewhere x.example/p body', 'ae-narrowed'] }, 'not json', { events: 'x' }]);
+  assert.equal(s.code, 1);
+  assert.match(s.out, /^alarms \(24 h\): fake-elsewhere 1$/m);
+  const st = read(r(`${SPD}/state/state.json`));
+  for (const v of Object.values(JSON.parse(st).real)) assert.ok(!s.out.includes(String(v)) || typeof v === 'number');
+  assert.ok(!s.out.includes(REAL_A) && !s.out.includes(REAL_R));
+});
+
+test('W107 claude-vm status with the proxy on: the proxy\'s state and status as root, a pointer to sudo otherwise, a stopped proxy fails', () => {
+  assert.equal(cli(['signin']).code, 0);
+  exe(join(BIN, 'virsh'), 'echo running');
+  const fakeVm = (b) => exe(join(BIN, 'ssh'), `c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"; ${b}`);
+  fakeVm('case "$c" in *"systemctl show"*) printf "ActiveState=active\\nNRestarts=0\\n" ;; *"base status"*) printf "base: ok\\nvm-sync-ops: OK: base status\\n" ;; esac');
+  let a = cli(['status']);
+  assert.match(a.out, /^sign-in proxy: running$/m);
+  assert.match(a.out, /^sign-in: held, refreshed 0 times$/m);
+  assert.ok(!log().some((l) => /auth status/.test(l)), 'the VM\'s fakes are not asked');
+  w(f('proxy-down'));
+  a = cli(['status']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^sign-in proxy: not running/m);
+  exe(join(BIN, 'id'), 'case "$*" in -un) echo owner ;; *) echo 1000 ;; esac');
+  a = cli(['status']);
+  assert.match(a.out, /^sign-in: details need root \(sudo claude-vm status\)$/m);
+});
+
+test('W107 claude-vm leak-scan: the VM\'s tar stream scanned on the box; a real value, an unknown sk-ant- text, a broken stream or nothing fail it; names made safe', () => {
+  assert.equal(cli(['signin']).code, 0);
+  const vmfs = join(T, 'vmfs');
+  const tarVm = () => exe(join(BIN, 'ssh'), `c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"; [ ! -f "$FAKE/ssh-fail" ] || exit 255
+case "$c" in *"tar -C /"*) tar -C "${vmfs}" -cf - . ;; esac`);
+  tarVm();
+  w(join(vmfs, 'home/claude/.claude/projects/x.jsonl'), '{"msg": "hello"}\n');
+  w(join(vmfs, 'home/claude/.claude/.credentials.json'), read(f('ssh-in-0')));
+  let a = cli(['leak-scan']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^scan: OK files=2 /m);
+  w(join(vmfs, 'home/claude/code/r/notes\x1b[2J.txt'), `token ${REAL_R.slice(0, -2)}zz piece ${REAL_A.slice(13, 29)}\n`);
+  a = cli(['leak-scan']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^HIT tar:\.\/home\/claude\/code\/r\/notes\?\?2J\.txt first16,last16,unknown-sk-ant\(ort01 [0-9a-f]{8}\)$/m);
+  assert.ok(!a.out.includes(REAL_A) && !a.out.includes(REAL_R) && !a.out.includes('\x1b'));
+  fs.rmSync(join(vmfs, 'home/claude/code'), { recursive: true });
+  w(join(vmfs, 'proc-42'), `X=sk-ant-oat01-${'Z'.repeat(40)}\0`);
+  a = cli(['leak-scan']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^HIT tar:\.\/proc-42 unknown-sk-ant\(oat01 [0-9a-f]{8}\)/m);
+  w(join(vmfs, 'home/claude/.local/share/claude/versions/2/claude'), `sk-ant-api03-${'E'.repeat(40)}`);
+  fs.rmSync(join(vmfs, 'proc-42'));
+  assert.equal(cli(['leak-scan']).code, 0, 'Claude Code\'s own program: real values only');
+  w(f('ssh-fail'));
+  a = cli(['leak-scan']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /tar stream did not finish|scan: FAIL/);
+});

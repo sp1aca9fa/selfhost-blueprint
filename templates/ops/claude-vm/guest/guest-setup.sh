@@ -53,14 +53,18 @@ fi
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" SANDBOX_ALLOW_GITHUB=no
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" SANDBOX_ALLOW_GITHUB=no SIGNIN_PROXY=off
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; SIGNIN_PROXY) SIGNIN_PROXY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
 # G51: the sessions reach github.com only when the owner's conf says yes (no when the key is absent).
 [ "$SANDBOX_ALLOW_GITHUB" = no ] || [ "$SANDBOX_ALLOW_GITHUB" = yes ] || fail "setup.env: SANDBOX_ALLOW_GITHUB '$SANDBOX_ALLOW_GITHUB' is not no or yes"
+# W107: off, or the box's bridge address and the proxy's port; on, signin-ca.pem beside this script is one certificate
+[ "$SIGNIN_PROXY" = off ] || [[ "$SIGNIN_PROXY" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[1-9][0-9]{3,4}$ ]] || fail "setup.env: SIGNIN_PROXY '$SIGNIN_PROXY' is not off or <ipv4>:<port>"
+[ "$SIGNIN_PROXY" = off ] || { [ -f "$GLIB/signin-ca.pem" ] && [ ! -L "$GLIB/signin-ca.pem" ] && [ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$GLIB/signin-ca.pem")" = 1 ] && ! grep -q -- 'PRIVATE KEY' "$GLIB/signin-ca.pem"; } ||
+  fail "SIGNIN_PROXY is on but signin-ca.pem is not one certificate"
 [[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
 [[ "$QRUN_SLOTS" =~ ^[1-9]$ ]] || fail "setup.env: QRUN_SLOTS '$QRUN_SLOTS' is not 1-9"
 read -ra RCR <<<"$RC_REPOS"
@@ -208,6 +212,9 @@ printf 'RC_CAPACITY=%s\n' "$RC_CAPACITY" >"$t"
 put "$t" "$ETC/rc.conf" 644
 printf 'SANDBOX_ALLOW_GITHUB=%s\n' "$SANDBOX_ALLOW_GITHUB" >"$t"
 put "$t" "$ETC/sandbox.conf" 644
+if [ "$SIGNIN_PROXY" = off ]; then rm -f "$CC/signin-ca.pem"; else put "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" 644; fi
+printf 'SIGNIN_PROXY=%s\n' "$SIGNIN_PROXY" >"$t"
+put "$t" "$ETC/signin-proxy.conf" 644
 rm -f "$t"
 U=0
 for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done

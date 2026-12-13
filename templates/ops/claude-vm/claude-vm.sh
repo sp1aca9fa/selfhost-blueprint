@@ -6,7 +6,7 @@
 # that a login shell would run unsandboxed.
 #   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
 #   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
-#   login mode: signin | signout | rc-first [repo]
+#   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
 #   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
@@ -23,7 +23,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
   echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]" >&2
-  echo "       login mode: signin | signout | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
+  echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
   exit 2
 }
@@ -180,6 +180,21 @@ proxy_signout() {
   vm "sudo -u claude rm -f /home/claude/.claude/.credentials.json" || fail "the VM did not remove its fake sign-in (the real one is ended)"
   echo "claude-vm: signed out; the box's sign-in is ended upstream and the proxy stopped"
 }
+# leak-scan (W107): the VM's claude files, its processes' environ and cmdline, /etc/claude-code and /tmp, sent as one
+# plain tar stream to the proxy's scan on the box, read in memory as the proxy's user: a real value (whole or a
+# 16-character piece) or an sk-ant- text that is neither a fake nor Anthropic-issued fails it. Git objects and
+# node_modules are left out (packed or third-party); Claude Code's own program counts only for real values.
+proxy_scan() {
+  [ "$me" = root ] || fail "sudo claude-vm leak-scan"
+  [ "$SIGNIN_PROXY" = on ] && [ -s "$SPD/state/state.json" ] || fail "leak-scan needs SIGNIN_PROXY=on and a sign-in (sudo claude-vm signin)"
+  local o x=0
+  o="$(set -o pipefail; { { vm "sudo /bin/sh -c 'd=\$(mktemp -d) && for p in /proc/[0-9]*; do [ \"\$(stat -c %U \$p 2>/dev/null)\" = claude ] && cat \$p/environ \$p/cmdline >\$d/proc-\${p#/proc/} 2>/dev/null; done; tar -C / --ignore-failed-read --exclude=node_modules --exclude=\"*/.git/objects\" -cf - home/claude etc/claude-code tmp -C \$d . 2>/dev/null; r=\$?; rm -rf \$d; exit \$r'" || echo "scan: FAIL the VM's tar stream did not finish" >&2; } |
+    { spy scan --state-dir "$SPD/state" --uid 0 --tar - --sk-ant-skip home/claude/.local/share/claude 2>&1; }; } 2>&1)" || x=$?
+  ! grep -q "^scan: FAIL the VM's tar" <<<"$o" || x=1
+  printf '%s\n' "$o" | tail -20
+  [ "$x" = 0 ] || fail "leak-scan: a real value or an unknown sk-ant- text in the VM, or nothing scanned (above): tell Claude; do not enable"
+  echo "claude-vm: leak-scan OK: no real value in the VM"
+}
 
 cmd="$1"
 shift
@@ -190,7 +205,15 @@ case "$cmd" in
     echo "vm: ${st:-unknown (virsh)}"
     [ "$st" = running ] || exit 1
     ok=0
-    if [ "$SIGNIN_MODE" = login ]; then
+    if [ "$SIGNIN_MODE" = login ] && [ "$SIGNIN_PROXY" = on ]; then
+      # W107: the VM holds fakes; the real sign-in and its health are the box proxy's (root reads its state)
+      if systemctl is-active --quiet claude-signin-proxy.service; then echo "sign-in proxy: running"; else echo "sign-in proxy: not running (sudo claude-vm signin, or journalctl -u claude-signin-proxy)"; ok=1; fi
+      if [ "$me" = root ]; then
+        a="$(spy status --state-dir "$SPD/state" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || ok=1
+        printf '%s\n' "$a" | head -8
+      else echo "sign-in: details need root (sudo claude-vm status)"; fi
+      unit=claude-rc
+    elif [ "$SIGNIN_MODE" = login ]; then
       a="$(vm "$AS claude auth status" 2>&1)" || true
       if grep -qE '"loggedIn": *true' <<<"$a"; then echo "sign-in: logged in"; else echo "sign-in: not logged in (claude-vm signin)"; ok=1; fi
       unit=claude-rc
@@ -431,6 +454,7 @@ case "$cmd" in
     [[ "$x" == "box-sync-serve: refused: only "* ]] || fail "box-sync-serve failed sh, but not by refusing it: $(clean <<<"$x" | tail -1)"
     echo "claude-vm: OK: $P pushed at $c" ;;
   signin) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signin; else vmt "$AST claude auth login"; fi ;;
+  leak-scan) args $# 0 0; mode login; proxy_scan ;;
   signout) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signout; else vm "$AS claude auth logout"; fi ;;
   rc-first)
     # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C. --spawn

@@ -2050,3 +2050,25 @@ test('W114: claude-vm-check alerts conntrack counts off (each minute, once a day
   check(jenv('7.6G', 10));
   assert.equal(sent().length, n, 'once a day');
 });
+
+test('W107: with SIGNIN_PROXY=on the hourly run alerts a sign-in refused upstream, a log alarm, the proxy down while a sign-in is held (each once a day); no sign-in held is quiet', () => {
+  conf('SIGNIN_PROXY', 'on');
+  if (!read(r('etc/selfhost-box/claude-vm.conf')).includes('SIGNIN_PROXY=on')) w(r('etc/selfhost-box/claude-vm.conf'), read(r('etc/selfhost-box/claude-vm.conf')) + 'SIGNIN_PROXY=on\n');
+  const lib = r('usr/local/lib/selfhost-box/claude-vm/signin-proxy');
+  fs.mkdirSync(lib, { recursive: true });
+  fs.symlinkSync(join(VM, 'signin-proxy', 'proxy.py'), join(lib, 'proxy.py'));
+  const hourly = () => { tick(3600); return check(); };
+  hourly();
+  assert.doesNotMatch(sent(), /sign-in|signin/, 'no sign-in held: quiet');
+  w(r('var/lib/claude-signin/state/state.json'), JSON.stringify({ real: { access: 'a', refresh: 'b', expires: 1 }, seq: 3 }));
+  w(r('var/log/claude-signin/proxy.jsonl'), JSON.stringify({ t: now() - 60, events: ['REAL REFRESH REJECTED: sign in again'] }) + '\n');
+  hourly();
+  assert.match(sent(), /claude-signin-proxy\.service is not running while a sign-in is held/);
+  assert.match(sent(), /the box's Claude sign-in was refused by Anthropic: sudo claude-vm signin/);
+  const n = sent().length;
+  hourly();
+  assert.equal(sent().length, n, 'once a day');
+  w(r('var/log/claude-signin/proxy.jsonl'), JSON.stringify({ t: Date.now() / 1000 - 60, events: ['REAL VALUE FROM CLIENT'] }) + '\n'); // proxy.py reads the real clock
+  hourly();
+  assert.match(sent(), /the sign-in proxy logged: alarms in the log: REAL VALUE FROM CLIENT/);
+});

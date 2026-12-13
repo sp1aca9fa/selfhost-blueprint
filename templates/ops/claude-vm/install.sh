@@ -626,7 +626,15 @@ mkdir "$W/g"
 cp -R "$SRC/guest/." "$W/g/"
 fpub="$(cut -d' ' -f1,2 "$FKEY.pub" 2>/dev/null)" || fpub=""
 [ -n "$fpub" ] || fpub="ssh-ed25519 (made at install)"
-printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" >"$W/g/setup.env"
+# W107: with SIGNIN_PROXY=on the VM's Claude goes through the box's proxy and trusts its kit CA (public half only).
+spx=off
+if [ "$SIGNIN_PROXY" = on ]; then
+  spx="$HOST_IP:$SIGNIN_PROXY_PORT"
+  if [ -f "$SPD/ca/ca.pem" ]; then cp "$SPD/ca/ca.pem" "$W/g/signin-ca.pem"
+  elif [ "$DRY" = 1 ]; then echo "(dry run: the kit CA is made at install, so the guest's signin-ca.pem is shown missing)"
+  else fail "SIGNIN_PROXY=on but ${SPD#"$R"}/ca/ca.pem is missing"; fi
+fi
+printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\nSIGNIN_PROXY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" "$spx" >"$W/g/setup.env"
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
 gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
 GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"
