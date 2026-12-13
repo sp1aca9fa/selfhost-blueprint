@@ -3,7 +3,6 @@
 in Claude's VM (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3).
 
 vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder>
-vm-base.py paths base|rules   the paths taken (PATHS), one a line
 vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
    item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
    read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
@@ -208,13 +207,10 @@ def changed(kind, gitdir, pin, origin):
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "paths" and argv[2] in PATHS:
-        print("\n".join(PATHS[argv[2]]["dirs"] + PATHS[argv[2]]["files"]))
-        return 0
     if len(argv) == 6 and argv[1] == "changed" and argv[2] in PATHS:
         return changed(*argv[2:])
     if len(argv) != 7 or argv[1] not in PATHS:
-        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | paths base|rules | changed base|rules <git folder> <pin> <origin>", file=sys.stderr)
+        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | changed base|rules <git folder> <pin> <origin>", file=sys.stderr)
         return 2
     kind, gitdir, pin, origin, out, state = argv[1:]
     for s in (pin, origin):
