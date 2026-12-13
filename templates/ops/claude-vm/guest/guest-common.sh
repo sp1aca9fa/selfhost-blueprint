@@ -256,32 +256,31 @@ ensure_gitdir() {
     [ "$h" = "." ] || fail "$g/commondir names '${h:0:200}', not the folder itself: someone planted it (remove that clone and run setup again)"
     CHANGED=1; asc /bin/rm -f -- "$g/commondir"
   fi
-  [ -e "$g/packed-refs" ] || { CHANGED=1; asc /bin/sh -c ': >"$1"' _ "$g/packed-refs"; }
-  [ -d "$g/hooks" ] || { CHANGED=1; asc /bin/mkdir "$g/hooks"; }
+  [ -e "$g/packed-refs" ] || { CHANGED=1; nf_make "$g" packed-refs f; }
+  [ -d "$g/hooks" ] || { CHANGED=1; nf_make "$g" hooks d; }
   if [ "$2" = 1 ] && [ ! -e "$g/refs/heads/main" ]; then
     h="$(gitc "$g" --git-dir="$g" rev-parse --verify --quiet refs/heads/main)" || fail "$g has no main branch"
     CHANGED=1
-    asc /bin/mkdir -p "$g/refs/heads"
-    asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/heads/main" "$h"
+    nf_make "$g" refs/heads/main f "$h"$'\n'
   fi
   if [ "$2" = 1 ]; then
-    [ -d "$g/refs/remotes/origin" ] || { CHANGED=1; asc /bin/mkdir -p "$g/refs/remotes/origin"; }
+    [ -d "$g/refs/remotes/origin" ] || { CHANGED=1; nf_make "$g" refs/remotes/origin d; }
     if [ ! -e "$g/refs/remotes/origin/main" ]; then
       h="$(gitc "$g" --git-dir="$g" rev-parse --verify --quiet refs/remotes/origin/main)" || fail "$g has no origin/main (run claude-vm sync)"
       CHANGED=1
-      asc /bin/sh -c 'printf "%s\n" "$2" >"$1"' _ "$g/refs/remotes/origin/main" "$h"
+      nf_make "$g" refs/remotes/origin/main f "$h"$'\n'
     fi
-    [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; asc /bin/sh -c 'printf "ref: refs/remotes/origin/main\n" >"$1"' _ "$g/refs/remotes/origin/HEAD"; }
+    [ -e "$g/refs/remotes/origin/HEAD" ] || { CHANGED=1; nf_make "$g" refs/remotes/origin/HEAD f $'ref: refs/remotes/origin/main\n'; }
     h="$(rdf "$g/refs/remotes/origin/HEAD" 2>&1)" || fail "$h"
     [ "$h" = "ref: refs/remotes/origin/main" ] ||
       fail "$g/refs/remotes/origin/HEAD names '${h:0:200}', not origin/main: someone planted it (remove that clone and run setup again)"
     # part 2a F-2: the reflogs vm-settings.py denies (REFLOGS) exist, empty when new (git appends to them)
-    [ -d "$g/logs/refs/heads" ] || { CHANGED=1; asc /bin/mkdir -p "$g/logs/refs/heads"; }
-    for h in $REFLOGS; do [ -e "$g/$h" ] || { CHANGED=1; asc /bin/sh -c ': >>"$1"' _ "$g/$h"; }; done
+    [ -d "$g/logs/refs/heads" ] || { CHANGED=1; nf_make "$g" logs/refs/heads d; }
+    for h in $REFLOGS; do [ -e "$g/$h" ] || { CHANGED=1; nf_make "$g" "$h" t; }; done
   fi
   # part 2a review item 1, re-review A: the remote ref and reflog folders vm-settings.py denies in every git folder
   # (REMOTE_LOGS; refs/ always exists, so this works where the refs are packed)
-  for h in $REMOTE_LOGS; do [ -d "$g/$h" ] || { CHANGED=1; asc /bin/mkdir -p "$g/$h"; }; done
+  for h in $REMOTE_LOGS; do [ -d "$g/$h" ] || { CHANGED=1; nf_make "$g" "$h" d; }; done
   for h in packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD $REFLOGS $REMOTE_LOGS; do
     [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
   done
@@ -294,40 +293,88 @@ ensure_tree() {
   local x
   [ ! -L "$1/.claude" ] || fail "$1/.claude is a link"
   for x in hooks agents commands skills; do
-    [ -e "$1/.claude/$x" ] || [ -L "$1/.claude/$x" ] || { CHANGED=1; asc /bin/mkdir -p "$1/.claude/$x"; }
+    [ -e "$1/.claude/$x" ] || [ -L "$1/.claude/$x" ] || { CHANGED=1; nf_make "$1" ".claude/$x" d; }
   done
   # W98: a FIFO or socket at info/exclude FAILs before the read or the append (both would block)
   [ ! -e "$1/.git/info/exclude" ] || plain "$1/.git/info/exclude" >/dev/null || fail "$(plain "$1/.git/info/exclude")"
   for x in .claude/settings.json .claude/settings.local.json .mcp.json; do
-    [ -e "$1/$x" ] || [ -L "$1/$x" ] || { CHANGED=1; asc /bin/sh -c 'printf "{}\n" >"$1"' _ "$1/$x"; }
+    [ -e "$1/$x" ] || [ -L "$1/$x" ] || { CHANGED=1; nf_make "$1" "$x" f $'{}\n'; }
     # kept out of git status, so `git status` in the checkout stays clean (info/exclude hides no tracked file)
     grep -qxF "/$x" <(rdf "$1/.git/info/exclude" 2>/dev/null) ||
       { CHANGED=1; exclude_add "$1" "/$x"; }
   done
 }
-# exclude_add <main checkout> <line> (W135 follow-up C): appends one line to .git/info/exclude as claude,
-# opening .git, info and exclude from the checkout with O_NOFOLLOW (info made when missing): a link a session
-# planted on the way, or swapped in after ensure_tree's check, FAILs instead of taking the line elsewhere.
-exclude_add() {
-  asc python3 -I -c '
-import os, stat, sys
-top, line = sys.argv[1], sys.argv[2]
-d = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# W135 C review: the helpers below write as claude from a folder opened with O_NOFOLLOW, one component at a
+# time (dir fds), so a link a session planted on the way, or swapped in after a check, FAILs instead of taking
+# the write elsewhere. NF_PY is shared: nf_err names a link only for ELOOP/ENOTDIR, wall loops on short writes.
+NF_PY='
+import errno, os, stat, sys
+D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+def nf_err(path, e):
+    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+        sys.exit(f"{path}: a link on the way (nothing was written through it)")
+    sys.exit(f"{path}: {e.strerror}")
+def nf_dir(top, parts, make):
+    fd = os.open(top, D)
+    for c in parts:
+        if c in ("", ".", ".."):
+            sys.exit(f"{top}: bad path part {c!r}")
+        if make:
+            try:
+                os.mkdir(c, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+        n = os.open(c, D, dir_fd=fd); os.close(fd); fd = n
+    return fd
+def wall(f, b):
+    while b:
+        b = b[os.write(f, b):]
+'
+# nf_make <top> <path below top> d|f|t [content]: d makes the folders, f makes a new file holding content (one
+# there already FAILs: setup checked it was missing), t makes an empty file when missing (a reflog: git appends).
+nf_make() {
+  asc python3 -I -c "$NF_PY"'
+top, rel, kind = sys.argv[1], sys.argv[2], sys.argv[3]
+body = sys.argv[4].encode() if len(sys.argv) > 4 else b""
+parts = rel.split("/")
+path = top + "/" + rel
 try:
-    fd = os.open(top, d)
-    g = os.open(".git", d, dir_fd=fd)
+    fd = nf_dir(top, parts if kind == "d" else parts[:-1], True)
+    if kind == "f":
+        f = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC, 0o644, dir_fd=fd)
+        wall(f, body)
+    elif kind == "t":
+        f = os.open(parts[-1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, 0o644, dir_fd=fd)
+        if not stat.S_ISREG(os.fstat(f).st_mode):
+            sys.exit(f"{path} is not a plain file (a FIFO or socket planted?)")
+except FileExistsError:
+    sys.exit(f"{path}: appeared while setup ran (someone planted it)")
+except OSError as e:
+    nf_err(path, e)
+' "$@" || fail "cannot make ${1#"$R"}/$2 (above): remove that clone and run setup again"
+}
+# exclude_add <main checkout> <line> (W135 follow-up C): appends one line to .git/info/exclude as claude
+# (info made when missing), after a newline when the file does not end in one.
+exclude_add() {
+  asc python3 -I -c "$NF_PY"'
+top, line = sys.argv[1], sys.argv[2]
+path = top + "/.git/info/exclude"
+try:
+    fd = nf_dir(top, [".git"], False)
     try:
-        os.mkdir("info", 0o755, dir_fd=g)
+        os.mkdir("info", 0o755, dir_fd=fd)
     except FileExistsError:
         pass
-    i = os.open("info", d, dir_fd=g)
-    f = os.open("exclude", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, 0o644, dir_fd=i)
+    i = os.open("info", D, dir_fd=fd)
+    f = os.open("exclude", os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, 0o644, dir_fd=i)
 except OSError as e:
-    sys.exit(f"{top}/.git/info/exclude: {e.strerror} (a link on the way?)")
+    nf_err(path, e)
 if not stat.S_ISREG(os.fstat(f).st_mode):
-    sys.exit(f"{top}/.git/info/exclude is not a plain file (a FIFO or socket planted?)")
-os.write(f, (line + "\n").encode())
-' "$1" "$2" || fail "cannot add $2 to ${1#"$R"}/.git/info/exclude (above): nothing followed"
+    sys.exit(f"{path} is not a plain file (a FIFO or socket planted?)")
+n = os.fstat(f).st_size
+pre = b"\n" if n and os.pread(f, 1, n - 1) != b"\n" else b""
+wall(f, pre + (line + "\n").encode())
+' "$1" "$2" || fail "cannot add $2 to ${1#"$R"}/.git/info/exclude (above)"
 }
 
 # record_gitdirs: the git wrapper's list (git-wrapper.sh, fix 1a item 1), "<inode> TAB git|tree TAB <path>":

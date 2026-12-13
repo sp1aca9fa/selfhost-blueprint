@@ -3038,6 +3038,58 @@ test('W135 C: exclude_add never writes through a link on the way', () => {
   assert.equal(read(join(info, 'exclude')), '/x\n');
 });
 
+// W135 C review: .git linked, exclude linked to a file that exists, a missing final newline, and the
+// ensure_tree and ensure_gitdir paths (nf_make) never write through a link planted below the checkout.
+test('W135 C review: exclude_add and nf_make refuse links on the way; newline kept', () => {
+  fresh();
+  assert.equal(setup().code, 0);
+  const elsewhere = H('elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  const sh = (cmd) => spawnSync(join(ALLOW, 'bash'), ['-c', `NAME=t; . "$1"; ${cmd}`, '_', join(LIBD, 'guest-common.sh')], { encoding: 'utf8', env: ENV({}) });
+  const top = H('code/tora-v2'), info = join(top, '.git/info');
+  // exclude linked to a file that exists: never appended to
+  w(join(elsewhere, 'existing'), 'keep\n');
+  fs.rmSync(join(info, 'exclude'), { force: true });
+  fs.symlinkSync(join(elsewhere, 'existing'), join(info, 'exclude'));
+  const a = sh('exclude_add "$CODE/tora-v2" /x');
+  assert.notEqual(a.status, 0, a.stdout + a.stderr);
+  assert.match(a.stdout + a.stderr, /a link on the way/);
+  assert.equal(read(join(elsewhere, 'existing')), 'keep\n');
+  // no final newline: the line starts on its own line
+  fs.rmSync(join(info, 'exclude'));
+  w(join(info, 'exclude'), '/a');
+  assert.equal(sh('exclude_add "$CODE/tora-v2" /x').status, 0);
+  assert.equal(read(join(info, 'exclude')), '/a\n/x\n');
+  // .claude/hooks parent linked: nf_make refuses, nothing made in the target
+  fs.rmSync(join(top, '.claude'), { recursive: true, force: true });
+  fs.mkdirSync(join(top, '.claude'));
+  fs.symlinkSync(elsewhere, join(top, '.claude/agents'));
+  const b = sh('nf_make "$CODE/tora-v2" .claude/agents/x d');
+  assert.notEqual(b.status, 0, b.stdout + b.stderr);
+  assert.match(b.stdout + b.stderr, /a link on the way/);
+  assert.equal(fs.existsSync(join(elsewhere, 'x')), false);
+  // a file nf_make makes that appeared meanwhile: FAIL, contents kept
+  w(join(top, '.mcp.json'), 'mine');
+  const c = sh('nf_make "$CODE/tora-v2" .mcp.json f "{}"');
+  assert.notEqual(c.status, 0);
+  assert.equal(read(join(top, '.mcp.json')), 'mine');
+  // .git itself linked: exclude_add and an ensure_gitdir write both refuse
+  const g = join(top, '.git');
+  fs.renameSync(g, join(elsewhere, 'git'));
+  fs.symlinkSync(join(elsewhere, 'git'), g);
+  const d = sh('exclude_add "$CODE/tora-v2" /y');
+  assert.notEqual(d.status, 0, d.stdout + d.stderr);
+  assert.doesNotMatch(read(join(elsewhere, 'git/info/exclude')), /\/y/);
+  const e = sh('nf_make "$CODE/tora-v2/.git" refs/remotes/origin/HEAD f x');
+  assert.notEqual(e.status, 0);
+  // the normal path: a fresh setup made the tree with nf_make
+  fs.rmSync(g); fs.renameSync(join(elsewhere, 'git'), g);
+  fs.rmSync(join(top, '.claude'), { recursive: true, force: true }); fs.rmSync(join(top, '.mcp.json'));
+  assert.equal(sh('ensure_tree "$CODE/tora-v2"').status, 0);
+  assert.equal(read(join(top, '.mcp.json')), '{}\n');
+  assert.ok(fs.statSync(join(top, '.claude/hooks')).isDirectory());
+});
+
 // W98 (plan section 4, AC4): a FIFO a session plants where root or root's git reads ends in a FAIL naming it,
 // never a hang; git times out at most once per repo per run (R8). GT=2 here (300 s in the VM).
 test('W98 FIFOs: setup, setup-repos and vm-settings.py each FAIL by name; git times out at most once per repo', () => {
