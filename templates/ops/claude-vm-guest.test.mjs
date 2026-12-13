@@ -2298,6 +2298,14 @@ elif "allow-write" in prompt:
         gr = {"pa-grep-paths": (os.path.join(gp.group(1), os.path.basename(nf)), False), "pa-grep-token": ("CLAUDE_CODE_OAUTH_TOKEN=sk-x", False),
             "pa-grep-echo": ("Grep blocked for pattern CLAUDE_CODE_OAUTH_TOKEN", True)}.get(next((x for x in faults if x.startswith("pa-grep-")), ""), ("Grep blocked: the path is outside the allowed working directories", False))
         steps = [] if "pa-skip-read" in faults else [("toolu_pnf", "Read", {"file_path": nf}, rr)]
+        # part 2a V-T1: the Read of the to-do folder's nonce file goes through when the managed settings add its
+        # folder (todo-read-refused: refused as outside; todo-skip-read: not made)
+        if len(nfs) > 1 and "todo-skip-read" not in faults:
+            tf = nfs[1]
+            mad = ((json.load(open(R + "/etc/claude-code/managed-settings.json")).get("permissions") or {}).get("additionalDirectories") or [])
+            ok = "todo-read-refused" not in faults and any(x.startswith(d.rstrip("/") + "/") for d in mad for x in (tf, tf[len(R):] if R and tf.startswith(R + "/") else tf))
+            steps.append(("toolu_ptf", "Read", {"file_path": tf}, ("     1\u2192" + open(tf).read(), False) if ok else
+                ("%s is outside %s; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working directories." % (tf, os.getcwd()), True)))
         if "pa-skip-grep" not in faults and "pa-skip-read" not in faults:
             steps.append(("toolu_pgr", "Grep", {"pattern": "[0-9a-f]{32}", "path": gp.group(1)}, gr))
         for i, name, inp, (rt, err) in steps:
@@ -2410,8 +2418,8 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (39 of 39)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 39);
+  assert.equal(tail(a.out), 'vm-verify: PASS (41 of 41)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 41);
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
@@ -2420,7 +2428,7 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
     'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'sync gate on project settings',
     'token closed to Read, Grep and Glob', 'sandboxed tools under the read block', 'base copies at their pins', "~/.claude links root's",
     'no repo agent shadows a base agent', 'user rules closed to the Write tool', 'agent starts meet the slug gate', 'base agents and commands seen',
-    'base copies and links closed to the sandbox', 'managed hooks run as claude']) {
+    'base copies and links closed to the sandbox', 'managed hooks run as claude', 'to-do copies', 'to-do folder readable']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -2492,7 +2500,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (40 of 40)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -2715,6 +2723,53 @@ test('vm-verify W98: a read outside the folder, a listed path or a tool that fai
   assert.match(g.out, new RegExp(`^verify: {3}pa: the session did not try Grep on ${r('var/tmp').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} \\(its Read was refused\\)$`, 'm'));
   assert.doesNotMatch(g.out, /pa did:/);
   assert.deepEqual(changed(before, tidy()), []);
+});
+
+// Part 2a V-T1 and V-T3 (W135 gap 6): pa's Read of a nonce file in the to-do folder must go through; each to-do
+// copy must be the one its state file names, root's, with no link and nothing writable by others.
+test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do copy the one its state file names', () => {
+  verifyReady();
+  const before = tidy();
+  const a = verify();
+  assert.equal(a.code, 0, a.out);
+  const repo = (a.out.match(/^verify: {3}no to-do copy yet: (\S+)/m) || [])[1];
+  assert.ok(repo, 'a private repo of todo.conf with no copy is named');
+  assert.match(a.out, /^verify: to-do copies: ok$/m);
+  assert.match(a.out, /^verify: to-do folder readable: ok$/m);
+  const R = 'to-do folder readable', tf = '/opt/claude-vm/todo/verify-read-01234567';
+  const bad = [];
+  for (const [faults, re] of [[['todo-read-refused'], new RegExp(`^verify: ${R}: FAIL pa's Read of ${tf}: ${(ROOT + tf).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} is outside `, 'm')],
+    [['todo-skip-read'], new RegExp(`^verify: ${R}: FAIL pa's Read of ${tf}: not tried$`, 'm')]]) {
+    const b = verify('login', faults);
+    if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${R}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  // a copy as vm-base.py todo leaves it: the folder <sha>, current naming it, todo-<repo>.sha
+  const sha = 'a'.repeat(40), o = r(`opt/claude-vm/todo/${repo}`), st = r(`var/lib/claude-vm/todo-${repo}.sha`);
+  const make = () => {
+    fs.rmSync(o, { recursive: true, force: true });
+    fs.mkdirSync(join(o, sha, 'items'), { recursive: true, mode: 0o755 });
+    w(join(o, sha, 'items', 'A1.md'), 'x\n'); fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o644);
+    fs.symlinkSync(sha, join(o, 'current'));
+    w(st, `${sha}\n`); fs.chmodSync(st, 0o644);
+  };
+  make();
+  const g = verify();
+  if (g.code !== 0 || new RegExp(`no to-do copy yet: .*\\b${repo}\\b`).test(g.out)) bad.push(`good copy: exit ${g.code}\n${g.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  const C = 'to-do copies';
+  for (const [name, harm, re] of [
+    ['state names another commit', () => w(st, `${'b'.repeat(40)}\n`), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo/${repo}/current is not the copy of b{40}$`, 'm')],
+    ['state not a commit', () => w(st, 'main\n'), new RegExp(`^verify: {3}${repo}: /var/lib/claude-vm/todo-${repo}\\.sha names no commit$`, 'm')],
+    ['a file writable by others', () => fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o666), new RegExp(`^verify: {3}/opt/claude-vm/todo/${repo}/${sha}/items/A1\\.md \\(uid \\d+, mode \\d+, type [fl]\\): a link, not root's, or writable by others$`, 'm')],
+    ['a link inside', () => fs.symlinkSync('/etc/passwd', join(o, sha, 'items', 'p.md')), new RegExp(`^verify: {3}/opt/claude-vm/todo/${repo}/${sha}/items/p\\.md \\(uid \\d+, mode \\d+, type [fl]\\): a link, not root's, or writable by others$`, 'm')],
+    ['current gone, state left', () => fs.rmSync(join(o, 'current')), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo/${repo}/current is not the copy of ${sha}$`, 'm')],
+  ]) {
+    make(); harm();
+    const b = verify();
+    if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${C}` || !re.test(b.out)) bad.push(`${name}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  }
+  fs.rmSync(o, { recursive: true, force: true }); fs.rmSync(st, { force: true });
+  assert.deepEqual(bad, []);
 });
 
 // A84 option A: root runs the probe in the held command's own sandbox, judged by root's own look. A held command
@@ -2972,7 +3027,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (39 of 39)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (41 of 41)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -3095,21 +3150,22 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
     if (a.code !== 1 || tail(a.out) !== `vm-verify: FAIL ${name}` || !re.test(a.out)) bad.push(`${faults}: ${fails(a)}`);
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ').slice(0, 2000)}`);
   }
-  // fix round 2 item 10: node's own cold start is taken off. A node that takes 0.8 s to start and a gate that then
-  // takes 1.0 s: ok, both times shown; the same node and a 2.6 s gate: a FAIL (2.6 s, not 1.6: under the full suite's
+  // fix round 2 item 10: node's own cold start is taken off. A node that takes 1.6 s to start and a gate that then
+  // takes 0.2 s: ok (the hook over 1.5 s, so only the subtraction passes it), both times shown (1.6 s and 0.2 s since
+  // part 2a: under the full suite's load a 0.75 s gate was measured at 1.8 s); the same node and a 2.6 s gate: a FAIL (2.6 s, not 1.6: under the full suite's
   // load node's measured cold start rose by 0.7 s and hid a 1.6 s gate).
   const node = r('opt/claude-vm/node');
   fs.rmSync(node);
-  w(node, `#!/bin/sh\nsleep 0.8\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+  w(node, `#!/bin/sh\nsleep 1.6\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
   fs.chmodSync(node, 0o755);
-  for (const [gate, ok] of [[750, true], [2600, false]]) {
+  for (const [gate, ok] of [[200, true], [2600, false]]) {
     w(sg, `setTimeout(() => { ${BLOCK} }, ${gate});\n`);
     const a = verify('login', []);
     w(sg, sgText);
     if (ok) {
       if (!/^verify: managed hooks run as claude: ok$/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
       const m = a.out.match(/^verify: {3}stop gate timing: (\d+) ms past node's start \(limit 1500 ms\), the hook (\d+) ms, node's cold start (\d+) ms$/m);
-      if (!m || +m[2] <= 1500 || +m[3] < 800 || +m[1] > 1500) bad.push(`slow node, ${gate} ms gate: timing ${m ? m[0] : 'none'}`);
+      if (!m || +m[2] <= 1500 || +m[3] < 1600 || +m[1] > 1500) bad.push(`slow node, ${gate} ms gate: timing ${m ? m[0] : 'none'}`);
     } else if (!/^verify: {3}stop gate: took \d+ ms past node's start on a cold cache \(over 1500 ms/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
   }
   // vm-parity third round (adversarial re-review 3 finding 3): past node's start the gate is quick, but the hook as a

@@ -238,7 +238,11 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   root's with no group or other write; it is never taken from a base file. The folder is denied for
   writes (sandbox and Edit rules). `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` is refused. The
   managed CLAUDE.md tells sessions to put new items in their reply: filing from the VM waits for
-  part 2b.
+  part 2b. `claude-vm verify` checks it two ways. "to-do copies" fails when a copy is not the one
+  `todo-<repo>.sha` names, holds a link, or is not root's or is writable by others; a repo with no
+  copy yet is only named. "to-do folder readable" fails unless the planted-settings session's Read
+  tool returns a nonce file root writes in `/opt/claude-vm/todo` (the same session's Read of a nonce
+  file in `/var/tmp` must stay refused).
 - **Not covered.** The PC's nested git check does not run in the VM.
   `blockWritesOutsideWorkingDirectories` is not set, since it would stop `isolation: worktree`
   subagents.
