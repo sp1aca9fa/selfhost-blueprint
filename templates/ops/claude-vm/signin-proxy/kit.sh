@@ -52,7 +52,7 @@ fwrite() { runuser -u "$FU" -- bash -c 'umask 077; rm -f "$1"; cat >"$1"' _ "$1"
 ourproxy() { [ -n "$1" ] && tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null | grep -qF "proxy.py serve --state-dir $REAL "; }
 start_proxy() {
   # The subshell undoes cleanup's ignored INT, TERM and HUP, so the kill below still stops it.
-  (trap - INT TERM HUP; exec "${PY[@]}" serve --state-dir "$REAL" --ca-dir "$CA" --log "$LOG" --fake-lifetime 600) >"$W/proxy.out" 2>&1 9>&- &
+  (trap - INT TERM HUP; exec "${PY[@]}" serve --state-dir "$REAL" --ca-dir "$CA" --log "$LOG" --fake-lifetime 600 --pass-revoke) >"$W/proxy.out" 2>&1 9>&- &
   echo $! >"$K/proxy.pid"
   local i pid=$!
   for i in $(seq 300); do
@@ -237,6 +237,9 @@ cleanup_body() {
   if [ -n "$n" ] && [ "$n" != "$FU" ]; then note="uid $fuid now belongs to $n: not touched; "; echo "$note"; fuid=""; fi
   # A proxy left by an interrupted run (no PORT here): stopped before a new one starts for the logout.
   if [ -z "$PORT" ] && [ -f "$K/proxy.pid" ]; then s="$(cat "$K/proxy.pid")"; ! ourproxy "$s" || { kill "$s"; for f in $(seq 50); do kill -0 "$s" 2>/dev/null || break; sleep 0.1; done; }; fi
+  # W107: the leak scan paused Remote Control's root helpers (pkill -STOP); resumed before the kill, so none stays stopped
+  # when the kit is its own session leader (setsid, systemd-run).
+  [ -z "$RCPID" ] || { pkill -CONT -P "$RCPID"; kill -CONT "$RCPID"; } 2>/dev/null
   [ -z "$RCPID" ] || kill "$RCPID" 2>/dev/null
   [ -z "$fuid" ] || pkill -KILL -U "$fuid"
   # The test grant: revoked by the fake side's logout through the proxy, which swaps in the current real refresh

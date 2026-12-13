@@ -35,7 +35,7 @@ ok(['init', '--state-dir', S, '--fake-prefix', prefix, '--login', join(T, 'real-
 fs.rmSync(join(T, 'real-login.json')); fs.rmSync(join(T, 'real-token'));
 const map = (h) => ['--upstream-map', `${h}=127.0.0.1:${stub.port}`];
 const proxy = spawn('python3', ['-I', '-B', PROXY, 'serve', '--state-dir', S, '--ca-dir', KIT, '--log', LOG, '--rehearsal', '--offline',
-  '--expect-uid', String(process.getuid()), '--fake-lifetime', '3600', '--upstream-ca', join(SCA, 'ca.pem'),
+  '--expect-uid', String(process.getuid()), '--fake-lifetime', '3600', '--pass-revoke', '--upstream-ca', join(SCA, 'ca.pem'),
   ...map('api.anthropic.com'), ...map('platform.claude.com')], { env: SYS, stdio: ['ignore', 'pipe', 'inherit'] });
 const port = await new Promise((res, rej) => {
   let out = '';

@@ -11,6 +11,10 @@
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
 //                             st.mode 'reject' | 'nonjson' | 'brotli' | 'empty' | 'gateway' (both after a rotation) changes the reply; st.delay holds it back
 //   POST /v1/oauth/revoke     platform (also /v1/oauth/token/revoke): records the token it was given, replies {}
+//   GET  /v1/echo-stream      SSE carrying st.echo (else the Authorization it got), sent in two writes split mid-value (W107 A10)
+//   GET  /v1/big-gzip         a gzip JSON reply past the proxy's 8 MiB scan cap, st.echo (else the Authorization) at its end
+//   POST /v1/mcp/*            mcp-proxy.anthropic.com: needs a valid real access token; the reply carries a session_token
+//                             key (connector output, never recorded by the proxy, W107)
 //   a WebSocket upgrade       needs a valid real access token; then echoes every byte
 // Every request is recorded in st.seen ({ host, method, path, headers, body }).
 import https from 'node:https';
@@ -26,14 +30,14 @@ const rand = (p) => p + crypto.randomBytes(24).toString('hex');
 export async function startStub({ caDir, real }) {
   const key = fs.readFileSync(join(caDir, 'leaf.key'));
   const ctx = {};
-  for (const h of ['api.anthropic.com', 'platform.claude.com', 'status.anthropic.com']) {
+  for (const h of ['api.anthropic.com', 'platform.claude.com', 'status.anthropic.com', 'mcp-proxy.anthropic.com']) {
     if (!fs.existsSync(join(caDir, 'leaves', `${h}.pem`))) continue; // the third: a host outside the swap list (tests only)
     ctx[h] = tls.createSecureContext({ key, cert: fs.readFileSync(join(caDir, 'leaves', `${h}.pem`)) });
   }
   const st = {
     access: new Set([real.access]), refresh: real.refresh, token: real.token, sessions: new Set(),
     issued: [real.access, real.refresh, real.token].filter(Boolean), // every real value, for leak checks
-    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null,
+    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null,
   };
   const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer /, '');
   const realOk = (req) => st.access.has(bearer(req)) || (st.token && bearer(req) === st.token);
@@ -57,9 +61,26 @@ export async function startStub({ caDir, real }) {
     const path = req.url;
     st.seen.push({ host, method: req.method, path, headers: req.headers, body });
     if (host === 'status.anthropic.com') return send(res, 200, {});
+    if (host === 'mcp-proxy.anthropic.com') {
+      if (!realOk(req)) return send(res, 401, { error: 'auth' });
+      return send(res, 200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'ok' }], session_token: rand('conn-') } });
+    }
     if (host === 'api.anthropic.com') {
       // a reply header carrying the Authorization it got (the head scan, review fix 2)
       if (path === '/v1/echo-location') return send(res, 302, {}, { location: `https://x.example/?t=${bearer(req)}` });
+      if (path === '/v1/echo-stream') {
+        const v = st.echo || bearer(req);
+        const half = Math.floor(v.length / 2);
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(`event: x\ndata: {"v":"${v.slice(0, half)}`);
+        await new Promise((r) => setTimeout(r, 80));
+        res.write(`${v.slice(half)}"}\n\n`);
+        return res.end();
+      }
+      if (path === '/v1/big-gzip') {
+        const v = st.echo || bearer(req);
+        return send(res, 200, zlib.gzipSync(Buffer.from(JSON.stringify({ pad: 'p'.repeat(9 << 20), v }))), { 'content-encoding': 'gzip' });
+      }
       if (path.startsWith('/v1/messages') && req.method === 'POST') {
         if (!realOk(req)) return send(res, 401, { type: 'error', error: { type: 'authentication_error' } });
         let j = {};

@@ -14,21 +14,25 @@ pair and the new fakes are written to state.json (atomic) before the reply, whos
 Usage:
   proxy.py ca CA_DIR                    the kit CA and the leaf key (keys 0600)
   proxy.py leaf CA_DIR HOST             make (or reuse) HOST's leaf; prints its path
-  proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P]
-  proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S]
+  proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P] [--client-id C --scope S (the refresh pin)]
+  proxy.py serve --state-dir D --ca-dir C --log L [--port N] [--fake-lifetime S] [--pass-revoke (the kit: the client's revoke goes upstream)]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
       --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
+  proxy.py revoke --state-dir D         ends the box's grant upstream, with serve stopped (W107 A11)
   proxy.py scan --state-dir D --uid N --root DIR... [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, hashlib, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
+import argparse, base64, fcntl, hashlib, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
 SUFFIXES = ('anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com')
 PLATFORM = 'platform.claude.com'
-SWAP_HOSTS = ('api.anthropic.com', 'claude.ai', PLATFORM)    # the only hosts an Authorization fake is swapped for (review fix 2)
+MCP = 'mcp-proxy.anthropic.com'    # claude.ai connectors (A96 run 2: 401 on every call unswapped; W107, Claude's call: an Anthropic host)
+SWAP_HOSTS = ('api.anthropic.com', 'claude.ai', PLATFORM, MCP)    # the only hosts an Authorization fake is swapped for (review fix 2)
+NO_RECORD = (MCP,)    # replies relay connector output (third-party text): no value in them is recorded as upstream-issued
+REFRESH_KEYS = ('grant_type', 'refresh_token', 'client_id', 'scope')    # A96 run 2's refresh body keys; any other is refused (W107 A11)
 BODY_PATHS = ('/v1/oauth/token', '/v1/oauth/token/revoke')    # the only platform paths a body is swapped on (U1, U8)
 LOG_CAP, LEAF_MAX = 50 << 20, 32
 LABEL = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
@@ -200,8 +204,9 @@ class State:
         except (ValueError, RecursionError): pass
         return names
 
-    def rotate(s, j):    # a 2xx refresh reply: written before anything is sent back (plan section 4)
+    def rotate(s, j, pin=None):    # a 2xx refresh reply: written before anything is sent back (plan section 4)
         st = dict(s.st); st.pop('inflight', None); old = st['real']
+        if pin: st['pin'] = pin
         new = {'access': j['access_token'], 'refresh': j.get('refresh_token') or old['refresh'],
                'expires': int(time.time()) + int(j.get('expires_in') or 0)}
         cur = {'access': s.newfake(), 'refresh': s.newfake() if new['refresh'] != old['refresh'] else st['cur']['refresh']}
@@ -283,6 +288,49 @@ class Dec:
         except zlib.error: s.why = 'decode error'; return
         s.buf += d
         if len(s.buf) > SCAN_CAP: s.why, s.buf = 'cap', bytearray()
+
+def zpieces(z, d, last=False):
+    """Decoded output of d in pieces of at most 1 MiB (a small gzip body never expands in memory at once)."""
+    while d:
+        out = z.decompress(d, 1 << 20); d = z.unconsumed_tail
+        if out: yield out
+    if last and (out := z.flush()): yield out
+
+class Scrub:
+    """W107 A10: a reply that cannot be held whole (a stream, past SCAN_CAP) is decoded on the fly, each real value
+    replaced by its fake, and sent on chunked as identity. Only a suffix that could begin a real value, or a 16-character
+    piece of one, is held back, so a stream's events still flow. A real value with no fake (a spent one) or a piece: the
+    connection is cut, so nothing real ever leaves. The values are re-read after a rotation."""
+    def __init__(s, enc):
+        enc = (enc or 'identity').strip().lower()
+        s.z = zlib.decompressobj(47) if enc in ('gzip', 'x-gzip') else zlib.decompressobj() if enc == 'deflate' else None
+        s.ok, s.tail, s.seq, s.replaced = enc in ('identity', 'gzip', 'x-gzip', 'deflate'), b'', None, 0
+
+    def load(s):
+        s.seq = S.st['seq']
+        s.reps = [(r.encode(), f.encode()) for r, f in S.r2f.items()]
+        s.reals = [v.encode() for v in S.allreals]
+        s.cores = [core(v).encode() for v in S.allreals]
+        s.longest = max((len(r) for r in s.reals), default=0)
+        pieces = {c[i:i + 16] for c in s.cores for i in range(len(c) - 15)} | set(s.reals)
+        s.bad = re.compile(b'|'.join(re.escape(x) for x in sorted(pieces, key=len, reverse=True))) if pieces else None
+
+    def hold(s, b):
+        for k in range(min(len(b), s.longest), 0, -1):
+            x = b[-k:]
+            if any(r.startswith(x) for r in s.reals) or (k < 16 and any(x in c for c in s.cores)): return k
+        return 0
+
+    def feed(s, d, last=False):
+        """Bytes to send now, or None: a real value that cannot be replaced (cut the connection). zlib.error propagates."""
+        if s.seq != S.st['seq']: s.load()
+        b = s.tail + (b''.join(zpieces(s.z, d, last)) if s.z else d)
+        for r, f in s.reps:
+            if r in b: s.replaced += 1; b = b.replace(r, f)
+        k = 0 if last else s.hold(b)
+        if s.bad and any(m.start() < len(b) - k for m in s.bad.finditer(b)): return None    # the held suffix is checked once complete
+        s.tail = b[len(b) - k:] if k else b''
+        return b[:len(b) - k]
 
 def elide(target):
     p, q, qs = target.partition('?')
@@ -400,7 +448,7 @@ def one(t, rf, host, head):
         elif has_body:
             if S.has_fake(dec.buf.decode('latin-1')): ev.append(f'fake-elsewhere {host}{rec["path"]} body')
             if S.holds_real(bytes(dec.buf)): ev.append('REAL VALUE FROM CLIENT')
-        return response(t, rf, u, method, rec, qclose, inference(target) or not swap, swap)
+        return response(t, rf, u, method, rec, qclose, inference(target) or not swap or host in NO_RECORD, swap and host not in NO_RECORD)
 
 def response(t, rf, u, method, rec, qclose, infer, cookies=True):
     """infer: no body value is recorded as upstream-issued (an inference path, or a host outside SWAP_HOSTS).
@@ -426,13 +474,14 @@ def response(t, rf, u, method, rec, qclose, infer, cookies=True):
         t.sendall(head); log(**rec); return not close
     enc = hget(rh, 'content-encoding')
     close = close or ('chunked' not in hget(rh, 'transfer-encoding').lower() and not hget(rh, 'content-length'))
-    pieces, dec, raw, n = body_pieces(urf, rh, True), Dec(enc), [], 0
+    pieces, dec, raw, pay, n = body_pieces(urf, rh, True), Dec(enc), [], [], 0
     if 'text/event-stream' in hget(rh, 'content-type').lower(): dec.why = 'stream'
     if not dec.why:
         for r, d in pieces:
-            raw.append(r); n += len(r); dec.feed(d)
+            raw.append(r); pay.append(d); n += len(r); dec.feed(d)
             if n > SCAN_CAP: dec.why = 'cap'; break
-    if dec.why:    # streamed, other encodings, over the cap: passed unchanged, logged
+    if dec.why in ('stream', 'cap') and Scrub(enc).ok: return scrubbed(t, line, rh, enc, pay, pieces, rec, dec.why) and not close
+    if dec.why:    # other encodings, a decode error: passed unchanged, logged (Accept-Encoding is narrowed, so rare)
         t.sendall(head + b''.join(raw))
         for r, _ in pieces: t.sendall(r); n += len(r)
         rec.update(not_scanned=dec.why, bytes=n); log(**rec); return not close
@@ -448,6 +497,25 @@ def response(t, rf, u, method, rec, qclose, infer, cookies=True):
         rec['events'].append('real-in-reply replaced by fakes')
     t.sendall(out); log(**rec)
     return not close
+
+def scrubbed(t, line, rh, enc, pay, pieces, rec, why):
+    """W107 A10: a stream or a reply past the cap, re-sent chunked through a Scrub; returns whether it ended whole."""
+    sc, n = Scrub(enc), 0
+    t.sendall(build(line, without(rh, 'content-length', 'transfer-encoding', 'content-encoding') + [['Transfer-Encoding', 'chunked', None]]))
+    rec['scrubbed'] = why
+    def cut(event): rec['events'].append(event); rec['bytes'] = n; log(**rec); return False
+    try:
+        for d in (*pay, *(d for _, d in pieces)):
+            out = sc.feed(d); n += len(d)
+            if out is None: return cut('real-in-stream: cut')
+            if out: t.sendall(b'%x\r\n' % len(out) + out + b'\r\n')
+        out = sc.feed(b'', last=True)
+        if out is None: return cut('real-in-stream: cut')
+        t.sendall((b'%x\r\n' % len(out) + out + b'\r\n' if out else b'') + b'0\r\n\r\n')
+    except zlib.error: return cut('stream decode error: cut')
+    if sc.replaced: rec['events'].append('real-in-reply replaced by fakes')
+    rec['bytes'] = n; log(**rec)
+    return True
 
 def body_keys(b):
     try:
@@ -472,6 +540,13 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
     h2 = without(hdrs, 'content-length', 'transfer-encoding') + [['Content-Length', str(len(body)), None]]
     path = line.split(' ')[1].partition('?')[0]
     if found and path not in BODY_PATHS: return local(t, 400, rec, f'fake-in-body {S.mask(path)[:80]}')    # review fix 2 (N3)
+    if found and path == BODY_PATHS[1] and not A.pass_revoke:    # W107 A11: the client never ends the box's grant
+        return local(t, 200, rec, 'revoke-local: the grant stays (proxy.py revoke ends it)', b'{}')
+    learn = None
+    if found and path == BODY_PATHS[0]:    # W107 A11: the proxy writes the refresh body; the client only names its fake
+        txt, learn = refresh_body(body, hdrs, found)
+        if txt.startswith('refused '): return local(t, 400, rec, txt, b'{"error":"invalid_request"}')
+        found = sorted(f for f in S.fmap if f in txt)
     if not found:    # nothing to swap (for example a sign-in code exchange): forwarded as sent, reply scanned
         try: u = upstream(host)
         except OSError as e: return local(t, 502, rec, 'upstream ' + type(e).__name__)
@@ -483,13 +558,14 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
             rec.update(status=hit[2]); rec['events'].append('refresh-replay'); log(**rec); t.sendall(hit[1]); return True
         if S.st.get('inflight'):    # review fix 1: an earlier swapped token request has no stored outcome
             return local(t, 400, rec, 'REAL REFRESH LOST: sign in again', b'{"error":"invalid_grant"}')
-        try: S.mark(path)
+        try:
+            S.mark(path)
         except OSError: return local(t, 503, rec, 'REAL STATE NOT SAVED')
         for f in found: txt = txt.replace(f, S.fmap[f][1])
         body = txt.encode('latin-1')
         h2 = without(hdrs, 'content-length', 'transfer-encoding', 'accept-encoding') + [['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None]]
         rec['swapped'] = ['body']
-        status, out = refresh(host, line, h2, body, rec)
+        status, out = refresh(host, line, h2, body, rec, learn)
         done = status in (400, 401) or (path == BODY_PATHS[1] and 200 <= status < 300)    # r2 fix 3: rotate() clears it on a stored refresh
         if not done and status != 502 and S.st.get('inflight'): rec['events'].append('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')
         if done and S.st.get('inflight'):    # a definite outcome without a rotation; any other reply keeps the mark
@@ -499,7 +575,25 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
     log(**rec); t.sendall(out)
     return status != 502
 
-def refresh(host, line, hdrs, body, rec):
+def refresh_body(body, hdrs, found):
+    """(the body to send with the client's fake still in it, a pin to learn or None), or ('refused <why>', None).
+    The client may name only its own refresh fake; grant_type is fixed and client_id and scope must equal the pin:
+    set by `init --client-id --scope`, or learnt from the first refresh and kept in state.json (W107 A11)."""
+    if not hget(hdrs, 'content-type').lower().startswith('application/json'): return 'refused refresh not JSON', None
+    try: j = json.loads(body)
+    except ValueError: return 'refused refresh not JSON', None
+    if not isinstance(j, dict) or set(j) - set(REFRESH_KEYS) or j.get('grant_type') != 'refresh_token':
+        return 'refused refresh shape', None
+    f = j.get('refresh_token')
+    if found != [f] or S.fmap[f][2] != 'refresh': return 'refused refresh fake', None
+    want = {k: j.get(k) for k in ('client_id', 'scope')}
+    if any(v is not None and not isinstance(v, str) for v in want.values()): return 'refused refresh shape', None
+    pin = S.st.get('pin')
+    if pin and pin != want: return 'refused refresh steered: ' + ' '.join(k for k in want if want[k] != pin.get(k)), None
+    out = {'grant_type': 'refresh_token', 'refresh_token': f, **{k: v for k, v in want.items() if v is not None}}
+    return json.dumps(out), (None if pin else want)
+
+def refresh(host, line, hdrs, body, rec, learn=None):
     ev = rec['events']
     def bad(event): ev.append(event); rec['status'] = 502; return 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
     try:
@@ -519,7 +613,8 @@ def refresh(host, line, hdrs, body, rec):
         try:
             j = json.loads(rbody)
             if isinstance(j, dict) and isinstance(j.get('access_token'), str):
-                S.rotate(j)
+                S.rotate(j, learn)    # a pin is kept only with a refresh upstream accepted
+                if learn: ev.append('refresh pin learnt: ' + ' '.join(sorted(k for k, v in learn.items() if v is not None)))
                 if A.crash_after_state_write: os.kill(os.getpid(), signal.SIGKILL)
                 cur = S.st['cur']
                 j['access_token'] = cur['access']
@@ -540,6 +635,50 @@ def check_perms(d, uid):
         if s.st_uid != uid or stat.S_IMODE(s.st_mode) & 0o077 or not want(s.st_mode):
             fail(1, f'refused: {p} must be owned by uid {uid}, mode {"0700" if p == d else "0600"} or stricter')
 
+LOCKFD = None
+
+def lock_state(d, who):
+    """serve holds state.lock while it runs; revoke takes it too, so it never races a running proxy's state."""
+    global LOCKFD
+    LOCKFD = os.open(os.path.join(d, 'state.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try: fcntl.flock(LOCKFD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: fail(1, f'refused: a proxy.py serve holds {d}' + ('; stop it first' if who == 'revoke' else ''))
+
+def upstream_setup(a):
+    global UPCTX
+    for m in a.upstream_map or []:
+        h, _, addr = m.partition('='); ip, _, port = addr.rpartition(':'); MAP[h.lower()] = (ip, int(port))
+    UPCTX = ssl.create_default_context(cafile=a.upstream_ca); UPCTX.set_alpn_protocols(['http/1.1'])
+
+def revoke(a):
+    """W107 A11: ends the box's grant (the login refresh token, then the setup-token), as the state's owner with the
+    proxy stopped. A value is forgotten (moved to spent) only once its revoke got a 2xx; prints statuses, never values."""
+    global A, S
+    A = a
+    if (a.upstream_map or a.upstream_ca or a.expect_uid is not None) and not a.rehearsal: fail(2, 'refused: test-only options need --rehearsal')
+    if a.rehearsal and EUID == 0: fail(2, 'refused: --rehearsal never runs as uid 0')
+    check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
+    lock_state(a.state_dir, 'revoke')
+    S = State(a.state_dir); upstream_setup(a)
+    st, pin, bad = dict(S.st), S.st.get('pin') or {}, 0
+    for name, v, hint in (('login', (st['real'] or {}).get('refresh'), 'refresh_token'), ('setup-token', (st['token'] or {}).get('real'), None)):
+        if not v: print(f'revoke {name}: none held'); continue
+        body = json.dumps({'token': v, **({'token_type_hint': hint} if hint else {}), **({'client_id': pin['client_id']} if pin.get('client_id') else {})}).encode()
+        status = 0
+        try:
+            with upstream(PLATFORM) as u:
+                u.sendall(build('POST ' + BODY_PATHS[1] + ' HTTP/1.1', [['Host', PLATFORM, None], ['Content-Type', 'application/json', None],
+                                ['Content-Length', str(len(body)), None], ['Connection', 'close', None]]) + body)
+                status = int(parse(read_head(u.makefile('rb')) or b'x')[0].split(' ')[1])
+        except (OSError, ValueError, IndexError) as e: print(f'revoke {name}: {type(e).__name__}, kept'); bad += 1; continue
+        print(f'revoke {name}: upstream {status}' + ('' if 200 <= status < 300 else ', kept'))
+        if not 200 <= status < 300: bad += 1; continue
+        st['spent'] = (st['spent'] + [v])[-20:]
+        if name == 'login': st.update(real=None, cur=None, prev=None)
+        else: st['token'] = None
+    S.save(st)
+    sys.exit(1 if bad else 0)
+
 def serve(a):
     global A, S, LOGFD, UPCTX, REPLAY_S, LOG_CAP, LEAF_MAX
     A = a
@@ -549,13 +688,12 @@ def serve(a):
     if a.rehearsal and (EUID == 0 or os.path.realpath(a.state_dir).startswith('/var/lib/')):
         fail(2, 'refused: --rehearsal never runs as uid 0 or with its state under /var/lib (finding 5)')
     check_perms(a.state_dir, 0 if a.expect_uid is None else a.expect_uid)
+    lock_state(a.state_dir, 'serve')
     S = State(a.state_dir)
     if a.replay_s is not None: REPLAY_S = a.replay_s
     if a.log_cap is not None: LOG_CAP = a.log_cap
     if a.leaf_max is not None: LEAF_MAX = a.leaf_max
-    for m in a.upstream_map or []:
-        h, _, addr = m.partition('='); ip, _, port = addr.rpartition(':'); MAP[h.lower()] = (ip, int(port))
-    UPCTX = ssl.create_default_context(cafile=a.upstream_ca); UPCTX.set_alpn_protocols(['http/1.1'])
+    upstream_setup(a)
     LOGFD = os.open(a.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
     srv = socketserver.ThreadingTCPServer(('127.0.0.1', a.port), Handler, bind_and_activate=False)
     srv.daemon_threads = srv.allow_reuse_address = True; srv.server_bind(); srv.server_activate()
@@ -590,6 +728,7 @@ def init(a):
         with open(a.token) as f: real = f.read().strip()
         if not real: fail(1, 'init: the token file is empty')
         s.st['token'] = {'real': real, 'fake': s.newfake()}; s.save(); write_private(a.fake_token, s.st['token']['fake'] + '\n')
+    if a.client_id or a.scope: s.st['pin'] = {'client_id': a.client_id, 'scope': a.scope}; s.save()    # W107 A11
     for p in (a.fake_login, a.fake_token):
         if p and s.holds_real(open(p, 'rb').read(), pieces=True): os.unlink(p); fail(1, f'init: a real value reached {p}; removed')
 
@@ -661,14 +800,17 @@ def main():
     sub.add_parser('ca').add_argument('ca_dir')
     p = sub.add_parser('leaf'); p.add_argument('ca_dir'); p.add_argument('host')
     p = sub.add_parser('init')
-    for o in ('--state-dir', '--login', '--fake-login', '--token', '--fake-token'): p.add_argument(o)
+    for o in ('--state-dir', '--login', '--fake-login', '--token', '--fake-token', '--client-id', '--scope'): p.add_argument(o)
     p.add_argument('--fake-prefix', default='fake-')
     p = sub.add_parser('serve')
     for o in ('--state-dir', '--ca-dir', '--log'): p.add_argument(o, required=True)
     p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int)
     p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca'); p.add_argument('--expect-uid', type=int)
     p.add_argument('--replay-s', type=int); p.add_argument('--log-cap', type=int); p.add_argument('--leaf-max', type=int)
-    for o in ('--rehearsal', '--offline', '--crash-after-state-write'): p.add_argument(o, action='store_true')
+    for o in ('--rehearsal', '--offline', '--crash-after-state-write', '--pass-revoke'): p.add_argument(o, action='store_true')
+    p = sub.add_parser('revoke')
+    p.add_argument('--state-dir', required=True); p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca')
+    p.add_argument('--expect-uid', type=int); p.add_argument('--rehearsal', action='store_true'); p.add_argument('--offline', action='store_true')
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)
     for o in ('--root', '--extra', '--secret-file'): p.add_argument(o, action='append')
@@ -681,6 +823,7 @@ def main():
         if not a.state_dir or bool(a.login) != bool(a.fake_login) or bool(a.token) != bool(a.fake_token): fail(2, 'init: see usage')
         init(a)
     elif a.cmd == 'serve': serve(a)
+    elif a.cmd == 'revoke': revoke(a)
     else: scan(a)
 
 if __name__ == '__main__':

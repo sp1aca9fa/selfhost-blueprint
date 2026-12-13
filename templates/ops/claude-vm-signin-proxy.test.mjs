@@ -1,7 +1,7 @@
 // G52 part 5 (plan: .agent-runs/2026-12-07-g52-part5/plan.md, section 7 A): the sign-in proxy
 // (claude-vm/signin-proxy/proxy.py) against a stub Anthropic, offline, as the session user, never root.
 // A small client here stands in for Claude Code: CONNECT, TLS with the kit CA, raw HTTP/1.1.
-// R1-R14 and R16-R21 check behaviour; M1-M9 run one of them on a mutated copy of proxy.py and must see it fail.
+// R1-R14 and R16-R21 check behaviour; M1-M11 run one of them on a mutated copy of proxy.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,6 +23,7 @@ const UID = process.getuid();
 const API = 'api.anthropic.com';
 const PLAT = 'platform.claude.com';
 const STATUS = 'status.anthropic.com'; // intercepted (a suffix name), outside the swap list
+const MCP = 'mcp-proxy.anthropic.com'; // claude.ai connectors: swapped, replies never recorded (W107)
 const LOGS = []; // { log, out } of every run of the unmutated proxy, for R9
 const REALS = new Set(); // every real value any stub knew, for R9
 let T, KIT, STUBCA, KITPEM;
@@ -49,7 +50,7 @@ before(() => {
   T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'signin-proxy-')));
   KIT = join(T, 'kit-ca');
   STUBCA = join(T, 'stub-ca');
-  for (const args of [['ca', KIT], ['ca', STUBCA], ['leaf', STUBCA, API], ['leaf', STUBCA, PLAT], ['leaf', STUBCA, STATUS]]) {
+  for (const args of [['ca', KIT], ['ca', STUBCA], ['leaf', STUBCA, API], ['leaf', STUBCA, PLAT], ['leaf', STUBCA, STATUS], ['leaf', STUBCA, MCP]]) {
     const p = py(args);
     assert.equal(p.status, 0, p.stderr);
   }
@@ -82,7 +83,7 @@ async function world(file = PROXY, extra = []) {
   w.start = (more = extra) => new Promise((res, rej) => {
     const p = spawn('python3', ['-I', '-B', file, 'serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log,
       '--rehearsal', '--offline', '--expect-uid', String(UID), '--fake-lifetime', '30', '--upstream-ca', join(STUBCA, 'ca.pem'),
-      '--upstream-map', `${API}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${STATUS}=127.0.0.1:${w.stub.port}`, ...more],
+      '--upstream-map', `${API}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${STATUS}=127.0.0.1:${w.stub.port}`, '--upstream-map', `${MCP}=127.0.0.1:${w.stub.port}`, ...more],
     { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
     w.proc = p;
     w.exited = new Promise((r) => p.on('exit', (code, sig) => r({ code, sig })));
@@ -521,8 +522,8 @@ test('R16 the real dir or file looser than 0700/0600, or owned by another uid, i
 
 test('R17 crash after the state write: restarted, the previous fake reaches the rotated real token and the next refresh works', () => r17());
 
-test('R18 revoke after a rotation reaches the stub with the rotated real refresh token, never the spent one', async () => {
-  await inWorld(PROXY, [], async (w) => {
+test('R18 with --pass-revoke (the kit), revoke after a rotation reaches the stub with the rotated real refresh token, never the spent one', async () => {
+  await inWorld(PROXY, ['--pass-revoke'], async (w) => {
     assert.equal((await refresh(w, w.fake.refresh)).status, 200);
     const r = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/token/revoke', headers: json, body: { token: w.fake.refresh, token_type_hint: 'refresh_token' } });
     assert.equal(r.status, 200);
@@ -695,6 +696,8 @@ const MUTATIONS = [
   ['M7 issued values not recorded: R11 fails (403)', r11, 'names.append(k); s.record(v)', 'names.append(k)'],
   ['M8 fakes left out of state.json: R17 fails (fake-unknown after the restart)', r17, 'json.dump(st, f)', "json.dump({**st, 'cur': None, 'prev': None}, f)"],
   ['M9 inference replies recorded: R21 fails', r21, 'keys = [] if infer else S.record_json(body)', 'keys = S.record_json(body)'],
+  ['M10 the pin is not compared: R35 fails (a steered refresh forwarded)', r35, 'if pin and pin != want:', 'if False:'],
+  ['M11 the stream scrub replaces nothing: R37 fails', r37, 'if r in b: s.replaced += 1; b = b.replace(r, f)', 'pass'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -705,3 +708,99 @@ for (const [name, check, anchor, replacement] of MUTATIONS) {
     await assert.rejects(check(copy), `${name}: the check stayed green`);
   });
 }
+
+// ---- W107 (G52 part 5 chunk 2, first slice): connectors, the proxy-built refresh, revoke, scrubbed streams ----
+
+const revokeCmd = (w) => py(['revoke', '--state-dir', w.state, '--rehearsal', '--offline', '--expect-uid', String(UID),
+  '--upstream-ca', join(STUBCA, 'ca.pem'), '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`]);
+
+test('R34 W107 connectors: a fake to mcp-proxy.anthropic.com reaches the stub as the real token; a credential key in its reply is never recorded', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, MCP, { method: 'POST', path: '/v1/mcp/mcpsrv_01x', headers: { ...bearer(w.fake.access), ...json }, body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(lastSeen(w).headers.authorization, `Bearer ${w.real.access}`);
+    const v = JSON.parse(r.body).result.session_token;
+    assert.ok(await until(() => w.lines().some((l) => l.host === MCP && l.swapped?.[0] === 'authorization' && !l.keys)));
+    assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(v) })).status, 403, 'connector output is not upstream-issued');
+  });
+});
+
+async function r35(file = PROXY) {
+  await inWorld(file, ['--replay-s', '0'], async (w) => {
+    const send = (body) => http(w, PLAT, { method: 'POST', path: '/v1/oauth/token', headers: json, body });
+    const ok = await send({ grant_type: 'refresh_token', refresh_token: w.fake.refresh, client_id: 'cid-1', scope: 'user:inference' });
+    assert.equal(ok.status, 200, ok.text);
+    assert.deepEqual(JSON.parse(lastSeen(w).body), { grant_type: 'refresh_token', refresh_token: w.real.refresh, client_id: 'cid-1', scope: 'user:inference' });
+    assert.deepEqual(w.st().pin, { client_id: 'cid-1', scope: 'user:inference' });
+    assert.ok(await until(() => w.events().includes('refresh pin learnt: client_id scope')));
+    const fr = JSON.parse(ok.body).refresh_token;
+    for (const [body, ev] of [
+      [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-2', scope: 'user:inference' }, 'refused refresh steered: client_id'],
+      [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-1', scope: 'org:admin' }, 'refused refresh steered: scope'],
+      [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-1', scope: 'user:inference', redirect_uri: 'x' }, 'refused refresh shape'],
+      [{ grant_type: 'authorization_code', refresh_token: fr, client_id: 'cid-1', scope: 'user:inference' }, 'refused refresh shape'],
+      [{ grant_type: 'refresh_token', refresh_token: JSON.parse(ok.body).access_token, client_id: 'cid-1', scope: 'user:inference' }, 'refused refresh fake'],
+    ]) {
+      const r = await send(body);
+      assert.equal(r.status, 400, ev);
+      assert.ok(await until(() => w.events().includes(ev)), ev);
+    }
+    assert.equal(w.stub.st.refreshes, 1, 'nothing refused was forwarded');
+    const form = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/token', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `grant_type=refresh_token&refresh_token=${fr}` });
+    assert.equal(form.status, 400);
+    assert.equal(w.stub.st.refreshes, 1);
+  });
+}
+test('R35 W107 A11: the proxy writes the refresh body; client_id and scope are pinned at the first refresh; a steered or reshaped one is 400, unforwarded', () => r35());
+
+test('R36 W107 A11: the client\'s revoke is answered locally; proxy.py revoke is refused while serve runs, then ends the grant upstream and forgets it', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/token/revoke', headers: json, body: { token: w.fake.refresh, token_type_hint: 'refresh_token' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual(w.stub.st.revoked, [], 'nothing reached upstream');
+    assert.ok(await until(() => w.events().includes('revoke-local: the grant stays (proxy.py revoke ends it)')));
+    assert.equal((await messages(w, w.fake.access)).status, 200, 'the fakes still work');
+    const busy = revokeCmd(w);
+    assert.equal(busy.status, 1);
+    assert.match(busy.stderr, /a proxy\.py serve holds .*; stop it first/);
+    await w.stop();
+    const p = await new Promise((res) => { // async: the stub answers in this process
+      const c = spawn('python3', ['-I', '-B', PROXY, 'revoke', '--state-dir', w.state, '--rehearsal', '--offline', '--expect-uid', String(UID),
+        '--upstream-ca', join(STUBCA, 'ca.pem'), '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`], { env: ENV });
+      let stdout = '', stderr = '';
+      c.stdout.on('data', (d) => { stdout += d; }); c.stderr.on('data', (d) => { stderr += d; });
+      c.on('exit', (status) => res({ status, stdout, stderr }));
+    });
+    assert.equal(p.status, 0, p.stdout + p.stderr);
+    assert.equal(p.stdout, 'revoke login: upstream 200\nrevoke setup-token: none held\n');
+    assert.deepEqual(w.stub.st.revoked, [w.real.refresh]);
+    assert.ok(!leaked(p.stdout + p.stderr, [w.real.access, w.real.refresh]));
+    assert.equal(w.st().real, null);
+    await w.start();
+    assert.equal((await messages(w, w.fake.access)).status, 401, 'after revoke a fake is unknown');
+  });
+});
+
+async function r37(file = PROXY) {
+  await inWorld(file, [], async (w) => {
+    const s = await http(w, API, { path: '/v1/echo-stream', headers: bearer(w.fake.access) });
+    assert.equal(s.status, 200, s.text);
+    assert.equal(s.headers['transfer-encoding'], 'chunked');
+    assert.ok(!leaked(s.text, [w.real.access]), 'no real value or piece reached the client');
+    assert.ok(s.text.includes(w.fake.access), `the fake took its place: ${JSON.stringify(s.text)} ${JSON.stringify(w.lines().at(-1))}`);
+    assert.ok(await until(() => w.lines().some((l) => l.scrubbed === 'stream' && l.events.includes('real-in-reply replaced by fakes'))));
+    assert.equal((await refresh(w, w.fake.refresh)).status, 200);
+    w.stub.st.echo = w.real.access; // spent now: it has no fake
+    const cut = await http(w, API, { path: '/v1/echo-stream', headers: bearer(w.fake.access) });
+    assert.ok(!leaked(cut.text, [w.real.access]), 'nothing real before the cut');
+    assert.ok(await until(() => w.events().includes('real-in-stream: cut')));
+    w.stub.st.echo = null;
+    const g = await http(w, API, { path: '/v1/big-gzip', headers: bearer(w.fake.access) });
+    assert.equal(g.status, 200);
+    assert.equal(g.headers['content-encoding'], undefined, 'sent decoded');
+    const body = Buffer.from(g.text.slice(g.text.indexOf('\r\n\r\n') + 4), 'latin1').toString('latin1');
+    assert.ok(!leaked(body, w.stub.st.issued), 'no real value in the scrubbed reply');
+    assert.ok(await until(() => w.lines().some((l) => l.scrubbed === 'cap')));
+  });
+}
+test('R37 W107 A10: a real value split across a stream\'s writes reaches the client as its fake; a spent one cuts the stream; past the cap a gzip reply is scrubbed too', () => r37());
