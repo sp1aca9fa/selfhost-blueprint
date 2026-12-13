@@ -3626,3 +3626,15 @@ test('vm-loadtest: a failed run is counted, never timed; an OOM kill and unknown
   fs.mkdirSync(r('run/claude-vm-loadtest'), { recursive: true });
   assert.match(run('vm-loadtest.sh', ['1']).out, /FAIL: \S+ is there: another load test is running/);
 });
+
+// Part 2a review item 6: the VM's rules name each private repo's to-do index where its copy keeps it, built from
+// todo.conf (repo, then its paths: the first is the index).
+test('part 2a review item 6: managed-CLAUDE.md names <repo>/current/<index> for every todo.conf line', () => {
+  const md = read(join(GUEST, 'managed-CLAUDE.md'));
+  const lines = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  assert.ok(lines.length >= 4);
+  for (const l of lines) {
+    const [repo, first] = l.split(/\s+/);
+    assert.ok(md.includes(`/opt/claude-vm/todo/${repo}/current/${first}`), `${repo}: ${first}`);
+  }
+});

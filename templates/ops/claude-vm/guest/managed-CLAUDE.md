@@ -18,9 +18,12 @@
 ## The to-do lists in this VM
 - Root keeps read-only copies of the private repos' to-do lists (the actions indexes and their item
   files, the global actions and waiting lists) at GitHub's main, refreshed by the box, under
-  `/opt/claude-vm/todo/<repo>/current/` (for example
-  `/opt/claude-vm/todo/selfhost-blueprint-private/current/global-actions.md`). Read them there with the
-  Read tool. A Read refused there: say so in your reply, with the path.
+  `/opt/claude-vm/todo/<repo>/current/`. Each repo's index:
+  - the blueprint's global actions: `/opt/claude-vm/todo/selfhost-blueprint-private/current/global-actions.md`
+  - Saku: `/opt/claude-vm/todo/saku-private/current/ops/actions.md`
+  - Tora: `/opt/claude-vm/todo/tora-collectors/current/ops/actions.md`
+  - Kanri: `/opt/claude-vm/todo/kanri/current/private/ops/actions.md`
+  Read them there with the Read tool. A Read refused there: say so in your reply, with the path.
 - Filing from the VM is not available yet: put each new item (an action, a decision, a global item, a
   note) in your reply, written in full, and the owner files it on the PC.
 - Never run `actions-index.mjs` `new`, `done` or `build`, and never edit an actions file, its item files
