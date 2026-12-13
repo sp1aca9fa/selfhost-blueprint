@@ -255,6 +255,39 @@ test('fix round 2 item 2: main\'s fetch never writes FETCH_HEAD (a link there ke
   fs.rmSync(join(gd, 'logs/refs/remotes/origin/x'));
 });
 
+test('vm-parity third round (adversarial re-review 3 finding 1): a link at logs/HEAD, logs/refs/heads or under logs/refs/heads (the reflogs moving main appends to): refused, the target unchanged', () => {
+  const gd = join(APP(), '.git');
+  const out = join(T, 'outside-reflog');
+  for (const at of ['logs/refs/heads/main', 'logs/HEAD', 'logs/refs/heads']) {
+    w(out, 'keep\n');
+    fs.mkdirSync(join(gd, 'logs/refs/heads'), { recursive: true });
+    const p = join(gd, at);
+    const old = join(T, 'reflog-away');
+    fs.rmSync(old, { recursive: true, force: true });
+    if (fs.existsSync(p)) fs.renameSync(p, old);
+    fs.symlinkSync(at === 'logs/refs/heads' ? join(T, 'reflog-dir') : out, p);
+    fs.mkdirSync(join(T, 'reflog-dir'), { recursive: true });
+    ghMove('app', `reflog ${at}`, { 'readme.txt': `app ${at}\n` });
+    const a = ops(['main', 'app']);
+    fs.rmSync(p);
+    if (fs.existsSync(old)) fs.renameSync(old, p);
+    assert.equal(a.code, 1, `${at}: ${a.out}`);
+    assert.match(a.out, new RegExp(`^vm-sync-ops: FAIL: /home/claude/code/app/\\.git/${at.replace(/\//g, '\\/')} is a link: someone planted it`, 'm'), at);
+    assert.equal(read(out), 'keep\n', at);
+  }
+  assert.equal(ops(['main', 'app']).code, 0);
+});
+
+test('vm-parity third round (adversarial re-review 3 finding 4): main\'s fetch of origin takes no tags', () => {
+  const c = join(T, 'ghwork', 'app');
+  ghMove('app', 'tagged', { 'readme.txt': 'app tagged\n' });
+  g(c, 'tag', 'v-third');
+  g(c, 'push', '-q', 'origin', 'v-third');
+  ghMove('app', 'after tag', { 'readme.txt': 'app after tag\n' });
+  assert.equal(ops(['main', 'app']).code, 0);
+  assert.equal(refs(APP(), 'refs/tags'), '');
+});
+
 test('a git folder moved and replaced since setup (inode): refused before any git; a FIFO: gitc\'s timeout, named', () => {
   const gd = join(APP(), '.git');
   const ino = fs.statSync(gd).ino;

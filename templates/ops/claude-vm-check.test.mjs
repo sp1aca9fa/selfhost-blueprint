@@ -908,6 +908,19 @@ test('claude-vm-check hourly (vm-parity fix round 2 item 6): a STALE pin, with t
   assert.match(sent(), /claude-vm: base: STALE: pin 3333333 /);
   assert.doesNotMatch(sent(), /rules: STALE/);
   assert.match(read(BST), /^base 3333333 \d+\nrules 2222222 \d+\n$/);
+  // vm-parity third round (code review 3 finding 3): the VM half of status fails (base: unknown, no links: line):
+  // the state stays, so the next STALE run of the same pins raises no alert
+  fs.rmSync(f('sent'), { force: true });
+  w(f('status'), 'vm: running\nsign-in: logged in\nbase: unknown (the VM did not answer)\nrules: unknown (the VM did not answer)\n');
+  tick(3600);
+  check();
+  assert.match(read(BST), /^base 3333333 \d+\nrules 2222222 \d+\n$/);
+  fs.rmSync(f('sent'), { force: true });
+  w(f('status'), `${ok}base: 3333333 installed (the pin)\n${stale('base', '3333333')}${stale('rules', '2222222')}`);
+  tick(3600);
+  check();
+  assert.doesNotMatch(fs.existsSync(f('sent')) ? read(f('sent')) : '', /STALE/);
+  w(f('sent'), '');
   // no longer STALE (base-advance): the state goes, the run pings
   fs.rmSync(f('sent'));
   const p0 = pings();

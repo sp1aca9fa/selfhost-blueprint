@@ -463,14 +463,15 @@ origin_sha() { local s; s="$(gitc "$KG" --git-dir="$KG" rev-parse --verify --qui
 # fetch_pre <git folder> (vm-parity fix round 1 item 3): before any fetch root starts (git runs as claude and
 # writes refs wherever a link points): no link at refs, refs/remotes, refs/remotes/origin or refs/remotes/box,
 # nor anywhere under the last two. The same for the reflogs a fetch appends to (fix round 2 item 2, code review 2
-# finding 3): logs, logs/refs, logs/refs/remotes, logs/refs/remotes/{origin,box} and under the last two. A fetch
+# finding 3; third round: the reflogs moving main appends to): logs, logs/HEAD, logs/refs, logs/refs/heads,
+# logs/refs/remotes, logs/refs/remotes/{origin,box} and under logs/refs/heads and the last two. A fetch
 # runs with --no-write-fetch-head, so FETCH_HEAD is never written. True, or one line why and 1 (the caller fails).
 fetch_pre() {
   local g="$1" x l
-  for x in refs refs/remotes refs/remotes/origin refs/remotes/box logs logs/refs logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do
+  for x in refs refs/remotes refs/remotes/origin refs/remotes/box logs logs/HEAD logs/refs logs/refs/heads logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do
     [ ! -L "$g/$x" ] || { echo "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; return 1; }
   done
-  for x in refs/remotes/origin refs/remotes/box logs/refs/remotes/origin logs/refs/remotes/box; do
+  for x in refs/remotes/origin refs/remotes/box logs/refs/heads logs/refs/remotes/origin logs/refs/remotes/box; do
     [ -d "$g/$x" ] || continue
     l="$(find "$g/$x" -type l -print -quit)" || { echo "cannot search ${g#"$R"}/$x for links"; return 1; }
     [ -z "$l" ] || { echo "$(printf %s "${l#"$R"}" | tr -c '\40-\176' '?') is a link: someone planted it (remove it in the VM)"; return 1; }
@@ -493,7 +494,7 @@ base_fetch() {
   local k="$1" e r o mn=1
   [ -z "$KMOD" ] || mn=0
   e="$(fetch_pre "$KG")" || { echo "$e"; return 1; }
-  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
+  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
     { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
   e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
   r="$(gitc "$KG" --git-dir="$KG" ls-remote origin refs/heads/main 2>/dev/null)" || { echo "cannot ask GitHub for main (ls-remote origin)"; return 1; }

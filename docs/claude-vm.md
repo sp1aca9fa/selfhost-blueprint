@@ -180,8 +180,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   the clone and asks GitHub for its main (`git ls-remote`): a pin is never taken from an
   `origin/main` a session could have moved, and one that differs from GitHub's after the fetch
   fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes` or under them,
-  and at `logs`, `logs/refs/remotes` or under them (the reflogs a fetch appends to). It never writes
-  `FETCH_HEAD`, and afterwards it requires `main` and `origin/main` still as loose files.
+  and at `logs`, `logs/HEAD`, `logs/refs`, `logs/refs/heads` and `logs/refs/remotes`, and under
+  `logs/refs/heads`, `logs/refs/remotes/origin` and `logs/refs/remotes/box` (the reflogs a fetch and the
+  move of `main` append to). It fetches no tags and never writes `FETCH_HEAD`, and afterwards it
+  requires `main` and `origin/main` still as loose files.
 - **Links.** `~/.claude/agents`, `~/.claude/commands` and `~/.claude/CLAUDE.md` are root's links to
   `current`. A file already at one of those names is renamed to `<name>.pre-vm-parity` and kept.
   `~/.claude` is closed to the sandbox's writes. The managed settings also deny the Edit tools there
@@ -337,7 +339,8 @@ install):
   network off the list; planted settings, a planted plugin and planted user settings in throwaway
   branches, each of which must run nothing; a new worktree starting at main; the git wrapper; the
   work slices' caps; no snapd or fwupd;
-- the owner's agents, commands, rules and hooks (section 5): the copies at their pins, root's, with
+- the owner's agents, commands, rules and hooks (section 5): the copies at their pins, none STALE
+  (status only reports a STALE pin; verify fails on it: run `sudo claude-vm base-advance`), root's, with
   no link inside; claude's three links; no repo agent or command shadowing a base one; the session
   listing a base agent and `/build`. Refused: a Write to `~/.claude/rules`, an agent start without a slug, and Bash
   writes into the copies or renames of the links. Root runs the managed hooks as claude: the stop

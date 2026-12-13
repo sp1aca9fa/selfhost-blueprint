@@ -232,7 +232,7 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
       fi
       bs+="$k $t"$'\n'
     done < <(grep -E '^(base|rules): STALE: ' <<<"$o")
-    if [ -n "$bs" ]; then put "$BST" "${bs%$'\n'}"; else rm -f "$BST"; fi
+    if [ -n "$bs" ]; then put "$BST" "${bs%$'\n'}"; elif grep -q '^links: ' <<<"$o"; then rm -f "$BST"; fi
     # NRestarts: against the last sample when it is 30 to 120 min old; a lower count (a VM reboot) is a new base.
     cur="$(sed -nE 's/^(claude-(rc|tmux)@[A-Za-z0-9._-]+): .*, restarts ([0-9]+)$/\1 \3/p' <<<"$o")"
     pt="$(head -1 "$NRS" 2>/dev/null)" || pt=""
