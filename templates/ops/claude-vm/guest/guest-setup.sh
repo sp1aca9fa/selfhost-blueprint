@@ -509,6 +509,23 @@ fix claude 600 "$TR"
 # asked of GitHub (base_fetch: never the clone's own origin/main, fix round 1 item 1). A failure is
 # shown here and in claude-vm status, and never holds the setup back (the last good copy stays).
 for k in base rules; do base_do "$k" first || echo "$NAME: WARN: the $k copy was not installed (above)"; done
+# part 2a re-review N2: the private clones already there get the protected paths this version adds (vm-settings.py
+# requires them in every cloned git folder), as vm-setup-repos does; one not cloned yet is left to it.
+for i in "${!REPO[@]}"; do
+  [ "${KIND[$i]}" = private ] || continue
+  d="$(repo_dir "$i")" m=""
+  [ -z "${PARENT[$i]}" ] || m="$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
+  if [ -n "$m" ]; then
+    g="$CODE/${PARENT[$i]}/.git/modules/$m"
+    [ -d "$g" ] && [ ! -L "$g" ] && ensure_gitdir "$g" 0
+  else
+    g="$d/.git"
+    if [ -d "$g" ] && [ ! -L "$g" ]; then
+      ensure_gitdir "$g" 1
+      [ -n "${PARENT[$i]}" ] || ensure_tree "$d"
+    fi
+  fi
+done
 write_settings
 record_gitdirs
 write_binds

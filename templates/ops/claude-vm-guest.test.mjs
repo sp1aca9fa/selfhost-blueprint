@@ -3675,3 +3675,17 @@ test('part 2a re-review N1, A: a box branch made and removed leaves vm-settings 
     assert.match(b.stderr, new RegExp(`vm-settings: FAIL: \\S+collectors/${x.replace(/\//g, '\\/')} is missing`), b.stderr);
   }
 });
+
+// Part 2a re-review N2: an install of a version that protects more paths, on a VM whose private repos are cloned,
+// makes those paths in the private and submodule git folders before the settings, which require them.
+test('part 2a re-review N2: guest-setup makes the new protected paths in private clones already there', () => {
+  assert.equal(setup().code, 0);
+  assert.equal(setupRepos().code, 0);
+  const gone = [H('code/kanri/.git/logs/ORIG_HEAD'), H('code/kanri/.git/logs/refs/remotes'), H('code/tora-v2/.git/modules/collectors/logs/refs/remotes')];
+  for (const p of gone) fs.rmSync(p, { recursive: true, force: true });
+  fs.rmSync(r('var/lib/claude-vm/setup.sha'));
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  for (const p of gone) assert.ok(fs.existsSync(p), p);
+  assert.ok(fs.lstatSync(gone[0]).isFile() && fs.lstatSync(gone[2]).isDirectory());
+});
