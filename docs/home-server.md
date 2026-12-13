@@ -272,7 +272,7 @@ changes the VM's setup stops the sessions and says so: verify and enable again.
 | When | What | Alerts (to the phone, through healthchecks.io) |
 |---|---|---|
 | always | `claude-vm-guard` | a trip (`GUARD_HC_URL`) |
-| every minute | `claude-vm-check`: walls, VM up, sign-in, sessions, bundles' age, the sync, the other timers | `VM_HC_URL`, most once a day per kind |
+| every minute | `claude-vm-check`: walls, VM up, sign-in, sessions, bundles' age, the sync, the other timers | `VM_HC_URL`, most once a day per kind; a branch held (trust path or tip) at once |
 | every minute | `claude-vm-sync` (box) and `pc-box-sync` (PC): branches both ways, GitHub's main into the VM | through `claude-vm-check` after an hour failing |
 | 02:30 | `claude-vm-bundle` | a branch skipped, a FAIL, or no new bundle in 36 h |
 
@@ -312,7 +312,8 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | "ALARM: the sign-in was not ended upstream" (from `sudo claude-vm signout`) | The proxy stays stopped and the sign-in is kept. Tell Claude with the lines above it. |
 | "the sign-in proxy's CA ... is not exactly one PEM certificate" (from `sudo claude-vm-install`) | Tell Claude; it removes the file and the next install makes a new CA. |
 | Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
-| A branch skipped by the bundle (named), or one that waits for a rebase on main | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. If that session reports "packed-refs: Device or resource busy" (the branch's ref is packed, which a session cannot change), tell a PC session: it gives the one-line route (W131). |
+| A branch skipped by the bundle (named) | tell Claude in the VM to split it or delete it there (`box-push` refuses a branch over `PUSH_MAX_MB` too); a delete that fails: as the next row |
+| A branch that waits for a rebase on main | tell Claude in the VM to rebase it on main, or delete it if it holds no work. If that session reports "packed-refs: Device or resource busy" (the branch's ref is in packed-refs, which a session cannot rewrite, so it cannot delete it), tell a PC session: it writes the step from the box as the VM's admin (A113's form); `claude-vm drop-branch` replaces it once built (W131 b) |
 | Sync: "main's project settings set what Remote Control's sessions would run outside the sandbox" | Tell Claude: a PC session removes the keys it names from the main branch's `.claude/settings.json`; then `claude-vm sync <repo>`. |
 | `verify: FAIL <check>` or a `cause:` line | Do not enable; tell Claude (a retry gives the same). |
 | Setup stops on a git folder "not the folder recorded", or says snapd is back | Tell Claude; do not run `forget-gitdir` or a rebuild alone. |

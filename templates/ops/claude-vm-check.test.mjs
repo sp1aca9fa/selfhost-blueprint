@@ -1038,7 +1038,7 @@ test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h
   w(join(B(), 'last-run'), '2026-12-03T03:00:00Z claude-vm-bundle: OK: 2 repos bundled in /x (1M); 1 branch(es) skipped (over twice PUSH_MAX_MB): saku big (kept: 2026-11-01/saku.bundle); 0 old day(s) removed, 30 days kept\n');
   tick(3600);
   check();
-  assert.match(sent(), /^claude-vm-check: the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles \(push or delete them in the VM\): saku big \(kept: 2026-11-01\/saku\.bundle\)$/m);
+  assert.match(sent(), /^claude-vm-check: the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles \(split or delete them in the VM; box-push refuses them over PUSH_MAX_MB\): saku big \(kept: 2026-11-01\/saku\.bundle\)$/m);
   // the timers: each once enabled, from its own stamp
   fresh();
   unit('wifi-watchdog.timer', { enabled: 'enabled' });

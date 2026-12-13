@@ -412,7 +412,7 @@ the mode's units for good. `claude-vm status` shows the sign-in and each unit.
 - `claude-vm-bundle` (02:30 daily) bundles every branch of each repo to the box
   (`/var/lib/selfhost-box/claude-vm-bundles`, owner-only), so work not pushed yet survives the VM.
   Each branch's size is asked before any transfer; a branch over twice `PUSH_MAX_MB` is skipped, named
-  and alerted (push it or delete it in the VM), and the newest older bundle that still holds it is kept
+  and alerted (split it or delete it in the VM; `box-push` refuses it over `PUSH_MAX_MB`), and the newest older bundle that still holds it is kept
   past 30 days (a look-up for those that runs out of time FAILs the run and removes no old bundle). A
   branch is fetched without what the branches already taken hold; a repo stops at 20 transfers still
   over the limit, at its time budget (20 minutes, or its share of 110) or at a branch that does not
@@ -482,7 +482,7 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   keeps the router's public address current for the wall (every 10 minutes; unknown for an hour
   alerts), restarts the VM once a day after an out-of-memory kill, and alerts on: the VM down 3 minutes
   (a deliberate shutdown included), a sign-in or token gone, units restarting, bundles over 36 h old or
-  a branch skipped, the other timers not running, a sync direction failing an hour, and (hourly) the
+  a branch skipped, a branch held (trust path or tip, at once), the other timers not running, a sync direction failing an hour, and (hourly) the
   VM's own wall missing (not while verify runs or in the VM's first 5 minutes), conntrack's byte counts
   off (`conntrack-acct`), and (hourly) a box journal full before it keeps 30 days (`journal-short`).
   The guard adds `incident-copy` (a trip's evidence copy failed), `incident-space` (its evidence or its

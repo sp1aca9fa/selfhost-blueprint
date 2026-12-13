@@ -288,7 +288,7 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
   # Fix 2 item 6: a skipped branch is in none of that day's bundles (an OK run all the same).
   if [[ "$l" == *" branch(es) skipped (over twice PUSH_MAX_MB): "* ]]; then
     s="${l#* branch(es) skipped (over twice PUSH_MAX_MB): }"
-    alert_once bundles-skipped "the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles (push or delete them in the VM): ${s%%;*}"
+    alert_once bundles-skipped "the last bundle run skipped branches over twice PUSH_MAX_MB, in none of its bundles (split or delete them in the VM; box-push refuses them over PUSH_MAX_MB): ${s%%;*}"
   fi
   # The other timers: each one's last finished run, once enabled. wifi-watchdog's time is lost at each boot.
   stale() { # <timer> <stamp> <max s> <grace start>
