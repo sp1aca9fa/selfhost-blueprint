@@ -301,7 +301,7 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | "evidence copy failed", "nothing was copied" or "box journal was not copied" | Nothing stops; the trip itself is in the guard's record. "Nothing was copied": the box is short of room (under 2 GB free, or the incident folders past `INCIDENTS_MAX_GB`); free some before the reset, which then copies the VM's logs. Tell Claude. |
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
 | Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
-| A branch skipped by the bundle (named) | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. |
+| A branch skipped by the bundle (named), or one that waits for a rebase on main | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. If that session reports "packed-refs: Device or resource busy" (the branch's ref is packed, which a session cannot change), tell a PC session: it gives the one-line route (W131). |
 | Sync: "main's project settings set what Remote Control's sessions would run outside the sandbox" | Tell Claude: a PC session removes the keys it names from the main branch's `.claude/settings.json`; then `claude-vm sync <repo>`. |
 | `verify: FAIL <check>` or a `cause:` line | Do not enable; tell Claude (a retry gives the same). |
 | Setup stops on a git folder "not the folder recorded", or says snapd is back | Tell Claude; do not run `forget-gitdir` or a rebuild alone. |
