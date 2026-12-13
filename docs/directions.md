@@ -40,3 +40,23 @@ source; a new id each time (ids are never reused).
 | EA11 | Requirements first: requirements in the repo (vision, stages with only the current one detailed, a decisions log) before code. | every app | owner, W100 | `docs/pattern.md`, "Requirements first"; `templates/docs/requirements/` |
 | EA12 | Page reviews: a UX review from screenshots at phone, half and desktop; a trust review for pages showing numbers, money, signals or risk. Both guides in `docs/`. | every app with pages (trust review: where such pages exist) | owner, W100 | `templates/docs/ux-review.md`; the trust-reviewer agent |
 | EA13 | Layout: designed for a full HD window, phone, half and desktop layouts; the desktop main view fits without vertical scrolling; uncluttered at any size. | every app with pages | owner, G28 and global rules | the global rules |
+
+## Proposed specs (W116, not yet owner-reviewed)
+
+Written 2026-12-14 from what the apps already agree on, plus Claude's calls on security baselines
+(G46), in the form of `templates/docs/direction-spec.md`. They are not directions yet: no project
+answers them and `tools/directions-check.mjs` does not check them until the owner approves them
+(global G59, Q32); then each becomes a row above (or the Detail of its existing row) and each
+project's gaps are filed in its actions file. More specs (sign-in, sessions, plug-ins, pages, data
+and others) wait on the owner's answers in G59.
+
+(A list, not a table: `tools/directions-check.mjs` reads every `| EA<n> |` table row as a direction.)
+
+- EA6: [Updates after CI](directions/EA6.md) (deepens EA6)
+- EA20: [Web security baseline](directions/EA20.md)
+- EA22: [Claude's fence](directions/EA22.md)
+- EA23: [Logs, status and health](directions/EA23.md)
+- EA24: [Names, ports, paths, env vars, exit codes, command verbs](directions/EA24.md)
+- EA25: [Repo and docs layout](directions/EA25.md)
+- EA26: [Checks and CI](directions/EA26.md)
+- EA28: [Database and migrations](directions/EA28.md)
