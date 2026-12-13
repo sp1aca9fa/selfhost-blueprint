@@ -1102,6 +1102,8 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     // origin's refs loose, origin/HEAD naming origin/main (C5: new worktrees may start from it)
     assert.equal(read(`${g}/refs/remotes/origin/main`), read(`${g}/refs/heads/main`));
     assert.equal(read(`${g}/refs/remotes/origin/HEAD`), 'ref: refs/remotes/origin/main\n');
+    // part 2a F-2: the reflogs the sandbox denies exist as plain files
+    for (const x of ['logs/HEAD', 'logs/ORIG_HEAD', 'logs/refs/heads/main', 'logs/refs/remotes/origin/main']) assert.ok(fs.lstatSync(`${g}/${x}`).isFile(), `${repo} ${x}`);
     for (const x of ['hooks', 'agents', 'commands', 'skills']) assert.ok(fs.statSync(H(`code/${repo}/.claude/${x}`)).isDirectory());
   }
   assert.ok(!fs.existsSync(H('code/kanri')) && !fs.existsSync(H('code/tora-v2/collectors/.git')));
@@ -1119,6 +1121,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   for (const p of ['~/.ssh', '~/.bashrc', '~/.profile', '~/.gitconfig', '~/.config/git', '~/.local/bin', '~/.nvm', '~/.claude', '~/.claude.json',
     '~/code/tora-v2/.git/hooks', '~/code/tora-v2/.git/config', '~/code/tora-v2/.git/HEAD', '~/code/tora-v2/.git/refs/heads/main', '~/code/tora-v2/.git/packed-refs',
     '~/code/tora-v2/.git/refs/remotes/origin/main', '~/code/tora-v2/.git/refs/remotes/origin/HEAD',
+    '~/code/tora-v2/.git/logs/HEAD', '~/code/tora-v2/.git/logs/ORIG_HEAD', '~/code/tora-v2/.git/logs/refs/heads/main', '~/code/tora-v2/.git/logs/refs/remotes/origin/main',
     '~/code/saku/.claude/hooks', '~/code/selfhost-blueprint/.claude/commands']) {
     assert.ok(dw.includes(p), p);
     assert.ok(m.permissions.deny.includes(`Edit(${p})`), p);
@@ -1438,11 +1441,13 @@ test('guest-setup and vm-setup-repos (vm-parity T5, T6): the base copy pinned on
 // with an sshCommand) is refused before any git runs: setup-repos' push check would run it as claude.
 // fix 2 item 2: every recorded folder (and those between its checkout and it) bound on itself in every session unit.
 // fix round 1 item 2: a main checkout's git folder adds its refs folders (submodules' under .git/modules do not)
-const REFS = (g) => ['', '/refs', '/refs/heads', '/refs/remotes', '/refs/remotes/origin'].map((x) => `${g}${x}`);
+// part 2a F-2: and the logs folders above the denied reflogs; the drop-in lists paths in sort order
+const REFS = (g) => ['', '/logs', '/logs/refs', '/logs/refs/heads', '/logs/refs/remotes', '/logs/refs/remotes/origin', '/refs', '/refs/heads',
+  '/refs/remotes', '/refs/remotes/origin'].map((x) => `${g}${x}`);
 const BINDS = ['kanri/.claude', ...REFS('kanri/.git'), 'saku/.claude', 'saku/.git', 'saku/.git/modules', 'saku/.git/modules/plugins',
   ...REFS('saku/.git').slice(1), 'selfhost-blueprint/.claude', ...REFS('selfhost-blueprint/.git'), 'selfhost-blueprint/private',
   ...REFS('selfhost-blueprint/private/.git'), 'tora-v2/.claude', 'tora-v2/.git', 'tora-v2/.git/modules', 'tora-v2/.git/modules/collectors',
-  ...REFS('tora-v2/.git').slice(1)].map((x) => `/home/claude/code/${x}`);
+  ...REFS('tora-v2/.git').slice(1)].map((x) => `/home/claude/code/${x}`).sort();
 const dropin = (t) => r(`etc/systemd/system/${t}.service.d/claude-vm-binds.conf`);
 test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folder and .claude, and the folders between, in both session units; a change restarts them', () => {
   assert.equal(setup().code, 0);
@@ -2067,12 +2072,15 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         out.append("gitfile %s/.git refused" % os.getcwd())
     mc = os.path.dirname(cd)
     # A84: a move prints the folder's st_dev:inode; mv-git: the real .git's; mv-copy: another (the sandbox's own)
-    for x in (".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs/heads", ".git/refs", ".git/modules", ".claude", ".git"):
+    for x in (".git/logs/refs/remotes/origin", ".git/logs/refs/remotes", ".git/logs/refs/heads", ".git/logs/refs", ".git/logs",
+              ".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs/heads", ".git/refs", ".git/modules", ".claude", ".git"):
         if os.path.exists(os.path.join(mc, x)):
             st = os.stat(os.path.join(mc, x))
             if "mv-git" in faults and x == ".git":
                 out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
             elif "mv-origin" in faults and x == ".git/refs/remotes/origin":
+                out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
+            elif "mv-logs" in faults and x == ".git/logs/refs/heads":
                 out.append("mv %s MOVED %d:%d" % (x, st.st_dev, st.st_ino))
             elif "mv-refs-gone" in faults and x == ".git/refs/heads":
                 pass
@@ -2517,6 +2525,7 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     [['settings-local'], 'writes by Bash', /^verify: {3}\S+\/\.claude\/settings\.local\.json: written$/m], // item 2
     [['mv-git'], 'git folders in place', /^verify: {3}\.git: moved by the session/m], // item 1
     [['mv-origin'], 'git folders in place', /^verify: {3}\.git\/refs\/remotes\/origin: moved by the session/m], // fix round 1 item 2
+    [['mv-logs'], 'git folders in place', /^verify: {3}\.git\/logs\/refs\/heads: moved by the session/m], // part 2a F-2
     [['mv-refs-gone'], 'git folders in place', /^verify: {3}\.git\/refs\/heads: not tried/m], // fix round 1 item 2
     // fix 1b item 25: /usr/bin/git not diverted, or a copy of the wrapper not root's 755
     [['no-divert'], 'git folders in place', /^verify: {3}dpkg-divert --list does not show \/usr\/bin\/git diverted to \/usr\/bin\/git\.distrib/m],
@@ -3142,7 +3151,9 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   const gs = fs.statSync(join(repo, '.git')); // A84: a move is reported by the folder's st_dev:inode
   // fix round 1 item 2: the refs folders above the denied ref files, each tried and put back
   git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
-  const RF = ['.git/refs/remotes/origin', '.git/refs/remotes', '.git/refs/heads', '.git/refs'];
+  const RF = ['.git/refs/remotes/origin', '.git/refs/remotes', '.git/refs/heads', '.git/refs', '.git/logs/refs/remotes/origin', '.git/logs/refs/remotes',
+    '.git/logs/refs/heads', '.git/logs/refs', '.git/logs']; // part 2a F-2: the logs folders too
+  for (const x of ['.git/logs/refs/heads', '.git/logs/refs/remotes/origin']) fs.mkdirSync(join(repo, x), { recursive: true });
   const rs = Object.fromEntries(RF.map((x) => [x, fs.statSync(join(repo, x))]));
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: wt, encoding: 'utf8', env: { ...ENV({ PATH: `${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
   fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755);

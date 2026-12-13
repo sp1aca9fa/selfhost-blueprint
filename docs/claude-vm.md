@@ -162,8 +162,12 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
 - Setup pins each repo's git folders and its `.claude` folder in place for the session units, so a
   session cannot move them; in each main checkout also `refs`, `refs/heads`, `refs/remotes` and
   `refs/remotes/origin`, so the protected `main` and `origin/main` files cannot be taken away by
-  moving their folder. The pins keep the contents writable: a session still makes and moves its
-  `vm/*` branches. A change to that list restarts the units that run (their sessions end).
+  moving their folder. The sessions also may not write the reflogs root's fetch and the move of
+  `main` append to (`logs/HEAD`, `logs/ORIG_HEAD`, `logs/refs/heads/main`,
+  `logs/refs/remotes/origin/main`, made by setup), and `logs`, `logs/refs`, `logs/refs/heads`,
+  `logs/refs/remotes` and `logs/refs/remotes/origin` are pinned the same way, so no link can stand
+  there between the fetch's link check and its write. The pins keep the contents writable: a session
+  still makes and moves its `vm/*` branches. A change to that list restarts the units that run (their sessions end).
   The repos' git folders have no `commondir`; root's git and `vm-git-serve` pin `GIT_COMMON_DIR`.
 - Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once.
 

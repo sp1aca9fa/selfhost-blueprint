@@ -188,15 +188,17 @@ keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
 # packed-refs, hooks; in a main checkout's: main and origin/main as loose refs, origin/HEAD naming
 # origin/main (C5: Claude Code's worktrees may start from it). No commondir (A84): Claude Code makes no
 # worktree from a git folder holding one; the "." an earlier setup wrote is removed, any other refused.
+# The reflogs vm-settings.py denies in a main checkout's git folder (its REFLOGS; part 2a F-2).
+REFLOGS="logs/HEAD logs/ORIG_HEAD logs/refs/heads/main logs/refs/remotes/origin/main"
 ensure_gitdir() {
   local g="$1" h l
   [ -d "$g" ] && [ ! -L "$g" ] || fail "$g is not a git folder"
   # No link anywhere near the paths written here (fix 1a item 4): root would write through one, and a
   # session can plant one (a dangling refs/heads/main pointing at /etc/nologin). The writes run as claude too.
-  l="$(find "$g" -maxdepth 4 -type l -print -quit)"
+  l="$(find "$g" -maxdepth 5 -type l -print -quit)"
   [ -z "$l" ] || fail "$g holds a link ($l): someone planted it (remove that clone and run setup again)"
   # W98: "missing" is neither there nor a link; a FIFO or socket there FAILs before any write or read (both block).
-  for h in commondir packed-refs refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
+  for h in commondir packed-refs refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD $REFLOGS; do
     [ ! -e "$g/$h" ] || [ -d "$g/$h" ] || plain "$g/$h" >/dev/null || fail "$(plain "$g/$h"): remove that clone and run setup again"
   done
   if [ -e "$g/commondir" ]; then
@@ -223,8 +225,12 @@ ensure_gitdir() {
     h="$(rdf "$g/refs/remotes/origin/HEAD" 2>&1)" || fail "$h"
     [ "$h" = "ref: refs/remotes/origin/main" ] ||
       fail "$g/refs/remotes/origin/HEAD names '${h:0:200}', not origin/main: someone planted it (remove that clone and run setup again)"
+    # part 2a F-2: the reflogs vm-settings.py denies (REFLOGS) exist, empty when new (git appends to them)
+    [ -d "$g/logs/refs/heads" ] || { CHANGED=1; asc /bin/mkdir -p "$g/logs/refs/heads"; }
+    [ -d "$g/logs/refs/remotes/origin" ] || { CHANGED=1; asc /bin/mkdir -p "$g/logs/refs/remotes/origin"; }
+    for h in $REFLOGS; do [ -e "$g/$h" ] || { CHANGED=1; asc /bin/sh -c ': >>"$1"' _ "$g/$h"; }; done
   fi
-  for h in packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD; do
+  for h in packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD $REFLOGS; do
     [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
   done
 }
@@ -338,7 +344,8 @@ check_gitdirs() {
 # .git/modules) also refs, refs/heads, refs/remotes and refs/remotes/origin, the folders above the ref files the
 # sandbox denies (vm-settings.py GIT_DENY): renamed, a new folder with a planted origin/main or main would stand
 # where the deny was. These binds are read-write (BindPaths): only the folder itself can no longer be renamed, so
-# sessions still make, move and delete refs/heads/vm/* and commit on their branches.
+# sessions still make, move and delete refs/heads/vm/* and commit on their branches. Part 2a F-2: also logs,
+# logs/refs, logs/refs/heads, logs/refs/remotes and logs/refs/remotes/origin, above the denied reflogs.
 bind_paths() {
   local ino kind p rest q c parts
   [ -f "$GITDIRS" ] || return 0
@@ -350,7 +357,7 @@ bind_paths() {
     for c in "${parts[@]}"; do q="$q/$c"; echo "${q#"$R"}"; done
     [ "$kind" = git ] || continue
     case "$p" in */.git/modules/*) continue ;; esac
-    for c in refs refs/heads refs/remotes refs/remotes/origin; do echo "${p#"$R"}/$c"; done
+    for c in refs refs/heads refs/remotes refs/remotes/origin logs logs/refs logs/refs/heads logs/refs/remotes logs/refs/remotes/origin; do echo "${p#"$R"}/$c"; done
   done <"$GITDIRS" | sort -u
 }
 # bind_check: every recorded path under $CODE has only A-Za-z0-9._/- (systemd would split or unquote others).

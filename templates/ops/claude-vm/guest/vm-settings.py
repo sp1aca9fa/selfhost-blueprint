@@ -37,11 +37,14 @@ HOME_DENY_WRITE = [".ssh", ".bash_profile", ".bash_login", ".bash_logout", ".pro
 # origin refs (C5): Claude Code's worktrees start from origin/<default branch> unless worktree.baseRef is
 # "head" (2.1.335); the managed file sets "head", and these stay denied in case a path (Remote Control's
 # --spawn worktree) does not follow it.
+# Part 2a F-2: the reflogs root's fetch and the move of main append to (git follows a link there); fetch_pre
+# refuses a link before each fetch, and these denies close the seconds between that check and the write.
+REFLOGS = ["logs/HEAD", "logs/ORIG_HEAD", "logs/refs/heads/main", "logs/refs/remotes/origin/main"]
 GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
-            "packed-refs"]
+            "packed-refs"] + REFLOGS
 GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs"]
 # Required only in the git folder of a main checkout (ensure_gitdir <g> 1 makes them loose refs).
-MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]
+MAIN_REQUIRED = ["refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"] + REFLOGS
 # In each main checkout: what Claude Code loads as project settings, agents, commands and MCP servers. All
 # required (fix 1a item 2): one that does not exist is not denied, so a session could create it with an env
 # (BASH_ENV, PATH) that code outside the sandbox would then use; ensure_tree in guest-common.sh makes them.
