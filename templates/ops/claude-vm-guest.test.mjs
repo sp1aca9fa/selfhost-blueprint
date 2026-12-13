@@ -2952,6 +2952,33 @@ test('part 2a review item 1: setup FAILs on a folder at logs/ORIG_HEAD and on a 
   }
 });
 
+// W135 follow-up C: setup refuses a link in a git folder at its start; a link planted after that check (on
+// .git/info, or at exclude) still never takes the line elsewhere: exclude_add FAILs and writes nothing.
+test('W135 C: exclude_add never writes through a link on the way', () => {
+  fresh();
+  assert.equal(setup().code, 0);
+  const elsewhere = H('elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  const run = () => spawnSync(join(ALLOW, 'bash'), ['-c', 'NAME=t; . "$1"; exclude_add "$CODE/tora-v2" /x', '_', join(LIBD, 'guest-common.sh')], { encoding: 'utf8', env: ENV({}) });
+  const info = H('code/tora-v2/.git/info');
+  fs.rmSync(info, { recursive: true, force: true });
+  fs.symlinkSync(elsewhere, info);
+  const a = run();
+  assert.notEqual(a.status, 0, a.stdout + a.stderr);
+  assert.match(a.stdout + a.stderr, /cannot add \/x to \S*tora-v2\/\.git\/info\/exclude/);
+  assert.equal(fs.existsSync(join(elsewhere, 'exclude')), false);
+  fs.rmSync(info);
+  fs.mkdirSync(info);
+  fs.symlinkSync(join(elsewhere, 'target'), join(info, 'exclude'));
+  const b = run();
+  assert.notEqual(b.status, 0, b.stdout + b.stderr);
+  assert.equal(fs.existsSync(join(elsewhere, 'target')), false);
+  fs.rmSync(join(info, 'exclude'));
+  const c = run();
+  assert.equal(c.status, 0, c.stdout + c.stderr);
+  assert.equal(read(join(info, 'exclude')), '/x\n');
+});
+
 // W98 (plan section 4, AC4): a FIFO a session plants where root or root's git reads ends in a FAIL naming it,
 // never a hang; git times out at most once per repo per run (R8). GT=2 here (300 s in the VM).
 test('W98 FIFOs: setup, setup-repos and vm-settings.py each FAIL by name; git times out at most once per repo', () => {

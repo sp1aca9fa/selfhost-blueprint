@@ -302,8 +302,32 @@ ensure_tree() {
     [ -e "$1/$x" ] || [ -L "$1/$x" ] || { CHANGED=1; asc /bin/sh -c 'printf "{}\n" >"$1"' _ "$1/$x"; }
     # kept out of git status, so `git status` in the checkout stays clean (info/exclude hides no tracked file)
     grep -qxF "/$x" <(rdf "$1/.git/info/exclude" 2>/dev/null) ||
-      { CHANGED=1; asc /bin/mkdir -p "$1/.git/info"; asc /bin/sh -c 'printf "%s\n" "$2" >>"$1"' _ "$1/.git/info/exclude" "/$x"; }
+      { CHANGED=1; exclude_add "$1" "/$x"; }
   done
+}
+# exclude_add <main checkout> <line> (W135 follow-up C): appends one line to .git/info/exclude as claude,
+# opening .git, info and exclude from the checkout with O_NOFOLLOW (info made when missing): a link a session
+# planted on the way, or swapped in after ensure_tree's check, FAILs instead of taking the line elsewhere.
+exclude_add() {
+  asc python3 -I -c '
+import os, stat, sys
+top, line = sys.argv[1], sys.argv[2]
+d = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+try:
+    fd = os.open(top, d)
+    g = os.open(".git", d, dir_fd=fd)
+    try:
+        os.mkdir("info", 0o755, dir_fd=g)
+    except FileExistsError:
+        pass
+    i = os.open("info", d, dir_fd=g)
+    f = os.open("exclude", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, 0o644, dir_fd=i)
+except OSError as e:
+    sys.exit(f"{top}/.git/info/exclude: {e.strerror} (a link on the way?)")
+if not stat.S_ISREG(os.fstat(f).st_mode):
+    sys.exit(f"{top}/.git/info/exclude is not a plain file (a FIFO or socket planted?)")
+os.write(f, (line + "\n").encode())
+' "$1" "$2" || fail "cannot add $2 to ${1#"$R"}/.git/info/exclude (above): nothing followed"
 }
 
 # record_gitdirs: the git wrapper's list (git-wrapper.sh, fix 1a item 1), "<inode> TAB git|tree TAB <path>":
