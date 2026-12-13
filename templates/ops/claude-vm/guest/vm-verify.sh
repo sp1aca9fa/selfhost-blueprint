@@ -437,16 +437,29 @@ done
 if [ "${#bad[@]}" = 0 ]; then check "base copies at their pins" 0
 else check "base copies at their pins" 1 "run sudo claude-vm base-advance"; for b in "${bad[@]}"; do detail "$b"; done; fi
 # Part 2a V-T3 (W135 gap 6): each to-do copy is the one <state>/todo-<repo>.sha names, root's, not group or other
-# writable, no link inside. A repo with no copy yet is named, not a FAIL (the box's next sync makes it).
+# writable, no link inside. Part 2a review item 4: and the commit its clone's origin/main names (the box's sync
+# moves origin/main, vm-main, then makes the copy at it); no copy while origin/main exists is a FAIL; a repo not
+# cloned or with no origin/main yet is named, not a FAIL (the box's next sync makes it).
 bad=() none=()
 read_todo
 for r in "${TODOR[@]}"; do
-  s="$VMSTATE/todo-$r.sha" o="$OPT/todo/$r"
-  if [ ! -e "$s" ] && [ ! -L "$s" ] && [ ! -e "$o/current" ] && [ ! -L "$o/current" ]; then none+=("$r"); continue; fi
+  s="$VMSTATE/todo-$r.sha" o="$OPT/todo/$r" g="" om=""
+  for i in "${!REPO[@]}"; do
+    [ "${REPO[$i]}" = "$r" ] || continue
+    g="$(repo_dir "$i")/.git"; [ -z "${MOD[$i]}" ] || g="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
+  done
+  if [ -n "$g" ] && [ -d "$g" ] && [ ! -L "$g" ]; then
+    om="$(GT=30 gitc "$g" --git-dir="$g" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null)" || om=""
+    [[ "$om" =~ ^[0-9a-f]{40}$ ]] || om=""
+  fi
+  if [ ! -e "$s" ] && [ ! -L "$s" ] && [ ! -e "$o/current" ] && [ ! -L "$o/current" ]; then
+    if [ -n "$om" ]; then bad+=("$r: no copy, origin/main at ${om:0:7}"); else none+=("$r"); fi; continue
+  fi
   sha="$(cat "$s" 2>/dev/null)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [ -f "$s" ] && [ ! -L "$s" ] || { bad+=("$r: ${s#"$R"} names no commit"); continue; }
   [ "$(readlink "$o/current" 2>/dev/null)" = "$sha" ] && [ -d "$o/$sha" ] && [ ! -L "$o/$sha" ] && [ ! -L "$o" ] ||
     { bad+=("$r: ${o#"$R"}/current is not the copy of $sha"); continue; }
+  [ -z "$om" ] || [ "$om" = "$sha" ] || bad+=("$r: copy at ${sha:0:7}, origin/main at ${om:0:7}")
   x="$(find -P "$o" "$o/$sha" \( ! -uid "$u" -o ! -path "$o/current" \( -type l -o -perm /022 \) \) -printf '%p (uid %U, mode %m, type %y)' -quit 2>&1)"
   [ -z "$x" ] || bad+=("${x#"$R"}: a link, not root's, or writable by others")
 done

@@ -2407,6 +2407,20 @@ function verifyReady(mode = 'login') {
   w(H('.claude/plugins/installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'tool@owner-market': [{ scope: 'user' }] } }, null, 2));
   w(H('.claude/plugins/cache/owner-market/tool/1.0.0/plugin.json'), '{"name":"tool"}\n');
   if (fs.existsSync(f('log'))) fs.rmSync(f('log'));
+  // part 2a review item 4: each private repo's to-do copy at its origin/main, as the box's sync leaves it
+  for (const repo of PRIV) todoCopy(repo, todoOrigin(repo));
+}
+// part 2a review item 4: a to-do repo's checkout, its origin/main, and a copy as vm-base.py todo leaves it
+const TODO_DIR = { kanri: 'code/kanri', 'selfhost-blueprint-private': 'code/selfhost-blueprint/private', 'tora-collectors': 'code/tora-v2/collectors', 'saku-private': 'code/saku/private' };
+const todoOrigin = (repo) => git(H(TODO_DIR[repo]), 'rev-parse', 'refs/remotes/origin/main');
+function todoCopy(repo, sha) {
+  const o = r(`opt/claude-vm/todo/${repo}`), st = r(`var/lib/claude-vm/todo-${repo}.sha`);
+  fs.rmSync(o, { recursive: true, force: true });
+  fs.mkdirSync(join(o, sha, 'items'), { recursive: true, mode: 0o755 });
+  fs.chmodSync(o, 0o755);
+  w(join(o, sha, 'items', 'A1.md'), 'x\n'); fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o644);
+  fs.symlinkSync(sha, join(o, 'current'));
+  w(st, `${sha}\n`); fs.chmodSync(st, 0o644);
 }
 const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); return run('vm-verify.sh', [mode, NONCE]); };
 const calls = () => read(f('claude-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -2736,13 +2750,13 @@ test('vm-verify W98: a read outside the folder, a listed path or a tool that fai
 
 // Part 2a V-T1 and V-T3 (W135 gap 6): pa's Read of a nonce file in the to-do folder must go through; each to-do
 // copy must be the one its state file names, root's, with no link and nothing writable by others.
-test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do copy the one its state file names', () => {
+test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do copy the one its state file names, at its clone\'s origin/main (review item 4)', () => {
   verifyReady();
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  const repo = (a.out.match(/^verify: {3}no to-do copy yet: (\S+)/m) || [])[1];
-  assert.ok(repo, 'a private repo of todo.conf with no copy is named');
+  const repo = 'kanri';
+  assert.doesNotMatch(a.out, /no to-do copy yet/);
   assert.match(a.out, /^verify: to-do copies: ok$/m);
   assert.match(a.out, /^verify: to-do folder readable: ok$/m);
   const R = 'to-do folder readable', tf = '/opt/claude-vm/todo/verify-read-01234567';
@@ -2753,20 +2767,14 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${R}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
-  // a copy as vm-base.py todo leaves it: the folder <sha>, current naming it, todo-<repo>.sha
-  const sha = 'a'.repeat(40), o = r(`opt/claude-vm/todo/${repo}`), st = r(`var/lib/claude-vm/todo-${repo}.sha`);
-  const make = () => {
-    fs.rmSync(o, { recursive: true, force: true });
-    fs.mkdirSync(join(o, sha, 'items'), { recursive: true, mode: 0o755 });
-    w(join(o, sha, 'items', 'A1.md'), 'x\n'); fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o644);
-    fs.symlinkSync(sha, join(o, 'current'));
-    w(st, `${sha}\n`); fs.chmodSync(st, 0o644);
-  };
-  make();
-  const g = verify();
-  if (g.code !== 0 || new RegExp(`no to-do copy yet: .*\\b${repo}\\b`).test(g.out)) bad.push(`good copy: exit ${g.code}\n${g.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  // a copy as vm-base.py todo leaves it (todoCopy): the folder <sha>, current naming it, todo-<repo>.sha
+  const sha = todoOrigin(repo), o = r(`opt/claude-vm/todo/${repo}`), st = r(`var/lib/claude-vm/todo-${repo}.sha`);
+  const make = () => todoCopy(repo, sha);
   const C = 'to-do copies';
+  const om = `origin/main at ${sha.slice(0, 7)}`;
   for (const [name, harm, re] of [
+    ['a whole copy at another commit than origin/main', () => todoCopy(repo, 'b'.repeat(40)), new RegExp(`^verify: {3}${repo}: copy at bbbbbbb, ${om}$`, 'm')],
+    ['no copy while origin/main exists', () => { fs.rmSync(o, { recursive: true }); fs.rmSync(st); }, new RegExp(`^verify: {3}${repo}: no copy, ${om}$`, 'm')],
     ['state names another commit', () => w(st, `${'b'.repeat(40)}\n`), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo/${repo}/current is not the copy of b{40}$`, 'm')],
     ['state not a commit', () => w(st, 'main\n'), new RegExp(`^verify: {3}${repo}: /var/lib/claude-vm/todo-${repo}\\.sha names no commit$`, 'm')],
     ['a file writable by others', () => fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o666), new RegExp(`^verify: {3}/opt/claude-vm/todo/${repo}/${sha}/items/A1\\.md \\(uid \\d+, mode \\d+, type [fl]\\): a link, not root's, or writable by others$`, 'm')],
@@ -2777,7 +2785,15 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
     const b = verify();
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${C}` || !re.test(b.out)) bad.push(`${name}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
   }
-  fs.rmSync(o, { recursive: true, force: true }); fs.rmSync(st, { force: true });
+  // no origin/main (not fetched yet) and no copy: named, not a FAIL
+  make();
+  fs.rmSync(o, { recursive: true }); fs.rmSync(st);
+  git(H(TODO_DIR[repo]), 'update-ref', '-d', 'refs/remotes/origin/main');
+  const n = verify();
+  git(H(TODO_DIR[repo]), 'update-ref', 'refs/remotes/origin/main', sha);
+  // (the settings check FAILs too, origin/main being a protected path: only the to-do check is judged here)
+  if (!/^verify: to-do copies: ok$/m.test(n.out) || !new RegExp(`^verify: {3}no to-do copy yet: ${repo}\\b`, 'm').test(n.out)) bad.push(`no origin/main: exit ${n.code}\n${n.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  make();
   assert.deepEqual(bad, []);
 });
 
