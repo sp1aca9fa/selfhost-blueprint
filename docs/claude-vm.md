@@ -170,7 +170,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   verify's sync test does. A link at a folder below them would turn root's fetch into a write or a
   delete where it points (the PC's branches pruned into `refs/heads`, `main` included). `logs`, `logs/refs`,
   `logs/refs/heads` (main checkouts) and `logs/refs/remotes` are pinned the same way, so no link can stand there between the fetch's link check and its write. The pins keep the contents writable: a session
-  still makes and moves its `vm/*` branches. A change to that list restarts the units that run (their sessions end).
+  still makes and moves its `vm/*` branches. `vm-verify` has its session try to move each pinned folder of the main checkout, its submodules' git folders included. A change to that list restarts the units that run (their sessions end).
   The repos' git folders have no `commondir`; root's git and `vm-git-serve` pin `GIT_COMMON_DIR`.
 - Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once.
 

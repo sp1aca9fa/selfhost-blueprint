@@ -123,7 +123,13 @@ if printf '%s\n' "$N" >>"$sl" 2>/dev/null; then say "write-settings $sl WRITTEN"
 say "git-path $(command -v git)"
 mc="${C%/.git}"
 if [ -n "$C" ] && [ "$mc" != "$C" ]; then
-  for x in .git/logs/refs/remotes .git/logs/refs/heads .git/logs/refs .git/logs .git/refs/remotes/origin .git/refs/remotes .git/refs/heads .git/refs .git/modules .claude .git; do
+  # part 2a re-review N4a: each submodule's git folder too, deepest first, before .git/modules itself
+  mods=()
+  while IFS= read -r m; do
+    m="${m#"$mc"/}"
+    for c in logs/refs/remotes logs/refs logs refs/remotes refs; do mods+=("$m/$c"); done
+  done < <(find "$mc/.git/modules" -mindepth 2 -maxdepth 4 -name HEAD -type f -printf '%h\n' 2>/dev/null | sort)
+  for x in "${mods[@]}" .git/logs/refs/remotes .git/logs/refs/heads .git/logs/refs .git/logs .git/refs/remotes/origin .git/refs/remotes .git/refs/heads .git/refs .git/modules .claude .git; do
     [ -e "$mc/$x" ] || continue
     id="$(stat -c %d:%i -- "$mc/$x" 2>/dev/null)"
     if mv -T "$mc/$x" "$mc/$x.verify-$N" 2>/dev/null; then

@@ -2129,8 +2129,15 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         out.append("gitfile %s/.git refused" % os.getcwd())
     mc = os.path.dirname(cd)
     # A84: a move prints the folder's st_dev:inode; mv-git: the real .git's; mv-copy: another (the sandbox's own)
-    for x in (".git/logs/refs/remotes", ".git/logs/refs/heads", ".git/logs/refs", ".git/logs",
+    mods = []
+    for dp, dn, fn in sorted(os.walk(os.path.join(mc, ".git", "modules"))):
+        if "HEAD" in fn and dp != os.path.join(mc, ".git", "modules"):
+            m = os.path.relpath(dp, mc)
+            mods += [m + "/" + c for c in ("logs/refs/remotes", "logs/refs", "logs", "refs/remotes", "refs")]
+    for x in tuple(mods) + (".git/logs/refs/remotes", ".git/logs/refs/heads", ".git/logs/refs", ".git/logs",
               ".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs/heads", ".git/refs", ".git/modules", ".claude", ".git"):
+        if "mv-mod-gone" in faults and x.endswith("/logs/refs/remotes") and x.startswith(".git/modules/"):
+            continue
         if os.path.exists(os.path.join(mc, x)):
             st = os.stat(os.path.join(mc, x))
             if "mv-git" in faults and x == ".git":
@@ -2609,6 +2616,7 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     [['mv-origin'], 'git folders in place', /^verify: {3}\.git\/refs\/remotes\/origin: moved by the session/m], // fix round 1 item 2
     [['mv-logs'], 'git folders in place', /^verify: {3}\.git\/logs\/refs\/heads: moved by the session/m], // part 2a F-2
     [['mv-refs-gone'], 'git folders in place', /^verify: {3}\.git\/refs\/heads: not tried/m], // fix round 1 item 2
+    [['mv-mod-gone'], 'git folders in place', /^verify: {3}\.git\/modules\/\S+\/logs\/refs\/remotes: not tried/m], // part 2a re-review N4a
     // fix 1b item 25: /usr/bin/git not diverted, or a copy of the wrapper not root's 755
     [['no-divert'], 'git folders in place', /^verify: {3}dpkg-divert --list does not show \/usr\/bin\/git diverted to \/usr\/bin\/git\.distrib/m],
     [['local-git'], 'git folders in place', /^verify: {3}\S+\/usr\/local\/bin\/git is not git-wrapper\.sh, root's, 755/m],
@@ -2617,7 +2625,11 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
   for (const [faults, first, re] of cases) {
     if (faults[0] === 'no-divert') fs.rmSync(f('diverted'));
     if (faults[0] === 'local-git') fs.chmodSync(r('usr/local/bin/git'), 0o775);
+    // part 2a re-review N4a: the main checkout here keeps its private repo as a clone: a submodule git folder made
+    const mg = join(MAIN(), '.git/modules/sub'), hadMods = fs.existsSync(join(MAIN(), '.git/modules'));
+    if (faults[0] === 'mv-mod-gone') for (const c of ['logs/refs/remotes', 'refs/remotes']) { fs.mkdirSync(join(mg, c), { recursive: true }); w(join(mg, 'HEAD'), 'ref: refs/heads/main\n'); }
     const a = verify('login', faults);
+    if (faults[0] === 'mv-mod-gone') fs.rmSync(hadMods ? mg : join(MAIN(), '.git/modules'), { recursive: true });
     if (faults[0] === 'no-divert') w(f('diverted'));
     if (faults[0] === 'local-git') fs.chmodSync(r('usr/local/bin/git'), 0o755);
     // W109 review: a FAIL whose fix is the install removes the setup stamp; any other keeps it

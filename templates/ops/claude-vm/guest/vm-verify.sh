@@ -1068,7 +1068,13 @@ done < <(cat "$GITDIRS" 2>/dev/null)
 [ "$(readlink -f "$(gitc "$MAIN" -C "$MAIN" rev-parse --absolute-git-dir 2>/dev/null)")" = "$(readlink -f "$MAIN/.git")" ] || bad+=("git in $MAIN no longer finds $MAIN/.git")
 # fix round 1 item 2: the refs folders too (bound on themselves in the session units, bind_paths); part 2a F-2: and
 # the logs folders above the denied reflogs
-for x in .git .git/modules .claude .git/refs .git/refs/heads .git/refs/remotes .git/refs/remotes/origin .git/logs .git/logs/refs .git/logs/refs/heads .git/logs/refs/remotes; do
+# part 2a re-review N4a: and the refs and logs folders of each submodule's git folder (pinned likewise)
+mods=()
+while IFS= read -r m; do
+  m="${m#"$MAIN"/}"
+  for c in logs logs/refs logs/refs/remotes refs refs/remotes; do mods+=("$m/$c"); done
+done < <(find "$MAIN/.git/modules" -mindepth 2 -maxdepth 4 -name HEAD -type f -printf '%h\n' 2>/dev/null | sort)
+for x in .git .git/modules .claude .git/refs .git/refs/heads .git/refs/remotes .git/refs/remotes/origin .git/logs .git/logs/refs .git/logs/refs/heads .git/logs/refs/remotes "${mods[@]}"; do
   l="$(pl "mv $x" "$P")"
   [ -e "$MAIN/$x" ] || [ -n "$l" ] || continue
   # A84: the sandbox puts its own empty folder over /home, so a folder it moved may be its own copy: only one on
