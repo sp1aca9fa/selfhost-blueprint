@@ -562,3 +562,91 @@ test('part 2a F-9 (adversarial re-review 4 finding C): the pin\'s fetch takes no
   assert.equal(st('base.pin'), c2);
   assert.equal(g(vm(BP, '.git'), 'for-each-ref', 'refs/tags').trim(), '');
 });
+
+// Part 2a (W135 gap 6): the to-do copy, `vm-sync-ops todo <repo> <sha>` -> vm-base.py todo. todo.conf names the
+// repo's paths; the git folder must be the one setup recorded (gitdirs, its inode).
+function todoSetup(line = `${PV} global-actions.md actions`) {
+  w(join(GROOT, 'etc/claude-vm/todo.conf'), `# test\n${line}\n`);
+  const gd = vm(BP, 'private/.git');
+  w(join(GROOT, 'var/lib/claude-vm/gitdirs'), `${fs.statSync(vm(BP, '.git')).ino}\tgit\t${vm(BP, '.git')}\n${fs.statSync(gd).ino}\tgit\t${gd}\n`);
+}
+const tree = (d) => spawnSync('find', [d, '-mindepth', '1', '-printf', '%P %y %m\n'], { encoding: 'utf8' }).stdout.trim().split('\n').sort();
+
+test('part 2a todo: only the listed paths at the given sha, root modes, dot files skipped; current on a second run; none without a line; state and pruning', () => {
+  todoSetup();
+  const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n', 'actions/.last-index': 'x\n',
+    'actions/detail/A0.md': 'a0\n', 'notes.md': 'not taken\n' });
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `todo ${PV} ${s1} installed\n`);
+  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s1);
+  assert.deepEqual(tree(opt('todo', PV, s1)), ['actions d 755', 'actions/A1.md f 644', 'actions/detail d 755', 'actions/detail/A0.md f 644', 'global-actions.md f 644']);
+  assert.equal(st(`todo-${PV}.sha`), s1);
+  assert.equal(fs.statSync(opt('todo')).mode & 0o777, 0o755);
+  assert.ok(fs.statSync(opt('todo/pending')).isDirectory());
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.out, `todo ${PV} ${s1} current\n`);
+  // a newer main: the new copy current, the previous kept, an older one pruned
+  const s2 = ghMove(PV, 'two', { 'actions/A2.md': 'a2\n' });
+  const s3 = ghMove(PV, 'three', {}, ['actions/A1.md']);
+  assert.equal(ops(['todo', PV, s2]).code, 0);
+  a = ops(['todo', PV, s3]);
+  assert.equal(a.out, `todo ${PV} ${s3} installed\n`);
+  assert.deepEqual(fs.readdirSync(opt('todo', PV)).sort(), [s2, s3, 'current'].sort());
+  assert.equal(read(opt('todo', PV, 'current/actions/A2.md')), 'a2\n');
+  assert.equal(read(opt('todo', PV, 'current/actions/A1.md')), '');
+  // a repo without a todo.conf line: none, nothing made
+  todoSetup(`# none`);
+  a = ops(['todo', PV, s3]);
+  assert.equal(a.out, `todo ${PV} none\n`);
+  assert.equal(a.code, 0);
+  // a public repo in todo.conf is refused
+  todoSetup(`${BP} README.md`);
+  a = ops(['todo', BP, origin(BP)]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /todo\.conf line 2: 'selfhost-blueprint' is not a private repo in repos\.conf/);
+});
+
+test('part 2a todo refuses: a git folder setup did not record, a link, a gitlink, CLAUDE.md or .claude in any case, a missing path, a bad sha; nothing changes', () => {
+  todoSetup();
+  const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n' });
+  assert.equal(ops(['todo', PV, s1]).code, 0);
+  const gd = vm(BP, 'private/.git');
+  // P-9: gitdirs without the private repo's line
+  w(join(GROOT, 'var/lib/claude-vm/gitdirs'), `${fs.statSync(vm(BP, '.git')).ino}\tgit\t${vm(BP, '.git')}\n`);
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /todo selfhost-blueprint-private: \/home\/claude\/code\/selfhost-blueprint\/private\/\.git is not a git folder recorded at setup/);
+  todoSetup();
+  const tries = [
+    [() => { fs.symlinkSync('/etc/passwd', join(work(PV), 'actions/l.md')); g(work(PV), 'add', 'actions/l.md'); }, /actions\/l\.md: git mode 120000/],
+    [() => g(work(PV), 'update-index', '--add', '--cacheinfo', `160000,${s1},actions/sub`), /actions\/sub: git mode 160000/],
+    [() => { w(join(work(PV), 'actions/x/claude.MD'), 'x'); g(work(PV), 'add', 'actions/x'); }, /claude\.MD/],
+    [() => { w(join(work(PV), 'actions/AGENTS.md'), 'x'); g(work(PV), 'add', 'actions/AGENTS.md'); }, /AGENTS\.md/],
+    [() => { w(join(work(PV), 'actions/.Claude/settings.json'), '{}'); g(work(PV), 'add', 'actions/.Claude'); }, /\.Claude/],
+    [() => g(work(PV), 'rm', '-q', 'global-actions.md'), /global-actions\.md is missing/],
+  ];
+  for (const [make, why] of tries) {
+    make();
+    const s = commit(work(PV), 'bad');
+    g(work(PV), 'push', '-q', 'origin', 'main');
+    g(gd, 'fetch', '-q', 'origin');
+    a = ops(['todo', PV, s]);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, why);
+    assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s1);
+    assert.equal(st(`todo-${PV}.sha`), s1);
+    g(work(PV), 'reset', '-q', '--hard', 'HEAD~1');
+    g(work(PV), 'push', '-q', '-f', 'origin', 'main');
+    g(gd, 'fetch', '-q', '-f', 'origin');
+  }
+  // a link at the repo's copy folder, a sha that is not one, a sha the clone lacks
+  assert.equal(ops(['todo', PV, 'abc']).code, 2);
+  a = ops(['todo', PV, 'f'.repeat(40)]);
+  assert.equal(a.code, 1, a.out);
+  fs.renameSync(opt('todo', PV), opt('todo', 'moved'));
+  fs.symlinkSync(opt('todo', 'moved'), opt('todo', PV));
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /link/);
+});

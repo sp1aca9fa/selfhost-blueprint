@@ -9,7 +9,10 @@
 # vm-in (each new vm/ tip checked for size, PUSH_MAX_MB, the day's SYNC_DAY_MB and free space, fetched into in,
 # gated: passed -> pub, held -> in's refs/held; the record written last, so a run cut before it gates again;
 # main moved or a new gate id gate every tip again, with no transfer), vm-out (pub's pc/* to the VM in one
-# bundle, vm-sync-ops recv; exit 5: the whole branches once). The VM not running: vm-* skipped.
+# bundle, vm-sync-ops recv; exit 5: the whole branches once). The VM not running: vm-* skipped. Part 2a (W135
+# gap 6): after vm-main, a private repo's to-do copy (vm-sync-ops todo <repo> <GitHub's main>) when that main
+# moved or the hour changed ($SD/<repo>.todo holds the last good key); a failure is vm-main's ("todo: ..."),
+# tried again each run.
 # Status, read as data by claude-vm-check and sync-status, written whole: $STATE/claude-vm-sync/<repo> (dir <d>
 # ok <t> | fail <first> <last> <why> | skip <t> <why>; last-ok <d> <t>; held vm/<x> <tip> each|tip <why>;
 # diverged <x>; main-wait <why>; other-branches <n>; pc-contact <t>) and .last-run (last-run <t> <seconds>).
@@ -128,6 +131,25 @@ dir_vmmain() {
     4) res vm-main fail "the VM's settings gate refuses main's project settings: run claude-vm sync $r" ;;
     *) res vm-main fail "vm-sync-ops main: $(lastl "${out:-no answer (exit $rc)}")" ;;
   esac
+}
+
+# dir_todo: the VM's read-only copy of a private repo's to-do lists at pub's main (part 2a). Skipped while the
+# key (main and the hour) is the last good one; no key is kept after a failure, so the next run tries again.
+dir_todo() {
+  local pm k out rc=0 f="$SD/$r.todo"
+  [ "$KIND" = private ] || return 0
+  [[ "${RES[vm-main]:-}" != fail* ]] || return 0
+  pm="$(ref refs/heads/main)"
+  [ -n "$pm" ] || return 0
+  k="$pm $(date -u +%Y%m%d%H)"
+  [ "$(head -c 100 "$f" 2>/dev/null || true)" != "$k" ] || return 0
+  out="$(adm "$OPS todo $r $pm" </dev/null 2>&1)" || rc=$?
+  if [ "$rc" = 0 ] && grep -qxE "todo $r ($pm (installed|current)|none)" <<<"$out"; then
+    printf '%s\n' "$k" >"$f.new" && mv -f "$f.new" "$f"
+  else
+    rm -f "$f"
+    res vm-main fail "todo: $(lastl "${out:-no answer (exit $rc)}")"
+  fi
 }
 
 # fetch_tip <x> <tip>: the VM's vm/<x> into in refs/vm/<x> with every check before and after; sets FT (the tip
@@ -278,6 +300,7 @@ sync_repo() {
   elif ! vm_refs; then for x in vm-main vm-in vm-out; do res "$x" fail "cannot read the VM's $r (vmfetch ls-remote)"; done
   else
     dir_vmmain
+    dir_todo
     dir_vmin
     if [ "$o" = "?" ]; then res vm-out fail "cannot list pub's pc/ branches"; else dir_vmout; fi
     # A name moving in both places: pc/<x> and vm/<x>, neither containing the other.

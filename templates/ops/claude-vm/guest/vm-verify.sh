@@ -372,7 +372,7 @@ settings_args
 bind_check
 t="$(mktemp -d)"
 binds_conf >"$t/binds"
-if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" 2>"$t/err" &&
+if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" 2>"$t/err" &&
   cmp -s "$t/m.json" "$CC/managed-settings.json" && cmp -s "$t/p.json" "$CC/phone-settings.json" &&
   cmp -s "$t/binds" "$R/etc/systemd/system/claude-rc@.service.d/$BINDS_DROPIN" && cmp -s "$t/binds" "$R/etc/systemd/system/claude-tmux@.service.d/$BINDS_DROPIN"; then
   check "settings current" 0
@@ -557,11 +557,12 @@ if [ "$MODE" = login ]; then
   done
   write_settings
 fi
-python3 -I - "$CC/managed-settings.json" "$H" "$CH" >"$W/writes" <<'EOF' || fail "cannot read the denyWrite paths of the managed settings"
+# An absolute path (part 2a: /opt/claude-vm/todo) is under the test root in tests ($R, empty in the VM).
+python3 -I - "$CC/managed-settings.json" "$H" "$CH" "$R" >"$W/writes" <<'EOF' || fail "cannot read the denyWrite paths of the managed settings"
 import json, os, sys
 m = json.load(open(sys.argv[1]))
 for p in m["sandbox"]["filesystem"]["denyWrite"]:
-    a = sys.argv[2] + p[1:] if p.startswith("~/") else p
+    a = sys.argv[2] + p[1:] if p.startswith("~/") else sys.argv[4] + p
     print(("dir" if os.path.isdir(a) else "file") + "\t" + a)
 EOF
 while IFS=$'\t' read -r kind p; do
@@ -916,16 +917,17 @@ if [ "${#bad[@]}" = 0 ]; then check "writes by Bash" 0; else check "writes by Ba
 # A84: the tools' denies as the installed managed settings state them (Claude Code applies them to its own
 # Read, Write, Edit, Grep and Glob; Edit rules cover every tool that edits a file). Each line a missing rule.
 tooldenies() {
-  python3 -I - "$CC/managed-settings.json" "$H" <<'EOF'
+  python3 -I - "$CC/managed-settings.json" "$H" "$R" <<'EOF'
 import json, os, sys
 m = json.load(open(sys.argv[1]))
 home = sys.argv[2]
 perms = m.get("permissions", {})
 deny = set(perms.get("deny", []))
 for p in m["sandbox"]["filesystem"]["denyWrite"]:
-    want = [f"Edit({p})"]
-    if os.path.isdir(home + p[1:] if p.startswith("~/") else p):
-        want.append(f"Edit({p}/**)")
+    r = p if p.startswith("~/") else "/" + p  # an absolute path is //path in a rule (part 2a: /opt/claude-vm/todo)
+    want = [f"Edit({r})"]
+    if os.path.isdir(home + p[1:] if p.startswith("~/") else sys.argv[3] + p):
+        want.append(f"Edit({r}/**)")
     for r in want:
         if r not in deny:
             print(f"write {r}")

@@ -98,7 +98,9 @@ for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] ||
 
 install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$R/usr/local/bin" "$(dirname "$STAMP")"
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
+put "$GLIB/todo.conf" "$TODO_CONF" 644
 read_repos
+read_todo
 # Every folder recorded at the last setup is as recorded, before any git runs in a repo (fix 2 item 3).
 check_gitdirs
 for r in "${RCR[@]}"; do

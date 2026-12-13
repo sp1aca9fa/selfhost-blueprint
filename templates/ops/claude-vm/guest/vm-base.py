@@ -3,6 +3,12 @@
 in Claude's VM (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3).
 
 vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder>
+vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   root's read-only copy of a
+   private repo's to-do lists (part 2a, W135 gap 6): the paths todo.conf lists, at the box's GitHub main <sha>, into
+   <out root>/<repo>/<sha> with <repo>/current pointing there and <state>/todo-<repo>.sha naming it. Todo limits:
+   names TODO_NAME (a leading _ allowed: _config.json), a dot name skipped (generated records), CLAUDE.md,
+   AGENTS.md or .claude in any case refused, at most TODO_DEPTH parts, TODO_FILES files, TODO_TOTAL bytes. No chain
+   check: the sha is the box's, never a ref in the VM's clone (a session can plant one there).
 vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
    item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
    read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
@@ -39,6 +45,10 @@ PATHS = {
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 HEX = re.compile(r"^[0-9a-f]{40}$")
 OBJ_MAX, FILES, TOTAL, DEPTH, CHAIN = 1 << 20, 400, 8 << 20, 4, 5000
+TODO_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
+TODO_BAD = {"claude.md", "agents.md", ".claude"}
+TODO_DEPTH, TODO_FILES, TODO_TOTAL = 6, 2000, 16 << 20
+REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 BATCH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vm-git-batch.sh")
 
 
@@ -121,8 +131,10 @@ def on_chain(objs, origin, pin):
     raise Refused(f"the pin {pin[:7]} is not on origin/main's first-parent chain (within {CHAIN} commits of {origin[:7]})")
 
 
-def take(objs, root_tree, kind):
+def take(objs, root_tree, kind, todo=None):
     files, total = {}, [0]
+    spec = PATHS[kind] if todo is None else None
+    name_re, depth, nfiles, ntotal = (NAME, DEPTH, FILES, TOTAL) if todo is None else (TODO_NAME, TODO_DEPTH, TODO_FILES, TODO_TOTAL)
 
     def lookup(path):
         sha, mode = root_tree, "40000"
@@ -138,32 +150,43 @@ def take(objs, root_tree, kind):
     def blob(path, mode, sha):
         if mode not in ("100644", "100755"):
             raise Refused(f"{path}: git mode {mode} (a link, a gitlink or other): refused")
-        if len(path.split("/")) > DEPTH:
-            raise Refused(f"{path} is deeper than {DEPTH} parts")
+        if todo is not None and path.split("/")[-1].lower() in TODO_BAD:
+            raise Refused(f"{path}: a {path.split('/')[-1]} file is not copied from a to-do list: refused")
+        if len(path.split("/")) > depth:
+            raise Refused(f"{path} is deeper than {depth} parts")
         data = objs.get(sha, "blob")
         total[0] += len(data)
         files[path] = data
-        if len(files) > FILES or total[0] > TOTAL:
-            raise Refused(f"over {FILES} files or {TOTAL >> 20} MiB in the {kind} copy")
+        if len(files) > nfiles or total[0] > ntotal:
+            raise Refused(f"over {nfiles} files or {ntotal >> 20} MiB in the {kind} copy")
 
     def walk(path, sha):
         for mode, name, s in entries(objs.get(sha, "tree")):
-            if not NAME.match(name):
+            if todo is not None and name.lower() in TODO_BAD:
+                raise Refused(f"{path}/{name}: not copied from a to-do list: refused")
+            if todo is not None and name.startswith("."):
+                continue
+            if not name_re.match(name):
                 raise Refused(f"{path}/{name[:80]!r}: not a plain name")
             p = f"{path}/{name}"
             if mode == "40000":
-                if len(p.split("/")) >= DEPTH:
-                    raise Refused(f"{p} is deeper than {DEPTH} parts")
+                if len(p.split("/")) >= depth:
+                    raise Refused(f"{p} is deeper than {depth} parts")
                 walk(p, s)
             else:
                 blob(p, mode, s)
 
-    for d in PATHS[kind]["dirs"]:
+    if todo is not None:
+        for t in todo:
+            mode, sha = lookup(t)
+            walk(t, sha) if mode == "40000" else blob(t, mode, sha)
+        return files
+    for d in spec["dirs"]:
         mode, sha = lookup(d)
         if mode != "40000":
             raise Refused(f"{d} is not a folder at the pin")
         walk(d, sha)
-    for f in PATHS[kind]["files"]:
+    for f in spec["files"]:
         mode, sha = lookup(f)
         blob(f, mode, sha)
     return files
@@ -206,11 +229,71 @@ def changed(kind, gitdir, pin, origin):
     return 0 if a == b else 1
 
 
+def todo_main(gitdir, sha, repo, root, state, paths):
+    """The to-do copy of one private repo (P-8: <root>/<repo> made 755, a link refused)."""
+    if not HEX.match(sha):
+        raise Refused(f"'{sha[:80]}' is not a 40-hex commit name")
+    if not REPO.match(repo) or ".." in repo or repo == "pending":
+        raise Refused(f"'{repo[:80]}' is not a repo name")
+    for t in paths:
+        parts = t.split("/")
+        if not t or t.startswith("/") or any(not TODO_NAME.match(x) or x in (".", "..") for x in parts) or len(parts) > TODO_DEPTH:
+            raise Refused(f"'{t[:80]}' is not a plain relative path")
+    if not os.path.isdir(root) or os.path.islink(root):
+        raise Refused(f"{root} is not a folder")
+    out = os.path.join(root, repo)
+    if os.path.islink(out) or (os.path.lexists(out) and not os.path.isdir(out)):
+        raise Refused(f"{out} is not a folder (a link?)")
+    if not os.path.lexists(out):
+        os.mkdir(out, 0o755)
+    os.chmod(out, 0o755)
+    cur = os.path.join(out, "current")
+    old = os.readlink(cur) if os.path.islink(cur) else None
+    if old == sha and os.path.isdir(os.path.join(out, sha)):
+        files = None
+    else:
+        objs = Objects(gitdir)
+        try:
+            files = take(objs, commit_fields(objs.get(sha, "commit"))[0], "todo", paths)
+        finally:
+            objs.close()
+    return finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}")
+
+
+def finish(out, state, statename, sha, old, files, label):
+    """Writes the copy (files None: already there), swaps current, names it in <state>/<statename>.sha, keeps
+    the previous copy."""
+    cur = os.path.join(out, "current")
+    if files is None:
+        print(f"{label} {sha} current")
+        return 0
+    write_copy(out, sha, files)
+    tmp = os.path.join(out, ".current.new")
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(sha, tmp)
+    os.rename(tmp, cur)
+    t = os.path.join(state, f".{statename}.sha.new")
+    with open(t, "w", encoding="ascii") as fh:
+        fh.write(sha + "\n")
+    os.chmod(t, 0o644)
+    os.rename(t, os.path.join(state, f"{statename}.sha"))
+    for n in os.listdir(out):
+        p = os.path.join(out, n)
+        if n in (sha, old, "current") or not (HEX.match(n) or n.startswith(".new-")):
+            continue
+        shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+    print(f"{label} {sha} installed")
+    return 0
+
+
 def main(argv):
+    if len(argv) >= 8 and argv[1] == "todo":
+        return todo_main(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7:])
     if len(argv) == 6 and argv[1] == "changed" and argv[2] in PATHS:
         return changed(*argv[2:])
     if len(argv) != 7 or argv[1] not in PATHS:
-        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | changed base|rules <git folder> <pin> <origin>", file=sys.stderr)
+        print("usage: vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder> | changed base|rules <git folder> <pin> <origin> | todo <git folder> <sha> <repo> <out root> <state folder> <path>...", file=sys.stderr)
         return 2
     kind, gitdir, pin, origin, out, state = argv[1:]
     for s in (pin, origin):
@@ -224,30 +307,12 @@ def main(argv):
     try:
         on_chain(objs, origin, pin)
         if old == pin and os.path.isdir(os.path.join(out, pin)):
-            print(f"{kind} {pin} current")
-            return 0
-        tree, _ = commit_fields(objs.get(pin, "commit"))
-        files = take(objs, tree, kind)
+            files = None
+        else:
+            files = take(objs, commit_fields(objs.get(pin, "commit"))[0], kind)
     finally:
         objs.close()
-    write_copy(out, pin, files)
-    tmp = os.path.join(out, ".current.new")
-    if os.path.lexists(tmp):
-        os.unlink(tmp)
-    os.symlink(pin, tmp)
-    os.rename(tmp, cur)
-    t = os.path.join(state, f".{kind}.sha.new")
-    with open(t, "w", encoding="ascii") as fh:
-        fh.write(pin + "\n")
-    os.chmod(t, 0o644)
-    os.rename(t, os.path.join(state, f"{kind}.sha"))
-    for n in os.listdir(out):
-        p = os.path.join(out, n)
-        if n in (pin, old, "current") or not (HEX.match(n) or n.startswith(".new-")):
-            continue
-        shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
-    print(f"{kind} {pin} installed")
-    return 0
+    return finish(out, state, kind, pin, old, files, kind)
 
 
 if __name__ == "__main__":

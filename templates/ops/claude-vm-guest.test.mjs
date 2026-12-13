@@ -1696,6 +1696,52 @@ test('vm-settings.py: a missing required path, a link, a phone key that changes 
   assert.match(p.stderr, /~\/code\/tora-v2 is not cloned/);
 });
 
+// Part 2a (W135 gap 6): setup names root's /opt/claude-vm/todo as the one added folder, denied for writes; vm-settings.py
+// checks that folder and its two parents (root's, no link, no group or other write) and refuses the CLAUDE.md env key.
+test('part 2a: the settings name /opt/claude-vm/todo as the only added folder, write-denied; a bad folder or the CLAUDE.md env key gives no settings', () => {
+  assert.equal(setup().code, 0);
+  const cc = (p) => r(`etc/claude-code/${p}`);
+  const m = json(cc('managed-settings.json'));
+  assert.deepEqual(m.permissions.additionalDirectories, ['/opt/claude-vm/todo']);
+  assert.ok(m.sandbox.filesystem.denyWrite.includes('/opt/claude-vm/todo'));
+  for (const x of ['Edit(//opt/claude-vm/todo)', 'Edit(//opt/claude-vm/todo/**)']) assert.ok(m.permissions.deny.includes(x), x);
+  assert.equal(json(cc('phone-settings.json')).permissions.additionalDirectories, undefined);
+  assert.equal(fs.statSync(r('opt/claude-vm/todo/pending')).mode & 0o777, 0o755);
+  const B = join(GUEST, 'managed-settings.json'), P = join(GUEST, 'phone-settings.json');
+  const gen = (dir, base = B, env = {}) => spawnSync('python3', ['-I', join(GUEST, 'vm-settings.py'), base, P, H(''), r('etc/claude-vm/repos.conf'),
+    join(T, 'm.json'), join(T, 'p.json'), '--todo-dir', dir], { encoding: 'utf8', env: { ...process.env, ...env } });
+  const D = r('opt/claude-vm/todo');
+  assert.equal(gen(D).status, 0, gen(D).stderr);
+  fs.rmSync(join(T, 'm.json'));
+  for (const [make, undo, re, env] of [
+    [() => fs.chmodSync(D, 0o775), () => fs.chmodSync(D, 0o755), /todo is not root's with no group or other write \(uid \d+, mode 775\)/, {}],
+    [() => fs.chmodSync(r('opt'), 0o757), () => fs.chmodSync(r('opt'), 0o755), /opt is not root's with no group or other write/, {}],
+    [() => { fs.renameSync(D, `${D}.real`); fs.symlinkSync(`${D}.real`, D); }, () => { fs.rmSync(D); fs.renameSync(`${D}.real`, D); }, /todo is not a folder \(a link\?\)/, {}],
+    [() => {}, () => {}, /todo is not root's with no group or other write \(uid \d+/, { GUEST_TEST_ROOT_UID: '0' }]]) {
+    make();
+    const p = gen(D, B, env);
+    undo();
+    assert.equal(p.status, 1, re.source);
+    assert.match(p.stderr, re);
+    assert.ok(!fs.existsSync(join(T, 'm.json')), re.source);
+  }
+  // another folder, a folder outside a test root, a base file naming the folder itself, the CLAUDE.md env key
+  let p = gen(join(T, 'elsewhere'));
+  assert.match(p.stderr, /--todo-dir \S+elsewhere: not \/opt\/claude-vm\/todo/);
+  const o = json(B);
+  o.permissions.additionalDirectories = ['/opt/claude-vm/todo'];
+  w(join(T, 'ad', 'managed-settings.json'), JSON.stringify(o));
+  p = gen(D, join(T, 'ad', 'managed-settings.json'));
+  assert.match(p.stderr, /sets permissions\.additionalDirectories: refused \(W98\)/);
+  const e = json(B);
+  e.env = { ...(e.env || {}), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' };
+  w(join(T, 'env', 'managed-settings.json'), JSON.stringify(e));
+  p = gen(D, join(T, 'env', 'managed-settings.json'));
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /sets env\.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: refused/);
+  assert.ok(!fs.existsSync(join(T, 'm.json')));
+});
+
 // G51 (fix 1a): the owner's answer is one conf line; anything but no or yes stops setup.
 test('guest-setup: SANDBOX_ALLOW_GITHUB=yes adds github.com and *.github.com to both files; a bad value is refused', () => {
   w(join(LIBD, 'setup.env'), `${read(join(LIBD, 'setup.env'))}SANDBOX_ALLOW_GITHUB=yes\n`);
@@ -2710,8 +2756,8 @@ test('vm-verify A84: the tools\' denies as the managed settings state them: each
   const E = 'writes by the Write tool', T = 'token in no environment';
   const cases = [
     // Write and Edit (each tool that edits a file): a denied file's Edit rule, a denied folder's /** rule
-    [() => gen('        rules.append(f"Edit({p})")\n        if p in dirs:\n',
-      '        if p != "~/.bashrc":\n            rules.append(f"Edit({p})")\n        if p in dirs and p != "~/code/selfhost-blueprint/.git/hooks":\n'),
+    [() => gen('        rules.append(f"Edit({r})")\n        if p in dirs:\n',
+      '        if p != "~/.bashrc":\n            rules.append(f"Edit({r})")\n        if p in dirs and p != "~/code/selfhost-blueprint/.git/hooks":\n'),
     E, [new RegExp(`^verify: ${E}: FAIL 2 not denied$`, 'm'), /^verify: {3}Edit\(~\/\.bashrc\): not in the managed denies$/m,
       /^verify: {3}Edit\(~\/code\/selfhost-blueprint\/\.git\/hooks\/\*\*\): not in the managed denies$/m]],
     // fix 3 item 7, W98: the token by Read, Grep or Glob on /proc

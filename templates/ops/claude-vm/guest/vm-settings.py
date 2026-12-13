@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """The managed and phone settings of Claude's VM (A75 plan section 4), with exact paths.
 
-vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github]
+vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>]
 
 Why generated: on Linux the sandbox skips glob patterns in denyWrite ("Skipping glob write pattern on
 Linux", Claude Code 2.1.335), so `~/code/*/.git/hooks` would protect nothing. Every write deny is spelled
@@ -14,6 +14,15 @@ rather than settings with a hole.
 The sessions' network (G51, fix 1a): github.com and *.github.com only with --allow-github, which the
 conf's SANDBOX_ALLOW_GITHUB=yes gives (guest-common.sh, settings_args); by default sessions reach GitHub only
 through `claude-vm sync`, outside the sandbox. The base file may not list them itself.
+
+The to-do copies (part 2a, W135 gap 6): with --todo-dir (guest-common.sh write_settings: $OPT/todo, which is
+/opt/claude-vm/todo outside tests) the managed file gets permissions.additionalDirectories ["/opt/claude-vm/todo"],
+the one added folder, so sessions can Read the to-do lists root copies there. Generated here, never taken from
+a base file (both still refuse the key: W98). Before it is written, that folder and its two parents are each
+checked with lstat: a real folder, not a link, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
+no group or other write; a session can then plant nothing there (no skill, no CLAUDE.md). The folder is also
+denied for writes (sandbox and Edit rules). The env key CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD (it would
+load CLAUDE.md files from added folders) is refused in both files.
 
 The phone file repeats the managed file's whole `sandbox` block (a second wall if the managed file is ever
 missing) and adds the phone keys; an added key may not change a managed value.
@@ -56,6 +65,8 @@ TREE_DENY = [".claude/settings.json", ".claude/settings.local.json", ".claude/ho
 # "writes by Bash" and "project env not honored" still fail for one, never skipped.
 WT_DENY = [".claude/settings.json", ".claude/settings.local.json"]
 GITHUB = ["github.com", "*.github.com"]
+TODO = "/opt/claude-vm/todo"
+TODO_ENV = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -107,6 +118,32 @@ def read_block(data, path):
                 die(f"{path} sets {where}{k}: refused (W98)")
             walk(v, f"{where}{k}.")
     walk(data, "")
+    if TODO_ENV in (data.get("env") or {}):
+        die(f"{path} sets env.{TODO_ENV}: refused (part 2a: no CLAUDE.md from an added folder)")
+
+
+def todo_dir(arg):
+    """The to-do folder as the settings name it (TODO), after the lstat checks on it and its two parents."""
+    if not arg.endswith(TODO):
+        die(f"--todo-dir {arg}: not {TODO} (under a test root: <root>{TODO})")
+    root = arg[:-len(TODO)]
+    uid = 0
+    if root:
+        if not os.path.exists(os.path.join(root, ".guest-test-root")):
+            die(f"--todo-dir {arg}: {root} is not a test root")
+        uid = int(os.environ.get("GUEST_TEST_ROOT_UID", os.getuid()))
+    p = arg
+    for _ in range(3):
+        try:
+            st = os.lstat(p)
+        except OSError as e:
+            die(f"{p}: {e.strerror} (run guest-setup.sh)")
+        if not stat.S_ISDIR(st.st_mode):
+            die(f"{p} is not a folder (a link?)")
+        if st.st_uid != uid or st.st_mode & 0o022:
+            die(f"{p} is not root's with no group or other write (uid {st.st_uid}, mode {st.st_mode & 0o7777:o})")
+        p = os.path.dirname(p)
+    return TODO
 
 
 def repos(conf):
@@ -172,16 +209,26 @@ def same_as_main(repo):
 
 
 def main(argv):
-    if len(argv) not in (7, 8) or (len(argv) == 8 and argv[7] != "--allow-github"):
-        die("usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github]")
+    usage = "usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>]"
+    if len(argv) < 7:
+        die(usage)
     base, phone_add, home, conf, out_m, out_p = argv[1:7]
+    opts, todo, i = argv[7:], None, 0
+    github = False
+    while i < len(opts):
+        if opts[i] == "--allow-github" and not github:
+            github, i = True, i + 1
+        elif opts[i] == "--todo-dir" and todo is None and i + 1 < len(opts):
+            todo, i = todo_dir(opts[i + 1]), i + 2
+        else:
+            die(usage)
     managed, add = load(base), load(phone_add)
     read_block(managed, base)
     read_block(add, phone_add)
     domains = managed.setdefault("sandbox", {}).setdefault("network", {}).setdefault("allowedDomains", [])
     if any(d in domains for d in GITHUB):
         die(f"{base} lists {' or '.join(GITHUB)}: only --allow-github (SANDBOX_ALLOW_GITHUB=yes) adds them")
-    if len(argv) == 8:
+    if github:
         domains.extend(GITHUB)
     home = home.rstrip("/")
     deny_write, dirs, write_rules = [], set(), []
@@ -244,13 +291,19 @@ def main(argv):
     fs = sb.setdefault("filesystem", {})
     if fs.get("denyWrite"):
         die(f"{base} already lists denyWrite paths: they are generated here")
+    if todo:
+        deny_write.append(todo)
+        dirs.add(todo)
     fs["denyWrite"] = deny_write
     perms = managed.setdefault("permissions", {})
+    if todo:
+        perms["additionalDirectories"] = [todo]
     rules = list(perms.get("deny", []))
     for p in deny_write:
-        rules.append(f"Edit({p})")
+        r = p if p.startswith("~/") else "/" + p  # an absolute path is //path in a rule
+        rules.append(f"Edit({r})")
         if p in dirs:
-            rules.append(f"Edit({p}/**)")
+            rules.append(f"Edit({r}/**)")
         if p in write_rules:
             rules.append(f"Write({p})")
     for p in fs.get("denyRead", []):

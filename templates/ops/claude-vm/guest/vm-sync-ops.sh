@@ -12,6 +12,10 @@
 #                            fetched, unless origin/main is <sha> already; main moves only as a fast-forward:
 #                            checked out and clean (tracked files), merge --ff-only; checked out nowhere,
 #                            update-ref with the old value. A submodule (repos.conf's 5th field) is fetched only.
+#   todo <repo> <sha>        root's read-only copy of the repo's to-do lists (part 2a, W135 gap 6): the paths
+#                            todo.conf names, at <sha> (the box's GitHub main, never a ref of the VM's clone),
+#                            into /opt/claude-vm/todo/<repo>/current (vm-base.py todo). Ends "todo <repo> <sha>
+#                            installed|current", "todo <repo> none" (no todo.conf line) or "vm-sync-ops: FAIL: ...".
 # Exits: 3 main adds a settings file the VM holds as an untracked {} stand-in ("standin <path> <full path>"
 # lines; fix 1b item 28); 4 vm-settings-gate refuses main's project settings ("unsafe ..." lines; A84); 5 above;
 # 6 "main waits: <why>" (main ahead of or apart from origin/main, local changes, checked out in a linked
@@ -27,7 +31,7 @@ set -euo pipefail
 export LC_ALL=C
 NAME=vm-sync-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
+usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
 H40='^[0-9a-f]{40}$'
 case "${1:-}" in
   base)
@@ -60,6 +64,7 @@ case "${1:-}" in
     echo "$NAME: OK: base $2"; exit 0 ;;
   recv) { [ $# = 3 ] || { [ $# = 4 ] && [ "$4" = none ]; }; } && [[ "$3" =~ ^[1-9][0-9]{0,4}$ ]] || usage ;;
   main) [ $# = 2 ] || { [ $# = 3 ] && [[ "$3" =~ ^[0-9a-f]{40}$ ]]; } || usage ;;
+  todo) [ $# = 3 ] && [[ "$3" =~ $H40 ]] || usage ;;
   *) usage ;;
 esac
 [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$2" != *..* ]] || usage
@@ -76,6 +81,21 @@ d="$(repo_dir "$i")" g="$(repo_dir "$i")/.git"
 # Every recorded git folder still the one setup recorded (inode), before any git runs (fix 2 item 3).
 check_gitdirs
 [ -d "$g" ] && [ ! -L "$g" ] || fail "$RP is not cloned in the VM (no git folder ${g#"$R"})"
+if [ "$OP" = todo ]; then
+  read_todo
+  p="$(todo_line "$RP")"
+  [ -n "$p" ] || { echo "todo $RP none"; exit 0; }
+  # P-9: the git folder is the one setup recorded (check_gitdirs just compared its inode), never one found anew.
+  [ -f "$GITDIRS" ] && awk -F '\t' -v p="$g" '$2 == "git" && $3 == p { f = 1 } END { exit !f }' "$GITDIRS" ||
+    fail "todo $RP: ${g#"$R"} is not a git folder recorded at setup (claude-vm setup-repos)"
+  todo_dirs
+  install -d -m 755 "$VMSTATE" || fail "cannot make ${VMSTATE#"$R"}"
+  s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" $p 2>&1)" || s=$?
+  o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
+  [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
+  echo "todo $RP $3 ${BASH_REMATCH[1]}"
+  exit 0
+fi
 # No link where git writes the box's or origin's refs: git, as claude, would write through it wherever it
 # points (fetch_pre, shared with the base pin's fetch).
 e="$(fetch_pre "$g")" || fail "$e"

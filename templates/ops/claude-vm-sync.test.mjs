@@ -118,6 +118,7 @@ case "$host" in
     if [ -f "${f('rc5')}" ] && [[ "$a" == recv* ]] && [[ "$a" != *none ]]; then rm -f "${f('rc5')}"; cat >/dev/null; exit 5; fi
     if [ -f "${f('rc5always')}" ] && [[ "$a" == recv* ]]; then cat >/dev/null; exit 5; fi
     if [ -f "${f('mainrc')}" ] && [[ "$a" == main* ]]; then exit "$(cat "${f('mainrc')}")"; fi
+    if [ -f "${f('todorc')}" ] && [[ "$a" == todo* ]]; then echo "vm-sync-ops: FAIL: todo tool: planted"; exit "$(cat "${f('todorc')}")"; fi
     exec env -i "PATH=${join(FAKE, 'vmbin')}:/usr/bin:/bin" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" FAKE="${join(FAKE, 'vm')}" bash "${OPSV}" $a ;;
   git@github.com)
     [[ "$cmd" =~ ^git-upload-pack\\ \\'([a-z0-9/.-]+)\\'$ ]] || { echo "fake github: refused $cmd" >&2; exit 1; }
@@ -574,4 +575,40 @@ test('units: the timer each minute joins selfhost-apps.target; the service runs 
   assert.match(s, /^ProtectSystem=strict$/m);
   assert.match(s, /^ReadWritePaths=@OWNER_HOME@\/\.local\/share\/claude-vm\/sync \/var\/lib\/selfhost-box\/claude-vm-sync$/m);
   assert.match(s, /^TimeoutStartSec=10min$/m);
+});
+
+// Part 2a (W135 gap 6): after vm-main, a private repo's to-do copy at pub's main, once per main and hour; a
+// failure is vm-main's ("todo: ..."), keeps no key, and is tried again on the next run.
+test('part 2a: the to-do copy is asked for the private repo only, once per main and hour; a failure fails vm-main and is retried', () => {
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  const todo = () => calls().split('\n').filter((l) => /\/vm-sync-ops\.sh todo /.test(l));
+  const pm = rev(pub('tool'), 'refs/heads/main');
+  assert.equal(todo().length, 1, a.out + calls());
+  assert.deepEqual(todo(), [`vmadmin@${VMIP} sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo tool ${pm}`]);
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10}\n$`));
+  assert.ok(!fs.existsSync(join(SD, 'app.todo')));
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(todo(), []);
+  // the hour changed (the key's hour part): asked again
+  w(join(SD, 'tool.todo'), `${pm} 2000010100\n`);
+  clearCalls();
+  assert.equal(sync().code, 0);
+  assert.equal(todo().length, 1);
+  // a failure: vm-main fails with its reason, no key kept; the next run asks again and recovers
+  w(join(SD, 'tool.todo'), `${pm} 2000010100\n`);
+  fs.writeFileSync(f('todorc'), '1');
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.match(status('tool'), /^dir vm-main fail \d+ \d+ todo: vm-sync-ops: FAIL: todo tool: planted$/m);
+  assert.ok(!fs.existsSync(join(SD, 'tool.todo')));
+  fs.rmSync(f('todorc'));
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(todo().length, 1);
+  assert.match(status('tool'), /^dir vm-main ok \d+$/m);
 });

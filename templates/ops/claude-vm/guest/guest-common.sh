@@ -10,7 +10,7 @@ GLIB="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 CH=/home/claude H="$R/home/claude"
 CODE="$H/code" ETC="$R/etc/claude-vm" CC="$R/etc/claude-code" OPT="$R/opt/claude-vm" STAMP="$R/var/lib/claude-vm/setup.sha"
 GITDIRS="$R/var/lib/claude-vm/gitdirs" FRESH=()
-REPOS_CONF="$ETC/repos.conf"
+REPOS_CONF="$ETC/repos.conf" TODO_CONF="$ETC/todo.conf"
 # The repos' .nvmrc and packageManager (tora-v2 and saku at GitHub main, 2026-12-03).
 NODE_VERSION=24.22.1 PNPM_VERSION=12.10.1
 NODEDIR="$CH/.nvm/versions/node/v$NODE_VERSION"
@@ -146,9 +146,48 @@ read_repos() {
     for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "${slug#*/}" ] || fail "$REPOS_CONF line $n: ${slug#*/} is listed twice"; done
     # the hook dispatcher's two reserved first arguments (vm-parity): a repo by that name would be ambiguous there
     case "${slug#*/}" in base | all) fail "$REPOS_CONF line $n: a repo may not be named base or all (the hook dispatcher's modes)" ;; esac
+    # part 2a: /opt/claude-vm/todo/pending is reserved (part 2b's filing queue), beside the repos' copies
+    [ "${slug#*/}" != pending ] || fail "$REPOS_CONF line $n: a repo may not be named pending (reserved under /opt/claude-vm/todo)"
     SLUG+=("$slug") REPO+=("${slug#*/}") KIND+=("$kind") PARENT+=("$parent") SUB+=("$sub") MOD+=("$mod")
   done <"$REPOS_CONF"
   [ "${#REPO[@]}" -gt 0 ] || fail "$REPOS_CONF lists no repo"
+}
+# read_todo (part 2a, W135 gap 6): todo.conf's lines into TODOR (repo) and TODOP (its paths, space-separated).
+# Each repo a private repo of repos.conf (P-7), listed once; each path plain and relative (vm-base.py todo
+# checks again). Needs read_repos. A missing todo.conf: no lines.
+read_todo() {
+  local r paths n=0 i ok p
+  TODOR=() TODOP=()
+  [ -e "$TODO_CONF" ] || return 0
+  [ -f "$TODO_CONF" ] && [ ! -L "$TODO_CONF" ] || fail "$TODO_CONF is not a plain file"
+  while read -r r paths; do
+    n=$((n + 1))
+    [ -n "$r" ] && [ "${r:0:1}" != "#" ] || continue
+    # a repo this VM does not clone is skipped; one it clones as public is refused (its lists are private)
+    ok=0
+    for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$r" ] || { [ "${KIND[$i]}" = private ] && ok=1 || ok=2; }; done
+    [ "$ok" != 2 ] || fail "$TODO_CONF line $n: '$r' is not a private repo in repos.conf"
+    [ "$ok" = 1 ] || continue
+    for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$r" ] || fail "$TODO_CONF line $n: $r is listed twice"; done
+    [ -n "$paths" ] || fail "$TODO_CONF line $n: no path for $r"
+    for p in $paths; do
+      [[ "$p" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,5}$ ]] && [[ "/$p/" != */../* ]] ||
+        fail "$TODO_CONF line $n: '$p' is not a plain relative path"
+    done
+    TODOR+=("$r") TODOP+=("$paths")
+  done <"$TODO_CONF"
+}
+# todo_line <repo>: its paths from todo.conf, or nothing. Needs read_todo.
+todo_line() { local i; for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$1" ] || { echo "${TODOP[$i]}"; return 0; }; done; }
+# todo_dirs: root's /opt/claude-vm/todo and its reserved pending folder, 755, no link (vm-settings.py --todo-dir
+# checks them before the settings name the folder).
+todo_dirs() {
+  local x
+  install -d -m 755 "$OPT" || fail "cannot make ${OPT#"$R"}"
+  for x in "$OPT/todo" "$OPT/todo/pending"; do
+    [ ! -L "$x" ] || fail "${x#"$R"} is a link"
+    install -d -m 755 "$x" && chmod 755 "$x" || fail "cannot make ${x#"$R"}"
+  done
 }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).
@@ -432,7 +471,8 @@ write_settings() {
   local t SARGS
   settings_args
   t="$(mktemp -d)"
-  python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" ||
+  todo_dirs
+  python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" ||
     { rm -rf "$t"; fail "the settings were not generated (vm-settings.py): no session unit may start"; }
   put "$t/m.json" "$CC/managed-settings.json" 644
   put "$t/p.json" "$CC/phone-settings.json" 644

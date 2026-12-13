@@ -14,5 +14,15 @@
 - A path `~/code/sp1aca9fa/<repo>` in the global rules or the loop means `~/code/<repo>` in this VM.
 - The Read tool cannot open files outside your working folder: read the loop or an agent's file with
   `cat` (for example `cat /opt/claude-vm/base/current/claude/commands/build.md`).
-- Items you file here (actions, notes, global items) are seen by sessions elsewhere only once the PC
-  has merged your branch; say so in your report when another session depends on them.
+
+## The to-do lists in this VM
+- Root keeps read-only copies of the private repos' to-do lists (the actions indexes and their item
+  files, the global actions and waiting lists) at GitHub's main, refreshed by the box, under
+  `/opt/claude-vm/todo/<repo>/current/` (for example
+  `/opt/claude-vm/todo/selfhost-blueprint-private/current/global-actions.md`). Read them there with the
+  Read tool. A Read refused there: say so in your reply, with the path.
+- Filing from the VM is not available yet: put each new item (an action, a decision, a global item, a
+  note) in your reply, written in full, and the owner files it on the PC.
+- Never run `actions-index.mjs` `new`, `done` or `build`, and never edit an actions file, its item files
+  or the done files in this VM, in any repo or branch.
+- Never copy text from `/opt/claude-vm/todo/` into a tracked file of a public repo: it is private.
