@@ -210,21 +210,29 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
     # Part 2a F-1: alerted when the newest error is later than the one the last hourly run saw ($HKE: its epoch),
     # so an old error aging out of the 24 h cannot hide a new one, and the same errors do not alert every hour nor
     # hold the ping for a day. $HKE still holding a count (under 10^9, from before F-1): this run compares counts
-    # as before, then stores the epoch. Errors with no time: alerted every run (loud, never silent). None or
-    # unknown: nothing alerted, $HKE kept (a count is reset to 0).
-    HKE="$STATE/claude-vm-hook-errors.last"
+    # as before, then stores the epoch. None or unknown: nothing alerted, $HKE kept (a count is reset to 0).
+    # Part 2a review item 2: errors with no time (a guest older than the box) or dated over 15 min ahead of the box
+    # (a VM clock ahead would store a future epoch and hide every real error until then) are compared by count
+    # under their own state ($HKC), never stored in $HKE: a rise alerts once, the same count pings.
+    HKE="$STATE/claude-vm-hook-errors.last" HKC="$STATE/claude-vm-hook-errors.count"
     if [[ "$(grep -m1 -E '^hooks: stop gate errors in 24 h: [0-9]+' <<<"$o")" =~ ^hooks:\ stop\ gate\ errors\ in\ 24\ h:\ ([0-9]{1,9})($|[^0-9]) ]]; then
       hn="${BASH_REMATCH[1]}" hl=""
       [[ "$o" =~ hooks:\ stop\ gate\ errors\ in\ 24\ h:\ [0-9]+\ \(last\ at\ ([0-9]{9,12})\; ]] && hl="${BASH_REMATCH[1]}"
+      fut=""; if [ -n "$hl" ] && [ "$hl" -gt $((NOW + 900)) ]; then fut=1; hl=""; fi
       hp="$(val "$HKE")" || hp=0
       num "$hp" && [ "${#hp}" -le 12 ] || hp=0
       hw="$(date -u -d "@$hl" '+%F %H:%M UTC' 2>/dev/null)" || hw="$hl"
-      if [ "$hn" = 0 ]; then [ "$hp" -ge 1000000000 ] || put "$HKE" 0
-      elif [ -z "$hl" ]; then alert "claude-vm: stop gate errors in 24 h: $hn, time unknown (each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+      hc="$(val "$HKC")" || hc=0
+      num "$hc" && [ "${#hc}" -le 9 ] || hc=0
+      if [ "$hn" = 0 ]; then [ "$hp" -ge 1000000000 ] || put "$HKE" 0; put "$HKC" 0
+      elif [ -z "$hl" ]; then
+        [ "$hn" -le "$hc" ] || alert "claude-vm: stop gate errors in 24 h: $hn, time unknown${fut:+ (dated ahead of the box: VM clock ahead?)} (each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+        put "$HKC" "$hn"
       else
         if [ "$hp" -ge 1000000000 ]; then [ "$hl" -le "$hp" ] || alert "claude-vm: stop gate error at $hw, new since the last hourly check ($hn in 24 h; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
         else [ "$hn" -le "$hp" ] || alert "claude-vm: stop gate errors in 24 h: $hn (was $hp at the last hourly check; the last at $hw; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"; fi
         [ "$hl" -le "$hp" ] || put "$HKE" "$hl"
+        put "$HKC" "$hn"
       fi
     fi
     # vm-parity fix round 2 item 6 (code review 2 finding 2, adversarial 2 finding 4): a STALE pin is information

@@ -833,7 +833,7 @@ test('claude-vm-check hourly (vm-parity fix round 2 item 5, part 2a F-1): stop g
   const hooks = (n, t) => w(f('status'), `${ok}hooks: stop gate errors in 24 h: ${n}${n ? ` (last at ${t ?? 'unknown'}; each allowed a stop; journalctl -t claude-vm-hook in the VM)` : ''}\n`);
   const at = (t) => new Date(t * 1000).toISOString().replace(/^(\S+)T(\d\d:\d\d).*/, '$1 $2 UTC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const HKE = r(`${ST}/claude-vm-hook-errors.last`);
-  const T = 1765000000;
+  const T = now() - 3600; // part 2a review item 2: a time over 15 min ahead of the box counts as no time
   w(f('status-rc'), '0');
   hooks(0);
   check();
@@ -878,14 +878,41 @@ test('claude-vm-check hourly (vm-parity fix round 2 item 5, part 2a F-1): stop g
   check();
   assert.equal(sent(), '');
   assert.equal(read(HKE), `${T + 200}\n`);
-  // errors with no time: alerted every run, the epoch kept
+  // errors with no time (part 2a review item 2: a guest older than the box): a rise over the last count alerts
+  // once, the same count on the next run does not and pings; the epoch kept
   hooks(2);
   tick(3600);
   check();
   assert.match(sent(), /claude-vm: stop gate errors in 24 h: 2, time unknown \(each allowed a stop\)/);
   assert.equal(read(HKE), `${T + 200}\n`);
-  // a count from before F-1 above the new count: no alert, the epoch stored
   fs.rmSync(f('sent'));
+  const p0 = pings();
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  assert.equal(pings(), p0 + 1);
+  // the old form (no "(last at" at all), a rise: alerted once
+  w(f('status'), `${ok}hooks: stop gate errors in 24 h: 3\n`);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate errors in 24 h: 3, time unknown/);
+  fs.rmSync(f('sent'));
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  // dated ahead of the box (VM clock ahead): never stored, so a real error after it still alerts
+  hooks(4, now() + 7200);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate errors in 24 h: 4, time unknown \(dated ahead of the box: VM clock ahead\?\)/);
+  assert.equal(read(HKE), `${T + 200}\n`);
+  fs.rmSync(f('sent'));
+  hooks(5, now() + 3000); // 10 min before the next hourly run
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate error at .*, new since the last hourly check \(5 in 24 h/);
+  fs.rmSync(f('sent'));
+  // a count from before F-1 above the new count: no alert, the epoch stored
   w(HKE, '5\n');
   hooks(2, T + 300);
   tick(3600);

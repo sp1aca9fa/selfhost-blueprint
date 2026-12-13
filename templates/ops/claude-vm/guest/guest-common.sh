@@ -712,7 +712,7 @@ hooks_line() {
   local j n t
   if j="$(journalctl -q --no-pager -o short-unix -t claude-vm-hook --since=-24h 2>/dev/null)"; then
     read -r n t < <(awk '{ e = $1; if (!sub(/^[0-9]+\.[0-9]+ [^ ]+ claude-vm-hook(\[[0-9]+\])?: /, "")) next
-      if (index($0, "base/stop-gate.mjs: stop-gate: allowed after an error") == 1) { n++; split(e, p, "."); t = p[1] } }
+      if (index($0, "base/stop-gate.mjs: stop-gate: allowed after an error") == 1) { n++; split(e, p, "."); if (p[1] + 0 > t + 0) t = p[1] } }
       END { print n + 0, t }' <<<"$j")
     if [ "$n" = 0 ]; then echo "hooks: stop gate errors in 24 h: 0"
     else echo "hooks: stop gate errors in 24 h: $n (last at ${t:-unknown}; each allowed a stop; journalctl -t claude-vm-hook in the VM)"; fi

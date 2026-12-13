@@ -198,7 +198,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   times the stop gate allowed a stop after an error in 24 h, with the newest one's time (`hooks:`;
   each such line goes to the VM's journal under `claude-vm-hook`). The hourly check alerts when the
   newest is later than the one its last run saw (state in `claude-vm-hook-errors.last`), so an old
-  error leaving the 24 h cannot hide a new one; errors with no time alert every run). A pin behind for over 24 h while a file the copy takes changed shows a `STALE` line.
+  error leaving the 24 h cannot hide a new one; errors with no time, or dated over 15 min ahead of the box, are compared by count in `claude-vm-hook-errors.count`: a rise alerts once). A pin behind for over 24 h while a file the copy takes changed shows a `STALE` line.
   That line is information, so the status stays green, but the hourly check alerts on it on its own:
   once for each kind and pin, then once a day while it lasts (state in `claude-vm-base-stale`). A
   change only elsewhere in the repo never counts. The comparison rehashes every object, as the copy
