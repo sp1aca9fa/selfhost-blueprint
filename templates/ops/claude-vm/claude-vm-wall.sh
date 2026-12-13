@@ -2,7 +2,8 @@
 # The host wall for the Claude VM (A75 plan section 2; docs/claude-vm.md section 4). Root only.
 #   load            renders claude-vm-wall.nft, adds the router's last known public address to wan4 in
 #                   the same nft transaction, checks both chains, saves the hash of `nft -j list table`
-#   verify          0 when the table, both chains and the saved hash match the live table; else 1, why
+#   verify          0 when the table, both chains and the saved hash match the live table and the template
+#                   renders as it did at the load (the conf unchanged); else 1, why
 #   set-wan <ipv4>  a new valid address replaces the kept one and reloads; anything else keeps the old
 #   hook <domain> <op> <sub> ...  libvirt's qemu hook (qemu.d/50-claude-vm-wall): loads for the VM on
 #                   "prepare begin" and "reconnect begin"; non-zero stops or kills the guest (fails closed)
@@ -14,6 +15,10 @@ SRC="$(dirname "$(readlink -f "$0")")"
 if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
 . "$SRC/claude-vm-common.sh"
 TABLE=(inet claude_vm_wall)
+# W107 review X8: the hash of the rendered template at the last load, so a conf change that changes the wall
+# (SIGNIN_PROXY switched) fails verify: the install and claude-vm-check then load it again.
+WALLRENDER="$RUN/claude-vm-wall.render.sha256"
+render_hash() { local t; t="$(render "$SRC/claude-vm-wall.nft")" || return 1; sha256sum <<<"$t" | cut -d' ' -f1; }
 
 usage() { echo "usage: sudo claude-vm-wall load | verify | set-wan <ipv4> | unload | hook <domain> <op> <sub> [extra]" >&2; exit 2; }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -61,8 +66,8 @@ dns_forget() {
 }
 
 load() {
-  local ip="" rules h new=0
-  rm -f "$WALLHASH"
+  local ip="" rules h rh new=0
+  rm -f "$WALLHASH" "$WALLRENDER"
   if [ -e "$WAN4" ]; then
     ip="$(<"$WAN4")" || fail "cannot read $WAN4"
     valid_ip4 "$ip" || fail "$WAN4 holds no valid IPv4 address: wall not loaded"
@@ -72,12 +77,14 @@ load() {
   KEEP=""
   keep_allow4 || new=1
   rules="$(render "$SRC/claude-vm-wall.nft")" || fail "cannot render $SRC/claude-vm-wall.nft"
+  rh="$(sha256sum <<<"$rules" | cut -d' ' -f1)"
   [ -z "$ip" ] || rules+=$'\n'"add element ${TABLE[*]} wan4 { $ip }"
   [ -z "$KEEP" ] || rules+=$'\n'"add element ${TABLE[*]} allow4 { $KEEP }"
   nft -f - <<<"$rules" || fail "nft did not load the wall"
   [ "$new" = 0 ] || dns_forget
   chains_ok || exit 1
   h="$(table_hash)" || fail "cannot list ${TABLE[*]} after loading it"
+  printf '%s\n' "$rh" >"$WALLRENDER.new" && mv "$WALLRENDER.new" "$WALLRENDER" || fail "cannot write $WALLRENDER"
   printf '%s\n' "$h" >"$WALLHASH.new" && mv "$WALLHASH.new" "$WALLHASH" || fail "cannot write $WALLHASH"
   echo "$NAME: OK: loaded (wan4 ${ip:-unknown})"
 }
@@ -89,6 +96,8 @@ verify() {
   [ -s "$WALLHASH" ] || fail "no saved hash in $WALLHASH (not loaded since boot, or the last load failed)"
   h="$(table_hash)" || fail "cannot list ${TABLE[*]}"
   [ "$h" = "$(<"$WALLHASH")" ] || fail "table ${TABLE[*]} differs from the one loaded"
+  h="$(render_hash)" || fail "cannot render $SRC/claude-vm-wall.nft"
+  [ -s "$WALLRENDER" ] && [ "$h" = "$(<"$WALLRENDER")" ] || fail "the conf or the template changed since the wall was loaded (claude-vm-wall load)"
   echo "$NAME: OK"
 }
 
@@ -129,7 +138,7 @@ case "$1" in
     need_root; conf; lock
     ! pgrep -f -- "qemu.*-name guest=$VM_NAME(,| |$)" >/dev/null || fail "the VM $VM_NAME still runs: shut it down first"
     if nft list table "${TABLE[@]}" >/dev/null 2>&1; then nft delete table "${TABLE[@]}" || fail "nft did not delete ${TABLE[*]}"; fi
-    rm -f "$WALLHASH"
+    rm -f "$WALLHASH" "$WALLRENDER"
     echo "$NAME: OK: unloaded" ;;
   *) usage ;;
 esac

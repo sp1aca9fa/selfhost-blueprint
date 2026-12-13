@@ -26,11 +26,14 @@ table inet claude_vm_wall {
   # G52: every packet the fence drops, read by claude-vm-guard every few seconds.
   counter vm_drops {
   }
-  # The VM reaches the host only for dnsmasq's DNS and DHCP, and replies to the host's ssh.
+  # The VM reaches the host only for dnsmasq's DNS and DHCP, and replies to the host's ssh; with
+  # SIGNIN_PROXY=on also the sign-in proxy: the VM's address to the bridge address at SIGNIN_PROXY_PORT,
+  # tcp, nothing more (W107 review X8; the line below is empty with it off).
   chain input {
     type filter hook input priority -10; policy accept;
     iifname "@VM_BRIDGE@" ip daddr @HOST_IP@ meta l4proto { tcp, udp } th dport 53 accept
     iifname "@VM_BRIDGE@" udp dport 67 accept
+    @SIGNIN_WALL@
     iifname "@VM_BRIDGE@" ct state established,related accept
     iifname "@VM_BRIDGE@" drop
   }

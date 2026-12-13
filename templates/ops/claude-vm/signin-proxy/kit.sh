@@ -17,6 +17,7 @@ SYSPATH=/usr/local/bin:/usr/bin:/bin
 [ -z "$R" ] || SYSPATH="$PATH" # tests: the fakes' PATH (BOX_ROOT needs the marker above)
 PY=(python3 -I -B "$SRC/proxy.py") # run and cleanup switch to root's copy in $K (review fix 7)
 PORT="" P="" RCPID="" RES=""
+CLIENT_ID=9d1c250a-e61b-44d9-88ed-5944d1962f5e # Claude Code's OAuth client id (claude binary 2.1.346): the refresh pin (W107 X2)
 
 die() { echo "$NAME: FAIL: $*"; exit 1; }
 say() { echo "$*"; [ ! -d "$W" ] || echo "$*" >>"$W/kit-out.txt"; }
@@ -147,9 +148,14 @@ run() {
   say "2/3 the test sign-in (a new one, apart from the VM's): open the URL below on the PC, sign in, paste the code here"
   real "$K/bin/claude" auth login || true
   [ -f "$RH/.claude/.credentials.json" ] || { shred -u "$REAL/token.in"; die "the sign-in did not finish (no .credentials.json)"; }
+  # the pinned scope: the scopes this sign-in was granted, as recorded in its .credentials.json (W107 X2; never from the client)
+  SCOPE="$(python3 -I -B -c 'import json, re, sys
+s = json.load(open(sys.argv[1]))["claudeAiOauth"]["scopes"]
+print(" ".join(w for w in s if isinstance(w, str) and re.fullmatch(r"[a-z_]+:[a-z_:]+", w)))' "$RH/.claude/.credentials.json" 2>/dev/null)" || SCOPE=""
+  [ -n "$SCOPE" ] || { shred -u "$RH/.claude/.credentials.json" "$REAL/token.in"; die "the sign-in holds no scopes (.credentials.json)"; }
   i=0
   "${PY[@]}" init --state-dir "$REAL" --login "$RH/.claude/.credentials.json" --fake-login "$W/fake-creds.json" \
-    --token "$REAL/token.in" --fake-token "$W/fake-token" || i=$?
+    --token "$REAL/token.in" --fake-token "$W/fake-token" --client-id "$CLIENT_ID" --scope "$SCOPE" --fresh || i=$?
   shred -u "$RH/.claude/.credentials.json" "$REAL/token.in" # from here state.json holds the only copy (finding 4)
   [ "$i" = 0 ] || die "proxy.py init failed"
   if [ -f "$RH/.claude.json" ]; then # account metadata Remote Control needs; copied only if it holds no real value
@@ -344,7 +350,8 @@ sc = rd('scan.txt').strip().splitlines()
 leak = ('PASS ' if sc and sc[-1].startswith('scan: OK') else 'FAIL ') + ('; '.join(sc[-6:]) if sc else 'no scan output')
 ns = collections.Counter(x['host'] for x in L if x.get('not_scanned'))
 bad = collections.Counter(e for x in L for e in ev(x) if e.startswith(('foreign', 'REAL ', 'real-in-reply not', 'real-in-reply-head', 'fake-unknown', 'log-cap',
-    'fake-in-body', 'fake-refresh-in-auth', 'bad-request-shape', 'host-mismatch')))    # adversarial r2 fix 4: the proxy's own refusals
+    'fake-in-body', 'fake-refresh-in-auth', 'bad-request-shape', 'host-mismatch', 'refresh-refused', 'refused refresh', 'real-in-stream',
+    'client-tls', 'oauth-path-refused', 'credential-key-unknown', 'upgrade-refused', 'conn-cap', 'client-refused')))    # W107 R3: each new alarm (C5: conn-cap, client-refused)    # adversarial r2 fix 4: the proxy's own refusals
 print(f'signin-proxy-kit: claude {meta.get("version", "unknown")}, upstream {"stub, REHEARSAL" if reh else "real"}, fakes plain')
 print(f'token/intercept  -p:  {r["tp"]}\ntoken/intercept  1h:  {r["th"]}\nlogin/intercept  rc:  {r["rc"]}')
 print(f'login/intercept  refresh: {ref}; Remote Control\'s own: {own}\nleak scan:            {leak}')

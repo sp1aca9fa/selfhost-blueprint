@@ -131,17 +131,21 @@ question in a terminal) or the token (`claude-vm set-token`). The phone's ssh ke
 Three layers keep the VM away from the apps, the home network and the box:
 
 - **The host wall** (`claude-vm-wall`, an nftables table on the box, `claude-vm-wall.nft`): the VM's
-  bridge may reach the box only for DNS and DHCP, and outside only the fence's addresses (below) on
+  bridge may reach the box only for DNS and DHCP (and, with `SIGNIN_PROXY=on`, the sign-in proxy's TCP
+  port from the VM's own address, section 11), and outside only the fence's addresses (below) on
   ports 80 and 443 (and NTP); never the box's other ports, the LAN, the router or the tailnet. The libvirt hook
   (`qemu-hook`) loads it before the VM starts and refuses the start when it cannot; `claude-vm-check`
-  reloads it within a minute when it differs (and alerts); a reload that fails stops the VM.
+  reloads it within a minute when it differs, or when the conf or the template changed since it was
+  loaded (and alerts); a reload that fails stops the VM.
 - **The fence (G52)**: the VM's DNS (dnsmasq on the bridge, with `no-resolv` and `no-hosts`) answers
   only names in `ALLOW_DOMAINS`, and the host wall lets out only addresses those answers gave (a set
   with no timeout, kept until the box's next boot and across a wall reload). Everything else is
   dropped and counted for the guard.
 - **The guest wall** (`guest/guest-wall.nft`, in the VM): refuses IPv6 and every private address
   from inside, so with the host wall gone the VM still reaches no home, tailnet or box address but the
-  box's DNS. The fence and the router's public address are the host wall's alone. `claude-vm
+  box's DNS, and with `SIGNIN_PROXY=on` the sign-in proxy's port on the box's bridge address (tcp, that
+  port only). Each `claude-vm-install` renders it and the VM's setup loads it when it changed, so switching
+  the proxy needs no new VM. The fence and the router's public address are the host wall's alone. `claude-vm
   guest-wall` lists it; `claude-vm wall-check` probes both from inside.
 
 Inside the VM, Claude's own sandbox (bubblewrap, set in the managed settings) is a fourth wall around
@@ -528,32 +532,83 @@ templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in `~/signin-
 it changes nothing of the VM, and `kit.sh cleanup` undoes it.
 
 **The sign-in proxy (G52 part 5, W107; built, off until its reviews pass and the kit run is green).**
-With `SIGNIN_PROXY=on` (login mode) the real sign-in never enters the VM:
+With `SIGNIN_PROXY=on` (login mode only: the install refuses it with `SIGNIN_MODE=token`) the real
+sign-in never enters the VM:
 - The box runs `claude-signin-proxy.service` as its own system user `claude-signin`, listening on the
-  bridge address at `SIGNIN_PROXY_PORT`. Its state (`/var/lib/claude-signin`, 0700) holds the real
-  sign-in and the fakes; its log (`/var/log/claude-signin/proxy.jsonl`) never holds a value.
+  bridge address at `SIGNIN_PROXY_PORT`; it serves only the VM's address (`--client`), at most 64
+  connections, within 512 MB and 256 tasks. The host wall opens that one port to the VM's address
+  and the guest wall lets the VM reach it, nothing more; with the proxy off both rules are gone. Its state (`/var/lib/claude-signin`, 0700)
+  holds the real sign-in, the refresh pin and the fakes; its log (`/var/log/claude-signin/proxy.jsonl`,
+  rolled at its cap, 3 kept) never holds a value. Its CA lasts 5 years and each name's leaf 90 days
+  (made again under 30 days left); the install makes a CA that ends within 30 days again (with new
+  leaves) and gives the VM the new one in the same run.
 - The VM's managed settings send Claude's own traffic to it (`HTTPS_PROXY`) and trust its kit CA
   (`NODE_EXTRA_CA_CERTS=/etc/claude-code/signin-ca.pem`, a CA limited by name constraints to the
   Anthropic names); `ANTHROPIC_BASE_URL` stays pinned. The proxy opens Anthropic's names, swaps each
   fake for the real value on the way out and back, writes refreshes itself (client id and scope
   pinned) and answers a revoke locally. Every other name passes as a blind tunnel, only if
   `ALLOW_DOMAINS` lists it and only to a global address (a LAN address is refused).
-- `sudo claude-vm signin` signs in on the box (as `claude-signin`, Claude Code installed in its home on
-  first use), stores the result in the proxy's state, shreds the login copy, and gives the VM only
-  the fakes and the account entry Remote Control needs (copied after a scan finds no real value in
-  it). Signing in again ends the old grant first. `sudo claude-vm signout` ends the grant upstream,
-  then removes the state and the VM's fakes; if Anthropic does not confirm, the proxy stays stopped.
-- `sudo claude-vm status` shows the proxy's state (held, last refresh, refused upstream, alarms in 24 h);
-  `claude-vm-check` alerts hourly, once a day each: the sign-in refused upstream, an alarm in the log
-  (a real value from the VM, a fake elsewhere, an unreadable refresh, the state not saved, the log
-  full), or the proxy down while a sign-in is held.
+- On every swapped Anthropic name an `/api/oauth/` path is refused unless it is on the proxy's short
+  list; on `platform.claude.com` a request whose Authorization was swapped reaches only the token and
+  revoke paths. A refresh keeps the pinned client id (another one is refused) and always asks
+  Anthropic for the pinned scope; a VM asking for a wider scope is logged as `scope-narrowed`, not an
+  alarm. A reply that names a credential key the proxy does not know is refused: on Remote Control's
+  own paths at any depth (only there are its session keys taken as Anthropic-issued), elsewhere at the
+  top level only. A value the VM itself sent earlier (the last 65,536, kept as hashes in memory) is
+  never taken as Anthropic-issued when a reply echoes it.
+- `sudo claude-vm signin` signs in on the box as `claude-signin`, with Claude Code installed on first
+  use in a home of its own (`/var/lib/claude-signin-login`, which the proxy's unit can neither read nor
+  write) and its own terminal; root only reads that user's files as that user and never follows a
+  link there. Claude Code there is updated first (`claude update`; a failure only warns), so the
+  login's scopes match what the VM's newer Claude Code asks for. Before anything changes, the VM's own
+  sign-in file is read (into a root-only folder, never printed): a refresh token there that is not
+  one of the proxy's fakes is ended upstream from the box with the pinned client id, and the sign-in
+  stops unless Anthropic answers 2xx or `invalid_grant`. It pins the refresh to the login's client id and its full scopes list (a login with
+  no scopes is refused; the proxy itself refuses the API-key path), stores the result in the proxy's state (`init --fresh`: every
+  earlier value is spent, never accepted again), shreds the login copy, signs the VM's own Claude
+  out, and gives the VM only the fakes and the account entry Remote Control needs (copied after a scan
+  finds no real value in it). Signing in again saves the old grant first and ends it upstream only
+  once the new sign-in is in; if that fails it prints an ALARM line (the old values stay spent). A
+  store of the new sign-in that fails leaves the old state as it was (the saved copy is put back), so
+  the old grant is never lost. "Ended upstream" is said only on a 2xx, "had already ended" only on
+  Anthropic's `invalid_grant`; any other answer is the ALARM line.
+- Switching on: set `SIGNIN_PROXY=on`, `sudo claude-vm-install`, then `sudo claude-vm signin`; it
+  ends the VM's own earlier sign-in from the box (above). Signing out of all devices at claude.ai
+  first is extra advice only: it is not verified to end Claude Code's grants, and it signs the PC
+  out too. Switching off: set it `off` and
+  install; the proxy is stopped and disabled, its state kept until `sudo claude-vm signout`.
+- `sudo claude-vm signout` ends the grant upstream, then removes the state and the VM's fakes; if
+  Anthropic answers `invalid_grant` (the grant had already ended), it is marked spent (`revoke
+  --force`, once); any other answer is an ALARM: the state is kept and the proxy stays stopped.
+  `proxy.py revoke` prints the status and Anthropic's OAuth error code (letters and `_` only, never
+  a value).
+- `sudo claude-vm status` shows the proxy's state (held, a refresh in flight, last refresh, CA and
+  leaf days left, refused upstream, alarms in 24 h); `claude-vm-check` alerts hourly, once a day each:
+  the sign-in refused upstream, an alarm in the log (a real value from the VM, in a stream or in a
+  reply, a fake elsewhere, an unreadable or lost refresh, a refresh whose outcome is unknown or that
+  Anthropic refused, the state not saved, the log full, a TLS failure with the VM, an OAuth path or an
+  upgrade refused, an unknown credential key in a reply, the connection cap reached, a connection
+  from an address other than the VM's), the CA ending within 30 days (`sudo claude-vm-install`
+  makes a new one), or the proxy down while a sign-in is held. The check reads the proxy's state as
+  `claude-signin`, never as root.
 - `sudo claude-vm leak-scan` streams the VM's claude files, its processes' environment and command lines,
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
   `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
-- Not built yet: the box wall that lets the VM reach only the proxy (until then the VM can still reach
-  the allowed names directly, and the fakes are all it holds), the leak scan as a verify check, and apt
-  over plain http once that wall is in (the proxy carries only port 443).
+  The scan runs within 1 GB of memory; a file that changed while it was read passes, a tar that broke
+  fails it.
+- Known limits of the reply check: a streamed reply and one over the scan cap are passed on as they
+  come, so their credential keys are not checked (real values in them still are, by the swap); the
+  VM's inference requests (large contexts) and bodies over the cap are not kept in the memory of
+  sent values, so an echo of one may read as unknown; a VM that sends more than 65,536 values can push
+  an older one out of that memory.
+- Install: the CA's public half goes to the VM only after the box reads it as `claude-signin` (at
+  most 64 KiB) and finds exactly one PEM certificate; anything else stops the install. Each time a CA
+  is made, the leaves of the old one are removed first.
+- Known limit: on the swapped Anthropic hosts a WebSocket upgrade is relayed only for the paths in proxy.py WS_PATHS (Claude Code's MCP session ingress); its frames pass unchanged and are not scanned for real values (the leak scan still checks the VM's files). Any other upgrade is refused and counted as the upgrade-refused alarm.
+- Not built yet: closing the VM's direct way to the allowed names (until then the fakes are all it
+  holds), the leak scan as a verify check, and apt over plain http once
+  the direct way is closed (the proxy carries only port 443).
 
 ## 12. Uninstall
 

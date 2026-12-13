@@ -117,85 +117,239 @@ LTRES="$H/.local/share/claude-vm/loadtest.result"
 # W107 (G52 part 5): with SIGNIN_PROXY=on the sign-in is made on the box, as the proxy's user, into the proxy's
 # state; the VM gets only the fakes (its .credentials.json) and the account's oauthAccount entry (Remote Control
 # needs it; copied only after the scan finds no real value in it). Root only: runuser, systemctl.
-SPU=claude-signin SPD="$R/var/lib/claude-signin" SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py"
-asp() { runuser -u "$SPU" -- env -i HOME="$SPD/login" PATH="$SPD/login/.local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
-  DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 "$@"; }
+# Review R5/X5: root never follows a link in claude-signin's folders: it tests and reads their files as that
+# user (asp), makes the work folder itself under a root-owned parent (SPWP) and hands it over with chown -h, and
+# Claude Code for the login lives in its own home (SPLG), which the proxy's unit can neither read nor write.
+SPU=claude-signin SPD="$R/var/lib/claude-signin" SPLG="$R/var/lib/claude-signin-login" SPWP="$R/run/claude-signin"
+SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py"
+# Review X2: Claude Code's OAuth client id, pinned for the refreshes unless the box login's .credentials.json names
+# one (claudeAiOauth.clientId). A wrong one shows as refresh-refused alarms, never as a wider grant.
+# The scope pinned is the login's full granted list, as the proxy's kit takes it: a narrower pin would make
+# Anthropic refuse Claude Code's own refresh; the API-key path (org:create_api_key) is refused by the proxy itself.
+CC_CLIENT_ID=9d1c250a-e61b-44d9-88ed-5944d1962f5e
+SPE=(/usr/bin/env -i "HOME=$SPLG" "PATH=$SPLG/.local/bin:/usr/bin:/bin" LANG=C.UTF-8 "TERM=${TERM:-xterm-256color}"
+  DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1)
+asp() { runuser -u "$SPU" -- "${SPE[@]}" "$@"; }
 spy() { asp /usr/bin/python3 -I -B "$SPY" "$@"; }
+# Review R7: the scan reads what the VM writes (a pax header of any size, say): its address space is capped at 1 GiB.
+spy_scan() { asp /usr/bin/prlimit --as=1073741824 -- /usr/bin/python3 -I -B "$SPY" scan "$@"; }
+# Review X5: the login gets a terminal of its own (runuser --pty), else none (setsid): it cannot push keys into root's.
+asp_login() {
+  local h
+  h="$(runuser --help 2>&1)" || true
+  if [[ "$h" == *--pty* ]]; then runuser --pty -u "$SPU" -- "${SPE[@]}" claude auth login
+  else setsid -w runuser -u "$SPU" -- "${SPE[@]}" claude auth login; fi
+}
 sp_stop() { systemctl stop claude-signin-proxy.service || fail "cannot stop claude-signin-proxy.service"; }
+# The folders the install made: each a folder, never a link, claude-signin's.
+sp_dirs() {
+  local d u
+  u="$(id -u "$SPU")" || fail "no user $SPU (SIGNIN_PROXY=on, then sudo claude-vm-install)"
+  for d in "$SPD" "$SPD/state" "$SPLG"; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = "$u" ] || fail "$d is missing, a link or not $SPU's (sudo claude-vm-install with SIGNIN_PROXY=on makes it)"
+  done
+}
+# Review X2: the refresh pin from the box's own login, never from the VM: its client id (else CC_CLIENT_ID) and its
+# full scopes list, space-joined; no scopes list (or an empty one) refuses.
+PINPY='import json, re, sys
+o = json.load(open(sys.argv[1]))
+o = o.get("claudeAiOauth") if isinstance(o, dict) else None
+s = o.get("scopes") if isinstance(o, dict) else None
+if not isinstance(s, list) or not all(isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_.:-]{0,63}", x) for x in s):
+    sys.exit("claude-vm: the new sign-in has no scopes list (claudeAiOauth.scopes) to pin")
+if not s: sys.exit("claude-vm: the scopes list of the new sign-in is empty")
+c = o.get("clientId", sys.argv[2])
+if not isinstance(c, str) or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", c): sys.exit("claude-vm: the clientId of the new sign-in is not an id")
+print(c); print(" ".join(s))'
+# W107 S2: what the VM's own sign-in file holds, read as claude-signin from root's copy on stdin: `none` (no file,
+# not JSON, no refresh token), `fake` (the refresh fake the proxy's state holds now or held last) or `foreign`; a
+# foreign one goes into a revoke-only state ($2/state.json, for proxy.py revoke) with the pinned client id (the
+# current state's, else CC_CLIENT_ID). The value is never printed.
+VMCPY='import json, os, sys
+try: j = json.loads(sys.stdin.buffer.read())
+except ValueError: j = None
+o = j.get("claudeAiOauth") if isinstance(j, dict) else None
+t = o.get("refreshToken") if isinstance(o, dict) else None
+if not isinstance(t, str) or not t: print("none"); sys.exit(0)
+st = json.load(open(sys.argv[1])) if os.path.exists(sys.argv[1]) else {}
+if t in [(st.get(k) or {}).get("refresh") for k in ("cur", "prev")]: print("fake"); sys.exit(0)
+cid = (st.get("pin") or {}).get("client_id") or sys.argv[3]
+os.mkdir(sys.argv[2], 0o700)
+fd = os.open(os.path.join(sys.argv[2], "state.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w") as f: json.dump({"prefix": "fake-", "seq": 0, "real": {"access": "", "refresh": t, "expires": 0}, "cur": None, "prev": None,
+                                       "token": None, "spent": [], "pin": {"client_id": cid}}, f)
+print("foreign")'
+# W107 C1: puts the saved state back (an init that failed), as claude-signin, never through a link.
+RESTPY='import os, sys
+d = open(sys.argv[1], "rb").read(); t = sys.argv[2] + ".restore"
+if os.path.lexists(t): os.unlink(t)
+fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "wb") as f: f.write(d); f.flush(); os.fsync(f.fileno())
+os.replace(t, sys.argv[2])'
+# W107 S2: before the VM gets the fakes, a sign-in of its own it still holds (the switch to the proxy, or one it
+# made since) is ended upstream from the box; the sign-in stops unless Anthropic answers 2xx or invalid_grant.
+# Root's copy of the file sits in a 0700 folder of its own under SPWP, gone on exit.
+vm_own_revoke() {
+  local vt x=0 o k
+  vt="$(mktemp -d "$SPWP/vmcred.XXXXXX")" || fail "cannot make a work folder in $SPWP"
+  SPVT="$vt"
+  # at most 64 KiB is read; a longer file is not Claude Code's
+  # (the size first: the VM side of a cut-off read may end on a broken pipe)
+  vm "$AS /bin/sh -c 'test ! -e /home/claude/.claude/.credentials.json || cat /home/claude/.claude/.credentials.json'" </dev/null | head -c 65537 >"$vt/creds" || x=$?
+  [ "$(wc -c <"$vt/creds")" -le 65536 ] || fail "the VM's sign-in file is over 64 KiB; nothing changed: tell Claude"
+  [ "$x" = 0 ] || fail "cannot read the VM's sign-in file; nothing changed"
+  k="$(asp /usr/bin/python3 -I -c "$VMCPY" "$SPD/state/state.json" "$w/vm" "$CC_CLIENT_ID" <"$vt/creds")" || fail "cannot read the VM's sign-in file (above); nothing changed"
+  shred -u "$vt/creds"
+  if [ "$k" = foreign ]; then
+    echo "claude-vm: the VM holds a sign-in of its own: it is ended upstream from the box first"
+    x=0
+    o="$(spy revoke --state-dir "$w/vm" 2>&1)" || x=$?
+    printf '%s\n' "$o" | sed 's/^/VM sign-in: /' | clean
+    asp shred -u "$w/vm/state.json" 2>/dev/null || true
+    if [ "$x" = 0 ] && grep -qE '^revoke login: upstream 2[0-9][0-9]' <<<"$o"; then echo "claude-vm: the VM's own sign-in is ended upstream"
+    elif grep -qE '^revoke login: upstream 400 invalid_grant(,|$)' <<<"$o"; then echo "claude-vm: the VM's own sign-in had already ended upstream"
+    else fail "ALARM: the VM's own sign-in was not ended upstream (above); nothing changed, the sign-in stops here: tell Claude"; fi
+  elif [ "$k" != none ] && [ "$k" != fake ]; then fail "cannot read the VM's sign-in file; nothing changed"; fi
+  rm -rf -- "$vt"
+}
 # The VM's claude user writes its own file (a link it planted there is replaced, never written through).
 vm_put() { vm "sudo -u claude -H /usr/bin/env -i HOME=/home/claude /bin/sh -c 'umask 077 && mkdir -p /home/claude/.claude && rm -f \"\$1.new\" && cat >\"\$1.new\" && mv -f \"\$1.new\" \"\$1\"' _ /home/claude/$1"; }
 proxy_signin() {
-  local w x
+  local w x first=1 pin cid scope o
   [ "$me" = root ] || fail "with SIGNIN_PROXY=on: sudo claude-vm signin"
   [ -d "$SPD/state" ] && [ -f "$SPY" ] || fail "the sign-in proxy is not installed (SIGNIN_PROXY=on, then sudo claude-vm-install)"
-  vm true || fail "the VM does not answer (claude-vm status)"
-  w="$SPD/work"
-  [ ! -L "$w" ] || fail "$w is a link"
-  [ -d "$SPD/login" ] && [ ! -L "$SPD/login" ] || install -d -m 700 -o "$SPU" -g "$SPU" "$SPD/login"
-  rm -rf "$w" && install -d -m 700 -o "$SPU" -g "$SPU" "$w"
-  if [ ! -x "$SPD/login/.local/bin/claude" ]; then
-    echo "claude-vm: installing Claude Code for the box's sign-in (as $SPU)"
-    asp curl -fsSL --proto '=https' -o "$SPD/work/install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
-    asp bash "$SPD/work/install.sh" >/dev/null 2>&1 || fail "the Claude Code installer failed"
+  sp_dirs
+  vm true </dev/null || fail "the VM does not answer (claude-vm status)"
+  [ ! -L "$SPWP" ] || fail "$SPWP is a link"
+  install -d -m 755 "$SPWP" && w="$(mktemp -d "$SPWP/signin.XXXXXX")" && chown -h "$SPU:$SPU" "$w" || fail "cannot make a work folder in $SPWP"
+  SPW="$w" SPVT=
+  trap 'rm -rf -- ${SPW:+"$SPW"} ${SPVT:+"$SPVT"}' EXIT
+  vm_own_revoke
+  if ! asp test -x "$SPLG/.local/bin/claude"; then
+    echo "claude-vm: installing Claude Code for the box's sign-in (as $SPU, in ${SPLG#"$R"})"
+    asp curl -fsSL --proto '=https' -o "$w/install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
+    asp bash "$w/install.sh" >/dev/null 2>&1 || fail "the Claude Code installer failed"
+  else
+    # W107 C2: the box's login is made by an up-to-date Claude Code, so its scopes match what the VM's asks for
+    # at a refresh; a failed update only warns (the installed one still signs in)
+    # (DISABLE_AUTOUPDATER, kept for the login, is left out here: this is the asked-for update)
+    asp /usr/bin/env -u DISABLE_AUTOUPDATER timeout 300 claude update >/dev/null 2>&1 || echo "claude-vm: warning: claude update for the box's sign-in failed; the installed version signs in"
   fi
   sp_stop
-  # A sign-in again (after REAL REFRESH REJECTED): the old grant is ended upstream if it still lives.
-  [ ! -s "$SPD/state/state.json" ] || spy revoke --state-dir "$SPD/state" || echo "claude-vm: the old sign-in was not revoked upstream (it may have ended already)"
-  echo "claude-vm: sign in: open the URL below on the PC, sign in, paste the code here"
-  asp claude auth login || true
-  [ -f "$SPD/login/.claude/.credentials.json" ] || fail "the sign-in did not finish (no .credentials.json); nothing changed in the VM"
-  x=0
-  spy init --state-dir "$SPD/state" --login "$SPD/login/.claude/.credentials.json" --fake-login "$w/fake-creds.json" || x=$?
-  asp shred -u "$SPD/login/.claude/.credentials.json" # from here the proxy's state.json holds the only copy
-  [ "$x" = 0 ] || fail "proxy.py init failed; nothing changed in the VM"
-  if [ -f "$SPD/login/.claude.json" ]; then
-    asp /usr/bin/python3 -I -c 'import json, sys; j = json.load(open(sys.argv[1])); a = j.get("oauthAccount"); json.dump(a, open(sys.argv[2], "w")) if isinstance(a, dict) else None' \
-      "$SPD/login/.claude.json" "$w/account.json" || true
-    if [ -s "$w/account.json" ]; then
-      spy scan --state-dir "$SPD/state" --uid "$(id -u "$SPU")" --extra "$w/account.json" >/dev/null 2>&1 || fail "the account entry held a real value: not copied, nothing changed in the VM"
-    fi
+  # a login copy a cut run left never passes for this run's
+  ! asp test -e "$SPLG/.claude/.credentials.json" || asp shred -u "$SPLG/.claude/.credentials.json" || fail "cannot remove the login copy an earlier run left"
+  # Review R3: a sign-in again saves the old grant's values first (as claude-signin, in the work folder); they are
+  # ended upstream only once the new sign-in is in (below), and init --fresh moves them to the spent list either way.
+  if asp test -s "$SPD/state/state.json"; then
+    first=0
+    asp /bin/sh -c 'umask 077 && mkdir "$1" && cp "$2" "$1/state.json"' _ "$w/old" "$SPD/state/state.json" || fail "cannot save the old sign-in's state; nothing changed"
   fi
-  vm_put .claude/.credentials.json <"$w/fake-creds.json" || fail "the VM did not take the fake sign-in"
-  if [ -s "$w/account.json" ]; then
-    vm "sudo -u claude -H /usr/bin/python3 -I -c 'import json, os, sys
+  # Review R4: the first sign-in through the proxy (the switch to it). The VM's own sign-in was ended above (S2);
+  # signing out of all devices is extra advice only (C8: not verified to end Claude Code's grants; it also signs
+  # the PC out).
+  [ "$first" = 0 ] || echo "claude-vm: the first sign-in through the box's proxy: the VM's own sign-in, if it had one, was ended above; as extra advice you may also sign out of all devices at claude.ai (Settings) BEFORE you open the URL below (not verified to end Claude Code sign-ins; it signs the PC out too)"
+  echo "claude-vm: sign in: open the URL below on the PC, sign in, paste the code here"
+  asp_login || true
+  asp test -s "$SPLG/.claude/.credentials.json" || fail "the sign-in did not finish (no .credentials.json); nothing changed in the VM"
+  pin="$(asp /usr/bin/python3 -I -c "$PINPY" "$SPLG/.claude/.credentials.json" "$CC_CLIENT_ID")" && [[ "$pin" == *$'\n'* ]] || {
+    asp shred -u "$SPLG/.claude/.credentials.json" || true
+    fail "the new sign-in cannot be pinned (above): discarded, nothing changed in the VM; tell Claude"
+  }
+  cid="${pin%%$'\n'*}" scope="${pin#*$'\n'}"
+  x=0
+  spy init --state-dir "$SPD/state" --login "$SPLG/.claude/.credentials.json" --fake-login "$w/fake-creds.json" --client-id "$cid" --scope "$scope" --fresh || x=$?
+  asp shred -u "$SPLG/.claude/.credentials.json" # from here the proxy's state.json holds the only copy
+  if [ "$x" != 0 ]; then
+    # W107 C1: init changes state.json only in its last step; the saved copy goes back anyway, before the exit
+    # removes the work folder, so the old grant and its revoke copy are never lost to a failed init
+    [ "$first" = 0 ] || fail "proxy.py init failed; nothing changed in the VM, the proxy stays stopped: tell Claude"
+    asp /usr/bin/python3 -I -c "$RESTPY" "$w/old/state.json" "$SPD/state/state.json" || {
+      SPW= # the work folder stays: it holds the only copy
+      fail "proxy.py init failed and the old sign-in's state could not be put back (a copy stays in ${w#"$R"}/old): tell Claude"
+    }
+    fail "proxy.py init failed; the old sign-in is kept as it was, nothing changed in the VM, the proxy stays stopped: tell Claude"
+  fi
+  if [ "$first" = 0 ]; then
+    x=0
+    o="$(spy revoke --state-dir "$w/old" 2>&1)" || x=$?
+    printf '%s\n' "$o" | clean
+    asp shred -u "$w/old/state.json" 2>/dev/null || true
+    # W107 C1/C4: "ended" only on a 2xx for a grant held; "already ended" only on invalid_grant (RFC 6749 5.2)
+    if [ "$x" = 0 ] && grep -qE '^revoke login: upstream 2[0-9][0-9]' <<<"$o"; then echo "claude-vm: the old sign-in is ended upstream"
+    elif [ "$x" = 0 ] && grep -qx 'revoke login: none held' <<<"$o"; then echo "claude-vm: the old state held no sign-in to end"
+    elif grep -qE '^revoke login: upstream 400 invalid_grant(,|$)' <<<"$o"; then echo "claude-vm: the old sign-in had already ended upstream"
+    else echo "claude-vm: ALARM: the old sign-in was not ended upstream (above); it was only ever on the box and the proxy never takes it again (spent): tell Claude"; fi
+  fi
+  asp /usr/bin/python3 -I -c 'import json, os, sys
+p = sys.argv[1]; a = json.load(open(p)).get("oauthAccount") if os.path.exists(p) else None
+json.dump(a, open(sys.argv[2], "w")) if isinstance(a, dict) else None' "$SPLG/.claude.json" "$w/account.json" || true
+  if asp test -s "$w/account.json"; then
+    spy_scan --state-dir "$SPD/state" --uid "$(id -u "$SPU")" --extra "$w/account.json" >/dev/null 2>&1 || fail "the account entry held a real value: not copied, nothing changed in the VM"
+  fi
+  # Review R4: the VM's own Claude signs out first (at the switch to the proxy, its own sign-in); its file is then
+  # replaced by the fakes anyway.
+  vm "$AS claude auth logout" </dev/null >/dev/null 2>&1 || echo "claude-vm: claude auth logout in the VM failed; its sign-in file is replaced below"
+  asp cat "$w/fake-creds.json" | vm_put .claude/.credentials.json || fail "the VM did not take the fake sign-in"
+  if asp test -s "$w/account.json"; then
+    asp cat "$w/account.json" | vm "sudo -u claude -H /usr/bin/python3 -I -c 'import json, os, sys
 p = \"/home/claude/.claude.json\"; a = json.load(sys.stdin)
 try: j = json.load(open(p))
 except FileNotFoundError: j = {}
 j[\"oauthAccount\"] = a; t = p + \".new\"
-fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600); os.write(fd, json.dumps(j, indent=2).encode()); os.close(fd); os.replace(t, p)'" <"$w/account.json" ||
+fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600); os.write(fd, json.dumps(j, indent=2).encode()); os.close(fd); os.replace(t, p)'" ||
       fail "the VM did not take the account entry"
   fi
-  rm -rf "$w"
   systemctl start claude-signin-proxy.service && systemctl is-active --quiet claude-signin-proxy.service || fail "claude-signin-proxy.service does not run (journalctl -u claude-signin-proxy)"
   echo "claude-vm: signed in; the real sign-in stays in the box's proxy, the VM holds fakes"
 }
+# Also with SIGNIN_PROXY=off while the box still holds a sign-in (switched off: the install stopped the proxy).
 proxy_signout() {
+  local x=0 o
   [ "$me" = root ] || fail "with SIGNIN_PROXY=on: sudo claude-vm signout"
   [ -f "$SPY" ] || fail "the sign-in proxy is not installed"
   sp_stop
-  x=0
-  [ ! -s "$SPD/state/state.json" ] || spy revoke --state-dir "$SPD/state" || x=$?
-  [ "$x" = 0 ] || fail "the sign-in was not ended upstream: the proxy stays stopped; sign out of all devices at claude.ai, then run this again"
+  if asp test -s "$SPD/state/state.json"; then
+    o="$(spy revoke --state-dir "$SPD/state" 2>&1)" || x=$?
+    printf '%s\n' "$o" | clean
+    # Review R3: a grant Anthropic already ended answers 400 invalid_grant: revoke --force marks it spent without
+    # asking again. Once only: a second failure stops here, never a loop. W107 C4: only invalid_grant forces;
+    # any other refusal is an ALARM and the state is kept.
+    if [ "$x" != 0 ] && grep -qE '^revoke login: upstream 400 invalid_grant(,|$)' <<<"$o"; then
+      echo "claude-vm: Anthropic answered that the box's sign-in had already ended: it is marked spent"
+      x=0
+      spy revoke --state-dir "$SPD/state" --force || x=$?
+    fi
+    [ "$x" = 0 ] || fail "ALARM: the sign-in was not ended upstream (above): its state is kept and the proxy stays stopped; tell Claude, then run this again"
+  fi
   asp rm -f "$SPD/state/state.json"
-  vm "sudo -u claude rm -f /home/claude/.claude/.credentials.json" || fail "the VM did not remove its fake sign-in (the real one is ended)"
+  if [ "$SIGNIN_PROXY" = on ]; then
+    vm "$AS rm -f /home/claude/.claude/.credentials.json" </dev/null || fail "the VM did not remove its fake sign-in (the real one is ended)"
+  else
+    vm "$AS claude auth logout" </dev/null || fail "claude auth logout in the VM failed (the box's sign-in is ended)"
+  fi
   echo "claude-vm: signed out; the box's sign-in is ended upstream and the proxy stopped"
 }
 # leak-scan (W107): the VM's claude files, its processes' environ and cmdline, /etc/claude-code and /tmp, sent as one
 # plain tar stream to the proxy's scan on the box, read in memory as the proxy's user: a real value (whole or a
 # 16-character piece) or an sk-ant- text that is neither a fake nor Anthropic-issued fails it. Git objects and
 # node_modules are left out (packed or third-party); Claude Code's own program counts only for real values.
+# Review R7: tar's exit 1 (a file changed as it was read) passes, 2 fails. Review X6: what the VM's side writes on
+# stderr is kept apart (the scan's own lines stay whole) and shown short, made safe.
 proxy_scan() {
   [ "$me" = root ] || fail "sudo claude-vm leak-scan"
-  [ "$SIGNIN_PROXY" = on ] && [ -s "$SPD/state/state.json" ] || fail "leak-scan needs SIGNIN_PROXY=on and a sign-in (sudo claude-vm signin)"
-  local o x=0
-  o="$(set -o pipefail; { { vm "sudo /bin/sh -c 'd=\$(mktemp -d) && for p in /proc/[0-9]*; do [ \"\$(stat -c %U \$p 2>/dev/null)\" = claude ] && cat \$p/environ \$p/cmdline >\$d/proc-\${p#/proc/} 2>/dev/null; done; tar -C / --ignore-failed-read --exclude=node_modules --exclude=\"*/.git/objects\" -cf - home/claude etc/claude-code tmp -C \$d . 2>/dev/null; r=\$?; rm -rf \$d; exit \$r'" || echo "scan: FAIL the VM's tar stream did not finish" >&2; } |
-    { spy scan --state-dir "$SPD/state" --uid 0 --tar - --sk-ant-skip home/claude/.local/share/claude 2>&1; }; } 2>&1)" || x=$?
+  [ "$SIGNIN_PROXY" = on ] && asp test -s "$SPD/state/state.json" || fail "leak-scan needs SIGNIN_PROXY=on and a sign-in (sudo claude-vm signin)"
+  local o x=0 e
+  e="$(mktemp)" || fail "cannot make a temporary file"
+  SPE2="$e"
+  trap 'rm -f -- "$SPE2"' EXIT
+  o="$(set -o pipefail; { { vm "sudo /bin/sh -c 'd=\$(mktemp -d) && for p in /proc/[0-9]*; do [ \"\$(stat -c %U \$p 2>/dev/null)\" = claude ] && cat \$p/environ \$p/cmdline >\$d/proc-\${p#/proc/} 2>/dev/null; done; tar -C / --ignore-failed-read --warning=no-file-changed --exclude=node_modules --exclude=\"*/.git/objects\" -cf - home/claude etc/claude-code tmp -C \$d . 2>/dev/null; r=\$?; rm -rf \$d; [ \$r != 1 ] || r=0; exit \$r'" </dev/null 2>"$e" || echo "scan: FAIL the VM's tar stream did not finish" >&2; } |
+    { spy_scan --state-dir "$SPD/state" --uid 0 --tar - --sk-ant-skip home/claude/.local/share/claude/ 2>&1; }; } 2>&1)" || x=$?
   ! grep -q "^scan: FAIL the VM's tar" <<<"$o" || x=1
   printf '%s\n' "$o" | tail -20
+  [ ! -s "$e" ] || { echo "the VM's side said (first 5 lines):"; head -5 "$e" | head -c 1000 | clean; echo; }
   [ "$x" = 0 ] || fail "leak-scan: a real value or an unknown sk-ant- text in the VM, or nothing scanned (above): tell Claude; do not enable"
   echo "claude-vm: leak-scan OK: no real value in the VM"
 }
-
 cmd="$1"
 shift
 case "$cmd" in
@@ -210,7 +364,7 @@ case "$cmd" in
       if systemctl is-active --quiet claude-signin-proxy.service; then echo "sign-in proxy: running"; else echo "sign-in proxy: not running (sudo claude-vm signin, or journalctl -u claude-signin-proxy)"; ok=1; fi
       if [ "$me" = root ]; then
         a="$(spy status --state-dir "$SPD/state" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || ok=1
-        printf '%s\n' "$a" | head -8
+        printf '%s\n' "$a" | head -12
       else echo "sign-in: details need root (sudo claude-vm status)"; fi
       unit=claude-rc
     elif [ "$SIGNIN_MODE" = login ]; then
@@ -455,7 +609,9 @@ case "$cmd" in
     echo "claude-vm: OK: $P pushed at $c" ;;
   signin) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signin; else vmt "$AST claude auth login"; fi ;;
   leak-scan) args $# 0 0; mode login; proxy_scan ;;
-  signout) args $# 0 0; mode login; if [ "$SIGNIN_PROXY" = on ]; then proxy_signout; else vm "$AS claude auth logout"; fi ;;
+  # W107 review R4: switched off while the box still holds a sign-in, signout ends that one too (root sees it).
+  signout) args $# 0 0; mode login
+    if [ "$SIGNIN_PROXY" = on ] || { [ "$me" = root ] && [ -s "$SPD/state/state.json" ]; }; then proxy_signout; else vm "$AS claude auth logout"; fi ;;
   rc-first)
     # The one-time "Enable Remote Control? (y/n)" needs a terminal: answer y, wait for the URL, Ctrl-C. --spawn
     # worktree as claude-rc@ runs it (else it asks for the spawn mode too, 2026-12-08).

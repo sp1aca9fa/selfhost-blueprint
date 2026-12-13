@@ -28,6 +28,8 @@ const FAKES = {
   sleep: `echo $(($(cat "$FAKE/clock") + \${1%%[!0-9]*})) >"$FAKE/clock"
 [ ! -f "$FAKE/up-after-sleep" ] || { rm -f "$FAKE/up-after-sleep"; echo active >"$FAKE/sd/claude-vm-guard.service.state"; }`,
   pgrep: '[ -f "$FAKE/rsync" ]',
+  // W107 S3: runuser logs its call and runs the command (the test runs as one user)
+  runuser: 'echo "runuser $*" >>"$FAKE/runuser"; [ "$1" != -u ] || shift 2; [ "$1" != -- ] || shift; exec "$@"',
   logger: 'shift 2; [ "$1" != -- ] || shift; echo "$*" >>"$FAKE/journal"',
   curl: `echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7
 for a; do case "$a" in @*) cat "\${a#@}" >>"$FAKE/sent" ;; esac; done`,
@@ -2071,4 +2073,41 @@ test('W107: with SIGNIN_PROXY=on the hourly run alerts a sign-in refused upstrea
   w(r('var/log/claude-signin/proxy.jsonl'), JSON.stringify({ t: Date.now() / 1000 - 60, events: ['REAL VALUE FROM CLIENT'] }) + '\n'); // proxy.py reads the real clock
   hourly();
   assert.match(sent(), /the sign-in proxy logged: alarms in the log: REAL VALUE FROM CLIENT/);
+  // W107 S3: status runs as the proxy's own user, never as root
+  const ru = read(join(FAKE, 'runuser')).split('\n').filter(Boolean);
+  assert.ok(ru.length >= 2 && ru.every((l) => /^runuser -u claude-signin -- \/usr\/bin\/python3 -I -B \S+\/proxy\.py status /.test(l)), ru.join('\n'));
+});
+
+// W107 review fixes: STUB proxy.py (it prints status.txt from its folder): the new alarm names reach the
+// alert by name; a CA within 30 days alerts on its own, in plain words, not as an alarm.
+test('W107 review: the new proxy alarms alert as signin-alarm by name; a CA ending within 30 days alerts as signin-ca once a day; a CA further out does not', () => {
+  conf('SIGNIN_PROXY', 'on');
+  if (!read(r('etc/selfhost-box/claude-vm.conf')).includes('SIGNIN_PROXY=on')) w(r('etc/selfhost-box/claude-vm.conf'), read(r('etc/selfhost-box/claude-vm.conf')) + 'SIGNIN_PROXY=on\n');
+  const lib = r('usr/local/lib/selfhost-box/claude-vm/signin-proxy');
+  const out = join(lib, 'status.txt');
+  w(join(lib, 'proxy.py'), `import sys\nt = open(${JSON.stringify(out)}).read()\nprint(t, end='')\nsys.exit(1 if 'problem:' in t else 0)\n`);
+  w(r('var/lib/claude-signin/state/state.json'), '{}');
+  const hourly = () => { tick(3600); return check(); };
+  const st = (ca, ...problems) => w(out, `sign-in: held, refreshed 2 times\ninflight: no\nca-days-left: ${ca}\nleaf-min-days-left: 80\n${problems.map((p) => `problem: ${p}\n`).join('')}`);
+  st(400);
+  hourly();
+  assert.doesNotMatch(sent(), /sign-in proxy (logged|'s certificate)/, 'healthy: quiet');
+  st(400, 'alarms in the log: refresh-lost, outcome-unknown, upgrade-refused');
+  hourly();
+  assert.match(sent(), /the sign-in proxy logged: alarms in the log: refresh-lost, outcome-unknown, upgrade-refused/);
+  st(12, 'the proxy CA ends 2027-01-01 00:00 UTC: a new CA (sudo claude-vm-install)');
+  hourly();
+  assert.match(sent(), /the sign-in proxy's certificate authority ends in 12 days; after that Claude in the VM cannot reach Anthropic: sudo claude-vm-install/);
+  assert.doesNotMatch(sent(), /logged: the proxy CA/, 'the CA is not an alarm');
+  assert.doesNotMatch(sent(), /status failed/);
+  const n = sent().length;
+  hourly();
+  assert.equal(sent().length, n, 'once a day');
+  // the CA and an alarm together, a day on: both
+  st(12, 'the proxy CA ends 2027-01-01 00:00 UTC: a new CA', 'alarms in the log: credential-key-unknown');
+  tick(86400);
+  const m = sent().length;
+  hourly();
+  assert.match(sent().slice(m), /certificate authority ends in 12 days/);
+  assert.match(sent().slice(m), /the sign-in proxy logged: alarms in the log: credential-key-unknown/);
 });

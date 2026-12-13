@@ -53,6 +53,8 @@ SANDBOX_ALLOW_GITHUB=no
 
 # W107 (G52 part 5): the sign-in proxy on the box (the real Claude sign-in stays on the box; the VM holds fakes).
 # off until its box run passes; on installs claude-signin-proxy.service, listening on the bridge at this port.
+# on needs SIGNIN_MODE=login; the box wall then lets the VM (and only the VM) reach this port. Switching on: install,
+# then sudo claude-vm signin; switching off: install stops the proxy, sudo claude-vm signout ends its sign-in.
 SIGNIN_PROXY=off
 SIGNIN_PROXY_PORT=3129
 

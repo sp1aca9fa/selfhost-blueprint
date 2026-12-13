@@ -424,14 +424,28 @@ fi
 
 # W107 (G52 part 5): with the box's sign-in proxy on, its sign-in refused upstream, an alarm in its log, or the
 # proxy down while a sign-in is held, alerts once a day each (the proxy's own status, never a value).
+# Review fixes: every alarm proxy.py's status counts (refresh-lost, outcome-unknown, refresh-refused, real-in-stream,
+# real-in-reply, client-tls, oauth-path-refused, credential-key-unknown, upgrade-refused, conn-cap, client-refused and
+# the older ones) comes as a problem line and alerts as signin-alarm, named; status also fails when its CA ends within
+# 30 days (ca-days-left), which alerts on its own as signin-ca, in plain words. W107 S3: status runs as the proxy's
+# own user (claude-signin), never as root: it parses files that user can write.
 if [ "${SIGNIN_PROXY:-off}" = on ] && [ "$HOURLY" = 1 ]; then
   SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py" SPS="$R/var/lib/claude-signin/state"
   if [ -s "$SPS/state.json" ]; then
     systemctl is-active claude-signin-proxy.service >/dev/null 2>&1 ||
       alert_once signin-proxy-down "claude-signin-proxy.service is not running while a sign-in is held: Claude in the VM cannot reach Anthropic (journalctl -u claude-signin-proxy; sudo systemctl start claude-signin-proxy)"
-    o="$(timeout 60 /usr/bin/python3 -I -B "$SPY" status --state-dir "$SPS" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || {
-      p="$(grep '^problem: ' <<<"$o" | sed 's/^problem: //' | head -3 | tr '\n' ';')"
+    sx=0
+    o="$(timeout 60 runuser -u claude-signin -- /usr/bin/python3 -I -B "$SPY" status --state-dir "$SPS" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || sx=$?
+    cad="$(sed -n 's/^ca-days-left: \(-\{0,1\}[0-9]\{1,6\}\)$/\1/p' <<<"$o" | head -1)"
+    if [ "$sx" != 0 ] && [ -n "$cad" ] && [ "$cad" -le 30 ]; then
+      alert_once signin-ca "the sign-in proxy's certificate authority ends in $cad days; after that Claude in the VM cannot reach Anthropic: sudo claude-vm-install makes a new one and gives it to the VM"
+    fi
+    [ "$sx" = 0 ] || {
+      # the CA's own problem line is the signin-ca alert above, not an alarm
+      p="$(grep '^problem: ' <<<"$o" | sed 's/^problem: //' | { if [ -n "$cad" ] && [ "$cad" -le 30 ]; then grep -viE '(^|[^a-z])CA([^a-z]|$)' || true; else cat; fi; } | head -3 | tr '\n' ';')"
+      [ -n "$p" ] || [ -z "$cad" ] || [ "$cad" -gt 30 ] || p=ca
       case "$p" in
+        ca) ;;
         *REJECTED*) alert_once signin-rejected "the box's Claude sign-in was refused by Anthropic: sudo claude-vm signin (${p:0:200})" ;;
         "") alert_once signin-status "the sign-in proxy's status failed: $(tail -1 <<<"$o" | head -c 200)" ;;
         *) alert_once signin-alarm "the sign-in proxy logged: ${p:0:250} (sudo claude-vm status; tell Claude)" ;;

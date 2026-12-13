@@ -1,7 +1,8 @@
 // W107 (G52 part 5): `claude-vm signin` and `signout` with SIGNIN_PROXY=on, run on fakes: the real sign-in goes
 // into the proxy's state (the real proxy.py init), the VM gets only fakes over ssh's stdin, the proxy is stopped
-// for the change and started after. Not covered here: a sign-in again over a held one and a signout that holds
-// one (both call proxy.py revoke, which talks to Anthropic; the revoke itself is R36 in the proxy's tests).
+// for the change and started after. proxy.py here is a stub in the test root (W107 review fixes): it logs its
+// arguments and answers `revoke` itself (the real one talks to Anthropic; its revoke is R36 in the proxy's tests);
+// every other command goes to the real proxy.py.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -20,7 +21,12 @@ const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
 const w = (p, s = '', mode = 0o644) => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s, { mode }); };
 const exe = (p, body) => w(p, `#!/bin/bash\n${body}\n`, 0o755);
 const log = () => read(f('log')).split('\n').filter(Boolean);
-const SPD = 'var/lib/claude-signin';
+const SPD = 'var/lib/claude-signin', SPLG = 'var/lib/claude-signin-login';
+const REAL_A2 = 'sk-ant-oat01-' + 'S'.repeat(40), REAL_R2 = 'sk-ant-ort01-' + 'P'.repeat(40);
+const CC_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const pylog = () => read(f('pylog')).split('\n').filter(Boolean);
+// the login the box's Claude Code leaves (FAKE/creds.json replaces it)
+const creds = (o) => w(f('creds.json'), JSON.stringify(o));
 
 beforeEach(() => {
   T = fs.mkdtempSync(join(tmpdir(), 'claude-vm-signin-'));
@@ -32,23 +38,50 @@ beforeEach(() => {
   w(r('home/owner/.keep'));
   fs.mkdirSync(r(`${SPD}/state`), { recursive: true, mode: 0o700 });
   fs.chmodSync(r(SPD), 0o700);
-  w(r('usr/local/lib/selfhost-box/claude-vm/signin-proxy/.keep'));
-  fs.symlinkSync(join(VM, 'signin-proxy', 'proxy.py'), r('usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py'));
+  // STUB proxy.py: logs each call (and, for revoke, the access value the state it was given holds), answers
+  // revoke from FAKE/revoke-out, revoke-code and force-code; init, scan and status run the real proxy.py
+  w(r('usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py'), `import json, os, sys
+F, REAL = ${JSON.stringify(FAKE)}, ${JSON.stringify(join(VM, 'signin-proxy', 'proxy.py'))}
+rd = lambda n, d='': open(os.path.join(F, n)).read() if os.path.exists(os.path.join(F, n)) else d
+a = sys.argv[1:]
+with open(os.path.join(F, 'pylog'), 'a') as f: f.write(' '.join(a) + '\\n')
+if a[:1] == ['revoke']:
+    sd = a[a.index('--state-dir') + 1]
+    j = json.load(open(os.path.join(sd, 'state.json')))
+    with open(os.path.join(F, 'pylog'), 'a') as f: f.write('revoke-held ' + (j['real']['access'] or j['real']['refresh']) + '\\n' + 'revoke-pin ' + (j.get('pin') or {}).get('client_id', '') + '\\n')
+    if '--force' in a: print('revoke login: forced, marked spent (nothing sent)'); sys.exit(int(rd('force-code', '0')))
+    vm = os.path.basename(sd) == 'vm'    # W107 S2: the VM's own sign-in, answered from FAKE/vm-revoke-out
+    print(rd('vm-revoke-out' if vm else 'revoke-out', 'revoke login: upstream 200').strip()); sys.exit(int(rd('vm-revoke-code' if vm else 'revoke-code', '0')))
+if a[:1] == ['init'] and os.path.exists(os.path.join(F, 'init-clobber')):    # W107 C1: an init that broke the state, then failed
+    sd = a[a.index('--state-dir') + 1]
+    open(os.path.join(sd, 'state.json'), 'w').write('{"broken": true}'); sys.exit(1)
+os.execv(sys.executable, [sys.executable, '-I', '-B', REAL, *a])
+`);
   // the box's Claude Code: `auth login` leaves a real sign-in and the account file, as the real one does
-  exe(r(`${SPD}/login/.local/bin/claude`), `[ "$*" = "auth login" ] || exit 2; [ ! -f "${FAKE}/login-fail" ] || exit 1
+  // (W107 C2: \`update\` is logged, and fails with FAKE/update-fail)
+  exe(r(`${SPLG}/.local/bin/claude`), `[ "$*" != update ] || { echo "claude update" >>"${FAKE}/log"; [ ! -f "${FAKE}/update-fail" ]; exit; }
+[ "$*" = "auth login" ] || exit 2; [ ! -f "${FAKE}/login-fail" ] || exit 1
 mkdir -p "$HOME/.claude"
-printf '{"claudeAiOauth": {"accessToken": "${REAL_A}", "refreshToken": "${REAL_R}", "expiresAt": 1765000000000, "scopes": ["user:inference"]}}' >"$HOME/.claude/.credentials.json"
+if [ -f "${FAKE}/creds.json" ]; then cat "${FAKE}/creds.json"; else
+printf '{"claudeAiOauth": {"accessToken": "${REAL_A}", "refreshToken": "${REAL_R}", "expiresAt": 1765000000000, "scopes": ["user:inference", "org:create_api_key", "user:profile"]}}'; fi >"$HOME/.claude/.credentials.json"
 printf '{"oauthAccount": {"emailAddress": "someone@example.org", "organizationUuid": "o-1"}, "other": 1}' >"$HOME/.claude.json"`);
-  fs.chmodSync(r(`${SPD}/login`), 0o700);
+  fs.chmodSync(r(SPLG), 0o700);
   const fakes = {
     id: `case "$*" in -un) echo root ;; "-u claude-signin") echo ${UID} ;; *) echo 0 ;; esac`,
     getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
-    runuser: 'shift 2; [ "$1" = -- ] && shift; exec "$@"',
+    // runuser: --help lists --pty unless FAKE/no-pty; each --pty run is logged
+    runuser: `[ "$1" != --help ] || { [ -f "$FAKE/no-pty" ] || echo " --pty  a new pseudo-terminal"; exit 0; }
+[ "$1" != --pty ] || { echo "runuser --pty" >>"$FAKE/log"; shift; }; shift 2; [ "$1" = -- ] && shift; exec "$@"`,
+    setsid: 'echo "setsid $1" >>"$FAKE/log"; [ "$1" = -w ] && shift; exec "$@"',
+    chown: 'echo "chown $*" >>"$FAKE/log"',
+    // tar in the VM (the ssh fake runs the VM's command here): the test's VM files, exit FAKE/tar-exit
+    tar: '/usr/bin/tar -C "$FAKE/../vmfs" -cf - . 2>/dev/null; exit "$(cat "$FAKE/tar-exit" 2>/dev/null || echo 0)"',
     install: 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; exec /usr/bin/install "${a[@]}"',
     systemctl: `echo "systemctl $*" >>"$FAKE/log"; [ "$1" != is-active ] || [ ! -f "$FAKE/proxy-down" ]`,
-    // ssh: logs its command; what it reads on stdin is kept per call
+    // ssh: logs its command; what it reads on stdin is kept per call; the VM's own sign-in file is FAKE/vm-creds
     ssh: `n=$(ls "$FAKE" | grep -c '^ssh-in-' || true); c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"
-[ "$c" = true ] && exit 0; cat >"$FAKE/ssh-in-$n"; [ ! -f "$FAKE/ssh-fail" ]`,
+[ "$c" = true ] && exit 0
+case "$c" in *"|| cat /home/claude/.claude/.credentials.json'") [ ! -f "$FAKE/vm-creds" ] || cat "$FAKE/vm-creds"; exit 0 ;; esac; cat >"$FAKE/ssh-in-$n"; [ ! -f "$FAKE/ssh-fail" ]`,
   };
   for (const [n, b] of Object.entries(fakes)) exe(join(BIN, n), b);
 });
@@ -56,10 +89,12 @@ afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
 
 function cli(args) {
   const p = spawnSync('bash', [join(VM, 'claude-vm.sh'), ...args], { encoding: 'utf8', timeout: 60000,
-    env: { PATH: `${BIN}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, LANG: 'C.UTF-8', TERM: 'dumb' } });
+    env: { PATH: `${BIN}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, LANG: 'C.UTF-8', TERM: 'dumb', TMPDIR: T } });
   return { code: p.status, out: p.stdout + p.stderr };
 }
-const sshIn = () => fs.readdirSync(FAKE).filter((n) => n.startsWith('ssh-in-')).sort().map((n) => read(f(n)));
+// what the VM was given on stdin, in order (the calls with nothing on stdin left out)
+const sshIn = () => fs.readdirSync(FAKE).filter((n) => n.startsWith('ssh-in-')).sort((x, y) => x.slice(7) - y.slice(7)).map((n) => read(f(n))).filter(Boolean);
+const workLeft = () => (fs.existsSync(r('run/claude-signin')) ? fs.readdirSync(r('run/claude-signin')) : []);
 
 test('W107 signin: the real sign-in only in the proxy\'s state; the VM gets fakes and the account entry; the proxy stopped first, started after', () => {
   const a = cli(['signin']);
@@ -68,17 +103,32 @@ test('W107 signin: the real sign-in only in the proxy\'s state; the VM gets fake
   const st = JSON.parse(read(r(`${SPD}/state/state.json`)));
   assert.equal(st.real.access, REAL_A);
   assert.equal(st.real.refresh, REAL_R);
-  assert.equal(fs.existsSync(r(`${SPD}/login/.claude/.credentials.json`)), false, 'the login copy is shredded');
-  assert.equal(fs.existsSync(r(`${SPD}/work`)), false, 'the work folder is gone');
+  assert.equal(fs.existsSync(r(`${SPLG}/.claude/.credentials.json`)), false, 'the login copy is shredded');
+  assert.deepEqual(workLeft(), [], 'the work folder is gone');
+  // X2: the pin from the box login: the constant client id (none in the file), its full scopes list (as the kit)
+  assert.deepEqual(st.pin, { client_id: CC_CLIENT_ID, scope: 'user:inference org:create_api_key user:profile' });
+  assert.ok(pylog().some((l) => l.startsWith('init ') && l.includes(`--client-id ${CC_CLIENT_ID} --scope user:inference org:create_api_key user:profile --fresh`)), pylog().join('\n'));
+  // R4, C8: the first sign-in through the proxy: signing out of all devices only as extra advice, unverified
+  assert.match(a.out, /the first sign-in through the box's proxy: the VM's own sign-in, if it had one, was ended above; as extra advice .*sign out of all devices at claude\.ai .*BEFORE you open the URL below \(not verified to end Claude Code sign-ins/);
+  // R5/X5: the work folder made by root under its own parent, handed over with chown -h; the login on a pty
+  assert.ok(log().some((l) => new RegExp(`^chown -h claude-signin:claude-signin ${r('run/claude-signin')}/signin\\.\\w{6}$`).test(l)), log().join('\n'));
+  assert.ok(log().includes('runuser --pty'));
   const [creds, account] = sshIn();
   assert.ok(!creds.includes(REAL_A) && !creds.includes(REAL_R), 'no real value reached the VM');
   assert.equal(JSON.parse(creds).claudeAiOauth.accessToken, st.cur.access);
   assert.deepEqual(JSON.parse(account), { emailAddress: 'someone@example.org', organizationUuid: 'o-1' }, 'only oauthAccount');
   const L = log();
   const at = (re) => L.findIndex((l) => re.test(l));
-  assert.ok(at(/^systemctl stop claude-signin-proxy\.service$/) >= 0 && at(/^systemctl stop/) < at(/credentials\.json/), L.join('\n'));
+  const put = /_ \/home\/claude\/\.claude\/\.credentials\.json$/;
+  assert.ok(at(/^systemctl stop claude-signin-proxy\.service$/) >= 0 && at(/^systemctl stop/) < at(put), L.join('\n'));
   assert.ok(at(/^systemctl start claude-signin-proxy\.service$/) > at(/\.claude\.json/), L.join('\n'));
-  assert.match(L[at(/credentials\.json/)], /^ssh sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude \/bin\/sh -c 'umask 077 .*mv -f .* _ \/home\/claude\/\.claude\/\.credentials\.json$/);
+  // R4: the VM's own Claude signs out before it gets the fakes
+  assert.ok(at(/^ssh sudo -u claude -H .* claude auth logout$/) >= 0 && at(/claude auth logout/) < at(put), L.join('\n'));
+  // S2: the VM's own file is read first (none here: nothing revoked); C2: the box's Claude Code updated before the login
+  assert.ok(at(/\|\| cat \/home\/claude\/\.claude\/\.credentials\.json'$/) >= 0 && at(/\|\| cat /) < at(/^systemctl stop/), L.join('\n'));
+  assert.ok(at(/^claude update$/) >= 0 && at(/^claude update$/) < at(/^runuser --pty$/), L.join('\n'));
+  assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
+  assert.match(L[at(put)], /^ssh sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude \/bin\/sh -c 'umask 077 .*mv -f .* _ \/home\/claude\/\.claude\/\.credentials\.json$/);
 });
 
 test('W107 signin: a sign-in that does not finish changes nothing in the VM and leaves no state', () => {
@@ -98,7 +148,7 @@ test('W107 signin and signout need root with the proxy on; signout with no sign-
   exe(join(BIN, 'id'), `case "$*" in -un) echo root ;; "-u claude-signin") echo ${UID} ;; *) echo 0 ;; esac`);
   const o = cli(['signout']);
   assert.equal(o.code, 0, o.out);
-  assert.ok(log().includes('ssh sudo -u claude rm -f /home/claude/.claude/.credentials.json'), log().join('\n'));
+  assert.ok(log().some((l) => /^ssh sudo -u claude -H .* rm -f \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)), log().join('\n'));
   assert.ok(!log().some((l) => /^systemctl start/.test(l)));
 });
 
@@ -153,11 +203,11 @@ test('W107 claude-vm status with the proxy on: the proxy\'s state and status as 
 test('W107 claude-vm leak-scan: the VM\'s tar stream scanned on the box; a real value, an unknown sk-ant- text, a broken stream or nothing fail it; names made safe', () => {
   assert.equal(cli(['signin']).code, 0);
   const vmfs = join(T, 'vmfs');
-  const tarVm = () => exe(join(BIN, 'ssh'), `c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"; [ ! -f "$FAKE/ssh-fail" ] || exit 255
-case "$c" in *"tar -C /"*) tar -C "${vmfs}" -cf - . ;; esac`);
-  tarVm();
+  // the VM's own command runs here, with the fake tar
+  exe(join(BIN, 'ssh'), `c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"; [ ! -f "$FAKE/ssh-fail" ] || exit 255
+case "$c" in *"tar -C /"*) eval "\${c#sudo }" ;; esac`);
   w(join(vmfs, 'home/claude/.claude/projects/x.jsonl'), '{"msg": "hello"}\n');
-  w(join(vmfs, 'home/claude/.claude/.credentials.json'), read(f('ssh-in-0')));
+  w(join(vmfs, 'home/claude/.claude/.credentials.json'), sshIn()[0]);
   let a = cli(['leak-scan']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^scan: OK files=2 /m);
@@ -178,4 +228,273 @@ case "$c" in *"tar -C /"*) tar -C "${vmfs}" -cf - . ;; esac`);
   a = cli(['leak-scan']);
   assert.equal(a.code, 1);
   assert.match(a.out, /tar stream did not finish|scan: FAIL/);
+});
+
+// W107 review fixes (R3, R4, R5/X5, R7, X2, X6) below; proxy.py's revoke is the stub above.
+const loginOld = () => { const a = cli(['signin']); assert.equal(a.code, 0, a.out); fs.rmSync(f('pylog')); fs.rmSync(f('log')); };
+const again = () => creds({ claudeAiOauth: { accessToken: REAL_A2, refreshToken: REAL_R2, expiresAt: 1766000000000, scopes: ['user:inference'], clientId: 'abcdef12-0000' } });
+
+test('W107 X2: a login with no scopes list, an empty one or a malformed one is refused: shredded, no state, nothing in the VM', () => {
+  for (const sc of [undefined, [], 'user:inference', ['bad scope']]) {
+    creds({ claudeAiOauth: { accessToken: REAL_A, refreshToken: REAL_R, expiresAt: 1765000000000, ...(sc === undefined ? {} : { scopes: sc }) } });
+    const a = cli(['signin']);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /the new sign-in cannot be pinned/);
+    assert.equal(fs.existsSync(r(`${SPLG}/.claude/.credentials.json`)), false, 'shredded');
+    assert.equal(fs.existsSync(r(`${SPD}/state/state.json`)), false);
+    assert.deepEqual(sshIn(), []);
+    assert.ok(!pylog().some((l) => l.startsWith('init')));
+    assert.ok(!log().some((l) => /^systemctl start/.test(l)));
+    assert.deepEqual(workLeft(), []);
+  }
+});
+
+test('W107 R3: a sign-in again logs in first, then revokes the OLD grant from the saved copy; the old values are spent; a failed revoke is an ALARM line, a dead grant is said plainly', () => {
+  loginOld();
+  again();
+  let a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  const P = pylog();
+  const init = P.findIndex((l) => l.startsWith('init ')), rev = P.findIndex((l) => l.startsWith('revoke '));
+  assert.ok(init >= 0 && rev > init, P.join('\n'));
+  assert.ok(P[init].includes('--client-id abcdef12-0000 --scope user:inference --fresh'), 'X2: the client id from the login file');
+  assert.match(P[rev], new RegExp(`^revoke --state-dir ${r('run/claude-signin')}/signin\\.\\w{6}/old$`));
+  assert.equal(P[rev + 1], `revoke-held ${REAL_A}`, 'the old grant, never the new one');
+  const st = JSON.parse(read(r(`${SPD}/state/state.json`)));
+  assert.equal(st.real.access, REAL_A2);
+  assert.ok(st.spent.includes(REAL_A) && st.spent.includes(REAL_R), 'init --fresh: the old values spent');
+  assert.match(a.out, /the old sign-in is ended upstream/);
+  assert.doesNotMatch(a.out, /first sign-in through the box's proxy/);
+  assert.deepEqual(workLeft(), [], 'the saved copy is gone with the work folder');
+  // a failed revoke: an ALARM line, the new sign-in stands, the proxy runs
+  w(f('revoke-out'), 'revoke login: upstream 503, kept'); w(f('revoke-code'), '1');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^claude-vm: ALARM: the old sign-in was not ended upstream/m);
+  assert.ok(log().some((l) => /^systemctl start claude-signin-proxy/.test(l)));
+  // a grant Anthropic already ended (400 invalid_grant)
+  w(f('revoke-out'), 'revoke login: upstream 400 invalid_grant, kept');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the old sign-in had already ended upstream/);
+  assert.doesNotMatch(a.out, /ALARM/);
+  // C4: any other 400 (no code, another code) is an ALARM, never "already ended"
+  for (const out of ['revoke login: upstream 400, kept', 'revoke login: upstream 400 invalid_client, kept', 'revoke login: upstream 401 invalid_grant, kept']) {
+    w(f('revoke-out'), out);
+    a = cli(['signin']);
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /^claude-vm: ALARM: the old sign-in was not ended upstream/m, out);
+    assert.doesNotMatch(a.out, /already ended/);
+  }
+  // C1: a state that held no grant (exit 0, "none held") is never said to be ended upstream
+  w(f('revoke-out'), 'revoke login: none held\nrevoke setup-token: none held'); w(f('revoke-code'), '0');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the old state held no sign-in to end/);
+  assert.doesNotMatch(a.out, /is ended upstream|ALARM/);
+  assert.ok(!pylog().some((l) => l.includes('--force')), 'signin never forces');
+});
+
+test('W107 C1: a sign-in again whose init fails puts the saved state back (even one init broke), revokes nothing, leaves no work folder; the next one revokes the old grant', () => {
+  loginOld();
+  const before = read(r(`${SPD}/state/state.json`)), given = sshIn().length;
+  // a login file with no expiry: the real init refuses before any write
+  creds({ claudeAiOauth: { accessToken: REAL_A2, refreshToken: REAL_R2, scopes: ['user:inference'] } });
+  let a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /no expiry field/);
+  assert.match(a.out, /proxy\.py init failed; the old sign-in is kept as it was/);
+  assert.equal(read(r(`${SPD}/state/state.json`)), before);
+  // an init that broke state.json before failing: the saved copy goes back
+  again(); w(f('init-clobber'));
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(read(r(`${SPD}/state/state.json`)), before, 'restored from the saved copy');
+  assert.ok(!fs.readdirSync(r(`${SPD}/state`)).some((n) => n.endsWith('.restore')));
+  assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
+  assert.equal(sshIn().length, given, 'nothing more given to the VM');
+  assert.ok(!log().some((l) => /^systemctl start/.test(l)));
+  assert.deepEqual(workLeft(), []);
+  assert.equal(fs.existsSync(r(`${SPLG}/.claude/.credentials.json`)), false, 'the login copy is shredded');
+  fs.rmSync(f('init-clobber'));
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  const P = pylog();
+  assert.equal(P[P.findIndex((l) => l.startsWith('revoke --state-dir')) + 1], `revoke-held ${REAL_A}`, 'the old grant is still ended');
+  assert.match(a.out, /the old sign-in is ended upstream/);
+});
+
+test('W107 C2: a failed claude update for the box\'s sign-in is a warning; the sign-in goes on', () => {
+  w(f('update-fail'));
+  const a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^claude-vm: warning: claude update for the box's sign-in failed; the installed version signs in$/m);
+  assert.match(a.out, /signed in; the real sign-in stays/);
+});
+
+const VM_R = 'sk-ant-ort01-' + 'V'.repeat(40);
+test('W107 S2: a sign-in the VM holds of its own is ended upstream from the box before anything changes; never printed; refused unless 2xx or invalid_grant', () => {
+  w(f('vm-creds'), JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-' + 'W'.repeat(40), refreshToken: VM_R, expiresAt: 1 } }));
+  let a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  let P = pylog();
+  const rv = P.findIndex((l) => l.startsWith('revoke '));
+  assert.match(P[rv], new RegExp(`^revoke --state-dir ${r('run/claude-signin')}/signin\\.\\w{6}/vm$`));
+  assert.equal(P[rv + 1], `revoke-held ${VM_R}`);
+  assert.equal(P[rv + 2], `revoke-pin ${CC_CLIENT_ID}`, 'the pinned client id, never one from the VM');
+  assert.ok(rv < P.findIndex((l) => l.startsWith('init ')), 'before the login');
+  assert.match(a.out, /the VM's own sign-in is ended upstream/);
+  assert.ok(!a.out.includes(VM_R) && !read(f('log')).includes(VM_R), 'never printed or logged');
+  assert.deepEqual(workLeft(), [], 'the temp state and root\'s copy are gone');
+  // the VM now holds the proxy's current fake: nothing to end
+  const st = JSON.parse(read(r(`${SPD}/state/state.json`)));
+  w(f('vm-creds'), JSON.stringify({ claudeAiOauth: { accessToken: st.cur.access, refreshToken: st.cur.refresh } }));
+  fs.rmSync(f('pylog'));
+  w(f('revoke-out'), 'revoke login: upstream 200');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!pylog().some((l) => l.endsWith('/vm')), pylog().join('\n'));
+  // the pin of the state held is the one used; invalid_grant passes
+  w(f('vm-creds'), JSON.stringify({ claudeAiOauth: { refreshToken: VM_R } }));
+  w(f('vm-revoke-out'), 'revoke login: upstream 400 invalid_grant, kept'); w(f('vm-revoke-code'), '1');
+  fs.rmSync(f('pylog'));
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the VM's own sign-in had already ended upstream/);
+  P = pylog();
+  assert.equal(P[P.findIndex((l) => l.endsWith('/vm')) + 2], `revoke-pin ${CC_CLIENT_ID}`);
+  // anything else stops the sign-in before the proxy is stopped: state, VM and proxy untouched
+  for (const [out, code] of [['revoke login: upstream 503, kept', '1'], ['revoke login: upstream 400, kept', '1'], ['revoke login: upstream 400 invalid_client, kept', '1'], ['revoke login: ConnectionRefusedError, kept', '1']]) {
+    w(f('vm-revoke-out'), out); w(f('vm-revoke-code'), code);
+    const before = read(r(`${SPD}/state/state.json`));
+    fs.rmSync(f('log')); fs.rmSync(f('pylog'));
+    a = cli(['signin']);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /ALARM: the VM's own sign-in was not ended upstream \(above\); nothing changed, the sign-in stops here/);
+    assert.equal(read(r(`${SPD}/state/state.json`)), before);
+    assert.ok(!pylog().some((l) => l.startsWith('init')));
+    assert.ok(!log().some((l) => /^systemctl|^runuser --pty|_ \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)), log().join('\n'));
+    assert.deepEqual(workLeft(), []);
+  }
+  // a file that is not JSON or has no refresh token: nothing to end; one over 64 KiB stops
+  for (const t of ['not json', '{"claudeAiOauth": {"accessToken": "x"}}', '[]']) {
+    w(f('vm-creds'), t); fs.rmSync(f('pylog'));
+    a = cli(['signin']);
+    assert.equal(a.code, 0, a.out);
+    assert.ok(!pylog().some((l) => l.endsWith('/vm')));
+  }
+  w(f('vm-creds'), 'x'.repeat(70000));
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the VM's sign-in file is over 64 KiB; nothing changed/);
+  assert.deepEqual(workLeft(), []);
+});
+
+test('W107 R3: a sign-in again whose login fails keeps the old grant: no revoke, state untouched, proxy not started', () => {
+  loginOld();
+  const before = read(r(`${SPD}/state/state.json`));
+  w(f('login-fail'));
+  const a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
+  assert.equal(read(r(`${SPD}/state/state.json`)), before);
+  assert.deepEqual(workLeft(), []);
+});
+
+test('W107 R3: signout on a dead grant (upstream 400 invalid_grant) calls revoke --force once; a failed force or another failure stops with the proxy down', () => {
+  loginOld();
+  w(f('revoke-out'), 'revoke login: upstream 400 invalid_grant, kept'); w(f('revoke-code'), '1');
+  w(f('force-code'), '1');
+  let a = cli(['signout']);
+  assert.equal(a.code, 1, a.out);
+  assert.deepEqual(pylog().filter((l) => l.startsWith('revoke ')).map((l) => l.includes('--force')), [false, true], 'force once, never a loop');
+  assert.ok(fs.existsSync(r(`${SPD}/state/state.json`)), 'kept');
+  assert.ok(!log().some((l) => /^systemctl start|credentials\.json/.test(l)));
+  fs.rmSync(f('pylog'));
+  // C4: a 500, a 400 with no code or another code: an ALARM, the state kept, never forced
+  for (const out of ['revoke login: upstream 500, kept', 'revoke login: upstream 400, kept', 'revoke login: upstream 400 invalid_client, kept']) {
+    w(f('revoke-out'), out);
+    a = cli(['signout']);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /ALARM: the sign-in was not ended upstream \(above\): its state is kept and the proxy stays stopped/);
+    assert.ok(!pylog().some((l) => l.includes('--force')), 'only invalid_grant forces');
+    assert.ok(fs.existsSync(r(`${SPD}/state/state.json`)), 'kept');
+    fs.rmSync(f('pylog'));
+  }
+  w(f('revoke-out'), 'revoke login: upstream 400 invalid_grant, kept'); w(f('force-code'), '0');
+  a = cli(['signout']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /had already ended: it is marked spent/);
+  assert.equal(fs.existsSync(r(`${SPD}/state/state.json`)), false);
+  assert.ok(log().some((l) => /^ssh sudo -u claude -H .* rm -f \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)));
+});
+
+test('W107 R4: with SIGNIN_PROXY switched off, signout as root still ends the sign-in the box holds, then signs the VM out on its own; with none held it is the plain logout', () => {
+  loginOld();
+  const c = r('etc/selfhost-box/claude-vm.conf');
+  w(c, read(c).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  let a = cli(['signout']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(pylog().some((l) => l.startsWith('revoke --state-dir')), pylog().join('\n'));
+  assert.equal(fs.existsSync(r(`${SPD}/state/state.json`)), false);
+  assert.ok(log().some((l) => /^ssh sudo -u claude -H .* claude auth logout$/.test(l)), log().join('\n'));
+  fs.rmSync(f('pylog')); fs.rmSync(f('log'));
+  a = cli(['signout']);
+  assert.ok(!fs.existsSync(f('pylog')), 'no proxy call with none held');
+  assert.ok(log().some((l) => /claude auth logout$/.test(l)), log().join('\n'));
+});
+
+test('W107 R5/X5: a link or a folder not claude-signin\'s is refused before anything; the login runs under setsid without --pty; a leftover login copy is removed first', () => {
+  const alt = join(T, 'elsewhere');
+  fs.mkdirSync(alt);
+  fs.renameSync(r(SPLG), join(T, 'login-saved'));
+  fs.symlinkSync(alt, r(SPLG));
+  let a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-signin-login is missing, a link or not claude-signin's/);
+  assert.ok(!log().some((l) => /^ssh|^systemctl/.test(l)), log().join('\n'));
+  fs.rmSync(r(SPLG)); fs.renameSync(join(T, 'login-saved'), r(SPLG));
+  exe(join(BIN, 'id'), 'case "$*" in -un) echo root ;; "-u claude-signin") echo 4242 ;; *) echo 0 ;; esac');
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /is missing, a link or not claude-signin's/);
+  exe(join(BIN, 'id'), `case "$*" in -un) echo root ;; "-u claude-signin") echo ${UID} ;; *) echo 0 ;; esac`);
+  fs.mkdirSync(r('run'), { recursive: true });
+  fs.symlinkSync(alt, r('run/claude-signin'));
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /run\/claude-signin is a link/);
+  fs.rmSync(r('run/claude-signin'));
+  w(f('no-pty'));
+  w(r(`${SPLG}/.claude/.credentials.json`), '{"left": "by a cut run"}', 0o600);
+  fs.rmSync(f('log'));
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('setsid -w') && !log().includes('runuser --pty'), log().join('\n'));
+  assert.equal(JSON.parse(read(r(`${SPD}/state/state.json`))).real.access, REAL_A, 'this run\'s login, not the leftover');
+});
+
+test('W107 R7, X6: the VM\'s tar: exit 1 (a file changed) passes, a full stream then exit 2 fails; only Claude Code\'s own folder is skipped for sk-ant- texts; the VM\'s stderr is shown short and made safe', () => {
+  assert.equal(cli(['signin']).code, 0);
+  const vmfs = join(T, 'vmfs');
+  exe(join(BIN, 'ssh'), `c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"; printf 'tar: noise \\033[2J here\\n' >&2
+case "$c" in *"tar -C /"*) eval "\${c#sudo }" ;; esac`);
+  w(join(vmfs, 'home/claude/.claude/projects/x.jsonl'), '{"msg": "hello"}\n');
+  w(f('tar-exit'), '1');
+  let a = cli(['leak-scan']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^scan: OK files=1 /m);
+  assert.match(a.out, /^the VM's side said \(first 5 lines\):\ntar: noise \?\[2J here$/m);
+  assert.ok(!a.out.includes('\x1b'));
+  assert.ok(log().some((l) => l.includes('--warning=no-file-changed')));
+  w(f('tar-exit'), '2');
+  a = cli(['leak-scan']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /tar stream did not finish/);
+  w(f('tar-exit'), '0');
+  w(join(vmfs, 'home/claude/.local/share/claudeX/f'), `sk-ant-api03-${'E'.repeat(40)}`);
+  a = cli(['leak-scan']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^HIT tar:\.\/home\/claude\/\.local\/share\/claudeX\/f unknown-sk-ant/m);
+  assert.ok(pylog().some((l) => l.includes('--sk-ant-skip home/claude/.local/share/claude/')));
 });

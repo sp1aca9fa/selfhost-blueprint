@@ -1,7 +1,7 @@
 // G52 part 5 (plan: .agent-runs/2026-12-07-g52-part5/plan.md, section 7 A): the sign-in proxy
 // (claude-vm/signin-proxy/proxy.py) against a stub Anthropic, offline, as the session user, never root.
 // A small client here stands in for Claude Code: CONNECT, TLS with the kit CA, raw HTTP/1.1.
-// R1-R14 and R16-R21 check behaviour; M1-M13 run one of them on a mutated copy of proxy.py and must see it fail.
+// R1-R14 and R16-R48 check behaviour; M1-M14 run one of them on a mutated copy of proxy.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -58,14 +58,15 @@ before(() => {
 });
 after(() => fs.rmSync(T, { recursive: true, force: true }));
 
-// A state dir made by the unmutated `proxy.py init` from a login file shaped like .credentials.json.
-function initState() {
+// A state dir made by the unmutated `proxy.py init` from a login file shaped like .credentials.json; pin: the refresh
+// pin init sets (W107 X2), null for a rehearsal state without one.
+function initState(pin = ['--client-id', 'cid-1', '--scope', 'user:inference']) {
   const d = fs.mkdtempSync(join(T, 'w-'));
   const real = { access: rnd('sk-ant-oat01-'), refresh: rnd('sk-ant-ort01-') };
   const creds = join(d, 'real-creds.json');
   fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: real.access, refreshToken: real.refresh, expiresAt: Date.now() + 3600e3, scopes: ['user:inference'], subscriptionType: 'max' } }));
   const state = join(d, 'state');
-  const p = py(['init', '--state-dir', state, '--login', creds, '--fake-login', join(d, 'fake.json')]);
+  const p = py(['init', '--state-dir', state, '--login', creds, '--fake-login', join(d, 'fake.json'), ...(pin || ['--rehearsal'])]);
   assert.equal(p.status, 0, p.stderr);
   fs.rmSync(creds);
   const f = JSON.parse(fs.readFileSync(join(d, 'fake.json'), 'utf8')).claudeAiOauth;
@@ -75,8 +76,8 @@ function initState() {
 }
 
 // A world: state, a stub that knows the real pair, and proxy.py (file: the unmutated one or a mutated copy).
-async function world(file = PROXY, extra = []) {
-  const w = initState();
+async function world(file = PROXY, extra = [], pin = undefined) {
+  const w = initState(pin);
   w.file = file;
   w.stub = await startStub({ caDir: STUBCA, real: w.real });
   if (file === PROXY) LOGS.push(w);
@@ -114,8 +115,8 @@ async function world(file = PROXY, extra = []) {
 }
 
 // Runs fn on a fresh world and always tears it down.
-async function inWorld(file, extra, fn) {
-  const w = await world(file, extra);
+async function inWorld(file, extra, fn, pin = undefined) {
+  const w = await world(file, extra, pin);
   try { await fn(w); } finally { await w.close(); }
 }
 
@@ -226,6 +227,11 @@ async function r4(file = PROXY) {
     const j = JSON.parse(r.body);
     const st = w.stub.st;
     assert.equal(JSON.parse(st.seen.at(-1).body).refresh_token, w.real.refresh, 'the stub got the real refresh token');
+    // W107 X3: the proxy's own request: a fixed line and its own headers, none of the client's
+    assert.equal(st.seen.at(-1).path, '/v1/oauth/token');
+    assert.deepEqual(Object.keys(st.seen.at(-1).headers).sort(), ['accept-encoding', 'content-length', 'content-type', 'host', 'user-agent']);
+    assert.equal(st.seen.at(-1).headers['user-agent'], 'signin-proxy/1');
+    assert.equal(st.seen.at(-1).headers['accept-encoding'], 'identity');
     assert.ok(j.access_token.startsWith('fake-') && j.refresh_token.startsWith('fake-') && j.access_token !== w.fake.access);
     assert.equal(j.expires_in, 30);
     assert.ok(!leaked(r.text, st.issued), 'no real value in the client reply');
@@ -328,7 +334,7 @@ async function r9(file = PROXY) {
 
 async function r11(file = PROXY) {
   await inWorld(file, [], async (w) => {
-    const r = await http(w, API, { path: '/v1/sessions/new', headers: bearer(w.fake.access) });
+    const r = await http(w, API, { path: '/v1/environments/env_1/work/poll', headers: bearer(w.fake.access) });
     assert.equal(r.status, 200);
     const v = JSON.parse(r.body).session.session_token;
     assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('session_token'))));
@@ -351,10 +357,16 @@ async function r21(file = PROXY) {
     const r = await messages(w, w.fake.access, { model: 'm', messages: [], echo_tool_input: { api_token: chosen } });
     assert.equal(r.status, 200);
     assert.equal(JSON.parse(r.body).content[1].input.api_token, chosen, 'the reply did carry the value under a credential key');
+    // an RC key (session_token), its value packed in the request so the echo rule cannot be what keeps it out
+    const packed = rnd('chosen-packed-');
+    const b = await messages(w, w.fake.access, { model: 'm', messages: [], echo_tool_input_b64: Buffer.from(JSON.stringify({ session_token: packed })).toString('base64') });
+    assert.equal(b.status, 200, b.text);
+    assert.equal(JSON.parse(b.body).content[1].input.session_token, packed);
     const n = w.stub.st.seen.length;
     assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(chosen) })).status, 403);
+    assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(packed) })).status, 403);
     assert.equal(w.stub.st.seen.length, n);
-    assert.ok(await until(() => w.events().includes('foreign authorization')));
+    assert.ok(await until(() => w.events().filter((e) => e === 'foreign authorization').length === 2));
   });
 }
 
@@ -387,10 +399,10 @@ test('R7 invalid_grant: state unchanged, REAL REFRESH REJECTED logged, the error
 test('R8 leak scan: a hidden file, an environ and a 16-character piece found, by name only; clean, other-uid and empty trees', () => r8());
 test('R9 the logs and the proxy output of every run so far hold no real value', () => r9());
 
-test('R10 WebSocket: the stub sees the real token in the upgrade, frames echo unchanged', async () => {
+test('R10 WebSocket (W107 X7/R8): on an RC path the stub sees the real token in the upgrade, frames echo unchanged; any other upgrade or a 101 to a plain request is refused', async () => {
   await inWorld(PROXY, [], async (w) => {
     const c = await connect(w, API);
-    c.sock.write(`GET /v1/session/ws HTTP/1.1\r\nHost: ${API}\r\nAuthorization: Bearer ${w.fake.access}\r\nUpgrade: websocket\r\n`
+    c.sock.write(`GET /v2/session_ingress/mcp/ws/abc HTTP/1.1\r\nHost: ${API}\r\nAuthorization: Bearer ${w.fake.access}\r\nUpgrade: websocket\r\n`
       + 'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
     assert.match(await untilHead(c.sock), /^HTTP\/1\.1 101 /);
     c.sock.write('frame-one');
@@ -399,6 +411,17 @@ test('R10 WebSocket: the stub sees the real token in the upgrade, frames echo un
     assert.equal(w.stub.st.wsAuth, `Bearer ${w.real.access}`);
     assert.ok(await until(() => w.events().includes('websocket: frames relayed unchanged')));
     c.sock.destroy();
+    const n = w.stub.st.seen.length;
+    for (const path of ['/v1/session/ws', '/v2/session_ingress/mcp/ws/abc/x', '/v2/session_ingress/mcp/ws/%61bc']) {
+      const d = await connect(w, API);
+      d.sock.write(`GET ${path} HTTP/1.1\r\nHost: ${API}\r\nAuthorization: Bearer ${w.fake.access}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+      assert.equal(parseResp(await readAll(d.sock)).status, 403, path);
+      assert.ok(await until(() => w.events().includes(`upgrade-refused ${path}`)), path);
+    }
+    assert.equal(w.stub.st.seen.length, n, 'no refused upgrade reached the stub');
+    const s = await http(w, API, { path: '/v1/surprise-101', headers: bearer(w.fake.access) });
+    assert.equal(s.status, 502);
+    assert.ok(await until(() => w.events().includes('upgrade-refused reply 101')));
   });
 });
 
@@ -406,7 +429,7 @@ test('R11 upstream-issued: a session credential from a reply passes unchanged, a
 
 test('R31 A96 run 1: a session credential packed as base64 JSON under "secret" passes unchanged; one never issued is still 403', async () => {
   await inWorld(PROXY, [], async (w) => {
-    const r = await http(w, API, { path: '/v1/sessions/new-packed', headers: bearer(w.fake.access) });
+    const r = await http(w, API, { path: '/v1/environments/env_2/work/poll', headers: bearer(w.fake.access) });
     assert.equal(r.status, 200);
     const v = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString()).session_ingress_token;
     assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
@@ -432,7 +455,7 @@ test('R32 A96 run 1: --sk-ant-skip drops only the sk-ant-shape check there; a re
 
 test('R33 A96 run 2: the leak scan treats an Anthropic-issued sk-ant value (Remote Control\'s session token) as known; any other is a HIT with its kind', async () => {
   await inWorld(PROXY, [], async (w) => {
-    const r = await http(w, API, { path: '/v1/sessions/new-packed', headers: bearer(w.fake.access) });
+    const r = await http(w, API, { path: '/v1/environments/env_2/work/poll', headers: bearer(w.fake.access) });
     const v = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString()).session_ingress_token;
     assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
     const root = join(w.d, 'envroot'); fs.mkdirSync(root);
@@ -648,13 +671,27 @@ test('R27 the piece scan skips the known prefix: a reply holding the prefix plus
   });
 });
 
-test('R28 log cap: past it one log-cap line, then nothing; the kit verdict counts log-cap as bad (r2 fix 7)', async () => {
+test('R28 log roll (W107 R2): past the cap the log rolls to .1-.3, whole lines; status still counts an alarm rolled out; the kit verdict counts log-cap as bad', async () => {
   await inWorld(PROXY, ['--log-cap', '2000'], async (w) => {
+    for (let i = 0; i < 40; i += 1) assert.equal((await messages(w, w.fake.access)).status, 200);
+    assert.ok(await until(() => fs.existsSync(`${w.log}.3`)));
+    assert.equal(fs.existsSync(`${w.log}.4`), false, 'three rolled files kept');
+    for (const f of [w.log, `${w.log}.1`, `${w.log}.2`, `${w.log}.3`]) {
+      const txt = fs.readFileSync(f, 'utf8');
+      assert.ok(txt.length <= 2000, `${f}: ${txt.length}`);
+      for (const l of txt.split('\n').filter(Boolean)) JSON.parse(l);
+    }
+    assert.ok(!w.events().includes('log-cap'), 'a roll is no cap');
+  });
+  await inWorld(PROXY, ['--log-cap', '2000'], async (w) => { // an alarm rolled into .2 is still counted
+    for (let i = 0; i < 4; i += 1) assert.equal((await messages(w, w.fake.access)).status, 200);
+    assert.equal((await http(w, API, { path: '/v1/other-cred', headers: bearer(w.fake.access) })).status, 502);
     for (let i = 0; i < 12; i += 1) assert.equal((await messages(w, w.fake.access)).status, 200);
-    await until(() => w.events().includes('log-cap'));
-    const log = fs.readFileSync(w.log, 'utf8');
-    assert.ok(log.length < 2600, `capped: ${log.length}`);
-    assert.equal(log.trim().split('\n').at(-1), '{"events": ["log-cap"]}');
+    assert.ok(await until(() => fs.existsSync(`${w.log}.1`)));
+    assert.ok(!w.events().some((e) => e.startsWith('credential-key-unknown')), 'rolled out of the current log');
+    const s = py(['status', '--state-dir', w.state, '--log', w.log]);
+    assert.equal(s.status, 1, s.stdout);
+    assert.match(s.stdout, /^alarms \(24 h\): credential-key-unknown 1$/m);
   });
   assert.match(fs.readFileSync(join(dirname(PROXY), 'kit.sh'), 'utf8'), /'fake-unknown', 'log-cap',/);
 });
@@ -695,11 +732,12 @@ const MUTATIONS = [
   ['M6 body swap allowed on every host: R5 fails (the stub gets the real value)', r5, "host == PLATFORM and method == 'POST'", "method == 'POST'"],
   ['M7 issued values not recorded: R11 fails (403)', r11, 'names.append(k); s.record(v)', 'names.append(k)'],
   ['M8 fakes left out of state.json: R17 fails (fake-unknown after the restart)', r17, 'json.dump(st, f)', "json.dump({**st, 'cur': None, 'prev': None}, f)"],
-  ['M9 inference replies recorded: R21 fails', r21, 'keys = [] if infer else S.record_json(body)', 'keys = S.record_json(body)'],
-  ['M10 the pin is not compared: R35 fails (a steered refresh forwarded)', r35, 'if pin and pin != want:', 'if False:'],
+  ['M9 every swapped reply read as an RC reply (inference too): R21 fails', r21, "mode = 'rc' if rc else 'top' if swap else None", "mode = 'rc' if swap else None"],
+  ['M10 the pin is not compared: R35 fails (a steered refresh forwarded)', r35, 'if steered: return', 'if False: return'],
   ['M11 the stream scrub replaces nothing: R37 fails', r37, 'if r in b: s.replaced += 1; b = b.replace(r, f)', 'pass'],
   ['M12 the tunnel list is not read: R38 fails', r38, 'return A.tunnel_allow is None or any(', 'return True or any('],
   ['M13 LAN addresses pass: R38 fails', r38, 'all(ipaddress.ip_address(a[0].split(\'%\')[0]).is_global for a in addrs)', 'True'],
+  ['M14 a swapped Authorization reaches any platform path: R46 fails', r46, "if rec.get('swapped') and path not in BODY_PATHS:", 'if False:'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -730,15 +768,15 @@ test('R34 W107 connectors: a fake to mcp-proxy.anthropic.com reaches the stub as
 async function r35(file = PROXY) {
   await inWorld(file, ['--replay-s', '0'], async (w) => {
     const send = (body) => http(w, PLAT, { method: 'POST', path: '/v1/oauth/token', headers: json, body });
-    const ok = await send({ grant_type: 'refresh_token', refresh_token: w.fake.refresh, client_id: 'cid-1', scope: 'user:inference' });
+    assert.deepEqual(w.st().pin, { client_id: 'cid-1', scope: 'user:inference' }, 'the pin comes from init');
+    // the client names neither: the pin's values are sent all the same
+    const ok = await send({ grant_type: 'refresh_token', refresh_token: w.fake.refresh });
     assert.equal(ok.status, 200, ok.text);
     assert.deepEqual(JSON.parse(lastSeen(w).body), { grant_type: 'refresh_token', refresh_token: w.real.refresh, client_id: 'cid-1', scope: 'user:inference' });
-    assert.deepEqual(w.st().pin, { client_id: 'cid-1', scope: 'user:inference' });
-    assert.ok(await until(() => w.events().includes('refresh pin learnt: client_id scope')));
+    assert.ok(!w.events().some((e) => /pin learnt/.test(e)), 'never learnt from a client');
     const fr = JSON.parse(ok.body).refresh_token;
     for (const [body, ev] of [
       [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-2', scope: 'user:inference' }, 'refused refresh steered: client_id'],
-      [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-1', scope: 'org:admin' }, 'refused refresh steered: scope'],
       [{ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-1', scope: 'user:inference', redirect_uri: 'x' }, 'refused refresh shape'],
       [{ grant_type: 'authorization_code', refresh_token: fr, client_id: 'cid-1', scope: 'user:inference' }, 'refused refresh shape'],
       [{ grant_type: 'refresh_token', refresh_token: JSON.parse(ok.body).access_token, client_id: 'cid-1', scope: 'user:inference' }, 'refused refresh fake'],
@@ -751,9 +789,28 @@ async function r35(file = PROXY) {
     const form = await http(w, PLAT, { method: 'POST', path: '/v1/oauth/token', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `grant_type=refresh_token&refresh_token=${fr}` });
     assert.equal(form.status, 400);
     assert.equal(w.stub.st.refreshes, 1);
+    // W107 C2: a wider scope is no refusal (Claude Code may ask for a scope the pin lacks): the pin's scope goes
+    // upstream all the same, logged scope-narrowed, never an alarm
+    const held = w.st().real.refresh;
+    const wide = await send({ grant_type: 'refresh_token', refresh_token: fr, client_id: 'cid-1', scope: 'org:admin user:inference' });
+    assert.equal(wide.status, 200, wide.text);
+    assert.deepEqual(JSON.parse(lastSeen(w).body), { grant_type: 'refresh_token', refresh_token: held, client_id: 'cid-1', scope: 'user:inference' });
+    assert.equal(w.stub.st.refreshes, 2);
+    assert.ok(await until(() => w.events().includes('scope-narrowed')));
+    assert.match(status(w).stdout, /^alarms \(24 h\): refresh-refused \d+$/m, 'scope-narrowed is no alarm');
   });
+  if (file !== PROXY) return;
+  await inWorld(file, [], async (w) => { // no pin (a rehearsal state): a refresh is refused, nothing forwarded
+    assert.equal(w.st().pin, undefined);
+    const r = await refresh(w, w.fake.refresh);
+    assert.equal(r.status, 400);
+    assert.equal(w.stub.st.refreshes, 0);
+    assert.ok(await until(() => w.events().includes('refused refresh: no pin (proxy.py init --client-id --scope)')));
+    const s = py(['status', '--state-dir', w.state, '--log', w.log]);
+    assert.match(s.stdout, /^alarms \(24 h\): refresh-refused 1$/m);
+  }, null);
 }
-test('R35 W107 A11: the proxy writes the refresh body; client_id and scope are pinned at the first refresh; a steered or reshaped one is 400, unforwarded', () => r35());
+test('R35 W107 A11, X2: the proxy writes the refresh body; client_id and scope come from init only; a steered or reshaped one, or one with no pin, is 400, unforwarded', () => r35());
 
 test('R36 W107 A11: the client\'s revoke is answered locally; proxy.py revoke is refused while serve runs, then ends the grant upstream and forgets it', async () => {
   await inWorld(PROXY, [], async (w) => {
@@ -831,4 +888,295 @@ test('R38 W107 box: --tunnel-allow tunnels only the listed names (exact or .SUFF
   assert.match(bad.stderr, /--listen takes an IP address/);
   const bad2 = py(['serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log, '--rehearsal', '--expect-uid', String(UID), '--tunnel-allow', '.']);
   assert.match(bad2.stderr, /--tunnel-allow name is not a host name/);
+});
+
+// ---- W107 review fixes, chunk A (.agent-runs/w107/fix-spec.md) ----
+
+const status = (w, ...more) => py(['status', '--state-dir', w.state, '--log', w.log, ...more]);
+
+test('R39 W107 R1: the CA lasts 5 years and a leaf 90 days; a leaf under 30 days is re-made; a CA within 30 days fails status; a bad client handshake is the client-tls alarm', async () => {
+  const w = initState();
+  assert.equal(py(['leaf', KIT, API]).status, 0);
+  const s = status(w, '--ca-dir', KIT);
+  assert.equal(s.status, 0, s.stdout);
+  assert.match(s.stdout, /^ca-days-left: 182[45]$/m);
+  assert.match(s.stdout, /^leaf-min-days-left: (89|90)$/m);
+  assert.match(s.stdout, /^inflight: no$/m);
+  assert.match(status(w).stdout, /^ca-days-left: unknown$/m, 'no CA beside the state: unknown, not a failure');
+  // a short-lived CA and leaf, made by a copy with shorter lives
+  const src = fs.readFileSync(PROXY, 'utf8');
+  const anchor = 'CA_DAYS, LEAF_DAYS, LEAF_RENEW = 1825, 90, 30 * 86400';
+  assert.equal(src.split(anchor).length, 2);
+  const short = join(w.d, 'proxy-short.py');
+  fs.writeFileSync(short, src.replace(anchor, 'CA_DAYS, LEAF_DAYS, LEAF_RENEW = 20, 10, 0'));
+  const ca = join(w.d, 'short-ca');
+  for (const a of [['ca', ca], ['leaf', ca, API]]) assert.equal(py(a, short).status, 0);
+  const leaf = join(ca, 'leaves', `${API}.pem`);
+  const before = fs.readFileSync(leaf, 'utf8');
+  const bad = status(w, '--ca-dir', ca);
+  assert.equal(bad.status, 1, bad.stdout);
+  assert.match(bad.stdout, /^ca-days-left: 19$/m);
+  assert.match(bad.stdout, /^leaf-min-days-left: 9$/m);
+  assert.match(bad.stdout, /^problem: the proxy CA ends .*: a new CA \(sudo claude-vm-install\)$/m);
+  assert.equal(py(['leaf', ca, API]).status, 0);
+  const after = fs.readFileSync(leaf, 'utf8');
+  assert.notEqual(after, before, 'a leaf with 9 days left is re-made');
+  assert.match(status(w, '--ca-dir', ca).stdout, /^leaf-min-days-left: (89|90)$/m);
+  assert.equal(py(['leaf', ca, API]).status, 0);
+  assert.equal(fs.readFileSync(leaf, 'utf8'), after, 'a leaf with 90 days left is kept');
+  await inWorld(PROXY, [], async (v) => {
+    const c = net.connect(v.port, '127.0.0.1');
+    c.on('error', () => {});
+    c.write(`CONNECT ${API}:443 HTTP/1.1\r\nHost: ${API}:443\r\n\r\n`);
+    assert.match(await untilHead(c), /^HTTP\/1\.1 200 /);
+    c.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n'); // plain text where a TLS hello belongs
+    await readAll(c, 5000);
+    assert.ok(await until(() => v.events().some((e) => e.startsWith('client-tls '))), v.events().join('|'));
+    const st = status(v);
+    assert.equal(st.status, 1);
+    assert.match(st.stdout, /^alarms \(24 h\): client-tls 1$/m);
+  });
+});
+
+test('R40 W107 R3: expires kept in seconds; an unknown outcome shows inflight: yes; init --fresh clears inflight and pin and moves the old reals to spent; init needs the pin', async () => {
+  let w;
+  await inWorld(PROXY, ['--replay-s', '0'], async (x) => {
+    w = x;
+    const e = w.st().real.expires;
+    assert.ok(Math.abs(e - (Date.now() / 1000 + 3600)) < 60, `seconds: ${e}`);
+    w.stub.st.mode = 'gateway';
+    assert.equal((await refresh(w, w.fake.refresh)).status, 504);
+    assert.ok(await until(() => w.st().inflight));
+  });
+  const s = status(w);
+  assert.equal(s.status, 1);
+  assert.match(s.stdout, /^inflight: yes$/m);
+  assert.match(s.stdout, /^alarms \(24 h\): outcome-unknown 1$/m);
+  assert.match(s.stdout, /^access expires: .* \(in (59|60) min\)$/m, 'seconds read as seconds');
+  // a state written before the fix holds ms: status reads it the same
+  const old = w.st(); old.real.expires *= 1000; fs.writeFileSync(join(w.state, 'state.json'), JSON.stringify(old), { mode: 0o600 });
+  assert.match(status(w).stdout, /^access expires: .* \(in (59|60) min\)$/m);
+  const real2 = { access: rnd('sk-ant-oat01-'), refresh: rnd('sk-ant-ort01-') };
+  const creds = join(w.d, 'creds2.json');
+  const write = () => fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: real2.access, refreshToken: real2.refresh, expiresAt: Date.now() + 7200e3 } }));
+  const init = (...more) => py(['init', '--state-dir', w.state, '--login', creds, '--fake-login', join(w.d, 'fake2.json'), ...more]);
+  write();
+  for (const more of [[], ['--client-id', 'cid-1'], ['--scope', 'user:inference'], ['--client-id', ' ', '--scope', 'user:inference']]) {
+    const p = init(...more);
+    assert.equal(p.status, 2, more.join(' '));
+    assert.match(p.stderr, /--client-id and --scope/);
+  }
+  const p = init('--fresh', '--client-id', 'cid-9', '--scope', 'user:inference  user:profile');
+  assert.equal(p.status, 0, p.stderr);
+  const st = w.st();
+  assert.equal(st.inflight, undefined);
+  assert.equal(st.seq, 0);
+  assert.deepEqual(st.pin, { client_id: 'cid-9', scope: 'user:inference user:profile' });
+  assert.equal(st.real.access, real2.access);
+  for (const v of [w.real.access, w.real.refresh]) assert.ok(st.spent.includes(v), 'the old sign-in is spent');
+  const q = init('--fresh', '--rehearsal');
+  assert.equal(q.status, 0, q.stderr);
+  assert.equal(w.st().pin, undefined, '--fresh drops the old pin');
+  assert.ok(w.st().spent.includes(real2.refresh));
+  // W107 C1: an init that fails (a login file missing a field, a real value that would reach a fake file) leaves
+  // state.json and the fake file as they were: one save, last
+  const before = fs.readFileSync(join(w.state, 'state.json'), 'utf8'), fakeBefore = fs.readFileSync(join(w.d, 'fake2.json'), 'utf8');
+  fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: rnd('sk-ant-oat01-'), refreshToken: rnd('sk-ant-ort01-') } }));
+  const m = init('--fresh', '--client-id', 'cid-1', '--scope', 'user:inference');
+  assert.equal(m.status, 1);
+  assert.match(m.stderr, /init: no expiry field in the login file/);
+  fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: real2.access + 'x', refreshToken: rnd('sk-ant-ort01-'), expiresAt: 1, note: core(real2.refresh).slice(3, 19) } }));
+  const leak = init('--fresh', '--client-id', 'cid-1', '--scope', 'user:inference');
+  assert.equal(leak.status, 1);
+  assert.match(leak.stderr, /init: a real value would reach .*fake2\.json; nothing written/);
+  assert.equal(fs.readFileSync(join(w.state, 'state.json'), 'utf8'), before, 'state.json untouched');
+  assert.equal(fs.readFileSync(join(w.d, 'fake2.json'), 'utf8'), fakeBefore, 'the fake file untouched');
+  assert.ok(!fs.existsSync(join(w.state, 'state.json.tmp')));
+});
+
+test('R41 W107 X1: /api/oauth paths outside the allowlist and token calls off the refresh path are refused unforwarded; a reply key outside the RC keys is 502 and never recorded; an echo is never recorded', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const n0 = w.stub.st.seen.length;
+    for (const [method, path] of [['POST', '/api/oauth/claude_cli/create_api_key'], ['GET', '/api/oauth/%70rofile'], ['POST', '/api//oauth/claude_cli/create_api_key'],
+      ['POST', '/v1/../api/oauth/claude_cli/create_api_key'], ['POST', '/api/oauth/profile'], ['POST', '/v1/oauth/token'], ['GET', '/API/OAUTH/account/settings']]) {
+      const r = await http(w, API, { method, path, headers: { ...bearer(w.fake.access), ...json }, body: method === 'POST' ? {} : undefined });
+      assert.equal(r.status, 403, `${method} ${path}`);
+    }
+    assert.equal((await http(w, PLAT, { path: '/v1/oauth/token', headers: bearer(w.fake.access) })).status, 403, 'a GET to the token path');
+    assert.equal(w.stub.st.seen.length, n0, 'nothing refused reached the stub');
+    assert.ok(await until(() => w.events().filter((e) => e.startsWith('oauth-path-refused ')).length === 8), w.events().join('|'));
+    for (const path of ['/api/oauth/profile', '/api/oauth/claude_cli/roles']) {
+      const r = await http(w, API, { path, headers: bearer(w.fake.access) });
+      assert.equal(r.status, 200, path);
+      assert.equal(lastSeen(w).headers.authorization, `Bearer ${w.real.access}`);
+    }
+    const o = await http(w, API, { path: '/v1/other-cred', headers: bearer(w.fake.access) });
+    assert.equal(o.status, 502);
+    assert.ok(!o.text.includes('sk-ant-api03-'), 'the value never reaches the client');
+    assert.ok(await until(() => w.events().some((e) => e.startsWith('credential-key-unknown '))));
+    const key = w.stub.st.issued.at(-1);
+    assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(key) })).status, 403, 'never recorded: still foreign');
+    const b = await http(w, API, { path: '/v1/environments/bridge', headers: bearer(w.fake.access) });
+    assert.equal(b.status, 200);
+    assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('environment_secret'))));
+    const env = JSON.parse(b.body).environment_secret;
+    await http(w, API, { path: '/v1/sessions/poll', headers: bearer(env) });
+    assert.ok(await until(() => w.lines().some((l) => l.path === '/v1/sessions/poll' && String(l.creds?.authorization).startsWith('upstream-issued:'))));
+    const mine = rnd('sess-');
+    const e = await http(w, API, { path: '/v1/echo-cred', headers: { ...bearer(w.fake.access), 'x-echo': mine } });
+    assert.equal(JSON.parse(e.body).session_token, mine);
+    assert.ok(await until(() => w.lines().some((l) => l.path === '/v1/echo-cred')));
+    assert.ok(!w.lines().find((l) => l.path === '/v1/echo-cred').keys, 'an echo is not issued');
+    assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(mine) })).status, 403);
+  });
+});
+
+test('R42 W107 X3: a refresh refused upstream (403) is passed on, the old pair kept, the mark cleared, refresh-refused logged; the next refresh is forwarded', async () => {
+  await inWorld(PROXY, ['--replay-s', '0'], async (w) => {
+    w.stub.st.mode = 'forbidden';
+    const before = w.st().real;
+    const r = await refresh(w, w.fake.refresh);
+    assert.equal(r.status, 403);
+    assert.ok(await until(() => w.events().includes('refresh-refused upstream 403')));
+    assert.ok(!w.events().includes('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally'));
+    assert.equal(w.st().inflight, undefined);
+    assert.deepEqual(w.st().real, before);
+    w.stub.st.mode = 'ok';
+    assert.equal((await refresh(w, w.fake.refresh)).status, 200);
+    assert.equal(w.stub.st.refreshes, 2, 'forwarded again');
+    assert.match(status(w).stdout, /^alarms \(24 h\): refresh-refused 1$/m);
+  });
+});
+
+test('R43 W107 X4: only --client addresses (none: loopback) may connect, refusals logged once a minute; past 64 open connections one is closed at once; a bad --client exits 2', async () => {
+  await inWorld(PROXY, ['--client', '10.9.9.9'], async (w) => {
+    for (let i = 0; i < 2; i += 1) assert.ok(Number.isNaN((await connect(w, API)).status), 'closed at once');
+    assert.ok(await until(() => w.events().includes('client-refused 127.0.0.1')));
+    await sleep(200);
+    assert.equal(w.events().filter((e) => e === 'client-refused 127.0.0.1').length, 1, 'once a minute');
+  });
+  await inWorld(PROXY, [], async (w) => {
+    const open = [];
+    try {
+      for (let i = 0; i < 64; i += 1) {
+        const s = net.connect(w.port, '127.0.0.1'); s.on('error', () => {});
+        await new Promise((r) => s.once('connect', r)); open.push(s);
+      }
+      const extra = net.connect(w.port, '127.0.0.1'); extra.on('error', () => {});
+      const t0 = Date.now();
+      const got = await readAll(extra, 5000);
+      assert.equal(got.length, 0);
+      assert.ok(Date.now() - t0 < 3000, `closed at once, not left open (${Date.now() - t0} ms)`);
+      assert.ok(await until(() => w.events().includes('conn-cap 64: closed at once')));
+    } finally { for (const s of open) s.destroy(); }
+    let ok = false;
+    for (const end = Date.now() + 5000; !ok && Date.now() < end; await sleep(100)) ok = (await messages(w, w.fake.access)).status === 200;
+    assert.ok(ok, 'the slots come back once the connections close');
+  });
+  const w = initState();
+  const bad = py(['serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log, '--rehearsal', '--expect-uid', String(UID), '--client', 'box.lan']);
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--client takes an IP address/);
+});
+
+test('R44 W107 R3: revoke --force marks a dead grant spent with nothing sent upstream, in one pass', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    await w.stop();
+    const n = w.stub.st.seen.length;
+    const p = py(['revoke', '--state-dir', w.state, '--rehearsal', '--offline', '--expect-uid', String(UID), '--force',
+      '--upstream-ca', join(STUBCA, 'ca.pem'), '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`]);
+    assert.equal(p.status, 0, p.stdout + p.stderr);
+    assert.equal(p.stdout, 'revoke login: forced, marked spent (nothing sent)\nrevoke setup-token: none held\n');
+    assert.equal(w.stub.st.seen.length, n);
+    const st = w.st();
+    assert.equal(st.real, null);
+    for (const v of [w.real.access, w.real.refresh]) assert.ok(st.spent.includes(v));
+    assert.ok(!leaked(p.stdout + p.stderr, [w.real.access, w.real.refresh]));
+  });
+});
+
+test('R45 W107 R3: status names each new alarm (the events that once passed silently); routine events are not alarms', () => {
+  const w = initState();
+  const t = Date.now() / 1000;
+  const evs = ['REAL REFRESH LOST: sign in again', 'REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally', 'refresh-refused upstream 403',
+    'refused refresh steered: client_id', 'real-in-stream: cut', 'real-in-reply not replaceable', 'real-in-reply-head', 'client-tls SSLError',
+    'oauth-path-refused POST /api/oauth/x', 'credential-key-unknown api_key', 'upgrade-refused /v1/x', 'refresh-replay', 'real-in-reply replaced by fakes', 'ae-narrowed',
+    'conn-cap 64: closed at once', 'client-refused 10.0.0.9', 'scope-narrowed'];
+  fs.writeFileSync(w.log, evs.map((e) => JSON.stringify({ t, events: [e] })).join('\n') + '\n');
+  const s = status(w);
+  assert.equal(s.status, 1);
+  assert.match(s.stdout, /^alarms \(24 h\): refresh-lost 1, outcome-unknown 1, refresh-refused 2, real-in-stream 1, real-in-reply 2, client-tls 1, oauth-path-refused 1, credential-key-unknown 1, upgrade-refused 1, conn-cap 1, client-refused 1$/m);
+});
+
+// W107 fix round 2 (C3, S5): /api/oauth/ on every swapped host; the real access token to platform only on the token
+// paths; a top-level credential key in any swapped reply that is not an RC reply (inference, connectors too) is 502.
+async function r46(file = PROXY) {
+  await inWorld(file, [], async (w) => {
+    const n0 = w.stub.st.seen.length;
+    for (const host of ['claude.ai', MCP, PLAT]) {
+      const r = await http(w, host, { method: 'POST', path: '/api/oauth/claude_cli/create_api_key', headers: { ...bearer(w.fake.access), ...json }, body: {} });
+      assert.equal(r.status, 403, host);
+    }
+    const p = await http(w, PLAT, { method: 'POST', path: '/v1/other', headers: { ...bearer(w.fake.access), ...json }, body: { a: 1 } });
+    assert.equal(p.status, 403, p.text);
+    assert.equal(w.stub.st.seen.length, n0, 'nothing refused reached the stub');
+    assert.ok(await until(() => w.events().includes('oauth-path-refused POST /v1/other (authorization)')), w.events().join('|'));
+    const q = await http(w, PLAT, { method: 'POST', path: '/v1/other', headers: json, body: { a: 1 } });
+    assert.equal(q.status, 404, 'with no Authorization swapped it is forwarded as before');
+    for (const [host, path, method, body] of [[API, '/v1/messages?beta=true', 'POST', { model: 'm', messages: [], reply_api_key: 1 }],
+      [MCP, '/v1/mcp/top-cred', 'POST', { jsonrpc: '2.0' }], [API, '/v1/top-cred', 'GET', undefined]]) {
+      const r = await http(w, host, { method, path, headers: { ...bearer(w.fake.access), ...(body ? json : {}) }, body });
+      assert.equal(r.status, 502, `${host}${path}`);
+    }
+    assert.ok(await until(() => w.events().filter((e) => e.startsWith('credential-key-unknown ')).length === 3), w.events().join('|'));
+    const nested = await http(w, API, { path: '/v1/nested-cred', headers: bearer(w.fake.access) });
+    assert.equal(nested.status, 200, 'nested keys (a transcript, a tool input) pass');
+    const inner = JSON.parse(nested.body).messages[0].content[0].input;
+    assert.ok(await until(() => w.lines().some((l) => l.path === '/v1/nested-cred')));
+    assert.ok(!w.lines().find((l) => l.path === '/v1/nested-cred').keys, 'nothing recorded off an RC path');
+    for (const v of [inner.api_key, inner.session_token]) assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(v) })).status, 403);
+  });
+}
+test('R46 W107 C3/S5: /api/oauth/ refused on every swapped host; a swapped Authorization to platform off the token paths is 403; a top-level credential key in an inference, connector or other non-RC reply is 502, a nested one passes unrecorded', () => r46());
+
+test('R47 W107 S6: a value the VM sent earlier that comes back on an RC path is an echo: never recorded, still foreign', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const mine = rnd('sess-mine-');
+    assert.equal((await http(w, API, { method: 'POST', path: '/v1/store', headers: { ...bearer(w.fake.access), ...json }, body: { value: mine } })).status, 200);
+    const r = await http(w, API, { path: '/v1/environments/env_echo/work/poll', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 200);
+    assert.equal(JSON.parse(r.body).data.session_token, mine);
+    assert.ok(await until(() => w.lines().some((l) => l.path === '/v1/environments/env_echo/work/poll')));
+    assert.ok(!w.lines().find((l) => l.path === '/v1/environments/env_echo/work/poll').keys, 'an echo is not issued');
+    assert.equal((await http(w, API, { path: '/v1/sessions/poll', headers: bearer(mine) })).status, 403);
+    const hashes = join(w.state, 'issued.hashes');
+    assert.ok(!(fs.existsSync(hashes) ? fs.readFileSync(hashes, 'utf8') : '').includes(crypto.createHash('sha256').update(mine).digest('hex')));
+    // the same path with a value the VM never sent: recorded, so the check above is the echo rule, not the path
+    w.stub.st.stored = rnd('sess-issued-');
+    await http(w, API, { path: '/v1/environments/env_echo/work/poll', headers: bearer(w.fake.access) });
+    assert.ok(await until(() => w.lines().some((l) => l.path === '/v1/environments/env_echo/work/poll' && l.keys?.includes('session_token'))));
+  });
+});
+
+test('R48 W107 C4: proxy.py revoke prints the OAuth error code of a refused revoke and keeps the grant; a code that is not plain is left out', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    await w.stop();
+    const run = () => new Promise((res) => {
+      const c = spawn('python3', ['-I', '-B', PROXY, 'revoke', '--state-dir', w.state, '--rehearsal', '--offline', '--expect-uid', String(UID),
+        '--upstream-ca', join(STUBCA, 'ca.pem'), '--upstream-map', `${PLAT}=127.0.0.1:${w.stub.port}`], { env: ENV });
+      let stdout = '';
+      c.stdout.on('data', (d) => { stdout += d; });
+      c.on('exit', (status) => res({ status, stdout }));
+    });
+    for (const [reply, line] of [[[400, { error: 'invalid_grant' }], 'revoke login: upstream 400 invalid_grant, kept'],
+      [[400, { error: 'invalid_client', error_description: 'x' }], 'revoke login: upstream 400 invalid_client, kept'],
+      [[400, { error: `Bad ${w.real.refresh}` }], 'revoke login: upstream 400, kept'], [[503, 'busy'], 'revoke login: upstream 503, kept']]) {
+      w.stub.st.revokeReply = reply;
+      const p = await run();
+      assert.equal(p.status, 1, p.stdout);
+      assert.equal(p.stdout.split('\n')[0], line);
+      assert.equal(w.st().real.refresh, w.real.refresh, 'kept');
+      assert.ok(!leaked(p.stdout, [w.real.access, w.real.refresh]));
+    }
+  });
 });

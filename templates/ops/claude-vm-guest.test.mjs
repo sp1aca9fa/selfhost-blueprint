@@ -24,6 +24,8 @@ process.chdir(TRAP);
 after(() => { process.chdir(CWD0); fs.rmSync(TRAP, { recursive: true, force: true }); });
 const GUEST = join(OPS, 'claude-vm', 'guest');
 const which = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
+// The guest wall as install.sh's render leaves it (W107 chunk C): the proxy's line given, or empty with it off.
+const guestWall = (line) => read(join(GUEST, 'guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.122.1').replace('@SIGNIN_GUEST_WALL@', line);
 const ALLOWED = ('bash env cat sed cut mkdir rm mv readlink dirname grep cp awk cmp install ln chmod mktemp tail head ' +
   'sort wc ssh-keygen basename find ls python3 timeout seq tr touch rmdir flock df date kill true paste sha256sum').split(' ');
 const NODEDIR = 'home/claude/.nvm/versions/node/v24.22.1';
@@ -94,6 +96,8 @@ esac`,
 ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`,
   ps: 'echo "  2048 /usr/bin/tmux"; echo " 524288 /home/claude/.local/bin/claude remote-control --name saku"; echo " 1024 bash"',
   'systemd-tmpfiles': 'echo "systemd-tmpfiles $*" >>"$FAKE/log"',
+  // W107 chunk C: the guest wall's load, logged with the file's proxy line; fails with $FAKE/nft-fail.
+  nft: `echo "nft $* $(grep -c 'tcp dport' "\${@: -1}" 2>/dev/null)" >>"$FAKE/log"; [ ! -f "$FAKE/nft-fail" ]`,
   // fix 1b item 25: the diversion of /usr/bin/git as a state file; nothing on disk is renamed.
   'dpkg-divert': `echo "dpkg-divert $*" >>"$FAKE/log"
 case " $* " in
@@ -250,6 +254,8 @@ function fresh() {
   LIBD = join(T, 'lib', 'claude-vm');
   fs.cpSync(GUEST, LIBD, { recursive: true });
   w(join(LIBD, 'setup.env'), `SIGNIN_MODE=login\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n`);
+  // install.sh renders the guest wall into the bundle (W107 chunk C); the proxy off here.
+  w(join(LIBD, 'guest-wall.nft'), guestWall(''));
   // cloud-init's part: claude's home and code folder. The tools as a first run would leave them.
   fs.mkdirSync(H('code'), { recursive: true });
   exe(r(`${NODEDIR}/bin/node`), 'echo v24.22.1');
@@ -3852,4 +3858,40 @@ test('part 2a re-review N2: guest-setup makes the new protected paths in private
   assert.equal(a.code, 0, a.out);
   for (const p of gone) assert.ok(fs.existsSync(p), p);
   assert.ok(fs.lstatSync(gone[0]).isFile() && fs.lstatSync(gone[2]).isDirectory());
+});
+
+test('W107 chunk C: guest-setup puts the rendered guest wall and loads it only when it changed, before putting it', () => {
+  const nftLog = () => log().filter((l) => l.startsWith('nft '));
+  const wall = r('etc/claude-vm/guest-wall.nft');
+  const on = 'ip daddr 192.168.122.1 tcp dport 3129 accept';
+  fs.rmSync(f('log'), { force: true });
+  w(join(LIBD, 'guest-wall.nft'), guestWall(on));
+  let p = setup();
+  assert.equal(p.code, 0, p.out);
+  assert.match(read(wall), /^    ip daddr 192\.168\.122\.1 tcp dport 3129 accept$/m);
+  assert.deepEqual(nftLog(), [`nft -f ${join(LIBD, 'guest-wall.nft')} 1`]);
+  // unchanged: no load
+  fs.rmSync(f('log'), { force: true });
+  p = setup();
+  assert.equal(p.code, 0, p.out);
+  assert.deepEqual(nftLog(), []);
+  // off: loaded again, the proxy's rule gone
+  w(join(LIBD, 'guest-wall.nft'), guestWall(''));
+  p = setup();
+  assert.equal(p.code, 0, p.out);
+  assert.equal(nftLog().length, 1);
+  assert.doesNotMatch(read(wall), /tcp dport/);
+  // a wall that does not load: setup fails, the loaded one stays in /etc
+  w(join(LIBD, 'guest-wall.nft'), guestWall(on));
+  w(f('nft-fail'));
+  p = setup();
+  fs.rmSync(f('nft-fail'));
+  assert.notEqual(p.code, 0);
+  assert.match(p.out, /FAIL: the VM's own wall did not load/);
+  assert.doesNotMatch(read(wall), /tcp dport/);
+  // an unrendered bundle file is refused
+  fs.copyFileSync(join(GUEST, 'guest-wall.nft'), join(LIBD, 'guest-wall.nft'));
+  p = setup();
+  assert.match(p.out, /FAIL: guest-wall\.nft in the setup bundle is not rendered/);
+  w(join(LIBD, 'guest-wall.nft'), guestWall(''));
 });

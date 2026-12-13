@@ -16,7 +16,16 @@ const OPS = dirname(fileURLToPath(import.meta.url));
 const VM = join(OPS, 'claude-vm');
 const which = (c) => spawnSync('bash', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
 const ALLOWED = ('bash sh env cat sed cut mkdir rm mv flock sha256sum readlink dirname grep cp awk stat cmp install ln ' +
-  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch tee gzip zcat find').split(' ');
+  'chmod mktemp tail head sort diff wc tr paste ssh-keygen rmdir basename date timeout ls tar touch tee gzip zcat find openssl').split(' ');
+// W107 S1: a real CA certificate for the fake `proxy.py ca` to leave (the install checks it is one PEM certificate)
+const CA_PEM = (() => {
+  const d = fs.mkdtempSync(join(tmpdir(), 'claude-vm-install-ca-'));
+  try {
+    const p = spawnSync('python3', ['-I', '-B', join(VM, 'signin-proxy', 'proxy.py'), 'ca', join(d, 'ca')], { encoding: 'utf8' });
+    if (p.status !== 0) throw new Error(p.stderr);
+    return fs.readFileSync(join(d, 'ca', 'ca.pem'), 'utf8');
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+})();
 const IMG = 'noble-server-cloudimg-amd64.img';
 const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
@@ -32,7 +41,9 @@ const FAKES = {
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; }',
   // W107: the sign-in proxy's user and its CA (made as that user)
   useradd: 'echo "useradd $*" >>"$FAKE/log"; touch "$FAKE/signin-user"',
-  runuser: 'echo "runuser $*" >>"$FAKE/log"; d="$BOX_ROOT\${@: -1}"; mkdir -p "$d" && echo ca >"$d/ca.pem"',
+  // (review R5: the folders inside claude-signin's own are made and chmod-ed as that user)
+  // (W107 S1: the CA is read for the VM as that user, with head; `proxy.py ca` leaves $FAKE/ca-cert.pem)
+  runuser: 'echo "runuser $*" >>"$FAKE/log"; d="$BOX_ROOT\${@: -1}"; case "$4" in /bin/mkdir) mkdir -m 700 "$d" ;; /bin/chmod) chmod 700 "$d" ;; /usr/bin/openssl) [ ! -f "$FAKE/ca-old" ] ;; /usr/bin/head) exec head -c "$6" -- "$d" ;; /bin/sh) rm -f -- "$d"/*.pem ;; *) rm -f "$FAKE/ca-old"; mkdir -p "$d" && cp "$FAKE/ca-cert.pem" "$d/ca.pem" ;; esac',
   timedatectl: '[ ! -f "$FAKE/tz-fail" ] || exit 1; cat "$FAKE/tz" 2>/dev/null || echo Europe/Lisbon',
   ip: `case "$*" in
   "-4 -o addr show") cat "$FAKE/ip-addr" ;;
@@ -256,6 +267,7 @@ function fresh() {
   fs.mkdirSync(ALLOW);
   for (const c of ALLOWED) fs.symlinkSync(which(c), join(ALLOW, c));
   w(r('.box-test-root'));
+  w(f('ca-cert.pem'), CA_PEM);
   w(r(`${LIB}/.keep`));
   fs.symlinkSync(join(OPS, 'box', 'box-common.sh'), r(`${LIB}/box-common.sh`));
   w(r('dev/.keep'));
@@ -631,7 +643,7 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   assert.equal(y.ssh_keys.ed25519_private.trimEnd(), priv);
   assert.deepEqual(y.packages, ['git', 'bubblewrap', 'socat', 'ripgrep', 'python3', 'tmux', 'unattended-upgrades', 'nftables', 'auditd']);
   const wf = Object.fromEntries(y.write_files.map((x) => [x.path, x.content]));
-  assert.equal(wf['/etc/claude-vm/guest-wall.nft'].trimEnd(), read(join(VM, 'guest/guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.123.1').trimEnd());
+  assert.equal(wf['/etc/claude-vm/guest-wall.nft'].trimEnd(), read(join(VM, 'guest/guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.123.1').replace('@SIGNIN_GUEST_WALL@', '').trimEnd());
   assert.equal(wf['/etc/systemd/system/claude-guest-wall.service'].trimEnd(), read(join(VM, 'guest/claude-guest-wall.service')).trimEnd());
   assert.equal(wf['/etc/gitconfig'], '[core]\n\thooksPath = /etc/claude-vm/no-hooks\n\tfsmonitor = false\n');
   // W109: bootcmd masks snapd's and fwupd's units at every boot, before they start: one shell string, the same
@@ -1133,15 +1145,26 @@ test('W107: SIGNIN_PROXY=on adds the proxy user, its folders, CA, env and unit, 
   installed();
   const L = changes();
   assert.ok(L.includes('useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin claude-signin'), L.join('\n'));
-  for (const d of ['var/lib/claude-signin', 'var/lib/claude-signin/state', 'var/lib/claude-signin/ca', 'var/log/claude-signin']) {
-    assert.ok(L.includes(`chown claude-signin:claude-signin ${r(d)}`), d);
+  // review R5/X5: chown -h only; the two folders inside claude-signin's own made as that user; the login's home
+  // (var/lib/claude-signin-login) apart from the proxy's state
+  for (const d of ['var/lib/claude-signin', 'var/lib/claude-signin/state', 'var/lib/claude-signin/ca', 'var/log/claude-signin', 'var/lib/claude-signin-login']) {
+    assert.ok(L.includes(`chown -h claude-signin:claude-signin ${r(d)}`), d);
     assert.equal(fs.statSync(r(d)).mode & 0o777, 0o700, d);
   }
+  for (const d of ['state', 'ca']) assert.ok(L.includes(`runuser -u claude-signin -- /bin/mkdir -m 700 /var/lib/claude-signin/${d}`), L.join('\n'));
+  assert.ok(!L.some((l) => /^chown [^-]/.test(l) && l.includes('claude-signin')), 'never a chown that follows a link');
   assert.ok(L.some((l) => l === `runuser -u claude-signin -- /usr/bin/python3 -I -B /${LIB}/claude-vm/signin-proxy/proxy.py ca /var/lib/claude-signin/ca`), L.join('\n'));
   assert.ok(fs.existsSync(r(`${LIB}/claude-vm/signin-proxy/proxy.py`)), 'proxy.py installed');
-  assert.equal(read(r('etc/selfhost-box/claude-signin-proxy.env')), 'LISTEN=192.168.123.1\nPORT=3129\nTUNNEL_ALLOW=' +
+  // review X4: the VM's address is the proxy's only client
+  assert.equal(read(r('etc/selfhost-box/claude-signin-proxy.env')), 'LISTEN=192.168.123.1\nPORT=3129\nCLIENT=192.168.123.10\nTUNNEL_ALLOW=' +
     'anthropic.com claude.ai claude.com github.com githubusercontent.com npmjs.org nodejs.org ubuntu.com'.split(' ').map((d) => `--tunnel-allow ${d} --tunnel-allow .${d}`).join(' ') + '\n');
-  assert.equal(read(r('etc/systemd/system/claude-signin-proxy.service')), read(join(VM, 'claude-signin-proxy.service')));
+  const unit = read(r('etc/systemd/system/claude-signin-proxy.service'));
+  assert.equal(unit, read(join(VM, 'claude-signin-proxy.service')));
+  assert.match(unit, /^ExecStart=.* --client \$\{CLIENT\}( |$)/m);
+  assert.match(unit, /^MemoryMax=512M$/m);
+  assert.match(unit, /^TasksMax=256$/m);
+  assert.match(unit, /^InaccessiblePaths=-\/var\/lib\/claude-signin-login$/m);
+  assert.doesNotMatch(unit.match(/^ReadWritePaths=.*$/m)[0], /claude-signin-login/, 'the login\'s Claude Code is not the unit\'s to write');
   assert.ok(L.includes('systemctl enable claude-signin-proxy.service'));
   assert.ok(!L.some((l) => /^systemctl (restart|start|enable --now) claude-signin-proxy/.test(l)), 'not started: its condition waits for the first sign-in');
   assert.ok(!read(r('etc/selfhost-box/not-apps')).includes('claude-signin-proxy'), 'an app, never in not-apps');
@@ -1152,14 +1175,114 @@ test('W107: SIGNIN_PROXY=on adds the proxy user, its folders, CA, env and unit, 
   fs.writeFileSync(f('log'), '');
   installed();
   // (the fakes keep no owner or enabled state: chown and enable show again; a real box has nothing to change)
-  assert.ok(!changes().some((l) => /^(useradd|runuser|systemctl restart claude-signin)/.test(l)), changes().join('\n'));
+  // (the CA's end date is read as claude-signin, and its public half for the VM: reads, not changes)
+  assert.ok(!changes().some((l) => /^(useradd|runuser(?! -u claude-signin -- (\/usr\/bin\/openssl x509 -checkend 2592000 -noout -in|\/usr\/bin\/head -c 65537 --) \/var\/lib\/claude-signin\/ca\/ca\.pem$)|systemctl restart claude-signin)/.test(l)), changes().join('\n'));
   fs.writeFileSync(f('log'), '');
   const u = install(['--uninstall']);
   assert.equal(u.code, 0, u.out);
   assert.equal(fs.existsSync(r('etc/systemd/system/claude-signin-proxy.service')), false);
   assert.equal(fs.existsSync(r('etc/selfhost-box/claude-signin-proxy.env')), false);
   assert.ok(fs.existsSync(r('var/lib/claude-signin/ca/ca.pem')), 'the folders stay');
-  assert.match(u.out, /kept \/var\/lib\/claude-signin \(the real Claude sign-in/);
+  assert.match(u.out, /kept \/var\/lib\/claude-signin \(the real Claude sign-in.*\/var\/lib\/claude-signin-login/);
+});
+
+test('W107 review R4: the first install with SIGNIN_PROXY=on points to claude-vm signin; switching off stops and disables the unit and keeps the state, naming signout', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  let a = installed();
+  assert.match(a.out, /SIGNIN_PROXY=on: next, sudo claude-vm signin \(it signs the VM's own Claude out first/);
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  fs.appendFileSync(f('enabled'), 'claude-signin-proxy.service\n'); // (the fake's enable keeps only enable --now)
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  assert.doesNotMatch(a.out, /next, sudo claude-vm signin/, 'a sign-in is held');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  const L = log();
+  assert.ok(L.includes('systemctl disable claude-signin-proxy.service') && L.includes('systemctl stop claude-signin-proxy.service'), L.join('\n'));
+  assert.match(a.out, /SIGNIN_PROXY=off: claude-signin-proxy\.service stopped and disabled; the box still holds its sign-in: sudo claude-vm signout/);
+  assert.ok(fs.existsSync(r('var/lib/claude-signin/state/state.json')), 'kept until signout');
+  // (the fake's stop and disable keep no state: as systemd would leave it)
+  for (const k of ['active', 'enabled']) w(f(k), read(f(k)).split('\n').filter((l) => l !== 'claude-signin-proxy.service').join('\n'));
+  fs.writeFileSync(f('log'), '');
+  installed();
+  assert.ok(!log().some((l) => /claude-signin-proxy\.service$/.test(l) && /^systemctl (stop|disable)/.test(l)), 'once stopped and disabled, nothing again');
+});
+
+test('W107 review R1: a kit CA ending within 30 days is made again as claude-signin, its leaves removed, the VM given the new one and a running proxy restarted; a valid one is kept', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  w(r('var/lib/claude-signin/ca/leaves/api.anthropic.com.pem'), 'old leaf');
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  fs.writeFileSync(f('log'), '');
+  let a = installed();
+  assert.ok(!log().some((l) => /proxy\.py ca |^systemctl restart claude-signin/.test(l)), 'a valid CA is kept');
+  assert.ok(fs.existsSync(r('var/lib/claude-signin/ca/leaves/api.anthropic.com.pem')));
+  w(f('ca-old'));
+  w(r('var/lib/claude-signin/ca/ca.pem'), 'old ca');
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  const L = log();
+  assert.match(a.out, /the sign-in proxy's CA ends within 30 days or cannot be read: a new one is made, and the VM gets it in this run's guest setup/);
+  const at = (re) => L.findIndex((l) => re.test(l));
+  assert.ok(at(/^runuser -u claude-signin -- \/bin\/sh -c rm -f -- "\$1"\/\*\.pem _ \/var\/lib\/claude-signin\/ca\/leaves$/) >= 0, L.join('\n'));
+  assert.ok(at(/^runuser -u claude-signin -- \/usr\/bin\/python3 -I -B \S+proxy\.py ca \/var\/lib\/claude-signin\/ca$/) > at(/\/bin\/sh -c rm/));
+  assert.equal(fs.existsSync(r('var/lib/claude-signin/ca/leaves/api.anthropic.com.pem')), false, 'the old leaves are gone');
+  assert.ok(L.includes('systemctl restart claude-signin-proxy.service'), 'the running proxy takes the new CA');
+  assert.equal(read(join(guestTar(), 'signin-ca.pem')), CA_PEM, 'the VM gets the new CA');
+  // W107 C7: no CA at all (removed): the leaves left in the folder go too before a new one is made
+  w(r('var/lib/claude-signin/ca/leaves/api.anthropic.com.pem'), 'leaf of a CA that is gone');
+  fs.rmSync(r('var/lib/claude-signin/ca/ca.pem'));
+  fs.writeFileSync(f('log'), '');
+  installed();
+  const M = log();
+  const at2 = (re) => M.findIndex((l) => re.test(l));
+  assert.ok(at2(/\/bin\/sh -c rm -f/) >= 0 && at2(/proxy\.py ca /) > at2(/\/bin\/sh -c rm -f/), M.join('\n'));
+  assert.equal(fs.existsSync(r('var/lib/claude-signin/ca/leaves/api.anthropic.com.pem')), false, 'the leaves of the old CA are gone');
+});
+
+test('W107 S1: the CA for the VM is read as claude-signin, at most 64 KiB, and must be exactly one PEM certificate; anything else stops the install before the VM gets it', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  assert.ok(log().includes('runuser -u claude-signin -- /usr/bin/head -c 65537 -- /var/lib/claude-signin/ca/ca.pem'), log().join('\n'));
+  const key = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n';
+  for (const bad of [CA_PEM + CA_PEM, CA_PEM + key, key, 'not a certificate\n', `-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n`,
+    CA_PEM + 'x'.repeat(70000)]) {
+    w(r('var/lib/claude-signin/ca/ca.pem'), bad);
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), /\/var\/lib\/claude-signin\/ca\/ca\.pem is not exactly one PEM certificate \(nothing went to the VM\): remove it and run sudo claude-vm-install again/);
+    assert.ok(!a.out.includes('PRIVATE KEY'));
+  }
+});
+
+test('W107 review R5: a link in place of a proxy folder is refused, before and inside claude-signin\'s own', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  const alt = join(T, 'elsewhere');
+  fs.mkdirSync(alt);
+  for (const d of ['var/lib/claude-signin-login', 'var/lib/claude-signin/ca']) {
+    const keep = join(T, 'kept');
+    fs.renameSync(r(d), keep);
+    fs.symlinkSync(alt, r(d));
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), new RegExp(`${r(d).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} is a link: remove it and run this again`));
+    fs.rmSync(r(d)); fs.renameSync(keep, r(d));
+  }
+});
+
+test('W107 review R4: SIGNIN_PROXY=on needs SIGNIN_MODE=login', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on').replace(/^SIGNIN_MODE=login$/m, 'SIGNIN_MODE=token'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /SIGNIN_PROXY=on in .*claude-vm\.conf needs SIGNIN_MODE=login \(it has token\)/);
 });
 
 test('W107: SIGNIN_PROXY=off (the example) installs no proxy user, unit or env', () => {

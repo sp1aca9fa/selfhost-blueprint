@@ -248,7 +248,8 @@ terminal that stays open) reached over ssh. For ssh from the phone: Tailscale an
 phone, a key made in Termius, its public line pasted into `claude-vm add-phone-key` on the box.
 With `SIGNIN_PROXY=on` (built, off until reviewed) the sign-in stays on the box in a proxy and the VM
 holds only fakes: `sudo claude-vm signin` and `signout` then run on the box ([claude-vm.md](claude-vm.md)
-section 11).
+section 11). It needs login mode; the box wall then opens the proxy's port to the VM alone. Switching
+off: the install stops the proxy, and `sudo claude-vm signout` ends the sign-in it still holds.
 
 **The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
 reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
@@ -305,6 +306,11 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
 | "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
 | "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |
+| "the sign-in proxy's certificate authority ends in N days" | `sudo claude-vm-install` (it makes a new one and gives it to the VM). |
+| "ALARM: the old sign-in was not ended upstream" (from `sudo claude-vm signin`) | At claude.ai, Settings, sign out of all devices, then `sudo claude-vm signin` again; tell Claude. |
+| "ALARM: the VM's own sign-in was not ended upstream" (from `sudo claude-vm signin`) | Nothing changed. Tell Claude with the lines above it; run `sudo claude-vm signin` again later. |
+| "ALARM: the sign-in was not ended upstream" (from `sudo claude-vm signout`) | The proxy stays stopped and the sign-in is kept. Tell Claude with the lines above it. |
+| "the sign-in proxy's CA ... is not exactly one PEM certificate" (from `sudo claude-vm-install`) | Tell Claude; it removes the file and the next install makes a new CA. |
 | Sessions restarting, bundles old, a sync direction failing | Tell Claude with `claude-vm status` or `claude-vm sync-status`. |
 | A branch skipped by the bundle (named), or one that waits for a rebase on main | `box-push` it if wanted; otherwise tell Claude to delete it in the VM. If that session reports "packed-refs: Device or resource busy" (the branch's ref is packed, which a session cannot change), tell a PC session: it gives the one-line route (W131). |
 | Sync: "main's project settings set what Remote Control's sessions would run outside the sandbox" | Tell Claude: a PC session removes the keys it names from the main branch's `.claude/settings.json`; then `claude-vm sync <repo>`. |

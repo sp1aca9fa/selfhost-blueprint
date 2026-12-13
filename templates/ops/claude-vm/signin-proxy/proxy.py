@@ -15,18 +15,23 @@ pair and the new fakes are written to state.json (atomic) before the reply, whos
 Usage:
   proxy.py ca CA_DIR                    the kit CA and the leaf key (keys 0600)
   proxy.py leaf CA_DIR HOST             make (or reuse) HOST's leaf; prints its path
-  proxy.py init --state-dir D [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P] [--client-id C --scope S (the refresh pin)]
+  proxy.py init --state-dir D --client-id C --scope S [--login CREDS --fake-login OUT] [--token FILE --fake-token OUT] [--fake-prefix P] [--fresh]
+      the refresh pin (client id and scope) only from here, required unless --rehearsal; --fresh: a new sign-in (inflight, pin
+      and seq cleared, every earlier real value moved to spent)
   proxy.py serve --state-dir D --ca-dir C --log L [--listen ADDR] [--port N] [--fake-lifetime S] [--pass-revoke (the kit: the client's revoke goes upstream)]
-      [--tunnel-allow NAME... (exact, or .SUFFIX for the names under it)]
+      [--tunnel-allow NAME... (exact, or .SUFFIX for the names under it)] [--client IP... (the only sources served; none: loopback only)]
       test only, accepted with --rehearsal alone: --upstream-map HOST=IP:PORT, --upstream-ca F, --offline,
       --expect-uid N, --fake-lifetime under 60, --crash-after-state-write, --replay-s N, --log-cap BYTES, --leaf-max N
-  proxy.py revoke --state-dir D         ends the box's grant upstream, with serve stopped (W107 A11)
-  proxy.py status --state-dir D --log F  sign-in held, last refresh, refused upstream, alarms in 24 h (exit 1 on a problem)
+  proxy.py revoke --state-dir D [--force]  ends the box's grant upstream, with serve stopped (W107 A11); --force: the grant
+      is already dead upstream (400 invalid_grant), so it is only marked spent here, nothing sent. Prints per grant
+      `revoke NAME: upstream STATUS[ ERROR][, kept]`, ERROR the reply's OAuth error code (W107 C4)
+  proxy.py status --state-dir D --log F [--ca-dir C]  sign-in held, inflight, last refresh, refused upstream, the CA's and
+      leaves' days left, alarms in 24 h (exit 1 on a problem, or the CA ending within 30 days)
   proxy.py scan --state-dir D --uid N [--root DIR...] [--tar -] [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
+import argparse, base64, calendar, collections, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -37,7 +42,37 @@ SWAP_HOSTS = ('api.anthropic.com', 'claude.ai', PLATFORM, MCP)    # the only hos
 NO_RECORD = (MCP,)    # replies relay connector output (third-party text): no value in them is recorded as upstream-issued
 REFRESH_KEYS = ('grant_type', 'refresh_token', 'client_id', 'scope')    # A96 run 2's refresh body keys; any other is refused (W107 A11)
 BODY_PATHS = ('/v1/oauth/token', '/v1/oauth/token/revoke')    # the only platform paths a body is swapped on (U1, U8)
-LOG_CAP, LEAF_MAX = 50 << 20, 32
+LOG_CAP, LOG_KEEP, LEAF_MAX = 50 << 20, 3, 32    # the log rolls at LOG_CAP into .1 to .3 (W107 R2)
+CA_DAYS, LEAF_DAYS, LEAF_RENEW = 1825, 90, 30 * 86400    # W107 R1: the CA lasts 5 years; a leaf 90 days, re-made under 30 left
+MAX_CONN = 64    # W107 X4: open connections at once; past it a new one is closed at once
+# W107 X1: on every swapped name (C3: not only api.anthropic.com) every path under /api/oauth/ is refused unless
+# (method, path) matches one of these.
+# The spec's two reads (profile, roles), then the reads and the validate call Claude Code made in A96 runs 1 and 2
+# (2026-12-11; plugins, skills and marketplaces lists, skill downloads, referral eligibility, usage). Anything else,
+# such as claude_cli/create_api_key, account or billing writes, never gets the real token.
+ORG = r'/api/oauth/organizations/[0-9a-fA-F-]{36}'
+OAUTH_ALLOW = tuple((m, re.compile(p)) for m, p in (
+    ('GET', r'/api/oauth/profile'), ('GET', r'/api/oauth/claude_cli/roles'),
+    ('POST', r'/api/oauth/validate'), ('GET', r'/api/oauth/usage'),
+    ('GET', ORG + r'/(plugins/list-plugins|marketplaces|skills/list-skills|skills/[a-z0-9-]{1,64}/download|referral/eligibility)')))
+# W107 X1: reply keys a credential may come under from Anthropic (Remote Control, A96 runs 1 and 2: environment_secret
+# from /v1/environments/bridge, secret from work/poll with session_ingress_token packed inside it, cwk_cfg_key from
+# /api/claude_cli/bootstrap; session_token: the stub's sessions). Any other CRED_KEY match in a recorded reply is refused.
+RC_KEYS = re.compile(r'environment_secret|secret|session_ingress_token|session_token|cwk_cfg_key')
+# W107 S6: the only paths (matched as sent, on a swapped host) whose replies may issue a credential: the ones that did in
+# A96 run 2 (2026-12-11). Only there is a value under an RC key recorded, at any depth, and any other credential key
+# refused. Every other reply is recorded nowhere and refused only for a credential key at its top level, so a nested
+# one (a session transcript, a tool input) passes.
+RC_PATHS = tuple(re.compile(p) for p in (r'/v1/environments/bridge', r'/v1/environments/[A-Za-z0-9_-]{1,128}/work/poll', r'/api/claude_cli/bootstrap'))
+# W107 S6: SHA-256 of the strings the VM sent (targets, header values, scanned bodies) in its last SEEN_MAX values; such a
+# value coming back later on an RC path is an echo, never recorded as issued. Bounded: a VM that sends more forgets the
+# oldest (a known limit, docs/claude-vm.md section 11).
+SEEN_MAX = 65536
+SEEN_TOK = re.compile(rb'[A-Za-z0-9._~+/=-]{8,}')
+# W107 X7/R8: the only WebSocket paths relayed on the swapped hosts (Claude Code's own pattern for its MCP session
+# ingress; Remote Control itself is plain HTTP, A96 run 2). Frames are relayed unscanned.
+WS_PATHS = (re.compile(r'/v2/session_ingress/mcp/ws/[A-Za-z0-9_-]{1,128}'),)
+REFRESH_UA = 'signin-proxy/1'    # W107 X3: the refresh request's only User-Agent; nothing of the client's is sent
 LABEL = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 CRED_KEY = re.compile(r'token|jwt|secret|credential|key', re.I)    # response keys whose values are recorded
 SCAN_CAP, BODY_CAP, HEAD_CAP, REPLAY_S, MIN_ISSUED = 8 << 20, 64 << 10, 64 << 10, 60, 8
@@ -58,8 +93,8 @@ authorityKeyIdentifier=keyid
 """
 A = S = LOGFD = UPCTX = None
 CAPPED = False
-MAP, CTXS = {}, {}
-LOG_LOCK, LEAF_LOCK = threading.Lock(), threading.Lock()
+MAP, CTXS, CTX_AT, QUIET = {}, {}, {}, {}
+LOG_LOCK, LEAF_LOCK, QUIET_LOCK, SEEN_LOCK = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
 
 def fail(code, msg):
     print(msg, file=sys.stderr)
@@ -92,17 +127,36 @@ def make_ca(d):
     try:
         for k in ('ca.key', 'leaf.key'):
             openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', os.path.join(d, k))
-        openssl('req', '-new', '-x509', '-key', os.path.join(d, 'ca.key'), '-subj', '/CN=signin-proxy-kit CA', '-days', '30',
+        openssl('req', '-new', '-x509', '-key', os.path.join(d, 'ca.key'), '-subj', '/CN=signin-proxy-kit CA', '-days', str(CA_DAYS),
                 '-config', os.path.join(d, 'openssl.cnf'), '-extensions', 'ca', '-out', os.path.join(d, 'ca.pem'))
     finally: os.umask(old)
     os.chmod(os.path.join(d, 'ca.pem'), 0o644)
 
+def not_after(path):
+    """The notAfter of the first certificate in a PEM file, in epoch seconds, or None when it cannot be read (W107 R1).
+    Read from the DER directly: Certificate > tbsCertificate > [version], serial, signature, issuer, validity."""
+    def tlv(b, i):    # (tag, start of contents, end of contents)
+        tag, n = b[i], b[i + 1]; i += 2
+        if n & 0x80: k = n & 0x7f; n = int.from_bytes(b[i:i + k], 'big'); i += k
+        if i + n > len(b): raise ValueError('short')
+        return tag, i, i + n
+    try:
+        with open(path) as f: der = ssl.PEM_cert_to_DER_cert(f.read().strip())
+        i = tlv(der, tlv(der, 0)[1])[1]
+        if der[i] == 0xa0: i = tlv(der, i)[2]
+        for _ in range(3): i = tlv(der, i)[2]
+        i = tlv(der, tlv(der, i)[1])[2]
+        tag, a, b = tlv(der, i)
+        if tag not in (0x17, 0x18): return None
+        return calendar.timegm(time.strptime(der[a:b].decode('ascii'), '%y%m%d%H%M%SZ' if tag == 0x17 else '%Y%m%d%H%M%SZ'))
+    except (OSError, ValueError, IndexError, UnicodeDecodeError): return None
+
 def make_leaf(d, host):
     if not valid_host(host): raise ValueError('bad host')
     out = os.path.join(d, 'leaves', host + '.pem')
-    with LEAF_LOCK:
-        if not os.path.exists(out):
-            openssl('req', '-new', '-x509', '-key', os.path.join(d, 'leaf.key'), '-subj', '/CN=' + host, '-days', '30',
+    with LEAF_LOCK:    # W107 R1: a cached leaf is re-made when it cannot be read or has under 30 days left
+        if not os.path.exists(out) or (not_after(out) or 0) - time.time() < LEAF_RENEW:
+            openssl('req', '-new', '-x509', '-key', os.path.join(d, 'leaf.key'), '-subj', '/CN=' + host, '-days', str(LEAF_DAYS),
                     '-config', os.path.join(d, 'openssl.cnf'), '-extensions', 'leaf', '-addext', 'subjectAltName=DNS:' + host,
                     '-CA', os.path.join(d, 'ca.pem'), '-CAkey', os.path.join(d, 'ca.key'), '-set_serial', str(secrets.randbits(63)),
                     '-out', out + '.tmp')
@@ -120,7 +174,7 @@ class State:
     values (finding 2), one per line, fsync per append."""
     def __init__(s, d, prefix='fake-'):
         s.dir, s.path, s.hashes = d, os.path.join(d, 'state.json'), os.path.join(d, 'issued.hashes')
-        s.lock, s.replay = threading.Lock(), {}
+        s.lock, s.replay, s.seen, s.seen_q = threading.Lock(), {}, set(), collections.deque()
         if os.path.exists(s.path + '.tmp'):
             fail(1, f'refused: leftover {s.path}.tmp (a crash before the rename; the real refresh token may be spent upstream)')
         s.st = {'prefix': prefix, 'seq': 0, 'real': None, 'cur': None, 'prev': None, 'token': None, 'spent': []}
@@ -166,8 +220,8 @@ class State:
 
     def has_fake(s, text): return any(f in text for f in s.fmap)
 
-    def holds_real(s, b, pieces=False):
-        for v in s.allreals:
+    def holds_real(s, b, pieces=False, vals=None):
+        for v in s.allreals if vals is None else vals:
             if v.encode() in b: return True
             c = core(v)    # r2 fix 2: windows over the random part only; a known prefix would make each 502 a 3-character oracle
             if pieces and any(c[i:i + 16].encode() in b for i in range(len(c) - 15)): return True
@@ -176,6 +230,29 @@ class State:
     def mask(s, text):
         for v in list(s.fmap) + s.allreals: text = text.replace(v, '<token>')
         return text
+
+    def saw(s, text, body=b''):
+        """W107 S6: remembers what the VM sent: each token-shaped run in text (the target and header values), and each
+        string in body when it is JSON (else each token-shaped run in it); at most SEEN_MAX, the oldest forgotten."""
+        vals = {m.group() for m in SEEN_TOK.finditer(text)}
+        def leaves(o):
+            for v in (o.values() if isinstance(o, dict) else o if isinstance(o, list) else ()):
+                if isinstance(v, str): vals.add(v.encode('utf-8', 'replace'))
+                else: leaves(v)
+        try: leaves(json.loads(body)) if body.strip() else None
+        except (ValueError, RecursionError): vals.update(m.group() for m in SEEN_TOK.finditer(body))
+        with SEEN_LOCK:
+            for v in vals:
+                if len(v) < MIN_ISSUED: continue
+                h = hashlib.sha256(v).digest()[:16]
+                if h in s.seen: continue
+                s.seen.add(h); s.seen_q.append(h)
+                if len(s.seen_q) > SEEN_MAX: s.seen.discard(s.seen_q.popleft())
+
+    def echo(s, v, sent):    # a value the client itself sent, in this request or an earlier one (W107, S6)
+        b = v.encode('utf-8', 'replace')
+        if len(v) >= MIN_ISSUED and b in sent: return True
+        with SEEN_LOCK: return hashlib.sha256(b).digest()[:16] in s.seen
 
     def record(s, v):    # a value Anthropic issued (finding 2); real values and fakes are never recorded
         if not isinstance(v, str) or len(v) < MIN_ISSUED or v in s.fmap or v in s.allreals: return
@@ -186,8 +263,15 @@ class State:
         try: os.write(fd, (hx + '\n').encode()); os.fsync(fd)
         finally: os.close(fd)
 
-    def record_json(s, body):
-        names = []
+    def record_json(s, body, sent=b'', rc=True):
+        """Returns (the key names recorded, the credential key names refused) of a JSON reply.
+        rc (an RC_PATHS reply, W107 S6): the values under RC keys at any depth are recorded (and the leaves of one
+        packed as base64 JSON); any other credential key, at any depth, is refused (W107 X1).
+        Not rc (any other reply on a swapped host, inference and connector replies too, W107 C3/S6): nothing is
+        recorded; a credential key at the top level is refused, an RC key's too; a nested one passes (a transcript,
+        a tool input). Either way a value the client itself sent (now or earlier, echo()) is an echo: never recorded,
+        never refused."""
+        names, unknown = [], []
         def inner(v):    # A96 run 1: a credential packed as base64 JSON (work/poll "secret"); its leaves are issued too
             if len(v) > BODY_CAP: return None
             try: o = json.loads(base64.urlsafe_b64decode(v.replace('+', '-').replace('/', '_') + '=' * (-len(v) % 4)))
@@ -195,33 +279,48 @@ class State:
             return o if isinstance(o, (dict, list)) else None
         def leaves(o):
             for v in (o.values() if isinstance(o, dict) else o if isinstance(o, list) else ()):
-                if isinstance(v, str): s.record(v)
+                if isinstance(v, str):
+                    if not s.echo(v, sent): s.record(v)
                 else: leaves(v)
         def walk(o):
             for k, v in (o.items() if isinstance(o, dict) else enumerate(o) if isinstance(o, list) else ()):
                 if isinstance(v, str) and isinstance(k, str) and CRED_KEY.search(k):
+                    if s.echo(v, sent): continue
+                    if not rc or not RC_KEYS.fullmatch(k): unknown.append(k); continue
                     names.append(k); s.record(v)
                     if (d := inner(v)) is not None: leaves(d)
-                else: walk(v)
-        try: walk(json.loads(body))
-        except (ValueError, RecursionError): pass
-        return names
+                elif rc: walk(v)
+        try: j = json.loads(body)
+        except (ValueError, RecursionError): return names, unknown
+        walk(j)
+        return names, unknown
 
-    def rotate(s, j, pin=None):    # a 2xx refresh reply: written before anything is sent back (plan section 4)
+    def rotate(s, j):    # a 2xx refresh reply: written before anything is sent back (plan section 4)
         st = dict(s.st); st.pop('inflight', None); old = st['real']
-        if pin: st['pin'] = pin
         new = {'access': j['access_token'], 'refresh': j.get('refresh_token') or old['refresh'],
                'expires': int(time.time()) + int(j.get('expires_in') or 0)}
         cur = {'access': s.newfake(), 'refresh': s.newfake() if new['refresh'] != old['refresh'] else st['cur']['refresh']}
         st.update(real=new, prev=st['cur'], cur=cur, seq=st['seq'] + 1, spent=(st['spent'] + [old['access'], old['refresh']])[-20:])
         s.save(st)
 
+def open_log(path): return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+
 def log(**rec):
-    global CAPPED
+    """One JSON line. W107 R2: at LOG_CAP the file rolls (.2 to .3, .1 to .2, the log to .1, the oldest dropped) and a
+    new one is opened, so the alarms after a full log are still written. A roll that fails writes one log-cap line
+    (an alarm) and the log stops, as before: never a file without bound."""
+    global CAPPED, LOGFD
     if LOGFD is None or CAPPED: return
     line = (json.dumps({'t': round(time.time(), 3), **rec}) + '\n').encode()
     with LOG_LOCK:
-        if os.fstat(LOGFD).st_size + len(line) > LOG_CAP: CAPPED, line = True, b'{"events": ["log-cap"]}\n'
+        size = os.fstat(LOGFD).st_size
+        if size and size + len(line) > LOG_CAP:
+            try:
+                for i in range(LOG_KEEP - 1, 0, -1):
+                    if os.path.exists(f'{A.log}.{i}'): os.replace(f'{A.log}.{i}', f'{A.log}.{i + 1}')
+                os.replace(A.log, A.log + '.1'); fd = open_log(A.log); os.close(LOGFD); LOGFD = fd
+            except OSError:
+                CAPPED, line = True, (json.dumps({'t': round(time.time(), 3), 'events': ['log-cap']}) + '\n').encode()
         os.write(LOGFD, line)
 
 def read_head(f):
@@ -348,11 +447,11 @@ def upstream(host):
     if A.offline and host not in MAP: raise ConnectionRefusedError('offline: not mapped')
     return UPCTX.wrap_socket(socket.create_connection(MAP.get(host, (host, 443)), timeout=300), server_hostname=host)
 
-def server_ctx(host):
-    if host not in CTXS:
+def server_ctx(host):    # W107 R1: re-checked once a day, so a long-running proxy renews its leaves too
+    if host not in CTXS or time.time() - CTX_AT.get(host, 0) > 86400:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(make_leaf(A.ca_dir, host), os.path.join(A.ca_dir, 'leaf.key'))
-        ctx.set_alpn_protocols(['http/1.1']); CTXS[host] = ctx
+        ctx.set_alpn_protocols(['http/1.1']); CTXS[host], CTX_AT[host] = ctx, time.time()
     return CTXS[host]
 
 def relay(a, b, ra=None, rb=None):
@@ -433,6 +532,21 @@ def one(t, rf, host, head):
     swap = host in SWAP_HOSTS
     hh = hget(hdrs, 'host').lower()
     if (hh.rsplit(':', 1)[0] if ':' in hh else hh) != host: return refuse(421, 'host-mismatch')
+    rawp = target.partition('?')[0]    # matched as sent: an encoded or dotted form of an allowed path is refused
+    norm = posixpath.normpath(re.sub(r'/+', '/', unquote(rawp).lower()))
+    # W107 X1, C3: on every swapped host (normalized, so an encoded or dotted form is caught; the allowlist matches the
+    # path as sent, so such a form of an allowed path is refused too)
+    if swap and (norm + '/').startswith('/api/oauth/') and not any(method == m and rx.fullmatch(rawp) for m, rx in OAUTH_ALLOW):
+        return refuse(403, f'oauth-path-refused {method[:8]} {rec["path"][:120]}')
+    te, cl = hget(hdrs, 'transfer-encoding').lower(), hget(hdrs, 'content-length')
+    has_body = 'chunked' in te or cl not in ('', '0')
+    is_platform = host == PLATFORM and method == 'POST' and has_body
+    if swap and (norm + '/').startswith('/v1/oauth/') and not is_platform:
+        return refuse(403, f'oauth-path-refused {method[:8]} {rec["path"][:120]}')    # W107 X1: token calls only through platform()
+    ws = not swap or any(rx.fullmatch(rawp) for rx in WS_PATHS)
+    if not ws and (hget(hdrs, 'upgrade') or 'upgrade' in hget(hdrs, 'connection').lower()):
+        return refuse(403, f'upgrade-refused {rec["path"][:120]}')    # W107 X7/R8
+    sent = (target + '\n' + '\n'.join(h[1] for h in hdrs)).encode('latin-1', 'replace')
     for h in hdrs:
         ln = h[0].lower()
         if ln not in ('authorization', 'x-api-key', 'cookie'):
@@ -456,23 +570,34 @@ def one(t, rf, host, head):
         if h[0].lower() == 'accept-encoding' and {x.split(';')[0].strip().lower() for x in h[1].split(',')} - {'gzip', 'x-gzip', 'deflate', 'identity', ''}:
             h[1], h[2] = 'gzip, deflate', None; ev.append('ae-narrowed')
     rec['creds'] = rec['creds'] or 'no-auth'
-    te, cl = hget(hdrs, 'transfer-encoding').lower(), hget(hdrs, 'content-length')
-    has_body = 'chunked' in te or cl not in ('', '0')
-    if host == PLATFORM and method == 'POST' and has_body: return platform(t, rf, host, line, hdrs, rec, refuse) and not qclose
+    if is_platform: return platform(t, rf, host, line, hdrs, rec, refuse) and not qclose
     try: u = upstream(host)
     except OSError as e: return refuse(502, 'upstream ' + type(e).__name__)
     with u:
         u.sendall(build(line, hdrs)); dec = Dec(hget(hdrs, 'content-encoding'))
         for raw, data in body_pieces(rf, hdrs, False): u.sendall(raw); dec.feed(data)
+        rbody = b''
         if has_body and dec.why: rec['not_scanned_request'] = dec.why
         elif has_body:
+            rbody = bytes(dec.buf)
             if S.has_fake(dec.buf.decode('latin-1')): ev.append(f'fake-elsewhere {host}{rec["path"]} body')
-            if S.holds_real(bytes(dec.buf)): ev.append('REAL VALUE FROM CLIENT')
-        return response(t, rf, u, method, rec, qclose, inference(target) or not swap or host in NO_RECORD, swap and host not in NO_RECORD)
+            if S.holds_real(rbody): ev.append('REAL VALUE FROM CLIENT')
+        infer = inference(target)
+        # W107 S6: what the VM sends is remembered (an inference body is model context, often megabytes: left out, so it
+        # cannot flush the memory; an RC reply never carries one back), so it can never come back as issued
+        if swap and not infer: S.saw(sent, rbody)
+        sent += b'\n' + rbody
+        rc = swap and host not in NO_RECORD and not infer and any(rx.fullmatch(rawp) for rx in RC_PATHS)
+        mode = 'rc' if rc else 'top' if swap else None    # W107 C3/S6: what record_json does with the reply
+        return response(t, rf, u, method, rec, qclose, mode, swap and host not in NO_RECORD, ws, sent)
 
-def response(t, rf, u, method, rec, qclose, infer, cookies=True):
-    """infer: no body value is recorded as upstream-issued (an inference path, or a host outside SWAP_HOSTS).
-    cookies: Set-Cookie values are recorded (False only outside SWAP_HOSTS; the model cannot write reply headers, r2 fix 6)."""
+def response(t, rf, u, method, rec, qclose, mode, cookies=True, ws=False, sent=b''):
+    """mode (W107 C3/S6): 'rc' an RC_PATHS reply, its RC keys recorded; 'top' any other reply on a swapped host
+    (inference and connector replies too), nothing recorded, a top-level credential key refused; None (a host outside
+    SWAP_HOSTS, which never got a real value) neither. A stream or a reply past SCAN_CAP is never parsed, so neither
+    check reaches it (a known limit, docs/claude-vm.md section 11).
+    cookies: Set-Cookie values are recorded (False only outside SWAP_HOSTS; the model cannot write reply headers, r2 fix 6).
+    ws: a 101 reply may be relayed (W107 X7/R8). sent: what the client sent, never recorded as issued (W107)."""
     urf = u.makefile('rb')
     while True:
         head = read_head(urf)
@@ -484,9 +609,11 @@ def response(t, rf, u, method, rec, qclose, infer, cookies=True):
     for h in rh if cookies else ():
         if h[0].lower() == 'set-cookie':
             name, _, val = h[1].split(';')[0].partition('=')
-            S.record(val.strip()); rec.setdefault('keys', []).append('set-cookie ' + S.mask(name.strip())[:40])
+            if not S.echo(val.strip(), sent): S.record(val.strip())    # W107: never an echo of the request
+            rec.setdefault('keys', []).append('set-cookie ' + S.mask(name.strip())[:40])
     close = qclose or 'close' in hget(rh, 'connection').lower()
-    if status == 101:    # WebSocket: headers were handled above; frames relayed unchanged (U4)
+    if status == 101 and not ws: return local(t, 502, rec, 'upgrade-refused reply 101')    # W107 X7/R8
+    if status == 101:    # WebSocket: headers were handled above; frames relayed unchanged and unscanned (U4; a known limit)
         t.sendall(head); rec['events'].append('websocket: frames relayed unchanged'); log(**rec)
         t.settimeout(None); u.settimeout(None); relay(t, u, rf, urf)
         return False
@@ -506,8 +633,9 @@ def response(t, rf, u, method, rec, qclose, infer, cookies=True):
         for r, _ in pieces: t.sendall(r); n += len(r)
         rec.update(not_scanned=dec.why, bytes=n); log(**rec); return not close
     body = bytes(dec.buf); rec['bytes'] = n
-    keys = [] if infer else S.record_json(body)    # never from model output (inference())
+    keys, unknown = S.record_json(body, sent, mode == 'rc') if mode else ([], [])    # never from model output (inference())
     if keys: rec.setdefault('keys', []).extend(S.mask(k)[:40] for k in keys)
+    if unknown: return local(t, 502, rec, 'credential-key-unknown ' + ' '.join(sorted({S.mask(k)[:40] for k in unknown}))[:200])    # W107 X1
     out = head + b''.join(raw)
     if S.holds_real(body, pieces=True):
         for real, fake in S.r2f.items(): body = body.replace(real.encode(), fake.encode())
@@ -559,18 +687,20 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
         return local(t, 400, rec, 'fake-unknown body', b'{"error":"invalid_grant"}')
     h2 = without(hdrs, 'content-length', 'transfer-encoding') + [['Content-Length', str(len(body)), None]]
     path = line.split(' ')[1].partition('?')[0]
+    S.saw(line.encode('latin-1', 'replace'), body)    # W107 S6 (the headers here already hold a swapped value)
+    if rec.get('swapped') and path not in BODY_PATHS:    # W107 C3: the real access token goes to platform only on the token paths
+        return local(t, 403, rec, f'oauth-path-refused POST {S.mask(path)[:80]} (authorization)')
     if found and path not in BODY_PATHS: return local(t, 400, rec, f'fake-in-body {S.mask(path)[:80]}')    # review fix 2 (N3)
     if found and path == BODY_PATHS[1] and not A.pass_revoke:    # W107 A11: the client never ends the box's grant
         return local(t, 200, rec, 'revoke-local: the grant stays (proxy.py revoke ends it)', b'{}')
-    learn = None
     if found and path == BODY_PATHS[0]:    # W107 A11: the proxy writes the refresh body; the client only names its fake
-        txt, learn = refresh_body(body, hdrs, found)
+        txt = refresh_body(body, hdrs, found, rec['events'])
         if txt.startswith('refused '): return local(t, 400, rec, txt, b'{"error":"invalid_request"}')
         found = sorted(f for f in S.fmap if f in txt)
     if not found:    # nothing to swap (for example a sign-in code exchange): forwarded as sent, reply scanned
         try: u = upstream(host)
         except OSError as e: return local(t, 502, rec, 'upstream ' + type(e).__name__)
-        with u: u.sendall(build(line, h2) + body); return response(t, rf, u, 'POST', rec, False, inference(line.split(' ')[1]))
+        with u: u.sendall(build(line, h2) + body); return response(t, rf, u, 'POST', rec, False, 'top', sent=line.encode('latin-1') + body)
     key = (rec['path'], tuple(found))
     with S.lock:
         hit = S.replay.get(key)
@@ -583,11 +713,15 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
         except OSError: return local(t, 503, rec, 'REAL STATE NOT SAVED')
         for f in found: txt = txt.replace(f, S.fmap[f][1])
         body = txt.encode('latin-1')
-        h2 = without(hdrs, 'content-length', 'transfer-encoding', 'accept-encoding') + [['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None]]
+        # W107 X3: the request is the proxy's own: a fixed line and these headers only; the client's query string and
+        # headers never reach the token endpoint with a real value
+        h2 = [['Host', PLATFORM, None], ['Content-Type', 'application/json' if path == BODY_PATHS[0] else hget(hdrs, 'content-type')[:100] or 'application/json', None],
+              ['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None], ['User-Agent', REFRESH_UA, None]]
         rec['swapped'] = ['body']
-        status, out = refresh(host, line, h2, body, rec, learn)
-        done = status in (400, 401) or (path == BODY_PATHS[1] and 200 <= status < 300)    # r2 fix 3: rotate() clears it on a stored refresh
-        if not done and status != 502 and S.st.get('inflight'): rec['events'].append('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')
+        status, out = refresh(host, f'POST {path} HTTP/1.1', h2, body, rec)
+        # A complete 4xx: upstream did not rotate, the old pair stays (W107 X3); a stored refresh: rotate() cleared it (r2 fix 3)
+        done = 400 <= status < 500 or (path == BODY_PATHS[1] and 200 <= status < 300)
+        if not done and S.st.get('inflight'): rec['events'].append('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')
         if done and S.st.get('inflight'):    # a definite outcome without a rotation; any other reply keeps the mark
             try: S.mark(None)
             except OSError: status, out = 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'; rec['events'].append('REAL STATE NOT SAVED')
@@ -595,25 +729,29 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
     log(**rec); t.sendall(out)
     return status != 502
 
-def refresh_body(body, hdrs, found):
-    """(the body to send with the client's fake still in it, a pin to learn or None), or ('refused <why>', None).
-    The client may name only its own refresh fake; grant_type is fixed and client_id and scope must equal the pin:
-    set by `init --client-id --scope`, or learnt from the first refresh and kept in state.json (W107 A11)."""
-    if not hget(hdrs, 'content-type').lower().startswith('application/json'): return 'refused refresh not JSON', None
+def refresh_body(body, hdrs, found, ev):
+    """The body to send with the client's fake still in it, or 'refused <why>'. The client may name only its own
+    refresh fake; grant_type is fixed; client_id and scope always come from the pin, set only by `init --client-id
+    --scope` (W107 X2/R6: never learnt from the client). No pin: refused. The client's client_id, when sent, must equal
+    the pin's. Its scope is never sent: upstream always gets the pin's; a client scope with a word the pin lacks (a newer
+    Claude Code in the VM than the box's login) is logged scope-narrowed, not an alarm, and the refresh goes on (W107 C2)."""
+    if not hget(hdrs, 'content-type').lower().startswith('application/json'): return 'refused refresh not JSON'
     try: j = json.loads(body)
-    except ValueError: return 'refused refresh not JSON', None
+    except ValueError: return 'refused refresh not JSON'
     if not isinstance(j, dict) or set(j) - set(REFRESH_KEYS) or j.get('grant_type') != 'refresh_token':
-        return 'refused refresh shape', None
+        return 'refused refresh shape'
     f = j.get('refresh_token')
-    if found != [f] or S.fmap[f][2] != 'refresh': return 'refused refresh fake', None
+    if found != [f] or S.fmap[f][2] != 'refresh': return 'refused refresh fake'
     want = {k: j.get(k) for k in ('client_id', 'scope')}
-    if any(v is not None and not isinstance(v, str) for v in want.values()): return 'refused refresh shape', None
+    if any(v is not None and not isinstance(v, str) for v in want.values()): return 'refused refresh shape'
     pin = S.st.get('pin')
-    if pin and pin != want: return 'refused refresh steered: ' + ' '.join(k for k in want if want[k] != pin.get(k)), None
-    out = {'grant_type': 'refresh_token', 'refresh_token': f, **{k: v for k, v in want.items() if v is not None}}
-    return json.dumps(out), (None if pin else want)
+    if not (isinstance(pin, dict) and pin.get('client_id') and pin.get('scope')): return 'refused refresh: no pin (proxy.py init --client-id --scope)'
+    steered = [k for k, ok in (('client_id', want['client_id'] in (None, pin['client_id'])),) if not ok]
+    if steered: return 'refused refresh steered: ' + ' '.join(steered)
+    if want['scope'] is not None and set(want['scope'].split()) - set(pin['scope'].split()): ev.append('scope-narrowed')
+    return json.dumps({'grant_type': 'refresh_token', 'refresh_token': f, 'client_id': pin['client_id'], 'scope': pin['scope']})
 
-def refresh(host, line, hdrs, body, rec, learn=None):
+def refresh(host, line, hdrs, body, rec):
     ev = rec['events']
     def bad(event): ev.append(event); rec['status'] = 502; return 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
     try:
@@ -633,8 +771,7 @@ def refresh(host, line, hdrs, body, rec, learn=None):
         try:
             j = json.loads(rbody)
             if isinstance(j, dict) and isinstance(j.get('access_token'), str):
-                S.rotate(j, learn)    # a pin is kept only with a refresh upstream accepted
-                if learn: ev.append('refresh pin learnt: ' + ' '.join(sorted(k for k, v in learn.items() if v is not None)))
+                S.rotate(j)
                 if A.crash_after_state_write: os.kill(os.getpid(), signal.SIGKILL)
                 cur = S.st['cur']
                 j['access_token'] = cur['access']
@@ -645,7 +782,9 @@ def refresh(host, line, hdrs, body, rec, learn=None):
         except (ValueError, TypeError, KeyError): return bad('REAL REFRESH UNREADABLE')
         except OSError: return bad('REAL STATE NOT SAVED')    # the mark stays set: the next refresh is answered locally
     elif 200 <= status < 300: ev.append(f'revoke-or-other {rec["path"]} {status}')
-    elif status in (400, 401): ev.append('REAL REFRESH REJECTED: sign in again')
+    elif 400 <= status < 500:    # W107 X3: refused upstream, nothing rotated; 400 and 401 mean the grant is gone
+        ev.append(f'refresh-refused upstream {status}')
+        if status in (400, 401): ev.append('REAL REFRESH REJECTED: sign in again')
     if S.holds_real(rbody, pieces=True): return bad('REAL REFRESH UNREADABLE')    # nothing real leaves
     return status, build(rline, without(rh, 'content-length', 'transfer-encoding') + [['Content-Length', str(len(rbody)), None]]) + rbody
 
@@ -670,6 +809,19 @@ def upstream_setup(a):
         h, _, addr = m.partition('='); ip, _, port = addr.rpartition(':'); MAP[h.lower()] = (ip, int(port))
     UPCTX = ssl.create_default_context(cafile=a.upstream_ca); UPCTX.set_alpn_protocols(['http/1.1'])
 
+def oauth_error(f, hdrs):
+    """W107 C4: the OAuth `error` code of a revoke reply (RFC 6749 section 5.2, e.g. invalid_grant), read up to
+    SCAN_CAP; '' when the body is unreadable, over the cap, not JSON or holds no plain code. Never a value: only
+    [a-z_]{1,40} passes."""
+    try:
+        d = Dec(hget(hdrs, 'content-encoding'))
+        for _, p in body_pieces(f, hdrs, True):
+            d.feed(p)
+            if d.why: return ''
+        e = json.loads(bytes(d.buf)).get('error')
+    except (OSError, ValueError, AttributeError, RecursionError): return ''
+    return e if isinstance(e, str) and re.fullmatch(r'[a-z_]{1,40}', e) else ''
+
 def revoke(a):
     """W107 A11: ends the box's grant (the login refresh token, then the setup-token), as the state's owner with the
     proxy stopped. A value is forgotten (moved to spent) only once its revoke got a 2xx; prints statuses, never values."""
@@ -683,21 +835,60 @@ def revoke(a):
     st, pin, bad = dict(S.st), S.st.get('pin') or {}, 0
     for name, v, hint in (('login', (st['real'] or {}).get('refresh'), 'refresh_token'), ('setup-token', (st['token'] or {}).get('real'), None)):
         if not v: print(f'revoke {name}: none held'); continue
+        if a.force:    # W107 R3: the grant is already dead upstream (400 invalid_grant); marked spent, nothing sent, one pass
+            print(f'revoke {name}: forced, marked spent (nothing sent)')
+            st['spent'] = (st['spent'] + [x for x in ((st['real'] or {}).values() if name == 'login' else [v]) if isinstance(x, str)])[-20:]
+            if name == 'login': st.update(real=None, cur=None, prev=None); st.pop('inflight', None)
+            else: st['token'] = None
+            continue
         body = json.dumps({'token': v, **({'token_type_hint': hint} if hint else {}), **({'client_id': pin['client_id']} if pin.get('client_id') else {})}).encode()
         status = 0
         try:
             with upstream(PLATFORM) as u:
                 u.sendall(build('POST ' + BODY_PATHS[1] + ' HTTP/1.1', [['Host', PLATFORM, None], ['Content-Type', 'application/json', None],
                                 ['Content-Length', str(len(body)), None], ['Connection', 'close', None]]) + body)
-                status = int(parse(read_head(u.makefile('rb')) or b'x')[0].split(' ')[1])
+                uf = u.makefile('rb'); line, rh = parse(read_head(uf) or b'x'); status = int(line.split(' ')[1])
+                err = oauth_error(uf, rh)
         except (OSError, ValueError, IndexError) as e: print(f'revoke {name}: {type(e).__name__}, kept'); bad += 1; continue
-        print(f'revoke {name}: upstream {status}' + ('' if 200 <= status < 300 else ', kept'))
+        print(f'revoke {name}: upstream {status}' + (' ' + err if err else '') + ('' if 200 <= status < 300 else ', kept'))
         if not 200 <= status < 300: bad += 1; continue
         st['spent'] = (st['spent'] + [v])[-20:]
-        if name == 'login': st.update(real=None, cur=None, prev=None)
+        if name == 'login': st.update(real=None, cur=None, prev=None); st.pop('inflight', None)
         else: st['token'] = None
     S.save(st)
     sys.exit(1 if bad else 0)
+
+def quiet(key, every=60):    # True at most once per key per `every` seconds: refusal lines never flood the log
+    now = time.time()
+    with QUIET_LOCK:
+        if now - QUIET.get(key, 0) < every: return False
+        if len(QUIET) > 4096: QUIET.clear()
+        QUIET[key] = now; return True
+
+class Server(socketserver.ThreadingTCPServer):
+    """W107 X4: only the listed clients (--client; none listed: loopback only) and at most MAX_CONN connections at
+    once; any other connection is closed at once, before a thread or a read, and logged at most once a minute."""
+    daemon_threads = allow_reuse_address = True
+    request_queue_size = MAX_CONN    # a burst of connects waits in the backlog, not in SYN retries
+    slots = threading.BoundedSemaphore(MAX_CONN)
+
+    def verify_request(self, request, client_address):
+        ip = client_address[0]
+        try: ok = ip in A.client if A.client else ipaddress.ip_address(ip).is_loopback
+        except ValueError: ok = False
+        if not ok and quiet('client ' + ip): log(events=[f'client-refused {ip[:45]}'])
+        return ok
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            if quiet('conn-cap'): log(events=[f'conn-cap {MAX_CONN}: closed at once'])
+            return self.shutdown_request(request)
+        try: super().process_request(request, client_address)
+        except BaseException: self.slots.release(); raise
+
+    def process_request_thread(self, request, client_address):
+        try: super().process_request_thread(request, client_address)
+        finally: self.slots.release()
 
 def serve(a):
     global A, S, LOGFD, UPCTX, REPLAY_S, LOG_CAP, LEAF_MAX
@@ -712,23 +903,36 @@ def serve(a):
     if a.tunnel_allow is not None and not all(n.lstrip('.') and valid_host(n.lstrip('.')) for n in a.tunnel_allow): fail(2, 'refused: a --tunnel-allow name is not a host name')
     try: ipaddress.ip_address(a.listen)
     except ValueError: fail(2, 'refused: --listen takes an IP address')
+    try: [ipaddress.ip_address(c) for c in a.client or []]
+    except ValueError: fail(2, 'refused: --client takes an IP address')
     S = State(a.state_dir)
     if a.replay_s is not None: REPLAY_S = a.replay_s
     if a.log_cap is not None: LOG_CAP = a.log_cap
     if a.leaf_max is not None: LEAF_MAX = a.leaf_max
     upstream_setup(a)
-    LOGFD = os.open(a.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
-    srv = socketserver.ThreadingTCPServer((a.listen, a.port), Handler, bind_and_activate=False)
-    srv.daemon_threads = srv.allow_reuse_address = True; srv.server_bind(); srv.server_activate()
+    LOGFD = open_log(a.log)
+    a.client = [str(ipaddress.ip_address(c)) for c in a.client or []]
+    srv = Server((a.listen, a.port), Handler, bind_and_activate=False)
+    srv.server_bind(); srv.server_activate()
     log(events=['start'], mode='REHEARSAL' if a.rehearsal else 'box', upstream='stub' if MAP else 'real', seq=S.st['seq'])
     print(f'listening {a.listen}:{srv.server_address[1]}' + (' REHEARSAL' if a.rehearsal else ''), flush=True)
     srv.serve_forever()
 
 def init(a):
-    """Writes state.json from the real side's files and the fake files the client gets; no value passes argv."""
+    """Writes state.json from the real side's files and the fake files the client gets; no value passes argv.
+    W107 C1: every change is made on a copy of the state in memory; the fake files are checked, then written, and
+    state.json is saved once, last. Any failure before that (a login file missing a field, a write error) leaves
+    state.json as it was, so a sign-in again that fails keeps the old grant and its revoke copy."""
     os.makedirs(a.state_dir, 0o700, exist_ok=True)
     lock_state(a.state_dir, 'init')    # never under a running serve, whose state in memory would overwrite it
     s = State(a.state_dir, a.fake_prefix)
+    st, files = json.loads(json.dumps(s.st)), []
+    if a.fresh:    # W107 R3: a new sign-in; nothing of the old one is ever accepted again
+        old = [v for v in [*((st.get('real') or {}).get(k) for k in ('access', 'refresh')), (st.get('token') or {}).get('real')] if isinstance(v, str)]
+        st.update(seq=0, real=None, cur=None, prev=None, token=None, prefix=a.fake_prefix, spent=(st.get('spent', []) + old)[-20:])
+        for k in ('inflight', 'pin'): st.pop(k, None)
+    newfake = lambda: st['prefix'] + secrets.token_urlsafe(32)
+    if a.client_id: st['pin'] = {'client_id': a.client_id, 'scope': ' '.join(a.scope.split())}    # W107 X2: the pin, only from here
     if a.login:
         with open(a.login) as f: j = json.load(f)
         found = {}
@@ -744,17 +948,23 @@ def init(a):
         missing = sorted({'access', 'refresh', 'expiry'} - set(found))
         if missing: fail(1, f'init: no {" or ".join(missing)} field in the login file')
         (oa, ka), (orf, kr), (oe, ke) = found['access'], found['refresh'], found['expiry']
-        s.st.update(real={'access': oa[ka], 'refresh': orf[kr], 'expires': oe[ke]}, cur={'access': s.newfake(), 'refresh': s.newfake()}, prev=None)
-        oa[ka], orf[kr] = s.st['cur']['access'], s.st['cur']['refresh']
+        if not isinstance(oa[ka], str) or not isinstance(orf[kr], str) or not oa[ka] or not orf[kr]: fail(1, 'init: an empty credential in the login file')
+        # W107 R3: expires is kept in seconds; .credentials.json holds ms (a value past 1e11 cannot be seconds: year 5138)
+        exp = int(oe[ke] / 1000 if oe[ke] > 1e11 else oe[ke])
+        st.update(real={'access': oa[ka], 'refresh': orf[kr], 'expires': exp}, cur={'access': newfake(), 'refresh': newfake()}, prev=None)
+        oa[ka], orf[kr] = st['cur']['access'], st['cur']['refresh']
         oe[ke] = int((time.time() + 120) * (1000 if oe[ke] > 1e11 else 1))    # 2 minutes ahead, unit kept
-        s.save(); write_private(a.fake_login, json.dumps(j))
+        files.append((a.fake_login, json.dumps(j)))
     if a.token:
         with open(a.token) as f: real = f.read().strip()
         if not real: fail(1, 'init: the token file is empty')
-        s.st['token'] = {'real': real, 'fake': s.newfake()}; s.save(); write_private(a.fake_token, s.st['token']['fake'] + '\n')
-    if a.client_id or a.scope: s.st['pin'] = {'client_id': a.client_id, 'scope': a.scope}; s.save()    # W107 A11
-    for p in (a.fake_login, a.fake_token):
-        if p and s.holds_real(open(p, 'rb').read(), pieces=True): os.unlink(p); fail(1, f'init: a real value reached {p}; removed')
+        st['token'] = {'real': real, 'fake': newfake()}
+        files.append((a.fake_token, st['token']['fake'] + '\n'))
+    reals = [v for v in [*(st['real'] or {}).values(), (st['token'] or {}).get('real')] if isinstance(v, str)] + s.allreals + st['spent']
+    for p, text in files:    # checked before anything is written: a real value never reaches a fake file
+        if s.holds_real(text.encode(), pieces=True, vals=reals): fail(1, f'init: a real value would reach {p}; nothing written')
+    for p, text in files: write_private(p, text)
+    s.save(st)
 
 def scan(a):
     """Leak scan (F3, F4): each real value whole and the first and last 16 characters of its random part, and any
@@ -835,38 +1045,60 @@ def scan(a):
     sys.exit(1 if why else 0)
 
 # status (W107): what claude-vm status and claude-vm-check read; key: value lines, never a value from the state.
-ALARMS = ('REAL VALUE FROM CLIENT', 'REAL REFRESH UNREADABLE', 'REAL STATE NOT SAVED', 'fake-elsewhere', 'log-cap')
-STATUS_TAIL = 8 << 20
+# The alarm names (W107 R3: each one an event that once passed silently) and the event prefixes counted for each.
+ALARMS = {
+    'REAL VALUE FROM CLIENT': ('REAL VALUE FROM CLIENT',), 'REAL REFRESH UNREADABLE': ('REAL REFRESH UNREADABLE',),
+    'REAL STATE NOT SAVED': ('REAL STATE NOT SAVED',), 'fake-elsewhere': ('fake-elsewhere',), 'log-cap': ('log-cap',),
+    'refresh-lost': ('REAL REFRESH LOST',), 'outcome-unknown': ('REAL REFRESH OUTCOME UNKNOWN',),
+    'refresh-refused': ('refresh-refused', 'refused refresh'), 'real-in-stream': ('real-in-stream',),
+    'real-in-reply': ('real-in-reply not replaceable', 'real-in-reply-head'), 'client-tls': ('client-tls',),
+    'oauth-path-refused': ('oauth-path-refused',), 'credential-key-unknown': ('credential-key-unknown',),
+    'upgrade-refused': ('upgrade-refused',), 'conn-cap': ('conn-cap',), 'client-refused': ('client-refused',)}
+WATCH = re.compile(rb'refresh rotated|REAL REFRESH REJECTED|' + b'|'.join(re.escape(p.encode()) for ps in ALARMS.values() for p in ps))
+CA_WARN = 30    # days: status fails when the CA ends within this (W107 R1)
 
 def status(a):
     now, bad = time.time(), []
     iso = lambda t: time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(t))
     try:
         with open(os.path.join(a.state_dir, 'state.json')) as f: st = json.load(f)
-        exp, seq = int(st['real']['expires']), int(st['seq'])
+        exp, seq = st['real']['expires'], int(st['seq'])
+        exp = int(exp / 1000 if exp > 1e11 else exp)    # W107 R3: a state written before the fix holds ms
     except FileNotFoundError: print('sign-in: none (sudo claude-vm signin)'); sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError): print('sign-in: state unreadable'); sys.exit(1)
     ok = rej = 0; seen = dict.fromkeys(ALARMS, 0)
-    try:
-        with open(a.log, 'rb') as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - STATUS_TAIL))
-            for line in f:
-                try: r = json.loads(line)
-                except ValueError: continue
-                if not isinstance(r, dict): continue
-                t, evs = r.get('t'), r.get('events')
-                if not isinstance(evs, list): continue
-                t = t if isinstance(t, (int, float)) else now    # log-cap carries no time: counted as now
-                for e in (e for e in evs if isinstance(e, str)):
-                    if e.startswith('refresh rotated'): ok = max(ok, t)
-                    elif e.startswith('REAL REFRESH REJECTED'): rej = max(rej, t)
-                    for k in ALARMS:
-                        if e.startswith(k) and t >= now - a.window: seen[k] += 1
-    except FileNotFoundError: pass
-    except OSError: bad.append('log unreadable')
+    # W107 R2: the current log and its rolled files; a rolled file last written before the window holds nothing in it
+    for i, path in enumerate([a.log] + [f'{a.log}.{k}' for k in range(1, LOG_KEEP + 1)]):
+        try:
+            with open(path, 'rb') as f:
+                if i and ok and os.fstat(f.fileno()).st_mtime < now - a.window: continue    # older than a rotation already found
+                for line in f:
+                    if not WATCH.search(line): continue
+                    try: r = json.loads(line)
+                    except ValueError: continue
+                    if not isinstance(r, dict): continue
+                    t, evs = r.get('t'), r.get('events')
+                    if not isinstance(evs, list): continue
+                    t = t if isinstance(t, (int, float)) else now    # an old log-cap line carries no time: counted as now
+                    for e in (e for e in evs if isinstance(e, str)):
+                        if e.startswith('refresh rotated'): ok = max(ok, t)
+                        elif e.startswith('REAL REFRESH REJECTED'): rej = max(rej, t)
+                        for k, ps in ALARMS.items():
+                            if e.startswith(ps) and t >= now - a.window: seen[k] += 1
+        except FileNotFoundError: pass
+        except OSError: bad.append(f'log unreadable: {os.path.basename(path)}')
+    ca_dir = a.ca_dir or os.path.join(os.path.dirname(os.path.abspath(a.state_dir)), 'ca')
+    days = lambda t: int((t - now) // 86400)
+    ca = not_after(os.path.join(ca_dir, 'ca.pem')) if os.path.exists(os.path.join(ca_dir, 'ca.pem')) else None
+    try: lv = [not_after(os.path.join(ca_dir, 'leaves', n)) for n in os.listdir(os.path.join(ca_dir, 'leaves')) if n.endswith('.pem')]
+    except OSError: lv = []
     print(f'sign-in: held, refreshed {seq} times')
+    print(f'inflight: {"yes" if st.get("inflight") else "no"}')
     print(f'access expires: {iso(exp)} ({"in" if exp > now else "past, renewed on next use;"} {abs(int(exp - now)) // 60} min{"" if exp > now else " ago"})')
     print(f'last refresh: {iso(ok) if ok else "none logged"}')
+    print(f'ca-days-left: {days(ca) if ca else "unknown"}')
+    print(f'leaf-min-days-left: {min(days(t) for t in lv) if lv and None not in lv else "unknown"}')
+    if ca and ca - now < CA_WARN * 86400: bad.append(f'the proxy CA ends {iso(ca)}: a new CA (sudo claude-vm-install)')
     if rej > ok: bad.append(f'refresh REJECTED upstream at {iso(rej)}: sudo claude-vm signin')
     n = {k: v for k, v in seen.items() if v}
     print('alarms (%d h): %s' % (a.window // 3600, ', '.join(f'{k} {v}' for k, v in n.items()) or 'none'))
@@ -881,19 +1113,22 @@ def main():
     p = sub.add_parser('leaf'); p.add_argument('ca_dir'); p.add_argument('host')
     p = sub.add_parser('init')
     for o in ('--state-dir', '--login', '--fake-login', '--token', '--fake-token', '--client-id', '--scope'): p.add_argument(o)
-    p.add_argument('--fake-prefix', default='fake-')
+    p.add_argument('--fake-prefix', default='fake-'); p.add_argument('--fresh', action='store_true')
+    p.add_argument('--rehearsal', action='store_true')    # tests only: the pin may be left out (never as uid 0)
     p = sub.add_parser('serve')
     for o in ('--state-dir', '--ca-dir', '--log'): p.add_argument(o, required=True)
     p.add_argument('--port', type=int, default=0); p.add_argument('--fake-lifetime', type=int); p.add_argument('--listen', default='127.0.0.1')
-    p.add_argument('--tunnel-allow', action='append', type=str.lower)
+    p.add_argument('--tunnel-allow', action='append', type=str.lower); p.add_argument('--client', action='append')
     p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca'); p.add_argument('--expect-uid', type=int)
     p.add_argument('--replay-s', type=int); p.add_argument('--log-cap', type=int); p.add_argument('--leaf-max', type=int)
     for o in ('--rehearsal', '--offline', '--crash-after-state-write', '--pass-revoke'): p.add_argument(o, action='store_true')
     p = sub.add_parser('revoke')
     p.add_argument('--state-dir', required=True); p.add_argument('--upstream-map', action='append'); p.add_argument('--upstream-ca')
     p.add_argument('--expect-uid', type=int); p.add_argument('--rehearsal', action='store_true'); p.add_argument('--offline', action='store_true')
+    p.add_argument('--force', action='store_true')
     p = sub.add_parser('status')
     p.add_argument('--state-dir', required=True); p.add_argument('--log', required=True); p.add_argument('--window', type=int, default=86400)
+    p.add_argument('--ca-dir')    # default: ca beside the state dir (the box: /var/lib/claude-signin/ca)
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)
     for o in ('--root', '--extra', '--secret-file'): p.add_argument(o, action='append')
@@ -905,6 +1140,9 @@ def main():
     elif a.cmd == 'leaf': print(make_leaf(a.ca_dir, a.host.lower()))
     elif a.cmd == 'init':
         if not a.state_dir or bool(a.login) != bool(a.fake_login) or bool(a.token) != bool(a.fake_token): fail(2, 'init: see usage')
+        if bool(a.client_id and a.client_id.strip()) != bool(a.scope and a.scope.strip()): fail(2, 'init: --client-id and --scope go together')
+        if a.rehearsal and EUID == 0: fail(2, 'refused: --rehearsal never runs as uid 0')
+        if not a.client_id and not a.rehearsal: fail(2, 'init: --client-id and --scope are required (the refresh pin, W107 X2)')
         init(a)
     elif a.cmd == 'serve': serve(a)
     elif a.cmd == 'revoke': revoke(a)

@@ -69,7 +69,7 @@ lg() { [ -f $F/no-log ] || echo "$1" >>$LOG; }
 case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
   "auth login") mkdir -p ~/.claude; echo '{"oauthAccount": {"emailAddress": "owner@example.com"}}' >~/.claude.json
-    printf '{"claudeAiOauth": {"accessToken": "${REALS[0]}", "refreshToken": "${REALS[1]}", "expiresAt": 1}}' >~/.claude/.credentials.json ;;
+    printf '{"claudeAiOauth": {"accessToken": "${REALS[0]}", "refreshToken": "${REALS[1]}", "expiresAt": 1, "scopes": ["user:inference", "org:create_api_key", "bad scope"]}}' >~/.claude/.credentials.json ;;
   "auth logout") [ ! -f $F/logout-slow ] || { echo slow >$F/logout-started; ${real('sleep')} 3; }
     [ ! -f $F/logout-fail ] || { echo 'logout: network error'; exit 1; }
     [ ! -f $F/logout-mixed ] || { lg '{"host": "platform.claude.com", "method": "POST", "path": "/v1/oauth/token/revoke", "swapped": ["body"], "status": 400, "events": []}'
@@ -161,6 +161,8 @@ test('K2 run: lock, prechecks, user, installer, CA, nft, hidden token, sign-in, 
   const kills = log.split('\n').map((l, i) => (/^pkill -KILL -U 991/.test(l) ? i : -1)).filter((i) => i >= 0);
   assert.ok(kills.length >= 2 && kills.some((i) => i > at(log, /^python3 proxy.py scan /) && i < at(log, /^claude auth logout/)), `kills ${kills}`);
   assert.equal(at(log, /^shred -u .*credentials/), at(log, /^python3 proxy.py init /) + 1, 'shredded right after init');
+  // W107 X2/R3: the pin (Claude Code's client id, the granted scopes; a malformed word dropped) and a fresh state
+  assert.match(log, /^python3 proxy.py init .* --client-id 9d1c250a-e61b-44d9-88ed-5944d1962f5e --scope user:inference org:create_api_key --fresh$/m);
   const res = fs.readFileSync(r('home/owner/signin-proxy-kit-result.txt'), 'utf8');
   assert.match(res, /^verdict: login mode works/m); assert.match(res, /^cleanup: OK/m); assert.doesNotMatch(res, /--- proxy log ---/);
   assert.ok(gone(), 'kit state left');

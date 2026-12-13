@@ -12,16 +12,24 @@ Type=simple
 # Its own system user (made by claude-vm-install): it owns the real sign-in; no other unprivileged user reads it.
 User=claude-signin
 Group=claude-signin
-# LISTEN (the bridge's address), PORT and TUNNEL_ALLOW (--tunnel-allow per ALLOW_DOMAINS name, exact and
-# .SUFFIX), written by claude-vm-install from claude-vm.conf. $TUNNEL_ALLOW unbraced: split into words.
+# LISTEN (the bridge's address), PORT, CLIENT (the VM's address: any other source is closed at once, W107
+# review X4) and TUNNEL_ALLOW (--tunnel-allow per ALLOW_DOMAINS name, exact and .SUFFIX), written by
+# claude-vm-install from claude-vm.conf. $TUNNEL_ALLOW unbraced: split into words.
 EnvironmentFile=/etc/selfhost-box/claude-signin-proxy.env
-ExecStart=/usr/bin/python3 -I -B /usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py serve --state-dir /var/lib/claude-signin/state --ca-dir /var/lib/claude-signin/ca --log /var/log/claude-signin/proxy.jsonl --listen ${LISTEN} --port ${PORT} $TUNNEL_ALLOW
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py serve --state-dir /var/lib/claude-signin/state --ca-dir /var/lib/claude-signin/ca --log /var/log/claude-signin/proxy.jsonl --listen ${LISTEN} --port ${PORT} --client ${CLIENT} $TUNNEL_ALLOW
 Restart=always
 RestartSec=5
 UMask=0077
+# Review X4: a VM that floods it holds no more than this (the proxy also caps its open connections at 64).
+# W107 C5: each open connection is a thread and a tunnel adds one: 64 x 2 plus the main thread and an openssl
+# child stays under 256 (128 would refuse a thread before the proxy's own cap closes the connection).
+MemoryMax=512M
+TasksMax=256
 # It needs: its state, CA and log folders, outbound TCP, openssl (a new leaf). Nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/claude-signin /var/log/claude-signin
+# Review R5/X5: the box login's home (Claude Code that `claude-vm signin` runs) is not the service's to read or write.
+InaccessiblePaths=-/var/lib/claude-signin-login
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

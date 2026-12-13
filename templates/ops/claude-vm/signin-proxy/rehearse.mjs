@@ -31,7 +31,8 @@ fs.writeFileSync(join(T, 'real-login.json'), JSON.stringify({ claudeAiOauth: { a
 fs.writeFileSync(join(T, 'real-token'), `${real.token}\n`);
 const prefix = process.env.REHEARSE_FAKE_PREFIX || 'fake-';
 ok(['init', '--state-dir', S, '--fake-prefix', prefix, '--login', join(T, 'real-login.json'), '--fake-login', CREDS,
-  '--token', join(T, 'real-token'), '--fake-token', join(T, 'fake-token')]);
+  '--token', join(T, 'real-token'), '--fake-token', join(T, 'fake-token'), '--fresh',
+  '--client-id', '9d1c250a-e61b-44d9-88ed-5944d1962f5e', '--scope', 'user:inference user:profile user:sessions:claude_code']);
 fs.rmSync(join(T, 'real-login.json')); fs.rmSync(join(T, 'real-token'));
 const map = (h) => ['--upstream-map', `${h}=127.0.0.1:${stub.port}`];
 const proxy = spawn('python3', ['-I', '-B', PROXY, 'serve', '--state-dir', S, '--ca-dir', KIT, '--log', LOG, '--rehearsal', '--offline',

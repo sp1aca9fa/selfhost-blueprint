@@ -196,6 +196,57 @@ test('verify fails when a rule was added, the table is gone, or a chain is missi
   assert.deepEqual(run(['verify']), { code: 1, out: 'claude-vm-wall: FAIL: table inet claude_vm_wall is missing\n' });
 });
 
+// W107 review X8: with SIGNIN_PROXY=on the input chain accepts the VM's address to the proxy's port on the bridge
+// address (tcp), nothing more; off, no such rule. A conf or template change since the load fails verify.
+test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to the box\'s port; verify fails once the conf changed since the load', (t) => {
+  const rule = 'iifname "virbr-claude" ip saddr 192.168.123.10 ip daddr 192.168.123.1 tcp dport 3129 accept';
+  assert.equal(run(['load']).code, 0);
+  assert.doesNotMatch(loaded(), /3129|saddr 192\.168\.123\.10/, 'off: no rule');
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
+  assert.deepEqual(run(['verify']), { code: 1, out: 'claude-vm-wall: FAIL: the conf or the template changed since the wall was loaded (claude-vm-wall load)\n' });
+  assert.equal(run(['load']).code, 0);
+  const t1 = loaded(), input = t1.slice(t1.indexOf('chain input'), t1.indexOf('\n  }', t1.indexOf('chain input')));
+  assert.equal(t1.split(rule).length - 1, 1, t1);
+  assert.ok(input.includes(rule), 'in the input chain');
+  assert.ok(input.indexOf(rule) < input.indexOf('iifname "virbr-claude" drop'), 'before the drop');
+  assert.equal((t1.match(/tcp dport 3129/g) || []).length, 1, 'nothing more');
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  // W107 chunk C: the guest wall's twin, the VM to the box's bridge address at that port only, before the private drop
+  const gw = render(join(VM, 'guest/guest-wall.nft')).out;
+  assert.equal((gw.match(/tcp dport/g) || []).length, 1, gw);
+  assert.match(gw, /\n\s*ip daddr 192\.168\.123\.1 tcp dport 3129 accept\n[^]*ip daddr @private4 drop/);
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login', SIGNIN_PROXY_PORT: '3130' });
+  assert.equal(run(['verify']).code, 1, 'a new port');
+  assert.equal(run(['load']).code, 0);
+  assert.match(loaded(), /tcp dport 3130 accept/);
+  // a wall loaded before this check (no render hash): verify fails until a load
+  fs.rmSync(r(`${RN}/claude-vm-wall.render.sha256`));
+  assert.equal(run(['verify']).code, 1);
+  conf();
+  assert.equal(run(['load']).code, 0);
+  assert.doesNotMatch(loaded(), /dport 31(29|30)/, 'off again: gone');
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  if (NFT) {
+    conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
+    const h = render(join(VM, 'claude-vm-wall.nft'));
+    w(join(T, 'host-on.nft'), `${h.out}add element ${TBL} wan4 { 203.0.113.7 }\n`);
+    const p = spawnSync(NFT, ['-c', '-f', join(T, 'host-on.nft')], { encoding: 'utf8' });
+    if (p.status !== 0) assert.equal(p.stderr, 'netlink: Error: cache initialization failed: Operation not permitted\n');
+  }
+});
+
+test('X8 / review R4: SIGNIN_PROXY=on with SIGNIN_MODE=token, or a port out of range, is refused before nft runs', () => {
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'token' });
+  let a = run(['load']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /SIGNIN_PROXY=on in .* needs SIGNIN_MODE=login \(it has token\)/);
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login', SIGNIN_PROXY_PORT: '70000' });
+  a = run(['load']);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /SIGNIN_PROXY_PORT='70000' .* is not a port/);
+  assert.ok(!nftLog().some((l) => l === 'nft -f -'));
+});
+
 // set-wan
 test('set-wan: a new valid address replaces the kept one and reloads; the same one changes nothing', () => {
   w(r(`${ST}/claude-vm-wan4`), '203.0.113.7\n');
@@ -391,7 +442,9 @@ test('the network, slice and guest wall templates render with the conf values an
   assert.match(slice.out, /\[Slice\]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n$/);
   const g = render(join(VM, 'guest/guest-wall.nft'));
   assert.equal(g.code, 0, g.out);
-  assert.match(g.out, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept\n\s*meta nfproto ipv6 drop\n\s*ip daddr @private4 drop/);
+  // W107 chunk C: proxy off, the sign-in line is empty, so nothing but DNS and DHCP reaches a private address
+  assert.match(g.out, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept\n(\s*#[^\n]*\n)?\s*\n\s*meta nfproto ipv6 drop\n\s*ip daddr @private4 drop/);
+  assert.doesNotMatch(g.out, /tcp dport/);
   // Fix 1a item 14: DHCP (udp 67) goes only to the broadcast address and the host, never to any LAN host.
   assert.match(g.out, /^\s*ip daddr \{ 255\.255\.255\.255, 192\.168\.123\.1 \} udp dport 67 accept$/m);
   assert.doesNotMatch(g.out, /^\s*udp dport 67 accept$/m);

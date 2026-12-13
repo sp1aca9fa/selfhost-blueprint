@@ -215,6 +215,13 @@ put "$t" "$ETC/sandbox.conf" 644
 if [ "$SIGNIN_PROXY" = off ]; then rm -f "$CC/signin-ca.pem"; else put "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" 644; fi
 printf 'SIGNIN_PROXY=%s\n' "$SIGNIN_PROXY" >"$t"
 put "$t" "$ETC/signin-proxy.conf" 644
+# W107 chunk C: the VM's own wall as install.sh rendered it (the sign-in proxy's port open only with the proxy on).
+# A changed wall is loaded before it is put, so a file that does not load never replaces the one that does.
+! grep -q '@[A-Z0-9_]*@' "$GLIB/guest-wall.nft" || fail "guest-wall.nft in the setup bundle is not rendered: run sudo claude-vm-install again"
+if ! cmp -s "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft"; then
+  nft -f "$GLIB/guest-wall.nft" || fail "the VM's own wall did not load (nft -f above): /etc/claude-vm/guest-wall.nft keeps the last one"
+fi
+put "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft" 644
 rm -f "$t"
 U=0
 for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done

@@ -36,7 +36,9 @@ UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service c
 TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 # W107 (G52 part 5): the sign-in proxy, an app of the box (never in not-apps), under its own system user.
-SPU=claude-signin SPD="$R/var/lib/claude-signin" SPL="$R/var/log/claude-signin"
+# W107 review R5/X5: the box login's own home (Claude Code installed there for `claude-vm signin`), apart from
+# the proxy's folders: the unit cannot write it (outside its ReadWritePaths, and inaccessible to it).
+SPU=claude-signin SPD="$R/var/lib/claude-signin" SPL="$R/var/log/claude-signin" SPLG="$R/var/lib/claude-signin-login"
 SPENV="$R/etc/selfhost-box/claude-signin-proxy.env" SPUNIT="$SD/claude-signin-proxy.service"
 # W111: the branch sync, an app of the box (its timer joins selfhost-apps.target, so box-stop waits for it; never
 # in not-apps); its state and mirrors folders are the owner's (ProtectHome stops it making its own), its
@@ -181,7 +183,7 @@ if [ "$UN" = 1 ]; then
     change cp "$W/ak" "$ak"
   fi
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
-  [ ! -d "$SPD" ] || echo "$NAME: kept ${SPD#"$R"} (the real Claude sign-in, if one was made: claude-vm signout before an uninstall ends it) and ${SPL#"$R"}, owned by the system user $SPU"
+  [ ! -d "$SPD" ] || echo "$NAME: kept ${SPD#"$R"} (the real Claude sign-in, if one was made: claude-vm signout before an uninstall ends it), ${SPLG#"$R"} and ${SPL#"$R"}, owned by the system user $SPU"
   echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record and the trips' incident folders), ${JDROP#"$R"} (the box journal's 30 days: removed, journald would delete its logs past its 4 GB default), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
   echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-*}"
   echo "$NAME: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %(refname)' refs/remotes/box | git update-ref --stdin (in each repo, as claude)"
@@ -397,20 +399,46 @@ if [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ];
 elif [ "$GUP" = 1 ]; then change systemctl restart claude-vm-guard.service; fi
 [ "$DRY" = 1 ] || systemctl is-active --quiet claude-vm-guard.service || fail "claude-vm-guard.service does not run (journalctl -u claude-vm-guard): no VM starts without it"
 # W107 (G52 part 5): the sign-in proxy, with SIGNIN_PROXY=on only: its user, folders (each its own, 0700, never
-# a link), CA (made once, as that user), the unit's env from the conf (the bridge's address, the port, the
-# tunnel list from ALLOW_DOMAINS) and the unit; a change to either or to proxy.py restarts a running one.
+# a link), CA (made once, as that user), the unit's env from the conf (the bridge's address, the port, the VM's
+# address as its only client, the tunnel list from ALLOW_DOMAINS) and the unit; a change to either or to
+# proxy.py restarts a running one. Off (review R4): a unit left from on is stopped and disabled; its state (a
+# held sign-in) stays until `sudo claude-vm signout`.
 if [ "$SIGNIN_PROXY" = on ]; then
   getent passwd "$SPU" >/dev/null || change useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SPU"
-  for d in "$SPD" "$SPD/state" "$SPD/ca" "$SPL"; do
+  # Review R5: root makes and chowns (-h: never through a link) only the folders whose parent is root's
+  # (/var/lib, /var/log); the two inside claude-signin's own folder are made and chmod-ed as that user, so a
+  # link it planted there is never followed by root (chown -h changes only a link itself).
+  for d in "$SPD" "$SPLG" "$SPL"; do
     [ ! -L "$d" ] || fail "$d is a link: remove it and run this again"
-    [ "$(stat -c '%U %G %a' "$d" 2>/dev/null)" = "$SPU $SPU 700" ] || { change install -d -m 700 "$d"; change chown "$SPU:$SPU" "$d"; }
+    [ "$(stat -c '%U %G %a' "$d" 2>/dev/null)" = "$SPU $SPU 700" ] || { change install -d -m 700 "$d"; change chown -h "$SPU:$SPU" "$d"; }
   done
-  [ -e "$SPD/ca/ca.pem" ] || change runuser -u "$SPU" -- /usr/bin/python3 -I -B "${VMLIB#"$R"}/signin-proxy/proxy.py" ca "${SPD#"$R"}/ca"
+  for d in "$SPD/state" "$SPD/ca"; do
+    [ ! -L "$d" ] || fail "$d is a link: remove it and run this again"
+    [ -e "$d" ] || [ ! -d "$SPD" ] || change runuser -u "$SPU" -- /bin/mkdir -m 700 "${d#"$R"}"
+    [ "$(stat -c '%U %G' "$d" 2>/dev/null)" = "$SPU $SPU" ] || change chown -h "$SPU:$SPU" "$d"
+    [ "$(stat -c '%a' "$d" 2>/dev/null)" = 700 ] || change runuser -u "$SPU" -- /bin/chmod 700 "${d#"$R"}"
+    [ "$DRY" = 1 ] || { [ -d "$d" ] && [ ! -L "$d" ]; } || fail "$d is not a folder (or became a link): remove it and run this again"
+  done
+  # W107 review R1: a CA that ends within 30 days (the first kit's lasted 30) or cannot be read is made again (5
+  # years), read and replaced as claude-signin. The new public half goes to the VM in this run's guest setup
+  # (signin-ca.pem below changes its stamp), and a running proxy restarts on it. W107 C7: whenever a CA is made
+  # (none there, or a new one), the leaves left in the folder go first: a leaf signed by another CA never serves.
+  spca=0
+  if [ ! -e "$SPD/ca/ca.pem" ]; then spca=1
+  elif ! runuser -u "$SPU" -- /usr/bin/openssl x509 -checkend $((30 * 86400)) -noout -in "${SPD#"$R"}/ca/ca.pem" >/dev/null 2>&1; then
+    spca=2
+    echo "$NAME: the sign-in proxy's CA ends within 30 days or cannot be read: a new one is made, and the VM gets it in this run's guest setup"
+  fi
+  if [ "$spca" != 0 ]; then
+    change runuser -u "$SPU" -- /bin/sh -c 'rm -f -- "$1"/*.pem' _ "${SPD#"$R"}/ca/leaves"
+    change runuser -u "$SPU" -- /usr/bin/python3 -I -B "${VMLIB#"$R"}/signin-proxy/proxy.py" ca "${SPD#"$R"}/ca"
+  fi
   ta=""
   for d in $ALLOW_DOMAINS; do ta+=" --tunnel-allow $d --tunnel-allow .$d"; done
-  printf 'LISTEN=%s\nPORT=%s\nTUNNEL_ALLOW=%s\n' "$HOST_IP" "$SIGNIN_PROXY_PORT" "${ta# }" >"$W/sp.env"
+  printf 'LISTEN=%s\nPORT=%s\nCLIENT=%s\nTUNNEL_ALLOW=%s\n' "$HOST_IP" "$SIGNIN_PROXY_PORT" "$VM_IP" "${ta# }" >"$W/sp.env"
   put "$W/sp.env" "$SPENV" 644
   SPUP=$PUT
+  [ "$spca" = 0 ] || SPUP=1
   put "$SRC/claude-signin-proxy.service" "$SPUNIT" 644
   [ "$PUT" = 0 ] || { SPUP=1; change systemctl daemon-reload; }
   sha256sum <"$SRC/signin-proxy/proxy.py" | cut -d' ' -f1 >"$W/sp-code"
@@ -419,6 +447,12 @@ if [ "$SIGNIN_PROXY" = on ]; then
   # Enabled now; it starts at the first sign-in (its condition), and a running one restarts on a change.
   [ "$(systemctl is-enabled claude-signin-proxy.service 2>/dev/null)" = enabled ] || change systemctl enable claude-signin-proxy.service
   [ "$SPUP" = 0 ] || ! systemctl is-active --quiet claude-signin-proxy.service || change systemctl restart claude-signin-proxy.service
+  # Review R4: the first switch to the proxy: `claude-vm signin` signs the VM's own Claude out first.
+  [ -s "$SPD/state/state.json" ] || echo "$NAME: SIGNIN_PROXY=on: next, sudo claude-vm signin (it signs the VM's own Claude out first; docs/claude-vm.md section 11)"
+elif [ -e "$SPUNIT" ]; then
+  ! systemctl is-active --quiet claude-signin-proxy.service || change systemctl stop claude-signin-proxy.service
+  [ "$(systemctl is-enabled claude-signin-proxy.service 2>/dev/null)" != enabled ] || change systemctl disable claude-signin-proxy.service
+  [ ! -s "$SPD/state/state.json" ] || echo "$NAME: SIGNIN_PROXY=off: claude-signin-proxy.service stopped and disabled; the box still holds its sign-in: sudo claude-vm signout ends it upstream, then claude-vm signin signs the VM in on its own"
 fi
 if [ -e "$AAP" ] && ! grep -qxF "$AALINE" "$AAL" 2>/dev/null; then
   { cat "$AAL" 2>/dev/null || true; echo "$AALINE"; } >"$W/aa-local"
@@ -624,13 +658,24 @@ for d in "$SYST" "$R$OHOME/.local/share/claude-vm/sync"; do [ ! -d "$d" ] || [ "
 GDIR=/usr/local/lib/claude-vm
 mkdir "$W/g"
 cp -R "$SRC/guest/." "$W/g/"
+# W107 chunk C: the guest wall as the VM loads it (guest-setup.sh puts it in /etc/claude-vm and loads it when it
+# changed), so switching the proxy on or off reaches a VM that exists; user-data renders the same file at first boot.
+render "$SRC/guest/guest-wall.nft" >"$W/g/guest-wall.nft" || fail "cannot render guest/guest-wall.nft"
 fpub="$(cut -d' ' -f1,2 "$FKEY.pub" 2>/dev/null)" || fpub=""
 [ -n "$fpub" ] || fpub="ssh-ed25519 (made at install)"
 # W107: with SIGNIN_PROXY=on the VM's Claude goes through the box's proxy and trusts its kit CA (public half only).
 spx=off
 if [ "$SIGNIN_PROXY" = on ]; then
   spx="$HOST_IP:$SIGNIN_PROXY_PORT"
-  if [ -f "$SPD/ca/ca.pem" ]; then cp "$SPD/ca/ca.pem" "$W/g/signin-ca.pem"
+  if [ -f "$SPD/ca/ca.pem" ]; then
+    # W107 S1: read as claude-signin (the folder is its own: a link it put there reaches only what that user may
+    # read), at most 64 KiB, and checked on the box to be exactly one PEM certificate before it goes to the VM
+    runuser -u "$SPU" -- /usr/bin/head -c 65537 -- "${SPD#"$R"}/ca/ca.pem" >"$W/g/signin-ca.pem" 2>/dev/null ||
+      fail "cannot read ${SPD#"$R"}/ca/ca.pem as $SPU"
+    { [ "$(wc -c <"$W/g/signin-ca.pem")" -le 65536 ] && [ "$(grep -c '^-----BEGIN ' "$W/g/signin-ca.pem")" = 1 ] &&
+      [ "$(grep -c '^-----END ' "$W/g/signin-ca.pem")" = 1 ] && grep -qx -- '-----BEGIN CERTIFICATE-----' "$W/g/signin-ca.pem" &&
+      openssl x509 -noout -in "$W/g/signin-ca.pem" >/dev/null 2>&1; } ||
+      fail "${SPD#"$R"}/ca/ca.pem is not exactly one PEM certificate (nothing went to the VM): remove it and run sudo claude-vm-install again, which makes a new CA"
   elif [ "$DRY" = 1 ]; then echo "(dry run: the kit CA is made at install, so the guest's signin-ca.pem is shown missing)"
   else fail "SIGNIN_PROXY=on but ${SPD#"$R"}/ca/ca.pem is missing"; fi
 fi

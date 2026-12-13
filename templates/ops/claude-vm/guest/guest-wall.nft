@@ -18,6 +18,8 @@ table inet claude_guest_wall {
     # DHCP: the broadcast DISCOVER and the renewal to the host only.
     ip daddr { 255.255.255.255, @HOST_IP@ } udp dport 67 accept
     ip daddr @HOST_IP@ meta l4proto { tcp, udp } th dport 53 accept
+    # W107: with SIGNIN_PROXY=on the box's sign-in proxy (its bridge address and port, tcp); off: an empty line.
+    @SIGNIN_GUEST_WALL@
     meta nfproto ipv6 drop
     ip daddr @private4 drop
   }

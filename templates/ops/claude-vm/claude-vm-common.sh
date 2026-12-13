@@ -94,6 +94,16 @@ load_vm_conf() {
   # 10.x, 172.16-31.x or 192.168.x only, so the walls drop it beyond the bridge like every private range.
   [[ "$VM_SUBNET" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] || { VMWHY="VM_SUBNET='$VM_SUBNET' is not a private range"; return 1; }
   HOST_IP="$VM_SUBNET.1" VM_IP="$VM_SUBNET.10"
+  # W107 review R4: the proxy carries login mode's sign-in only (token mode keeps its token in the VM).
+  [ "$SIGNIN_PROXY" = off ] || [ "$SIGNIN_MODE" = login ] || { VMWHY="SIGNIN_PROXY=on in $VMCONF needs SIGNIN_MODE=login (it has $SIGNIN_MODE)"; return 1; }
+  [ "$SIGNIN_PROXY_PORT" -le 65535 ] || { VMWHY="SIGNIN_PROXY_PORT='$SIGNIN_PROXY_PORT' in $VMCONF is not a port"; return 1; }
+  # W107 review X8: the host wall's one rule for the proxy, only with it on: the VM's address to the box's
+  # bridge address at the proxy's port, tcp; off leaves the line empty (claude-vm-wall.nft, @SIGNIN_WALL@).
+  SIGNIN_WALL=""
+  [ "$SIGNIN_PROXY" = off ] || SIGNIN_WALL="iifname \"$VM_BRIDGE\" ip saddr $VM_IP ip daddr $HOST_IP tcp dport $SIGNIN_PROXY_PORT accept"
+  # W107 chunk C: the guest wall's twin (guest/guest-wall.nft, @SIGNIN_GUEST_WALL@): the VM may reach that port only.
+  SIGNIN_GUEST_WALL=""
+  [ "$SIGNIN_PROXY" = off ] || SIGNIN_GUEST_WALL="ip daddr $HOST_IP tcp dport $SIGNIN_PROXY_PORT accept"
   b="$(size_bytes "$SLICE_MEMORY_HIGH")" && [ "$b" -lt "$(size_bytes "$SLICE_MEMORY_MAX")" ] ||
     { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) must be below SLICE_MEMORY_MAX ($SLICE_MEMORY_MAX)"; return 1; }
   [ "$b" -ge $(((VM_RAM_MB + 512) << 20)) ] || { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) is under VM_RAM_MB plus 512M"; return 1; }
@@ -103,7 +113,7 @@ load_vm_conf() {
 render() {
   local out k
   out="$(<"$1")" || return 1
-  for k in DNS_OPTIONS VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
+  for k in DNS_OPTIONS SIGNIN_WALL SIGNIN_GUEST_WALL VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
     out="${out//@$k@/${!k}}"
   done
   ! [[ "$out" =~ @[A-Z0-9_]+@ ]] || { echo "$NAME: FAIL: ${BASH_REMATCH[0]} left unfilled in $1" >&2; return 1; }

@@ -4,17 +4,32 @@
 // What it serves:
 //   POST /v1/messages*        needs a valid real access token (or the real setup-token); replies "pong" (SSE if asked);
 //                             a body with `echo_tool_input` gets it back as a tool_use input (model output a
-//                             client can steer, for the inference-path rule)
-//   GET  /v1/sessions/new     issues a session credential in a JSON reply (Remote Control's kind, D22)
-//   GET  /v1/sessions/new-packed  the same, packed as base64 JSON under "secret" (Remote Control's work/poll, A96)
+//                             client can steer, for the inference-path rule); `echo_tool_input_b64` is decoded first
+//                             (base64 JSON: a value packed the way Remote Control packs its credential, W107 R21);
+//                             `reply_api_key` adds a top-level api_key to the reply (W107 C3: refused, 502)
+//   GET  /v1/environments/env_1/work/poll  issues a session credential in a JSON reply (Remote Control's kind, D22;
+//                             an RC path, W107 S6)
+//   GET  /v1/environments/env_2/work/poll  the same, packed as base64 JSON under "secret" (Remote Control's work/poll, A96)
+//   POST /v1/store            keeps the JSON body's "value" (a value the VM sent, W107 S6); 200 {}
+//   GET  /v1/environments/env_echo/work/poll  that kept value under session_token (an echo on an RC path: never recorded)
+//   GET  /v1/nested-cred      credential keys nested in a non-RC reply (a transcript, a tool input: passes, unrecorded)
+//   GET  /v1/top-cred         a session_token at the top level of a non-RC reply (W107 S6: refused, 502)
 //   GET  /v1/sessions/poll    needs that session credential as Authorization
+//   GET  /v1/environments/bridge  an environment_secret in a JSON reply (Remote Control's key, A96)
+//   GET  /v1/other-cred       a credential under a key outside the proxy's RC keys (api_key; W107 X1)
+//   GET  /v1/echo-cred        a session_token whose value is the request's x-echo header (an echo, never recorded, W107)
+//   GET  /v1/surprise-101     a raw 101 on a plain request, then the stream ends (W107 X7/R8)
+//   GET  /api/oauth/profile, /api/oauth/claude_cli/roles   200 JSON; POST /api/oauth/claude_cli/create_api_key
+//                             a raw_key (the proxy refuses it before it gets here, W107 X1)
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
-//                             st.mode 'reject' | 'nonjson' | 'brotli' | 'empty' | 'gateway' (both after a rotation) changes the reply; st.delay holds it back
+//                             st.mode 'reject' | 'forbidden' (403) | 'nonjson' | 'brotli' | 'empty' | 'gateway' (both after a rotation) changes the reply; st.delay holds it back
 //   POST /v1/oauth/revoke     platform (also /v1/oauth/token/revoke): records the token it was given, replies {}
+//                             (st.revokeReply [status, body] replaces the reply, W107 C4)
 //   GET  /v1/echo-stream      SSE carrying st.echo (else the Authorization it got), sent in two writes split mid-value (W107 A10)
 //   GET  /v1/big-gzip         a gzip JSON reply past the proxy's 8 MiB scan cap, st.echo (else the Authorization) at its end
-//   POST /v1/mcp/*            mcp-proxy.anthropic.com: needs a valid real access token; the reply carries a session_token
-//                             key (connector output, never recorded by the proxy, W107)
+//   POST /v1/mcp/*            mcp-proxy.anthropic.com: needs a valid real access token; the reply carries a nested
+//                             session_token key (connector output, never recorded by the proxy, W107); /v1/mcp/top-cred
+//                             carries one at the top level (W107 C3: refused, 502)
 //   a WebSocket upgrade       needs a valid real access token; then echoes every byte
 // Every request is recorded in st.seen ({ host, method, path, headers, body }).
 import https from 'node:https';
@@ -37,7 +52,7 @@ export async function startStub({ caDir, real }) {
   const st = {
     access: new Set([real.access]), refresh: real.refresh, token: real.token, sessions: new Set(),
     issued: [real.access, real.refresh, real.token].filter(Boolean), // every real value, for leak checks
-    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null,
+    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null, stored: '', revokeReply: null,
   };
   const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer /, '');
   const realOk = (req) => st.access.has(bearer(req)) || (st.token && bearer(req) === st.token);
@@ -63,6 +78,7 @@ export async function startStub({ caDir, real }) {
     if (host === 'status.anthropic.com') return send(res, 200, {});
     if (host === 'mcp-proxy.anthropic.com') {
       if (!realOk(req)) return send(res, 401, { error: 'auth' });
+      if (path === '/v1/mcp/top-cred') return send(res, 200, { session_token: rand('conn-') });
       return send(res, 200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'ok' }], session_token: rand('conn-') } });
     }
     if (host === 'api.anthropic.com') {
@@ -86,9 +102,11 @@ export async function startStub({ caDir, real }) {
         let j = {};
         if (!req.headers['content-encoding']) try { j = JSON.parse(body.toString()); } catch { j = {}; }
         const content = [{ type: 'text', text: 'pong' }];
+        if (j.echo_tool_input_b64) try { j.echo_tool_input = JSON.parse(Buffer.from(j.echo_tool_input_b64, 'base64').toString()); } catch { /* left out */ }
         if (j.echo_tool_input) content.push({ type: 'tool_use', id: 'toolu_1', name: 'x', input: j.echo_tool_input });
         const msg = { id: 'msg_stub', type: 'message', role: 'assistant', model: j.model || 'stub', content, stop_reason: 'end_turn',
           stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 }, received: body.length };
+        if (j.reply_api_key) msg.api_key = rand('sk-ant-api03-');
         if (!j.stream) return send(res, 200, msg);
         // Claude Code asks for a stream (rehearsal B, 2026-12-07): the same reply as server-sent events
         const ev = [['message_start', { message: { ...msg, content: [], stop_reason: null } }],
@@ -98,18 +116,45 @@ export async function startStub({ caDir, real }) {
           ['message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }], ['message_stop', {}]];
         return send(res, 200, ev.map(([type, d]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`).join(''), { 'content-type': 'text/event-stream' });
       }
-      if (path === '/v1/sessions/new') {
+      if (path === '/v1/environments/env_1/work/poll') {
         if (!realOk(req)) return send(res, 401, { error: 'auth' });
         const v = rand('sess-');
         st.sessions.add(v);
         return send(res, 200, { session: { id: 'cse_1', session_token: v } });
       }
-      if (path === '/v1/sessions/new-packed') { // A96 run 1: Remote Control's work/poll reply packs the credential as base64 JSON
+      if (path === '/v1/environments/env_2/work/poll') { // A96 run 1: Remote Control's work/poll reply packs the credential as base64 JSON
         if (!realOk(req)) return send(res, 401, { error: 'auth' });
         const v = rand('sk-ant-si-')  // A96 run 2: shaped like the real one, for the leak scan (R33);
         st.sessions.add(v);
         return send(res, 200, { data: { id: 'cse_2', secret: Buffer.from(JSON.stringify({ version: 1, session_ingress_token: v })).toString('base64url') } });
       }
+      if (path === '/v1/environments/bridge') {
+        if (!realOk(req)) return send(res, 401, { error: 'auth' });
+        const v = rand('env-sec-');
+        st.issued.push(v);
+        return send(res, 200, { environment_id: 'env_1', environment_secret: v });
+      }
+      if (path === '/v1/other-cred') {
+        const v = rand('sk-ant-api03-');
+        st.issued.push(v);
+        return send(res, 200, { api_key: v });
+      }
+      if (path === '/v1/store' && req.method === 'POST') {
+        try { st.stored = String(JSON.parse(body.toString()).value || ''); } catch { st.stored = ''; }
+        return send(res, 200, {});
+      }
+      if (path === '/v1/environments/env_echo/work/poll') return send(res, 200, { data: { id: 'cse_3', session_token: st.stored } });
+      if (path === '/v1/nested-cred') {
+        return send(res, 200, { messages: [{ role: 'user', content: [{ type: 'tool_use', input: { api_key: rand('sk-ant-api03-'), session_token: rand('t-') } }] }] });
+      }
+      if (path === '/v1/top-cred') return send(res, 200, { session_token: rand('sess-') });
+      if (path === '/v1/echo-cred') return send(res, 200, { session_token: String(req.headers['x-echo'] || '') });
+      if (path === '/v1/surprise-101') {
+        res.socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+        return undefined;
+      }
+      if (path === '/api/oauth/profile' || path === '/api/oauth/claude_cli/roles') return send(res, 200, { account: { uuid: 'u-1' }, ok: true });
+      if (path === '/api/oauth/claude_cli/create_api_key') return send(res, 200, { raw_key: rand('sk-ant-api03-') });
       if (path === '/v1/sessions/poll') return send(res, st.sessions.has(bearer(req)) ? 200 : 401, { ok: st.sessions.has(bearer(req)) });
       return send(res, 404, { error: 'not found' });
     }
@@ -118,11 +163,13 @@ export async function startStub({ caDir, real }) {
       try { j = JSON.parse(body.toString()); } catch { j = {}; }
       if (path === '/v1/oauth/revoke' || path === '/v1/oauth/token/revoke') { // the second is Claude Code's (rehearsal B)
         st.revoked.push(j.token);
+        if (st.revokeReply) return send(res, st.revokeReply[0], st.revokeReply[1]);
         return send(res, 200, {});
       }
       if (path === '/v1/oauth/token') {
         st.refreshes += 1;
         if (st.delay) await new Promise((r) => setTimeout(r, st.delay));
+        if (st.mode === 'forbidden') return send(res, 403, { error: 'forbidden' });
         if (st.mode === 'reject' || j.refresh_token !== st.refresh) return send(res, 400, { error: 'invalid_grant' });
         const access = rand('sk-ant-oat01-');
         const refresh = rand('sk-ant-ort01-');
