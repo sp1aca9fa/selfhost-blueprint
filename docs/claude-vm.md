@@ -164,10 +164,12 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `refs/remotes/origin`, so the protected `main` and `origin/main` files cannot be taken away by
   moving their folder. The sessions also may not write the reflogs root's fetches and the move of
   `main` append to: in a main checkout `logs/HEAD`, `logs/ORIG_HEAD` and `logs/refs/heads/main`, and
-  in every git folder, submodules' included, the folders `logs/refs/remotes/origin` (every origin
-  branch) and `logs/refs/remotes/box` (the PC's branches), all made by setup. `logs`, `logs/refs`,
-  `logs/refs/heads` (main checkouts), `logs/refs/remotes` and the two remote folders are pinned the
-  same way, so no link can stand there between the fetch's link check and its write. The pins keep the contents writable: a session
+  in every git folder, submodules' included, the folders `refs/remotes` and `logs/refs/remotes` (every
+  origin branch and the PC's branches, only root's fetches write there), all made by setup. Not `origin`
+  and `box` below them: git removes those as empty folders when their last branch goes, which every
+  verify's sync test does. A link at a folder below them would turn root's fetch into a write or a
+  delete where it points (the PC's branches pruned into `refs/heads`, `main` included). `logs`, `logs/refs`,
+  `logs/refs/heads` (main checkouts) and `logs/refs/remotes` are pinned the same way, so no link can stand there between the fetch's link check and its write. The pins keep the contents writable: a session
   still makes and moves its `vm/*` branches. A change to that list restarts the units that run (their sessions end).
   The repos' git folders have no `commondir`; root's git and `vm-git-serve` pin `GIT_COMMON_DIR`.
 - Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once.

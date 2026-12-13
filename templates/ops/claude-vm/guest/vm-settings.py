@@ -48,11 +48,15 @@ HOME_DENY_WRITE = [".ssh", ".bash_profile", ".bash_login", ".bash_logout", ".pro
 # --spawn worktree) does not follow it.
 # Part 2a F-2: the reflogs root's fetch and the move of main append to (git follows a link there); fetch_pre
 # refuses a link before each fetch, and these denies close the seconds between that check and the write.
-# REFLOGS: the move of main's, required in a main checkout only (denied elsewhere when there). REMOTE_LOGS (part 2a review item 1): the folders under which root's fetch of origin (every
+# REFLOGS: the move of main's, required in a main checkout only (denied elsewhere when there). REMOTE_LOGS (part 2a review item 1): the folder under which root's fetch of origin (every
 # branch) and recv's fetch of box/pc/* append, denied whole in every git folder, submodules' included (a deny
-# on a folder holds for files made under it later; sessions never write remote reflogs).
+# on a folder holds for files made under it later; sessions never write remote reflogs). The folder itself, not
+# origin and box below it: git removes logs/refs/remotes/<x> as an empty parent when its last ref goes (every
+# verify's recv none does), never logs/refs/remotes (part 2a re-review N1). refs/remotes the same way (re-review
+# A): lock and rename replace a link at a ref file but follow one at a folder (refs/remotes/box/pc -> ../../heads
+# would let recv's prune delete main); sessions never write remote refs (every fetch runs as root's gitc).
 REFLOGS = ["logs/HEAD", "logs/ORIG_HEAD", "logs/refs/heads/main"]
-REMOTE_LOGS = ["logs/refs/remotes/origin", "logs/refs/remotes/box"]
+REMOTE_LOGS = ["refs/remotes", "logs/refs/remotes"]
 GIT_DENY = ["hooks", "config", "HEAD", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main",
             "packed-refs"] + REFLOGS + REMOTE_LOGS
 GIT_REQUIRED = ["hooks", "config", "HEAD", "packed-refs"]

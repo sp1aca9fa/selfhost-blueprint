@@ -98,6 +98,8 @@ if [ "$OP" = todo ]; then
 fi
 # No link where git writes the box's or origin's refs: git, as claude, would write through it wherever it
 # points (fetch_pre, shared with the base pin's fetch).
+# The sandbox also denies refs/remotes and logs/refs/remotes whole (part 2a re-review A), closing the seconds
+# between this check and the fetch.
 e="$(fetch_pre "$g")" || fail "$e"
 G=(gitc "$g" -C "$g" --git-dir="$g")
 

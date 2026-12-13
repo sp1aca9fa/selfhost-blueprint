@@ -228,9 +228,10 @@ keys_url() { echo "https://github.com/${SLUG[$1]}/settings/keys/new"; }
 # origin/main (C5: Claude Code's worktrees may start from it). No commondir (A84): Claude Code makes no
 # worktree from a git folder holding one; the "." an earlier setup wrote is removed, any other refused.
 # The reflogs vm-settings.py denies in a main checkout's git folder (its REFLOGS; part 2a F-2), and the remote
-# reflog folders it denies in every git folder (REMOTE_LOGS; part 2a review item 1).
+# reflog folder it denies in every git folder (REMOTE_LOGS; part 2a review item 1, the folder above origin and
+# box since re-review N1: git removes those as empty parents; refs/remotes too since re-review A).
 REFLOGS="logs/HEAD logs/ORIG_HEAD logs/refs/heads/main"
-REMOTE_LOGS="logs/refs/remotes/origin logs/refs/remotes/box"
+REMOTE_LOGS="refs/remotes logs/refs/remotes"
 ensure_gitdir() {
   local g="$1" h l
   [ -d "$g" ] && [ ! -L "$g" ] || fail "$g is not a git folder"
@@ -278,7 +279,8 @@ ensure_gitdir() {
     [ -d "$g/logs/refs/heads" ] || { CHANGED=1; asc /bin/mkdir -p "$g/logs/refs/heads"; }
     for h in $REFLOGS; do [ -e "$g/$h" ] || { CHANGED=1; asc /bin/sh -c ': >>"$1"' _ "$g/$h"; }; done
   fi
-  # part 2a review item 1: the remote reflog folders vm-settings.py denies in every git folder (REMOTE_LOGS)
+  # part 2a review item 1, re-review A: the remote ref and reflog folders vm-settings.py denies in every git folder
+  # (REMOTE_LOGS; refs/ always exists, so this works where the refs are packed)
   for h in $REMOTE_LOGS; do [ -d "$g/$h" ] || { CHANGED=1; asc /bin/mkdir -p "$g/$h"; }; done
   for h in packed-refs hooks refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD $REFLOGS $REMOTE_LOGS; do
     [ ! -e "$g/$h" ] || fix claude "$(stat -c %a "$g/$h")" "$g/$h"
@@ -395,8 +397,8 @@ check_gitdirs() {
 # sandbox denies (vm-settings.py GIT_DENY): renamed, a new folder with a planted origin/main or main would stand
 # where the deny was. These binds are read-write (BindPaths): only the folder itself can no longer be renamed, so
 # sessions still make, move and delete refs/heads/vm/* and commit on their branches. Part 2a F-2: also logs,
-# logs/refs, logs/refs/heads, logs/refs/remotes and logs/refs/remotes/origin, above the denied reflogs; part 2a
-# review item 1: logs/refs/remotes/box too, and a submodule's git folder gets its logs chain.
+# logs/refs, logs/refs/heads and logs/refs/remotes, above the denied reflogs (logs/refs/remotes itself denied since
+# re-review N1); part 2a review item 1: a submodule's git folder gets its logs chain.
 bind_paths() {
   local ino kind p rest q c parts
   [ -f "$GITDIRS" ] || return 0
@@ -407,10 +409,10 @@ bind_paths() {
     IFS=/ read -ra parts <<<"${rest#*/}"
     for c in "${parts[@]}"; do q="$q/$c"; echo "${q#"$R"}"; done
     [ "$kind" = git ] || continue
-    # A submodule's git folder: only the folders above its denied remote reflogs (part 2a review item 1; its refs
-    # are written by lock and rename, which replace a link, not follow it).
-    case "$p" in */.git/modules/*) for c in logs logs/refs logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do echo "${p#"$R"}/$c"; done; continue ;; esac
-    for c in refs refs/heads refs/remotes refs/remotes/origin logs logs/refs logs/refs/heads logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do echo "${p#"$R"}/$c"; done
+    # A submodule's git folder: the folders down to its denied remote ref and reflog folders (part 2a review item 1,
+    # re-review A: lock and rename replace a link at a ref file but follow one at a folder).
+    case "$p" in */.git/modules/*) for c in logs logs/refs logs/refs/remotes refs refs/remotes; do echo "${p#"$R"}/$c"; done; continue ;; esac
+    for c in refs refs/heads refs/remotes refs/remotes/origin logs logs/refs logs/refs/heads logs/refs/remotes; do echo "${p#"$R"}/$c"; done
   done <"$GITDIRS" | sort -u
 }
 # bind_check: every recorded path under $CODE has only A-Za-z0-9._/- (systemd would split or unquote others).
