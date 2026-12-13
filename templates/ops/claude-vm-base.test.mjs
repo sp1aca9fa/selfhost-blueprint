@@ -163,6 +163,14 @@ test('base pin with no shas pins and installs origin/main of both repos: only th
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, new RegExp(`^base ${b} current\nrules ${p} current\nvm-sync-ops: OK: base install\n$`));
   assert.equal(fs.statSync(opt('base', b, 'tools/usage.mjs')).mtimeMs, m);
+  // part 2a review item 3: a run cut off after the swap of current left the state naming another copy (or none):
+  // the next run, current, repairs it
+  w(join(GROOT, 'var/lib/claude-vm/base.sha'), `${'0'.repeat(40)}\n`);
+  fs.rmSync(join(GROOT, 'var/lib/claude-vm/rules.sha'));
+  a = ops(['base', 'install']);
+  assert.match(a.out, new RegExp(`^base ${b} current\nrules ${p} current\n`));
+  assert.equal(st('base.sha'), b);
+  assert.equal(st('rules.sha'), p);
 });
 
 test('base install follows only the pin, never origin/main; status shows the pin behind and the links, red on any fault', () => {
@@ -593,6 +601,11 @@ test('part 2a todo: only the listed paths at the given sha, root modes, dot file
   assert.ok(fs.statSync(opt('todo/pending')).isDirectory());
   a = ops(['todo', PV, s1]);
   assert.equal(a.out, `todo ${PV} ${s1} current\n`);
+  // part 2a review item 3: the state naming an older copy (a run cut off after the swap): repaired, current
+  w(join(GROOT, `var/lib/claude-vm/todo-${PV}.sha`), `${'0'.repeat(40)}\n`);
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.out, `todo ${PV} ${s1} current\n`);
+  assert.equal(st(`todo-${PV}.sha`), s1);
   // a newer main: the new copy current, the previous kept, an older one pruned
   const s2 = ghMove(PV, 'two', { 'actions/A2.md': 'a2\n' });
   const s3 = ghMove(PV, 'three', {}, ['actions/A1.md']);

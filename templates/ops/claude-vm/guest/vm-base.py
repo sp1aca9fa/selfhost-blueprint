@@ -260,11 +260,39 @@ def todo_main(gitdir, sha, repo, root, state, paths):
     return finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}")
 
 
+def read_state(state, statename):
+    """The sha <state>/<statename>.sha names, or None (missing, a link, unreadable, not one 40-hex line)."""
+    p = os.path.join(state, f"{statename}.sha")
+    try:
+        if os.path.islink(p):
+            return None
+        with open(p, encoding="ascii") as fh:
+            v = fh.read(100)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return v[:-1] if v.endswith("\n") and HEX.match(v[:-1]) else None
+
+
+def put_state(state, statename, sha):
+    """Writes <state>/<statename>.sha (tmp, 0644, rename)."""
+    t = os.path.join(state, f".{statename}.sha.new")
+    if os.path.lexists(t):
+        os.unlink(t)
+    with open(t, "w", encoding="ascii") as fh:
+        fh.write(sha + "\n")
+    os.chmod(t, 0o644)
+    os.rename(t, os.path.join(state, f"{statename}.sha"))
+
+
 def finish(out, state, statename, sha, old, files, label):
     """Writes the copy (files None: already there), swaps current, names it in <state>/<statename>.sha, keeps
     the previous copy."""
     cur = os.path.join(out, "current")
     if files is None:
+        # part 2a review item 3: a run cut off between the swap of current and the state write left the state
+        # naming the old copy; the shortcut repairs it
+        if read_state(state, statename) != sha:
+            put_state(state, statename, sha)
         print(f"{label} {sha} current")
         return 0
     write_copy(out, sha, files)
@@ -273,11 +301,7 @@ def finish(out, state, statename, sha, old, files, label):
         os.unlink(tmp)
     os.symlink(sha, tmp)
     os.rename(tmp, cur)
-    t = os.path.join(state, f".{statename}.sha.new")
-    with open(t, "w", encoding="ascii") as fh:
-        fh.write(sha + "\n")
-    os.chmod(t, 0o644)
-    os.rename(t, os.path.join(state, f"{statename}.sha"))
+    put_state(state, statename, sha)
     for n in os.listdir(out):
         p = os.path.join(out, n)
         if n in (sha, old, "current") or not (HEX.match(n) or n.startswith(".new-")):
