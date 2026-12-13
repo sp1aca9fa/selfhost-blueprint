@@ -213,23 +213,28 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
     # as before, then stores the epoch. None or unknown: nothing alerted, $HKE kept (a count is reset to 0).
     # Part 2a review item 2: errors with no time (a guest older than the box) or dated over 15 min ahead of the box
     # (a VM clock ahead would store a future epoch and hide every real error until then) are compared by count
-    # under their own state ($HKC), never stored in $HKE: a rise alerts once, the same count pings.
-    HKE="$STATE/claude-vm-hook-errors.last" HKC="$STATE/claude-vm-hook-errors.count"
+    # under their own state ($HKC), never stored in $HKE: a rise alerts once, the same count pings. Re-review B: a
+    # rising count alerts in the epoch path too (a VM clock stepped back dates a new error before $HKE), and an error
+    # dated ahead alerts when its time is later than the last one dated ahead ($HKF), so one aging out cannot hide it.
+    HKE="$STATE/claude-vm-hook-errors.last" HKC="$STATE/claude-vm-hook-errors.count" HKF="$STATE/claude-vm-hook-errors.future"
     if [[ "$(grep -m1 -E '^hooks: stop gate errors in 24 h: [0-9]+' <<<"$o")" =~ ^hooks:\ stop\ gate\ errors\ in\ 24\ h:\ ([0-9]{1,9})($|[^0-9]) ]]; then
       hn="${BASH_REMATCH[1]}" hl=""
       [[ "$o" =~ hooks:\ stop\ gate\ errors\ in\ 24\ h:\ [0-9]+\ \(last\ at\ ([0-9]{9,12})\; ]] && hl="${BASH_REMATCH[1]}"
-      fut=""; if [ -n "$hl" ] && [ "$hl" -gt $((NOW + 900)) ]; then fut=1; hl=""; fi
+      hr="$hl" fut=""; if [ -n "$hl" ] && [ "$hl" -gt $((NOW + 900)) ]; then fut=1; hl=""; fi
       hp="$(val "$HKE")" || hp=0
       num "$hp" && [ "${#hp}" -le 12 ] || hp=0
       hw="$(date -u -d "@$hl" '+%F %H:%M UTC' 2>/dev/null)" || hw="$hl"
       hc="$(val "$HKC")" || hc=0
       num "$hc" && [ "${#hc}" -le 9 ] || hc=0
-      if [ "$hn" = 0 ]; then [ "$hp" -ge 1000000000 ] || put "$HKE" 0; put "$HKC" 0
+      hf="$(val "$HKF")" || hf=0
+      num "$hf" && [ "${#hf}" -le 12 ] || hf=0
+      if [ "$hn" = 0 ]; then [ "$hp" -ge 1000000000 ] || put "$HKE" 0; put "$HKC" 0; put "$HKF" 0
       elif [ -z "$hl" ]; then
-        [ "$hn" -le "$hc" ] || alert "claude-vm: stop gate errors in 24 h: $hn, time unknown${fut:+ (dated ahead of the box: VM clock ahead?)} (each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+        { [ "$hn" -le "$hc" ] && { [ -z "$fut" ] || [ "$hr" -le "$hf" ]; }; } || alert "claude-vm: stop gate errors in 24 h: $hn, time unknown${fut:+ (dated ahead of the box: VM clock ahead?)} (each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+        [ -z "$fut" ] || put "$HKF" "$hr"
         put "$HKC" "$hn"
       else
-        if [ "$hp" -ge 1000000000 ]; then [ "$hl" -le "$hp" ] || alert "claude-vm: stop gate error at $hw, new since the last hourly check ($hn in 24 h; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
+        if [ "$hp" -ge 1000000000 ]; then { [ "$hl" -le "$hp" ] && [ "$hn" -le "$hc" ]; } || alert "claude-vm: stop gate error at $hw, new since the last hourly check ($hn in 24 h; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"
         else [ "$hn" -le "$hp" ] || alert "claude-vm: stop gate errors in 24 h: $hn (was $hp at the last hourly check; the last at $hw; each allowed a stop): a session may have ended without its hand-off check (journalctl -t claude-vm-hook in the VM; tell Claude)"; fi
         [ "$hl" -le "$hp" ] || put "$HKE" "$hl"
         put "$HKC" "$hn"

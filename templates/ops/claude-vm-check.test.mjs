@@ -919,6 +919,31 @@ test('claude-vm-check hourly (vm-parity fix round 2 item 5, part 2a F-1): stop g
   check();
   assert.equal(sent(), '');
   assert.equal(read(HKE), `${T + 300}\n`);
+  // part 2a re-review B: (1) the VM clock stepped back: a new error dated before the stored epoch, the count rising
+  const HKC = r(`${ST}/claude-vm-hook-errors.count`), HKF = r(`${ST}/claude-vm-hook-errors.future`);
+  hooks(3, T + 300 - 1800);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate error at .*, new since the last hourly check \(3 in 24 h/);
+  fs.rmSync(f('sent'));
+  // (2) one dated ahead with the count unchanged (an older one aged out): alerted once, not on the next run
+  w(HKC, '1\n');
+  fs.rmSync(HKF, { force: true });
+  hooks(1, now() + 3600 + 7200);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate errors in 24 h: 1, time unknown \(dated ahead of the box: VM clock ahead\?\)/);
+  fs.rmSync(f('sent'));
+  tick(3600);
+  check();
+  assert.equal(sent(), '');
+  // (3) the stored epoch in the future (a box clock corrected back), a new error now, the count rising
+  w(HKE, `${now() + 7200}\n`);
+  w(HKC, '1\n');
+  hooks(2, now() + 3600 - 60);
+  tick(3600);
+  check();
+  assert.match(sent(), /stop gate error at .*, new since the last hourly check \(2 in 24 h/);
 });
 
 test('claude-vm-check hourly (vm-parity fix round 2 item 6): a STALE pin, with the status green, alerts once per kind and pin under its own state, again after 24 h; the runs between ping', () => {
