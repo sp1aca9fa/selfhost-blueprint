@@ -611,4 +611,16 @@ test('part 2a: the to-do copy is asked for the private repo only, once per main 
   assert.equal(a.code, 0, a.out);
   assert.equal(todo().length, 1);
   assert.match(status('tool'), /^dir vm-main ok \d+$/m);
+  // part 2a review item 7: vm-main failing (here exit 3, main moved): no to-do call that run, the key kept as it was
+  ghMove('tool', 'moved', { 'm.txt': 'm\n' });
+  w(join(SD, 'tool.todo'), `${pm} 2000010100\n`);
+  fs.writeFileSync(f('mainrc'), '3');
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.ok(calls().split('\n').some((l) => /\/vm-sync-ops\.sh main /.test(l)), calls());
+  assert.deepEqual(todo(), []);
+  assert.match(status('tool'), /^dir vm-main fail /m);
+  assert.equal(read(join(SD, 'tool.todo')), `${pm} 2000010100\n`);
+  fs.rmSync(f('mainrc'));
 });

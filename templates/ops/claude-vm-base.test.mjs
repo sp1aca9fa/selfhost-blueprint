@@ -670,3 +670,52 @@ test('part 2a todo refuses: a git folder setup did not record, a link, a gitlink
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /link/);
 });
+
+// Part 2a review item 7: the to-do copy's own limits (6 parts, 2000 files, 16 MiB) and the rehash of every object
+// read; each refusal leaves current and the state file as they were; vm-base.py refuses a repo named pending (the
+// folder the box's sync stages copies in).
+test('part 2a review item 7: to-do limits: a 5- and 6-part path copies, 7 parts, 2001 files, over 16 MiB, a replaced object are refused, nothing changes; a repo named pending is refused', () => {
+  todoSetup();
+  const gd = vm(BP, 'private/.git');
+  const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'i\n', 'actions/a/b/c/A.md': 'five\n', 'actions/a/b/c/d/B.md': 'six\n' });
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(opt('todo', PV, 'current/actions/a/b/c/A.md')), 'five\n');
+  assert.equal(read(opt('todo', PV, 'current/actions/a/b/c/d/B.md')), 'six\n');
+  const MB = 1 << 20;
+  const many = Object.fromEntries(Array.from({ length: 1998 }, (_, i) => [`actions/m/${i}.md`, 'x\n'])); // 3 + 1998 = 2001
+  const big = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`actions/big/${i}.md`, 'y'.repeat(MB)])); // 16 MiB + 11 bytes
+  for (const [name, files, why] of [
+    ['7 parts', { 'actions/a/b/c/d/e/C.md': 'seven\n' }, /actions\/a\/b\/c\/d\/e is deeper than 6 parts/],
+    ['2001 files', many, /over 2000 files or 16 MiB in the todo copy/],
+    ['over 16 MiB', big, /over 2000 files or 16 MiB in the todo copy/],
+  ]) {
+    const s = ghMove(PV, name, files);
+    a = ops(['todo', PV, s]);
+    assert.equal(a.code, 1, `${name}: ${a.out}`);
+    assert.match(a.out, why, name);
+    assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s1, name);
+    assert.equal(st(`todo-${PV}.sha`), s1, name);
+    g(work(PV), 'reset', '-q', '--hard', 'HEAD~1');
+    g(work(PV), 'push', '-q', '-f', 'origin', 'main');
+    g(vm(BP, 'private'), 'fetch', '-q', '-f', 'origin');
+  }
+  // 2000 files pass (the limit is "over")
+  const s2 = ghMove(PV, 'at the limit', Object.fromEntries(Array.from({ length: 1997 }, (_, i) => [`actions/m/${i}.md`, 'x\n'])));
+  a = ops(['todo', PV, s2]);
+  assert.equal(a.code, 0, a.out);
+  // an object of the copy replaced in the clone's objects: refused by the rehash
+  const s3 = ghMove(PV, 'forge', { 'actions/T.md': 'true\n' });
+  const blob = g(vm(BP, 'private'), 'rev-parse', `${s3}:actions/T.md`);
+  tamper(gd, blob, 'blob', Buffer.from('forged\n'));
+  a = ops(['todo', PV, s3]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`object ${blob} does not hash to its name`));
+  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s2);
+  assert.equal(st(`todo-${PV}.sha`), s2);
+  // vm-base.py refuses a repo named pending
+  const p = spawnSync('python3', ['-I', join(GUEST, 'vm-base.py'), 'todo', gd, s2, 'pending', opt('todo'), join(GROOT, 'var/lib/claude-vm'), 'global-actions.md'], { encoding: 'utf8' });
+  assert.equal(p.status, 1, p.stdout + p.stderr);
+  assert.match(p.stdout + p.stderr, /'pending' is not a repo name/);
+  assert.ok(!fs.existsSync(opt('todo', 'pending', s2)));
+});
