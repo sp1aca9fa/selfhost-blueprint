@@ -1330,6 +1330,7 @@ if [ -n "$BT" ] && asc /bin/sh -c 'printf "%s\n" "$1" >"$2"' _ "$N" "$HF"; then
     gms=$((ms - nms)); [ "$gms" -ge 0 ] || gms=0
     [ "$gms" -le "$HOOK_MS" ] || bad+=("stop gate: took $gms ms past node's start on a cold cache (over $HOOK_MS ms; its budget is 1.8 s; the hook $ms ms, node's cold start $nms ms)")
     [ "$ms" -le 8000 ] || bad+=("stop gate: the hook took $ms ms on a cold cache, near its 10 s timeout (past it the stop is allowed with no journal line)")
+    [ "$nms" -le 3500 ] || bad+=("slug gate: node's cold start took $nms ms, near the slug gate's 5 s timeout (past it an agent starts with no slug check)")
   fi
   ! grep -q 'stop-gate: allowed after an error' "$W/hook.err" ||
     bad+=("stop gate: $(grep -m1 'stop-gate: allowed after an error' "$W/hook.err" | head -c 200)")

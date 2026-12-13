@@ -464,14 +464,15 @@ origin_sha() { local s; s="$(gitc "$KG" --git-dir="$KG" rev-parse --verify --qui
 # writes refs wherever a link points): no link at refs, refs/remotes, refs/remotes/origin or refs/remotes/box,
 # nor anywhere under the last two. The same for the reflogs a fetch appends to (fix round 2 item 2, code review 2
 # finding 3; third round: the reflogs moving main appends to): logs, logs/HEAD, logs/refs, logs/refs/heads,
-# logs/refs/remotes, logs/refs/remotes/{origin,box} and under logs/refs/heads and the last two. A fetch
+# logs/refs/remotes, logs/refs/remotes/{origin,box}, and anywhere under logs (part 2a F-5: logs/ORIG_HEAD, which
+# merge --ff-only appends to, and any reflog name not listed). A fetch
 # runs with --no-write-fetch-head, so FETCH_HEAD is never written. True, or one line why and 1 (the caller fails).
 fetch_pre() {
   local g="$1" x l
   for x in refs refs/remotes refs/remotes/origin refs/remotes/box logs logs/HEAD logs/refs logs/refs/heads logs/refs/remotes logs/refs/remotes/origin logs/refs/remotes/box; do
     [ ! -L "$g/$x" ] || { echo "${g#"$R"}/$x is a link: someone planted it (remove it in the VM)"; return 1; }
   done
-  for x in refs/remotes/origin refs/remotes/box logs/refs/heads logs/refs/remotes/origin logs/refs/remotes/box; do
+  for x in refs/remotes/origin refs/remotes/box logs; do
     [ -d "$g/$x" ] || continue
     l="$(find "$g/$x" -type l -print -quit)" || { echo "cannot search ${g#"$R"}/$x for links"; return 1; }
     [ -z "$l" ] || { echo "$(printf %s "${l#"$R"}" | tr -c '\40-\176' '?') is a link: someone planted it (remove it in the VM)"; return 1; }

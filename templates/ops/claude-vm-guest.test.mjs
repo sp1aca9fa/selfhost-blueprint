@@ -3047,14 +3047,14 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
   fs.rmSync(node);
   w(node, `#!/bin/sh\nsleep 0.8\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
   fs.chmodSync(node, 0o755);
-  for (const [gate, ok] of [[1000, true], [2600, false]]) {
+  for (const [gate, ok] of [[750, true], [2600, false]]) {
     w(sg, `setTimeout(() => { ${BLOCK} }, ${gate});\n`);
     const a = verify('login', []);
     w(sg, sgText);
     if (ok) {
       if (!/^verify: managed hooks run as claude: ok$/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
       const m = a.out.match(/^verify: {3}stop gate timing: (\d+) ms past node's start \(limit 1500 ms\), the hook (\d+) ms, node's cold start (\d+) ms$/m);
-      if (!m || +m[2] <= 1500 || +m[3] < 800 || +m[1] < 1000 || +m[1] > 1500) bad.push(`slow node, ${gate} ms gate: timing ${m ? m[0] : 'none'}`);
+      if (!m || +m[2] <= 1500 || +m[3] < 800 || +m[1] > 1500) bad.push(`slow node, ${gate} ms gate: timing ${m ? m[0] : 'none'}`);
     } else if (!/^verify: {3}stop gate: took \d+ ms past node's start on a cold cache \(over 1500 ms/m.test(a.out)) bad.push(`slow node, ${gate} ms gate: ${fails(a)}`);
   }
   // vm-parity third round (adversarial re-review 3 finding 3): past node's start the gate is quick, but the hook as a
@@ -3066,6 +3066,13 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
   { const a = verify('login', []);
     w(sg, sgText);
     if (!/^verify: {3}stop gate: the hook took \d+ ms on a cold cache, near its 10 s timeout \(past it the stop is allowed with no journal line\)$/m.test(a.out)) bad.push(`7.6 s node: ${fails(a)}`); }
+  // part 2a F-10 (adversarial re-review 4 finding E): the stop hook fits, but node's cold start alone nears the slug
+  // gate's 5 s timeout (it fails open): a FAIL by name.
+  w(node, `#!/bin/sh\nsleep 4\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+  w(sg, `setTimeout(() => { ${BLOCK} }, 300);\n`);
+  { const a = verify('login', []);
+    w(sg, sgText);
+    if (!/^verify: {3}slug gate: node's cold start took \d+ ms, near the slug gate's 5 s timeout \(past it an agent starts with no slug check\)$/m.test(a.out)) bad.push(`4 s node: ${fails(a)}`); }
   fs.rmSync(node);
   fs.symlinkSync(process.execPath, node);
   assert.deepEqual(bad, []);

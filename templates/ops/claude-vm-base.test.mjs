@@ -552,3 +552,13 @@ test('fix round 2 item 8: the pin takes only GitHub\'s refs/heads/main, never an
   assert.match(a.out, /^base: FAIL: GitHub named no main for \/home\/claude\/code\/selfhost-blueprint\/\.git \(ls-remote origin\) \(pin and copy unchanged\)$/m);
   assert.equal(st('base.pin'), c2);
 });
+
+test('part 2a F-9 (adversarial re-review 4 finding C): the pin\'s fetch takes no tags from GitHub', () => {
+  const gh = join(GH, `${BP}.git`);
+  const c2 = ghMove(BP, 'tagged', { 'claude/agents/tagged.md': 't\n' }, [], { fetch: false });
+  g(gh, 'tag', 'v-tag', c2);
+  const a = ops(['base', 'pin']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(st('base.pin'), c2);
+  assert.equal(g(vm(BP, '.git'), 'for-each-ref', 'refs/tags').trim(), '');
+});

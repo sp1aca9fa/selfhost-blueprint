@@ -179,10 +179,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   refuses the copy. A pin must be on origin/main's first-parent chain. Before a pin, root fetches
   the clone and asks GitHub for its main (`git ls-remote`): a pin is never taken from an
   `origin/main` a session could have moved, and one that differs from GitHub's after the fetch
-  fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes` or under them,
-  and at `logs`, `logs/HEAD`, `logs/refs`, `logs/refs/heads` and `logs/refs/remotes`, and under
-  `logs/refs/heads`, `logs/refs/remotes/origin` and `logs/refs/remotes/box` (the reflogs a fetch and the
-  move of `main` append to). It fetches no tags and never writes `FETCH_HEAD`, and afterwards it
+  fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes`, `refs/remotes/origin` or `refs/remotes/box`, or under the last two, and at or anywhere under `logs` (the reflogs a fetch and the move of `main` append to, `logs/ORIG_HEAD` included). It fetches no tags and never writes `FETCH_HEAD`, and afterwards it
   requires `main` and `origin/main` still as loose files.
 - **Links.** `~/.claude/agents`, `~/.claude/commands` and `~/.claude/CLAUDE.md` are root's links to
   `current`. A file already at one of those names is renamed to `<name>.pre-vm-parity` and kept.
@@ -210,7 +207,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   - the VM's tracker after Edit, Write, MultiEdit and NotebookEdit (5 s, `|| true`);
   - the stop gate at Stop (its own 1.8 s budget inside a 10 s hook timeout, `|| true`, unlike the
     PC; verify times it on a cold cache, subtracts node's own cold start, and fails when the rest
-    is over 1.5 s; it also requires the hook's stderr in the journal). A missing copy makes dispatch exit 2,
+    is over 1.5 s or the whole hook over 8 s; it also requires the hook's stderr in the journal). A missing copy makes dispatch exit 2,
     which blocks; on Stop that would trap every session, so the stop gate is off until the copy is
     back, and `claude-vm status` names it.
 - **How the hooks run.** `dispatch base <script>` runs root's copy of `tools/<script>`; `dispatch all
@@ -345,7 +342,7 @@ install):
   listing a base agent and `/build`. Refused: a Write to `~/.claude/rules`, an agent start without a slug, and Bash
   writes into the copies or renames of the links. Root runs the managed hooks as claude: the stop
   gate blocks a new file with no hand-off, on a cold cache within 1.5 s past node's own cold start
-  and with no error, and the slug gate's refusal reaches the journal;
+  and 8 s in all, with no error (and node's cold start within 3.5 s, inside the slug gate's 5 s timeout), and the slug gate's refusal reaches the journal;
 - `box-push` whole against a test remote in the owner's home (one commit pushed; a rewrite, a workflow
   file, a branch 100 MB over `PUSH_MAX_MB` and a bad name refused); one bundle;
 - the branch sync (a test branch each way, the box's refusals; with a PC key in, it fails while

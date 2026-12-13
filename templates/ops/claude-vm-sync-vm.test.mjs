@@ -255,10 +255,10 @@ test('fix round 2 item 2: main\'s fetch never writes FETCH_HEAD (a link there ke
   fs.rmSync(join(gd, 'logs/refs/remotes/origin/x'));
 });
 
-test('vm-parity third round (adversarial re-review 3 finding 1): a link at logs/HEAD, logs/refs/heads or under logs/refs/heads (the reflogs moving main appends to): refused, the target unchanged', () => {
+test('vm-parity third round (adversarial re-review 3 finding 1): a link at logs/HEAD, logs/ORIG_HEAD (part 2a F-5, re-review 4), logs/refs/heads or under logs/refs/heads (the reflogs moving main appends to): refused, the target unchanged', () => {
   const gd = join(APP(), '.git');
   const out = join(T, 'outside-reflog');
-  for (const at of ['logs/refs/heads/main', 'logs/HEAD', 'logs/refs/heads']) {
+  for (const at of ['logs/refs/heads/main', 'logs/HEAD', 'logs/refs/heads', 'logs/ORIG_HEAD']) {
     w(out, 'keep\n');
     fs.mkdirSync(join(gd, 'logs/refs/heads'), { recursive: true });
     const p = join(gd, at);
