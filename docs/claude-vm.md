@@ -642,6 +642,12 @@ sign-in never enters the VM:
   store of the new sign-in that fails leaves the old state as it was (the saved copy is put back), so
   the old grant is never lost. "Ended upstream" is said only on a 2xx, "had already ended" only on
   Anthropic's `invalid_grant`; any other answer is the ALARM line.
+- Switching on, on a box whose network predates W107 slice 6 (`sudo virsh net-dumpxml claude-vm` lacks
+  `ntp.ubuntu.com`), first redefine it with the proxy still off: `sudo virsh shutdown claude-vm`, wait
+  for `sudo virsh domstate claude-vm` to say `shut off` (a clean shutdown: the stream says it is stopping,
+  so the guard holds its grace), `sudo virsh net-destroy claude-vm; sudo virsh net-undefine claude-vm`,
+  then `sudo claude-vm-install` (it defines the network, then stops with "is not running": expected), and
+  `sudo virsh start claude-vm`. The check's vm-down alert may come once if this takes over 3 minutes.
 - Switching on: set `SIGNIN_PROXY=on`, `sudo claude-vm-install`, then `sudo claude-vm signin`; it
   ends the VM's own earlier sign-in from the box (above) and closes the direct web way (the stamp,
   above). The VM's setup puts its proxy files (the kit CA, `/etc/claude-vm/signin-proxy.conf`, apt's
