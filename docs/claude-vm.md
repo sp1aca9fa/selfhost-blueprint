@@ -208,6 +208,9 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   PC's memory (W135 gap 5): the lasting rules are in the global rules copy, the memory also holds the
   owner's personal facts, and a worktree session's memory folder would not carry to the next session.
   A VM session leaves what the next one needs in the repo's hand-off or its actions file.
+- **Other differences, by design** (W135 gaps 8, 10): Claude Code in the VM updates itself, so it may run
+  a few versions behind the PC's; `gh` is not in the VM (only `box-push` writes to GitHub); the VM has
+  no MCP servers or claude.ai connectors (managed MCP only), and no shared agent or command uses one.
 - **Pins.** Setup pins GitHub's main at the first install. After that a pin moves only
   by `sudo claude-vm base-advance` (both kinds to GitHub's main; it fetches and checks origin/main
   against GitHub first, so no sync is needed; the copy is made again). A rules or agent change pushed from the PC therefore waits for that command.
