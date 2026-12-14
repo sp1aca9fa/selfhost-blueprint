@@ -81,66 +81,10 @@ trap cleanup EXIT
 gh() { hgit "$GHSSH" "${GHX[@]}" "$@"; }
 mg() { hgit "$VMSSH" -C "$M" "$@"; }
 
-# The mirror: config, hooks and the rest written whole each run (claude-vm-git.sh).
-mirror_reset "$M" || fail "cannot reset the mirror $M"
-mg for-each-ref --format='delete %(refname)' refs/gh refs/vm | mg update-ref --stdin
-
-# 1. GitHub: <target> if it exists, else main, is the base.
-echo "$NAME: reading $SLUG on GitHub (ssh may ask your key's passphrase)"
-ls="$(gh ls-remote "$GHURL" refs/heads/main "refs/heads/$TG")" || fail "cannot read $SLUG on GitHub (key, passphrase or network)"
-specs=()
-grep -qP "\trefs/heads/main$" <<<"$ls" && specs+=("+refs/heads/main:refs/gh/main")
-HAS_TG=0
-if grep -qP "\trefs/heads/\Q$TG\E$" <<<"$ls"; then HAS_TG=1; [ "$TG" = main ] || specs+=("+refs/heads/$TG:refs/gh/target"); fi
-[ "${#specs[@]}" -gt 0 ] || fail "$SLUG on GitHub has neither $TG nor main"
-gh -C "$M" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc "$GHURL" "${specs[@]}" ||
-  fail "cannot fetch $SLUG from GitHub"
-[ "$HAS_TG" = 0 ] || [ "$TG" != main ] || mg update-ref refs/gh/target refs/gh/main
-if [ "$HAS_TG" = 1 ]; then BASE=refs/gh/target BNAME="$TG"; else BASE=refs/gh/main BNAME=main; fi
-EXCL=()
-for x in refs/gh/target refs/gh/main; do ! mg rev-parse -q --verify "$x" >/dev/null || EXCL+=("$x"); done
-
-# 2. The VM's size of the branch over GitHub's (the base and its recent history, as far as the VM has it).
-mapfile -t bases < <(mg rev-list --first-parent -n 64 "$BASE")
-sz="$(vm_cmd "size $REPO $BR ${bases[*]}" </dev/null)" && rc=0 || rc=$?
-[ "$rc" != 3 ] || fail "the VM's $REPO has none of GitHub's recent $BNAME commits: in the VM, update it first (claude-vm sync $REPO)"
-[ "$rc" = 0 ] || fail "the VM did not give the size of $BR in $REPO (above)"
-[[ "$sz" =~ ^[0-9]{1,15}$ ]] || fail "the VM gave '$(head -c 80 <<<"$sz" | clean)' as the size of $BR"
-[ "$sz" -le "$MAXB" ] || fail "$BR adds $(mb "$sz") over GitHub's $BNAME: above PUSH_MAX_MB=$PUSH_MAX_MB, nothing fetched"
-
-# 3. Free space where the mirror is (unknown is a refusal).
-free="$(free_bytes "$MD")" || fail "cannot read the free space of $MD (df)"
-need=$((FLOORB + 2 * sz))
-[ "$free" -ge "$need" ] || fail "$MD has $(mb "$free") free; this push needs $(mb "$need") (PUSH_FREE_FLOOR_GB=$PUSH_FREE_FLOOR_GB plus twice $(mb "$sz")): nothing fetched"
-
-# 4. The branch from the VM: no file over twice the limit, every object checked, its size checked again
-# on the host (the VM's own count is only a first guard). Over the limit, the new packs go.
-# (claude-vm-git.sh's vm_fetch, shared with the sync).
-drop_new() { vm_drop "$T" refs/vm/incoming; }
-vm_fetch "$T" "$REPO" "$BR" refs/vm/incoming ||
-  fail "cannot fetch $BR of $REPO from the VM (above; a file over $((2 * PUSH_MAX_MB)) MB or a bad object stops it)"
-TIP="$(mg rev-parse --verify refs/vm/incoming^{commit})" || { drop_new; fail "the VM's $BR is not a commit"; }
-got="$(mg rev-list --objects --disk-usage refs/vm/incoming --not "${EXCL[@]}")" || { drop_new; fail "cannot size $BR in the mirror"; }
-[ "$got" -le "$MAXB" ] || { drop_new; fail "$BR adds $(mb "$got") over GitHub's $BNAME: above PUSH_MAX_MB=$PUSH_MAX_MB (the VM said $(mb "$sz")); fetched objects removed"; }
-
-# 5. Nothing new, or not a fast-forward of GitHub's <target>.
-if [ "$HAS_TG" = 1 ]; then
-  ! mg merge-base --is-ancestor refs/vm/incoming refs/gh/target || { echo "$NAME: nothing to push ($SLUG $TG already has $BR)"; exit 0; }
-  mg merge-base --is-ancestor refs/gh/target refs/vm/incoming ||
-    fail "$BR is not a fast-forward of GitHub's $TG (history rewritten, or GitHub moved on): rebase in the VM, or merge at the PC"
-fi
-
-# 6. Trust paths, with no override: every new commit (a merge counts a path only where it differs from all
-# its parents), and the whole change from where the branch leaves GitHub's base. The list and the rules are
-# claude-vm-git.sh's (list push); a git error there stops the push, never reads as "no trust path".
-: >"$T/bad"
-gate_commits push "$REPO" refs/vm/incoming "${EXCL[@]}" >>"$T/bad" || fail "cannot check the commits of $BR (git failed above): nothing pushed"
-FORK="$BASE"
-[ "$HAS_TG" = 1 ] || FORK="$(mg merge-base "$BASE" refs/vm/incoming)" || FORK=""
-if [ -n "$FORK" ]; then
-  w="$(changes push "$REPO" "$FORK" refs/vm/incoming)" || fail "cannot check the whole of $BR (git failed above): nothing pushed"
-  printf '%s\n' "$w" | flagged "whole branch" >>"$T/bad"
-fi
+# Steps 1-6 (the header's list, up to the trust paths): claude-vm-git.sh's push_gates, shared with the push
+# gate's runner; the trust paths it found are refused here. A plain statement only (R4: under if, ||, && or $( ) bash would turn set -e off inside it).
+push_gates
+[ "$PG_NEW" = 1 ] || exit 0
 if [ -s "$T/bad" ]; then
   echo "$NAME: $BR changes paths that only the PC may change (no override; merge these at the PC):"
   sort -u "$T/bad" | head -50 | clean
@@ -148,14 +92,14 @@ if [ -s "$T/bad" ]; then
 fi
 
 # 7. Show, ask, push. Text from the VM is shown with control characters replaced.
-n="$(mg rev-list --count refs/vm/incoming --not "${EXCL[@]}")" || fail "cannot count the commits of $BR"
-echo "$NAME: $n commit(s) from the VM's $BR to $SLUG $TG$([ "$HAS_TG" = 1 ] || echo " (a new branch)"):"
+n="$(mg rev-list --count refs/vm/incoming --not "${PG_EXCL[@]}")" || fail "cannot count the commits of $BR"
+echo "$NAME: $n commit(s) from the VM's $BR to $SLUG $TG$([ "$PG_HAS_TG" = 1 ] || echo " (a new branch)"):"
 mg log --stat --no-color --no-textconv --no-ext-diff --no-show-signature --format='%n%H%nAuthor: %an <%ae>%nDate:   %ad%n%n%w(0,4,4)%B' \
-  refs/vm/incoming --not "${EXCL[@]}" | clean
+  refs/vm/incoming --not "${PG_EXCL[@]}" | clean
 printf '%s: push these %s commit(s) to %s %s? Type yes: ' "$NAME" "$n" "$SLUG" "$TG"
 a=""
 read -r a || true
 [ "$a" = yes ] || fail "not confirmed: nothing pushed"
 gh -C "$M" push --no-verify --recurse-submodules=no "$GHURL" "refs/vm/incoming:refs/heads/$TG" ||
   fail "GitHub refused the push (above): nothing changed there"
-echo "$NAME: OK: pushed $n commit(s) to $SLUG $TG (now ${TIP:0:12})"
+echo "$NAME: OK: pushed $n commit(s) to $SLUG $TG (now ${PG_TIP:0:12})"

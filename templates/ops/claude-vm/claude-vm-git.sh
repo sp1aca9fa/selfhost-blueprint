@@ -15,12 +15,28 @@ owner_ctx() {
   [ "$(id -un)" = "$OWNER_USER" ] || fail "run as $OWNER_USER (OWNER_USER in $VMCONF)"
   H="$R$(getent passwd "$OWNER_USER" | cut -d: -f6)"
   [ "$H" != "$R" ] && [[ "$H" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "no plain home folder for $OWNER_USER"
+  push_limits
+  vm_ssh "$H/.ssh/claude-vm-fetch" "$H/.ssh/claude-vm.known_hosts"
+}
+# W99 (plan 1.3, 3.6): the push gate's context, run as claude-push only: H its own 0700 home (never the owner's
+# home, mirror or keys), its own VM fetch key and the root-owned pin of the VM's host key.
+pusher_ctx() {
+  [ "$(id -u)" != 0 ] && [ "$(id -un)" = claude-push ] || fail "run as claude-push (the push gate's user), never root or the owner"
+  H="$R/var/lib/claude-push"
+  [ -d "$H" ] && [ ! -L "$H" ] && [ -O "$H" ] && [ "$(stat -c %a "$H")" = 700 ] || fail "$H is not a 0700 folder of claude-push"
+  push_limits
+  vm_ssh "$H/keys/vmfetch" "$R/etc/selfhost-box/claude-push/vm.known_hosts"
+}
+push_limits() {
   [[ "${PUSH_MAX_MB:-}" =~ ^[1-9][0-9]{0,4}$ ]] || fail "PUSH_MAX_MB='${PUSH_MAX_MB:-}' in $VMCONF is not 1-99999"
   [[ "${PUSH_FREE_FLOOR_GB:-}" =~ ^[0-9]{1,7}$ ]] || fail "PUSH_FREE_FLOOR_GB='${PUSH_FREE_FLOOR_GB:-}' in $VMCONF is not a number"
   MAXB=$((PUSH_MAX_MB << 20)) FLOORB=$((PUSH_FREE_FLOOR_GB << 30))
-  # The VM over the restricted key: never the owner's agent (it may hold the GitHub key), host key pinned.
-  VMSSH="ssh -F /dev/null -i $H/.ssh/claude-vm-fetch -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes"
-  VMSSH+=" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$H/.ssh/claude-vm.known_hosts -o GlobalKnownHostsFile=/dev/null"
+}
+# vm_ssh <key> <known_hosts>: the VM over a restricted key: never the caller's agent (it may hold the GitHub
+# key), host key pinned.
+vm_ssh() {
+  VMSSH="ssh -F /dev/null -i $1 -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes"
+  VMSSH+=" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$2 -o GlobalKnownHostsFile=/dev/null"
   VMSSH+=" -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=10"
   VMURL="vmfetch@$VM_IP"
 }
@@ -254,3 +270,85 @@ gate_vm() {
 }
 # gate_id: a hash of the gate's lists and rules; when it changes, the sync gates every tip again.
 gate_id() { declare -f outside_run path_in seg_in trust_why each_why tip_why gate_why changes gate_commits gate_vm | sha256sum | cut -c1-16; }
+
+# push_gates (W99 plan 1.9.4, R4): box-push's steps 1-6, shared by box-push and the push gate's runner. The
+# caller sets REPO BR TG SLUG GHURL M MD T, defines fail (prints, exits), gh (git to GitHub) and mg (git in M).
+# CALL IT ONLY AS A PLAIN STATEMENT: under if, ||, &&, ! or $( ) bash turns set -e off inside it. No step relies
+# on set -e anyway: each failure goes to fail (a test greps the callers and puts a failing awk first on PATH).
+# Step 6 leaves its flags in $T/bad: THE CALLER REFUSES when it is not empty (that block stays in box-push.sh,
+# where claude-vm-verify-push's test cuts it to see verify catch a box-push without it).
+# PG_STEP names the running step as a code (the runner's refusal). Results: PG_NEW (0: GitHub's TG already has
+# BR, nothing to push; the caller says so), PG_TIP, PG_HAS_TG, PG_BASE (GitHub's TG or none), PG_MAIN (GitHub's
+# main or none), PG_EXCL (GitHub's refs in M), PG_FORK (where BR leaves the base, or empty), PG_BYTES.
+push_gates() {
+  local ls specs=() bases sz rc free need got w x BASE BNAME
+  PG_NEW=0 PG_STEP=mirror PG_EXCL=() PG_FORK=""
+  # The mirror: config, hooks and the rest written whole each run (mirror_reset above).
+  mirror_reset "$M" || fail "cannot reset the mirror $M"
+  mg for-each-ref --format='delete %(refname)' refs/gh refs/vm | mg update-ref --stdin || fail "cannot clear the refs of the mirror $M"
+
+  # 1. GitHub: <target> if it exists, else main, is the base.
+  PG_STEP=github-read
+  echo "$NAME: reading $SLUG on GitHub (ssh may ask your key's passphrase)"
+  ls="$(gh ls-remote "$GHURL" refs/heads/main "refs/heads/$TG")" || fail "cannot read $SLUG on GitHub (key, passphrase or network)"
+  ! grep -qP "\trefs/heads/main$" <<<"$ls" || specs+=("+refs/heads/main:refs/gh/main")
+  PG_HAS_TG=0
+  if grep -qP "\trefs/heads/\Q$TG\E$" <<<"$ls"; then PG_HAS_TG=1; [ "$TG" = main ] || specs+=("+refs/heads/$TG:refs/gh/target"); fi
+  [ "${#specs[@]}" -gt 0 ] || fail "$SLUG on GitHub has neither $TG nor main"
+  gh -C "$M" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc "$GHURL" "${specs[@]}" ||
+    fail "cannot fetch $SLUG from GitHub"
+  [ "$PG_HAS_TG" = 0 ] || [ "$TG" != main ] || mg update-ref refs/gh/target refs/gh/main || fail "cannot set GitHub's main as the target in the mirror"
+  if [ "$PG_HAS_TG" = 1 ]; then BASE=refs/gh/target BNAME="$TG"; else BASE=refs/gh/main BNAME=main; fi
+  for x in refs/gh/target refs/gh/main; do ! mg rev-parse -q --verify "$x" >/dev/null || PG_EXCL+=("$x"); done
+  PG_BASE=none PG_MAIN=none
+  [ "$PG_HAS_TG" = 0 ] || PG_BASE="$(mg rev-parse --verify refs/gh/target^{commit})" || fail "cannot read GitHub's $TG in the mirror"
+  ! mg rev-parse -q --verify refs/gh/main >/dev/null || PG_MAIN="$(mg rev-parse --verify refs/gh/main^{commit})" || fail "cannot read GitHub's main in the mirror"
+
+  # 2. The VM's size of the branch over GitHub's (the base and its recent history, as far as the VM has it).
+  PG_STEP=vm-size
+  bases="$(mg rev-list --first-parent -n 64 "$BASE")" || fail "cannot read GitHub's $BNAME in the mirror"
+  sz="$(vm_cmd "size $REPO $BR ${bases//$'\n'/ }" </dev/null)" && rc=0 || rc=$?
+  [ "$rc" != 3 ] || fail "the VM's $REPO has none of GitHub's recent $BNAME commits: in the VM, update it first (claude-vm sync $REPO)"
+  [ "$rc" = 0 ] || fail "the VM did not give the size of $BR in $REPO (above)"
+  [[ "$sz" =~ ^[0-9]{1,15}$ ]] || fail "the VM gave '$(head -c 80 <<<"$sz" | clean)' as the size of $BR"
+  PG_STEP=too-big
+  [ "$sz" -le "$MAXB" ] || fail "$BR adds $(mb "$sz") over GitHub's $BNAME: above PUSH_MAX_MB=$PUSH_MAX_MB, nothing fetched"
+
+  # 3. Free space where the mirror is (unknown is a refusal).
+  PG_STEP=low-space
+  free="$(free_bytes "$MD")" || fail "cannot read the free space of $MD (df)"
+  need=$((FLOORB + 2 * sz))
+  [ "$free" -ge "$need" ] || fail "$MD has $(mb "$free") free; this push needs $(mb "$need") (PUSH_FREE_FLOOR_GB=$PUSH_FREE_FLOOR_GB plus twice $(mb "$sz")): nothing fetched"
+
+  # 4. The branch from the VM: no file over twice the limit, every object checked, its size checked again
+  # on the host (the VM's own count is only a first guard). Over the limit, the new packs go (vm_fetch above).
+  PG_STEP=vm-fetch
+  vm_fetch "$T" "$REPO" "$BR" refs/vm/incoming ||
+    fail "cannot fetch $BR of $REPO from the VM (above; a file over $((2 * PUSH_MAX_MB)) MB or a bad object stops it)"
+  PG_TIP="$(mg rev-parse --verify refs/vm/incoming^{commit})" || { vm_drop "$T" refs/vm/incoming; fail "the VM's $BR is not a commit"; }
+  got="$(mg rev-list --objects --disk-usage refs/vm/incoming --not "${PG_EXCL[@]}")" || { vm_drop "$T" refs/vm/incoming; fail "cannot size $BR in the mirror"; }
+  PG_STEP=too-big PG_BYTES="$got"
+  [ "$got" -le "$MAXB" ] || { vm_drop "$T" refs/vm/incoming; fail "$BR adds $(mb "$got") over GitHub's $BNAME: above PUSH_MAX_MB=$PUSH_MAX_MB (the VM said $(mb "$sz")); fetched objects removed"; }
+
+  # 5. Nothing new, or not a fast-forward of GitHub's <target>.
+  PG_STEP=not-ff
+  if [ "$PG_HAS_TG" = 1 ]; then
+    if mg merge-base --is-ancestor refs/vm/incoming refs/gh/target; then echo "$NAME: nothing to push ($SLUG $TG already has $BR)"; return 0; fi
+    mg merge-base --is-ancestor refs/gh/target refs/vm/incoming ||
+      fail "$BR is not a fast-forward of GitHub's $TG (history rewritten, or GitHub moved on): rebase in the VM, or merge at the PC"
+  fi
+
+  # 6. Trust paths, with no override: every new commit (a merge counts a path only where it differs from all
+  # its parents), and the whole change from where the branch leaves GitHub's base. The list and the rules are
+  # above (list push); a git or awk error stops the push, never reads as "no trust path".
+  PG_STEP=gate-error
+  : >"$T/bad" || fail "cannot write in $T"
+  gate_commits push "$REPO" refs/vm/incoming "${PG_EXCL[@]}" >>"$T/bad" || fail "cannot check the commits of $BR (git failed above): nothing pushed"
+  PG_FORK="$BASE"
+  [ "$PG_HAS_TG" = 1 ] || PG_FORK="$(mg merge-base "$BASE" refs/vm/incoming)" || PG_FORK=""
+  if [ -n "$PG_FORK" ]; then
+    w="$(changes push "$REPO" "$PG_FORK" refs/vm/incoming)" || fail "cannot check the whole of $BR (git failed above): nothing pushed"
+    printf '%s\n' "$w" | flagged "whole branch" >>"$T/bad" || fail "cannot check the whole of $BR (awk failed): nothing pushed"
+  fi
+  PG_STEP=trust-path PG_NEW=1
+}

@@ -10,11 +10,13 @@ or claude-push).
                                  base64url of SHA-256(M) on stdout (exit 1 `bad <field>`)
   --test-root D verify ID FILE   test only: request ID approved with the inbox assertion in FILE (1.7 step 3)
                                  under D's lock; prints `ok`, `refused <code>` (exit 1) or `busy` (exit 3)
-  tick, page, enroll, list, revoke, keys, selftest   later chunks (plan section 6), not built yet
+  [--test-root D] tick           as claude-push (the timer and the path unit): the inbox, the VM's requests,
+                                 prepare, expire, verify, push, the view, the results (see tick() below)
+  page, enroll, list, revoke, keys, selftest   later chunks (plan section 6), not built yet
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
-import base64, fcntl, hashlib, json, os, pwd, re, secrets, shutil, stat, subprocess, sys, tempfile, time
+import base64, fcntl, hashlib, json, os, pwd, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, time
 
 OPENSSL = '/usr/bin/openssl'
 PUSHER = 'claude-push'
@@ -229,6 +231,12 @@ class Box:
         etc = root + '/etc/selfhost-box/claude-push'
         s.creds, s.origins, s.rp = etc + '/credentials.json', etc + '/origins', etc + '/rp'
         s.check = root + '/run/claude-push-check/state'
+        # the main session's calls (chunk 3): targets (one PUSHGATE_TARGETS item a line) and cap (PUSHGATE_CAP),
+        # rendered by install, root's; last-bad (`bad <unix>`), written by the minute check (chunk 6)
+        s.targets, s.cap, s.lastbad = etc + '/targets', etc + '/cap', root + '/run/claude-push-check/last-bad'
+        s.inbox, s.view = root + '/var/lib/claude-push-inbox', root + '/var/lib/claude-push-view/view.json'
+        st = s.home + '/state'
+        s.lastpoll, s.lasttick, s.stuck, s.sent = st + '/last-poll', st + '/last-tick', st + '/inbox-stuck', st + '/sent.json'
 
     def rec(s, rid): return f'{s.store}/{rid}.json'
 
@@ -274,15 +282,20 @@ def read_file(path, cap, uid):
     return b
 
 
-def write_json(path, obj, new=False):
-    """Written whole (plan 1.5): a .tmp-<16hex> file beside it (0600), fsync, then rename (new: link, which
-    refuses an existing file, so a record is never overwritten by a new one), then the folder's fsync."""
+def write_json(path, obj, new=False, mode=0o600):
+    write_bytes(path, json.dumps(obj, separators=(',', ':')).encode('ascii'), new, mode)
+
+
+def write_bytes(path, data, new=False, mode=0o600):
+    """Written whole (plan 1.5): a .tmp-<16hex> file beside it (mode, past the umask), fsync, then rename (new:
+    link, which refuses an existing file, so a record is never overwritten by a new one), then the folder's fsync."""
     d = os.path.dirname(path)
     tmp = f'{d}/.tmp-{secrets.token_hex(8)}'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, 'wb') as f:
-            f.write(json.dumps(obj, separators=(',', ':')).encode('ascii'))
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         if new:
@@ -459,6 +472,8 @@ def approve(box, msg, now=None):
         return code or 'not-open', r
     if not code and not open_ok(r):
         return 'bad-record', r
+    if not code:
+        code = was_bad(box, r)
     if not code and now >= r['expires']:
         return 'expired', move(box, r, 'expired', 'expired', now)
     if not code:
@@ -469,7 +484,13 @@ def approve(box, msg, now=None):
 
 
 def approve_checks(box, r, msg):
-    """The credential, the configuration and the assertion; on success writes the sign count. A code or None."""
+    """The target, the credential, the configuration and the assertion; on success writes the sign count. A code
+    or None. The target is checked again against the rendered list (it may have narrowed since prepare)."""
+    tg = load_targets(box)
+    if tg is None:
+        return 'bad-config'
+    if not target_allowed(r['target'], tg):
+        return 'bad-target'
     creds = load_creds(box)
     if creds is None:
         return 'no-keys'
@@ -497,9 +518,392 @@ def approve_checks(box, r, msg):
     return None
 
 
+# --- the tick (plan 1.7 steps 3-5, 1.9.2-1.9.4; chunk 3) ---
+
+RUNNER = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'claude-push-run.sh')
+WEB = 'claude-push-web'
+POLL_EVERY, CAP_WINDOW, TMP_KEEP, INBOX_FILES, VIEW_CLOSED = 60, 3600, 10, 50, 30
+VMKEY_PAST, VMKEY_AHEAD = 7 * 86400, 86400      # silent failure 15: the VM's clock only drops a request
+T_REQ, T_PREP, T_PUSH = 120, 300, 600           # the runner's limits (s); the unit's own is 30 min
+INBOX_NAME = re.compile(r'(assert|deny|prepare)-([0-9a-f]{16})-[0-9a-f]{16}\.json')
+TMP_NAME = re.compile(r'\.tmp-[0-9a-f]{16}')
+CODE = rx(r'[a-z][a-z0-9-]{0,39}')              # vm-git-serve's result grammar (chunk 2)
+LASTBAD = re.compile(r'bad ([0-9]{1,12})\n?')
+# Refusals before any git work: not counted by the cap (plan 1.5 counts what got past the name checks; a target
+# or config refusal and the cap's own refusal fetch nothing either, and counting them would let them feed it).
+PRE_GATE = ('bad-name', 'bad-target', 'bad-config', 'cap')
+
+
+def log(m): print(f'claude-push: {m}', file=sys.stderr)
+
+
+def was_bad(box, r):
+    """The swap window (main session's call): the minute check writes `bad <unix>` to last-bad when it last saw a
+    bad Serve state; a request made at or before then is refused serve-was-bad (its page may not have been ours).
+    No file: never bad. Unreadable or garbled: serve-unchecked."""
+    try:
+        b = read_file(box.lastbad, 64, box.trust)
+    except (OSError, ValueError):
+        return 'serve-unchecked'
+    if b is None:
+        return None
+    m = LASTBAD.fullmatch(b.decode('ascii', 'replace'))
+    if not m:
+        return 'serve-unchecked'
+    return 'serve-was-bad' if int(m.group(1)) >= r['created'] else None
+
+
+def load_targets(box):
+    """The rendered PUSHGATE_TARGETS, one item a line (targets_parse's items); None when missing or any line is
+    not one item (bad-config: never a guess)."""
+    ls = load_lines(box.targets, box.trust, lambda x: x.split() == [x] and targets_parse(x) is not None)
+    return targets_parse(' '.join(ls)) if ls else None
+
+
+def load_cap(box):
+    ls = load_lines(box.cap, box.trust, rx(r'[1-9][0-9]?'))
+    return int(ls[0]) if ls and len(ls) == 1 else None
+
+
+def all_records(box):
+    """Every readable record; one that is not is skipped and said (it never moves)."""
+    out = []
+    for n in sorted(os.listdir(box.store)):
+        if n.endswith('.json') and ID(n[:-5]):
+            try:
+                r = load_record(box, n[:-5])
+            except (OSError, ValueError) as e:
+                log(f'skipped {n}: {e}')
+                continue
+            if r:
+                out.append(r)
+    return out
+
+
+def made(r): return r['created'] if isint(r['created']) else 0
+
+
+def newest(recs, repo, vmkey):
+    """The record that speaks for a VM request: of those holding it, one no other was prepared again from."""
+    g = [r for r in recs if r['repo'] == repo and r['vmkey'] == vmkey]
+    froms = {r['from'] for r in g}
+    g = [r for r in g if r['id'] not in froms] or g
+    return max(g, key=made) if g else None
+
+
+def result_line(r):
+    """The line the VM's push-request status shows (chunk 2's grammar); None for pushing (never left by a tick)."""
+    why = (r['reason'] or '').split(' ')[0]
+    code = why if CODE(why) else 'error'
+    s = r['state']
+    return {'refused': f'refused {code}', 'open': f"open {r['id']}", 'pushed': f"pushed {r['tip']}",
+            'failed': f'failed {code}', 'denied': s, 'expired': s, 'unknown': s}.get(s)
+
+
+def runner(box, args, limit, inp=b''):
+    """claude-push-run.sh beside this file: (exit code, stdout) or None when it could not start or ran past
+    limit (its whole process group killed). Its stderr goes to ours (the journal). Live: a fixed PATH and
+    nothing else from our environment (R5); under a test root, the caller's PATH and BOX_ROOT."""
+    env = ({'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'BOX_ROOT': box.root, 'HOME': box.home, 'LC_ALL': 'C'}
+           if box.root else {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': LIVE_HOME, 'LC_ALL': 'C'})
+    try:
+        p = subprocess.Popen(['/bin/bash', RUNNER, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+                             start_new_session=True, close_fds=True)
+    except OSError as e:
+        log(f'cannot start the runner: {e}')
+        return None
+    try:
+        out, _ = p.communicate(inp, timeout=limit)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        log(f'the runner\'s {args[0]} ran past {limit} s: stopped')
+        return None
+    return p.returncode, out
+
+
+def printable(t, n=200): return re.sub(r'[^ -~]', '?', t)[:n]
+
+
+def prepared(res):
+    """The runner's prepare answer (claude-push-run.sh's head): the facts as a dict, or a refusal code."""
+    if res is None:
+        return 'prepare-error'
+    head, sep, text = res[1].decode('ascii', 'replace').partition('\nlog\n')
+    ls = head.split('\n')
+    if ls[0].startswith('refused '):
+        return ls[0][8:] if CODE(ls[0][8:]) else 'prepare-error'
+    if res[0] != 0 or ls[0] != 'ok' or not sep:
+        return 'prepare-error'
+    f, paths = {}, []
+    for line in ls[1:]:
+        k, _, v = line.partition(' ')
+        if k == 'path':
+            paths.append(printable(v, 4096))
+        elif k in f or k not in ('slug', 'tip', 'base', 'main', 'bytes', 'count', 'files'):
+            return 'prepare-error'
+        else:
+            f[k] = v
+    num = rx(r'[0-9]{1,15}')
+    if not (len(f) == 7 and slug_ok(f['slug']) and HEX40(f['tip']) and base_ok(f['base']) and base_ok(f['main'])
+            and num(f['bytes']) and num(f['count']) and num(f['files']) and len(paths) <= 50):
+        return 'prepare-error'
+    commits = []
+    for line in text.split('\n'):
+        if HEX40(line):
+            commits.append({'sha': line, 'text': ''})
+        elif commits:
+            commits[-1]['text'] += printable(line, 1 << 20) + '\n'
+    for c in commits:
+        c['text'] = c['text'].strip('\n')
+    return dict(f, paths=paths, commits=commits)
+
+
+def prepare(box, recs, q, frm=None):
+    """A VM request q = (repo, vmkey, branch, target) through every gate (plan 1.7, criterion 3): a new record,
+    open (the challenge made from the box's own facts) or refused with the first failing check's code."""
+    repo, vmkey, branch, target = q
+    now = int(time.time())
+    base = dict.fromkeys(REC_KEYS)
+    base.update({'v': 1, 'id': secrets.token_hex(8), 'vmkey': vmkey, 'snap': f'box-push/{vmkey}', 'from': frm,
+                 'repo': repo if repo_ok(repo) else None, 'branch': branch if ref_ok(branch) else None,
+                 'target': target if ref_ok(target) else None, 'created': now, 'state': 'refused'})
+
+    def done(r):
+        put_record(box, r, now)
+        recs.append(r)
+        return r
+    if None in (base['repo'], base['branch'], base['target']):
+        return done(dict(base, reason='bad-name'))
+    tg, cap = load_targets(box), load_cap(box)
+    if tg is None or cap is None:
+        return done(dict(base, reason='bad-config'))
+    if not target_allowed(target, tg):
+        return done(dict(base, reason='bad-target'))
+    # Silent failure 16: preparations in the rolling hour, counted from the records alone (R10).
+    n = sum(1 for r in recs if 0 <= now - made(r) < CAP_WINDOW and not (r['state'] == 'refused' and r['reason'] in PRE_GATE))
+    if n >= cap:
+        return done(dict(base, reason='cap'))
+    f = prepared(runner(box, ['prepare', repo, vmkey, target], T_PREP))
+    if isinstance(f, str):
+        return done(dict(base, reason=f))
+    t = int(time.time())
+    r = dict(base, slug=f['slug'], tip=f['tip'], base=f['base'], main=f['main'], created=t, expires=t + EXPIRY,
+             nonce=secrets.token_hex(16), state='open', commits=f['commits'],
+             facts={'files': int(f['files']), 'paths': f['paths'], 'bytes': int(f['bytes']), 'count': int(f['count'])})
+    r['challenge'] = b64u(challenge(r))
+    put_record(box, r, t)
+    recs.append(r)
+    return r
+
+
+def push(box, r):
+    """Plan 1.7 step 4, r just moved to pushing: pushed only on the runner's `pushed <tip>`; failed on its
+    `refused <code>` (nothing pushed); unknown on anything else (never retried by itself)."""
+    res = runner(box, ['push', r['repo'], r['vmkey'], r['target'], r['tip'], r['base']], T_PUSH)
+    first = printable(res[1].decode('ascii', 'replace').split('\n')[0]) if res else ''
+    now = int(time.time())
+    if res and res[0] == 0 and first == f"pushed {r['tip']}":
+        return move(box, r, 'pushed', 'pushed', now)
+    if res and res[0] == 1 and re.fullmatch(r'refused [a-z][a-z0-9-]{0,39}( .*)?', first):
+        return move(box, r, 'failed', first[8:], now)
+    return move(box, r, 'unknown', f'no verdict: {first}' if first else 'no verdict', now)
+
+
+def take(path, web):
+    """An inbox file's bytes (R9): a regular file of the page's user, one link, writable by no one else, at
+    most INBOX_MAX, opened without following a link or blocking on a fifo. ValueError or OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != web or st.st_nlink != 1 or st.st_mode & 0o022 or st.st_size > INBOX_MAX:
+            raise ValueError('not a plain file of the page, or too big')
+        b = f.read(INBOX_MAX + 1)
+    if len(b) > INBOX_MAX:
+        raise ValueError('too big')
+    return b
+
+
+def read_inbox(box, web, now):
+    """The page's messages, each file removed once read: [(kind, id, message dict)]. A .tmp- file under TMP_KEEP
+    old is left for the page to rename; anything else that is not a message is removed and said; past
+    INBOX_FILES the rest are removed unread. An entry that cannot be removed is written to inbox-stuck (the
+    check alerts on it); the file goes when none is left."""
+    out, stuck, n = [], [], 0
+    try:
+        names = sorted(os.listdir(box.inbox))
+    except OSError as e:
+        log(f'cannot read the inbox: {e}')
+        return out
+    for name in names:
+        p = f'{box.inbox}/{name}'
+        if TMP_NAME.fullmatch(name):
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode) and 0 <= now - int(st.st_mtime) < TMP_KEEP:  # now is whole seconds
+                    continue
+            except OSError:
+                continue
+        m = INBOX_NAME.fullmatch(name)
+        msg, why = None, 'not a message name'
+        if m and n < INBOX_FILES:
+            n += 1
+            try:
+                msg = jload(take(p, web))
+                ok = isinstance(msg, dict) and msg.get('id') == m.group(2) and (m.group(1) == 'assert' or sorted(msg) == ['id'])
+                why = None if ok else 'not its message'
+            except (OSError, ValueError) as e:
+                why = str(e)
+        elif m:
+            why = f'over {INBOX_FILES} messages'
+        try:
+            os.unlink(p)
+        except IsADirectoryError:
+            try:
+                os.rmdir(p)
+            except OSError:
+                stuck.append(printable(name, 80))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            stuck.append(printable(name, 80))
+        if why:
+            log(f'inbox: {printable(name, 80)} removed: {why}')
+        else:
+            out.append((m.group(1), m.group(2), msg))
+    if stuck:
+        write_bytes(box.stuck, f'{now} {" ".join(stuck)}\n'.encode('ascii'))
+    elif os.path.lexists(box.stuck):
+        os.unlink(box.stuck)
+    return out
+
+
+def stamp(path):
+    try:
+        b = read_file(path, 64, os.geteuid())
+        return int(b) if b and re.fullmatch(rb'[0-9]{1,12}\n', b) else None
+    except (OSError, ValueError):
+        return None
+
+
+def poll(box, recs, sent, now):
+    """The VM's requests (at most once a POLL_EVERY, R9): each new one prepared. The sent map is cut to what the
+    VM lists, so results go only to requests that are still there."""
+    write_bytes(box.lastpoll, f'{now}\n'.encode('ascii'))
+    res = runner(box, ['requests'], T_REQ)
+    if not res or res[0] != 0:
+        log('the VM\'s requests could not be read')
+        return sent
+    out = {}
+    for line in res[1].decode('ascii', 'replace').split('\n'):
+        p = line.split(' ')
+        if len(p) != 5 or p[0] != 'req' or not VMKEY(p[2]) or not now - VMKEY_PAST <= int(p[2].split('-')[0]) <= now + VMKEY_AHEAD:
+            if line:
+                log(f'a VM request skipped: {printable(line, 120)}')
+            continue
+        key = f'{p[1]} {p[2]}'
+        out[key] = sent.get(key, '')
+        if not any(r['repo'] == p[1] and r['vmkey'] == p[2] for r in recs):
+            prepare(box, recs, tuple(p[1:]))
+    return out
+
+
+def send_results(box, recs, sent):
+    """Each listed request's line, written to the VM when it differs from the one last sent."""
+    todo = []
+    for key in sent:
+        r = newest(recs, *key.split(' '))
+        line = result_line(r) if r else None
+        if line and line != sent[key]:
+            todo.append((key, line))
+    if not todo:
+        return sent
+    res = runner(box, ['results'], T_REQ, ''.join(f'{k} {l}\n' for k, l in todo).encode('ascii'))
+    took = set(line[5:] for line in (res[1].decode('ascii', 'replace').split('\n') if res else ()) if line.startswith('sent '))
+    return dict(sent, **{k: l for k, l in todo if k in took})
+
+
+def load_sent(box):
+    try:
+        j = jload(read_file(box.sent, CONF_MAX, os.geteuid()) or b'{}')
+        return j if isinstance(j, dict) and all(isinstance(v, str) for v in j.values()) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_view(box, recs, now):
+    """The page's only source (plan 1.5): every open request, then the 30 newest closed ones (commits left out),
+    each minus nonce, vmkey and snap, plus `left`; the keys not revoked; the check. 0640, the folder's group."""
+    creds, cfg, code = load_creds(box) or {}, load_config(box), check_code(box, now)
+    newest_first = sorted(recs, key=made, reverse=True)
+    shown = [r for r in newest_first if r['state'] == 'open'] + [r for r in newest_first if r['state'] != 'open'][:VIEW_CLOSED]
+    reqs = []
+    for r in shown:
+        v = {k: x for k, x in r.items() if k not in ('nonce', 'vmkey', 'snap')}
+        v['left'] = max(0, r['expires'] - now) if r['state'] == 'open' else None
+        if r['state'] != 'open':
+            v['commits'] = None
+        reqs.append(v)
+    write_json(box.view, {'v': 1, 'made': now, 'rp': cfg[1] if cfg else None, 'check': 'ok' if code is None else f'bad {code}',
+                          'keys': [i for i, k in creds.items() if k['revoked'] is None], 'requests': reqs}, mode=0o640)
+
+
+def tick(box):
+    """One run under run.lock, in order: a `pushing` record left by a stopped run becomes unknown (silent failure
+    4); the inbox (approve then push, deny, prepare again); open records past expiry expire; the VM's requests
+    (at most once a POLL_EVERY); the results to the VM; the view; last-tick (the heartbeat, only when all ran)."""
+    now = int(time.time())
+    web = box.trust if box.root else uid_of(WEB)
+    if web is None:
+        fail(2, f'no user {WEB}')
+    if not home_ok(box):
+        fail(2, f'{box.home} is not a 0700 folder of this user')
+    if lock(box) is None:
+        print('busy')
+        return
+    recs = all_records(box)
+    by = lambda rid: next((i for i, r in enumerate(recs) if r['id'] == rid), None)
+    for i, r in enumerate(recs):
+        if r['state'] == 'pushing':
+            recs[i] = move(box, r, 'unknown', 'found pushing: a run stopped mid-push', now)
+    for kind, rid, msg in read_inbox(box, web, now):
+        i = by(rid)
+        if kind == 'assert':
+            code, r = approve(box, msg)
+            if r is not None and i is not None:
+                recs[i] = r
+            if code is None:
+                r = push(box, r)
+                if i is not None:
+                    recs[i] = r
+            else:
+                log(f'approval of {rid} refused: {code}')
+        elif kind == 'deny' and i is not None and recs[i]['state'] == 'open':
+            recs[i] = move(box, recs[i], 'denied', 'denied on the page', int(time.time()))
+        elif kind == 'prepare' and i is not None and recs[i]['state'] == 'expired' and not any(r['from'] == rid for r in recs):
+            o = recs[i]
+            prepare(box, recs, (o['repo'], o['vmkey'], o['branch'], o['target']), frm=rid)
+        else:
+            log(f'{kind} {rid}: no such request in a state that takes it')
+    now = int(time.time())
+    for i, r in enumerate(recs):
+        if r['state'] == 'open' and now >= r['expires']:
+            recs[i] = move(box, r, 'expired', 'expired', now)
+    sent = load_sent(box)
+    last = stamp(box.lastpoll)
+    if last is None or not 0 <= now - last < POLL_EVERY:
+        sent = poll(box, recs, sent, now)
+    sent = send_results(box, recs, sent)
+    write_json(box.sent, sent)
+    now = int(time.time())
+    write_view(box, recs, now)
+    write_bytes(box.lasttick, f'{now}\n'.encode('ascii'))
+    print('ok')
+
+
 # --- the command line ---
 
-LATER = {'tick': 3, 'page': 4, 'enroll': 5, 'list': 5, 'revoke': 5, 'keys': 5, 'selftest': 6}
+LATER = {'page': 4, 'enroll': 5, 'list': 5, 'revoke': 5, 'keys': 5, 'selftest': 6}
 
 
 def fail(code, msg):
@@ -542,10 +946,16 @@ def main(argv):
         code, _ = approve(box, msg if isinstance(msg, dict) and msg.get('id') == args[0] else None)
         print('ok' if code is None else f'refused {code}')
         sys.exit(0 if code is None else 1)
+    elif cmd == 'tick' and not args:
+        if box is None:
+            if os.geteuid() != uid_of(PUSHER):
+                fail(2, f'tick runs as {PUSHER} only')
+            box = Box()
+        tick(box)
     elif cmd in LATER:
         fail(2, f'{cmd} is not built yet (plan section 6, chunk {LATER[cmd]})')
     else:
-        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE (see the file head)')
+        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick (see the file head)')
 
 
 if __name__ == '__main__':

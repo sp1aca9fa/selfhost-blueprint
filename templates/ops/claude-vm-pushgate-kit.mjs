@@ -34,7 +34,7 @@ export const message = (r) => 'claude-push-v1\n' + FIELDS.map((k) => `${k}=${r[k
 export const challengeOf = (r) => sha256(message(r));
 
 // A test root under dir: selftest-<8hex> (0700), its marker, the pusher's home (0700) and the root-owned files
-// (here the test's own): rp, origins, an `ok` check state, and credentials for keys.
+// (here the test's own): rp, origins, targets (vm/*), cap (6), an `ok` check state, and credentials for keys.
 export function makeRoot(dir, keys = []) {
   const root = join(fs.realpathSync(dir), `selftest-${hex(4)}`);
   fs.mkdirSync(root, { mode: 0o700 });
@@ -44,6 +44,9 @@ export function makeRoot(dir, keys = []) {
   fs.chmodSync(home, 0o700);
   put(root, 'etc/selfhost-box/claude-push/rp', `${RP}\n`);
   put(root, 'etc/selfhost-box/claude-push/origins', `${ORIGIN}\n`);
+  put(root, 'etc/selfhost-box/claude-push/targets', 'vm/*\n');
+  put(root, 'etc/selfhost-box/claude-push/cap', '6\n');
+  fs.writeFileSync(join(root, '.box-test-root'), ''); // box-common.sh's marker, for the runner
   setCheck(root, `ok ${now()}`);
   writeCreds(root, keys);
   return root;

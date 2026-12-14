@@ -284,7 +284,8 @@ test('V18 the test root: name, marker, link, others\' write, the home folder; ve
   const live = k.py(['verify', w.r.id, f]);
   assert.equal(live.status, 2);
   assert.match(live.stderr, /tests only/);
-  for (const sub of ['tick', 'page', 'enroll', 'list', 'revoke', 'keys', 'selftest']) assert.match(k.py([sub]).stderr, /not built yet/);
+  for (const sub of ['page', 'enroll', 'list', 'revoke', 'keys', 'selftest']) assert.match(k.py([sub]).stderr, /not built yet/);
+  assert.match(k.py(['tick']).stderr, /tick runs as claude-push only/); // the live tick (chunk 3): only its user
   assert.equal(w.state().state, 'open');
   assert.equal(run(w.root).stdout, 'ok\n');
 });
