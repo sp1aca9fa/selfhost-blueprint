@@ -12,6 +12,22 @@
 #   heads <repo>                    '<sha> <branch>' a line, newest commit first: claude-vm-bundle's way past
 #                                   a repo over its size limit (fix 1b item 19, W98)
 # size and bundle of a branch that does not exist (any more): exit 4. Anything else is refused (exit 1).
+# W99 (plan 1.5, 1.9.8): `vm-git-serve pusher` is the forced command of the box's push gate's own key (a
+# second line in vmfetch's authorized_keys). It allows only git-upload-pack and size, as above, and:
+#   requests <repo>                 '<vmkey> <branch> <target>' a line, newest first, at most 20: the push
+#                                   requests sessions filed with push-request (a branch refs/heads/box-push/
+#                                   <vmkey> at a commit, the snapshot, and a symbolic ref refs/box-push/<vmkey>/
+#                                   <target> naming refs/heads/<branch>). Read-only. A pair missing a half, a
+#                                   plain ref where the symref goes, two symrefs for one vmkey, a name outside
+#                                   the branch pattern or check-ref-format, a branch named box-push/..., or a
+#                                   vmkey dated over 7 days before or 1 day after the VM's clock: skipped.
+#   result <repo> <vmkey> <line>    writes <line> (the grammar below, nothing else) to
+#                                   /var/lib/claude-vm-push/results/<repo>/<vmkey> (vmfetch's, 0644, replaced
+#                                   by rename; at most 200 a repo, the oldest by time removed), which sessions
+#                                   read with push-request status. <line>: queued | open <16 hex> |
+#                                   refused <code> | denied | expired | pushed <40 hex> | failed <code> |
+#                                   unknown; <code> is [a-z][a-z0-9-]{0,39}.
+# Without the argument (the owner's key, box-push and bundles) nothing changes: requests and result are refused.
 # Git runs with no hook, no fsmonitor, no system or global config, and under a timeout (W98 item 8: a FIFO
 # a session plants where git reads makes it exit 124, never hang): upload-pack 3600 s (and its own
 # --timeout=600), bundles 1500 s, the rest 300 s. VM_GIT_SERVE_TEST=<s> sets all three, with GUEST_ROOT only.
@@ -27,13 +43,23 @@ TU=3600 TB=1500 TG=300
 # gt <seconds> <git args>: git as above, killed (exit 124) past <seconds>, then KILLed 5 s on.
 gt() { local s="$1"; shift; timeout -k 5 "$s" "${G[@]}" "$@"; }
 c="${SSH_ORIGINAL_COMMAND-}"
+# The key's mode is the forced command's own argument (sshd's, never the client's): none, or exactly `pusher`.
+case "$#:${1-}" in 0:) MODE=owner ;; 1:pusher) MODE=pusher ;; *) fail "refused: mode '${*//[^[:print:]]/?}' (none, or pusher)" ;; esac
 name='([A-Za-z0-9][A-Za-z0-9._-]{0,99})' bname='([A-Za-z0-9_][A-Za-z0-9._/-]{0,199})' shas='((\ [0-9a-f]{40}){0,64})'
+vkey='([0-9]{10}-[0-9a-f]{16})' code='[a-z][a-z0-9-]{0,39}'
+rline="(queued|open [0-9a-f]{16}|refused $code|denied|expired|pushed [0-9a-f]{40}|failed $code|unknown)"
+op=""
 if [[ "$c" =~ ^git-upload-pack\ \'$name\'$ ]]; then op=upload-pack
 elif [[ "$c" =~ ^size\ $name\ $bname$shas$ ]]; then op=size
-elif [[ "$c" =~ ^bundle\ $name$ ]]; then op=bundle
-elif [[ "$c" =~ ^bundle\ $name\ $bname$shas$ ]]; then op=bundle1
-elif [[ "$c" =~ ^heads\ $name$ ]]; then op=heads
-else fail "refused: '${c//[^[:print:]]/?}' (only git-upload-pack, size, bundle and heads, on a listed repo)"; fi
+elif [ "$MODE" = owner ] && [[ "$c" =~ ^bundle\ $name$ ]]; then op=bundle
+elif [ "$MODE" = owner ] && [[ "$c" =~ ^bundle\ $name\ $bname$shas$ ]]; then op=bundle1
+elif [ "$MODE" = owner ] && [[ "$c" =~ ^heads\ $name$ ]]; then op=heads
+elif [ "$MODE" = pusher ] && [[ "$c" =~ ^requests\ $name$ ]]; then op=requests
+elif [ "$MODE" = pusher ] && [[ "$c" =~ ^result\ $name\ $vkey\ $rline$ ]]; then op=result; fi
+if [ -z "$op" ]; then
+  [ "$MODE" = owner ] || fail "refused: '${c//[^[:print:]]/?}' (the push gate's key: only git-upload-pack, size, requests and result, on a listed repo)"
+  fail "refused: '${c//[^[:print:]]/?}' (only git-upload-pack, size, bundle and heads, on a listed repo)"
+fi
 repo="${BASH_REMATCH[1]}" br="${BASH_REMATCH[2]:-}" bases="${BASH_REMATCH[3]:-}"
 
 read_repos
@@ -46,8 +72,59 @@ for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$repo" ] || d="$(repo_dir "$i")";
 gd="$(gt "$TG" -C "$d" rev-parse --absolute-git-dir)" || fail "no git folder in $repo"
 G=("${G[@]:0:2}" "GIT_COMMON_DIR=$gd" "${G[@]:2}")
 
+# okref <name>: check-ref-format's rules for the names bname lets through (no .., no part starting with . or
+# ending in .lock, no //, no / or . at the end); git's own check follows for the names printed.
+okref() { [[ "$1" != *..* && "$1" != */.* && "$1" != *.lock && "$1" != *.lock/* && "$1" != *//* && "$1" != */ && "$1" != *. ]]; }
+# requests: the pairs push-request made (header). The names and the snapshot's type come from git, as data;
+# for-each-ref leaves out a symref whose branch is gone (that request is skipped until the branch is back).
+requests() {
+  local now snaps syms ref sym typ k t b n=0 out=()
+  local -A SNAP=() BR=() TGT=() DUP=()
+  now="$(date +%s)"
+  # a git that fails or times out (124: a FIFO planted where it reads) ends the op with its code, nothing printed
+  snaps="$(gt "$TG" -C "$d" for-each-ref --format='%(refname) %(objecttype)' refs/heads/box-push/)" || { k=$?; echo "$NAME: cannot list refs/heads/box-push in $repo" >&2; exit "$k"; }
+  syms="$(gt "$TG" -C "$d" for-each-ref --format='%(refname) %(symref)' refs/box-push/)" || { k=$?; echo "$NAME: cannot list refs/box-push in $repo" >&2; exit "$k"; }
+  while read -r ref typ; do
+    if [[ "$ref" =~ ^refs/heads/box-push/$vkey$ ]] && [ "$typ" = commit ]; then SNAP[${BASH_REMATCH[1]}]=1; fi
+  done <<<"$snaps"
+  while read -r ref sym; do
+    [[ "$ref" =~ ^refs/box-push/$vkey/$bname$ ]] || continue
+    k="${BASH_REMATCH[1]}" t="${BASH_REMATCH[2]}"
+    if [ -n "${TGT[$k]+x}" ]; then DUP[$k]=1; fi
+    TGT[$k]="$t" BR[$k]=""
+    if [[ "$sym" =~ ^refs/heads/$bname$ ]]; then BR[$k]="${BASH_REMATCH[1]}"; fi
+  done <<<"$syms"
+  while read -r k; do
+    [ -n "$k" ] && [ -n "${SNAP[$k]-}" ] && [ -z "${DUP[$k]-}" ] && [ -n "${BR[$k]-}" ] || continue
+    b="${BR[$k]}" t="${TGT[$k]}"
+    [ "${k%%-*}" -ge $((now - 7 * 86400)) ] && [ "${k%%-*}" -le $((now + 86400)) ] || continue
+    [[ "$b" != box-push/* ]] && okref "$b" && okref "$t" || continue
+    gt "$TG" check-ref-format "refs/heads/$b" && gt "$TG" check-ref-format "refs/heads/$t" || continue
+    out+=("$k $b $t") n=$((n + 1))
+    [ "$n" -lt 20 ] || break
+  done < <(printf '%s\n' "${!SNAP[@]}" | sort -r)
+  [ "${#out[@]}" = 0 ] || printf '%s\n' "${out[@]}"
+}
+# result <vmkey> <line>: the line in the results folder (header). The folder is guest-setup's (vmfetch's, no
+# link); the repo's folder is made here. Only this op writes there, and every name in it is a checked vmkey.
+result() {
+  local top="$R/var/lib/claude-vm-push/results" dir tmp
+  [ -d "$top" ] && [ ! -L "$top" ] || fail "no results folder ${top#"$R"} (the push gate is off in this VM's setup)"
+  dir="$top/$repo"
+  [ ! -L "$dir" ] || fail "${dir#"$R"} is a link"
+  [ -d "$dir" ] || mkdir -m 755 "$dir" || fail "cannot make ${dir#"$R"}"
+  tmp="$dir/.tmp-$1-$$"
+  printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dir/$1" || { rm -f "$tmp"; fail "cannot write the result of $1"; }
+  # at most 200 a repo: the oldest (by time written) go, never the one just written; tmp files a cut run left
+  find "$dir" -maxdepth 1 -type f -name '.tmp-*' -mmin +1 -delete 2>/dev/null || true
+  find "$dir" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9]{10}-[0-9a-f]{16}' ! -name "$1" -printf '%T@ %f\n' |
+    sort -rn | tail -n +200 | while read -r _ x; do rm -f -- "$dir/$x"; done
+}
+
 case "$op" in
   upload-pack) exec timeout -k 5 "$TU" "${G[@]}" upload-pack --timeout=600 "$d" ;;
+  requests) requests; exit 0 ;;
+  result) result "$br" "$bases"; exit 0 ;;
   bundle) exec timeout -k 5 "$TB" "${G[@]}" -C "$d" bundle create -q - --branches ;;
   heads) exec timeout -k 5 "$TG" "${G[@]}" -C "$d" for-each-ref --sort=-committerdate --format='%(objectname) %(refname:strip=2)' refs/heads/ ;;
 esac

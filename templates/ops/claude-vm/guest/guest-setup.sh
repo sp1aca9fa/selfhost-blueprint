@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Claude's VM, the guest side of stage 1 (A75 plan sections 3, 4, 6, 7). Root, in the VM. install.sh copies
 # this folder to /usr/local/lib/claude-vm with setup.env (SIGNIN_MODE, RC_REPOS, RC_CAPACITY from the
-# host's conf; QRUN_SLOTS, qrun's slots; FETCH_PUBKEY, the host's restricted key for vm-git-serve) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
+# host's conf; QRUN_SLOTS, qrun's slots; FETCH_PUBKEY, the host's restricted key for vm-git-serve;
+# PUSHER_PUBKEY, optional, the box's push gate's key, W99) and runs:   guest-setup.sh --stamp <sha256 of what it copied>
 # `guest-setup.sh --remove-git-wrapper` (install.sh --uninstall) stops and disables the session units, takes
 # the git wrapper (and its exec path) out of /usr/bin, /usr/local/bin and /opt/claude-vm and then the diversion, so the
 # package's git is /usr/bin/git again (fix 1b item 25, fix 3 item 6).
@@ -53,10 +54,10 @@ fi
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" SANDBOX_ALLOW_GITHUB=no SIGNIN_PROXY=off
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" PUSHER_PUBKEY="" SANDBOX_ALLOW_GITHUB=no SIGNIN_PROXY=off
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; SIGNIN_PROXY) SIGNIN_PROXY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; PUSHER_PUBKEY) PUSHER_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; SIGNIN_PROXY) SIGNIN_PROXY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
 # G51: the sessions reach github.com only when the owner's conf says yes (no when the key is absent).
@@ -72,6 +73,10 @@ proxy_env "$SIGNIN_PROXY"
 read -ra RCR <<<"$RC_REPOS"
 [ "${#RCR[@]}" -gt 0 ] || fail "setup.env: RC_REPOS is empty"
 [[ "$FETCH_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: FETCH_PUBKEY is not an ssh-ed25519 key"
+# W99 (plan 1.9.8): the push gate's own key, absent or empty while the gate is off; never the fetch key, whose
+# line allows bundles and heads.
+[ -z "$PUSHER_PUBKEY" ] || [[ "$PUSHER_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: PUSHER_PUBKEY is not an ssh-ed25519 key"
+[ -z "$PUSHER_PUBKEY" ] || [ "${PUSHER_PUBKEY#* }" != "${FETCH_PUBKEY#* }" ] || fail "setup.env: PUSHER_PUBKEY is FETCH_PUBKEY (the push gate needs a key of its own)"
 
 # A setup that changes (another stamp) is one verify never saw (fix 1b item 11): its session units stop and
 # are disabled first; `claude-vm verify`, then `claude-vm enable`, start them again. The old stamp goes too,
@@ -397,10 +402,25 @@ fi
 CHANGED=$((c0 | CHANGED))
 systemctl is-active --quiet claude-guard-stream.service || fail "claude-guard-stream is not running (journalctl -u claude-guard-stream)"
 # The host's fetch key (box-push, bundles): as vmfetch it runs vm-git-serve and nothing else (plan section 8).
+# W99 (plan 1.9.8): with the push gate on, its key's line too, in pusher mode (upload-pack, size, requests,
+# result only). The gate off writes the file without that line; the results stay (sessions' history).
 t="$(mktemp)"
 printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"$t"
+[ -z "$PUSHER_PUBKEY" ] || printf 'restrict,command="/usr/local/sbin/vm-git-serve pusher" %s\n' "$PUSHER_PUBKEY" >>"$t"
 put "$t" "$R/etc/ssh/authorized_keys/vmfetch" 644
 rm -f "$t"
+# --- W99 push gate (VM side): the results folder (vmfetch writes, sessions read) and push-request. ---
+if [ -n "$PUSHER_PUBKEY" ]; then
+  for x in "$R/var/lib/claude-vm-push" "$R/var/lib/claude-vm-push/results"; do
+    [ ! -L "$x" ] || fail "${x#"$R"} is a link"
+    [ -d "$x" ] || { CHANGED=1; mkdir -m 755 "$x"; }
+  done
+  fix root 755 "$R/var/lib/claude-vm-push"
+  fix vmfetch 755 "$R/var/lib/claude-vm-push/results"
+  [ "$(readlink "$R/usr/local/bin/push-request" 2>/dev/null)" = "$GLIB/push-request.sh" ] || { CHANGED=1; ln -sfn "$GLIB/push-request.sh" "$R/usr/local/bin/push-request"; }
+elif [ "$(readlink "$R/usr/local/bin/push-request" 2>/dev/null)" = "$GLIB/push-request.sh" ]; then
+  CHANGED=1; rm -f "$R/usr/local/bin/push-request"
+fi
 for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify \
   vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }

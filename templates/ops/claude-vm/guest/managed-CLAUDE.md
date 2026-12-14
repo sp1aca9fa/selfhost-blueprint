@@ -7,6 +7,13 @@
 - Never leave a server or watcher running in the background under `qrun`: it holds the slot until it
   ends. An error starting with `qrun:` (exit 125) is the queue itself, not your check: report it.
 
+## Pushing a branch to GitHub
+- Where `push-request` exists, `push-request <repo> <branch>` asks the box to push the branch's current
+  tip to the same name on GitHub (`vm/*` only, fast-forward) once the owner approves it on the phone.
+  Later commits are not in that request: file a new one. Never push any other way.
+- `push-request status [<repo>]` shows each request's state; "not picked up after 5 min" or an error
+  starting with `push-request:`: report it with the request's id.
+
 ## The shared setup in this VM
 - The global rules (`~/.claude/CLAUDE.md`), the `/build` loop and the shared agents are root's copies of
   the blueprint at a pinned commit, under `/opt/claude-vm/base/current/claude/` (agents, commands) and
