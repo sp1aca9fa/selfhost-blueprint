@@ -415,8 +415,10 @@ for x in .bash_profile .bash_login .bash_logout .profile .bashrc .gitconfig; do
   fix root 644 "$H/$x"
 done
 # Git's identity for the sessions' commits: neutral (it reaches GitHub through box-push), root's file.
+# W135 gap 9: safe.bareRepository=explicit, as on the PC: a bare repo planted inside a checkout (its config
+# and hooks) is never found by walking up; only a --git-dir or GIT_DIR names one.
 t="$(mktemp)"
-printf '%s\n' '# ~claude/.gitconfig, written by guest-setup.sh (root-owned).' '[user]' '	name = Claude (VM)' '	email = claude-vm@example.invalid' >"$t"
+printf '%s\n' '# ~claude/.gitconfig, written by guest-setup.sh (root-owned).' '[user]' '	name = Claude (VM)' '	email = claude-vm@example.invalid' '[safe]' '	bareRepository = explicit' >"$t"
 put "$t" "$H/.gitconfig" 644
 rm -f "$t"
 # claude's own folders, made by claude (its programs write there; sessions only the allowWrite ones).

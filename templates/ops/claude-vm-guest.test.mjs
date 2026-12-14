@@ -1088,6 +1088,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(read(H('.bashrc')), '# skel\n');
   for (const x of ['.config', '.cache', '.npm', '.local/share/pnpm', '.local/bin', '.claude', '.claude.json', 'code/tora-v2/.git/hooks', 'code/tora-v2/.git/refs/heads/main']) assert.equal(owner(H(x)), 'claude', x);
   assert.match(read(H('.gitconfig')), /^\[user\]\n\tname = Claude \(VM\)\n\temail = claude-vm@example\.invalid$/m);
+  assert.match(read(H('.gitconfig')), /^\[safe\]\n\tbareRepository = explicit$/m, 'W135 gap 9');
   for (const x of ['.ssh', '.config/git', '.ssh/config', '.ssh/known_hosts']) assert.equal(owner(H(x)), 'root', x);
   assert.equal(read(H('.ssh/known_hosts')), 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n');
   const sc = read(H('.ssh/config'));
