@@ -428,12 +428,17 @@ fi
 # real-in-reply, client-tls, oauth-path-refused, credential-key-unknown, upgrade-refused, conn-cap, client-refused and
 # the older ones) comes as a problem line and alerts as signin-alarm, named; status also fails when its CA ends within
 # 30 days (ca-days-left), which alerts on its own as signin-ca, in plain words. W107 S3: status runs as the proxy's
-# own user (claude-signin), never as root: it parses files that user can write.
+# own user (claude-signin), never as root: it parses files that user can write. Fix 2 R4: a sign-in held while the
+# VM's direct web way is still open alerts as signin-web-open.
 if [ "${SIGNIN_PROXY:-off}" = on ] && [ "$HOURLY" = 1 ]; then
   SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py" SPS="$R/var/lib/claude-signin/state"
   if [ -s "$SPS/state.json" ]; then
     systemctl is-active claude-signin-proxy.service >/dev/null 2>&1 ||
       alert_once signin-proxy-down "claude-signin-proxy.service is not running while a sign-in is held: Claude in the VM cannot reach Anthropic (journalctl -u claude-signin-proxy; sudo systemctl start claude-signin-proxy)"
+    # G52 hole 9 fix 2 R4: a sign-in held but no stamp (claude-vm-common.sh WEBCLOSED): the switch to the proxy is
+    # not complete, so the VM still has its direct web way (an install after the sign-in completes it; so does a
+    # signin whose wall load worked)
+    [ -e "$WEBCLOSED" ] || alert_once signin-web-open "the VM's direct web way is still open: sudo claude-vm-install"
     sx=0
     o="$(timeout 60 runuser -u claude-signin -- /usr/bin/python3 -I -B "$SPY" status --state-dir "$SPS" --log "$R/var/log/claude-signin/proxy.jsonl" 2>&1)" || sx=$?
     cad="$(sed -n 's/^ca-days-left: \(-\{0,1\}[0-9]\{1,6\}\)$/\1/p' <<<"$o" | head -1)"

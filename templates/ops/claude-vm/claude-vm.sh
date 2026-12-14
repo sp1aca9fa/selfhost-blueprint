@@ -80,6 +80,8 @@ wall_args() {
   [[ "$tn" =~ ^[A-Za-z0-9.-]+$ ]] || fail "the box's tailnet name is unknown (tailscale status)"
   [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5})*$ ]] || fail "the apps' ports are unknown (tailscale serve status)"
   WARGS="$HOST_IP $lan $gw $wan $ts $tn $ports" WTN="$tn"
+  # G52 hole 9 fix C2: with the direct web way closed (the stamp), the probes expect it closed and the proxy open
+  [ "$SIGNIN_PROXY" != on ] || [ -n "$SIGNIN_WEB_WALL" ] || WARGS+=" --proxy=$HOST_IP:$SIGNIN_PROXY_PORT"
 }
 # W113: the probe looks up the box's tailnet name on purpose (refused); the guard's mark names it, so that lookup
 # is no alert for 10 min (claude-vm-guard.py PROBE). Not root (no mark): the lookup alerts as any other.
@@ -214,6 +216,20 @@ vm_own_revoke() {
 }
 # The VM's claude user writes its own file (a link it planted there is replaced, never written through).
 vm_put() { vm "sudo -u claude -H /usr/bin/env -i HOME=/home/claude /bin/sh -c 'umask 077 && mkdir -p /home/claude/.claude && rm -f \"\$1.new\" && cat >\"\$1.new\" && mv -f \"\$1.new\" \"\$1\"' _ /home/claude/$1"; }
+# G52 hole 9 fix C1: the stamp that the switch to the proxy is complete (claude-vm-common.sh, WEBCLOSED) and the
+# host wall reloaded to match: written only when the box's record of the last guest setup names this proxy
+# (GUESTPROXY, install's), so the VM's fetches never lose their way before its setup points them at the proxy.
+web_wall() { "$SRC/claude-vm-wall.sh" verify >/dev/null 2>&1 || "$SRC/claude-vm-wall.sh" load; }
+web_close() {
+  if [ "$(cat "$GUESTPROXY" 2>/dev/null)" != "$HOST_IP:$SIGNIN_PROXY_PORT" ]; then
+    echo "claude-vm: the VM's direct web way stays open until sudo claude-vm-install has run its setup with the proxy"
+    return 0
+  fi
+  mkdir -p "$STATE" && : >"$WEBCLOSED" || fail "signed in, but cannot write $WEBCLOSED: the VM's direct web way stays open"
+  # fix 2 R8: a stamp the loaded wall does not match never stays (the next load would close the way unchecked)
+  web_wall || { rm -f "$WEBCLOSED"; fail "signed in, but the host wall did not load (above): the VM's direct web way stays open; run sudo claude-vm-install"; }
+  echo "claude-vm: the VM's direct web way is closed: the proxy is its only way out"
+}
 proxy_signin() {
   local w x first=1 pin cid scope o
   [ "$me" = root ] || fail "with SIGNIN_PROXY=on: sudo claude-vm signin"
@@ -301,6 +317,7 @@ fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600); o
   fi
   systemctl start claude-signin-proxy.service && systemctl is-active --quiet claude-signin-proxy.service || fail "claude-signin-proxy.service does not run (journalctl -u claude-signin-proxy)"
   echo "claude-vm: signed in; the real sign-in stays in the box's proxy, the VM holds fakes"
+  web_close
 }
 # Also with SIGNIN_PROXY=off while the box still holds a sign-in (switched off: the install stopped the proxy).
 proxy_signout() {
@@ -322,6 +339,10 @@ proxy_signout() {
     [ "$x" = 0 ] || fail "ALARM: the sign-in was not ended upstream (above): its state is kept and the proxy stays stopped; tell Claude, then run this again"
   fi
   asp rm -f "$SPD/state/state.json"
+  # fix C1: no sign-in in the proxy, so the VM's direct web way opens again (a signin closes it once more)
+  if [ -e "$WEBCLOSED" ]; then
+    rm -f "$WEBCLOSED" && web_wall || fail "the sign-in is ended, but the host wall did not load again (above); run sudo claude-vm-install"
+  fi
   if [ "$SIGNIN_PROXY" = on ]; then
     vm "$AS rm -f /home/claude/.claude/.credentials.json" </dev/null || fail "the VM did not remove its fake sign-in (the real one is ended)"
   else
@@ -707,6 +728,19 @@ case "$cmd" in
     check() { if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); echo "verify: $1: ok"; else FAILED+=("$1"); printf 'verify: %s: FAIL %s\n' "$1" "${3:-}" | clean; fi; }
     # Both walls: the VM's own table listed (fix 1b item 9), then the probes.
     if vm "sudo nft list table inet claude_guest_wall >/dev/null" && wall_check; then check "walls, both" 0; else check "walls, both" 1; fi
+    # G52 hole 9 fix 2 R6: with the proxy on, the VM's time comes only from ntp4's addresses (dnsmasq fills the set
+    # when the VM looks ntp.ubuntu.com up): its clock must be synced (timedatectl's NTPSynchronized; waited for up
+    # to a minute). Checked here, before the walls' delete and reload below empty ntp4 until the next lookup.
+    if [ "$SIGNIN_PROXY" = on ]; then
+      nsync=""
+      for i in {1..12}; do
+        nsync="$(vm "timedatectl show -p NTPSynchronized --value")" || nsync=""
+        [ "$nsync" != yes ] && [ "$i" != 12 ] || break
+        sleep 5
+      done
+      if [ "$nsync" = yes ]; then check "time: the VM's clock synced over NTP (ntp4)" 0
+      else check "time: the VM's clock synced over NTP (ntp4)" 1 "(NTPSynchronized ${nsync:-unread} after a minute: sudo nft list set inet claude_vm_wall ntp4 holds ntp.ubuntu.com's addresses?)"; fi
+    fi
     # The host wall alone: the guest's removed, then loaded again from its root file.
     if vm "sudo nft delete table inet claude_guest_wall"; then
       if wall_check; then check "walls, host only" 0; else check "walls, host only" 1; fi

@@ -75,6 +75,11 @@ done
 why() {
   echo "$NAME: $1 failed: $(tail -5 "$T/$1.log" 2>/dev/null | tr -c '[:print:]' ' ' | cut -c1-400)"
 }
+# G52 hole 9 fix C3: with SIGNIN_PROXY on (guest-common.sh's SIGNIN_HP) the runs' fetches go through the box's
+# proxy, as root's own web calls as claude do (proxy_env); off adds nothing.
+PXE=()
+[ "$SIGNIN_HP" = off ] || for v in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do PXE+=(-E "$v=http://$SIGNIN_HP"); done
+[ "$SIGNIN_HP" = off ] || PXE+=(-E "no_proxy=localhost,127.0.0.1,::1" -E "NO_PROXY=localhost,127.0.0.1,::1")
 unit() {
   local n="$1" d="$2" c="$3"
   shift 3
@@ -84,7 +89,7 @@ unit() {
     -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux \
     -E "HOME=$LT/home" -E COREPACK_HOME=/opt/claude-vm/corepack -E "PATH=$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E CI=1 \
     -E "npm_config_store_dir=$LT/store" -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks \
-    -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false "$c" "$@" </dev/null >>"$T/$n.log" 2>&1
+    -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false ${PXE[@]+"${PXE[@]}"} "$c" "$@" </dev/null >>"$T/$n.log" 2>&1
 }
 for k in saku tora; do
   for ((c = 1; c <= MAXN; c++)); do

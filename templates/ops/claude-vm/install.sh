@@ -205,6 +205,19 @@ GHC="GUARD_HC_URL in ${VMCONF_REAL:-$VMCONF} is empty: make a healthchecks check
 [ "$NEWCONF" = 1 ] || [ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 TZONE="$(timedatectl show -p Timezone --value 2>/dev/null)" || TZONE=""
 [[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's 05:00 reboot needs it"
+# G52 hole 9 fix 2 R5: with SIGNIN_PROXY=on the proxy's own lookups may go only to a loopback resolver (its user's
+# output chain lets port 53 through to 127.0.0.0/8 alone, claude-vm-common.sh SIGNIN_EGRESS): every nameserver in
+# /etc/resolv.conf must be in 127.0.0.0/8. An unreadable file or none listed is not taken as fine.
+if [ "$SIGNIN_PROXY" = on ]; then
+  RHOW="point it at the box's local resolver (systemd-resolved's 127.0.0.53) and run this again"
+  ns="$(awk '$1 == "nameserver" { print $2 }' "$R/etc/resolv.conf" 2>/dev/null)" ||
+    fail "SIGNIN_PROXY=on but /etc/resolv.conf cannot be read: the proxy's lookups may go only to a loopback resolver; $RHOW"
+  [ -n "$ns" ] || fail "SIGNIN_PROXY=on but /etc/resolv.conf names no nameserver: the proxy's lookups may go only to a loopback resolver; $RHOW"
+  for x in $ns; do
+    [[ "$x" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] ||
+      fail "SIGNIN_PROXY=on but /etc/resolv.conf names nameserver $x, outside 127.0.0.0/8: the proxy's lookups may go only to a loopback resolver (its wall refuses the rest); $RHOW"
+  done
+fi
 
 # The host's own networks: every IPv4 address and route in every table (Tailscale's too), except the
 # VM's bridge. The VM's /24 must share no address with them, or its traffic to them would stay on the
@@ -471,6 +484,24 @@ if [ "$DRY" = 0 ]; then
   done
 fi
 
+# G52 hole 9 fix C1: the VM's direct web way closes only once the switch to the proxy is complete
+# (claude-vm-common.sh, WEBCLOSED). Off: the stamp and the record of a guest setup with the proxy go, so the
+# wall below opens the web way again. On with a record that names another proxy address (the port changed, or
+# no setup with the proxy yet): the stamp goes too, until this run's guest setup and the sign-in complete it.
+# Fix 2 R9: on, the stamp also goes when the proxy holds no sign-in (state.json empty or missing): it never
+# outlives the sign-in. (A size test as root: nothing of the file is read.)
+# Fix 2 R1: a VM made by this run (no domain yet, or no disk: a first install, a re-install, claude-vm-guard
+# reset --rebuild) starts with the web way open, whatever $STATE kept: cloud-init's first boot fetches its
+# packages directly. Its first guest setup is marked (FIRSTSETUP, the box's own record) until one ends well.
+FIRSTSETUP="$STATE/claude-vm-first-setup"
+NEWVM=0
+[ "$HAVE_DOM" = 1 ] && [ -f "$VD/disk.qcow2" ] || NEWVM=1
+if [ "$SIGNIN_PROXY" != on ] || [ "$NEWVM" = 1 ]; then
+  for x in "$WEBCLOSED" "$GUESTPROXY"; do [ ! -e "$x" ] || change rm -f "$x"; done
+elif [ -e "$WEBCLOSED" ] && { [ "$(cat "$GUESTPROXY" 2>/dev/null)" != "$HOST_IP:$SIGNIN_PROXY_PORT" ] || [ ! -s "$SPD/state/state.json" ]; }; then
+  change rm -f "$WEBCLOSED"
+fi
+[ "$NEWVM" = 0 ] || [ -e "$FIRSTSETUP" ] || change touch "$FIRSTSETUP"
 # The host wall: the router's public address first (unknown stays unknown: the check learns it), then
 # the table, loaded now so the network never starts without it. libvirtd reads a new hook on restart.
 wan="$(dig +short +time=5 +tries=2 myip.opendns.com @resolver1.opendns.com 2>/dev/null | tail -1)" || wan=""
@@ -678,6 +709,16 @@ if [ "$SIGNIN_PROXY" = on ]; then
       fail "${SPD#"$R"}/ca/ca.pem is not exactly one PEM certificate (nothing went to the VM): remove it and run sudo claude-vm-install again, which makes a new CA"
   elif [ "$DRY" = 1 ]; then echo "(dry run: the kit CA is made at install, so the guest's signin-ca.pem is shown missing)"
   else fail "SIGNIN_PROXY=on but ${SPD#"$R"}/ca/ca.pem is missing"; fi
+  # Fix 2 R1: a VM's first guest setup fetches nvm, pnpm, Claude Code and auditd; through the proxy only while it
+  # runs with a sign-in (it starts only with one). Without it that setup runs with the proxy off (the web way is
+  # open for a new VM, above) and leaves no GUESTPROXY; the next install, with or after `sudo claude-vm signin`,
+  # runs it again with the proxy and completes the switch.
+  if { [ -e "$FIRSTSETUP" ] || { [ "$DRY" = 1 ] && [ "$NEWVM" = 1 ]; }; } &&
+    ! { systemctl is-active --quiet claude-signin-proxy.service && [ -s "$SPD/state/state.json" ]; }; then
+    spx=off
+    rm -f "$W/g/signin-ca.pem"
+    echo "$NAME: SIGNIN_PROXY=on, but the box's proxy holds no sign-in yet: the new VM's first guest setup runs without it; next, sudo claude-vm signin, then sudo claude-vm-install again completes the switch"
+  fi
 fi
 printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\nSIGNIN_PROXY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" "$spx" >"$W/g/setup.env"
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
@@ -722,6 +763,22 @@ else
       sleep 10 # some beats of the new boot reach the guard while the mark stands
     fi
     rm -f "$RUN/claude-vm-guard.maint"
+  fi
+  # Fix 2 R1: the VM's guest setup is current (just run, or already): its first one is done.
+  [ "$DRY" = 1 ] || [ ! -e "$FIRSTSETUP" ] || change rm -f "$FIRSTSETUP"
+fi
+# G52 hole 9 fix C1: the VM's last good guest setup ran with this proxy (current, or just run; a failed one stopped
+# above): the box records it (GUESTPROXY, the box's own record, never the VM's word). With the proxy running and
+# holding a sign-in, the switch is complete: the stamp closes the VM's direct web way, and the wall reloads.
+# Without a sign-in yet, `sudo claude-vm signin` writes the stamp at its end.
+# Fix 2 R1: a first guest setup run with the proxy off (spx off) records nothing.
+if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
+  printf '%s\n' "$spx" >"$W/gproxy"
+  put "$W/gproxy" "$GUESTPROXY" 644
+  if [ ! -e "$WEBCLOSED" ] && systemctl is-active --quiet claude-signin-proxy.service && [ -s "$SPD/state/state.json" ]; then
+    change touch "$WEBCLOSED"
+    "$WALL" verify >/dev/null 2>&1 || change "$WALL" load
+    echo "$NAME: the VM's direct web way is closed: the box's proxy (running, signed in) is its only way out"
   fi
 fi
 # The sync's timer once the VM has its side (vm-sync-ops.sh, above).

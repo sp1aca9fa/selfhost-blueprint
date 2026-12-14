@@ -16,6 +16,13 @@ CHECKDRILL="$RUN/claude-vm-check.drill"
 # last start, written by the qemu hook as it loads the wall (the check waits 5 min after it: the guest wall
 # loads as the VM boots). Both in /run, so a host reboot clears them.
 CHECKVERIFY="$RUN/claude-vm-check.verify" VMSTARTED="$RUN/claude-vm.started"
+# G52 hole 9 fix C1: the VM's direct web way closes only once the switch to the proxy is complete. GUESTPROXY
+# holds the proxy address (HOST_IP:PORT) of the last guest setup that ran with SIGNIN_PROXY on (install writes
+# it after that setup, from its own record, never the VM's word); WEBCLOSED is written at the end of a
+# successful `claude-vm signin` (or by install when the proxy already runs with a sign-in) while GUESTPROXY
+# matches the conf. Install with SIGNIN_PROXY=off and `claude-vm signout` remove WEBCLOSED; each write or
+# removal reloads the wall. Both root's, in $STATE.
+GUESTPROXY="$STATE/claude-vm-guest-proxy" WEBCLOSED="$STATE/claude-vm-web-closed"
 
 # Text from the VM shown on the owner's terminal: printable ASCII, tabs and newlines only (no escapes such
 # as OSC 52, which would write the owner's clipboard; fix 1b item 13).
@@ -87,6 +94,11 @@ load_vm_conf() {
   # other name answered); no-resolv drops those servers, no-hosts the box's /etc/hosts.
   DNS_OPTIONS+="    <dnsmasq:option value='no-resolv'/>"$'\n'"    <dnsmasq:option value='no-hosts'/>"$'\n'
   DNS_OPTIONS+="    <dnsmasq:option value='address=/#/'/>"$'\n'"    <dnsmasq:option value='nftset=$names/4#inet#claude_vm_wall#allow4'/>"$'\n'
+  # G52 hole 9 fix S2: the VM's time server names (Ubuntu's systemd-timesyncd: ntp.ubuntu.com, its
+  # FallbackNTP) also go into ntp4, the only addresses the VM's udp 123 reaches with SIGNIN_PROXY on. The
+  # longest match wins in dnsmasq, so this line names allow4 too. Always rendered: the network's XML stays
+  # the same in both modes, so a switch needs no new network (a box made earlier redefines it once).
+  DNS_OPTIONS+="    <dnsmasq:option value='nftset=/ntp.ubuntu.com/4#inet#claude_vm_wall#allow4,4#inet#claude_vm_wall#ntp4'/>"$'\n'
   # G52 hole 7: an answer stays in dnsmasq's cache at most an hour, so a set emptied by a reboot or a failed
   # read fills again within the hour (a cached answer never passes through nftset).
   DNS_OPTIONS+="    <dnsmasq:option value='max-cache-ttl=3600'/>"$'\n'"    <dnsmasq:option value='log-queries'/>"
@@ -104,6 +116,40 @@ load_vm_conf() {
   # W107 chunk C: the guest wall's twin (guest/guest-wall.nft, @SIGNIN_GUEST_WALL@): the VM may reach that port only.
   SIGNIN_GUEST_WALL=""
   [ "$SIGNIN_PROXY" = off ] || SIGNIN_GUEST_WALL="ip daddr $HOST_IP tcp dport $SIGNIN_PROXY_PORT accept"
+  # G52 hole 9: the VM's direct web way to the allowed names (claude-vm-wall.nft, @SIGNIN_WEB_WALL@), only with
+  # the proxy off; with it on the proxy is the only way out (names checked on the box, apt over its plain relay).
+  # Fix C1: closed only with the proxy on AND the box's stamp that the switch is complete (WEBCLOSED above):
+  # until then the guest setup's fetches and the old direct sign-in keep working.
+  SIGNIN_WEB_WALL=""
+  [ "$SIGNIN_PROXY" = on ] && [ -f "$WEBCLOSED" ] || SIGNIN_WEB_WALL="iifname \"$VM_BRIDGE\" ip daddr @allow4 tcp dport { 80, 443 } accept"
+  # Fix S2: with the proxy on, the VM's udp 123 reaches only the time servers' addresses (ntp4), not every
+  # allowed name's; off keeps allow4 as before.
+  SIGNIN_NTP_SET=@allow4
+  [ "$SIGNIN_PROXY" = off ] || SIGNIN_NTP_SET=@ntp4
+  # Fix 2 R2: the same two limits in the kernel for flows already running (claude-vm-wall.nft,
+  # @SIGNIN_FLOW_WALL@, before the established accept): with the stamp, no packet from the bridge (any source
+  # address on it) to port 80 or 443 out of the box (the proxy is on the input chain, not here); with the proxy
+  # on, no udp 123 to an address outside ntp4. The load's conntrack flush (claude-vm-wall.sh) stays.
+  SIGNIN_FLOW_WALL=""
+  [ -n "$SIGNIN_WEB_WALL" ] || SIGNIN_FLOW_WALL="iifname \"$VM_BRIDGE\" meta l4proto tcp th dport { 80, 443 } counter name vm_drops drop"
+  [ "$SIGNIN_PROXY" = off ] || SIGNIN_FLOW_WALL="${SIGNIN_FLOW_WALL:+$SIGNIN_FLOW_WALL
+    }iifname \"$VM_BRIDGE\" udp dport 123 ip daddr != @ntp4 counter name vm_drops drop"
+  # Fix S1: with the proxy on, the proxy's own user (claude-signin, made by install before the wall loads)
+  # starts no connection to a private, loopback (but the box's resolver at port 53) or router address, and
+  # none over IPv6: a name that answers such an address cannot turn the proxy into a way into the LAN.
+  # Only once that user exists: nft resolves the name at load, so a conf switched on before the install made
+  # it would fail every load (and the check would stop the VM); with no such user no process runs as it. The
+  # install's load after it makes the user renders the chain (the render hash changes with it).
+  # Fix 2 R3: refused with an ICMP admin-prohibited answer, never a silent drop, so a box-side claude login or
+  # update run as claude-signin fails at once instead of hanging until its timeout.
+  SIGNIN_EGRESS=""
+  [ "$SIGNIN_PROXY" = off ] || ! getent passwd claude-signin >/dev/null 2>&1 || SIGNIN_EGRESS="chain output {
+    type filter hook output priority -10; policy accept;
+    meta skuid \"claude-signin\" ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid \"claude-signin\" ct state new ip daddr @private4 reject with icmpx admin-prohibited
+    meta skuid \"claude-signin\" ct state new ip daddr @wan4 reject with icmpx admin-prohibited
+    meta skuid \"claude-signin\" meta nfproto ipv6 reject with icmpx admin-prohibited
+  }"
   b="$(size_bytes "$SLICE_MEMORY_HIGH")" && [ "$b" -lt "$(size_bytes "$SLICE_MEMORY_MAX")" ] ||
     { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) must be below SLICE_MEMORY_MAX ($SLICE_MEMORY_MAX)"; return 1; }
   [ "$b" -ge $(((VM_RAM_MB + 512) << 20)) ] || { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) is under VM_RAM_MB plus 512M"; return 1; }
@@ -113,7 +159,7 @@ load_vm_conf() {
 render() {
   local out k
   out="$(<"$1")" || return 1
-  for k in DNS_OPTIONS SIGNIN_WALL SIGNIN_GUEST_WALL VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
+  for k in DNS_OPTIONS SIGNIN_WALL SIGNIN_GUEST_WALL SIGNIN_WEB_WALL SIGNIN_FLOW_WALL SIGNIN_NTP_SET SIGNIN_EGRESS VM_NAME VM_NET VM_BRIDGE VM_SUBNET VM_MAC HOST_IP VM_IP SLICE_CPU_WEIGHT SLICE_IO_WEIGHT SLICE_MEMORY_HIGH SLICE_MEMORY_MAX; do
     out="${out//@$k@/${!k}}"
   done
   ! [[ "$out" =~ @[A-Z0-9_]+@ ]] || { echo "$NAME: FAIL: ${BASH_REMATCH[0]} left unfilled in $1" >&2; return 1; }

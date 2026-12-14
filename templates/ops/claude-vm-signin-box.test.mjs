@@ -68,7 +68,7 @@ printf '{"oauthAccount": {"emailAddress": "someone@example.org", "organizationUu
   fs.chmodSync(r(SPLG), 0o700);
   const fakes = {
     id: `case "$*" in -un) echo root ;; "-u claude-signin") echo ${UID} ;; *) echo 0 ;; esac`,
-    getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
+    getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; }',
     // runuser: --help lists --pty unless FAKE/no-pty; each --pty run is logged
     runuser: `[ "$1" != --help ] || { [ -f "$FAKE/no-pty" ] || echo " --pty  a new pseudo-terminal"; exit 0; }
 [ "$1" != --pty ] || { echo "runuser --pty" >>"$FAKE/log"; shift; }; shift 2; [ "$1" = -- ] && shift; exec "$@"`,
@@ -150,6 +150,60 @@ test('W107 signin and signout need root with the proxy on; signout with no sign-
   assert.equal(o.code, 0, o.out);
   assert.ok(log().some((l) => /^ssh sudo -u claude -H .* rm -f \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)), log().join('\n'));
   assert.ok(!log().some((l) => /^systemctl start/.test(l)));
+});
+
+// G52 hole 9 fix C1: signin closes the VM's direct web way (the stamp, then the host wall loaded) only when the box's
+// record of the last guest setup names this proxy; signout removes the stamp and loads the wall again. The real
+// claude-vm-wall.sh runs on a fake nft (the table as a file) and a conntrack that finds nothing to end.
+test('C1 signin writes the web stamp and reloads the wall only after a guest setup with this proxy; signout removes it and reloads', () => {
+  exe(join(BIN, 'nft'), `echo "nft $*" >>"$FAKE/log"; t="$FAKE/nft-table"
+case "$*" in
+  "-f -") cat >"$t" ;;
+  "list table inet claude_vm_wall") [ -f "$t" ] ;;
+  "-j list set inet claude_vm_wall allow4" | "-j list set inet claude_vm_wall ntp4") exit 1 ;;
+  "list chain inet claude_vm_wall "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
+  *) [ -f "$t" ] && cat "$t" ;;
+esac`);
+  exe(join(BIN, 'conntrack'), 'echo "conntrack $*" >>"$FAKE/log"; echo "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted." >&2; exit 1');
+  const STAMP = r('var/lib/selfhost-box/claude-vm-web-closed'), GP = r('var/lib/selfhost-box/claude-vm-guest-proxy');
+  const web = () => /@allow4 tcp dport \{ 80, 443 \} accept/.test(read(f('nft-table')));
+  // no guest setup with the proxy yet: signed in, the web way stays open, the wall untouched
+  let a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /the VM's direct web way stays open until sudo claude-vm-install has run its setup with the proxy/);
+  assert.equal(fs.existsSync(STAMP), false);
+  assert.ok(!log().some((l) => l === 'nft -f -'), log().join('\n'));
+  // a record naming another port: the same
+  w(GP, '192.168.123.1:3130\n');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(fs.existsSync(STAMP), false);
+  // the record names this proxy: the stamp, then the wall loaded without the web line, the VM's direct flows ended
+  w(GP, '192.168.123.1:3129\n');
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /claude-vm: the VM's direct web way is closed: the proxy is its only way out/);
+  assert.equal(fs.existsSync(STAMP), true);
+  const L = log();
+  assert.ok(L.indexOf('nft -f -') > L.indexOf('systemctl start claude-signin-proxy.service'), 'the wall after the proxy runs');
+  assert.equal(web(), false, 'loaded without the direct web line');
+  assert.match(read(f('nft-table')), /meta skuid "claude-signin" ct state new ip daddr @private4 reject with icmpx admin-prohibited/, 'the proxy user\'s output chain');
+  assert.ok(L.includes('conntrack -D -s 192.168.123.10 -p tcp --dport 443'), L.join('\n'));
+  // signout: the stamp goes and the wall loads with the web line again
+  const n = log().filter((l) => l === 'nft -f -').length;
+  const o = cli(['signout']);
+  assert.equal(o.code, 0, o.out);
+  assert.equal(fs.existsSync(STAMP), false);
+  assert.equal(log().filter((l) => l === 'nft -f -').length, n + 1);
+  assert.equal(web(), true, 'the direct web line back');
+  // a wall that does not load after signin: said plainly, exit 1, the stamp removed (fix 2 R8: no stamp the
+  // loaded wall does not match, so the message holds and the next load keeps the web way open)
+  w(GP, '192.168.123.1:3129\n');
+  exe(join(BIN, 'nft'), 'echo "nft $*" >>"$FAKE/log"; exit 1');
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /signed in, but the host wall did not load \(above\): the VM's direct web way stays open; run sudo claude-vm-install/);
+  assert.equal(fs.existsSync(STAMP), false, 'R8: the stamp removed');
 });
 
 const PY = join(VM, 'signin-proxy', 'proxy.py');

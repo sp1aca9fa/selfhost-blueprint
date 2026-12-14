@@ -27,11 +27,19 @@ case "$*" in
   "-j -t list table ${TBL}") [ -f "$t" ] || exit 1; grep -v '^add element' "$t"; cat "$FAKE/nft-extra" 2>/dev/null || true ;;
   "-j list set ${TBL} wan4") [ -f "$t" ] || exit 1; grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; cat "$FAKE/nft-wan-extra" 2>/dev/null || true ;;
   "-j list set ${TBL} allow4") [ -f "$t" ] || exit 1; cat "$FAKE/allow4" 2>/dev/null || echo '{"nftables": []}' ;;
+  "-j list set ${TBL} ntp4") [ -f "$t" ] && [ ! -f "$FAKE/nft-no-ntp4" ] || exit 1; cat "$FAKE/ntp4" 2>/dev/null || echo '{"nftables": []}' ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" && ! grep -qx "$5" "$FAKE/nft-nochain" 2>/dev/null ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
 esac`,
   id: 'echo "${FAKE_UID:-0}"',
+  // the proxy's user, as install makes it ($FAKE/no-signin-user: not made yet)
+  getent: '[ "$1 $2" = "passwd claude-signin" ] && [ ! -f "$FAKE/no-signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"',
+  // G52 hole 9 fix C8: conntrack -D as the real one answers with nothing to delete (exit 1, "0 flow entries");
+  // ct-err: another failure.
+  conntrack: `echo "conntrack $*" >>"$FAKE/ct-log"
+if [ -f "$FAKE/ct-err" ]; then echo "conntrack v1.4.8 (conntrack-tools): Operation failed: Operation not permitted" >&2; exit 1; fi
+echo "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted." >&2; exit 1`,
   systemctl: '[ "$*" = "is-active --quiet claude-vm-guard.service" ] && [ ! -f "$FAKE/guard-down" ]',
   sleep: 'echo "sleep $*" >>"$FAKE/slept"; [ ! -f "$FAKE/up-after-sleep" ] || rm -f "$FAKE/guard-down" "$FAKE/up-after-sleep"',
 };
@@ -198,10 +206,34 @@ test('verify fails when a rule was added, the table is gone, or a chain is missi
 
 // W107 review X8: with SIGNIN_PROXY=on the input chain accepts the VM's address to the proxy's port on the bridge
 // address (tcp), nothing more; off, no such rule. A conf or template change since the load fails verify.
-test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to the box\'s port; verify fails once the conf changed since the load', (t) => {
+// G52 hole 9 fix C1: the direct web line goes only with SIGNIN_PROXY=on AND the box's stamp that the switch is
+// complete (claude-vm-web-closed); fix S2: with it on, time only to ntp4; fix S1: the proxy user's output chain.
+test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to the box\'s port; the web line goes only with the stamp; verify fails once the conf changed since the load', (t) => {
   const rule = 'iifname "virbr-claude" ip saddr 192.168.123.10 ip daddr 192.168.123.1 tcp dport 3129 accept';
+  const chain = (t, c) => t.slice(t.indexOf(`chain ${c}`), t.indexOf('\n  }', t.indexOf(`chain ${c}`))).split('\n').map((l) => l.trim()).filter((l) => /^(iifname|oifname|meta)/.test(l));
+  const fwdOf = (t) => chain(t, 'forward');
+  const WEB = 'iifname "virbr-claude" ip daddr @allow4 tcp dport { 80, 443 } accept';
+  const NTP = 'iifname "virbr-claude" ip daddr @allow4 udp dport 123 accept', NTP4 = 'iifname "virbr-claude" ip daddr @ntp4 udp dport 123 accept';
+  const OFF = ['iifname "virbr-claude" meta nfproto ipv6 drop', 'iifname "virbr-claude" ip daddr @private4 counter name vm_drops drop',
+    'iifname "virbr-claude" ip daddr @wan4 counter name vm_drops drop', 'oifname "virbr-claude" ct state new drop',
+    'iifname "virbr-claude" ct state established,related accept', WEB, NTP,
+    'iifname "virbr-claude" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop',
+    'iifname "virbr-claude" counter name vm_drops drop'];
+  // fix 2 R2: before the established rule, with the proxy on, no udp 123 outside ntp4; with the stamp, no web port
+  const EST = 'iifname "virbr-claude" ct state established,related accept';
+  const NTPDROP = 'iifname "virbr-claude" udp dport 123 ip daddr != @ntp4 counter name vm_drops drop';
+  const WEBDROP = 'iifname "virbr-claude" meta l4proto tcp th dport { 80, 443 } counter name vm_drops drop';
+  const ON = OFF.flatMap((l) => (l === NTP ? [NTP4] : l === EST ? [NTPDROP, EST] : [l]));
+  // fix 2 R3: refused at once (an ICMP answer), never a silent drop
+  const REJ = 'reject with icmpx admin-prohibited';
+  const EGRESS = ['meta skuid "claude-signin" ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept',
+    `meta skuid "claude-signin" ct state new ip daddr @private4 ${REJ}`, `meta skuid "claude-signin" ct state new ip daddr @wan4 ${REJ}`,
+    `meta skuid "claude-signin" meta nfproto ipv6 ${REJ}`];
+  const STAMP = r(`${ST}/claude-vm-web-closed`), ct = () => read(f('ct-log')).split('\n').filter(Boolean);
   assert.equal(run(['load']).code, 0);
   assert.doesNotMatch(loaded(), /3129|saddr 192\.168\.123\.10/, 'off: no rule');
+  assert.deepEqual(fwdOf(loaded()), OFF, 'off: the forward chain as before');
+  assert.doesNotMatch(loaded(), /chain output|skuid/, 'off: no output chain');
   conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
   assert.deepEqual(run(['verify']), { code: 1, out: 'claude-vm-wall: FAIL: the conf or the template changed since the wall was loaded (claude-vm-wall load)\n' });
   assert.equal(run(['load']).code, 0);
@@ -210,7 +242,50 @@ test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to th
   assert.ok(input.includes(rule), 'in the input chain');
   assert.ok(input.indexOf(rule) < input.indexOf('iifname "virbr-claude" drop'), 'before the drop');
   assert.equal((t1.match(/tcp dport 3129/g) || []).length, 1, 'nothing more');
+  // C1: on, but the switch not complete (no stamp): the direct web line stays; time only to ntp4 (S2)
+  assert.deepEqual(fwdOf(t1), ON, 'on without the stamp: the web line kept');
+  assert.deepEqual(chain(t1, 'output'), EGRESS, 'S1: the proxy user\'s output chain');
+  assert.match(t1, /chain output \{\n\s*type filter hook output priority -10; policy accept;\n/);
+  assert.deepEqual(ct(), ['conntrack -D -s 192.168.123.10 -p udp --dport 123'], 'web not closed: only the time flows ended (R2)');
   assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  // the stamp: the render changes (verify fails), the load drops the web line and ends the VM's direct flows (C8)
+  w(STAMP);
+  assert.equal(run(['verify']).code, 1, 'the stamp changes the wall');
+  let a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, /WARN/, '"0 flow entries" is no failure');
+  const t2 = loaded();
+  assert.deepEqual(fwdOf(t2), ON.flatMap((l) => (l === WEB ? [] : l === NTPDROP ? [WEBDROP, NTPDROP] : [l])),
+    'on with the stamp: no direct web way out, running flows to web ports dropped before the established rule (R2); time and every drop kept');
+  assert.doesNotMatch(t2, /accept[^\n]*dport \{ 80, 443 \}|dport \{ 80, 443 \}[^\n]*accept/);
+  assert.equal(fwdOf(t2).indexOf(WEBDROP), fwdOf(t2).indexOf(EST) - 2, 'R2: before the established rule');
+  assert.deepEqual(ct().slice(1), ['conntrack -D -s 192.168.123.10 -p tcp --dport 443', 'conntrack -D -s 192.168.123.10 -p tcp --dport 80',
+    'conntrack -D -s 192.168.123.10 -p udp --dport 123']);
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  // a conntrack that fails otherwise: a warning, the wall still loaded
+  w(f('ct-err'));
+  a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /WARN: could not end the VM's direct connections to port 443 \(conntrack: .*Operation not permitted\)/);
+  assert.match(a.out, /WARN: could not end the VM's direct connections to udp port 123 \(conntrack: .*Operation not permitted\)/);
+  assert.match(a.out, /OK: loaded/);
+  fs.rmSync(f('ct-err'));
+  // S1: with the proxy on, a load whose output chain is missing fails
+  w(f('nft-nochain'), 'output\n');
+  assert.match(run(['load']).out, /FAIL: chain output of inet claude_vm_wall is missing/);
+  fs.rmSync(f('nft-nochain'));
+  // S1: no claude-signin user yet (the conf switched on before the install made it): no output chain, the load
+  // still works (nft would refuse the unknown name and the check would stop the VM); the user made: verify fails
+  w(f('no-signin-user'));
+  assert.equal(run(['verify']).code, 1, 'the render changes with the user');
+  a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(loaded(), /chain output|skuid/);
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
+  fs.rmSync(f('no-signin-user'));
+  assert.equal(run(['verify']).code, 1);
+  assert.equal(run(['load']).code, 0);
+  assert.deepEqual(chain(loaded(), 'output'), EGRESS);
   // W107 chunk C: the guest wall's twin, the VM to the box's bridge address at that port only, before the private drop
   const gw = render(join(VM, 'guest/guest-wall.nft')).out;
   assert.equal((gw.match(/tcp dport/g) || []).length, 1, gw);
@@ -222,9 +297,14 @@ test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to th
   // a wall loaded before this check (no render hash): verify fails until a load
   fs.rmSync(r(`${RN}/claude-vm-wall.render.sha256`));
   assert.equal(run(['verify']).code, 1);
+  // off again (a stamp left behind counts only with the proxy on): the web line back, no output chain, time to allow4
+  const n = ct().length;
   conf();
   assert.equal(run(['load']).code, 0);
   assert.doesNotMatch(loaded(), /dport 31(29|30)/, 'off again: gone');
+  assert.deepEqual(fwdOf(loaded()), OFF, 'off again: the direct web line back');
+  assert.doesNotMatch(loaded(), /chain output|skuid/);
+  assert.equal(ct().length, n, 'off: no flows ended');
   assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' });
   if (NFT) {
     conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
@@ -233,6 +313,33 @@ test('X8: the sign-in proxy rule only with SIGNIN_PROXY=on, exactly the VM to th
     const p = spawnSync(NFT, ['-c', '-f', join(T, 'host-on.nft')], { encoding: 'utf8' });
     if (p.status !== 0) assert.equal(p.stderr, 'netlink: Error: cache initialization failed: Operation not permitted\n');
   }
+});
+
+// G52 hole 9 fix S2: ntp4 (filled by dnsmasq for the time server names) is kept across a reload as allow4 is; a
+// table without it (the first load of this template) has dnsmasq forget its cache, so the next lookup fills it.
+test('S2: load keeps ntp4\'s addresses; a table without ntp4 makes dnsmasq forget its cache', async () => {
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
+  assert.equal(run(['load']).code, 0);
+  assert.match(loaded(), /set ntp4 \{\n\s*type ipv4_addr\n\s*\}/);
+  w(f('ntp4'), JSON.stringify({ nftables: [{ metainfo: {} }, { set: { family: 'inet', name: 'ntp4', table: 'claude_vm_wall', type: 'ipv4_addr', elem: ['185.125.190.56', '1.2.3.999', '185.125.190.57'] } }] }));
+  let a = run(['load']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(loaded(), /\nadd element inet claude_vm_wall ntp4 \{ 185\.125\.190\.56, 185\.125\.190\.57 \}\n$/);
+  assert.doesNotMatch(loaded(), /allow4 \{ /);
+  assert.deepEqual(run(['verify']), { code: 0, out: 'claude-vm-wall: OK\n' }, 'the set\'s contents are not in the hash');
+  // an old table (allow4 there, no ntp4): dnsmasq is told to forget
+  const pf = r('run/libvirt/network/claude-vm.pid');
+  const dns = spawn('sleep', ['30']);
+  const got = new Promise((res) => dns.on('exit', (c, sig) => res(sig)));
+  w(pf, `${dns.pid}\n`);
+  w(r(`proc/${dns.pid}/comm`), 'dnsmasq\n');
+  w(f('nft-no-ntp4'));
+  try {
+    a = run(['load']);
+    assert.equal(a.code, 0, a.out);
+    assert.equal(await got, 'SIGHUP', 'no ntp4 before: dnsmasq forgets its cache');
+  } finally { dns.kill(); }
+  assert.doesNotMatch(loaded(), /ntp4 \{ \d/);
 });
 
 test('X8 / review R4: SIGNIN_PROXY=on with SIGNIN_MODE=token, or a port out of range, is refused before nft runs', () => {
@@ -437,6 +544,13 @@ test('the network, slice and guest wall templates render with the conf values an
     "<host mac='52:54:00:c1:a7:10' name='claude-vm' ip='192.168.123.10'/>"]) assert.ok(net.out.includes(s), s);
   assert.doesNotMatch(net.out, /ipv6|family=|<range|<forwarder/); // IPv4 only; DHCP for the VM's MAC only; no catch-all resolver
   assert.equal(net.out.match(/server=\//g).length, 16); // two resolvers per allowed name, none for the rest
+  // G52 hole 9 fix S2: the time server names fill ntp4 in both modes (the same network XML on and off)
+  const NTP = "<dnsmasq:option value='nftset=/ntp.ubuntu.com/4#inet#claude_vm_wall#allow4,4#inet#claude_vm_wall#ntp4'/>";
+  assert.ok(net.out.includes(NTP), 'off: ntp4 filled for the time server');
+  conf({ SIGNIN_PROXY: 'on', SIGNIN_MODE: 'login' });
+  const netOn = render(join(VM, 'claude-vm-net.xml'));
+  assert.equal(netOn.out, net.out, 'on: the same network XML');
+  conf();
   const slice = render(join(VM, 'machine-slice.conf'));
   assert.equal(slice.code, 0, slice.out);
   assert.match(slice.out, /\[Slice\]\nCPUWeight=25\nIOWeight=25\nMemoryHigh=7G\nMemoryMax=7500M\n$/);
@@ -463,14 +577,17 @@ test('both walls drop the same private ranges; the host wall drops before libvir
   assert.ok(host.includes('    iifname "@VM_BRIDGE@" drop\n  }\n  # Out of the VM'), 'the last input rule drops the rest');
   // G52 fence: out of the VM only to addresses the DNS allowlist put in allow4; the rest counted (the guard
   // reads vm_drops), logged at most 20 a second, dropped; the private and WAN drops come first.
-  const fwd = host.slice(host.indexOf('hook forward')).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('iifname') || l.startsWith('oifname'));
+  // G52 hole 9: the web line is @SIGNIN_WEB_WALL@ (80 and 443 to allow4 with SIGNIN_PROXY=off, empty with it on: test X8)
+  // and fix 2 R2's drops for running flows @SIGNIN_FLOW_WALL@ (empty with it off: test X8)
+  const fwd = host.slice(host.indexOf('hook forward')).split('\n').map((l) => l.trim()).filter((l) => /^(iifname|oifname|@)/.test(l));
   assert.deepEqual(fwd, ['iifname "@VM_BRIDGE@" meta nfproto ipv6 drop', 'iifname "@VM_BRIDGE@" ip daddr @private4 counter name vm_drops drop',
-    'iifname "@VM_BRIDGE@" ip daddr @wan4 counter name vm_drops drop', 'oifname "@VM_BRIDGE@" ct state new drop',
-    'iifname "@VM_BRIDGE@" ct state established,related accept', 'iifname "@VM_BRIDGE@" ip daddr @allow4 tcp dport { 80, 443 } accept',
-    'iifname "@VM_BRIDGE@" ip daddr @allow4 udp dport 123 accept',
+    'iifname "@VM_BRIDGE@" ip daddr @wan4 counter name vm_drops drop', 'oifname "@VM_BRIDGE@" ct state new drop', '@SIGNIN_FLOW_WALL@',
+    'iifname "@VM_BRIDGE@" ct state established,related accept', '@SIGNIN_WEB_WALL@',
+    'iifname "@VM_BRIDGE@" ip daddr @SIGNIN_NTP_SET@ udp dport 123 accept',
     'iifname "@VM_BRIDGE@" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop',
-    'iifname "@VM_BRIDGE@" counter name vm_drops drop']);
+    'iifname "@VM_BRIDGE@" counter name vm_drops drop', '@SIGNIN_EGRESS@']);
   assert.match(host, /set allow4 \{\n\s*type ipv4_addr\n\s*\}/); // G52 fix 1 item 11: no timeout
+  assert.match(host, /set ntp4 \{\n\s*type ipv4_addr\n\s*\}/); // G52 hole 9 fix S2: no timeout either
   const u = read(join(VM, 'guest/claude-guest-wall.service'));
   assert.match(u, /^Before=network-pre\.target systemd-networkd\.service$/m);
   assert.match(u, /^RequiredBy=systemd-networkd\.service$/m);
@@ -506,10 +623,12 @@ w=$BOX_ROOT/usr/local/sbin/claude-vm-wall
 "$w" load; "$w" load; "$w" verify
 nft list set ${TBL} wan4 | grep -q 203.0.113.7
 nft add element ${TBL} allow4 { 198.51.100.1 }; "$w" verify  # G52: a lookup filling allow4 is no wall change
+nft add element ${TBL} ntp4 { 198.51.100.2 }; "$w" verify  # G52 hole 9 fix S2: so is one filling ntp4
 nft add rule ${TBL} forward iifname "virbr-claude" accept
 ! "$w" verify
 "$w" load; "$w" verify
 nft list set ${TBL} allow4 | grep -q 198.51.100.1  # G52 fix 1 item 11: kept by the reload
+nft list set ${TBL} ntp4 | grep -q 198.51.100.2
 ! nft list set ${TBL} allow4 | grep -q timeout
 "$w" unload
 ! nft list table ${TBL} 2>/dev/null

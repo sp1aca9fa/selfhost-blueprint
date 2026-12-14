@@ -33,8 +33,10 @@ table_hash() {
   sed -E 's/"packets": *[0-9]+, *"bytes": *[0-9]+/"packets": 0, "bytes": 0/g' <<<"$j$k" | sha256sum | cut -d' ' -f1
 }
 chains_ok() {
-  local c
-  for c in input forward; do nft list chain "${TABLE[@]}" "$c" >/dev/null 2>&1 || { echo "$NAME: FAIL: chain $c of ${TABLE[*]} is missing"; return 1; }; done
+  local c cs="input forward"
+  # fix S1: the proxy user's output chain, with SIGNIN_PROXY on
+  [ -z "$SIGNIN_EGRESS" ] || cs+=" output"
+  for c in $cs; do nft list chain "${TABLE[@]}" "$c" >/dev/null 2>&1 || { echo "$NAME: FAIL: chain $c of ${TABLE[*]} is missing"; return 1; }; done
 }
 
 # The hash goes first, so a failed load never leaves a stale one for verify to match (nft keeps the old
@@ -46,16 +48,35 @@ chains_ok() {
 # after a boot) starts empty instead, and the network's dnsmasq is told to forget its cache (HUP), since a
 # cached answer never passes through nftset again: the VM's next lookups fill the set. libvirt's pid file
 # names that dnsmasq; with none, no dnsmasq runs and nothing is cached.
-keep_allow4() {
-  local j a
-  j="$(nft -j list set "${TABLE[@]}" allow4 2>/dev/null)" || return 1
+# keep_set <set>: prints the set's addresses, comma separated (empty if none); 1 if the set is not there.
+# G52 hole 9 fix S2: ntp4 is kept the same way (a missing ntp4, the first load of a template that has it, also
+# makes dnsmasq forget, so the time server's next lookup fills it).
+keep_set() {
+  local j a k=""
+  j="$(nft -j list set "${TABLE[@]}" "$1" 2>/dev/null)" || return 1
   [[ "$j" == *'"elem"'* ]] || return 0
   j="${j#*\"elem\"}"  # the elements only: each a plain "a.b.c.d", or an object whose "val" is one
   while read -r a; do
     a="${a//\"/}"
-    valid_ip4 "$a" && [[ ", $KEEP, " != *", $a, "* ]] && KEEP+="${KEEP:+, }$a"
+    valid_ip4 "$a" && [[ ", $k, " != *", $a, "* ]] && k+="${k:+, }$a"
   done < <(grep -oE '"[0-9]{1,3}(\.[0-9]{1,3}){3}"' <<<"$j")
-  return 0
+  printf '%s' "$k"
+}
+# G52 hole 9 fix C8: a load that closes the VM's direct web way also ends its direct connections still open
+# (an established flow passes the forward chain's established rule, so it would outlive the closed wall):
+# conntrack -D for the VM's address to ports 443 and 80. Fix 2 R2: with the proxy on, also its udp 123 flows
+# (to any address: the next packet makes a new flow, which the wall checks against ntp4); the forward chain
+# drops both kinds before the established rule as well (@SIGNIN_FLOW_WALL@), so this only frees the entries.
+# conntrack exits 1 with "0 flow entries have been deleted" when there was none (fine); any other failure is
+# a WARN, never a failed load (the wall itself is in).
+flows_end() {
+  local p q out
+  for p in "${@}"; do
+    q="${p% *}" p="${p#* }"
+    out="$(conntrack -D -s "$VM_IP" -p "$q" --dport "$p" 2>&1)" && continue
+    [[ "$out" == *" 0 flow entries"* ]] ||
+      echo "$NAME: WARN: could not end the VM's direct connections to $([ "$q" = tcp ] || echo "$q ")port $p (conntrack: ${out:0:200}); they end when they close"
+  done
 }
 dns_forget() {
   local pf="$R/run/libvirt/network/$VM_NET.pid" pid
@@ -66,7 +87,7 @@ dns_forget() {
 }
 
 load() {
-  local ip="" rules h rh new=0
+  local ip="" rules h rh new=0 KEEP NTPKEEP f
   rm -f "$WALLHASH" "$WALLRENDER"
   if [ -e "$WAN4" ]; then
     ip="$(<"$WAN4")" || fail "cannot read $WAN4"
@@ -74,30 +95,36 @@ load() {
   else
     echo "$NAME: the router's public address is unknown: wan4 stays empty until the check learns it"
   fi
-  KEEP=""
-  keep_allow4 || new=1
+  KEEP="$(keep_set allow4)" || new=1
+  NTPKEEP="$(keep_set ntp4)" || new=1
   rules="$(render "$SRC/claude-vm-wall.nft")" || fail "cannot render $SRC/claude-vm-wall.nft"
   rh="$(sha256sum <<<"$rules" | cut -d' ' -f1)"
   [ -z "$ip" ] || rules+=$'\n'"add element ${TABLE[*]} wan4 { $ip }"
   [ -z "$KEEP" ] || rules+=$'\n'"add element ${TABLE[*]} allow4 { $KEEP }"
+  [ -z "$NTPKEEP" ] || rules+=$'\n'"add element ${TABLE[*]} ntp4 { $NTPKEEP }"
   nft -f - <<<"$rules" || fail "nft did not load the wall"
   [ "$new" = 0 ] || dns_forget
   chains_ok || exit 1
   h="$(table_hash)" || fail "cannot list ${TABLE[*]} after loading it"
   printf '%s\n' "$rh" >"$WALLRENDER.new" && mv "$WALLRENDER.new" "$WALLRENDER" || fail "cannot write $WALLRENDER"
   printf '%s\n' "$h" >"$WALLHASH.new" && mv "$WALLHASH.new" "$WALLHASH" || fail "cannot write $WALLHASH"
+  f=()
+  [ -n "$SIGNIN_WEB_WALL" ] || f+=("tcp 443" "tcp 80")
+  [ "$SIGNIN_PROXY" = off ] || f+=("udp 123")
+  [ ${#f[@]} = 0 ] || flows_end "${f[@]}"
   echo "$NAME: OK: loaded (wan4 ${ip:-unknown})"
 }
 
 verify() {
   local h
   nft list table "${TABLE[@]}" >/dev/null 2>&1 || fail "table ${TABLE[*]} is missing"
-  chains_ok || exit 1
   [ -s "$WALLHASH" ] || fail "no saved hash in $WALLHASH (not loaded since boot, or the last load failed)"
-  h="$(table_hash)" || fail "cannot list ${TABLE[*]}"
-  [ "$h" = "$(<"$WALLHASH")" ] || fail "table ${TABLE[*]} differs from the one loaded"
+  # before the chains: a conf that adds one (the output chain, SIGNIN_PROXY on) is said as a conf change
   h="$(render_hash)" || fail "cannot render $SRC/claude-vm-wall.nft"
   [ -s "$WALLRENDER" ] && [ "$h" = "$(<"$WALLRENDER")" ] || fail "the conf or the template changed since the wall was loaded (claude-vm-wall load)"
+  chains_ok || exit 1
+  h="$(table_hash)" || fail "cannot list ${TABLE[*]}"
+  [ "$h" = "$(<"$WALLHASH")" ] || fail "table ${TABLE[*]} differs from the one loaded"
   echo "$NAME: OK"
 }
 

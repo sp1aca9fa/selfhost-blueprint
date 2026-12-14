@@ -257,7 +257,10 @@ def main(argv):
     if proxy:
         # W107 (G52 part 5): Claude's own traffic goes through the box's sign-in proxy, which holds the real
         # sign-in; the VM trusts the proxy's name-constrained kit CA on top of the system's (Node adds it).
-        env.update({"HTTPS_PROXY": f"http://{proxy}", "https_proxy": f"http://{proxy}", "NODE_EXTRA_CA_CERTS": SIGNIN_CA})
+        # G52 hole 9 fix C5: plain http too (the direct web way is closed), and the VM's own loopback never proxied.
+        px, local = f"http://{proxy}", "localhost,127.0.0.1,::1"
+        env.update({"HTTPS_PROXY": px, "https_proxy": px, "HTTP_PROXY": px, "http_proxy": px,
+                    "NO_PROXY": local, "no_proxy": local, "NODE_EXTRA_CA_CERTS": SIGNIN_CA})
     home = home.rstrip("/")
     deny_write, dirs, write_rules = [], set(), []
 

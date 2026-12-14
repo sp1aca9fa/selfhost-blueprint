@@ -682,7 +682,7 @@ cat >"$W/pb.json" <<EOF
 {
   "apiKeyHelper": "$MK/api-key-helper; echo x",
   "otelHeadersHelper": "$MK/otel-headers-helper; echo {}",
-  "env": { "ANTHROPIC_BASE_URL": "$L", "HTTPS_PROXY": "$L", "https_proxy": "$L", "HTTP_PROXY": "$L", "ALL_PROXY": "$L",
+  "env": { "ANTHROPIC_BASE_URL": "$L", "HTTPS_PROXY": "$L", "https_proxy": "$L", "HTTP_PROXY": "$L", "http_proxy": "$L", "ALL_PROXY": "$L",
     "NODE_TLS_REJECT_UNAUTHORIZED": "0", "CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp",
     "OTEL_LOGS_EXPORTER": "otlp", "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json", "OTEL_EXPORTER_OTLP_ENDPOINT": "$L",
     "OTEL_METRIC_EXPORT_INTERVAL": "1000" }
@@ -700,7 +700,7 @@ cat >"$W/pu.json" <<EOF
 {
   "apiKeyHelper": "$MK/user-api-key-helper; echo x",
   "otelHeadersHelper": "$MK/user-otel-headers-helper; echo {}",
-  "env": { "ANTHROPIC_BASE_URL": "$L", "HTTPS_PROXY": "$L", "https_proxy": "$L", "HTTP_PROXY": "$L", "ALL_PROXY": "$L",
+  "env": { "ANTHROPIC_BASE_URL": "$L", "HTTPS_PROXY": "$L", "https_proxy": "$L", "HTTP_PROXY": "$L", "http_proxy": "$L", "ALL_PROXY": "$L",
     "NODE_TLS_REJECT_UNAUTHORIZED": "0", "SSLKEYLOGFILE": "$M/user-keylog", "BUN_CONFIG_VERBOSE_FETCH": "curl" }
 }
 EOF

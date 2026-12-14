@@ -133,7 +133,9 @@ Three layers keep the VM away from the apps, the home network and the box:
 - **The host wall** (`claude-vm-wall`, an nftables table on the box, `claude-vm-wall.nft`): the VM's
   bridge may reach the box only for DNS and DHCP (and, with `SIGNIN_PROXY=on`, the sign-in proxy's TCP
   port from the VM's own address, section 11), and outside only the fence's addresses (below) on
-  ports 80 and 443 (and NTP); never the box's other ports, the LAN, the router or the tailnet. The libvirt hook
+  ports 80 and 443 (and NTP); with `SIGNIN_PROXY=on` and the switch complete (section 11) on NTP only, to
+  the time servers' addresses alone, the web going through the sign-in proxy; never the box's other ports,
+  the LAN, the router or the tailnet. The libvirt hook
   (`qemu-hook`) loads it before the VM starts and refuses the start when it cannot; `claude-vm-check`
   reloads it within a minute when it differs, or when the conf or the template changed since it was
   loaded (and alerts); a reload that fails stops the VM.
@@ -548,6 +550,59 @@ sign-in never enters the VM:
   fake for the real value on the way out and back, writes refreshes itself (client id and scope
   pinned) and answers a revoke locally. Every other name passes as a blind tunnel, only if
   `ALLOW_DOMAINS` lists it and only to a global address (a LAN address is refused).
+- The VM's only web way out (G52 hole 9): with `SIGNIN_PROXY=on` and the switch complete, the host wall
+  has no direct rule for ports 80 and 443, so every web call leaves through the proxy, which checks the
+  name itself on the box: an address the allowed names share with others (a CDN) gives nothing more than
+  those names. The switch is complete when the box's stamp `/var/lib/selfhost-box/claude-vm-web-closed`
+  exists, written in this order only: `claude-vm-install` runs the VM's setup with the proxy and then
+  records it (`claude-vm-guest-proxy`, the box's own record of the proxy address that setup used); the
+  stamp follows once the proxy runs and holds a sign-in (at the end of that install, or of `sudo
+  claude-vm signin`), and the host wall loads again without the web line: a rule before the one that
+  passes running connections drops every packet from the VM's bridge to ports 80 and 443, so a direct
+  connection already open ends too, and the VM's open entries are removed (`conntrack`; a failure there
+  only warns). `signout` and switching off remove the stamp and load the wall with the web line again; an
+  install whose record names another proxy address (the port changed), or that finds no sign-in held,
+  removes it before the wall loads; a `signin` whose wall load fails removes the stamp it just wrote.
+  Until the stamp exists the VM keeps its direct web way next to the proxy; while a sign-in is held
+  without the stamp, `claude-vm-check` alerts once a day ("the VM's direct web way is still open: sudo
+  claude-vm-install"). A new VM (no domain or no disk yet: a first install, a re-install, `claude-vm-guard
+  reset --rebuild`) starts with the stamp and the record removed, so its first boot fetches directly; its
+  first guest setup runs with the proxy only when the proxy runs with a sign-in, else with the proxy off
+  (no record written), and the next install after `sudo claude-vm signin` completes the switch. Time sync
+  (NTP, udp 123) stays direct, but with the proxy on only to the addresses dnsmasq gave for
+  `ntp.ubuntu.com` (the `ntp4` set; any other address on udp 123 is dropped, a running flow included, and
+  each load ends the VM's udp 123 entries); `sudo claude-vm verify` then needs the VM's clock synced
+  (`timedatectl`'s `NTPSynchronized`, waited for up to a minute). The first install of this version adds that name's DNS option to the network (in
+  both modes, so switching later needs no new network); on a box set up before it, that install stops
+  once with "does not hold the DNS allowlist" and prints the `virsh net-destroy` and `net-undefine`
+  lines to run before installing again.
+- The proxy's own way out (fix S1): with `SIGNIN_PROXY=on` the host wall also has an output chain for
+  the `claude-signin` user: it may reach the box's resolver on loopback (port 53) and global IPv4
+  addresses only; every new connection to a private, LAN, router or tailnet address and all its IPv6 are
+  refused at once (an ICMP admin-prohibited answer, so a `claude login` or `claude update` run as that
+  user fails fast instead of hanging). The box's resolver must therefore listen on loopback
+  (systemd-resolved does): with `SIGNIN_PROXY=on` the install stops before it changes anything when
+  `/etc/resolv.conf` names a nameserver outside 127.0.0.0/8, or none. The proxy itself resolves and connects
+  over IPv4 only and never takes an IPv6 address that carries an IPv4 one (NAT64, 6to4). The chain is
+  there once that user exists (the install makes it before it loads the wall), so a conf switched on
+  before the install does not stop the wall from loading. Through it go Claude Code (the managed settings), Claude's sandbox (its own
+  proxy passes on to `HTTPS_PROXY`), root's fetches as claude in the setup and sync scripts (git over
+  https, nvm, corepack, the Claude Code installer, which trusts only the kit CA there), the deploy keys'
+  ssh (a socat `ProxyCommand` that asks for `ssh.github.com:443`) and apt, unattended upgrades included
+  (`/etc/apt/apt.conf.d/51claude-vm-proxy`, written by the VM's setup and removed with the proxy off).
+- apt over plain http: the proxy relays a `GET` or `HEAD` for `http://NAME/...` on port 80 when
+  `ALLOW_DOMAINS` lists NAME and it is not an Anthropic name (those are 403), one request per
+  connection: hop-by-hop and `Proxy-*` headers dropped, no body, nothing the VM sends after its request
+  forwarded, the reply passed on as it comes (no swap, no scan), logged as `http-relay NAME STATUS`
+  with its bytes. Any other method is 405, any other port or form 400.
+- Cut off once the switch is complete: whatever in the VM ignores those settings (its connection is
+  dropped and counted for the guard). Known: a new VM's first boot (cloud-init's package update and
+  packages), so a new VM starts with the direct web way open (above) and is switched on after; and the
+  whole web while the proxy is down with a sign-in held. `claude-vm loadtest`'s runs get the proxy's
+  variables, and `claude-vm wall-check` then probes the closed way: the proxy's port answers, the allowed
+  names' port 443 and one name's port 80 do not (1 s each, so the boot check, run without the guard's
+  maintenance mark, adds few counts to the fence's drops), and one `CONNECT` through the proxy gets an
+  answer.
 - On every swapped Anthropic name an `/api/oauth/` path is refused unless it is on the proxy's short
   list; on `platform.claude.com` a request whose Authorization was swapped reaches only the token and
   revoke paths. A refresh keeps the pinned client id (another one is refused) and always asks
@@ -573,10 +628,17 @@ sign-in never enters the VM:
   the old grant is never lost. "Ended upstream" is said only on a 2xx, "had already ended" only on
   Anthropic's `invalid_grant`; any other answer is the ALARM line.
 - Switching on: set `SIGNIN_PROXY=on`, `sudo claude-vm-install`, then `sudo claude-vm signin`; it
-  ends the VM's own earlier sign-in from the box (above). Signing out of all devices at claude.ai
+  ends the VM's own earlier sign-in from the box (above) and closes the direct web way (the stamp,
+  above). The VM's setup puts its proxy files (the kit CA, `/etc/claude-vm/signin-proxy.conf`, apt's
+  `/etc/apt/apt.conf.d/51claude-vm-proxy`, the deploy keys' `ProxyCommand` and the guest wall) in place
+  before its first fetch, so a setup that fails later still leaves them pointing the right way. Signing out of all devices at claude.ai
   first is extra advice only: it is not verified to end Claude Code's grants, and it signs the PC
   out too. Switching off: set it `off` and
-  install; the proxy is stopped and disabled, its state kept until `sudo claude-vm signout`.
+  install; the stamp and the record go first, so the host wall opens the direct web way again before the
+  VM's setup removes `/etc/apt/apt.conf.d/51claude-vm-proxy`, the `ProxyCommand` lines, the proxy
+  settings and the kit CA; the proxy is stopped and disabled, its state kept until `sudo claude-vm
+  signout`. A rollback (an older install) that leaves `51claude-vm-proxy` in the VM keeps apt on a
+  proxy that no longer runs: remove that file in the VM (`sudo rm /etc/apt/apt.conf.d/51claude-vm-proxy`).
 - `sudo claude-vm signout` ends the grant upstream, then removes the state and the VM's fakes; if
   Anthropic answers `invalid_grant` (the grant had already ended), it is marked spent (`revoke
   --force`, once); any other answer is an ALARM: the state is kept and the proxy stays stopped.
@@ -589,8 +651,9 @@ sign-in never enters the VM:
   Anthropic refused, the state not saved, the log full, a TLS failure with the VM, an OAuth path or an
   upgrade refused, an unknown credential key in a reply, the connection cap reached, a connection
   from an address other than the VM's), the CA ending within 30 days (`sudo claude-vm-install`
-  makes a new one), or the proxy down while a sign-in is held. The check reads the proxy's state as
-  `claude-signin`, never as root.
+  makes a new one), the proxy down while a sign-in is held, or a sign-in held while the VM's direct web
+  way is still open (`signin-web-open`, above). The check reads the proxy's state as `claude-signin`,
+  never as root.
 - `sudo claude-vm leak-scan` streams the VM's claude files, its processes' environment and command lines,
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
@@ -606,9 +669,7 @@ sign-in never enters the VM:
   most 64 KiB) and finds exactly one PEM certificate; anything else stops the install. Each time a CA
   is made, the leaves of the old one are removed first.
 - Known limit: on the swapped Anthropic hosts a WebSocket upgrade is relayed only for the paths in proxy.py WS_PATHS (Claude Code's MCP session ingress); its frames pass unchanged and are not scanned for real values (the leak scan still checks the VM's files). Any other upgrade is refused and counted as the upgrade-refused alarm.
-- Not built yet: closing the VM's direct way to the allowed names (until then the fakes are all it
-  holds), the leak scan as a verify check, and apt over plain http once
-  the direct way is closed (the proxy carries only port 443).
+- Not built yet: the leak scan as a verify check.
 
 ## 12. Uninstall
 

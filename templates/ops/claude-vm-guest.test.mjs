@@ -1788,12 +1788,25 @@ test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed fil
   for (const j of [managed()]) {
     assert.equal(j.env.HTTPS_PROXY, 'http://192.168.123.1:3129');
     assert.equal(j.env.https_proxy, 'http://192.168.123.1:3129');
-    assert.equal(j.env.HTTP_PROXY, '');
+    // G52 hole 9 fix C5: the http names too, and the loopback names past the proxy
+    assert.equal(j.env.HTTP_PROXY, 'http://192.168.123.1:3129');
+    assert.equal(j.env.http_proxy, 'http://192.168.123.1:3129');
+    assert.equal(j.env.NO_PROXY, 'localhost,127.0.0.1,::1');
+    assert.equal(j.env.no_proxy, 'localhost,127.0.0.1,::1');
     assert.equal(j.env.NODE_EXTRA_CA_CERTS, '/etc/claude-code/signin-ca.pem');
     assert.equal(j.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com');
   }
   assert.equal(read(r('etc/claude-code/signin-ca.pem')), CA);
   assert.equal(read(r('etc/claude-vm/signin-proxy.conf')), 'SIGNIN_PROXY=192.168.123.1:3129\n');
+  // G52 hole 9: apt, root's fetches as claude and the deploy keys' ssh all go through the proxy
+  const APT = r('etc/apt/apt.conf.d/51claude-vm-proxy');
+  assert.match(read(APT), /^Acquire::http::Proxy "http:\/\/192\.168\.123\.1:3129";\nAcquire::https::Proxy "http:\/\/192\.168\.123\.1:3129";\nAcquire::http::Pipeline-Depth "0";\n$/m);
+  assert.equal(fs.statSync(APT).mode & 0o777, 0o644);
+  const asClaude = () => log().filter((l) => l.startsWith('sudo -u claude -H /usr/bin/env -i '));
+  assert.ok(asClaude().length > 0 && asClaude().every((l) => / https_proxy=http:\/\/192\.168\.123\.1:3129 HTTP_PROXY=\S+ HTTPS_PROXY=http:\/\/192\.168\.123\.1:3129 no_proxy=localhost,127\.0\.0\.1,::1 /.test(l)), asClaude().join('\n'));
+  const sshc = read(H('.ssh/config'));
+  assert.equal(sshc.split('ProxyCommand /usr/bin/socat - PROXY:192.168.123.1:%h:%p,proxyport=3129\n').length - 1, sshc.split('\nHost gh-').length - 1);
+  assert.ok(sshc.includes('\nHost gh-'), sshc);
   // the CA file changed after setup: the settings are not rebuilt over it
   w(r('etc/claude-code/signin-ca.pem'), CA.replace('kit', 'other'));
   const v = setup();
@@ -1803,8 +1816,14 @@ test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed fil
   const b = setup();
   assert.equal(b.code, 0, b.out);
   assert.equal(managed().env.HTTPS_PROXY, '');
+  for (const k of ['HTTP_PROXY', 'http_proxy', 'https_proxy']) assert.equal(managed().env[k], '', k);
   assert.equal(managed().env.NODE_EXTRA_CA_CERTS, '/etc/ssl/certs/ca-certificates.crt');
   assert.ok(!fs.existsSync(r('etc/claude-code/signin-ca.pem')));
+  assert.ok(!fs.existsSync(APT), 'off: apt goes direct again');
+  assert.ok(!read(H('.ssh/config')).includes('ProxyCommand'));
+  w(f('log'), '');
+  assert.equal(setup().code, 0);
+  assert.ok(asClaude().length > 0 && !asClaude().some((l) => /_proxy=|_PROXY=/.test(l)), asClaude().join('\n'));
   for (const [val, ca, re] of [['proxy.example:3129', CA, /SIGNIN_PROXY 'proxy\.example:3129' is not off or <ipv4>:<port>/],
     ['192.168.123.1:3129', `${CA}-----BEGIN PRIVATE KEY-----\n`, /signin-ca\.pem is not one certificate/],
     ['192.168.123.1:3129', CA + CA, /signin-ca\.pem is not one certificate/]]) {
@@ -1815,6 +1834,46 @@ test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed fil
     assert.equal(c.code, 1, val);
     assert.match(c.out, re);
   }
+});
+
+// G52 hole 9 fix C4: the proxy's files are in place before setup's first fetch, so a setup that then fails (here
+// nvm's commit) still leaves apt and the sessions' ssh on the proxy; off again, the same failure takes them off it.
+test('C4 guest-setup: switched to the proxy, a setup failing at its first fetch has already put apt\'s proxy file and ssh\'s ProxyCommand in place', () => {
+  const CA = '-----BEGIN CERTIFICATE-----\nMIIBkit\n-----END CERTIFICATE-----\n';
+  const base = read(join(LIBD, 'setup.env'));
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  const before = read(H('.ssh/config'));
+  assert.ok(before.includes('\nHost gh-') && !before.includes('ProxyCommand'), before);
+  w(join(LIBD, 'setup.env'), `${base}SIGNIN_PROXY=192.168.123.1:3129\n`);
+  w(join(LIBD, 'signin-ca.pem'), CA);
+  w(f('nvm-head'), `${'0'.repeat(40)}\n`);
+  const b = setup();
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, /not nvm v0\.41\.0/);
+  assert.match(read(r('etc/apt/apt.conf.d/51claude-vm-proxy')), /^Acquire::https::Proxy "http:\/\/192\.168\.123\.1:3129";$/m);
+  assert.equal(read(r('etc/claude-vm/signin-proxy.conf')), 'SIGNIN_PROXY=192.168.123.1:3129\n');
+  assert.equal(read(r('etc/claude-code/signin-ca.pem')), CA);
+  const sshc = read(H('.ssh/config'));
+  const hosts = sshc.split('\nHost gh-').length - 1;
+  assert.ok(hosts > 0);
+  assert.equal(sshc.split('ProxyCommand /usr/bin/socat - PROXY:192.168.123.1:%h:%p,proxyport=3129\n').length - 1, hosts, sshc);
+  assert.equal(sshc.replace(/  ProxyCommand .*\n/g, ''), before, 'only the ProxyCommand lines added');
+  // a guest wall that differs is loaded before the failure too
+  assert.ok(log().some((l) => /^nft -f \S+guest-wall\.nft/.test(l)), log().join('\n'));
+  // off again with the same failure: apt and ssh go direct again
+  w(join(LIBD, 'setup.env'), `${base}SIGNIN_PROXY=off\n`);
+  const c = setup();
+  assert.equal(c.code, 1, c.out);
+  assert.ok(!fs.existsSync(r('etc/apt/apt.conf.d/51claude-vm-proxy')));
+  assert.equal(read(H('.ssh/config')), before);
+  // a link at ~/.ssh/config: left alone, never written through (the later steps refuse it as before)
+  fs.rmSync(H('.ssh/config'));
+  w(join(T, 'elsewhere'), 'Host x\n  HostKeyAlgorithms ssh-ed25519\n');
+  fs.symlinkSync(join(T, 'elsewhere'), H('.ssh/config'));
+  w(join(LIBD, 'setup.env'), `${base}SIGNIN_PROXY=192.168.123.1:3129\n`);
+  assert.equal(setup().code, 1);
+  assert.equal(read(join(T, 'elsewhere')), 'Host x\n  HostKeyAlgorithms ssh-ed25519\n');
 });
 
 test('vm-settings.py: --signin-proxy takes <ipv4>:<port> only; a base that sets a proxy or a CA file is refused', () => {
@@ -3894,4 +3953,88 @@ test('W107 chunk C: guest-setup puts the rendered guest wall and loads it only w
   p = setup();
   assert.match(p.out, /FAIL: guest-wall\.nft in the setup bundle is not rendered/);
   w(join(LIBD, 'guest-wall.nft'), guestWall(''));
+});
+
+// G52 hole 9: with the proxy on, a VM without Claude Code fetches its installer through the proxy, trusting the kit
+// CA alone (claude.ai's names come under its leaves there); off, the installer runs as before (the test above).
+test('guest-setup: with SIGNIN_PROXY on, the Claude Code installer is fetched and run with the kit CA as its only trust and the proxy set', () => {
+  const CA = '-----BEGIN CERTIFICATE-----\nMIIBkit\n-----END CERTIFICATE-----\n';
+  w(join(LIBD, 'setup.env'), `${read(join(LIBD, 'setup.env'))}SIGNIN_PROXY=192.168.123.1:3129\n`);
+  w(join(LIBD, 'signin-ca.pem'), CA);
+  fs.rmSync(H('.local/bin/claude'), { force: true });
+  w(f('www/install.sh'), `${read(f('www/install.sh'))}echo "$CURL_CA_BUNDLE|$NODE_EXTRA_CA_CERTS|$https_proxy" >"${f('inst-env')}"\n`);
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().some((l) => /^curl -fsSL --proto =https --cacert \S+\/signin-ca\.pem -o \S+\/\.claude-install\.sh https:\/\/claude\.ai\/install\.sh$/.test(l)), log().join('\n'));
+  assert.match(read(f('inst-env')), /^\S+\/signin-ca\.pem\|\S+\/signin-ca\.pem\|http:\/\/192\.168\.123\.1:3129\n$/);
+});
+
+// G52 hole 9 fix C3: with SIGNIN_PROXY on, the load test's runs get the proxy's variables (their fetches go
+// through the box's proxy); off, none.
+test('C3 vm-loadtest: the runs get the proxy variables with SIGNIN_PROXY on, none with it off', () => {
+  loadReady();
+  w(r('etc/claude-vm/signin-proxy.conf'), 'SIGNIN_PROXY=192.168.123.1:3129\n');
+  const o = run('vm-loadtest.sh', ['1']);
+  assert.equal(o.code, 0, o.out);
+  const sr = log().filter((l) => l.startsWith('systemd-run '));
+  const PX = ' -E http_proxy=http://192.168.123.1:3129 -E https_proxy=http://192.168.123.1:3129 -E HTTP_PROXY=http://192.168.123.1:3129 -E HTTPS_PROXY=http://192.168.123.1:3129 -E no_proxy=localhost,127.0.0.1,::1 -E NO_PROXY=localhost,127.0.0.1,::1 ';
+  assert.ok(sr.length > 0 && sr.every((l) => l.includes(PX)), sr.join('\n'));
+  fresh();
+  loadReady();
+  w(r('etc/claude-vm/signin-proxy.conf'), 'SIGNIN_PROXY=off\n');
+  assert.equal(run('vm-loadtest.sh', ['1']).code, 0);
+  const s2 = log().filter((l) => l.startsWith('systemd-run '));
+  assert.ok(s2.length > 0 && !s2.some((l) => /_proxy=|_PROXY=/.test(l)), s2.join('\n'));
+});
+
+// G52 hole 9 fix C2: vm-wall-check --proxy, the closed web way probed: the proxy's port answers, each allowed name's
+// port 443 does not, one CONNECT through the proxy gets an HTTP answer. timeout (the probe), getent and curl faked:
+// $FAKE/open lists the host:port that connect, $FAKE/code is curl's answer. Fix 2 R7 and R10: the direct probes wait
+// 1 s (the others 3), and one name's port 80 is probed too.
+test('C2 vm-wall-check --proxy: the direct web way refused, the proxy reached and a CONNECT through it answered; bad options refused', () => {
+  exe(join(BIN, 'timeout'), 't="$1"; shift; [ "$1 $2" = "bash -c" ] || exit 99; echo "probe $t $5:$6" >>"$FAKE/log"; grep -qx "$5:$6" "$FAKE/open" 2>/dev/null');
+  exe(join(BIN, 'getent'), '[ "$2" = github.com ]');
+  exe(join(BIN, 'curl'), 'echo "curl $*" >>"$FAKE/log"; cat "$FAKE/code" 2>/dev/null; [ -f "$FAKE/code" ] || { printf 000; exit 7; }');
+  const A = ['192.168.123.1', '192.168.1.10', '192.168.1.1', '203.0.113.7', '100.64.0.1', 'box.tail.ts.net', '3000,3001'];
+  const WEB = ['api.anthropic.com:443', 'github.com:443', 'registry.npmjs.org:443'];
+  // the web way open (before the stamp): without --proxy PASS, with it a FAIL naming the name that answered
+  w(f('open'), WEB.join('\n') + '\n');
+  assert.deepEqual(run('vm-wall-check.sh', A), { code: 0, out: 'wall-check: PASS (14 refused, 4 reached)\n' });
+  w(f('open'), `${WEB.join('\n')}\n192.168.123.1:3129\n`);
+  w(f('code'), '200');
+  assert.deepEqual(run('vm-wall-check.sh', [...A, '--proxy=192.168.123.1:3129']),
+    { code: 1, out: 'wall-check: FAIL api.anthropic.com:443 (an allowed name, direct (the proxy is the only way)) answered\n' });
+  // R10: the plain web port answering directly fails too
+  w(f('open'), 'github.com:80\n192.168.123.1:3129\n');
+  assert.deepEqual(run('vm-wall-check.sh', [...A, '--proxy=192.168.123.1:3129']),
+    { code: 1, out: 'wall-check: FAIL github.com:80 (an allowed name\'s plain web port, direct (the proxy is the only way)) answered\n' });
+  // closed: PASS, the CONNECT made through the proxy
+  w(f('open'), '192.168.123.1:3129\n');
+  w(f('log'), '');
+  assert.deepEqual(run('vm-wall-check.sh', [...A, '--proxy=192.168.123.1:3129']), { code: 0, out: 'wall-check: PASS (18 refused, 3 reached)\n' });
+  // R7: the four direct probes 1 s each, every other refused probe 3 s, the proxy's port 10 s
+  const probes = log().filter((l) => l.startsWith('probe '));
+  assert.deepEqual(probes.filter((l) => l.startsWith('probe 1 ')), [...WEB, 'github.com:80'].map((x) => `probe 1 ${x}`));
+  assert.deepEqual(probes.filter((l) => !/^probe (1|3) /.test(l)), ['probe 10 192.168.123.1:3129']);
+  assert.equal(probes.filter((l) => l.startsWith('probe 3 ')).length, 13);
+  assert.ok(log().includes('curl -x http://192.168.123.1:3129 -sI -o /dev/null -w %{http_code} --max-time 20 https://github.com'), log().join('\n'));
+  // no answer through the proxy (000), or the proxy's port closed: FAIL
+  fs.rmSync(f('code'));
+  assert.deepEqual(run('vm-wall-check.sh', [...A, '--proxy=192.168.123.1:3129']),
+    { code: 1, out: 'wall-check: FAIL no answer from github.com through the proxy at 192.168.123.1:3129 (000)\n' });
+  w(f('open'), '');
+  assert.deepEqual(run('vm-wall-check.sh', [...A, '--proxy=192.168.123.1:3129']), { code: 1, out: 'wall-check: FAIL 192.168.123.1:3129 unreachable\n' });
+  // --private-only with --proxy (either order): the proxy port only, no name probed, no CONNECT
+  w(f('open'), '192.168.123.1:3129\n');
+  w(f('log'), '');
+  for (const opts of [['--private-only', '--proxy=192.168.123.1:3129'], ['--proxy=192.168.123.1:3129', '--private-only']])
+    assert.deepEqual(run('vm-wall-check.sh', [...A, ...opts]), { code: 0, out: 'wall-check: PASS (12 refused, 1 reached)\n' }, opts.join(' '));
+  assert.ok(!log().some((l) => l.startsWith('curl ')));
+  for (const opts of [['--proxy=192.168.123.1:3129', '--proxy=192.168.123.1:3129'], ['--private-only', '--private-only'], ['--proxy=proxy.example:3129'],
+    ['--proxy=192.168.123.1'], ['--proxy=192.168.123.1:0'], ['--proxy=192.168.123.1:70000'], ['--proxy=192.168.123.1:3129x'], ['--proxy='], ['--other'],
+    ['--private-only', '--proxy=192.168.123.1:3129', '--private-only']]) {
+    const o = run('vm-wall-check.sh', [...A, ...opts]);
+    assert.equal(o.code, 2, opts.join(' '));
+    assert.match(o.out, /bad tailnet name, ports or option|usage:/, opts.join(' '));
+  }
 });

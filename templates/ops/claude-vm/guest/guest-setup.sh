@@ -65,6 +65,8 @@ done <"$GLIB/setup.env"
 [ "$SIGNIN_PROXY" = off ] || [[ "$SIGNIN_PROXY" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[1-9][0-9]{3,4}$ ]] || fail "setup.env: SIGNIN_PROXY '$SIGNIN_PROXY' is not off or <ipv4>:<port>"
 [ "$SIGNIN_PROXY" = off ] || { [ -f "$GLIB/signin-ca.pem" ] && [ ! -L "$GLIB/signin-ca.pem" ] && [ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$GLIB/signin-ca.pem")" = 1 ] && ! grep -q -- 'PRIVATE KEY' "$GLIB/signin-ca.pem"; } ||
   fail "SIGNIN_PROXY is on but signin-ca.pem is not one certificate"
+# G52 hole 9: with it on, the host wall drops the VM's direct web way: root's fetches as claude go through the proxy.
+proxy_env "$SIGNIN_PROXY"
 [[ "$RC_CAPACITY" =~ ^[1-9]$ ]] || fail "setup.env: RC_CAPACITY '$RC_CAPACITY' is not 1-9"
 [[ "$QRUN_SLOTS" =~ ^[1-9]$ ]] || fail "setup.env: QRUN_SLOTS '$QRUN_SLOTS' is not 1-9"
 read -ra RCR <<<"$RC_REPOS"
@@ -101,6 +103,43 @@ for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] ||
 [ -z "$(gitc - config --get-all credential.helper 2>/dev/null)" ] || fail "git as claude has a credential.helper"
 
 install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$R/usr/local/bin" "$(dirname "$STAMP")"
+# G52 hole 9 fix C4: everything that points the VM's web calls at the proxy (or back off it) is in place before the
+# first fetch below (nvm, corepack, the installer, apt-get), so a setup that fails at a fetch still leaves apt,
+# the sessions' ssh and the next run on the right way: the kit CA, signin-proxy.conf, apt's proxy file, the
+# VM's own wall, and the ProxyCommand lines of an existing ~/.ssh/config (the whole file is written again below).
+t="$(mktemp)"
+if [ "$SIGNIN_PROXY" = off ]; then rm -f "$CC/signin-ca.pem"; else put "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" 644; fi
+printf 'SIGNIN_PROXY=%s\n' "$SIGNIN_PROXY" >"$t"
+put "$t" "$ETC/signin-proxy.conf" 644
+# G52 hole 9: apt (unattended-upgrades too) through the proxy when it is on: plain http by its relay, https by
+# CONNECT; one request per connection, so no pipelining. Off: the file is gone and apt goes direct as before.
+if [ "$SIGNIN_PROXY" = off ]; then
+  [ ! -e "$R/etc/apt/apt.conf.d/51claude-vm-proxy" ] || { CHANGED=1; rm -f "$R/etc/apt/apt.conf.d/51claude-vm-proxy"; }
+else
+  cat >"$t" <<EOF
+// written by guest-setup.sh (G52 hole 9): the box's sign-in proxy is the VM's only web way out
+Acquire::http::Proxy "http://$SIGNIN_PROXY";
+Acquire::https::Proxy "http://$SIGNIN_PROXY";
+Acquire::http::Pipeline-Depth "0";
+EOF
+  put "$t" "$R/etc/apt/apt.conf.d/51claude-vm-proxy" 644
+fi
+# W107 chunk C: the VM's own wall as install.sh rendered it (the sign-in proxy's port open only with the proxy on).
+# A changed wall is loaded before it is put, so a file that does not load never replaces the one that does.
+! grep -q '@[A-Z0-9_]*@' "$GLIB/guest-wall.nft" || fail "guest-wall.nft in the setup bundle is not rendered: run sudo claude-vm-install again"
+if ! cmp -s "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft"; then
+  nft -f "$GLIB/guest-wall.nft" || fail "the VM's own wall did not load (nft -f above): /etc/claude-vm/guest-wall.nft keeps the last one"
+fi
+put "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft" 644
+PXC=""
+[ "$SIGNIN_PROXY" = off ] || PXC="  ProxyCommand /usr/bin/socat - PROXY:${SIGNIN_PROXY%:*}:%h:%p,proxyport=${SIGNIN_PROXY##*:}
+"
+c="$H/.ssh/config"
+if [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] && [ "$(stat -c '%U %a' "$H/.ssh")" = "root 755" ] && [ -f "$c" ] && [ ! -L "$c" ]; then
+  PXC="$PXC" awk '/^  ProxyCommand /{ next } { print } /^  HostKeyAlgorithms ssh-ed25519$/{ printf "%s", ENVIRON["PXC"] }' "$c" >"$t"
+  put "$t" "$c" 644
+fi
+rm -f "$t"
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
 put "$GLIB/todo.conf" "$TODO_CONF" 644
 read_repos
@@ -157,8 +196,12 @@ fi
 # Claude Code by the native installer (it updates itself), downloaded whole before it runs.
 if [ ! -x "$H/.local/bin/claude" ]; then
   CHANGED=1
-  asc /usr/bin/curl -fsSL --proto '=https' -o "$H/.claude-install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
-  asc /bin/bash "$H/.claude-install.sh" || { rm -f "$H/.claude-install.sh"; fail "the Claude Code installer failed"; }
+  # G52 hole 9: through the proxy, claude.ai's names come under leaves of the box's kit CA (name-constrained to the
+  # Anthropic names); the installer fetches only from them (claude.ai, downloads.claude.ai), so it trusts that CA alone.
+  KCA=(); [ "$SIGNIN_PROXY" = off ] || KCA=(--cacert "$GLIB/signin-ca.pem")
+  asc /usr/bin/curl -fsSL --proto '=https' "${KCA[@]}" -o "$H/.claude-install.sh" https://claude.ai/install.sh || fail "cannot download the Claude Code installer"
+  ( [ "$SIGNIN_PROXY" = off ] || AS+=("CURL_CA_BUNDLE=$GLIB/signin-ca.pem" "NODE_EXTRA_CA_CERTS=$GLIB/signin-ca.pem")
+    asc /bin/bash "$H/.claude-install.sh" ) || { rm -f "$H/.claude-install.sh"; fail "the Claude Code installer failed"; }
   rm -f "$H/.claude-install.sh"
 fi
 v="$(asc "$H/.local/bin/claude" --version 2>/dev/null)" || v=""
@@ -212,16 +255,6 @@ printf 'RC_CAPACITY=%s\n' "$RC_CAPACITY" >"$t"
 put "$t" "$ETC/rc.conf" 644
 printf 'SANDBOX_ALLOW_GITHUB=%s\n' "$SANDBOX_ALLOW_GITHUB" >"$t"
 put "$t" "$ETC/sandbox.conf" 644
-if [ "$SIGNIN_PROXY" = off ]; then rm -f "$CC/signin-ca.pem"; else put "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" 644; fi
-printf 'SIGNIN_PROXY=%s\n' "$SIGNIN_PROXY" >"$t"
-put "$t" "$ETC/signin-proxy.conf" 644
-# W107 chunk C: the VM's own wall as install.sh rendered it (the sign-in proxy's port open only with the proxy on).
-# A changed wall is loaded before it is put, so a file that does not load never replaces the one that does.
-! grep -q '@[A-Z0-9_]*@' "$GLIB/guest-wall.nft" || fail "guest-wall.nft in the setup bundle is not rendered: run sudo claude-vm-install again"
-if ! cmp -s "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft"; then
-  nft -f "$GLIB/guest-wall.nft" || fail "the VM's own wall did not load (nft -f above): /etc/claude-vm/guest-wall.nft keeps the last one"
-fi
-put "$GLIB/guest-wall.nft" "$ETC/guest-wall.nft" 644
 rm -f "$t"
 U=0
 for u in claude-rc@.service claude-tmux@.service; do c0="$CHANGED"; CHANGED=0; put "$GLIB/$u" "$R/etc/systemd/system/$u" 644; [ "$CHANGED" = 0 ] || U=1; CHANGED=$((c0 | CHANGED)); done
@@ -427,7 +460,8 @@ done
 
 # --- private repos: a deploy key each, an ssh name, and in a parent the submodule's address ---
 # GitHub's ssh on port 443 (ssh.github.com, github.com's own host key): the host wall opens only 80 and 443
-# (port 22 timed out at the first install, 2026-12-08)
+# (port 22 timed out at the first install, 2026-12-08); with SIGNIN_PROXY on (G52 hole 9) through the proxy's CONNECT
+# (PXC, set above with the other proxy files)
 cfg="# ~claude/.ssh/config, written by guest-setup.sh (root-owned): one read-only deploy key per repo.
 Host *
   StrictHostKeyChecking yes
@@ -461,7 +495,7 @@ Host gh-${REPO[$i]}
   IdentitiesOnly yes
   HostKeyAlias github.com
   HostKeyAlgorithms ssh-ed25519
-"
+$PXC"
   [ -n "${PARENT[$i]}" ] || continue
   p="$CODE/${PARENT[$i]}"
   m="${MOD[$i]}"

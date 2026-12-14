@@ -21,6 +21,20 @@ fail() { echo "$NAME: FAIL: $*"; exit 1; }
 # login shell would run); git without repo hooks or fsmonitor, and never asking for a password.
 AS=(sudo -u claude -H /usr/bin/env -i "HOME=$CH" "PATH=$CH/.local/bin:$NODEDIR/bin:/usr/bin:/bin" LANG=C.UTF-8
   COREPACK_HOME=/opt/claude-vm/corepack GIT_TERMINAL_PROMPT=0)
+# G52 hole 9: with SIGNIN_PROXY on the host wall drops the VM's direct web way; the box's sign-in proxy is its only
+# way out. Root's web calls as claude (git over https, nvm's curl, corepack, the Claude Code installer) carry it:
+# proxy_env <ip:port|off>, here from $ETC/signin-proxy.conf (anything but an address is off), in guest-setup.sh from
+# setup.env before its first fetch. A session cannot change either file (root's).
+AS0=("${AS[@]}")
+proxy_env() {
+  AS=("${AS0[@]}")
+  [ "$1" = off ] || AS+=("http_proxy=http://$1" "https_proxy=http://$1" "HTTP_PROXY=http://$1" "HTTPS_PROXY=http://$1"
+    "no_proxy=localhost,127.0.0.1,::1" "NO_PROXY=localhost,127.0.0.1,::1")
+}
+SIGNIN_HP="$(cat "$ETC/signin-proxy.conf" 2>/dev/null)" || SIGNIN_HP=""
+SIGNIN_HP="${SIGNIN_HP#SIGNIN_PROXY=}"
+[[ "$SIGNIN_HP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[1-9][0-9]{3,4}$ ]] || SIGNIN_HP=off
+proxy_env "$SIGNIN_HP"
 # G52 fix 2 (triage 2 item 4): each command under a shell that lives 1 s past it. The guard's stream walks a
 # watched act's parents 1-5 ms after it and climbs only one level past a gone process: a short command whose
 # sudo is gone too leaves no live parent, so root's act as claude would be judged as no one's (a false trip).

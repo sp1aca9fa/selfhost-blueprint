@@ -1,7 +1,7 @@
 // G52 part 5 (plan: .agent-runs/2026-12-07-g52-part5/plan.md, section 7 A): the sign-in proxy
 // (claude-vm/signin-proxy/proxy.py) against a stub Anthropic, offline, as the session user, never root.
 // A small client here stands in for Claude Code: CONNECT, TLS with the kit CA, raw HTTP/1.1.
-// R1-R14 and R16-R48 check behaviour; M1-M14 run one of them on a mutated copy of proxy.py and must see it fail.
+// R1-R14 and R16-R50 check behaviour; M1-M18 run one of them on a mutated copy of proxy.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -738,6 +738,11 @@ const MUTATIONS = [
   ['M12 the tunnel list is not read: R38 fails', r38, 'return A.tunnel_allow is None or any(', 'return True or any('],
   ['M13 LAN addresses pass: R38 fails', r38, 'all(ipaddress.ip_address(a[0].split(\'%\')[0]).is_global for a in addrs)', 'True'],
   ['M14 a swapped Authorization reaches any platform path: R46 fails', r46, "if rec.get('swapped') and path not in BODY_PATHS:", 'if False:'],
+  ['M15 the plain relay ignores the tunnel list: R49 fails', r49, "if A.tunnel_allow is None or not allowed(host): return no(403, 'not allowed', host)", 'pass'],
+  ['M16 the plain relay keeps Proxy-* and hop-by-hop headers: R49 fails', r49, "not in HOP and k not in named and not k.startswith('proxy-')", "!= ''"],
+  // G52 hole 9 fix C6: the real path's address check (no --upstream-map), which R49 never reaches
+  ['M17 the plain relay skips the global-address check: R50 fails', r50, 'a = MAP.get(host) or public_addr(host)', 'a = MAP.get(host) or (host, 80)'],
+  ['M18 the address lookup takes IPv6 too: R50 fails', r50, "socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)", "socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)"],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -1101,7 +1106,8 @@ test('R45 W107 R3: status names each new alarm (the events that once passed sile
   const evs = ['REAL REFRESH LOST: sign in again', 'REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally', 'refresh-refused upstream 403',
     'refused refresh steered: client_id', 'real-in-stream: cut', 'real-in-reply not replaceable', 'real-in-reply-head', 'client-tls SSLError',
     'oauth-path-refused POST /api/oauth/x', 'credential-key-unknown api_key', 'upgrade-refused /v1/x', 'refresh-replay', 'real-in-reply replaced by fakes', 'ae-narrowed',
-    'conn-cap 64: closed at once', 'client-refused 10.0.0.9', 'scope-narrowed'];
+    'conn-cap 64: closed at once', 'client-refused 10.0.0.9', 'scope-narrowed', 'http-relay mirror.example.org 200',
+    'http-relay api.anthropic.com refused (anthropic)', 'http-relay other.example.org refused (not allowed)'];
   fs.writeFileSync(w.log, evs.map((e) => JSON.stringify({ t, events: [e] })).join('\n') + '\n');
   const s = status(w);
   assert.equal(s.status, 1);
@@ -1180,3 +1186,152 @@ test('R48 W107 C4: proxy.py revoke prints the OAuth error code of a refused revo
     }
   });
 });
+
+// G52 hole 9: apt over plain http once the VM's direct way is closed. A stub http mirror on loopback (mapped, as
+// --upstream-map maps the TLS stub) records each request it gets and answers one per connection.
+async function httpMirror() {
+  const got = [];
+  const srv = net.createServer((s) => {
+    let buf = Buffer.alloc(0);
+    s.on('error', () => {});
+    s.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      const i = buf.indexOf('\r\n\r\n');
+      if (i < 0 || s.answered) return;
+      s.answered = true;
+      const head = buf.subarray(0, i).toString('latin1');
+      got.push({ head, rest: buf.subarray(i + 4).toString('latin1') });
+      const body = 'hello apt\n';
+      s.end(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nETag: "e1"\r\n\r\n${head.startsWith('HEAD ') ? '' : body}`);
+    });
+  });
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  return { got, port: srv.address().port, close: () => new Promise((res) => srv.close(res)) };
+}
+
+async function plainReq(w, text) {
+  const s = net.connect(w.port, '127.0.0.1');
+  s.on('error', () => {});
+  s.write(text);
+  return parseResp(await readAll(s));
+}
+
+async function r49(file = PROXY) {
+  const m = await httpMirror();
+  try {
+    await inWorld(file, ['--tunnel-allow', 'mirror.example.org', '--tunnel-allow', '.anthropic.com',
+      '--upstream-map', `mirror.example.org=127.0.0.1:${m.port}`, '--upstream-map', `other.example.org=127.0.0.1:${m.port}`], async (w) => {
+      const req = (line, more = '') => `${line}\r\nHost: mirror.example.org\r\nUser-Agent: Debian APT-HTTP/1.3\r\n${more}\r\n`;
+      // a GET, with a second request pipelined behind it: only the first goes upstream
+      const g = await plainReq(w, req('GET http://mirror.example.org/ubuntu/dists/noble/InRelease HTTP/1.1',
+        'Proxy-Authorization: Basic dm06eA==\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive, X-Drop\r\nKeep-Alive: 300\r\nX-Drop: 1\r\nTE: trailers\r\nCache-Control: max-age=0\r\n')
+        + req('GET http://mirror.example.org/second HTTP/1.1'));
+      assert.equal(g.status, 200, g.text);
+      assert.equal(g.body.toString(), 'hello apt\n');
+      assert.equal(g.headers.connection, 'close');
+      assert.equal(g.headers['keep-alive'], undefined, 'the reply loses its hop-by-hop headers');
+      assert.equal(g.headers.etag, '"e1"', 'the rest of the reply is relayed as is');
+      assert.equal(m.got.length, 1, 'one request per connection');
+      const [first, ...hl] = m.got[0].head.split('\r\n');
+      assert.equal(first, 'GET /ubuntu/dists/noble/InRelease HTTP/1.1', 'origin form upstream');
+      const names = hl.map((l) => l.split(':')[0].toLowerCase());
+      assert.deepEqual(names.sort(), ['cache-control', 'connection', 'host', 'user-agent']);
+      assert.ok(hl.includes('Host: mirror.example.org') && hl.includes('Connection: close'), hl.join('|'));
+      assert.equal(m.got[0].rest, '', 'nothing after the head reaches the mirror');
+      assert.ok(await until(() => w.lines().some((l) => l.events?.includes('http-relay mirror.example.org 200') && l.bytes_down === 10)), w.events().join('|'));
+      // HEAD, :80 written out
+      const h = await plainReq(w, req('HEAD http://mirror.example.org:80/ubuntu/ HTTP/1.1'));
+      assert.equal(h.status, 200, h.text);
+      assert.equal(m.got.length, 2);
+      assert.match(m.got[1].head, /^HEAD \/ubuntu\/ HTTP\/1\.1\r\n/);
+      // every refusal: nothing reaches the mirror
+      for (const [text, code, why] of [
+        [req('GET http://api.anthropic.com/v1/messages HTTP/1.1'), 403, 'an Anthropic name, even listed'],
+        [req('GET http://other.example.org/x HTTP/1.1'), 403, 'a name not listed'],
+        [req('POST http://mirror.example.org/x HTTP/1.1', 'Content-Length: 0\r\n'), 405, 'POST'],
+        [req('PUT http://mirror.example.org/x HTTP/1.1'), 405, 'PUT'],
+        [req('GET http://mirror.example.org:8080/x HTTP/1.1'), 400, 'another port'],
+        [req('GET http://mirror.example.org:443/x HTTP/1.1'), 400, 'port 443 in plain'],
+        [req('GET http://u@mirror.example.org/x HTTP/1.1'), 400, 'userinfo'],
+        [req('GET http://mirror.example.org/x HTTP/1.1', 'Content-Length: 5\r\n') + 'hello', 400, 'a body'],
+        [req('GET http://mirror.example.org/x HTTP/1.1', 'Transfer-Encoding: chunked\r\n') + '0\r\n\r\n', 400, 'a chunked body'],
+        [req('GET http://mirror.example.org/x HTTP/1.1', 'X-A: 1\nX-B: 2\r\n'), 400, 'a bare LF in the head'],
+        [req('GET http://mirror.example.org/x HTTP/1.1', ' folded: 1\r\n'), 400, 'an obs-fold line'],
+        [req('GET http://mirror.example.org/x y HTTP/1.1'), 400, 'a space in the target'],
+        [req('GET http://mirror.example.org/x HTTP/2.0'), 400, 'another version'],
+        [req('GET https://mirror.example.org/x HTTP/1.1'), 400, 'https in plain form (as before)'],
+        [req('GET /x HTTP/1.1'), 400, 'origin form (as before)'],
+      ]) {
+        const r = await plainReq(w, text);
+        assert.equal(r.status, code, `${why}: ${r.text}`);
+        if (code === 405) assert.equal(r.headers.allow, 'GET, HEAD');
+      }
+      assert.equal(m.got.length, 2, 'no refused request reached the mirror');
+      assert.ok(await until(() => ['http-relay api.anthropic.com refused (anthropic)', 'http-relay other.example.org refused (not allowed)',
+        'http-relay mirror.example.org refused (method)', 'http-relay mirror.example.org refused (body)'].every((e) => w.events().includes(e))), w.events().join('|'));
+      const c = await connect(w, 'mirror.example.org', 80);
+      assert.equal(c.status, 400, 'CONNECT stays 443 only');
+    });
+  } finally { await m.close(); }
+}
+test('R49 G52 hole 9: plain http GET or HEAD to a listed name on port 80 is relayed one request at a time with hop-by-hop and Proxy-* headers dropped; Anthropic names, other names, ports, methods, bodies and malformed heads are refused unforwarded', () => r49());
+
+// G52 hole 9 fix C6 and S1, on the module itself (no --upstream-map, so the real lookup path runs): socket.getaddrinfo
+// patched (it must take family and type). A plain GET to a listed name that resolves to a loopback or LAN address is
+// 502 "not a global address", unforwarded; a lookup is IPv4 only (family AF_INET, public_addr and open4); an
+// address that wraps IPv4 in IPv6 (NAT64 64:ff9b::/96, 6to4 2002::/16) is never taken.
+async function r50(file = PROXY) {
+  const lg = join(fs.mkdtempSync(join(T, 'r50-')), 'proxy.jsonl');
+  const p = spawnSync('python3', ['-I', '-B', '-c', `import importlib.util as u, sys, socket, json, argparse
+s = u.spec_from_file_location('p', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+calls = []
+def fake(ans):
+    def g(host, port, family=0, type=0, proto=0, flags=0):
+        calls.append((host, family))
+        return [(f, socket.SOCK_STREAM, 6, '', (a, port) if f == socket.AF_INET else (a, port, 0, 0)) for f, a in ans
+                if family in (0, f)]
+    return g
+m.A = argparse.Namespace(tunnel_allow=['mirror.example.org'], offline=False, log=sys.argv[2]); m.LOGFD = m.open_log(sys.argv[2])
+out = {}
+socket.getaddrinfo = fake([(socket.AF_INET, '127.0.0.1')])
+c, peer = socket.socketpair(); peer.settimeout(20)
+head = b'GET http://mirror.example.org/ubuntu/x HTTP/1.1\\r\\nHost: mirror.example.org\\r\\n\\r\\n'
+line, hdrs = m.parse(head)
+m.plain(c, head, line, hdrs); c.close()
+out['reply'] = peer.recv(4096).decode().split('\\r\\n')[0]
+out['plain_calls'] = calls[:]; calls.clear()
+socket.getaddrinfo = fake([(socket.AF_INET, '192.168.1.5')])
+out['lan'] = m.public_addr('mirror.example.org')
+socket.getaddrinfo = fake([(socket.AF_INET, '8.8.8.8')])
+out['global'] = m.public_addr('mirror.example.org')
+socket.getaddrinfo = fake([(socket.AF_INET6, '64:ff9b::808:808'), (socket.AF_INET, '8.8.8.8')])
+out['nat64'] = m.public_addr('a.example.org')
+socket.getaddrinfo = fake([(socket.AF_INET6, '2002:808:808::1'), (socket.AF_INET, '8.8.8.8')])
+out['6to4'] = m.public_addr('a.example.org')
+socket.getaddrinfo = fake([(socket.AF_INET6, '2001:4860:4860::8888')])
+try: m.open4(('only6.example.org', 443), 5); out['open4'] = 'connected'
+except OSError as e: out['open4'] = str(e)
+out['families'] = sorted({f for _, f in calls})
+print(json.dumps(out))`, file, lg], { env: ENV, encoding: 'utf8', timeout: 60000 });
+  assert.equal(p.status, 0, p.stderr);
+  const o = JSON.parse(p.stdout);
+  assert.equal(o.reply, 'HTTP/1.1 502 Bad Gateway', 'a name pointed at loopback: refused, never fetched');
+  assert.deepEqual(o.plain_calls, [['mirror.example.org', 2]], 'one IPv4 lookup, no connect');
+  const ev = fs.readFileSync(lg, 'utf8').trim().split('\n').map((l) => JSON.parse(l).events).flat();
+  assert.deepEqual(ev, ['http-relay mirror.example.org refused (not a global address)']);
+  assert.equal(o.lan, null, 'a LAN address');
+  assert.deepEqual(o.global, ['8.8.8.8', 443]);
+  assert.deepEqual([o.nat64, o['6to4']], [['8.8.8.8', 443], ['8.8.8.8', 443]], 'asked for IPv4 only, an IPv6 answer never comes back');
+  assert.equal(o.open4, 'only6.example.org: no IPv4 address', 'an IPv6-only name is not connected to');
+  assert.deepEqual(o.families, [2], 'every lookup asks for AF_INET');
+  // the second check: an IPv6 answer that wraps IPv4 is refused even when the lookup lets it through
+  const w = spawnSync('python3', ['-I', '-B', '-c', `import importlib.util as u, sys, socket
+s = u.spec_from_file_location('p', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+r = []
+for a in ('64:ff9b::808:808', '2002:808:808::1', '2001:4860:4860::8888'):
+    socket.getaddrinfo = lambda *x, a=a, **k: [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', (a, 443, 0, 0))]
+    r.append(m.public_addr('a.example.org'))
+print(r)`, file], { env: ENV, encoding: 'utf8' });
+  assert.equal(w.stdout.trim(), "[None, None, ('2001:4860:4860::8888', 443)]", w.stderr);
+}
+test('R50 G52 hole 9 fix C6/S1: the plain relay refuses a listed name that resolves to a non-global address; lookups are IPv4 only; NAT64 and 6to4 addresses are never taken', () => r50());

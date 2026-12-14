@@ -6,6 +6,8 @@ A CONNECT proxy on 127.0.0.1 (the box: --listen on the VM bridge's address). A n
 kit CA (name-constrained to those suffixes) and relayed to the real host with system CA verification; any
 other name is a blind tunnel, logged `unswapped`: with --tunnel-allow, only to the names listed (W107: github.com and
 npm by name, which closes hole 9's shared-IP exit) and never to an address that is not global (the box's LAN).
+Plain http (G52 hole 9, apt's only way out once the VM's direct one is closed): a GET or HEAD for http://NAME/... on
+port 80 to a --tunnel-allow name, never an Anthropic one, relayed one request per connection and logged `http-relay`.
 The swap rule (plan finding 1; the only places a real value ever enters a request): the Authorization
 value of a current or previous fake, when the Host header equals the CONNECT host; and the fakes in an
 identity-encoded POST body of at most 64 KiB to platform.claude.com (token refresh and revocation, D2).
@@ -443,9 +445,23 @@ def local(t, code, rec, event, body=b''):
     t.sendall(f'HTTP/1.1 {code} {HTTPStatus(code).phrase}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
     return False
 
+# G52 hole 9 fix S1: the proxy connects over IPv4 only (the box's wall drops its user's IPv6, and its private,
+# loopback and router addresses, claude-vm-wall.nft): a name is resolved to IPv4 addresses alone, tried in order.
+def open4(dest, timeout):
+    h, p = dest
+    try: ipaddress.ip_address(h); lit = True
+    except ValueError: lit = False
+    if lit: return socket.create_connection(dest, timeout=timeout)
+    err = OSError(f'{h}: no IPv4 address')
+    for *_, sa in socket.getaddrinfo(h, p, family=socket.AF_INET, type=socket.SOCK_STREAM):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try: s.settimeout(timeout); s.connect(sa); return s
+        except OSError as e: s.close(); err = e
+    raise err
+
 def upstream(host):
     if A.offline and host not in MAP: raise ConnectionRefusedError('offline: not mapped')
-    return UPCTX.wrap_socket(socket.create_connection(MAP.get(host, (host, 443)), timeout=300), server_hostname=host)
+    return UPCTX.wrap_socket(open4(MAP.get(host, (host, 443)), 300), server_hostname=host)
 
 def server_ctx(host):    # W107 R1: re-checked once a day, so a long-running proxy renews its leaves too
     if host not in CTXS or time.time() - CTX_AT.get(host, 0) > 86400:
@@ -472,9 +488,10 @@ class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         c = self.request; c.settimeout(600)
         try:
-            f = c.makefile('rb', buffering=0); line, _ = parse(read_head(f) or b'x'); f.close()
+            f = c.makefile('rb', buffering=0); head = read_head(f) or b'x'; line, hdrs = parse(head); f.close()
         except (ValueError, OSError): return
         method, target = (line.split(' ') + ['', ''])[:2]
+        if method != 'CONNECT' and target[:7].lower() == 'http://': return plain(c, head, line, hdrs)    # G52 hole 9: apt
         host, _, port = target.rpartition(':'); host = host.lower()
         if method != 'CONNECT' or port != '443' or not valid_host(host):    # before any openssl call (F22)
             log(events=['bad-target'], length=len(target)); c.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'); return
@@ -491,11 +508,16 @@ class Handler(socketserver.BaseRequestHandler):
 def allowed(host):
     return A.tunnel_allow is None or any(host == n or (n.startswith('.') and host.endswith(n)) for n in A.tunnel_allow)
 
+# Fix S1: NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address inside; never taken (with IPv4 only
+# they never come back from the lookup; kept as a second check).
+WRAPPED6 = (ipaddress.ip_network('64:ff9b::/96'), ipaddress.ip_network('2002::/16'))
+
 def public_addr(host):
-    """The first address of host if every address it resolves to is global, else None (a name pointed at the LAN)."""
-    try: infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    """The first IPv4 address of host if every address it resolves to is global, else None (a name pointed at the LAN)."""
+    try: infos = socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
     except OSError: return None
     addrs = [i[4][:2] for i in infos]
+    if any(isinstance(x := ipaddress.ip_address(a[0].split('%')[0]), ipaddress.IPv6Address) and any(x in n for n in WRAPPED6) for a in addrs): return None
     return addrs[0] if addrs and all(ipaddress.ip_address(a[0].split('%')[0]).is_global for a in addrs) else None
 
 def tunnel(c, host):
@@ -509,13 +531,63 @@ def tunnel(c, host):
     if dest is None:
         log(host=host, events=[f'unswapped {host}:443 refused (not a global address)'])
         return c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
-    try: u = socket.create_connection(dest, timeout=30)
+    try: u = open4(dest, 30)
     except OSError as e:
         log(host=host, events=[f'unswapped {host}:443 connect {type(e).__name__}'])
         return c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
     c.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n'); c.settimeout(None); u.settimeout(None)
     with u: up, down = relay(c, u)
     log(host=host, events=[f'unswapped {host}:443'], bytes_up=up, bytes_down=down)
+
+# G52 hole 9: with the VM's direct web way closed (SIGNIN_PROXY=on), apt reaches its mirrors over plain http through
+# here: GET or HEAD only, an absolute http:// URI on port 80, no body, a name --tunnel-allow lists (none given: nothing)
+# and never an Anthropic name (those only ever go through the swap, over TLS). One request per connection: the
+# request is rebuilt (origin form, hop-by-hop and Proxy-* headers dropped, Host set, Connection: close), nothing
+# the client sends after its head goes upstream, and the reply is relayed as is (no swap, no scan) up to the
+# upstream's close. Same client check, connection cap and timeouts as a CONNECT.
+HOP = ('connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'expect')
+TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+PATH_OK = re.compile(r'/[\x21-\x7e]*')
+
+def plain(c, head, line, hdrs):
+    def no(code, why, host=None, extra=b''):
+        log(**({'host': host} if host else {}), events=[f'http-relay {host or "-"} refused ({why})'], status=code)
+        c.sendall(f'HTTP/1.1 {code} {HTTPStatus(code).phrase}\r\n'.encode() + extra + b'Content-Length: 0\r\nConnection: close\r\n\r\n')
+    parts = line.split(' ')
+    if len(parts) != 3 or parts[2] not in ('HTTP/1.0', 'HTTP/1.1'): return no(400, 'request line')
+    method, target, ver = parts
+    auth, _, path = target[7:].partition('/'); path = '/' + path
+    host, _, port = auth.rpartition(':') if ':' in auth else (auth, '', ''); host = host.lower()
+    if '@' in auth or port not in ('', '80') or not valid_host(host) or not PATH_OK.fullmatch(path): return no(400, 'target')
+    if b'\r' in head.replace(b'\r\n', b'') or b'\n' in head.replace(b'\r\n', b''): return no(400, 'line ends', host)
+    if any(not TOKEN.fullmatch(h[2].partition(':')[0]) or any(ord(ch) < 32 and ch != '\t' or ord(ch) == 127 for ch in h[1]) for h in hdrs):
+        return no(400, 'header', host)
+    if method not in ('GET', 'HEAD'): return no(405, 'method', host, b'Allow: GET, HEAD\r\n')
+    if any(h[0].lower() == 'transfer-encoding' or (h[0].lower() == 'content-length' and h[1] != '0') for h in hdrs): return no(400, 'body', host)
+    if intercepted(host): return no(403, 'anthropic', host)
+    if A.tunnel_allow is None or not allowed(host): return no(403, 'not allowed', host)
+    if A.offline and host not in MAP: return no(502, 'offline', host)
+    a = MAP.get(host) or public_addr(host)
+    if a is None: return no(502, 'not a global address', host)
+    named = {x.strip().lower() for h in hdrs if h[0].lower() == 'connection' for x in h[1].split(',')}
+    keep = [h for h in hdrs if (k := h[0].lower()) not in HOP and k not in named and not k.startswith('proxy-')]
+    try: u = open4(a if host in MAP else (a[0], 80), 30)
+    except OSError as e: return no(502, 'connect ' + type(e).__name__, host)
+    n, code = 0, 0
+    with u:
+        try:
+            u.settimeout(600)
+            u.sendall(build(f'{method} {path} {ver}', keep + [['Host', host, None], ['Connection', 'close', None]]))
+            uf = u.makefile('rb', buffering=0); rhead = read_head(uf); rline, rh = parse(rhead or b'x')
+            code = int(rline.split(' ')[1]) if rhead and re.fullmatch(r'HTTP/1\.[01] [1-5][0-9][0-9]( .*)?', rline) else 0
+            if not code: return no(502, 'reply head', host)
+            c.sendall(build(rline, [h for h in rh if (k := h[0].lower()) not in ('connection', 'keep-alive') and not k.startswith('proxy-')]
+                            + [['Connection', 'close', None]]))
+            while d := u.recv(65536): c.sendall(d); n += len(d)
+        except (ValueError, OSError) as e:
+            if not code: return no(502, 'reply ' + type(e).__name__, host)
+            log(host=host, events=[f'http-relay {host} cut {type(e).__name__}'], status=code, bytes_down=n); return
+    log(host=host, events=[f'http-relay {host} {code}'], status=code, bytes_down=n)
 
 def one(t, rf, host, head):
     """One request on an intercepted connection; returns whether to read another."""

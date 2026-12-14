@@ -23,6 +23,11 @@ table inet claude_vm_wall {
   set allow4 {
     type ipv4_addr
   }
+  # G52 hole 9 fix S2: the time servers' addresses (ntp.ubuntu.com's), put here by the same dnsmasq; with
+  # SIGNIN_PROXY on the VM's udp 123 reaches only these. Kept across reloads and left out of the hash as allow4.
+  set ntp4 {
+    type ipv4_addr
+  }
   # G52: every packet the fence drops, read by claude-vm-guard every few seconds.
   counter vm_drops {
   }
@@ -39,16 +44,22 @@ table inet claude_vm_wall {
   }
   # Out of the VM: only the allowed names' addresses, on web and time ports; into it: nothing that starts
   # outside. Every other try is counted (once) and logged (up to 20 a second), then dropped; claude-vm-guard reads both.
+  # With SIGNIN_PROXY on, the line before the established rule drops even running flows to web ports (once
+  # the switch is stamped complete) and to time servers outside ntp4 (G52 hole 9 fix 2 R2; empty with it off).
   chain forward {
     type filter hook forward priority -10; policy accept;
     iifname "@VM_BRIDGE@" meta nfproto ipv6 drop
     iifname "@VM_BRIDGE@" ip daddr @private4 counter name vm_drops drop
     iifname "@VM_BRIDGE@" ip daddr @wan4 counter name vm_drops drop
     oifname "@VM_BRIDGE@" ct state new drop
+    @SIGNIN_FLOW_WALL@
     iifname "@VM_BRIDGE@" ct state established,related accept
-    iifname "@VM_BRIDGE@" ip daddr @allow4 tcp dport { 80, 443 } accept
-    iifname "@VM_BRIDGE@" ip daddr @allow4 udp dport 123 accept
+    @SIGNIN_WEB_WALL@
+    iifname "@VM_BRIDGE@" ip daddr @SIGNIN_NTP_SET@ udp dport 123 accept
     iifname "@VM_BRIDGE@" limit rate 20/second counter name vm_drops log prefix "claude-vm-drop " level info drop
     iifname "@VM_BRIDGE@" counter name vm_drops drop
   }
+  # G52 hole 9 fix S1: with SIGNIN_PROXY on, the proxy's user reaches no private, loopback (but the box's
+  # resolver at port 53), router or IPv6 address, refused at once (an output chain; empty with it off).
+  @SIGNIN_EGRESS@
 }

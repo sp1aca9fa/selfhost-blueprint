@@ -307,6 +307,7 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
 | "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |
 | "the sign-in proxy's certificate authority ends in N days" | `sudo claude-vm-install` (it makes a new one and gives it to the VM). |
+| "the VM's direct web way is still open: sudo claude-vm-install" (`SIGNIN_PROXY=on`) | `sudo claude-vm-install` (it runs the VM's setup with the proxy and closes the direct way). The same alert the next day: tell Claude with `sudo claude-vm status`. |
 | "ALARM: the old sign-in was not ended upstream" (from `sudo claude-vm signin`) | At claude.ai, Settings, sign out of all devices, then `sudo claude-vm signin` again; tell Claude. |
 | "ALARM: the VM's own sign-in was not ended upstream" (from `sudo claude-vm signin`) | Nothing changed. Tell Claude with the lines above it; run `sudo claude-vm signin` again later. |
 | "ALARM: the sign-in was not ended upstream" (from `sudo claude-vm signout`) | The proxy stays stopped and the sign-in is kept. Tell Claude with the lines above it. |

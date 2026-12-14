@@ -2078,6 +2078,45 @@ test('W107: with SIGNIN_PROXY=on the hourly run alerts a sign-in refused upstrea
   assert.ok(ru.length >= 2 && ru.every((l) => /^runuser -u claude-signin -- \/usr\/bin\/python3 -I -B \S+\/proxy\.py status /.test(l)), ru.join('\n'));
 });
 
+// G52 hole 9 fix 2 R4: a sign-in held (the proxy running, its status healthy) while the box has no stamp that the
+// switch is complete: the VM's direct web way is still open, alerted once a day; the stamp, or no sign-in, is quiet.
+test('fix 2 R4: with SIGNIN_PROXY=on, a sign-in held and no web-closed stamp alerts signin-web-open once a day; the stamp or no sign-in is quiet', () => {
+  conf('SIGNIN_PROXY', 'on');
+  if (!read(r('etc/selfhost-box/claude-vm.conf')).includes('SIGNIN_PROXY=on')) w(r('etc/selfhost-box/claude-vm.conf'), read(r('etc/selfhost-box/claude-vm.conf')) + 'SIGNIN_PROXY=on\n');
+  const lib = r('usr/local/lib/selfhost-box/claude-vm/signin-proxy');
+  w(join(lib, 'proxy.py'), "print('sign-in: held, refreshed 2 times\\nca-days-left: 400\\nleaf-min-days-left: 80')\n");
+  w(f('sd/claude-signin-proxy.service.state'), 'active\n');
+  const STAMP = r('var/lib/selfhost-box/claude-vm-web-closed'), MSG = /the VM's direct web way is still open: sudo claude-vm-install/;
+  const hourly = () => { tick(3600); return check(); };
+  hourly();
+  assert.doesNotMatch(sent(), MSG, 'no sign-in held: quiet');
+  w(r('var/lib/claude-signin/state/state.json'), '');
+  hourly();
+  assert.doesNotMatch(sent(), MSG, 'an empty state: no sign-in');
+  w(r('var/lib/claude-signin/state/state.json'), '{}');
+  hourly();
+  assert.match(sent(), MSG);
+  assert.doesNotMatch(sent(), /not running|logged|certificate|status failed/, 'only this alert');
+  // counted by the alert's own text: a day's ticks may raise unrelated ones (a bundle's age)
+  const alerts = () => sent().split(MSG).length - 1;
+  assert.equal(alerts(), 1);
+  hourly();
+  assert.equal(alerts(), 1, 'once a day');
+  tick(86400);
+  hourly();
+  assert.equal(alerts(), 2, 'again the next day');
+  w(STAMP);
+  tick(86400);
+  hourly();
+  assert.equal(alerts(), 2, 'the stamp: quiet');
+  // off: no alert, whatever is held
+  fs.rmSync(STAMP);
+  conf('SIGNIN_PROXY', 'off');
+  tick(86400);
+  hourly();
+  assert.equal(alerts(), 2, 'off: quiet');
+});
+
 // W107 review fixes: STUB proxy.py (it prints status.txt from its folder): the new alarm names reach the
 // alert by name; a CA within 30 days alerts on its own, in plain words, not as an alarm.
 test('W107 review: the new proxy alarms alert as signin-alarm by name; a CA ending within 30 days alerts as signin-ca once a day; a CA further out does not', () => {

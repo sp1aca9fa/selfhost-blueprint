@@ -216,7 +216,7 @@ esac`,
   nft: `echo "nft $*" >>"$FAKE/log"
 t="$FAKE/nft-table"
 case "$*" in
-  "-f -") cat >"$t" ;;
+  "-f -") cat >"$t"; { cat "$t"; echo "==== load"; } >>"$FAKE/nft-loads" ;;
   "list table ${TBL}") [ -f "$t" ] ;;
   "-j -t list table ${TBL}") [ -f "$t" ] && grep -v '^add element' "$t" ;;
   "-j list set ${TBL} wan4") [ -f "$t" ] && { grep '^add element .* wan4 ' "$t" || echo "wan4 empty"; } ;;
@@ -227,6 +227,8 @@ case "$*" in
     elif [ -f "$FAKE/allow4-timeout" ]; then echo '{"nftables": [{"set": {"name": "allow4", "timeout": 86400, "elem": [{"elem": {"val": "160.79.104.10", "timeout": 86400, "expires": 86000}}]}}]}'
     elif [ -f "$FAKE/allow4-lost" ]; then echo '{"nftables": [{"set": {"name": "allow4", "elem": ["104.18.32.47"]}}]}'
     else echo '{"nftables": [{"set": {"name": "allow4", "elem": ["104.18.32.47", "160.79.104.10"]}}]}'; fi ;;
+  # G52 hole 9 fix S2: ntp4, filled by dnsmasq for the time server names (here kept empty)
+  "-j list set ${TBL} ntp4") [ -f "$t" ] && echo '{"nftables": [{"set": {"name": "ntp4"}}]}' ;;
   "list chain ${TBL} "*) [ -f "$t" ] && grep -q "chain $5 {" "$t" ;;
   "delete table ${TBL}") rm "$t" ;;
   *) exit 1 ;;
@@ -278,6 +280,8 @@ function fresh() {
   // Ubuntu's libvirtd AppArmor profile and its local include (fix 1b item 18)
   w(r('etc/apparmor.d/usr.sbin.libvirtd'), 'profile libvirtd /usr/sbin/libvirtd {\n  #include <local/usr.sbin.libvirtd>\n}\n');
   w(r('etc/apparmor.d/local/usr.sbin.libvirtd'), '# Site-specific additions and overrides for usr.sbin.libvirtd\n');
+  // systemd-resolved's stub, as Ubuntu has it (fix 2 R5: SIGNIN_PROXY=on needs every nameserver on loopback)
+  w(r('etc/resolv.conf'), '# This is /run/systemd/resolve/stub-resolv.conf\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n');
   w(r('etc/default/libvirt-guests'), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   w(r('home/owner/.keep'));
   w(f('ip-addr'), ADDR);
@@ -1168,8 +1172,14 @@ test('W107: SIGNIN_PROXY=on adds the proxy user, its folders, CA, env and unit, 
   assert.ok(L.includes('systemctl enable claude-signin-proxy.service'));
   assert.ok(!L.some((l) => /^systemctl (restart|start|enable --now) claude-signin-proxy/.test(l)), 'not started: its condition waits for the first sign-in');
   assert.ok(!read(r('etc/selfhost-box/not-apps')).includes('claude-signin-proxy'), 'an app, never in not-apps');
-  // the VM's side: setup.env names the proxy, and the kit CA's public half goes along
-  const g = guestTar();
+  // fix 2 R1: a new VM's first guest setup, no sign-in held: the proxy off in setup.env, no kit CA
+  let g = guestTar();
+  assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=off$/m);
+  assert.equal(fs.existsSync(join(g, 'signin-ca.pem')), false);
+  fs.writeFileSync(f('log'), '');
+  installed();
+  // the next install: the VM's side, setup.env names the proxy, and the kit CA's public half goes along
+  g = guestTar();
   assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=192\.168\.123\.1:3129$/m);
   assert.equal(read(join(g, 'signin-ca.pem')), read(r('var/lib/claude-signin/ca/ca.pem')));
   fs.writeFileSync(f('log'), '');
@@ -1209,6 +1219,179 @@ test('W107 review R4: the first install with SIGNIN_PROXY=on points to claude-vm
   fs.writeFileSync(f('log'), '');
   installed();
   assert.ok(!log().some((l) => /claude-signin-proxy\.service$/.test(l) && /^systemctl (stop|disable)/.test(l)), 'once stopped and disabled, nothing again');
+});
+
+// G52 hole 9 fix C1: the box records the VM's last good guest setup with the proxy (claude-vm-guest-proxy); with the
+// proxy running and signed in, install writes the stamp (claude-vm-web-closed) and the wall loads without the
+// direct web line. A record naming another port drops the stamp; off drops both.
+test('C1 install: the guest setup with the proxy recorded; the stamp only with the proxy running and signed in; another port or off removes it', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const GP = r('var/lib/selfhost-box/claude-vm-guest-proxy'), STAMP = r('var/lib/selfhost-box/claude-vm-web-closed');
+  const web = () => /@allow4 tcp dport \{ 80, 443 \} accept/.test(read(f('nft-table')));
+  installed();
+  assert.ok(!fs.existsSync(GP) && !fs.existsSync(STAMP), 'off: neither');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  let a = installed();
+  assert.equal(read(GP), '192.168.123.1:3129\n');
+  assert.equal(fs.statSync(GP).mode & 0o777, 0o644);
+  assert.ok(!fs.existsSync(STAMP), 'no sign-in yet: the web way stays open');
+  assert.ok(web());
+  assert.doesNotMatch(a.out, /direct web way is closed/);
+  // the proxy running with a sign-in: the stamp, the wall loaded without the web line
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  assert.match(a.out, /claude-vm-install: the VM's direct web way is closed: the box's proxy \(running, signed in\) is its only way out/);
+  assert.ok(fs.existsSync(STAMP));
+  assert.equal(web(), false, 'the wall without the direct web line');
+  assert.ok(log().some((l) => l.startsWith('conntrack -D -s 192.168.123.10 -p tcp --dport 443')), log().join('\n'));
+  // a re-run: nothing more
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  assert.doesNotMatch(a.out, /direct web way is closed/);
+  assert.ok(!changes().some((l) => /web-closed|claude-vm-wall load/.test(l)), changes().join('\n'));
+  // another port, the proxy stopped: the stamp goes before the wall, the record names the new port, the web way open
+  for (const k of ['active']) w(f(k), read(f(k)).split('\n').filter((l) => l !== 'claude-signin-proxy.service').join('\n'));
+  w(conf, `${read(conf)}SIGNIN_PROXY_PORT=3130\n`);
+  fs.writeFileSync(f('log'), '');
+  installed();
+  assert.ok(!fs.existsSync(STAMP));
+  assert.equal(read(GP), '192.168.123.1:3130\n');
+  // (the run's one wall load came after the stamp went: the table it left has the web line again)
+  assert.equal(log().filter((l) => l === 'nft -f -').length, 1, log().join('\n'));
+  assert.ok(web());
+  // off: the stamp and the record go
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  installed();
+  assert.ok(fs.existsSync(STAMP), 'on again, running and signed in');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  installed();
+  assert.ok(!fs.existsSync(STAMP) && !fs.existsSync(GP));
+  assert.ok(web(), 'off: the direct web line back');
+});
+
+// G52 hole 9 fix 2 R1: a new VM (no domain, or no disk: a re-install or claude-vm-guard reset --rebuild after the
+// old one went) starts with the stamp and the record removed before the wall loads, whatever $STATE kept; its first
+// guest setup runs with the proxy only when the proxy runs with a sign-in, else with it off and no record, and the
+// next install completes the switch. R9: on an existing VM, a stamp with no sign-in held goes too.
+const gone = () => { fs.rmSync(f('dom/claude-vm'), { recursive: true, force: true }); fs.rmSync(r(`${VD}/disk.qcow2`), { force: true }); fs.rmSync(f('setup-sha'), { force: true }); };
+test('fix 2 R1: a new VM with the stamp and record left in $STATE: both go before the wall; no sign-in, the first setup without the proxy, the next install with it', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const GP = r(`${ST}/claude-vm-guest-proxy`), STAMP = r(`${ST}/claude-vm-web-closed`), FIRST = r(`${ST}/claude-vm-first-setup`);
+  const web = () => /@allow4 tcp dport \{ 80, 443 \} accept/.test(read(f('nft-table')));
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  // the VM goes (the rebuild: disk aside, domain undefined); $STATE keeps an old stamp and record
+  gone();
+  w(STAMP); w(GP, '192.168.123.1:3129\n');
+  fs.writeFileSync(f('log'), '');
+  let a = installed();
+  assert.equal(log().filter((l) => l === 'nft -f -').length, 1, log().join('\n'));
+  assert.ok(web(), 'the one load came after the stamp went: the web way open for cloud-init');
+  assert.ok(!fs.existsSync(STAMP) && !fs.existsSync(GP), 'neither left, none written');
+  assert.ok(!fs.existsSync(FIRST), 'the first setup ended well: its mark gone');
+  let g = guestTar();
+  assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=off$/m);
+  assert.equal(fs.existsSync(join(g, 'signin-ca.pem')), false);
+  assert.match(a.out, /the box's proxy holds no sign-in yet: the new VM's first guest setup runs without it; next, sudo claude-vm signin, then sudo claude-vm-install again completes the switch/);
+  // the next install (no sign-in still): the setup with the proxy, the record written, the web way still open
+  fs.writeFileSync(f('log'), '');
+  a = installed();
+  g = guestTar();
+  assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=192\.168\.123\.1:3129$/m);
+  assert.ok(fs.existsSync(join(g, 'signin-ca.pem')));
+  assert.equal(read(GP), '192.168.123.1:3129\n');
+  assert.ok(!fs.existsSync(STAMP) && web());
+  assert.doesNotMatch(a.out, /first guest setup runs without it/);
+  // a failed first setup keeps its mark, so a retry (the domain and disk there now) runs it without the proxy again
+  gone();
+  w(f('gs-fail'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.ok(fs.existsSync(FIRST), 'the mark stays after a failed first setup');
+  fs.rmSync(f('gs-fail'));
+  a = installed();
+  assert.match(read(join(guestTar(), 'setup.env')), /^SIGNIN_PROXY=off$/m);
+  assert.ok(!fs.existsSync(FIRST) && !fs.existsSync(GP));
+});
+
+test('fix 2 R1: a new VM while the proxy runs with a sign-in: the stamp goes before the wall, the first setup runs with the proxy, then the stamp closes the web way', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const GP = r(`${ST}/claude-vm-guest-proxy`), STAMP = r(`${ST}/claude-vm-web-closed`);
+  const web = () => /@allow4 tcp dport \{ 80, 443 \} accept/.test(read(f('nft-table')));
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  installed();
+  installed();
+  assert.ok(fs.existsSync(STAMP) && !web(), 'closed before the rebuild');
+  gone();
+  fs.writeFileSync(f('log'), '');
+  fs.rmSync(f('nft-loads'), { force: true });
+  const a = installed();
+  // three loads: open (the stamp gone) before the VM is made, open again with the new VM's network, closed only after
+  // the setup with the proxy ran
+  const lines = log(), loads = read(f('nft-loads')).split('==== load\n').filter(Boolean);
+  const at = (re) => lines.findIndex((l) => re.test(l)), nfts = lines.flatMap((l, i) => (l === 'nft -f -' ? [i] : []));
+  assert.equal(loads.length, 3, lines.join('\n'));
+  const webl = (t) => /@allow4 tcp dport \{ 80, 443 \} accept/.test(t);
+  assert.deepEqual(loads.map(webl), [true, true, false]);
+  assert.ok(nfts[1] < at(/cloud-init status --wait$/) && at(/guest-setup\.sh --stamp /) < nfts[2], lines.join('\n'));
+  const g = guestTar();
+  assert.match(read(join(g, 'setup.env')), /^SIGNIN_PROXY=192\.168\.123\.1:3129$/m);
+  assert.ok(fs.existsSync(join(g, 'signin-ca.pem')));
+  assert.equal(read(GP), '192.168.123.1:3129\n');
+  assert.ok(fs.existsSync(STAMP) && !web());
+  assert.match(a.out, /the VM's direct web way is closed/);
+  assert.doesNotMatch(a.out, /first guest setup runs without it/);
+});
+
+test('fix 2 R9: on an existing VM, an install with no sign-in held (state.json empty or gone) removes the stamp before the wall', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  const STAMP = r(`${ST}/claude-vm-web-closed`), SJ = r('var/lib/claude-signin/state/state.json');
+  const web = () => /@allow4 tcp dport \{ 80, 443 \} accept/.test(read(f('nft-table')));
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  installed();
+  fs.appendFileSync(f('active'), 'claude-signin-proxy.service\n');
+  for (const none of ['', null]) {
+    w(SJ, '{"real": {}}');
+    installed();
+    assert.ok(fs.existsSync(STAMP) && !web(), 'signed in: closed');
+    if (none === null) fs.rmSync(SJ); else w(SJ, none);
+    fs.writeFileSync(f('log'), '');
+    installed();
+    assert.ok(!fs.existsSync(STAMP), `no sign-in (${none === null ? 'gone' : 'empty'}): the stamp gone`);
+    assert.ok(web(), 'the web way open again');
+    assert.equal(log().filter((l) => l === 'nft -f -').length, 1);
+  }
+});
+
+// G52 hole 9 fix 2 R5: with SIGNIN_PROXY=on every nameserver in /etc/resolv.conf must be on loopback (the proxy's user
+// may reach port 53 on 127.0.0.0/8 only); otherwise the install stops before changing anything. Off: not checked.
+test('fix 2 R5: SIGNIN_PROXY=on with a nameserver outside 127.0.0.0/8, none, or no resolv.conf stops the install before any change', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf'), RC = r('etc/resolv.conf');
+  w(RC, 'nameserver 192.168.1.1\n');
+  installed();
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  for (const [body, why] of [['nameserver 192.168.1.1\n', /names nameserver 192\.168\.1\.1, outside 127\.0\.0\.0\/8/],
+    ['nameserver 127.0.0.53\nnameserver 1.1.1.1\n', /names nameserver 1\.1\.1\.1, outside 127\.0\.0\.0\/8/],
+    ['nameserver ::1\n', /names nameserver ::1, outside 127\.0\.0\.0\/8/],
+    ['nameserver 127.0.0.53.evil\n', /names nameserver 127\.0\.0\.53\.evil, outside/],
+    ['# nameserver 127.0.0.53\noptions edns0\n', /names no nameserver/], [null, /cannot be read/]]) {
+    if (body === null) fs.rmSync(RC); else w(RC, body);
+    fs.writeFileSync(f('log'), '');
+    const s0 = snap();
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.match(tail(a.out), why);
+    assert.match(tail(a.out), /SIGNIN_PROXY=on but \/etc\/resolv\.conf .*the proxy's lookups may go only to a loopback resolver.*point it at the box's local resolver \(systemd-resolved's 127\.0\.0\.53\) and run this again/);
+    assert.deepEqual(changes(), []);
+    assert.deepEqual(snap(), s0);
+  }
+  w(RC, 'nameserver 127.0.0.53\nnameserver 127.0.1.1\nsearch lan\n');
+  installed();
 });
 
 test('W107 review R1: a kit CA ending within 30 days is made again as claude-signin, its leaves removed, the VM given the new one and a running proxy restarted; a valid one is kept', () => {
@@ -1920,6 +2103,9 @@ case "$c" in
     for v in "$FAKE"/api-var-*; do [ ! -e "$v" ] || echo "var \${v##*/api-var-}"; done ;;
   # G52 fix 1 item 11: an allowed name looked up from the VM ($FAKE/no-getent: no answer)
   "getent ahostsv4 api.anthropic.com") [ ! -f "$FAKE/no-getent" ] || exit 2; printf '160.79.104.10   STREAM api.anthropic.com\n160.79.104.10   DGRAM\n' ;;
+  # fix 2 R6: the VM's clock synced ($FAKE/ntp-sync: another answer; $FAKE/ntp-after <n>: no until the n-th ask)
+  "timedatectl show -p NTPSynchronized --value") if [ -f "$FAKE/ntp-after" ]; then n=$(($(cat "$FAKE/ntp-n" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/ntp-n"
+      [ "$n" -ge "$(cat "$FAKE/ntp-after")" ] && echo yes || echo no; else cat "$FAKE/ntp-sync" 2>/dev/null || echo yes; fi ;;
   "cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot_id" 2>/dev/null || echo 11111111-2222-3333-4444-555555555555 ;;
   # W114 gap 5: the VM's journal size, its oldest line and its audit files, oldest first as sort -n gives them
   # ($FAKE/vmlogs: other figures)
@@ -1993,6 +2179,41 @@ echo "check reload" >>"$FAKE/log"
   fs.rmSync(f('log'));
 }
 const root = { env: { FAKE_USER: 'root' } };
+
+// G52 hole 9 fix 2 R6: with the proxy on, verify needs the VM's clock synced over NTP (its time only from ntp4),
+// asked right after the walls' first check and waited for up to a minute.
+test('fix 2 R6: verify with SIGNIN_PROXY=on checks the VM\'s clock synced, waiting up to a minute; off does not ask', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  verifyReady();
+  const asks = () => log().filter((l) => /^ssh .* timedatectl show -p NTPSynchronized --value$/.test(l)).length;
+  let a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'verify: PASS (64 of 64)');
+  assert.match(a.out, /^verify: walls, both: ok\nverify: time: the VM's clock synced over NTP \(ntp4\): ok$/m);
+  assert.equal(asks(), 1);
+  // never synced: a FAIL after 12 asks 5 s apart, naming the set to look at
+  w(f('ntp-sync'), 'no\n');
+  fs.writeFileSync(f('log'), '');
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: time: the VM's clock synced over NTP \(ntp4\): FAIL \(NTPSynchronized no after a minute: sudo nft list set inet claude_vm_wall ntp4 holds ntp\.ubuntu\.com's addresses\?\)$/m);
+  assert.equal(asks(), 12);
+  // synced on the third ask: ok
+  fs.rmSync(f('ntp-sync'));
+  w(f('ntp-after'), '3\n');
+  fs.writeFileSync(f('log'), '');
+  a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(asks(), 3);
+  fs.rmSync(f('ntp-after'));
+  // off: never asked
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  fs.writeFileSync(f('log'), '');
+  a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(asks(), 0);
+});
 
 test('claude-vm verify: staged first, the walls each way, the attack checks in the VM, then a stamp; enable within the hour', () => {
   verifyReady();
