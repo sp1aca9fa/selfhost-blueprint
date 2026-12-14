@@ -340,3 +340,23 @@ test('J4 the static files hold no inline code or style and no HTML sink (the CSP
   assert.doesNotMatch(fs.readFileSync(join(PAGE, 'style.css'), 'utf8'), /@import|url\(/);
   assert.deepEqual(fs.readdirSync(PAGE).sort(), ['app.js', 'enroll.html', 'enroll.js', 'index.html', 'style.css']);
 });
+test('J5 the box\'s codes have plain words; the full hash in groups of 10; every id the scripts look up is in their page', () => {
+  const PG = page();
+  const W = PG.WHY;
+  assert.equal(W['denied on the page'], 'You denied it');
+  for (const c of ['bad-slug', 'clock-back', 'enroll-port-taken', 'enroll-port-ours', 'enroll-port-ours-funnel', 'expired', 'not-ff', 'trust-path']) {
+    assert.ok(typeof W[c] === 'string' && W[c].length > 8 && !W[c].includes(c), c);
+  }
+  const h = 'a'.repeat(10) + 'b'.repeat(10) + 'c'.repeat(10) + 'd'.repeat(10);
+  assert.deepEqual(PG.hash(h), ['a'.repeat(10), 'b'.repeat(10), 'c'.repeat(10), 'd'.repeat(10)]);
+  assert.equal(PG.hash(h + 'e'.repeat(24)).join(''), h + 'e'.repeat(24)); // sha256 commits: 64, last group 4
+  assert.deepEqual(PG.hash(''), []);
+  for (const [html, js] of [['index.html', 'app.js'], ['enroll.html', 'enroll.js']]) {
+    const ids = new Set([...fs.readFileSync(join(PAGE, html), 'utf8').matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+    const src = fs.readFileSync(join(PAGE, js), 'utf8');
+    const used = [...src.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]);
+    if (js === 'enroll.js') used.push(...JSON.parse(src.match(/const KINDS = (\[[^\]]*\])/)[1]));
+    assert.ok(used.length > 3, js);
+    for (const id of used) assert.ok(ids.has(id), `${js} looks up #${id}, not in ${html}`);
+  }
+});

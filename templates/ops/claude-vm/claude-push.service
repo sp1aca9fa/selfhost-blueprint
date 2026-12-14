@@ -10,6 +10,8 @@ Group=claude-push
 ExecStart=/usr/bin/python3 -I /usr/local/lib/selfhost-box/claude-vm/claude-push.py tick
 TimeoutStartSec=30min
 Nice=5
+# a runaway (a VM feeding it without end) stops here, not at the box's memory
+MemoryMax=1G
 # It needs: its home, the page's view and inbox, outbound TCP (the VM, GitHub), git, ssh and openssl.
 ReadWritePaths=/var/lib/claude-push /var/lib/claude-push-view /var/lib/claude-push-inbox
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

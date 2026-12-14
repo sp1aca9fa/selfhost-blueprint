@@ -17,18 +17,22 @@
   <section class="panel">
     <div class="hd"><h2>The code on the box's terminal</h2><span class="sp"></span><span id="who" class="pill acc" hidden></span></div>
     <div class="bd">
-      <p class="muted small">Type the 8 digits <code>sudo claude-push enroll</code> shows. A wrong code closes this window.</p>
+      <p class="muted small">Type the 8 digits <code>sudo claude-push enroll</code> shows, then pick where the passkey goes.</p>
       <div class="code-row">
-        <input id="code" class="code-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8"
-          spellcheck="false" aria-label="The 8-digit code">
-        <button id="go" class="btn primary" type="button">Add a passkey</button>
+        <label for="code">8-digit code</label>
+        <input id="code" class="code-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" size="8"
+          spellcheck="false" aria-describedby="code-warn">
+        <button id="platform" class="btn primary" type="button">This phone</button>
+        <button id="security-key" class="btn" type="button">Security key</button>
       </div>
+      <p id="code-warn" class="warn-line">A wrong code closes this window.</p>
       <p id="note" class="note" aria-live="polite"></p>
     </div>
   </section>
   <ol class="steps muted small">
     <li>Your device asks twice: once to make the passkey, once to prove it holds it.</li>
-    <li>Then confirm on the box's terminal: it shows the key and asks y/N.</li>
+    <li>Keep this page open and go back to the box's terminal (where you ran <code>sudo claude-push enroll</code>):
+      it shows the key and asks y/N.</li>
   </ol>
   <details class="x how">
     <summary>Which passkey, and why twice</summary>

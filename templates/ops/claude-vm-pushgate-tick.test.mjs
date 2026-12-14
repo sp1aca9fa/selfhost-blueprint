@@ -337,12 +337,14 @@ test('P11 the VM down: no record, no heartbeat lost; the runner refuses names, a
   fs.rmSync(join(FAKE, 'vm-down'));
   const run = (...a) => spawnSync('bash', [join(LIB, 'claude-push-run.sh'), ...a], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT } });
   for (const a of [['prepare', '../app', `${k.now()}-${k.hex(8)}`, 'vm/x'], ['prepare', 'app', 'x', 'vm/x'], ['prepare', 'app', `${k.now()}-${k.hex(8)}`, 'vm/../x'],
-    ['push', 'app', `${k.now()}-${k.hex(8)}`, 'vm/x', 'abc', 'none']]) {
+    ['push', 'app', `${k.now()}-${k.hex(8)}`, 'vm/x', 'abc', 'none', 'acme/app'],
+    ['push', 'app', `${k.now()}-${k.hex(8)}`, 'vm/x', '1'.repeat(40), 'none', 'acme/../app'], ['push', 'app', `${k.now()}-${k.hex(8)}`, 'vm/x', '1'.repeat(40), 'none', 'app']]) {
     const p = run(...a);
     assert.equal(p.status, 1, a.join(' '));
     assert.equal(p.stdout, 'refused bad-name\n', a.join(' '));
   }
   assert.equal(run('bundle').status, 2);
+  assert.equal(run('push', 'app', `${k.now()}-${k.hex(8)}`, 'vm/x', '1'.repeat(40), 'none').status, 2); // the slug is required
   w(join(FAKE, 'user'), 'owner');
   assert.equal(run('requests').stdout, 'refused bad-setup\n');
   w(join(FAKE, 'user'), 'claude-push');
@@ -372,4 +374,126 @@ test('P12 approve: the swap window (last-bad) and the rendered targets, checked 
   assert.equal(one({}, (root) => k.put(root, 'etc/selfhost-box/claude-push/targets', 'vm/* main\n')), 'refused bad-config');
   assert.equal(one({}, (root) => k.put(root, 'etc/selfhost-box/claude-push/targets', 'vm/other/*\nmain\n')), 'refused bad-target');
   assert.equal(one({}, (root) => k.put(root, 'etc/selfhost-box/claude-push/targets', 'main\nvm/fix-1\n')), 'ok');
+});
+
+// A VM gone wrong: an ssh that answers `requests app` with 1,000 lines (vm-git-serve itself lists at most 20).
+function flood() {
+  const d = join(T, 'flood');
+  exe(join(d, 'ssh'), `for a; do last="$a"; done
+if [ "$last" = "requests app" ]; then t=$(date +%s); for ((i = 1; i <= 1000; i++)); do printf '%s-%016x vm/r%d vm/fix-1\n' "$t" "$i" "$i"; done; exit 0; fi
+exec "${join(BIN, 'ssh')}" "$@"`);
+  return `${d}:`;
+}
+
+test('P13 triage fix 8: the runner passes at most 20 requests a repo from the VM and says it skipped the rest', () => {
+  const p = spawnSync('bash', [join(LIB, 'claude-push-run.sh'), 'requests'], { encoding: 'utf8', env: { ...ENV(flood()), BOX_ROOT: ROOT } });
+  assert.equal(p.status, 0, p.stderr);
+  const lines = p.stdout.split('\n').filter(Boolean);
+  assert.equal(lines.length, 20, p.stdout.slice(0, 300));
+  assert.ok(lines.every((l) => /^req app \d{10}-[0-9a-f]{16} vm\/r\d+ vm\/fix-1$/.test(l)));
+  assert.match(p.stderr, /claude-push-run: over 20 requests from the VM for app: rest skipped/);
+});
+
+test('P14 triage fix 4 (c): a poll prepares at most 20 new requests a repo, whatever the runner passes', () => {
+  // the runner's own limit lifted in the box's copy, so the poll's is what holds
+  const run = join(LIB, 'claude-push-run.sh');
+  const src = read(run);
+  assert.ok(src.includes('[ "$n" -lt 20 ]'));
+  w(run, src.replace('[ "$n" -lt 20 ]', '[ "$n" -lt 2000 ]'));
+  k.put(ROOT, 'etc/selfhost-box/claude-push/cap', '99\n');
+  const err = tick({ poll: true, pre: flood() });
+  assert.equal(recs().length, 20, err.slice(-500));
+  assert.equal(recs().filter((r) => r.reason === 'cap').length, 0);
+});
+
+test('P15 triage fix 4 (b): past 10 refusals before any git work in a repo\'s hour, more write no record (said once), tried again next poll', () => {
+  const ks = Array.from({ length: 13 }, (_, i) => file('main', 'vm/fix-1', k.now() - i));
+  const err = tick({ poll: true });
+  assert.equal(recs().length, 10);
+  assert.ok(recs().every((r) => r.state === 'refused' && r.reason === 'bad-target'));
+  assert.equal(err.match(/over 10 requests refused before any git work this hour/g)?.length, 1, err);
+  const err2 = tick({ poll: true });
+  assert.equal(recs().length, 10);
+  assert.match(err2, /over 10 requests refused before any git work/);
+  // the git-work requests still go through; refusals out of the hour count no more
+  const ok = file();
+  tick({ poll: true });
+  assert.equal(recOf(ok)[0].state, 'open');
+  for (const r of recs().filter((x) => x.reason === 'bad-target')) k.writeRecord(ROOT, { ...r, created: r.created - 3700, expires: r.expires - 3700 });
+  tick({ poll: true });
+  assert.equal(ks.filter((vk) => recOf(vk).length).length, 13);
+});
+
+test('P16 triage fix 4 (d): closed records over 8 days old move to store/old (kept); open, pushing, unknown and newer stay; the cap counts the same', () => {
+  const t = k.now();
+  const old = (state, reason, days) => { const c = t - Math.round(days * 86400); const r = k.record({ repo: 'app', created: c, expires: c + 600, state, reason }); k.writeRecord(ROOT, r); return r; };
+  const gone = [old('pushed', 'pushed', 9), old('refused', 'bad-target', 9), old('expired', 'expired', 8.1), old('failed', 'moved-tip', 30), old('denied', 'denied on the page', 9)];
+  const kept = [old('open', null, 9), old('unknown', 'found pushing: a run stopped mid-push', 9), old('pushed', 'pushed', 7.9)];
+  const recent = Array.from({ length: 5 }, () => old('pushed', 'pushed', 0.001));
+  const before = gone.map((r) => read(k.recPath(ROOT, r.id)));
+  const a = file(), b = file();
+  tick({ poll: true });
+  const left = new Set(recs().map((r) => r.id));
+  for (const r of gone) assert.ok(!left.has(r.id), `${r.state} archived`);
+  assert.deepEqual(gone.map((r) => read(join(STORE(), 'old', `${r.id}.json`))), before);
+  assert.equal(fs.statSync(join(STORE(), 'old')).mode & 0o777, 0o700);
+  for (const r of [...kept, ...recent]) assert.ok(left.has(r.id), `${r.state} kept`);
+  const fresh = [recOf(a)[0], recOf(b)[0]];
+  assert.deepEqual(fresh.map((r) => r.state).sort(), ['open', 'refused']); // 5 recent + 1 = 6, the 7th is cap
+  assert.equal(fresh.find((r) => r.state === 'refused').reason, 'cap');
+  assert.equal(recs().find((r) => r.id === kept[0].id).state, 'expired'); // the open one expired this run
+  const clash = old('pushed', 'pushed', 9); // another file of its name in old: never written over, it stays
+  w(join(STORE(), 'old', `${clash.id}.json`), '{"other": 1}');
+  const twice = old('pushed', 'pushed', 9); // the same bytes there already (a run stopped after the link): moves on
+  w(join(STORE(), 'old', `${twice.id}.json`), read(k.recPath(ROOT, twice.id)));
+  const err = tick({ poll: true }); // the next run archives the expired one, closed now; the rest stay
+  assert.ok(fs.existsSync(k.recPath(ROOT, clash.id)));
+  assert.equal(read(join(STORE(), 'old', `${clash.id}.json`)), '{"other": 1}');
+  assert.match(err, new RegExp(`${clash.id} not archived`));
+  assert.ok(!fs.existsSync(k.recPath(ROOT, twice.id)));
+  assert.deepEqual(fs.readdirSync(join(STORE(), 'old')).sort(), [...gone, kept[0], clash, twice].map((r) => `${r.id}.json`).sort());
+  for (const r of [kept[1], kept[2], ...recent]) assert.ok(fs.existsSync(k.recPath(ROOT, r.id)));
+});
+
+test('P17 triage fix 6: Prepare again after the snapshot moved since the request is refused moved-tip, no new card', () => {
+  const vk = file();
+  tick({ poll: true });
+  const [r] = recOf(vk);
+  const old = { ...r, created: r.created - 700, expires: r.created - 100 };
+  old.challenge = k.b64u(k.challengeOf(old));
+  k.writeRecord(ROOT, old);
+  tick();
+  assert.equal(recOf(vk)[0].state, 'expired');
+  g(APP, 'checkout', '-q', 'vm/fix-1');
+  const other = commit(APP, 'later', { 'src/b.txt': 'b\n' });
+  g(APP, 'checkout', '-q', 'main');
+  g(APP, 'update-ref', `refs/heads/box-push/${vk}`, other);
+  inbox('prepare', r.id);
+  tick();
+  const [, n] = recOf(vk);
+  assert.deepEqual([n.state, n.reason, n.from], ['refused', 'moved-tip', r.id]);
+  assert.equal(recs().filter((x) => x.state === 'open').length, 0);
+  assert.equal(RES(vk), 'refused moved-tip');
+});
+
+test('P18 triage fix 7: records dated after now (the clock went back) count toward the cap', () => {
+  const t = k.now();
+  for (let i = 0; i < 6; i++) k.writeRecord(ROOT, k.record({ repo: 'app', created: t + 1800, expires: t + 2400, state: 'pushed', reason: 'pushed' }));
+  const vk = file();
+  tick({ poll: true });
+  assert.deepEqual([recOf(vk)[0].state, recOf(vk)[0].reason], ['refused', 'cap']);
+});
+
+test('P19 triage fix 9: the repo\'s GitHub address changed between request and approval: failed bad-slug, nothing pushed', () => {
+  const vk = file();
+  tick({ poll: true });
+  const [r] = recOf(vk);
+  assert.equal(r.slug, 'acme/app');
+  w(join(LIB, 'guest/repos.conf'), 'other/app public\n');
+  g(T, 'init', '-q', '--bare', join(ROOT, 'github/other/app.git'));
+  approve(r);
+  assert.deepEqual([recOf(vk)[0].state, recOf(vk)[0].reason], ['failed', 'bad-slug']);
+  assert.equal(RES(vk), 'failed bad-slug');
+  assert.equal(ghRef('refs/heads/vm/fix-1'), '');
+  assert.equal(spawnSync('git', ['-C', join(ROOT, 'github/other/app.git'), 'for-each-ref'], { encoding: 'utf8', env: GENV }).stdout, '');
 });

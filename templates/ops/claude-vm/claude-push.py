@@ -496,6 +496,8 @@ def approve(box, msg, now=None):
         return code or 'not-open', r
     if not code and not open_ok(r):
         return 'bad-record', r
+    if not code and now + 60 < r['created']:
+        code = 'clock-back'         # triage fix 7: the clock went back past the request (its expiry no longer holds)
     if not code:
         code = was_bad(box, r)
     if not code and now >= r['expires']:
@@ -556,6 +558,15 @@ LASTBAD = re.compile(r'bad ([0-9]{1,12})\n?')
 # Refusals before any git work: not counted by the cap (plan 1.5 counts what got past the name checks; a target
 # or config refusal and the cap's own refusal fetch nothing either, and counting them would let them feed it).
 PRE_GATE = ('bad-name', 'bad-target', 'bad-config', 'cap')
+# Triage fix 4 (a VM filing without end must neither fill the disk nor stall the gate): a poll prepares at most
+# POLL_NEW new requests a repo (the runner passes at most as many lines a repo); after PRE_QUIET refusals before
+# any git work in a repo's rolling hour, more such refusals write no record (the request is tried again at the
+# next poll); a closed record older than ARCHIVE_AGE (past the VM keys' window, so its request is never read
+# again) moves to <store>/old/, kept, never read by a tick.
+POLL_NEW, PRE_QUIET = 20, 10
+ARCHIVE_AGE = VMKEY_PAST + VMKEY_AHEAD
+CLOSED = ('refused', 'denied', 'expired', 'pushed', 'failed')
+_quiet = set()                                  # the repos whose quiet refusals this run already said
 
 
 def log(m): print(f'claude-push: {m}', file=sys.stderr)
@@ -605,6 +616,38 @@ def all_records(box):
 
 
 def made(r): return r['created'] if isint(r['created']) else 0
+
+
+def archive(box, recs, now):
+    """Triage fix 4 (d): each closed record made more than ARCHIVE_AGE ago moves to <store>/old/ (linked there,
+    then unlinked here: never over a file already there; one already there with the same bytes, a run stopped
+    between the two, lets the unlink go on); open, pushing and unknown records never move. Returns the records
+    left."""
+    old = [r for r in recs if r['state'] in CLOSED and isint(r['created']) and now - r['created'] > ARCHIVE_AGE]
+    if not old:
+        return recs
+    d = box.store + '/old'
+    os.makedirs(d, 0o700, exist_ok=True)
+    gone = set()
+    for r in old:
+        try:
+            try:
+                os.link(box.rec(r['id']), f"{d}/{r['id']}.json")
+            except FileExistsError:
+                with open(box.rec(r['id']), 'rb') as a, open(f"{d}/{r['id']}.json", 'rb') as b:
+                    if a.read() != b.read():
+                        raise
+            os.unlink(box.rec(r['id']))
+            gone.add(r['id'])
+        except OSError as e:
+            log(f"{r['id']} not archived: {e}")
+    for x in (d, box.store):
+        fd = os.open(x, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return [r for r in recs if r['id'] not in gone]
 
 
 def newest(recs, repo, vmkey):
@@ -683,9 +726,11 @@ def prepared(res):
     return dict(f, paths=paths, commits=commits)
 
 
-def prepare(box, recs, q, frm=None):
+def prepare(box, recs, q, frm=None, want_tip=None):
     """A VM request q = (repo, vmkey, branch, target) through every gate (plan 1.7, criterion 3): a new record,
-    open (the challenge made from the box's own facts) or refused with the first failing check's code."""
+    open (the challenge made from the box's own facts) or refused with the first failing check's code. want_tip
+    (prepare again): the expired record's tip; a snapshot that holds another now is refused moved-tip (triage
+    fix 6). None, writing nothing, for a refusal before any git work past PRE_QUIET in the repo's hour (fix 4)."""
     repo, vmkey, branch, target = q
     now = int(time.time())
     base = dict.fromkeys(REC_KEYS)
@@ -694,6 +739,13 @@ def prepare(box, recs, q, frm=None):
                  'target': target if ref_ok(target) else None, 'created': now, 'state': 'refused'})
 
     def done(r):
+        if r['reason'] in PRE_GATE and sum(1 for x in recs if x['repo'] == r['repo'] and x['state'] == 'refused'
+                                           and x['reason'] in PRE_GATE and now - made(x) < CAP_WINDOW) >= PRE_QUIET:
+            if r['repo'] not in _quiet:
+                _quiet.add(r['repo'])
+                log(f"{printable(str(r['repo']), 100)}: over {PRE_QUIET} requests refused before any git work this hour: "
+                    'more are refused without a record (tried again at the next poll)')
+            return None
         put_record(box, r, now)
         recs.append(r)
         return r
@@ -704,13 +756,16 @@ def prepare(box, recs, q, frm=None):
         return done(dict(base, reason='bad-config'))
     if not target_allowed(target, tg):
         return done(dict(base, reason='bad-target'))
-    # Silent failure 16: preparations in the rolling hour, counted from the records alone (R10).
-    n = sum(1 for r in recs if 0 <= now - made(r) < CAP_WINDOW and not (r['state'] == 'refused' and r['reason'] in PRE_GATE))
+    # Silent failure 16: preparations in the rolling hour, counted from the records alone (R10). One dated after
+    # now (the clock went back) counts too (triage fix 7).
+    n = sum(1 for r in recs if now - made(r) < CAP_WINDOW and not (r['state'] == 'refused' and r['reason'] in PRE_GATE))
     if n >= cap:
         return done(dict(base, reason='cap'))
     f = prepared(runner(box, ['prepare', repo, vmkey, target], T_PREP))
     if isinstance(f, str):
         return done(dict(base, reason=f))
+    if want_tip is not None and f['tip'] != want_tip:
+        return done(dict(base, reason='moved-tip'))
     t = int(time.time())
     r = dict(base, slug=f['slug'], tip=f['tip'], base=f['base'], main=f['main'], created=t, expires=t + EXPIRY,
              nonce=secrets.token_hex(16), state='open', commits=f['commits'],
@@ -724,7 +779,7 @@ def prepare(box, recs, q, frm=None):
 def push(box, r):
     """Plan 1.7 step 4, r just moved to pushing: pushed only on the runner's `pushed <tip>`; failed on its
     `refused <code>` (nothing pushed); unknown on anything else (never retried by itself)."""
-    res = runner(box, ['push', r['repo'], r['vmkey'], r['target'], r['tip'], r['base']], T_PUSH)
+    res = runner(box, ['push', r['repo'], r['vmkey'], r['target'], r['tip'], r['base'], r['slug']], T_PUSH)
     first = printable(res[1].decode('ascii', 'replace').split('\n')[0]) if res else ''
     now = int(time.time())
     if res and res[0] == 0 and first == f"pushed {r['tip']}":
@@ -811,14 +866,15 @@ def stamp(path):
 
 
 def poll(box, recs, sent, now):
-    """The VM's requests (at most once a POLL_EVERY, R9): each new one prepared. The sent map is cut to what the
-    VM lists, so results go only to requests that are still there."""
+    """The VM's requests (at most once a POLL_EVERY, R9): each new one prepared, at most POLL_NEW a repo (the rest
+    at the next poll). The sent map is cut to what the VM lists, so results go only to requests that are still
+    there."""
     write_bytes(box.lastpoll, f'{now}\n'.encode('ascii'))
     res = runner(box, ['requests'], T_REQ)
     if not res or res[0] != 0:
         log('the VM\'s requests could not be read')
         return sent
-    out = {}
+    out, have, new = {}, {(r['repo'], r['vmkey']) for r in recs}, {}
     for line in res[1].decode('ascii', 'replace').split('\n'):
         p = line.split(' ')
         if len(p) != 5 or p[0] != 'req' or not VMKEY(p[2]) or not now - VMKEY_PAST <= int(p[2].split('-')[0]) <= now + VMKEY_AHEAD:
@@ -827,7 +883,9 @@ def poll(box, recs, sent, now):
             continue
         key = f'{p[1]} {p[2]}'
         out[key] = sent.get(key, '')
-        if not any(r['repo'] == p[1] and r['vmkey'] == p[2] for r in recs):
+        if (p[1], p[2]) not in have and new.get(p[1], 0) < POLL_NEW:
+            new[p[1]] = new.get(p[1], 0) + 1
+            have.add((p[1], p[2]))
             prepare(box, recs, tuple(p[1:]))
     return out
 
@@ -885,7 +943,7 @@ def tick(box):
     if lock(box) is None:
         print('busy')
         return
-    recs = all_records(box)
+    recs = archive(box, all_records(box), now)
     by = lambda rid: next((i for i, r in enumerate(recs) if r['id'] == rid), None)
     for i, r in enumerate(recs):
         if r['state'] == 'pushing':
@@ -906,7 +964,7 @@ def tick(box):
             recs[i] = move(box, recs[i], 'denied', 'denied on the page', int(time.time()))
         elif kind == 'prepare' and i is not None and recs[i]['state'] == 'expired' and not any(r['from'] == rid for r in recs):
             o = recs[i]
-            prepare(box, recs, (o['repo'], o['vmkey'], o['branch'], o['target']), frm=rid)
+            prepare(box, recs, (o['repo'], o['vmkey'], o['branch'], o['target']), frm=rid, want_tip=o['tip'])
         else:
             log(f'{kind} {rid}: no such request in a state that takes it')
     now = int(time.time())
@@ -1206,7 +1264,8 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
     tailscale-unreadable, operator-set (OperatorUser set and not opok), low-ports-open (an unprivileged user may
     bind a local port), funnel-on, serve-taken (any other use of the port). enroll: free, ours (exactly
     https://<host>:<ehttps> to http://127.0.0.1:<elocal>), ours-funnel (that with Funnel on) or taken. rp: the
-    tailnet's MagicDNS suffix; host: this box's MagicDNS name (both None when unreadable). raw: a fifth, the page port
+    tailnet's MagicDNS suffix; host: this box's MagicDNS name (both None when unreadable). Any other string in the
+    Serve reading naming either local port makes the page serve-taken (triage fix 5). raw: a fifth, the page port
     alone as the enroll port is judged (an uninstall removes only exactly ours, whatever the operator)."""
     try:
         sv, pr, st = j['serve'], j['prefs'], j['status']
@@ -1231,12 +1290,29 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
                 and web[0][1] == {'Handlers': {'/': {'Proxy': f'http://127.0.0.1:{loc}'}}})
         return ('ours-funnel' if fun else 'ours') if ours else 'taken'
     pg, en = port(https, local), port(ehttps, elocal)
+
+    # Triage fix 5: any other way into the two local ports, wherever Tailscale puts it (another HTTPS port's
+    # handler, a TCP forward, a service): every string in the whole reading that names the port (`:<port>` at
+    # its end or before a `/`, any host) is counted; only our exact mappings may account for one each.
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                yield from walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                yield from walk(x)
+        elif isinstance(v, str):
+            yield v
+    hits = lambda n: sum(1 for t in walk(sv) if re.search(rf':{n}(/|$)', t))
+    extra = (hits(local) > (pg in ('ours', 'ours-funnel'))) or (hits(elocal) > (en in ('ours', 'ours-funnel')))
     if op and op != opok:
         code = 'operator-set'
     elif unpriv <= max(local, elocal):
         code = 'low-ports-open'
     else:
         code = {'free': 'unmapped', 'ours': 'ok', 'ours-funnel': 'funnel-on', 'taken': 'serve-taken'}[pg]
+        if extra and code in ('ok', 'unmapped'):
+            code = 'serve-taken'
     return (code, en, rp, host) + ((pg,) if raw else ())
 
 

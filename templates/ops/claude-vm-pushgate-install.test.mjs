@@ -44,7 +44,7 @@ case "$1" in
   is-active) grep -qx "$u" "$FAKE/active" 2>/dev/null ;;
   enable) echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
   disable) for f in enabled active; do { grep -vx "$u" "$FAKE/$f" || true; } >"$FAKE/$f.n" 2>/dev/null; mv "$FAKE/$f.n" "$FAKE/$f"; done ;;
-  show) echo inactive ;;
+  show) if [ -e "$FAKE/activating" ]; then echo activating; else echo inactive; fi ;;
 esac`,
   useradd: 'echo "useradd $*" >>"$FAKE/log"; echo "${@: -1}" >>"$FAKE/users"',
   getent: '[ "$1" = passwd ] && grep -qx "$2" "$FAKE/users" 2>/dev/null && echo "$2:x:990:990::/nonexistent:/usr/sbin/nologin"',
@@ -111,7 +111,7 @@ test('install --dry-run names every action and changes nothing; a run makes them
     /would run: chmod 2750 \S+claude-push-view$/m, /would run: chmod 3770 \S+claude-push-inbox$/m, /would run: chmod 700 \S+\/var\/lib\/claude-push$/m,
     /would run: install -D -m 644 \S+ \S+\/etc\/selfhost-box\/claude-push\/origins$/m, /would run: runuser -u claude-push -- \/usr\/bin\/ssh-keygen /m,
     /would run: install -D -m 644 \S+ \S+\/etc\/systemd\/system\/claude-push-web.socket$/m, /would run: systemctl enable --now claude-push.timer$/m,
-    /would run: tailscale serve --bg --https=9443 http:\/\/127.0.0.1:917$/m, /no not-apps line: .*path and socket units are not scanned/]) assert.match(d.out, re);
+    /would run: timeout 30 tailscale serve --bg --https=9443 http:\/\/127.0.0.1:917$/m, /no not-apps line: .*path and socket units are not scanned/]) assert.match(d.out, re);
   assert.equal(tree(), before);
   assert.ok(tsLog().every((l) => /^(serve status --json|debug prefs|status --json)$/.test(l)), tsLog().join('\n'));
   const a = drive('install');
@@ -187,8 +187,11 @@ test('the minute check: ok and fresh; bad states written with last-bad; a leftov
   w(r('var/lib/claude-push/state/last-tick'), 'x');
   let a = drive('watch');
   assert.match(st(), /^ok \d+\n$/);
-  assert.equal(rd(r('run/claude-push-check/last-bad')), '');
+  assert.match(rd(r('run/claude-push-check/last-bad')), /^bad \d+\n$/); // no state before (a reboot): the first ok marks it (triage fix 1)
   assert.doesNotMatch(a.out, /ALERT/);
+  w(r('run/claude-push-check/last-bad'), 'bad 1\n');
+  drive('watch'); // ok after ok: last-bad left as it is
+  assert.equal(rd(r('run/claude-push-check/last-bad')), 'bad 1\n');
   // an enroll window (its lock held) keeps its mapping and the state ok; none held: removed and said
   w(r('ts/serve.json'), JSON.stringify(both(mapping('9443', '917'), mapping('9444', '918'))));
   a = drive('watch', { HOLD: '1' });
@@ -218,6 +221,84 @@ test('the minute check: ok and fresh; bad states written with last-bad; a leftov
   a = drive('watch');
   assert.match(a.out, /ALERT pushgate-tick/);
   assert.match(a.out, /ALERT pushgate-inbox/);
+});
+
+test('triage fix 1: the first ok after a bad state (or none, or garbled) moves last-bad to now, so a request made in between is refused', () => {
+  assert.equal(drive('install').code, 0);
+  w(r('var/lib/claude-push/state/last-tick'), 'x');
+  const lb = () => rd(r('run/claude-push-check/last-bad'));
+  const t1 = k.now() - 30;
+  for (const prev of [`bad unmapped ${t1}\n`, null, 'garbled\n']) {
+    if (prev === null) fs.rmSync(r('run/claude-push-check/state'), { force: true });
+    else w(r('run/claude-push-check/state'), prev);
+    w(r('run/claude-push-check/last-bad'), `bad ${t1}\n`);
+    const a = drive('watch');
+    assert.match(rd(r('run/claude-push-check/state')), /^ok \d+\n$/, a.out);
+    const t2 = Number(lb().split(' ')[1]);
+    assert.ok(t2 >= t1 + 25, `${String(prev)}: last-bad ${lb()}`);
+  }
+  // the whole chain: last-bad T1 (bad), a request at T1 + 5, the ok check at T2: approval refused serve-was-bad
+  w(r('run/claude-push-check/state'), `bad unmapped ${t1}\n`);
+  w(r('run/claude-push-check/last-bad'), `bad ${t1}\n`);
+  drive('watch');
+  const key = k.newKey();
+  const root = k.makeRoot(fs.mkdtempSync(join(T, 'v-')), [key]);
+  const rec = k.record({ created: t1 + 5, expires: t1 + 605 });
+  k.writeRecord(root, rec);
+  k.put(root, 'run/claude-push-check/last-bad', lb());
+  assert.equal(k.verify(root, k.assertion(key, rec)).out, 'refused serve-was-bad');
+});
+
+test('triage fix 2: the minute check maps a missing page mapping again (bad that minute, ok the next); never a port in another use', () => {
+  assert.equal(drive('install').code, 0);
+  w(r('var/lib/claude-push/state/last-tick'), 'x');
+  const st = () => rd(r('run/claude-push-check/state'));
+  const maps = () => tsLog().filter((l) => l.startsWith('serve --bg')).length;
+  w(r('ts/serve.json'), '{}'); // a `serve reset` elsewhere
+  let n = maps();
+  let a = drive('watch', { HOLD: '1' }); // an enroll holds the lock: left alone
+  assert.equal(maps(), n, a.out);
+  a = drive('watch');
+  assert.deepEqual(tsLog().filter((l) => l.startsWith('serve --bg')).slice(n), ['serve --bg --https=9443 http://127.0.0.1:917']);
+  assert.match(st(), /^bad unmapped \d+\n$/);
+  assert.match(a.out, /ALERT pushgate-remapped/);
+  assert.deepEqual(serve(), mapping('9443', '917'));
+  a = drive('watch');
+  assert.match(st(), /^ok \d+\n$/, a.out);
+  for (const [sv, code] of [[mapping('9443', '3000'), 'serve-taken'], [{ ...mapping('9443', '917'), AllowFunnel: { [`${HOST}:9443`]: true } }, 'funnel-on']]) {
+    w(r('ts/serve.json'), JSON.stringify(sv));
+    n = maps();
+    a = drive('watch');
+    assert.equal(maps(), n, a.out);
+    assert.match(st(), new RegExp(`^bad ${code} `));
+    assert.doesNotMatch(a.out, /remapped/);
+  }
+  w(r('ts/serve.json'), '{}');
+  w(r('ts/operator'), 'alice');
+  n = maps();
+  drive('watch');
+  assert.equal(maps(), n);
+  assert.match(st(), /^bad operator-set /);
+});
+
+test('triage fix 3: removal while a push is under way stops after the wait, keeping the units and the command', () => {
+  assert.equal(drive('install').code, 0);
+  w(join(FAKE, 'activating'), '');
+  w(join(T, 'sleepbin/sleep'), '#!/bin/bash\necho "sleep $*" >>"$FAKE/sleeps"\n');
+  fs.chmodSync(join(T, 'sleepbin/sleep'), 0o755);
+  const units = fs.readdirSync(r('etc/systemd/system')).sort();
+  const before = rd(join(FAKE, 'log')).length;
+  const a = drive('remove', { PUSHGATE: 'off', PATH: `${join(T, 'sleepbin')}:${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin` });
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /FAIL: a push is under way \(claude-push.service\); run the install again in a few minutes/);
+  assert.equal(rd(join(FAKE, 'sleeps')).split('\n').filter(Boolean).length, 60);
+  assert.deepEqual(fs.readdirSync(r('etc/systemd/system')).sort(), units);
+  assert.ok(fs.lstatSync(r('usr/local/sbin/claude-push')).isSymbolicLink());
+  assert.match(rd(join(FAKE, 'log')).slice(before), /systemctl disable --now claude-push.timer/);
+  assert.doesNotMatch(rd(join(FAKE, 'log')).slice(before), /daemon-reload/);
+  fs.rmSync(join(FAKE, 'activating'));
+  assert.equal(drive('remove', { PUSHGATE: 'off' }).code, 0); // run again later: done
+  assert.deepEqual(fs.readdirSync(r('etc/systemd/system')), []);
 });
 
 test('enroll_serve live: the exact map and unmap commands; refusals change nothing; another\'s mapping is never removed', () => {

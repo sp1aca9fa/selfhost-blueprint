@@ -434,7 +434,23 @@ test('E20 the whole enroll through enroll.js (create, then get with the new key 
   const s = await open([k.newKey('a')]);
   const key = k.newKey();
   const o = J(await post(s.port, '/options', { code: s.code }));
-  const co = P.createOptions(o);
+  // the owner's pick (triage-1 fix 28) only adds where the browser looks; every field the box sent is kept as sent
+  const box = o.publicKey;
+  const kept = (co) => { for (const f of ['rp', 'pubKeyCredParams', 'attestation', 'timeout']) assert.deepEqual(co.publicKey[f], box[f], f); };
+  const none = P.createOptions(o);
+  kept(none);
+  assert.deepEqual(none.publicKey.authenticatorSelection, box.authenticatorSelection);
+  assert.equal(none.publicKey.hints, undefined);
+  const phone = P.createOptions(o, 'platform');
+  kept(phone);
+  assert.deepEqual(phone.publicKey.authenticatorSelection, { ...box.authenticatorSelection, authenticatorAttachment: 'platform' });
+  assert.equal(phone.publicKey.hints, undefined);
+  const co = P.createOptions(o, 'security-key');
+  kept(co);
+  assert.deepEqual(co.publicKey.authenticatorSelection, { userVerification: 'required', residentKey: 'discouraged', authenticatorAttachment: 'cross-platform' });
+  assert.deepEqual(co.publicKey.hints, ['security-key']);
+  assert.deepEqual(box.authenticatorSelection, { userVerification: 'required', residentKey: 'discouraged' }); // the box's options untouched
+  assert.equal(P.createOptions(o, 'other').publicKey.authenticatorSelection, box.authenticatorSelection);
   assert.ok(co.publicKey.challenge instanceof Uint8Array && co.publicKey.user.id instanceof Uint8Array);
   assert.equal(co.publicKey.excludeCredentials[0].id.length, 16);
   // the browser's credential: its bytes from the kit's authenticator, over the challenge the page decoded

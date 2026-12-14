@@ -26,6 +26,10 @@ pg_judge() {
     echo "tailscale-unreadable taken - - taken"
 }
 
+# pg_map [change]: the page's Serve mapping, made by install (through change: shown in a dry run) and by the
+# minute check when the mapping is gone (plan 1.9.6; triage fix 2). The one place that command is written.
+pg_map() { "$@" timeout 30 tailscale serve --bg "--https=$PUSHGATE_HTTPS_PORT" "http://127.0.0.1:$PUSHGATE_LOCAL_PORT"; }
+
 # Install, PUSHGATE=on, before anything changes (plan 5.3's messages). Sets PGPAGE PGENR PGRP PGHOST.
 pg_refuse() {
   [ "$PUSHGATE" = on ] || return 0
@@ -98,7 +102,7 @@ pg_install() {
     done
   fi
   if [ "$PGPAGE" = unmapped ]; then
-    change tailscale serve --bg "--https=$PUSHGATE_HTTPS_PORT" "http://127.0.0.1:$PUSHGATE_LOCAL_PORT"
+    pg_map change
     [ "$DRY" = 1 ] || [ "$(pg_judge | cut -d' ' -f1)" = ok ] || fail "Tailscale Serve port $PUSHGATE_HTTPS_PORT is not exactly the page's mapping after making it: tailscale serve status"
   fi
 }
@@ -127,9 +131,13 @@ pg_remove() {
   for u in claude-push.timer claude-push.path claude-push-web.socket claude-push-web.service; do
     [ ! -e "$SD/$u" ] || { [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] && ! systemctl is-active --quiet "$u"; } || change systemctl disable --now "$u"
   done
-  # a push under way ends first (2 min at most): a stop in the middle leaves its record 'unknown'
+  # a push under way ends first: a stop in the middle leaves its record 'unknown'. A run may take up to 30 min
+  # (its unit's limit; a push alone 10), so after 2 min this stops, removing nothing more (the timer is already
+  # off, so no new run starts) and the install is run again later (triage fix 3).
   if [ "$DRY" = 0 ]; then
     for ((i = 0; i < 60; i++)); do [ "$(systemctl show -p ActiveState --value claude-push.service 2>/dev/null)" = activating ] || break; sleep 2; done
+    [ "$(systemctl show -p ActiveState --value claude-push.service 2>/dev/null)" != activating ] ||
+      fail "a push is under way (claude-push.service); run the install again in a few minutes"
   fi
   p=0
   for u in "${PGUNITS[@]}"; do [ ! -e "$SD/$u" ] || { change rm -f "$SD/$u"; p=1; }; done
@@ -140,9 +148,12 @@ pg_remove() {
 
 # claude-vm-check, each minute with PUSHGATE=on (plan 1.9.6, 3.7-3.9): the Serve state judged as install judges it,
 # the socket listening, the origin and RP as Tailscale names this box now; a leftover enroll mapping (no enroll
-# holding its lock) removed. Writes /run/claude-push-check/state (`ok <unix>` | `bad <code> <unix>`; the verifier
-# refuses unless ok and under 180 s old) and, when bad, last-bad (`bad <unix>`: requests made until then are
-# refused). The pusher's heartbeat (last-tick under 10 min) and a stuck inbox entry alert only.
+# holding its lock) removed; a missing page mapping made again (after a `serve reset` elsewhere), the state still
+# bad that minute. Writes /run/claude-push-check/state (`ok <unix>` | `bad <code> <unix>`; the verifier refuses
+# unless ok and under 180 s old) and last-bad (`bad <unix>`: requests made until then are refused) when bad, and
+# again at the first ok after anything but ok (a bad state, none after a reboot, garbled; triage fix 1): a request
+# made between the last bad sighting and that first ok was made while the page may not have been ours. The
+# pusher's heartbeat (last-tick under 10 min) and a stuck inbox entry alert only.
 pg_watch() {
   local p e rp host code="" now held=0 t
   [ -d "$PGC" ] || mkdir -m 755 "$PGC"
@@ -154,13 +165,18 @@ pg_watch() {
     fi
     read -r p e rp host _ <<<"$(pg_judge)"
   fi
+  if [ "$held" = 0 ] && [ "$p" = unmapped ] && pg_map >/dev/null 2>&1; then
+    alert_once pushgate-remapped "the approval page's Tailscale Serve mapping (port $PUSHGATE_HTTPS_PORT) was gone and was made again; approvals resume after the next minute's check"
+  fi
   if [ "$p" != ok ]; then code="$p"
   elif [ "$e" != free ] && { [ "$held" = 0 ] || [ "$e" != ours ]; }; then code=enroll-port-$e
   elif ! systemctl is-active --quiet claude-push-web.socket; then code=socket-down
   elif [ "$(cat "$PGE/rp" 2>/dev/null)" != "$rp" ] || [ "$(cat "$PGE/origins" 2>/dev/null)" != "https://$host:$PUSHGATE_HTTPS_PORT" ]; then code=origins-stale
   fi
   now="$(date +%s)"
-  if [ -z "$code" ]; then put "$PGC/state" "ok $now"
+  if [ -z "$code" ]; then
+    [[ "$(head -c 64 "$PGC/state" 2>/dev/null)" == "ok "* ]] || put "$PGC/last-bad" "bad $now"
+    put "$PGC/state" "ok $now"
   else
     put "$PGC/last-bad" "bad $now"
     put "$PGC/state" "bad $code $now"

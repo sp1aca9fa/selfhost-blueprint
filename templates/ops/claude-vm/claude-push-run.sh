@@ -3,12 +3,14 @@
 # as claude-push (pusher_ctx refuses anyone else). Its own mirrors, keys and home under /var/lib/claude-push;
 # the VM over its own vmfetch key (vm-git-serve pusher); GitHub with the repo's write deploy key, its host key
 # pinned. Under BOX_ROOT (tests, selftest) a bare repo $R/github/<owner>/<repo>.git stands in for GitHub.
-#   requests                          every repo's open requests: 'req <repo> <vmkey> <branch> <target>' lines
+#   requests                          every repo's open requests: 'req <repo> <vmkey> <branch> <target>' lines,
+#                                     at most 20 a repo (the VM lists its newest 20; more is a VM gone wrong)
 #   results                           stdin '<repo> <vmkey> <line>' lines, each written to the VM: 'sent <repo>
 #                                     <vmkey>' for each the VM took
 #   prepare <repo> <vmkey> <target>   box-push's gates (push_gates) on the VM's snapshot box-push/<vmkey>:
 #                                     'ok' then the facts (below), or 'refused <code>'
-#   push <repo> <vmkey> <target> <tip> <base>   GitHub's target still <base> and the snapshot still <tip>, every
+#   push <repo> <vmkey> <target> <tip> <base> <slug>   GitHub's target still <base> and the snapshot still
+#                                     <tip>, the repo's GitHub address still <slug> (the one approved), every
 #                                     gate again, then <tip> pushed by hash, no force; 'pushed <tip>' only when
 #                                     GitHub then shows it; 'refused <code>' when nothing was pushed; 'unknown'
 # The verdict goes to stdout, every other line to stderr. Codes: [a-z][a-z0-9-]{0,39} (vm-git-serve's result).
@@ -32,12 +34,14 @@ okbranch() { [[ "$1" =~ $bname ]] && env -i "PATH=$PATH" GIT_CONFIG_NOSYSTEM=1 G
 OP="${1:-}"
 case "$OP:$#" in
   requests:1 | results:1) ;;
-  prepare:4 | push:6)
+  prepare:4 | push:7)
     PG_STEP=bad-name
     okname "$2" && [[ "$3" =~ $vkey ]] && okbranch "$4" || fail "bad repo, request or target name"
-    [ "$OP" = prepare ] || { [[ "$5" =~ ^[0-9a-f]{40}$ ]] && [[ "$6" =~ ^([0-9a-f]{40}|none)$ ]]; } || fail "bad tip or base"
+    # the slug: claude-push.py's slug_ok (box-push's own pattern, no '..')
+    [ "$OP" = prepare ] || { [[ "$5" =~ ^[0-9a-f]{40}$ ]] && [[ "$6" =~ ^([0-9a-f]{40}|none)$ ]] &&
+      [[ "$7" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$7" != *..* ]]; } || fail "bad tip, base or slug"
     PG_STEP=bad-setup ;;
-  *) echo "usage: claude-push-run requests | results | prepare <repo> <vmkey> <target> | push <repo> <vmkey> <target> <tip> <base>"; exit 2 ;;
+  *) echo "usage: claude-push-run requests | results | prepare <repo> <vmkey> <target> | push <repo> <vmkey> <target> <tip> <base> <slug>"; exit 2 ;;
 esac
 load_vm_conf || fail "$VMWHY"
 pusher_ctx
@@ -52,8 +56,11 @@ if [ "$OP" = requests ]; then
     out="$(vm_cmd "requests $REPO" </dev/null)" && rc=0 || rc=$?
     [ "$rc" != 255 ] || fail "cannot reach the VM"
     [ "$rc" = 0 ] || continue
+    n=0
     while read -r k b t; do
-      [[ "$k" =~ $vkey ]] && okbranch "$b" && okbranch "$t" && echo "req $REPO $k $b $t" >&3 || true
+      [[ "$k" =~ $vkey ]] && okbranch "$b" && okbranch "$t" || continue
+      [ "$n" -lt 20 ] || { echo "$NAME: over 20 requests from the VM for $REPO: rest skipped"; break; }
+      echo "req $REPO $k $b $t" >&3 && n=$((n + 1)) || true
     done <<<"$out"
   done
   exit 0
@@ -69,6 +76,8 @@ fi
 REPO="$2" BR="box-push/$3" TG="$4"
 PG_STEP=not-listed
 SLUG="$(slug_of "$REPO")" || fail "'$REPO' is not in $HREPOS"
+# the address approved (triage fix 9): repos.conf changed since the request sends nothing elsewhere
+if [ "$OP" = push ]; then PG_STEP=bad-slug; [ "$SLUG" = "$7" ] || fail "the repo's GitHub address changed since the request"; fi
 MD="$H/mirrors" M="$H/mirrors/$REPO.git" GHX=()
 if [ -n "$R" ]; then
   GHURL="$R/github/$SLUG.git" GHX=(-c protocol.file.allow=always) GHSSH=""

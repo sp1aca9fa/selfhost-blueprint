@@ -769,11 +769,16 @@ and the enroll port 918.
 **The minute check.** `claude-vm-check` reads Tailscale every minute and writes
 `/run/claude-push-check/state`: `ok`, or `bad <code>`. While it is not `ok` (or older than 3 minutes) every
 approval is refused. Bad codes: the page's port unmapped, pointed elsewhere or open to the internet
-(`unmapped`, `serve-taken`, `funnel-on`), an operator set, low ports open, port 9444 in use outside an
-enroll (`enroll-port-taken`), the page's socket down (`socket-down`), or the box's Tailscale name no longer
-matching the stored address (`origins-stale`: run the install again). A leftover enroll mapping is removed.
-It alerts on each, and when the pusher has not finished a run for 10 minutes or its inbox holds an entry it
-cannot remove. `sudo claude-vm-install` puts a missing page mapping back.
+(`unmapped`, `serve-taken`, `funnel-on`; `serve-taken` also when any other Serve entry, on any port, leads to
+the page's or the enroll's local port), an operator set, low ports open, port 9444 in use outside an enroll
+(`enroll-port-taken`: mapped elsewhere; `enroll-port-ours`: the enroll mapping left after an enroll and not
+removable; `enroll-port-ours-funnel`: that mapping open to the internet), the page's socket down
+(`socket-down`), or the box's Tailscale name no longer matching the stored address (`origins-stale`: run the
+install again). A leftover enroll mapping is removed. A missing page mapping (a `tailscale serve reset`
+elsewhere) is made again by the check itself: approvals resume a minute later. A request made before the
+first `ok` after a bad check (or after a reboot) is refused, as its page may not have been the box's. It
+alerts on each, and when the pusher has not finished a run for 10 minutes or its inbox holds an entry it
+cannot remove. `sudo claude-vm-install` also puts a missing page mapping back.
 
 **The Tailscale operator (plan 1.10).** Tailscale can name one user who may change Serve without sudo
 (Tora's setup names the owner's user, and its funnel check needs it). Such a user could point the page's
@@ -801,7 +806,9 @@ fast-forward, so `main` is never reached this way. Whether to set it is the owne
 **Undo.** A wrong push: delete or reset that `vm/` branch on GitHub from the PC. `PUSHGATE=off` and `sudo
 claude-vm-install` (or `--uninstall`) stop and remove the units, the command and the firewall rule, and
 remove the page's Serve mapping only while it still points at the page (another app's mapping on that port
-is left and named). They keep the users, `/var/lib/claude-push*` (requests, event log, keys) and
-`/etc/selfhost-box/claude-push` (passkeys, settings). The VM's next setup drops the pusher's key line and
+is left and named). A push still under way after 2 minutes stops the removal there, the timer already off:
+run the install again a few minutes later. They keep the users, `/var/lib/claude-push*` (requests, event log, keys) and
+`/etc/selfhost-box/claude-push` (passkeys, settings); request records over 8 days old are kept in
+`/var/lib/claude-push/store/requests/old`. The VM's next setup drops the pusher's key line and
 keeps its result files. To remove the rest by hand: the write keys on GitHub (each repo's settings, Deploy
 keys), then `sudo userdel claude-push` and `sudo userdel claude-push-web`, then those folders.

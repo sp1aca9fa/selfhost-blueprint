@@ -43,6 +43,7 @@ const PG = {
     return { id, credential: PG.enc(cred.rawId), clientDataJSON: PG.enc(r.clientDataJSON),
       authenticatorData: PG.enc(r.authenticatorData), signature: PG.enc(r.signature) };
   },
+  hash(h) { return String(h).match(/.{1,10}/g) || []; }, // the full commit hash in groups of 10, to wrap on purpose
   clock(s) { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; },
   size(b) { return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`; },
   ago(s) { return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; },
@@ -50,7 +51,7 @@ const PG = {
 };
 // The box's codes (claude-push.py, claude-push-run.sh) in plain words; any other is shown as it is.
 const WHY = {
-  expired: "not approved within 10 minutes", "denied on the page": "denied here", cap: "over the hourly limit of requests",
+  expired: "not approved within 10 minutes", "denied on the page": "You denied it", cap: "over the hourly limit of requests",
   "trust-path": "it changes files only the PC may change", "not-ff": "GitHub's branch has other commits (not a fast-forward)",
   "nothing-new": "nothing new to push", "too-big": "too big to push", "bad-target": "that target is not allowed here",
   "bad-name": "a name the box does not accept", "moved-tip": "the branch changed in the VM after the request",
@@ -58,6 +59,9 @@ const WHY = {
   "unknown-key": "that passkey is not enrolled", "revoked-key": "that passkey was revoked", "no-keys": "no passkey is enrolled",
   "counter-back": "the passkey's counter went back (a cloned key?)", "serve-bad": "the box's check of this page failed",
   "serve-unchecked": "the box's check of this page is not running", "serve-was-bad": "made while the box's check of this page failed",
+  "bad-slug": "the repo's GitHub address changed since the request", "clock-back": "the box's clock went back; prepare again",
+  "enroll-port-taken": "the enroll port is held by another handler", "enroll-port-ours": "a leftover enroll mapping is still there",
+  "enroll-port-ours-funnel": "a leftover enroll mapping is open to the internet",
   "push-failed": "GitHub refused the push", "found pushing: a run stopped mid-push": "the box stopped mid-push",
 };
 const ERR = { "not-open": "the request is no longer open", "not-expired": "the request cannot be prepared again",
@@ -110,23 +114,30 @@ else document.addEventListener("DOMContentLoaded", () => {
   const fast = () => { fastUntil = Date.now() + 120000; setTimeout(load, 1500); };
 
   function card(r) {
-    const c = { left: el("span", "pill acc"), approve: el("button", "btn primary", "Approve with passkey"),
-      deny: el("button", "btn deny", "Deny"), note: el("p", "note"), busy: false };
+    const c = { left: el("span", "pill"), approve: el("button", "btn primary", "Approve with passkey"),
+      deny: el("button", "link deny", "Deny"), note: el("p", "note"), busy: false };
     const f = r.facts || {};
+    const paths = f.paths || [];
+    // the box's facts only; the branch name is the agent's word, so it goes in the agent's part below
     const facts = el("dl", "facts");
     const row = (k, ...v) => facts.append(el("dt", "", k), el("dd", "", null, ...v));
     row("Push to", el("code", "", r.target), el("span", "muted", r.base === "none" ? "new branch on GitHub" : `updates ${r.base.slice(0, 12)}`));
-    row("From", el("code", "", r.branch), el("span", "muted", "in the VM"));
-    row("Commit", el("code", "", r.tip));
-    const files = el("details", "x files", null, el("summary", "", "Files"), el("ul", "", null, ...(f.paths || []).map((p) => el("li", "", p))));
-    if (f.files > (f.paths || []).length) files.lastChild.append(el("li", "muted", `and ${f.files - f.paths.length} more`));
-    row("Changes", document.createTextNode(`${PG.plural(f.count, "commit")}, ${PG.plural(f.files, "file")}, ${PG.size(f.bytes)}`), files);
-    const text = (r.commits || []).map((x) => `${x.sha.slice(0, 12)}\n${x.text}`).join("\n\n");
-    const agent = el("div", "agent", null, el("div", "ah", null, el("span", "pill warn", "Written by the agent"),
-      el("span", "muted small", "commit messages: a claim, not checked by the box")), el("pre", "", text || "(no text)"));
+    row("Commit", el("code", "hash", null, ...PG.hash(r.tip).map((g) => el("span", "", g))));
+    row("In all", document.createTextNode(`${PG.plural(f.count, "commit")}, ${PG.plural(f.files, "file")}, ${PG.size(f.bytes)}`));
+    const files = el("details", "x files", null, el("summary", "", `Files (${f.files})`), el("ul", "", null, ...paths.map((p) => el("li", "", p))));
+    if (f.files > paths.length) files.lastChild.append(el("li", "muted", `and ${f.files - paths.length} more`));
+    files.open = f.files <= 10;
+    row("", files);
+    const commits = r.commits || [];
+    const log = el("div", "log", null, el("pre", "", commits.map((x) => `${x.sha.slice(0, 12)}\n${x.text}`).join("\n\n") || "(no text)"));
+    const agent = el("div", "agent", null, el("p", "ah", null, el("b", "", "Written by the agent;"), document.createTextNode(" the box did not check these")),
+      r.branch !== r.target ? el("p", "from", "From (named by the agent): ", el("code", "", r.branch)) : null, log,
+      commits.length < f.count ? el("p", "muted small more-n", `${commits.length} of ${f.count} commits shown`) : null);
+    c.cue = () => { const p = log.firstChild; log.classList.toggle("more", p.scrollTop + p.clientHeight < p.scrollHeight - 1); };
+    log.firstChild.addEventListener("scroll", c.cue, { passive: true });
     const node = el("article", "panel req", null,
       el("div", "hd", null, el("h3", "", r.repo, el("span", "muted", r.slug)), el("span", "sp"), c.left),
-      el("div", "bd", null, facts, agent, el("div", "acts", null, c.approve, c.deny), c.note));
+      el("div", "bd", null, facts, agent, el("div", "acts", null, c.approve, el("span", "sp"), c.deny), c.note));
     c.node = node;
     c.say = (t, cls = "") => { c.note.textContent = t; c.note.className = `note ${cls}`; };
     c.lock = (on) => { c.busy = on; c.approve.disabled = c.deny.disabled = on; };
@@ -164,7 +175,8 @@ else document.addEventListener("DOMContentLoaded", () => {
     if (view) {
       const age = now() - view.made;
       if (age > 180) bans.push(["warn", `Last updated ${PG.ago(age)}.`, "The box's push job may be stopped; nothing here is current."]);
-      if (view.check !== "ok") bans.push(["bad", "Approvals are refused right now.", `The box's check of this page reports: ${view.check.replace(/^bad /, "")}.`]);
+      const code = view.check.replace(/^bad /, "");
+      if (view.check !== "ok") bans.push(["bad", "Approvals are refused right now.", `The box's check of this page reports: ${WHY[code] || code}.`]);
       if (!view.keys.length) bans.push(["warn", "No passkey is enrolled.", "Approvals are refused until one is enrolled at the box."]);
     }
     $("banners").replaceChildren(...bans.map(([c, b, t]) => el("div", `ban ${c}`, null, el("b", "", b), el("span", "", t))));
@@ -177,7 +189,8 @@ else document.addEventListener("DOMContentLoaded", () => {
       const box = $("open");
       if (box.children[i] !== cards.get(r.id).node) box.insertBefore(cards.get(r.id).node, box.children[i] || null);
     });
-    $("open-n").textContent = open.length ? String(open.length) : "";
+    $("open-h").textContent = `${open.length} waiting`;
+    $("title").title = `Your passkeys for this page are saved for the site ${view.rp}, each under the name given when it was added`;
     $("empty").hidden = open.length > 0;
     const closed = reqs.filter((r) => r.state !== "open");
     const sig = closed.map((r) => `${r.id}${r.state}${r.reason}`).join() + [...acted].join();
@@ -198,6 +211,7 @@ else document.addEventListener("DOMContentLoaded", () => {
       : r.state === "unknown" ? `The push's result is unknown: check GitHub before asking again (${why(r)}).` : why(r)));
     if (r.state === "expired" && !froms.has(r.id)) {
       const b = el("button", "btn sm re", "Prepare again");
+      b.title = "Runs the checks again and opens a new 10-minute approval";
       b.addEventListener("click", async () => {
         b.disabled = true;
         const e = await post("prepare", r.id, { id: r.id });
@@ -215,8 +229,9 @@ else document.addEventListener("DOMContentLoaded", () => {
       const c = cards.get(r.id);
       if (!c) continue;
       const left = r.expires - now();
-      c.left.textContent = left > 0 ? `${PG.clock(left)} left` : "Expired";
-      c.left.className = `pill ${left <= 0 ? "bad" : left < 60 ? "warn" : "acc"}`;
+      c.left.textContent = left > 0 ? `${PG.clock(left)} min left` : "Expired";
+      c.left.className = `pill ${left <= 0 ? "bad" : left < 120 ? "warn" : ""}`; // neutral; amber in the last 2 minutes
+      c.cue();
       if (left <= 0 && !c.busy) { c.lock(true); c.say("Expired: it moves to Recent within a minute, where it can be prepared again."); }
     }
     for (const li of $("closed").children) if (li.dataset.created) li.querySelector(".when").textContent = PG.ago(now() - li.dataset.created);

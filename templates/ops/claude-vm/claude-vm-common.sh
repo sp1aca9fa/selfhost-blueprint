@@ -121,8 +121,12 @@ load_vm_conf() {
   local p
   for p in PUSHGATE_HTTPS_PORT PUSHGATE_ENROLL_HTTPS_PORT; do [ "${!p}" -le 65535 ] || { VMWHY="$p='${!p}' in $VMCONF is not a port"; return 1; }; done
   for p in PUSHGATE_LOCAL_PORT PUSHGATE_ENROLL_LOCAL_PORT; do [ "${!p}" -le 1023 ] || { VMWHY="$p='${!p}' in $VMCONF is not a port below 1024"; return 1; }; done
-  [ "$(printf '%s\n' "$PUSHGATE_HTTPS_PORT" "$PUSHGATE_ENROLL_HTTPS_PORT" "$PUSHGATE_LOCAL_PORT" "$PUSHGATE_ENROLL_LOCAL_PORT" | sort -u | wc -l)" = 4 ] ||
-    { VMWHY="the four PUSHGATE_*_PORT values in $VMCONF must differ"; return 1; }
+  # bash alone: the wall and the qemu hook load this conf with a bare PATH (no sort or wc there)
+  local -A seen=()
+  for p in PUSHGATE_HTTPS_PORT PUSHGATE_ENROLL_HTTPS_PORT PUSHGATE_LOCAL_PORT PUSHGATE_ENROLL_LOCAL_PORT; do
+    [ -z "${seen[${!p}]+x}" ] || { VMWHY="the four PUSHGATE_*_PORT values in $VMCONF must differ"; return 1; }
+    seen[${!p}]=1
+  done
   local -a tg
   read -ra tg <<<"$PUSHGATE_TARGETS" # no glob: vm/* stays as written
   for p in "${tg[@]}"; do

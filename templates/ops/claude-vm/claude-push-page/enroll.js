@@ -33,11 +33,19 @@ const PE = {
     return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   },
   codeOk(s) { return /^[0-9]{8}$/.test(s); },
-  // 1.9.1 (b): the box's options as they came, its three byte fields decoded
-  createOptions(o) {
+  // 1.9.1 (b): the box's options as they came, its three byte fields decoded. The owner's pick (triage-1 fix 28) only
+  // adds where the browser looks: "platform" this device, "security-key" a roaming key (and the hint, so the browser
+  // offers it first). The box's own fields (UV required, ES256, no attestation) stay as they are; the box checks them.
+  createOptions(o, kind) {
     const p = o.publicKey;
-    return { publicKey: { ...p, challenge: PE.dec(p.challenge), user: { ...p.user, id: PE.dec(p.user.id) },
-      excludeCredentials: p.excludeCredentials.map((c) => ({ type: c.type, id: PE.dec(c.id) })) } };
+    const out = { ...p, challenge: PE.dec(p.challenge), user: { ...p.user, id: PE.dec(p.user.id) },
+      excludeCredentials: p.excludeCredentials.map((c) => ({ type: c.type, id: PE.dec(c.id) })) };
+    if (kind === "platform") out.authenticatorSelection = { ...p.authenticatorSelection, authenticatorAttachment: "platform" };
+    else if (kind === "security-key") {
+      out.authenticatorSelection = { ...p.authenticatorSelection, authenticatorAttachment: "cross-platform" };
+      out.hints = ["security-key"];
+    }
+    return { publicKey: out };
   },
   // 1.9.1 (c): the browser's bytes; a browser without the three getters cannot enroll (said, nothing sent)
   finishBody(token, cred) {
@@ -66,7 +74,9 @@ else document.addEventListener("DOMContentLoaded", () => {
   const say = (t, cls = "") => { $("note").textContent = t; $("note").className = `note ${cls}`; };
   // step: code, create (options in hand), prove (the box's second challenge in hand), done, closed
   let step = "code", token = "", opts = null, fin = null;
-  const end = (t) => { step = "closed"; $("go").disabled = true; $("code").disabled = true; say(t, "bad"); };
+  const KINDS = ["platform", "security-key"]; // the two buttons' ids
+  const lock = (on) => KINDS.forEach((k) => { $(k).disabled = on; });
+  const end = (t) => { step = "closed"; lock(true); $("code").disabled = true; say(t, "bad"); };
 
   async function post(path, body) { // {data} or {msg}; a refusal closes the window on the box (its message says so)
     try {
@@ -80,13 +90,13 @@ else document.addEventListener("DOMContentLoaded", () => {
       return { msg: "The box did not answer. If its window ran out, start a new one on the box." };
     }
   }
-  const prompt = (e) => (e && e.name === "NotAllowedError" ? "Cancelled or timed out. Press the button to try again."
+  const prompt = (e) => (e && e.name === "NotAllowedError" ? "Cancelled or timed out. Press a button to try again."
     : e && e.name === "InvalidStateError" ? "This authenticator already holds a passkey enrolled here."
-    : `The passkey prompt failed (${e && e.name || "error"}). Press the button to try again.`);
+    : `The passkey prompt failed (${e && e.name || "error"}). Press a button to try again.`);
 
-  async function go() {
+  async function go(kind) {
     if (!window.PublicKeyCredential || !navigator.credentials) return end("This browser cannot make a passkey here.");
-    $("go").disabled = true;
+    lock(true);
     try {
       if (step === "code") {
         const c = $("code").value.trim();
@@ -97,12 +107,11 @@ else document.addEventListener("DOMContentLoaded", () => {
         token = r.data.token; opts = r.data.publicKey; step = "create";
         $("code").disabled = true;
         $("who").textContent = opts.user.name; $("who").hidden = false;
-        $("go").textContent = "Try again";
       }
       if (step === "create") {
         say("Prompt 1 of 2: make the passkey on your device.");
         let cred;
-        try { cred = await navigator.credentials.create(PE.createOptions({ publicKey: opts })); } catch (e) { return say(prompt(e), "bad"); }
+        try { cred = await navigator.credentials.create(PE.createOptions({ publicKey: opts }, kind)); } catch (e) { return say(prompt(e), "bad"); }
         let body;
         try { body = PE.finishBody(token, cred); } catch { return end("This browser does not give the new key's public part, so the box cannot check it. Try another browser."); }
         const r = await post("/finish", body);
@@ -116,14 +125,14 @@ else document.addEventListener("DOMContentLoaded", () => {
         const r = await post("/prove", PE.proveBody(token, cred));
         if (r.msg) return end(r.msg);
         step = "done";
-        $("go").hidden = true;
-        say("Done here. Now confirm on the box's terminal: it shows this key and asks y/N.", "good");
+        KINDS.forEach((k) => { $(k).hidden = true; });
+        say("Done here. Keep this page open; go back to the box's terminal (where you ran sudo claude-push enroll) for step 2: it shows this key and asks y/N.", "good");
       }
     } finally {
-      if (step !== "closed" && step !== "done") $("go").disabled = false;
+      if (step !== "closed" && step !== "done") lock(false);
     }
   }
-  $("go").addEventListener("click", go);
-  $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  KINDS.forEach((k) => $(k).addEventListener("click", () => go(k)));
+  $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") say("Now pick: this phone or a security key."); });
   $("code").focus();
 });
