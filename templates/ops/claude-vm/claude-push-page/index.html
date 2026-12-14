@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Push approvals - Kanri</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js"></script>
+</head>
+<body>
+<div id="app"><div class="page">
+  <header class="top">
+    <h1>Push approvals <small>Kanri</small></h1>
+    <span class="sp"></span>
+    <span id="updated" class="muted small" aria-live="polite"></span>
+  </header>
+  <div id="banners"></div>
+  <main class="cols">
+    <section class="open-col" aria-labelledby="open-h">
+      <h2 id="open-h">Waiting for you <span id="open-n" class="cnt"></span></h2>
+      <div id="open" class="stack"></div>
+      <p id="empty" class="empty muted" hidden>Nothing is waiting. A session's push request shows up here within about a minute.</p>
+    </section>
+    <section class="panel recent" aria-labelledby="recent-h">
+      <div class="hd"><h2 id="recent-h">Recent</h2></div>
+      <ul id="closed" class="bd done-list"></ul>
+    </section>
+  </main>
+  <details class="x how">
+    <summary>How approvals work</summary>
+    <div class="xb">
+      <p>A Claude session in the VM asked to push one of its branches. The box has already checked it (names, size,
+        fast-forward only, no files only the PC may change) and holds the exact commit shown.</p>
+      <p>Approve signs this one request with your passkey; the box checks the signature and pushes that commit,
+        and nothing else. A request expires after 10 minutes. Deny ends it, and the session can read that.</p>
+      <p>Text marked "written by the agent" comes from the session itself: read it as a claim, not as a fact.</p>
+    </div>
+  </details>
+</div></div>
+</body>
+</html>

@@ -3,7 +3,8 @@
 // P-256 key the test holds, DER signatures) and the request records of plan 1.5. Unprivileged; no network.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import net from 'node:net';
+import { spawn, spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -112,4 +113,74 @@ export function verify(root, msg, file = PUSH, id = msg.id) {
   const r = py(['--test-root', root, 'verify', id, f], file);
   fs.rmSync(f);
   return { status: r.status, out: r.stdout.trim(), err: r.stderr };
+}
+
+// --- the page (chunk 4) ---
+// The view as the tick writes it, from the records in the store (claude-push.py's own write_view).
+export const viewPath = (root) => join(root, 'var/lib/claude-push-view/view.json');
+export function writeView(root) {
+  fs.mkdirSync(dirname(viewPath(root)), { recursive: true });
+  pyfn(`m.write_view(m.test_root(${JSON.stringify(root)}), m.all_records(m.test_root(${JSON.stringify(root)})), ${now()})`);
+  return JSON.parse(fs.readFileSync(viewPath(root), 'utf8'));
+}
+// As claude-push-web.socket does (plan 1.4): a listener on 127.0.0.1 passed as fd 3, its port in the root's page-port
+// file, then `claude-push --test-root ROOT page` (file: claude-push.py or a wrapper taking its arguments). fd:
+// listen (the unit's), bound (not listening), file, none, other (page-port names another port), noport (no
+// page-port file).
+const LAUNCH = `import os, socket, sys
+fd, root, push = sys.argv[1:4]
+s = socket.socket(); s.bind(('127.0.0.1', 0))
+port = s.getsockname()[1]
+if fd != 'bound': s.listen(64)
+p = root + '/etc/selfhost-box/claude-push/page-port'
+open(p, 'w').write(f"{port + (fd == 'other')}\\n"); os.chmod(p, 0o644)
+if fd == 'noport': os.unlink(p)
+if fd == 'file': os.dup2(os.open(p, os.O_RDONLY), 3)
+elif fd != 'none': os.dup2(s.fileno(), 3)
+if fd != 'none': os.set_inheritable(3, True)  # dup2 onto itself keeps close-on-exec
+print(port, flush=True)
+os.execv(sys.executable, [sys.executable, '-I', '-B', push, '--test-root', root, 'page'])`;
+export function startPage(root, fd = 'listen', file = PUSH) {
+  const proc = spawn('python3', ['-I', '-B', '-c', LAUNCH, fd, root, file], { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  proc.stdout.on('data', (d) => { out += d; });
+  proc.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((res) => proc.on('exit', (code) => res(code)));
+  const port = new Promise((res) => { const f = () => (out.includes('\n') ? res(Number(out.split('\n')[0])) : setTimeout(f, 20)); f(); });
+  return { proc, port, exited, err: () => err, stop: () => { proc.kill('SIGTERM'); return exited; } };
+}
+// One raw HTTP request (the page closes every connection): { status, headers (lower-case names), body }.
+export const HOST = ORIGIN.slice('https://'.length);
+export function raw(port, text) {
+  return new Promise((res, rej) => {
+    const s = net.connect(port, '127.0.0.1');
+    let buf = '';
+    s.setEncoding('latin1');
+    s.on('data', (d) => { buf += d; });
+    s.on('close', () => {  // after the answer, the page may reset a connection it did not read whole
+      if (!buf) return rej(new Error('no answer'));
+      const [head, ...rest] = buf.split('\r\n\r\n');
+      const [line, ...hs] = head.split('\r\n');
+      const headers = {};
+      for (const h of hs) { const i = h.indexOf(':'); headers[h.slice(0, i).toLowerCase()] = h.slice(i + 1).trim(); }
+      res({ status: Number(line.split(' ')[1]), headers, body: rest.join('\r\n\r\n') });
+    });
+    s.on('error', (e) => { if (!buf) rej(e); });
+    s.write(text);
+  });
+}
+// A request as a browser on the approval origin sends it; o: method, path, host, origin (null: none), headers
+// (extra lines), body, type (Content-Type; null: none), length (Content-Length; null: none).
+export function request(port, o = {}) {
+  const body = o.body === undefined ? '' : typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
+  const method = o.method ?? (o.body === undefined ? 'GET' : 'POST');
+  const lines = [`${method} ${o.path ?? '/'} HTTP/1.1`];
+  if (o.host !== null) lines.push(`Host: ${o.host ?? HOST}`);
+  const origin = o.origin === undefined ? (method === 'POST' ? ORIGIN : null) : o.origin;
+  if (origin !== null) lines.push(`Origin: ${origin}`);
+  if (method === 'POST') {
+    if (o.type !== null) lines.push(`Content-Type: ${o.type ?? 'application/json'}`);
+    if (o.length !== null) lines.push(`Content-Length: ${o.length ?? Buffer.byteLength(body)}`);
+  }
+  return raw(port, [...lines, ...(o.headers ?? []), '', body].join('\r\n'));
 }

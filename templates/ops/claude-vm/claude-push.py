@@ -12,11 +12,13 @@ or claude-push).
                                  under D's lock; prints `ok`, `refused <code>` (exit 1) or `busy` (exit 3)
   [--test-root D] tick           as claude-push (the timer and the path unit): the inbox, the VM's requests,
                                  prepare, expire, verify, push, the view, the results (see tick() below)
-  page, enroll, list, revoke, keys, selftest   later chunks (plan section 6), not built yet
+  [--test-root D] page           as claude-push-web (claude-push-web.service): the approval page on fd 3, the
+                                 socket unit's 127.0.0.1 listener (plan 1.4); reads the view, writes the inbox
+  enroll, list, revoke, keys, selftest   later chunks (plan section 6), not built yet
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
-import base64, fcntl, hashlib, json, os, pwd, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, time
+import base64, fcntl, hashlib, http.server, json, os, pwd, re, secrets, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time
 
 OPENSSL = '/usr/bin/openssl'
 PUSHER = 'claude-push'
@@ -234,6 +236,7 @@ class Box:
         # the main session's calls (chunk 3): targets (one PUSHGATE_TARGETS item a line) and cap (PUSHGATE_CAP),
         # rendered by install, root's; last-bad (`bad <unix>`), written by the minute check (chunk 6)
         s.targets, s.cap, s.lastbad = etc + '/targets', etc + '/cap', root + '/run/claude-push-check/last-bad'
+        s.pageport = etc + '/page-port'    # PUSHGATE_LOCAL_PORT, rendered by install like targets and cap (chunk 4)
         s.inbox, s.view = root + '/var/lib/claude-push-inbox', root + '/var/lib/claude-push-view/view.json'
         st = s.home + '/state'
         s.lastpoll, s.lasttick, s.stuck, s.sent = st + '/last-poll', st + '/last-tick', st + '/inbox-stuck', st + '/sent.json'
@@ -901,9 +904,229 @@ def tick(box):
     print('ok')
 
 
+# --- the page (plan 1.4, 1.7 steps 1, 2 and 5; criterion 3; chunk 4) ---
+# The page process only relays: it serves its root-owned static files and the view's bytes as written by the
+# tick, and writes what the browser posts to the inbox after checking its shape. It never computes a challenge
+# and never reads the store, the keys or the counters (its unit cannot).
+
+PAGE_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'claude-push-page')
+STATIC = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
+CTYPE = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8'}
+API = re.compile(r'/api/(approve|deny|prepare)/([0-9a-f]{16})')
+KIND = {'approve': 'assert', 'deny': 'deny', 'prepare': 'prepare'}     # the inbox names (plan 1.5)
+WANT = {'approve': 'open', 'deny': 'open', 'prepare': 'expired'}       # the view state each one takes (plan 1.7)
+# the approve body's base64url fields and their sizes, as the verifier decodes them (approve_checks, verify_assertion)
+SIZES = {'credential': (1, CRED_MAX), 'clientDataJSON': (2, CD_MAX), 'authenticatorData': (37, AD_MAX), 'signature': (8, 72)}
+VIEW_MAX, STATIC_MAX, PAGE_CONN, PAGE_TIMEOUT = 16 << 20, 256 << 10, 32, 10
+# Every answer. CSP: only this origin's own script, style and fetches; no inline code, no framing, no
+# innerHTML-like sinks (Trusted Types); no-store, so a phone never shows a stale request from its cache.
+PAGE_HEADERS = (
+    ('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"),
+    ('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
+    ('Referrer-Policy', 'no-referrer'), ('Cross-Origin-Opener-Policy', 'same-origin'),
+    ('Cross-Origin-Resource-Policy', 'same-origin'), ('Connection', 'close'))
+
+
+def page_port(box):
+    """PUSHGATE_LOCAL_PORT from the root-owned page-port file; live it must be under 1024 (R3: no unprivileged
+    user can bind it while the page is down). None when missing or not that."""
+    ls = load_lines(box.pageport, box.trust, rx(r'[1-9][0-9]{0,4}'))
+    p = int(ls[0]) if ls and len(ls) == 1 else 0
+    return p if 0 < p < (65536 if box.root else 1024) else None
+
+
+def listener(port):
+    """Plan 1.4: fd 3 (from claude-push-web.socket) is a listening TCP socket bound to 127.0.0.1:port; else None."""
+    try:
+        s = socket.socket(fileno=3)
+    except OSError:
+        return None
+    try:
+        if (s.family == socket.AF_INET and s.type == socket.SOCK_STREAM and s.getsockname() == ('127.0.0.1', port)
+                and s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            s.settimeout(None)
+            return s
+    except OSError:
+        pass
+    s.detach()
+    return None
+
+
+def page_body(msg, kind, rid):
+    """True when a posted body is the inbox message plan 1.5 names for kind: approve, exactly the assert keys with
+    the path's id and each value strict base64url of the verifier's sizes; deny and prepare, exactly {"id"}."""
+    if not isinstance(msg, dict) or msg.get('id') != rid:
+        return False
+    if kind != 'approve':
+        return sorted(msg) == ['id']
+    if sorted(msg) != sorted(MSG_KEYS):
+        return False
+    try:
+        for k, (lo, hi) in SIZES.items():
+            b64u_dec(msg[k], lo, hi)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+class PageHandler(http.server.BaseHTTPRequestHandler):
+    """One request per connection. Every request: exactly one Host, equal to an approval origin's host and port
+    (else 421); an Origin, when sent, equal to that origin (else 403). GET never writes. POST: an Origin (the
+    browser sends it on every POST), Sec-Fetch-Site same-origin when sent, Content-Length (411), at most
+    INBOX_MAX (413), Content-Type application/json (415), the body plan 1.5 names (400), the request in the
+    state its action takes in the view (409), room in the inbox (503); then the inbox file and 202."""
+    protocol_version, server_version, sys_version, timeout = 'HTTP/1.1', 'claude-push', '', PAGE_TIMEOUT
+
+    def log_message(s, fmt, *a): log('page: ' + printable(fmt % a, 300))
+
+    def end_headers(s):
+        for k, v in PAGE_HEADERS:
+            s.send_header(k, v)
+        s.close_connection = True
+        super().end_headers()
+
+    def answer(s, code, body, ctype='application/json'):
+        if isinstance(body, dict):
+            body = json.dumps(body, separators=(',', ':')).encode('ascii')
+        s.send_response(code)
+        s.send_header('Content-Type', ctype)
+        s.send_header('Content-Length', str(len(body)))
+        s.end_headers()
+        if s.command != 'HEAD':
+            s.wfile.write(body)
+
+    def send_error(s, code, message=None, explain=None):    # http.server's own refusals (bad request line, ...)
+        s.answer(code, {'error': printable(s.responses.get(code, ('error',))[0], 60)})
+
+    def site(s):
+        """The approval origin this request came to, or None once it is answered."""
+        cfg = load_config(s.server.box)
+        if cfg is None:
+            return s.answer(503, {'error': 'not-configured'})
+        by_host = {o[len('https://'):]: o for o in cfg[0]}
+        hs, os_ = s.headers.get_all('Host') or [], s.headers.get_all('Origin') or []
+        if len(hs) != 1 or hs[0] not in by_host or not s.path.startswith('/'):
+            return s.answer(421, {'error': 'bad-host'})
+        if len(os_) > 1 or (os_ and os_[0] != by_host[hs[0]]):
+            return s.answer(403, {'error': 'bad-origin'})
+        return by_host[hs[0]]
+
+    def view(s):
+        """The view as the tick wrote it (the pusher's file, read without following a link), or None."""
+        try:
+            return read_file(s.server.box.view, VIEW_MAX, s.server.pusher)
+        except (OSError, ValueError):
+            return None
+
+    def do_GET(s):
+        if s.site() is None:
+            return
+        if s.headers.get_all('Content-Length') or s.headers.get_all('Transfer-Encoding'):
+            return s.answer(400, {'error': 'body-on-get'})
+        path = s.path.partition('?')[0]
+        if path == '/api/view':
+            b = s.view()
+            return s.answer(200, b) if b is not None else s.answer(503, {'error': 'no-view'})
+        name = STATIC.get(path)
+        if name is None:
+            return s.answer(404, {'error': 'not-found'})
+        try:
+            b = read_file(f'{PAGE_DIR}/{name}', STATIC_MAX, s.server.box.trust)
+        except (OSError, ValueError):
+            b = None
+        if b is None:
+            return s.answer(500, {'error': 'static'})
+        s.answer(200, b, CTYPE[name.rsplit('.', 1)[1]])
+
+    def do_POST(s):
+        if s.site() is None:
+            return
+        if not s.headers.get_all('Origin') or any(v != 'same-origin' for v in s.headers.get_all('Sec-Fetch-Site') or []):
+            return s.answer(403, {'error': 'bad-origin'})
+        m = API.fullmatch(s.path)
+        if not m:
+            return s.answer(404, {'error': 'not-found'})
+        cl, ct = s.headers.get_all('Content-Length') or [], s.headers.get_all('Content-Type') or []
+        if s.headers.get_all('Transfer-Encoding') or len(cl) != 1 or not re.fullmatch(r'[0-9]{1,9}', cl[0]):
+            return s.answer(411, {'error': 'length-required'})
+        n = int(cl[0])
+        if n > INBOX_MAX:
+            return s.answer(413, {'error': 'too-big'})
+        if len(ct) != 1 or ct[0].strip().lower() != 'application/json':
+            return s.answer(415, {'error': 'not-json'})
+        body = s.rfile.read(n)
+        kind, rid = m.groups()
+        try:
+            ok = len(body) == n and page_body(jload(body), kind, rid)
+        except ValueError:
+            ok = False
+        if not ok:
+            return s.answer(400, {'error': 'bad-message'})
+        try:
+            v = jload(s.view() or b'null')
+            reqs = v['requests'] if isinstance(v, dict) and isinstance(v.get('requests'), list) else []
+        except ValueError:
+            reqs = []
+        r = next((x for x in reqs if isinstance(x, dict) and x.get('id') == rid), None)
+        if r is None or r.get('state') != WANT[kind] or (kind == 'prepare' and any(isinstance(x, dict) and x.get('from') == rid for x in reqs)):
+            return s.answer(409, {'error': f'not-{WANT[kind]}'})
+        box = s.server.box
+        with s.server.inbox_lock:
+            try:
+                if len(os.listdir(box.inbox)) >= INBOX_FILES:
+                    return s.answer(503, {'error': 'inbox-full'})
+                # R9: written as .tmp-<16hex> (0644, fsync), then renamed: a tick never reads half a file
+                write_bytes(f'{box.inbox}/{KIND[kind]}-{rid}-{secrets.token_hex(8)}.json', body, mode=0o644)
+            except OSError as e:
+                log(f'page: cannot write the inbox: {e}')
+                return s.answer(500, {'error': 'inbox'})
+        s.answer(202, {'ok': True})
+
+
+class PageServer(socketserver.ThreadingTCPServer):
+    """On the socket unit's listener (never bound here); at most PAGE_CONN connections at once, any other closed
+    at once (as the sign-in proxy's Server)."""
+    daemon_threads = True
+
+    def __init__(s, sock, box, pusher):
+        socketserver.BaseServer.__init__(s, sock.getsockname(), PageHandler)
+        s.socket, s.box, s.pusher = sock, box, pusher
+        s.slots, s.inbox_lock = threading.BoundedSemaphore(PAGE_CONN), threading.Lock()
+
+    def process_request(s, request, client_address):
+        if not s.slots.acquire(blocking=False):
+            return s.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            s.slots.release()
+            raise
+
+    def process_request_thread(s, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            s.slots.release()
+
+
+def page(box):
+    port = page_port(box)
+    if port is None:
+        fail(2, f'refused: no page port in {box.pageport} (live: 1 to 1023)')
+    sock = listener(port)
+    if sock is None:
+        fail(2, f'refused: fd 3 is not a listening TCP socket on 127.0.0.1:{port} (claude-push-web.socket, plan 1.4)')
+    pusher = box.trust if box.root else uid_of(PUSHER)
+    if pusher is None:
+        fail(2, f'no user {PUSHER}')
+    log(f'page: serving on 127.0.0.1:{port}')
+    PageServer(sock, box, pusher).serve_forever()
+
+
 # --- the command line ---
 
-LATER = {'page': 4, 'enroll': 5, 'list': 5, 'revoke': 5, 'keys': 5, 'selftest': 6}
+LATER = {'enroll': 5, 'list': 5, 'revoke': 5, 'keys': 5, 'selftest': 6}
 
 
 def fail(code, msg):
@@ -952,10 +1175,16 @@ def main(argv):
                 fail(2, f'tick runs as {PUSHER} only')
             box = Box()
         tick(box)
+    elif cmd == 'page' and not args:
+        if box is None:
+            if os.geteuid() != uid_of(WEB):
+                fail(2, f'page runs as {WEB} only')
+            box = Box()
+        page(box)
     elif cmd in LATER:
         fail(2, f'{cmd} is not built yet (plan section 6, chunk {LATER[cmd]})')
     else:
-        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick (see the file head)')
+        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick | page (see the file head)')
 
 
 if __name__ == '__main__':
