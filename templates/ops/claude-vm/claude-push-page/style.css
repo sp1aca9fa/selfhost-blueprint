@@ -52,6 +52,7 @@ h2 { font-size: var(--t-block); line-height: 20px; font-weight: 600; }
 h2 .cnt { color: var(--muted); font-weight: 400; }
 .open-col { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
 .cols { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.side { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; } /* Recent, then the help link, always in view */
 
 .ban { display: flex; gap: var(--s2); padding: 10px var(--panel-px); border-radius: var(--r-block); background: var(--warn-bg); }
 .ban + .ban { margin-top: var(--s2); }
@@ -114,7 +115,8 @@ details.x .xb p + p { margin-top: 6px; }
   max-height: calc(var(--lines) * var(--log-lh)); overflow: auto; }
 .log.more::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: calc(2 * var(--log-lh)); pointer-events: none;
   background: linear-gradient(to bottom, transparent, var(--sunken)); }
-.more-n { margin-top: 6px; }
+.more-n { margin-top: 6px; color: var(--muted); }
+.scroll-n { color: var(--ink); font-weight: 500; }
 .acts { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s4); }
 .acts .primary { min-width: 220px; }
 .note { margin-top: var(--s2); color: var(--muted); font-size: var(--t-meta); line-height: var(--lh-meta); }
@@ -147,6 +149,7 @@ details.x .xb p + p { margin-top: 6px; }
 @container app (max-width: 699px) {
   .page { padding-left: var(--s4); padding-right: var(--s4); }
   .acts .primary { flex: 1 1 auto; }
+  .link.deny { min-width: 44px; height: 44px; padding: 0 10px; } /* a tap target, not a line of text */
   .log { --lines: 12; }
   .code-row .code-in { flex: 1 1 100%; } /* phone: the field on its own row, the two buttons side by side under it */
   .code-row .btn { flex: 1 1 0; white-space: nowrap; }
@@ -158,7 +161,8 @@ details.x .xb p + p { margin-top: 6px; }
   .cols { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: var(--s5); flex: 1; min-height: 0; }
   .open-col { min-height: 0; overflow: auto; padding-right: 4px; }
   .open-col > h2 { position: sticky; top: 0; background: var(--canvas); z-index: 1; padding-bottom: 4px; }
-  .recent { display: flex; flex-direction: column; min-height: 0; max-height: 100%; overflow: hidden; align-self: start; }
+  .side { min-height: 0; overflow: auto; }
+  .recent { display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; overflow: hidden; }
   .recent > .bd { flex: 1; min-height: 0; overflow: auto; }
   .log { --lines: 16; }
 }

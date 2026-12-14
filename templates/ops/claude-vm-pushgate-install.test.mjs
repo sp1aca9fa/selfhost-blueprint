@@ -70,6 +70,14 @@ alert_once() { echo "ALERT $1: $2"; }
 case "$1" in
   install) pg_refuse; pg_install; pg_pubkey; echo "PUB $PGPUB" ;;
   remove) pg_remove ;;
+  # install.sh's own order (triage-2 fix 4): pg_refuse, the copy loop (here the pusher's two files), pg_install or
+  # pg_remove; RUNHOLD: a tick under way holds the pusher's run lock meanwhile
+  upgrade) [ -z "\${RUNHOLD:-}" ] || { exec 7<"$PGH/run.lock"; /usr/bin/flock 7; }
+    pg_refuse
+    for s in claude-push.py claude-push-run.sh; do put "$SRC/$s" "$VMLIB/$s" 755; done
+    if [ -e "$PGH/run.lock" ] && ! /usr/bin/flock -n "$PGH/run.lock" true; then echo HELD-DURING-COPY; else echo FREE-DURING-COPY; fi
+    if [ "$PUSHGATE" = on ]; then pg_install; else pg_remove; fi
+    if [ ! -e "$PGH/run.lock" ] || /usr/bin/flock -n "$PGH/run.lock" true; then echo RELEASED; fi ;;
   watch) [ -z "\${HOLD:-}" ] || { exec 8>"$PGLOCK"; flock 8; }; pg_watch ;;
 esac
 [ "$CHANGED" = 1 ] || [ "$1" = watch ] || echo "$NAME: nothing to change"`;
@@ -249,6 +257,26 @@ test('triage fix 1: the first ok after a bad state (or none, or garbled) moves l
   assert.equal(k.verify(root, k.assertion(key, rec)).out, 'refused serve-was-bad');
 });
 
+test('triage-2 fix 2: an ok over 3 minutes old (no check in between) or dated ahead counts as a gap: the next ok moves last-bad; a recent ok leaves it', () => {
+  assert.equal(drive('install').code, 0);
+  w(r('var/lib/claude-push/state/last-tick'), 'x');
+  const lb = () => rd(r('run/claude-push-check/last-bad'));
+  const t1 = k.now() - 3600;
+  for (const [prev, moved] of [[300, true], [181, true], [-120, true], [60, false], [0, false]]) {
+    w(r('run/claude-push-check/state'), `ok ${k.now() - prev}\n`);
+    w(r('run/claude-push-check/last-bad'), `bad ${t1}\n`);
+    const a = drive('watch');
+    assert.match(rd(r('run/claude-push-check/state')), /^ok \d+\n$/, a.out);
+    if (moved) assert.ok(Number(lb().split(' ')[1]) >= k.now() - 5, `ok ${prev} s ago: last-bad ${lb()}`);
+    else assert.equal(lb(), `bad ${t1}\n`, `ok ${prev} s ago`);
+  }
+  // leading zeros are not ours: garbled, a gap
+  w(r('run/claude-push-check/state'), `ok 0${k.now()}\n`);
+  w(r('run/claude-push-check/last-bad'), `bad ${t1}\n`);
+  drive('watch');
+  assert.notEqual(lb(), `bad ${t1}\n`);
+});
+
 test('triage fix 2: the minute check maps a missing page mapping again (bad that minute, ok the next); never a port in another use', () => {
   assert.equal(drive('install').code, 0);
   w(r('var/lib/claude-push/state/last-tick'), 'x');
@@ -290,7 +318,7 @@ test('triage fix 3: removal while a push is under way stops after the wait, keep
   const before = rd(join(FAKE, 'log')).length;
   const a = drive('remove', { PUSHGATE: 'off', PATH: `${join(T, 'sleepbin')}:${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin` });
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /FAIL: a push is under way \(claude-push.service\); run the install again in a few minutes/);
+  assert.match(a.out, /FAIL: a push is under way \(claude-push.service\); run this again in a few minutes/);
   assert.equal(rd(join(FAKE, 'sleeps')).split('\n').filter(Boolean).length, 60);
   assert.deepEqual(fs.readdirSync(r('etc/systemd/system')).sort(), units);
   assert.ok(fs.lstatSync(r('usr/local/sbin/claude-push')).isSymbolicLink());
@@ -299,6 +327,73 @@ test('triage fix 3: removal while a push is under way stops after the wait, keep
   fs.rmSync(join(FAKE, 'activating'));
   assert.equal(drive('remove', { PUSHGATE: 'off' }).code, 0); // run again later: done
   assert.deepEqual(fs.readdirSync(r('etc/systemd/system')), []);
+});
+
+test('triage-2 fix 3: an uninstall stopped by a push under way names the uninstall to run again, removing nothing of the gate', () => {
+  assert.equal(drive('install').code, 0);
+  w(join(FAKE, 'activating'), '');
+  w(join(T, 'sleepbin/sleep'), '#!/bin/bash\n');
+  fs.chmodSync(join(T, 'sleepbin/sleep'), 0o755);
+  const units = fs.readdirSync(r('etc/systemd/system')).sort();
+  const a = drive('remove', { UN: '1', PATH: `${join(T, 'sleepbin')}:${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin` });
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /FAIL: a push is under way \(claude-push.service\); run sudo claude-vm-install --uninstall again in a few minutes$/m);
+  assert.deepEqual(fs.readdirSync(r('etc/systemd/system')).sort(), units);
+  assert.ok(fs.lstatSync(r('usr/local/sbin/claude-push')).isSymbolicLink());
+});
+
+test('triage-2 fix 4: install.sh replaces the pusher\'s code only between pg_refuse and pg_install/pg_remove', () => {
+  const src = fs.readFileSync(join(VM, 'install.sh'), 'utf8').split('\n');
+  const at = (re) => src.findIndex((l) => re.test(l));
+  const [refuse, copy, inst] = [at(/^pg_refuse$/), at(/^for s in "\$SRC"\/\* /), at(/^if \[ "\$PUSHGATE" = on \]; then pg_install; else pg_remove; fi$/)];
+  assert.ok(refuse > 0 && copy > refuse && inst > copy, `${refuse} ${copy} ${inst}`);
+  // nothing between them takes the lock again or exits the shell's hold: no other pg_ call
+  assert.deepEqual(src.slice(refuse + 1, inst).filter((l) => /\bpg_[a-z]+\b/.test(l) && !/^\s*#/.test(l)), []);
+});
+
+test('triage-2 fix 4: an install waits for a tick holding the pusher\'s run lock, then stops, replacing nothing; a free lock installs and is let go', () => {
+  assert.equal(drive('install').code, 0);
+  const lockf = r('var/lib/claude-push/run.lock');
+  w(lockf, '');
+  const lib = (n) => r(`usr/local/lib/selfhost-box/claude-vm/${n}`);
+  for (const n of ['claude-push.py', 'claude-push-run.sh']) { w(lib(n), 'old\n'); fs.chmodSync(lib(n), 0o755); }
+  // flock as installed, its wait cut to 1 s here (the 120 is checked from the log)
+  w(join(T, 'flockbin/flock'), '#!/bin/bash\necho "flock $*" >>"$FAKE/flocks"; a=("$@"); [ "$1" != -w ] || a[1]=1; exec /usr/bin/flock "${a[@]}"\n');
+  fs.chmodSync(join(T, 'flockbin/flock'), 0o755);
+  const P = `${join(T, 'flockbin')}:${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin`;
+  const before = tree();
+  for (const gate of ['on', 'off']) {
+    const a = drive('upgrade', { RUNHOLD: '1', PATH: P, PUSHGATE: gate });
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, /FAIL: a push is under way; run this again in a few minutes$/m);
+    assert.match(rd(join(FAKE, 'flocks')), /^flock -w 120 \d+$/m);
+    for (const n of ['claude-push.py', 'claude-push-run.sh']) assert.equal(rd(lib(n)), 'old\n', n);
+    assert.equal(tree(), before);
+  }
+  // a link or anything but a plain file: refused before any open
+  fs.rmSync(lockf); fs.symlinkSync('/dev/null', lockf);
+  assert.match(drive('upgrade', { PATH: P }).out, /FAIL: \/var\/lib\/claude-push\/run.lock is a link/);
+  fs.rmSync(lockf); spawnSync('mkfifo', [lockf]);
+  assert.match(drive('upgrade', { PATH: P }).out, /FAIL: \/var\/lib\/claude-push\/run.lock is not a plain file/);
+  for (const n of ['claude-push.py', 'claude-push-run.sh']) assert.equal(rd(lib(n)), 'old\n', n);
+  fs.rmSync(lockf); w(lockf, '');
+  const b = drive('upgrade', { PATH: P });
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /^HELD-DURING-COPY$/m);
+  assert.match(b.out, /^RELEASED$/m);
+  for (const n of ['claude-push.py', 'claude-push-run.sh']) assert.equal(rd(lib(n)), rd(join(VM, n)), n);
+  // no lock file (no tick ever ran): nothing to wait for, and none is made
+  fs.rmSync(lockf);
+  const c = drive('upgrade', { PATH: P, PUSHGATE: 'off' });
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /^FREE-DURING-COPY$/m);
+  assert.ok(!fs.existsSync(lockf));
+  // a dry run takes no lock
+  w(lockf, '');
+  const n = rd(join(FAKE, 'flocks')).length;
+  const d = drive('upgrade', { RUNHOLD: '1', PATH: P, DRY: '1' });
+  assert.equal(d.code, 0, d.out);
+  assert.equal(rd(join(FAKE, 'flocks')).slice(n), '');
 });
 
 test('enroll_serve live: the exact map and unmap commands; refusals change nothing; another\'s mapping is never removed', () => {

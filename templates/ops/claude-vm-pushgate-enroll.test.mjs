@@ -427,6 +427,10 @@ test('E19 enroll.js: base64url both ways, the code rule, the options decoded, an
   assert.ok(P.codeOk('01234567'));
   for (const c of ['1234567', '123456789', '1234567a', ' 12345678', '']) assert.ok(!P.codeOk(c), c);
   assert.throws(() => P.finishBody('t', { response: {} }), /old-browser/);
+  // the two buttons: where the passkey goes, named for a computer as well as a phone (triage-2 fix 13)
+  const html = fs.readFileSync(join(k.HERE, 'claude-vm/claude-push-page/enroll.html'), 'utf8');
+  assert.deepEqual([...html.matchAll(/<button id="([^"]+)"[^>]*>([^<]+)</g)].map((m) => [m[1], m[2]]),
+    [['platform', 'This device'], ['security-key', 'Security key']]);
   assert.throws(() => P.finishBody('t', { response: { getPublicKey: () => null, getAuthenticatorData: () => new ArrayBuffer(1) } }), /no-key/);
 });
 

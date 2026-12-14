@@ -497,3 +497,28 @@ test('P19 triage fix 9: the repo\'s GitHub address changed between request and a
   assert.equal(ghRef('refs/heads/vm/fix-1'), '');
   assert.equal(spawnSync('git', ['-C', join(ROOT, 'github/other/app.git'), 'for-each-ref'], { encoding: 'utf8', env: GENV }).stdout, '');
 });
+
+test('P20 triage-2 fix 5: past 10 refusals before any git work, a Prepare again refused cap still writes its record (with from); a VM request writes none', () => {
+  const vk = file();
+  tick({ poll: true });
+  const [r] = recOf(vk);
+  const old = { ...r, created: r.created - 700, expires: r.created - 100 };
+  old.challenge = k.b64u(k.challengeOf(old));
+  k.writeRecord(ROOT, old);
+  tick();
+  assert.equal(recOf(vk)[0].state, 'expired');
+  const t = k.now();
+  for (let i = 0; i < 6; i++) k.writeRecord(ROOT, k.record({ repo: 'app', created: t - 60, expires: t + 540, state: 'pushed', reason: 'pushed' }));
+  for (let i = 0; i < 10; i++) k.writeRecord(ROOT, k.record({ repo: 'app', created: t - 30, expires: t + 570, state: 'refused', reason: 'bad-target' }));
+  const n0 = recs().length;
+  inbox('prepare', r.id);
+  tick();
+  const again = recOf(vk).filter((x) => x.from === r.id);
+  assert.equal(again.length, 1, 'the owner\'s Prepare again is never quiet');
+  assert.deepEqual([again[0].state, again[0].reason], ['refused', 'cap']);
+  assert.equal(RES(vk), 'refused cap');
+  assert.equal(recs().length, n0 + 1);
+  const vm = file();
+  tick({ poll: true });
+  assert.equal(recOf(vm).length, 0, 'a VM request past the quiet limit: no record');
+});

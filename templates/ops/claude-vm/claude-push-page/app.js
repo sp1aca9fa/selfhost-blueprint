@@ -48,6 +48,21 @@ const PG = {
   size(b) { return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`; },
   ago(s) { return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; },
   plural(n, w) { return `${n} ${w}${n === 1 ? "" : "s"}`; },
+  // The open requests, the one that expires soonest first (triage-2 fix 9); ties by creation, then id, so the order is stable.
+  order(reqs) {
+    return reqs.filter((r) => r.state === "open")
+      .sort((a, b) => a.expires - b.expires || a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  },
+  heading(n) { return n > 0 ? `${n} waiting` : "Waiting"; },
+  base(b) { return b === "none" ? "new branch on GitHub" : `GitHub's branch is now at ${String(b).slice(0, 12)}`; },
+  // The box keeps the first 200 KB of the commit text (claude-push-run.sh, head -c 200000), so the view can hold fewer
+  // commits than the push. Said with the count, and that Approve pushes all of them. A count the view lacks says nothing.
+  shown(n, count) {
+    count = Number(count);
+    if (!Number.isInteger(count) || n >= count) return null;
+    return `The text of ${n} of ${count} commits is shown (the box keeps up to 200 KB). Approve pushes all ${count}.`;
+  },
+  scroll(n, count) { return n >= Number(count) ? `Scroll to read all ${PG.plural(n, "commit")}` : `Scroll to read all ${n} shown`; },
 };
 // The box's codes (claude-push.py, claude-push-run.sh) in plain words; any other is shown as it is.
 const WHY = {
@@ -59,7 +74,7 @@ const WHY = {
   "unknown-key": "that passkey is not enrolled", "revoked-key": "that passkey was revoked", "no-keys": "no passkey is enrolled",
   "counter-back": "the passkey's counter went back (a cloned key?)", "serve-bad": "the box's check of this page failed",
   "serve-unchecked": "the box's check of this page is not running", "serve-was-bad": "made while the box's check of this page failed",
-  "bad-slug": "the repo's GitHub address changed since the request", "clock-back": "the box's clock went back; prepare again",
+  "bad-slug": "the repo's GitHub address changed since the request", "clock-back": "the box's clock went back; the session must ask again",
   "enroll-port-taken": "the enroll port is held by another handler", "enroll-port-ours": "a leftover enroll mapping is still there",
   "enroll-port-ours-funnel": "a leftover enroll mapping is open to the internet",
   "push-failed": "GitHub refused the push", "found pushing: a run stopped mid-push": "the box stopped mid-push",
@@ -121,8 +136,8 @@ else document.addEventListener("DOMContentLoaded", () => {
     // the box's facts only; the branch name is the agent's word, so it goes in the agent's part below
     const facts = el("dl", "facts");
     const row = (k, ...v) => facts.append(el("dt", "", k), el("dd", "", null, ...v));
-    row("Push to", el("code", "", r.target), el("span", "muted", r.base === "none" ? "new branch on GitHub" : `updates ${r.base.slice(0, 12)}`));
-    row("Commit", el("code", "hash", null, ...PG.hash(r.tip).map((g) => el("span", "", g))));
+    row("Push to", el("code", "", r.target), el("span", "muted", PG.base(r.base)));
+    row("Last commit", el("code", "hash", null, ...PG.hash(r.tip).map((g) => el("span", "", g))));
     row("In all", document.createTextNode(`${PG.plural(f.count, "commit")}, ${PG.plural(f.files, "file")}, ${PG.size(f.bytes)}`));
     const files = el("details", "x files", null, el("summary", "", `Files (${f.files})`), el("ul", "", null, ...paths.map((p) => el("li", "", p))));
     if (f.files > paths.length) files.lastChild.append(el("li", "muted", `and ${f.files - paths.length} more`));
@@ -130,10 +145,17 @@ else document.addEventListener("DOMContentLoaded", () => {
     row("", files);
     const commits = r.commits || [];
     const log = el("div", "log", null, el("pre", "", commits.map((x) => `${x.sha.slice(0, 12)}\n${x.text}`).join("\n\n") || "(no text)"));
+    const scroll = el("p", "small more-n scroll-n", PG.scroll(commits.length, f.count));
+    scroll.hidden = true;
+    const shown = PG.shown(commits.length, f.count);
     const agent = el("div", "agent", null, el("p", "ah", null, el("b", "", "Written by the agent;"), document.createTextNode(" the box did not check these")),
-      r.branch !== r.target ? el("p", "from", "From (named by the agent): ", el("code", "", r.branch)) : null, log,
-      commits.length < f.count ? el("p", "muted small more-n", `${commits.length} of ${f.count} commits shown`) : null);
-    c.cue = () => { const p = log.firstChild; log.classList.toggle("more", p.scrollTop + p.clientHeight < p.scrollHeight - 1); };
+      r.branch !== r.target ? el("p", "from", "From (named by the agent): ", el("code", "", r.branch)) : null, log, scroll,
+      shown ? el("p", "small more-n", shown) : null);
+    c.cue = () => { // the fade while more is below; the scroll line while the text does not fit its box
+      const p = log.firstChild;
+      log.classList.toggle("more", p.scrollTop + p.clientHeight < p.scrollHeight - 1);
+      scroll.hidden = p.scrollHeight <= p.clientHeight + 1;
+    };
     log.firstChild.addEventListener("scroll", c.cue, { passive: true });
     const node = el("article", "panel req", null,
       el("div", "hd", null, el("h3", "", r.repo, el("span", "muted", r.slug)), el("span", "sp"), c.left),
@@ -182,14 +204,14 @@ else document.addEventListener("DOMContentLoaded", () => {
     $("banners").replaceChildren(...bans.map(([c, b, t]) => el("div", `ban ${c}`, null, el("b", "", b), el("span", "", t))));
     if (!view) return;
     const reqs = view.requests || [];
-    const open = reqs.filter((r) => r.state === "open");
+    const open = PG.order(reqs);
     for (const [id, c] of cards) if (!open.some((r) => r.id === id)) { c.node.remove(); cards.delete(id); }
     open.forEach((r, i) => {
       if (!cards.has(r.id)) cards.set(r.id, card(r));
       const box = $("open");
       if (box.children[i] !== cards.get(r.id).node) box.insertBefore(cards.get(r.id).node, box.children[i] || null);
     });
-    $("open-h").textContent = `${open.length} waiting`;
+    $("open-h").textContent = PG.heading(open.length);
     $("title").title = `Your passkeys for this page are saved for the site ${view.rp}, each under the name given when it was added`;
     $("empty").hidden = open.length > 0;
     const closed = reqs.filter((r) => r.state !== "open");

@@ -133,6 +133,6 @@ else document.addEventListener("DOMContentLoaded", () => {
     }
   }
   KINDS.forEach((k) => $(k).addEventListener("click", () => go(k)));
-  $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") say("Now pick: this phone or a security key."); });
+  $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") say("Now pick: this device or a security key."); });
   $("code").focus();
 });

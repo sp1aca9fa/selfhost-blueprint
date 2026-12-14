@@ -758,7 +758,9 @@ and the enroll port 918.
    open to the internet with Funnel (`serve port taken`), or when ordinary users may open low ports
    (`low-ports-open`). It adds the users, the units, the settings, the pusher's own VM key (given to the VM
    through its setup) and the Serve mapping of port 9443 to the page. Then verify and enable as section 7
-   says; verify also runs `claude-push selftest` (five pushes in a test copy, nothing live touched).
+   says; verify also runs `claude-push selftest` (five pushes in a test copy, nothing live touched). A
+   later install (an update) first waits for a push under way, 2 minutes at most, holding the pusher off
+   while its code is replaced; past that it stops, changing nothing: run it again a few minutes later.
 3. `sudo claude-push keys`: one GitHub write key per repo. Add each on the page it prints, with "Allow
    write access" ticked; then `sudo claude-push keys --check` (each must write) and `claude-vm
    push-keys-check` (the VM's own keys must still be refused).
@@ -770,13 +772,14 @@ and the enroll port 918.
 `/run/claude-push-check/state`: `ok`, or `bad <code>`. While it is not `ok` (or older than 3 minutes) every
 approval is refused. Bad codes: the page's port unmapped, pointed elsewhere or open to the internet
 (`unmapped`, `serve-taken`, `funnel-on`; `serve-taken` also when any other Serve entry, on any port, leads to
-the page's or the enroll's local port), an operator set, low ports open, port 9444 in use outside an enroll
+the page's or the enroll's local port, however written, or to port 9443 or 9444), an operator set, low ports open, port 9444 in use outside an enroll
 (`enroll-port-taken`: mapped elsewhere; `enroll-port-ours`: the enroll mapping left after an enroll and not
 removable; `enroll-port-ours-funnel`: that mapping open to the internet), the page's socket down
 (`socket-down`), or the box's Tailscale name no longer matching the stored address (`origins-stale`: run the
 install again). A leftover enroll mapping is removed. A missing page mapping (a `tailscale serve reset`
 elsewhere) is made again by the check itself: approvals resume a minute later. A request made before the
-first `ok` after a bad check (or after a reboot) is refused, as its page may not have been the box's. It
+first `ok` after a bad check (or after a reboot, or after a check gap over 3 minutes) is refused, as its
+page may not have been the box's. It
 alerts on each, and when the pusher has not finished a run for 10 minutes or its inbox holds an entry it
 cannot remove. `sudo claude-vm-install` also puts a missing page mapping back.
 
@@ -807,7 +810,7 @@ fast-forward, so `main` is never reached this way. Whether to set it is the owne
 claude-vm-install` (or `--uninstall`) stop and remove the units, the command and the firewall rule, and
 remove the page's Serve mapping only while it still points at the page (another app's mapping on that port
 is left and named). A push still under way after 2 minutes stops the removal there, the timer already off:
-run the install again a few minutes later. They keep the users, `/var/lib/claude-push*` (requests, event log, keys) and
+run the same command again a few minutes later (`sudo claude-vm-install --uninstall` when that was the one). They keep the users, `/var/lib/claude-push*` (requests, event log, keys) and
 `/etc/selfhost-box/claude-push` (passkeys, settings); request records over 8 days old are kept in
 `/var/lib/claude-push/store/requests/old`. The VM's next setup drops the pusher's key line and
 keeps its result files. To remove the rest by hand: the write keys on GitHub (each repo's settings, Deploy

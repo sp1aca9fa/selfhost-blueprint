@@ -30,9 +30,30 @@ pg_judge() {
 # minute check when the mapping is gone (plan 1.9.6; triage fix 2). The one place that command is written.
 pg_map() { "$@" timeout 30 tailscale serve --bg "--https=$PUSHGATE_HTTPS_PORT" "http://127.0.0.1:$PUSHGATE_LOCAL_PORT"; }
 
-# Install, PUSHGATE=on, before anything changes (plan 5.3's messages). Sets PGPAGE PGENR PGRP PGHOST.
+# pg_hold, pg_free (triage-2 fix 4): install.sh's copy loop replaces claude-push.py and claude-push-run.sh between
+# pg_refuse and pg_install (pg_remove with PUSHGATE=off); a tick under way then would call the new runner from the
+# old code (or the reverse), and a push it starts would be recorded unknown. So pg_refuse takes the pusher's own
+# run lock, the one every tick holds for its whole run (a tick that finds it held does nothing and exits), waiting
+# 2 min at most; pg_install and pg_remove let it go at their end. No lock file: no tick ever ran, nothing to wait
+# for (root never makes it: the pusher, who makes it, must be able to open it). Opened read-only, never through a
+# link or onto anything but a plain file (checked again on the open file). A dry run takes no lock.
+pg_hold() {
+  local f="$PGH/run.lock" a b
+  [ "$DRY" = 0 ] && [ -z "${PGFD:-}" ] || return 0
+  [ ! -L "$f" ] || fail "${f#"$R"} is a link: remove it and run this again"
+  [ -e "$f" ] || return 0
+  [ -f "$f" ] || fail "${f#"$R"} is not a plain file: remove it and run this again"
+  exec {PGFD}<"$f"
+  a="$(stat -L -c '%d:%i:%F' "/dev/fd/$PGFD")" b="$(stat -c '%d:%i:%F' "$f")"
+  [ "$a" = "$b" ] && [[ "$a" == *:regular* ]] || fail "${f#"$R"} changed while being opened: run this again"
+  flock -w 120 "$PGFD" || fail "a push is under way; run this again in a few minutes"
+}
+pg_free() { [ -z "${PGFD:-}" ] || { exec {PGFD}<&-; PGFD=""; }; }
+
+# Install, before anything changes (plan 5.3's messages): with PUSHGATE=on Tailscale's state; then the pusher's run
+# lock either way (pg_hold). Sets PGPAGE PGENR PGRP PGHOST.
 pg_refuse() {
-  [ "$PUSHGATE" = on ] || return 0
+  [ "$PUSHGATE" = on ] || { pg_hold; return 0; }
   command -v tailscale >/dev/null || fail "PUSHGATE=on but tailscale is not installed: the approval page is reached only through Tailscale Serve"
   read -r PGPAGE PGENR PGRP PGHOST _ <<<"$(pg_judge)"
   case "$PGPAGE" in
@@ -43,6 +64,7 @@ pg_refuse() {
     *) fail "Tailscale's state cannot be read ($PGPAGE): the push gate is not installed" ;;
   esac
   [ "$PGENR" = free ] || fail "serve port taken: refused (Tailscale Serve port $PUSHGATE_ENROLL_HTTPS_PORT, for enrolling a passkey, is in use: an enroll still running, or another app's)"
+  pg_hold
 }
 
 # Install, PUSHGATE=on: the users and folders of plan 1.2-1.3, the root-owned settings, the pusher's VM key, the
@@ -93,6 +115,7 @@ pg_install() {
   cat "$SRC/claude-push.py" "$SRC"/claude-push-page/* | sha256sum | cut -d' ' -f1 >"$W/pg/code"
   put "$W/pg/code" "$STATE/claude-push.code" 644
   pu=$((pu | PUT))
+  pg_free # the code and settings are in place: ticks may run again
   [ "$(systemctl is-enabled claude-push.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push.timer
   [ "$(systemctl is-enabled claude-push-web.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push-web.socket
   [ "$(systemctl is-enabled claude-push-web.service 2>/dev/null)" = enabled ] || change systemctl enable claude-push-web.service
@@ -121,7 +144,7 @@ pg_pubkey() {
 pg_remove() {
   local u i p=0 e
   for u in "${PGUNITS[@]}"; do [ ! -e "$SD/$u" ] || p=1; done
-  [ "$p" = 1 ] || [ -e "$PGE/page-port" ] || [ -L "$PGLINK" ] || return 0
+  [ "$p" = 1 ] || [ -e "$PGE/page-port" ] || [ -L "$PGLINK" ] || { pg_free; return 0; }
   if command -v tailscale >/dev/null; then
     read -r _ _ _ _ e <<<"$(pg_judge)"
     if [ "$e" = ours ] || [ "$e" = ours-funnel ]; then
@@ -133,16 +156,17 @@ pg_remove() {
   done
   # a push under way ends first: a stop in the middle leaves its record 'unknown'. A run may take up to 30 min
   # (its unit's limit; a push alone 10), so after 2 min this stops, removing nothing more (the timer is already
-  # off, so no new run starts) and the install is run again later (triage fix 3).
+  # off, so no new run starts) and this is run again later, with --uninstall on that path (triage fix 3, triage-2 fix 3).
   if [ "$DRY" = 0 ]; then
     for ((i = 0; i < 60; i++)); do [ "$(systemctl show -p ActiveState --value claude-push.service 2>/dev/null)" = activating ] || break; sleep 2; done
     [ "$(systemctl show -p ActiveState --value claude-push.service 2>/dev/null)" != activating ] ||
-      fail "a push is under way (claude-push.service); run the install again in a few minutes"
+      fail "a push is under way (claude-push.service); run $([ "${UN:-0}" = 1 ] && echo 'sudo claude-vm-install --uninstall' || echo this) again in a few minutes"
   fi
   p=0
   for u in "${PGUNITS[@]}"; do [ ! -e "$SD/$u" ] || { change rm -f "$SD/$u"; p=1; }; done
   [ "$p" = 0 ] || change systemctl daemon-reload
   [ ! -L "$PGLINK" ] || change rm -f "$PGLINK"
+  pg_free
   echo "$NAME: the push gate is off; kept: the users $PGU and $PGW, ${PGH#"$R"} (requests, events, keys), ${PGV#"$R"}, ${PGI#"$R"} and ${PGE#"$R"} (passkeys, settings); docs/claude-vm.md, Passkey push approval, says how to remove them"
 }
 
@@ -151,8 +175,9 @@ pg_remove() {
 # holding its lock) removed; a missing page mapping made again (after a `serve reset` elsewhere), the state still
 # bad that minute. Writes /run/claude-push-check/state (`ok <unix>` | `bad <code> <unix>`; the verifier refuses
 # unless ok and under 180 s old) and last-bad (`bad <unix>`: requests made until then are refused) when bad, and
-# again at the first ok after anything but ok (a bad state, none after a reboot, garbled; triage fix 1): a request
-# made between the last bad sighting and that first ok was made while the page may not have been ours. The
+# again at the first ok after anything but a recent ok (a bad state, none after a reboot, garbled, or an ok over
+# 3 min old: triage fix 1, triage-2 fix 2): a request made between the last bad sighting (or the last check) and
+# that first ok was made while the page may not have been ours. The
 # pusher's heartbeat (last-tick under 10 min) and a stuck inbox entry alert only.
 pg_watch() {
   local p e rp host code="" now held=0 t
@@ -175,7 +200,12 @@ pg_watch() {
   fi
   now="$(date +%s)"
   if [ -z "$code" ]; then
-    [[ "$(head -c 64 "$PGC/state" 2>/dev/null)" == "ok "* ]] || put "$PGC/last-bad" "bad $now"
+    # the last check ok and at most 3 min ago (the verifier's 180 s), or this ok marks last-bad: a gap with no check
+    # (the timer stopped, the box asleep) is a time no one watched the page (triage-2 fix 2)
+    t="$(head -c 64 "$PGC/state" 2>/dev/null)" || t=""
+    # (a time ahead of now, the clock gone back, counts as a gap too)
+    [[ "$t" =~ ^ok\ ([1-9][0-9]{0,11})$ ]] && t=$((now - BASH_REMATCH[1])) && [ "$t" -ge 0 ] && [ "$t" -le 180 ] ||
+      put "$PGC/last-bad" "bad $now"
     put "$PGC/state" "ok $now"
   else
     put "$PGC/last-bad" "bad $now"

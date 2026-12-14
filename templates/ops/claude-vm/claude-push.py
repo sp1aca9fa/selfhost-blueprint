@@ -730,7 +730,8 @@ def prepare(box, recs, q, frm=None, want_tip=None):
     """A VM request q = (repo, vmkey, branch, target) through every gate (plan 1.7, criterion 3): a new record,
     open (the challenge made from the box's own facts) or refused with the first failing check's code. want_tip
     (prepare again): the expired record's tip; a snapshot that holds another now is refused moved-tip (triage
-    fix 6). None, writing nothing, for a refusal before any git work past PRE_QUIET in the repo's hour (fix 4)."""
+    fix 6). None, writing nothing, for a refusal before any git work past PRE_QUIET in the repo's hour (fix 4);
+    never for a prepare again (frm set): the owner clicked it and is shown its record (triage-2 fix 5)."""
     repo, vmkey, branch, target = q
     now = int(time.time())
     base = dict.fromkeys(REC_KEYS)
@@ -739,7 +740,7 @@ def prepare(box, recs, q, frm=None, want_tip=None):
                  'target': target if ref_ok(target) else None, 'created': now, 'state': 'refused'})
 
     def done(r):
-        if r['reason'] in PRE_GATE and sum(1 for x in recs if x['repo'] == r['repo'] and x['state'] == 'refused'
+        if frm is None and r['reason'] in PRE_GATE and sum(1 for x in recs if x['repo'] == r['repo'] and x['state'] == 'refused'
                                            and x['reason'] in PRE_GATE and now - made(x) < CAP_WINDOW) >= PRE_QUIET:
             if r['repo'] not in _quiet:
                 _quiet.add(r['repo'])
@@ -1265,7 +1266,8 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
     bind a local port), funnel-on, serve-taken (any other use of the port). enroll: free, ours (exactly
     https://<host>:<ehttps> to http://127.0.0.1:<elocal>), ours-funnel (that with Funnel on) or taken. rp: the
     tailnet's MagicDNS suffix; host: this box's MagicDNS name (both None when unreadable). Any other string in the
-    Serve reading naming either local port makes the page serve-taken (triage fix 5). raw: a fifth, the page port
+    Serve reading naming either local port, or any naming either HTTPS port, makes the page serve-taken (triage
+    fix 5, triage-2 fix 1). raw: a fifth, the page port
     alone as the enroll port is judged (an uninstall removes only exactly ours, whatever the operator)."""
     try:
         sv, pr, st = j['serve'], j['prefs'], j['status']
@@ -1292,8 +1294,10 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
     pg, en = port(https, local), port(ehttps, elocal)
 
     # Triage fix 5: any other way into the two local ports, wherever Tailscale puts it (another HTTPS port's
-    # handler, a TCP forward, a service): every string in the whole reading that names the port (`:<port>` at
-    # its end or before a `/`, any host) is counted; only our exact mappings may account for one each.
+    # handler, a TCP forward, a service): every string in the whole reading that names the port (`:<port>`, any
+    # host, leading zeros allowed, any non-digit after it: `/`, `?`, `#`, the end; triage-2 fix 1) is counted; only
+    # our exact mappings may account for one each. And any string naming either HTTPS port (a TCP forward or a
+    # proxy onto it, any host) is another way in: our own mappings hold those ports only as keys, never as values.
     def walk(v):
         if isinstance(v, dict):
             for x in v.values():
@@ -1303,8 +1307,9 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
                 yield from walk(x)
         elif isinstance(v, str):
             yield v
-    hits = lambda n: sum(1 for t in walk(sv) if re.search(rf':{n}(/|$)', t))
-    extra = (hits(local) > (pg in ('ours', 'ours-funnel'))) or (hits(elocal) > (en in ('ours', 'ours-funnel')))
+    hits = lambda n: sum(1 for t in walk(sv) if re.search(rf':0*{n}(?![0-9])', t))
+    extra = (hits(local) > (pg in ('ours', 'ours-funnel'))) or (hits(elocal) > (en in ('ours', 'ours-funnel'))) \
+        or hits(https) > 0 or hits(ehttps) > 0
     if op and op != opok:
         code = 'operator-set'
     elif unpriv <= max(local, elocal):

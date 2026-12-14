@@ -360,3 +360,31 @@ test('J5 the box\'s codes have plain words; the full hash in groups of 10; every
     for (const id of used) assert.ok(ids.has(id), `${js} looks up #${id}, not in ${html}`);
   }
 });
+test('J6 round-2 wording and order: soonest expiry first, the heading, the base, the commit count lines, the help in a fixed spot', () => {
+  const PG = page();
+  const r = (id, expires, created, state = 'open') => ({ id, expires, created, state });
+  const reqs = [r('a', 900, 300), r('b', 400, 200), r('x', 100, 50, 'pushed'), r('c', 400, 100), r('e', 400, 100), r('d', 400, 100)];
+  assert.deepEqual(PG.order(reqs).map((x) => x.id), ['c', 'd', 'e', 'b', 'a']); // expiry, then creation, then id; closed ones out
+  assert.deepEqual(PG.order([]), []);
+  assert.equal(reqs[0].id, 'a'); // the view's array is not reordered in place
+  assert.deepEqual([PG.heading(0), PG.heading(1), PG.heading(2)], ['Waiting', '1 waiting', '2 waiting']);
+  assert.equal(PG.base('none'), 'new branch on GitHub');
+  assert.equal(PG.base('c0ffee12ab34' + 'f'.repeat(28)), "GitHub's branch is now at c0ffee12ab34");
+  assert.equal(PG.shown(12, 20), 'The text of 12 of 20 commits is shown (the box keeps up to 200 KB). Approve pushes all 20.');
+  assert.equal(PG.shown(0, 1), 'The text of 0 of 1 commits is shown (the box keeps up to 200 KB). Approve pushes all 1.');
+  for (const [n, c] of [[3, 3], [3, undefined], [3, null], [3, 'x'], [0, 0]]) assert.equal(PG.shown(n, c), null, `${n} of ${c}`); // all shown, or unknown: no line
+  assert.deepEqual([PG.scroll(3, 3), PG.scroll(1, 1), PG.scroll(12, 20)], ['Scroll to read all 3 commits', 'Scroll to read all 1 commit', 'Scroll to read all 12 shown']);
+  assert.equal(PG.WHY['clock-back'], "the box's clock went back; the session must ask again");
+  const js = fs.readFileSync(join(PAGE, 'app.js'), 'utf8');
+  assert.match(js, /row\("Last commit"/);
+  assert.doesNotMatch(js, /`updates \$\{/);
+  // the help link sits under Recent, outside the scrolling list of cards, so it stays in view at full HD
+  const html = fs.readFileSync(join(PAGE, 'index.html'), 'utf8');
+  const side = html.slice(html.indexOf('<div class="side">'), html.indexOf('</main>'));
+  assert.ok(html.indexOf('<div class="side">') > html.indexOf('</section>'), 'the side column comes after the open column');
+  assert.ok(side.indexOf('class="panel recent"') >= 0 && side.indexOf('<details class="x how">') > side.indexOf('</section>'));
+  assert.equal(html.match(/<details class="x how">/g).length, 1);
+  const css = fs.readFileSync(join(PAGE, 'style.css'), 'utf8');
+  const phone = css.slice(css.indexOf('@container app (max-width: 699px)'), css.indexOf('@container app (min-width: 1440px)'));
+  assert.match(phone, /\.link\.deny \{[^}]*min-width: 44px;[^}]*height: 44px;/); // Deny's tap target on phone
+});

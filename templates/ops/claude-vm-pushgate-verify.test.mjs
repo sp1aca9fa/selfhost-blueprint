@@ -1,5 +1,5 @@
 // W99 chunk 1 (plan: .agent-runs/2026-12-14-w99-passkey-push/plan.md, sections 1.5-1.7 and 3): claude-push.py's
-// verifier core under a test root, with a software authenticator (claude-vm-pushgate-kit.mjs). V1-V23 check
+// verifier core under a test root, with a software authenticator (claude-vm-pushgate-kit.mjs). V1-V24 check
 // behaviour; M1-M7 run one of them on a mutated copy of claude-push.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -392,4 +392,26 @@ test('V23 serve_judge (triage fix 5): any other Serve entry naming a local port 
   assert.equal(judge({ ...page, Services: { 'svc:web': { TCP: { 443: { HTTPS: true } }, Web: { 'web:443': { Handlers: { '/': { Proxy: 'localhost:917' } } } } } } }), "('serve-taken', 'free')");
   assert.equal(judge({ ...both, Foreground: { s1: { TCP: { 80: { TCPForward: '[::1]:918' } } } } }), "('serve-taken', 'ours')");
   assert.equal(judge({ TCP: { 8443: { TCPForward: '127.0.0.1:917' } } }), "('serve-taken', 'free')"); // unmapped plus another way in
+});
+
+test('V24 serve_judge (triage-2 fix 1): a local port followed by ?, # or written with leading zeros, and anything onto either HTTPS port, are serve-taken; ours alone stays ok', () => {
+  const H = `box.${k.RP}`;
+  const map = (p, loc) => ({ TCP: { [p]: { HTTPS: true } }, Web: { [`${H}:${p}`]: { Handlers: { '/': { Proxy: `http://127.0.0.1:${loc}` } } } } });
+  const judge = (sv) => k.pyfn(`m.serve_judge({'serve': m.json.loads(${JSON.stringify(JSON.stringify(sv))}), 'prefs': {}, `
+    + `'status': {'MagicDNSSuffix': '${k.RP}.', 'Self': {'DNSName': '${H}.'}}}, 9443, 917, 9444, 918, 1024, '')[:2]`);
+  const page = map('9443', '917');
+  const en = map('9444', '918');
+  const both = { TCP: { ...page.TCP, ...en.TCP }, Web: { ...page.Web, ...en.Web } };
+  // our own exact mappings, alone and together, as Tailscale writes them, stay ok
+  assert.equal(judge(page), "('ok', 'free')");
+  assert.equal(judge(both), "('ok', 'ours')");
+  const other = (proxy) => ({ TCP: page.TCP, Web: { ...page.Web, [`${H}:443`]: { Handlers: { '/': { Proxy: proxy } } } } });
+  for (const px of ['http://127.0.0.1:917?x', 'http://127.0.0.1:917#a', 'http://127.0.0.1:0917', 'http://127.0.0.1:00918/', 'http://127.0.0.1:918?'])
+    assert.equal(judge(other(px)), "('serve-taken', 'free')", px);
+  assert.equal(judge(other('http://127.0.0.1:9170')), "('ok', 'free')"); // only starts the same
+  assert.equal(judge(other('http://127.0.0.1:19443')), "('ok', 'free')"); // ends the same: another port
+  assert.equal(judge({ ...page, TCP: { ...page.TCP, 8443: { TCPForward: `${H}:9443` } } }), "('serve-taken', 'free')");
+  assert.equal(judge({ ...both, TCP: { ...both.TCP, 8443: { TCPForward: '127.0.0.1:09444' } } }), "('serve-taken', 'ours')");
+  assert.equal(judge(other(`https://${H}:9443/`)), "('serve-taken', 'free')");
+  assert.equal(judge({ TCP: { 8443: { TCPForward: `${H}:9443` } } }), "('serve-taken', 'free')"); // unmapped plus a way onto the port
 });
