@@ -422,7 +422,7 @@ elif [ "$(readlink "$R/usr/local/bin/push-request" 2>/dev/null)" = "$GLIB/push-r
   CHANGED=1; rm -f "$R/usr/local/bin/push-request"
 fi
 for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify \
-  vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate; do
+  vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate vm-push-keycheck.sh:vm-push-keycheck; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
 done
 

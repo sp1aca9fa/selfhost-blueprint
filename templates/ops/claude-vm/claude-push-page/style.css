@@ -119,9 +119,19 @@ details.x .xb p + p { margin-top: 6px; }
 .done-list .re { grid-column: 2 / 4; justify-self: start; }
 .done-list li.none { display: block; color: var(--muted); }
 
+/* the enroll page (chunk 5): one narrow column at every width */
+.page.en { max-width: 560px; height: auto; }
+.page.en [hidden] { display: none; } /* the label pill until the code is accepted (.pill sets a display) */
+.code-row { display: flex; gap: var(--s2); margin-top: var(--s3); flex-wrap: wrap; }
+.code-in { height: var(--ctl-h); width: 12ch; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl);
+  background: var(--sunken); color: var(--ink); font: 500 18px/1 var(--mono); letter-spacing: .12em; }
+.code-in:disabled { opacity: .6; }
+.steps { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+
 @container app (max-width: 699px) {
   .page { padding-left: var(--s4); padding-right: var(--s4); }
   .acts .btn { flex: 1 1 0; }
+  .code-row .btn { flex: 1 1 0; }
 }
 /* desktop: the open requests and the recent list side by side, each scrolling inside its own column; the page fits
    the window (G28) */

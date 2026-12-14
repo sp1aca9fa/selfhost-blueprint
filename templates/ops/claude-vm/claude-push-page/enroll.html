@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Add a passkey - push approvals</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/enroll.js"></script>
+</head>
+<body>
+<div id="app"><div class="page en">
+  <header class="top">
+    <h1>Add a passkey <small>push approvals</small></h1>
+  </header>
+  <section class="panel">
+    <div class="hd"><h2>The code on the box's terminal</h2><span class="sp"></span><span id="who" class="pill acc" hidden></span></div>
+    <div class="bd">
+      <p class="muted small">Type the 8 digits <code>sudo claude-push enroll</code> shows. A wrong code closes this window.</p>
+      <div class="code-row">
+        <input id="code" class="code-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8"
+          spellcheck="false" aria-label="The 8-digit code">
+        <button id="go" class="btn primary" type="button">Add a passkey</button>
+      </div>
+      <p id="note" class="note" aria-live="polite"></p>
+    </div>
+  </section>
+  <ol class="steps muted small">
+    <li>Your device asks twice: once to make the passkey, once to prove it holds it.</li>
+    <li>Then confirm on the box's terminal: it shows the key and asks y/N.</li>
+  </ol>
+  <details class="x how">
+    <summary>Which passkey, and why twice</summary>
+    <div class="xb">
+      <p>A phone's passkey or a security key works. It must verify you (a PIN, fingerprint or face): a YubiKey needs
+        its FIDO2 PIN set for this, or the box refuses it.</p>
+      <p>The second prompt signs a fresh challenge with the new key, so the box knows the key it stores is one your
+        device holds. Nothing is added until you answer y on the box.</p>
+    </div>
+  </details>
+</div></div>
+</body>
+</html>

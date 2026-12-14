@@ -184,3 +184,62 @@ export function request(port, o = {}) {
   }
   return raw(port, [...lines, ...(o.headers ?? []), '', body].join('\r\n'));
 }
+
+// --- enrollment (chunk 5) ---
+export const BE = 0x08, BS = 0x10;
+export const EORIGIN = `https://box.${RP}:9444`;
+export const EHOST = EORIGIN.slice('https://'.length);
+// A test root with the enroll origin and port 0 (any free port; the process says it on stderr), and keys enrolled.
+export function enrollRoot(dir, keys = []) {
+  const root = makeRoot(dir, keys);
+  put(root, 'etc/selfhost-box/claude-push/enroll-origin', `${EORIGIN}\n`);
+  put(root, 'etc/selfhost-box/claude-push/enroll-port', '0\n');
+  return root;
+}
+// A software authenticator's create(), answered as a browser does (plan 1.9.1 c): the finish body for key, the
+// challenge bytes chal and token. o: rp, origin, type, flags (default UP|UV|AT|BE|BS), aaguid (16 bytes), idInAd (the
+// credential id written into authenticatorData), alg, spki (bytes), cdExtra, rawId, ext (bytes after the COSE key).
+export function attest(key, chal, token, o = {}) {
+  const raw = Buffer.from(key.id, 'base64url');
+  const idAd = o.idInAd ?? raw;
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(idAd.length);
+  const spki = o.spki ?? Buffer.from(key.entry.spki, 'base64url');
+  // a COSE EC2 key from the SPKI's point: not read by the box (R7), there so the bytes are shaped as a real one
+  const cose = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]), spki.subarray(27, 59),
+    Buffer.from([0x22, 0x58, 0x20]), spki.subarray(59, 91)]);
+  const ad = Buffer.concat([sha256(o.rp ?? RP), Buffer.from([o.flags ?? (UP | UV | AT | BE | BS)]), Buffer.alloc(4),
+    o.aaguid ?? Buffer.alloc(16), len, idAd, cose, o.ext ?? Buffer.alloc(0)]);
+  const cd = Buffer.from(JSON.stringify({ type: o.type ?? 'webauthn.create', challenge: b64u(chal), origin: o.origin ?? EORIGIN,
+    crossOrigin: false, ...o.cdExtra }));
+  return { token, rawId: o.rawId ?? key.id, clientDataJSON: b64u(cd), authenticatorData: b64u(ad), publicKey: b64u(spki),
+    publicKeyAlgorithm: o.alg ?? -7 };
+}
+// The proof (plan 1.9.1 d): key's get() over the box's second challenge (bytes), as the prove body. o: assertion's.
+export function proof(key, chal, token, o = {}) {
+  const { credential, clientDataJSON, authenticatorData, signature } = assertion(key, { id: undefined }, { chal, origin: EORIGIN, ...o });
+  return { token, assertion: { credential, clientDataJSON, authenticatorData, signature } };
+}
+// `claude-push --test-root ROOT enroll LABEL`: port (from stderr) and code (from stdout) as promises; answer(text)
+// writes to its stdin (the y/N); out() and err() its text so far.
+export function startEnroll(root, label = 'phone', file = PUSH) {
+  const proc = spawn('python3', ['-I', '-B', file, '--test-root', root, 'enroll', label], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  proc.stdout.on('data', (d) => { out += d; });
+  proc.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((res) => proc.on('exit', (code, sig) => res(code ?? sig)));
+  const wait = (f) => new Promise((res, rej) => {
+    let n = 0;
+    const g = () => { const v = f(); if (v != null) res(v); else if (n++ > 500 || proc.exitCode !== null) rej(new Error(`enroll: ${out}\n${err}`)); else setTimeout(g, 20); };
+    g();
+  });
+  const port = wait(() => { const m = err.match(/listening on 127\.0\.0\.1:(\d+)/); return m ? Number(m[1]) : null; });
+  const code = wait(() => { const m = out.match(/^Code: (\d{8}) /m); return m ? m[1] : null; });
+  port.catch(() => {}); // awaited by the test, or never (a window that ends before its code)
+  code.catch(() => {});
+  return { proc, port, code, exited, out: () => out, err: () => err, answer: (t) => proc.stdin.end(t),
+    stop: (sig = 'SIGTERM') => { proc.kill(sig); return exited; } };
+}
+// A request as the enroll page sends it (its host; its Origin on a POST). o: as request's.
+export const ereq = (port, o = {}) => request(port, { host: EHOST,
+  origin: (o.method ?? (o.body === undefined ? 'GET' : 'POST')) === 'POST' ? EORIGIN : null, ...o });

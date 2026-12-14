@@ -14,11 +14,17 @@ or claude-push).
                                  prepare, expire, verify, push, the view, the results (see tick() below)
   [--test-root D] page           as claude-push-web (claude-push-web.service): the approval page on fd 3, the
                                  socket unit's 127.0.0.1 listener (plan 1.4); reads the view, writes the inbox
-  enroll, list, revoke, keys, selftest   later chunks (plan section 6), not built yet
+  [--test-root D] enroll LABEL   as root, on a terminal: add a passkey (plan 1.9.1; see enroll() below)
+  [--test-root D] list           as root: the enrolled keys, revoked ones included
+  [--test-root D] revoke ID      as root: mark the key whose id is or starts with ID (8 or more characters)
+                                 revoked; the entry stays (append-only, plan 1.5)
+  [--test-root D] keys [--check] as root: the pusher's GitHub write deploy keys, made if missing and printed
+                                 with the page that adds each; --check proves each can write (plan 1.9.5)
+  selftest                       chunk 6 (plan section 6), not built yet
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
-import base64, fcntl, hashlib, http.server, json, os, pwd, re, secrets, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time
+import base64, fcntl, hashlib, http.server, json, os, pwd, re, secrets, select, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time
 
 OPENSSL = '/usr/bin/openssl'
 PUSHER = 'claude-push'
@@ -237,6 +243,11 @@ class Box:
         # rendered by install, root's; last-bad (`bad <unix>`), written by the minute check (chunk 6)
         s.targets, s.cap, s.lastbad = etc + '/targets', etc + '/cap', root + '/run/claude-push-check/last-bad'
         s.pageport = etc + '/page-port'    # PUSHGATE_LOCAL_PORT, rendered by install like targets and cap (chunk 4)
+        # chunk 5, rendered by install (chunk 6): the enroll origin (https://<the box's tailnet name>:<PUSHGATE_ENROLL_
+        # HTTPS_PORT>) and the enroll listener's port (PUSHGATE_ENROLL_LOCAL_PORT)
+        s.enrollorigin, s.enrollport = etc + '/enroll-origin', etc + '/enroll-port'
+        s.enrolllock, s.credslock = root + '/run/claude-push-enroll.lock', root + '/run/claude-push-creds.lock'
+        s.keys = s.home + '/keys'
         s.inbox, s.view = root + '/var/lib/claude-push-inbox', root + '/var/lib/claude-push-view/view.json'
         st = s.home + '/state'
         s.lastpoll, s.lasttick, s.stuck, s.sent = st + '/last-poll', st + '/last-tick', st + '/inbox-stuck', st + '/sent.json'
@@ -404,22 +415,27 @@ def check_code(box, now):
     return None if m and 0 <= now - int(m.group(2)) < CHECK_MAX else 'serve-unchecked'
 
 
+def creds_of(j):
+    """{id: entry} of a credentials.json object (plan 1.5); ValueError when it is not exactly the format or holds an
+    id twice. The id is checked to be a string before it is looked up (a list there would not be hashable)."""
+    if not isinstance(j, dict) or sorted(j) != ['keys', 'v'] or not isint(j['v']) or j['v'] != 1 or not isinstance(j['keys'], list):
+        raise ValueError('not a credentials file')
+    out = {}
+    for k in j['keys']:
+        if not (isinstance(k, dict) and sorted(k) == sorted(CRED_KEYS) and isinstance(k['id'], str) and k['id'] not in out
+                and LABEL(k['label']) and spki_ok(b64u_dec(k['spki'], 91, 91)) and AAGUID(k['aaguid']) and type(k['be']) is bool
+                and type(k['bs']) is bool and isinstance(k['added'], str) and (k['revoked'] is None or isinstance(k['revoked'], str))):
+            raise ValueError('not a key entry, or an id twice')
+        b64u_dec(k['id'], 1, CRED_MAX)
+        out[k['id']] = k
+    return out
+
+
 def load_creds(box):
     """credentials.json (plan 1.5, root's) as {id: entry}; None when missing, unreadable, not exactly the
     format, or holding an id twice (every approval then refused no-keys, silent failure 11)."""
     try:
-        j = jload(read_file(box.creds, CONF_MAX, box.trust) or b'null')
-        if not isinstance(j, dict) or sorted(j) != ['keys', 'v'] or not isint(j['v']) or j['v'] != 1 or not isinstance(j['keys'], list):
-            return None
-        out = {}
-        for k in j['keys']:
-            if not (isinstance(k, dict) and sorted(k) == sorted(CRED_KEYS) and k['id'] not in out and LABEL(k['label'])
-                    and spki_ok(b64u_dec(k['spki'], 91, 91)) and AAGUID(k['aaguid']) and type(k['be']) is bool
-                    and type(k['bs']) is bool and isinstance(k['added'], str) and (k['revoked'] is None or isinstance(k['revoked'], str))):
-                return None
-            b64u_dec(k['id'], 1, CRED_MAX)
-            out[k['id']] = k
-        return out or None
+        return creds_of(jload(read_file(box.creds, CONF_MAX, box.trust) or b'null')) or None
     except (OSError, ValueError):
         return None
 
@@ -1012,6 +1028,21 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             return s.answer(403, {'error': 'bad-origin'})
         return by_host[hs[0]]
 
+    def read_body(s):
+        """A POST's body: (0, bytes), or (status, error answer) for a missing or doubled Content-Length or any
+        Transfer-Encoding (411), over INBOX_MAX (413), a Content-Type other than application/json (415), or fewer
+        bytes than announced (400)."""
+        cl, ct = s.headers.get_all('Content-Length') or [], s.headers.get_all('Content-Type') or []
+        if s.headers.get_all('Transfer-Encoding') or len(cl) != 1 or not re.fullmatch(r'[0-9]{1,9}', cl[0]):
+            return 411, {'error': 'length-required'}
+        n = int(cl[0])
+        if n > INBOX_MAX:
+            return 413, {'error': 'too-big'}
+        if len(ct) != 1 or ct[0].strip().lower() != 'application/json':
+            return 415, {'error': 'not-json'}
+        body = s.rfile.read(n)
+        return (0, body) if len(body) == n else (400, {'error': 'bad-message'})
+
     def view(s):
         """The view as the tick wrote it (the pusher's file, read without following a link), or None."""
         try:
@@ -1047,18 +1078,12 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         m = API.fullmatch(s.path)
         if not m:
             return s.answer(404, {'error': 'not-found'})
-        cl, ct = s.headers.get_all('Content-Length') or [], s.headers.get_all('Content-Type') or []
-        if s.headers.get_all('Transfer-Encoding') or len(cl) != 1 or not re.fullmatch(r'[0-9]{1,9}', cl[0]):
-            return s.answer(411, {'error': 'length-required'})
-        n = int(cl[0])
-        if n > INBOX_MAX:
-            return s.answer(413, {'error': 'too-big'})
-        if len(ct) != 1 or ct[0].strip().lower() != 'application/json':
-            return s.answer(415, {'error': 'not-json'})
-        body = s.rfile.read(n)
+        st, body = s.read_body()
+        if st:
+            return s.answer(st, body)
         kind, rid = m.groups()
         try:
-            ok = len(body) == n and page_body(jload(body), kind, rid)
+            ok = page_body(jload(body), kind, rid)
         except ValueError:
             ok = False
         if not ok:
@@ -1124,9 +1149,651 @@ def page(box):
     PageServer(sock, box, pusher).serve_forever()
 
 
+# --- enrollment (plan 1.9.1; chunk 5) ---
+# Root's command, on the box's terminal. It serves its own two static files (beside the page's, root-owned) on a
+# listener of its own for one window, and writes credentials.json, the only file it changes. The proof's sign count
+# is not stored: counters.json is the pusher's own file (approve_checks), where a count of 0 or one above it passes.
+
+ENROLL_STATIC = {'/': 'enroll.html', '/enroll.html': 'enroll.html', '/enroll.js': 'enroll.js', '/style.css': 'style.css'}
+ENROLL_WINDOW, ENROLL_ASK, ENROLL_CONN = 600, 300, 8    # plan 1.9.1: the window is 10 minutes
+REG_AD_MAX = 4096       # a registration's authenticatorData: 55 bytes, the credential id (to 1023), its COSE key, extensions
+BE, BS = 0x08, 0x10     # backup eligible, backed up (WebAuthn L3, 6.1)
+FINISH_KEYS = ('authenticatorData', 'clientDataJSON', 'publicKey', 'publicKeyAlgorithm', 'rawId', 'token')
+PROVE_KEYS = ('authenticatorData', 'clientDataJSON', 'credential', 'signature')
+SIGS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+# What the page and the terminal say for a refusal (any other code: "Refused (<code>).")
+ENROLL_SAY = {
+    'bad-code': 'Wrong code.', 'used': 'The code was already used once.', 'bad-token': 'This page is not the one that entered the code.',
+    'out-of-order': 'The steps came out of order.', 'bad-host': 'Not the enroll address.',
+    'bad-origin': 'The request or the passkey came from another address than the enroll page.',
+    'no-up': 'The authenticator did not report a touch or tap (user presence).',
+    'no-uv': 'UV not given: the authenticator did not verify you (a PIN, fingerprint or face). A YubiKey needs a FIDO2 PIN for this.',
+    'no-at': 'The authenticator sent no new key.', 'bad-alg': 'The passkey does not use ES256 (P-256), the only kind the box checks.',
+    'bad-key': 'The public key is not an uncompressed P-256 key.', 'id-mismatch': "The key's id differs from the one the browser reported.",
+    'already-enrolled': 'This passkey is already enrolled (revoked ones included).',
+    'other-key': 'The proof was signed by another passkey than the one just made.',
+    'bad-signature': "The proof's signature did not check against the new key.", 'closed': 'This enrollment window is closed.',
+    'bad-challenge': 'The passkey signed another challenge than this window gave (an old or another page?).',
+    'bad-type': 'The browser reported another kind of WebAuthn step than the one asked.',
+    'cross-origin': 'The passkey was used from inside another site (a frame), which is refused.',
+    'bad-rp': 'The passkey was made for another site name (RP ID) than the box.',
+    'bad-authdata': "The authenticator's data is malformed or inconsistent.",
+    'bad-encoding': 'The page sent data in a wrong format.', 'bad-message': 'The page sent a malformed request.',
+    'not-found': 'No such step.', 'length-required': 'The page sent a malformed request.',
+    'too-big': 'The page sent too much data.', 'not-json': 'The page sent a malformed request.',
+}
+CLOSED_TAIL = ' Nothing was added; this window is closed. Start a new one on the box: sudo claude-push enroll <label>.'
+
+
+class ServeRefused(Exception):
+    """The Serve mapping was not made and nothing was changed (so there is nothing to remove)."""
+
+
+def enroll_serve(box, on, https, local):
+    """The one place enrollment touches Tailscale Serve (plan 1.9.1, 1.9.6). on: check the Serve state, then map
+    https://<this box>:<https> to http://127.0.0.1:<local>; raises ServeRefused when it refused before changing
+    anything, any other error once a change may have begun. off: remove exactly that mapping (`tailscale serve
+    --https=<https> off`, never `serve reset`). enroll() calls off after every on that did not raise ServeRefused.
+    Live: chunk 6 wires the commands and their checks; until then on refuses and nothing is mapped. Under a test
+    root a double: each call appends `map <https> <local>` or `unmap <https>` to <root>/serve.log; the file
+    serve-refuse makes on refuse first (nothing logged), serve-fail-map makes on fail after logging (a mapping half
+    made), serve-fail-unmap makes off fail after logging."""
+    if not box.root:
+        if on:
+            raise ServeRefused('the Serve mapping is not wired yet (plan section 6, chunk 6)')
+        return
+    if on and os.path.lexists(box.root + '/serve-refuse'):
+        raise ServeRefused('the Serve state is not as plan 1.9.6 requires (test double)')
+    with open(box.root + '/serve.log', 'a') as f:
+        f.write(f'map {https} {local}\n' if on else f'unmap {https}\n')
+    if os.path.lexists(box.root + ('/serve-fail-map' if on else '/serve-fail-unmap')):
+        raise OSError('tailscale serve failed (test double)')
+
+
+def enroll_config(box, cfg):
+    """(enroll origin, its https port, the local port) or None. enroll-origin: one exact https origin with an
+    explicit port, its host the RP ID or under it (WebAuthn's rule, as load_config), never an approval origin.
+    enroll-port: 1 to 1023 live (R3: no unprivileged user can bind it first); under a test root 1 to 65535, or 0
+    for any free port (said on stderr)."""
+    eo = load_lines(box.enrollorigin, box.trust, ORIGIN.fullmatch)
+    ep = load_lines(box.enrollport, box.trust, rx(r'0|[1-9][0-9]{0,4}'))
+    if not eo or len(eo) != 1 or not ep or len(ep) != 1:
+        return None
+    h = ORIGIN.fullmatch(eo[0]).group(1)
+    port, local = eo[0][len('https://') + len(h) + 1:], int(ep[0])
+    if not port or int(port) > 65535 or eo[0] in cfg[0] or (h != cfg[1] and not h.endswith('.' + cfg[1])):
+        return None
+    if not (0 < local < 1024 or (box.root and 0 <= local < 65536)):
+        return None
+    return eo[0], int(port), local
+
+
+def check_create(m, c1, origin, rp, known):
+    """Plan 1.9.1's finish checks, in its order, on a body holding exactly FINISH_KEYS (the browser's bytes:
+    rawId, clientDataJSON, authenticatorData from getAuthenticatorData(), publicKey from getPublicKey(), the
+    algorithm from getPublicKeyAlgorithm()). No COSE comparison (R7). Returns (None, the new entry's id, spki,
+    aaguid, be and bs) or (code, None)."""
+    try:
+        raw = b64u_dec(m['rawId'], 1, CRED_MAX)
+        cd = b64u_dec(m['clientDataJSON'], 2, CD_MAX)
+        ad = b64u_dec(m['authenticatorData'], 37, REG_AD_MAX)
+        pk = b64u_dec(m['publicKey'], 1, 1024)
+        c = jload(cd)
+        if not isinstance(c, dict) or not isint(m['publicKeyAlgorithm']):
+            raise ValueError('not an object, or the algorithm not a number')
+    except ValueError:
+        return 'bad-encoding', None
+    if c.get('type') != 'webauthn.create':
+        return 'bad-type', None
+    if c.get('challenge') != b64u(c1):
+        return 'bad-challenge', None
+    if c.get('origin') != origin:
+        return 'bad-origin', None
+    if c.get('crossOrigin', False) is not False or 'topOrigin' in c:
+        return 'cross-origin', None
+    if ad[:32] != hashlib.sha256(rp.encode('ascii')).digest():
+        return 'bad-rp', None
+    fl = ad[32]
+    if not (fl & UP):
+        return 'no-up', None
+    if not (fl & UV):
+        return 'no-uv', None
+    if not (fl & AT) or len(ad) < 55:
+        return 'no-at', None
+    if fl & BS and not fl & BE:     # WebAuthn L3 6.1.3: backed up but not backup eligible is not a valid pair
+        return 'bad-authdata', None
+    if m['publicKeyAlgorithm'] != -7:
+        return 'bad-alg', None
+    if not spki_ok(pk):
+        return 'bad-key', None
+    n = int.from_bytes(ad[53:55], 'big')   # rpIdHash 32, flags 1, count 4, AAGUID 16, then the id's length
+    if not 1 <= n <= CRED_MAX or 55 + n > len(ad) or ad[55:55 + n] != raw:
+        return 'id-mismatch', None
+    rid = b64u(raw)
+    if rid in known:
+        return 'already-enrolled', None
+    return None, {'id': rid, 'spki': b64u(pk), 'aaguid': ad[37:53].hex(), 'be': bool(fl & BE), 'bs': bool(fl & BS)}
+
+
+def say(m): print(m, flush=True)
+
+
+def enroll_words(code): return ENROLL_SAY.get(code, f'Refused ({code}).')
+
+
+class Flow:
+    """One enroll window (plan 1.9.1): code, then options (c1 and the token given), then proving (c2 given), then
+    proved; any refused POST closes it. Every step runs under s.lock; s.done is set once it is proved or closed."""
+    def __init__(s, label, origin, rp, known, tmp):
+        s.label, s.origin, s.host, s.rp, s.known, s.tmp = label, origin, origin[len('https://'):], rp, known, tmp
+        s.code = f'{secrets.randbelow(10 ** 8):08d}'
+        s.token, s.user, s.c1, s.c2 = secrets.token_hex(16), secrets.token_bytes(16), secrets.token_bytes(32), None
+        s.step, s.why, s.new = 'code', None, None
+        s.lock, s.done = threading.Lock(), threading.Event()
+
+    def close(s, why):
+        if s.step not in ('proved', 'closed'):
+            s.step, s.why = 'closed', why
+            s.done.set()
+
+    def token_ok(s, m):
+        t = m.get('token')
+        return isinstance(t, str) and secrets.compare_digest(t.encode('utf-8'), s.token.encode('ascii'))
+
+    def options(s, m):
+        if s.step != 'code':
+            return 409, {'error': 'used'}
+        c = m.get('code')
+        if sorted(m) != ['code'] or not isinstance(c, str) or not secrets.compare_digest(c.encode('utf-8'), s.code.encode('ascii')):
+            return 403, {'error': 'bad-code'}
+        s.step = 'options'
+        say('enroll: the code was entered; waiting for the new passkey')
+        return 200, {'token': s.token, 'publicKey': {
+            'rp': {'id': s.rp, 'name': 'claude-push'},
+            'user': {'id': b64u(s.user), 'name': s.label, 'displayName': s.label},
+            'challenge': b64u(s.c1), 'pubKeyCredParams': [{'type': 'public-key', 'alg': -7}], 'timeout': 120000,
+            'attestation': 'none', 'authenticatorSelection': {'userVerification': 'required', 'residentKey': 'discouraged'},
+            'excludeCredentials': [{'type': 'public-key', 'id': i} for i in sorted(s.known)]}}
+
+    def finish(s, m):
+        if s.step != 'options':
+            return 409, {'error': 'out-of-order'}
+        if not s.token_ok(m):
+            return 403, {'error': 'bad-token'}
+        if sorted(m) != list(FINISH_KEYS):
+            return 400, {'error': 'bad-message'}
+        code, new = check_create(m, s.c1, s.origin, s.rp, s.known)
+        if code:
+            return 403, {'error': code}
+        s.step, s.new, s.c2 = 'proving', new, secrets.token_bytes(32)
+        say('enroll: a new passkey came in; waiting for its proof (the second prompt)')
+        return 200, {'challenge': b64u(s.c2), 'rpId': s.rp, 'credential': new['id']}
+
+    def prove(s, m):
+        if s.step != 'proving':
+            return 409, {'error': 'out-of-order'}
+        if not s.token_ok(m):
+            return 403, {'error': 'bad-token'}
+        a = m.get('assertion')
+        if sorted(m) != ['assertion', 'token'] or not isinstance(a, dict) or sorted(a) != list(PROVE_KEYS):
+            return 400, {'error': 'bad-message'}
+        if a['credential'] != s.new['id']:
+            return 403, {'error': 'other-key'}
+        code, _ = verify_assertion(a, s.c2, [s.origin], s.rp, b64u_dec(s.new['spki'], 91, 91), s.tmp)
+        if code:
+            return 403, {'error': code}
+        s.step = 'proved'
+        s.done.set()
+        return 200, {'ok': True}
+
+
+class EnrollHandler(PageHandler):
+    """The window's listener. Every request: exactly one Host, the enroll origin's (else 421); an Origin, when
+    sent, that origin (else 403). GET serves ENROLL_STATIC only and never changes the window. POST: an Origin,
+    Sec-Fetch-Site same-origin when sent, /options, /finish or /prove, read_body's rules, a JSON object; a POST
+    refused for any reason closes the window (plan 1.9.1); once it is closed every POST gets 410."""
+    def log_message(s, fmt, *a): pass       # the terminal shows the steps (say), not each request
+
+    def where(s):
+        f = s.server.flow
+        hs, os_ = s.headers.get_all('Host') or [], s.headers.get_all('Origin') or []
+        if len(hs) != 1 or hs[0] != f.host or not s.path.startswith('/'):
+            return 421, 'bad-host'
+        if len(os_) > 1 or (os_ and os_[0] != f.origin):
+            return 403, 'bad-origin'
+        return None
+
+    def do_GET(s):
+        bad = s.where()
+        if bad:
+            return s.answer(bad[0], {'error': bad[1]})
+        if s.headers.get_all('Content-Length') or s.headers.get_all('Transfer-Encoding'):
+            return s.answer(400, {'error': 'body-on-get'})
+        name = ENROLL_STATIC.get(s.path.partition('?')[0])
+        if name is None:
+            return s.answer(404, {'error': 'not-found'})
+        try:
+            b = read_file(f'{PAGE_DIR}/{name}', STATIC_MAX, s.server.box.trust)
+        except (OSError, ValueError):
+            b = None
+        if b is None:
+            return s.answer(500, {'error': 'static'})
+        s.answer(200, b, CTYPE[name.rsplit('.', 1)[1]])
+
+    def post(s, f):
+        if f.step in ('proved', 'closed'):
+            return 410, {'error': 'closed'}
+        bad = s.where()
+        if bad:
+            return bad[0], {'error': bad[1]}
+        if not s.headers.get_all('Origin') or any(v != 'same-origin' for v in s.headers.get_all('Sec-Fetch-Site') or []):
+            return 403, {'error': 'bad-origin'}
+        if s.path not in ('/options', '/finish', '/prove'):
+            return 404, {'error': 'not-found'}
+        st, body = s.read_body()
+        if st:
+            return st, body
+        try:
+            m = jload(body)
+        except ValueError:
+            m = None
+        if not isinstance(m, dict):
+            return 400, {'error': 'bad-message'}
+        return getattr(f, s.path[1:])(m)
+
+    def do_POST(s):
+        f = s.server.flow
+        with f.lock:
+            st, ans = s.post(f)
+            if st not in (200, 410):
+                f.close(ans['error'])
+                say(f"enroll: refused {printable(s.path, 20)}: {ans['error']}: {enroll_words(ans['error'])}")
+        if st != 200:
+            ans = dict(ans, message=enroll_words(ans['error']) + CLOSED_TAIL)
+        s.answer(st, ans)
+
+
+class EnrollServer(PageServer):
+    """At most ENROLL_CONN connections at once. Handler threads are joined at server_close, so an answer in
+    flight is sent before the mapping goes."""
+    daemon_threads = False
+
+    def __init__(s, sock, box, flow):
+        socketserver.BaseServer.__init__(s, sock.getsockname(), EnrollHandler)
+        s.socket, s.box, s.flow = sock, box, flow
+        s.slots = threading.BoundedSemaphore(ENROLL_CONN)
+
+
+class Stopped(BaseException):
+    """A signal during enroll (Ctrl-C, a hangup, a stop): the window ends, nothing is added."""
+
+
+def on_signal(sig, frame): raise Stopped(signal.Signals(sig).name)
+
+
+def synced_words(be, bs):
+    if be and bs:
+        return 'synced passkey (backed up; it can be on your other devices)'
+    return 'can be synced, not backed up yet' if be else 'device-bound (lives only on this authenticator)'
+
+
+def aaguid_words(a):
+    return f'{a} (all zeros: the authenticator does not say its model)' if a == '0' * 32 else f'{a} (its model)'
+
+
+def read_creds(box):
+    """credentials.json strictly, for root's commands: (the object, {id: entry}); a missing file is an empty list.
+    OSError or ValueError when it is not exactly the format (the command then refuses, nothing changed)."""
+    b = read_file(box.creds, CONF_MAX, box.trust)
+    j = {'v': 1, 'keys': []} if b is None else jload(b)
+    return j, creds_of(j)
+
+
+def creds_lock(box):
+    fd = os.open(box.credslock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def write_creds(box, keys):
+    """The whole file, atomically (write_bytes), 0644 (the pusher reads it); in root's folder only (plan 1.3).
+    Signals are ignored while it is written."""
+    j = {'v': 1, 'keys': keys}
+    creds_of(j)
+    d = os.path.dirname(box.creds)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != box.trust or st.st_mode & 0o022:
+        raise ValueError(f'{d} is not a folder of uid {box.trust} that only it can write')
+    old = [signal.signal(sg, signal.SIG_IGN) for sg in SIGS]
+    try:
+        write_json(box.creds, j, mode=0o644)
+    finally:
+        for sg, h in zip(SIGS, old):
+            signal.signal(sg, h)
+
+
+def utc_now(): return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def ask(prompt, limit):
+    """y or yes (any case) within limit seconds is yes; anything else, end of input or no answer is no."""
+    print(prompt, end='', flush=True)
+    r, _, _ = select.select([sys.stdin], [], [], limit)
+    if not r:
+        print()
+        return False
+    return sys.stdin.readline().strip().lower() in ('y', 'yes')
+
+
+def enroll(box, label):
+    """Plan 1.9.1. Refuses before anything is mapped unless: the label passes, live on a terminal, the RP ID, the
+    origins and the enroll origin and port are set, credentials.json is missing or exactly the format, and no other
+    enroll holds the lock. Then the listener, the mapping (removed on every exit once made: cleanup), the code on
+    the terminal and the window; once proved the mapping goes, the terminal shows the key and asks; yes appends
+    the entry under the creds lock. Exit 0 only when a key was added."""
+    if not LABEL(label):
+        fail(2, 'refused: a label is 1 to 64 of A-Z a-z 0-9 space . _ -, starting with a letter or digit')
+    if not box.root and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        fail(2, 'refused: enroll runs on a terminal (it shows the code there and asks there)')
+    cfg = load_config(box)
+    if cfg is None:
+        fail(2, f'refused: no RP ID or approval origins in {box.rp} and {box.origins}')
+    ec = enroll_config(box, cfg)
+    if ec is None:
+        fail(2, f'refused: no enroll origin or port in {box.enrollorigin} and {box.enrollport} (live port: 1 to 1023)')
+    origin, https, port = ec
+    try:
+        _, known = read_creds(box)
+    except (OSError, ValueError) as e:
+        fail(2, f'refused: {box.creds} is not a credentials file ({e}); nothing was changed')
+    lk = os.open(box.enrolllock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)      # held until the process ends, past the unmap
+    except BlockingIOError:
+        fail(2, f'refused: another enroll is running (it holds {box.enrolllock})')
+    window = ENROLL_WINDOW
+    if box.root:
+        w = load_lines(box.root + '/enroll-window', box.trust, rx(r'[1-9][0-9]{0,3}'))
+        window = int(w[0]) if w else window
+    tmp, sock, srv, mapped, unmap_err, local = None, None, None, False, None, port
+    old = [signal.signal(sg, on_signal) for sg in SIGS]
+
+    def cleanup():
+        """Idempotent: signals off, the listener stopped (answers in flight sent), then the mapping removed."""
+        nonlocal srv, sock, mapped, unmap_err
+        for sg in SIGS:
+            signal.signal(sg, signal.SIG_IGN)
+        if srv:
+            srv.shutdown()
+            srv.server_close()
+            srv = sock = None
+        if sock:
+            sock.close()
+            sock = None
+        if mapped:
+            mapped = False
+            try:
+                enroll_serve(box, False, https, local)
+            except Exception as e:    # said loudly below; the exit is 1
+                unmap_err = f'{type(e).__name__}: {e}'
+        for sg in SIGS:
+            signal.signal(sg, on_signal)
+
+    flow, why = None, None
+    try:
+        tmp = tempfile.mkdtemp(dir=box.root + '/run', prefix='claude-push-enroll-')
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('127.0.0.1', port))
+        sock.listen(16)
+        local = sock.getsockname()[1]
+        if box.root:
+            log(f'enroll: listening on 127.0.0.1:{local}')
+        flow = Flow(label, origin, cfg[1], set(known), tmp)
+        srv = EnrollServer(sock, box, flow)
+        threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.2}, daemon=True).start()
+        mapped = True
+        try:
+            enroll_serve(box, True, https, local)
+        except ServeRefused as e:
+            mapped = False
+            raise RuntimeError(f'Serve: {e}; nothing was mapped')
+        say(f'Open this on the device with the passkey (a phone, or this PC with the YubiKey):\n  {origin}/')
+        say(f'Code: {flow.code}   (the window closes in {window // 60}:{window % 60:02d} min, after a wrong code, or on Ctrl-C)')
+        if not flow.done.wait(window):
+            with flow.lock:
+                flow.close('timeout')
+        cleanup()
+        if flow.step != 'proved':
+            why = 'the window ran out' if flow.why == 'timeout' else f'{flow.why}: {enroll_words(flow.why)}'
+    except Stopped as e:
+        why = f'stopped ({e})'
+    except (OSError, RuntimeError) as e:
+        why = str(e)
+    finally:
+        while True:     # a signal between cleanup's first lines would skip the rest: run it again
+            try:
+                cleanup()
+                break
+            except Stopped:
+                continue
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if unmap_err:
+        print(f'claude-push: THE ENROLL MAPPING MAY STILL BE ON: removing https port {https} failed ({unmap_err}). '
+              f'Run: sudo tailscale serve --https={https} off', file=sys.stderr)
+        fail(1, 'nothing was added')
+    if why:
+        fail(1, f'closed: {why}. Nothing was added.')
+    n = flow.new
+    say(f'\nThe new passkey passed (it signed the box\'s second challenge with the key it sent):\n'
+        f'  label:   {label}\n  id:      {n["id"][:12]}...\n  AAGUID:  {aaguid_words(n["aaguid"])}\n'
+        f'  kind:    {synced_words(n["be"], n["bs"])}')
+    try:
+        yes = ask('Add it to the keys that can approve pushes? [y/N] ', ENROLL_ASK)
+    except Stopped:
+        yes = False
+    if not yes:
+        fail(1, 'not added.')
+    fd = creds_lock(box)
+    try:
+        j, have = read_creds(box)
+        if n['id'] in have:
+            fail(1, 'not added: that passkey was enrolled meanwhile')
+        write_creds(box, j['keys'] + [{'id': n['id'], 'label': label, 'spki': n['spki'], 'aaguid': n['aaguid'],
+                                      'be': n['be'], 'bs': n['bs'], 'added': utc_now(), 'revoked': None}])
+    except (OSError, ValueError) as e:
+        fail(1, f'not added: {box.creds}: {e}')
+    finally:
+        os.close(fd)
+    for sg, h in zip(SIGS, old):
+        signal.signal(sg, h)
+    say(f'added: {label} ({n["id"][:12]}...); {len(have) + 1} keys in {box.creds}')
+
+
+def list_keys(box):
+    try:
+        j, _ = read_creds(box)
+    except (OSError, ValueError) as e:
+        fail(1, f'{box.creds} is not a credentials file ({e})')
+    if not j['keys']:
+        say('No passkey is enrolled (sudo claude-push enroll <label>).')
+    for k in j['keys']:
+        st = f"revoked {k['revoked']}" if k['revoked'] else 'active'
+        say(f"{k['id'][:12]}  {k['label']}  {st}  added {k['added']}\n"
+            f"    {synced_words(k['be'], k['bs'])}; AAGUID {aaguid_words(k['aaguid'])}")
+
+
+def revoke(box, arg):
+    """Marks one key revoked (plan 1.5: the entry stays, append-only). arg: its id, or a prefix of 8 or more
+    characters that matches exactly one key."""
+    if not (B64U(arg) and 8 <= len(arg) <= 2 * CRED_MAX):
+        fail(2, 'refused: give the id, or its first 8 or more characters, as `claude-push list` shows it')
+    fd = creds_lock(box)
+    try:
+        j, _ = read_creds(box)
+        hits = [i for i, k in enumerate(j['keys']) if k['id'].startswith(arg)]
+        if len(hits) != 1:
+            fail(1, f'refused: {len(hits)} keys match {arg}' + ('; give more characters' if hits else ''))
+        k = j['keys'][hits[0]]
+        if k['revoked']:
+            fail(1, f"refused: {k['label']} ({k['id'][:12]}) was revoked at {k['revoked']}")
+        keys = [dict(x, revoked=utc_now()) if i == hits[0] else x for i, x in enumerate(j['keys'])]
+        write_creds(box, keys)
+    except (OSError, ValueError) as e:
+        fail(1, f'nothing changed: {box.creds}: {e}')
+    finally:
+        os.close(fd)
+    say(f"revoked: {k['label']} ({k['id'][:12]}); its entry stays in {box.creds}")
+    if not any(x['revoked'] is None for x in keys):
+        say('No active passkey is left: every approval is refused until one is enrolled.')
+
+
+# --- the pusher's GitHub keys (plan 1.9.5; chunk 5) ---
+
+# GitHub's ssh host key: claude-vm-git.sh's GH_HOSTKEY (https://api.github.com/meta, checked 2026-12-03); a test
+# holds the two equal.
+GH_HOSTKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+EDPUB = re.compile(r'(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [ -~]*)?\n?')
+# A ref advertisement's first line (git's pack protocol v0): 4 hex of pkt length, 40 hex, a space, then refs/, or
+# capabilities^{} for an empty repo. GitHub sends it for git-receive-pack only to a key that may write.
+ADV = re.compile(rb'[0-9a-f]{4}[0-9a-f]{40} (refs/|capabilities\^\{\})')
+REPOS_LINE = re.compile(r'([A-Za-z0-9-]+/[A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+(public|private)(\s.*)?')
+KEYS_LIMIT = 60
+
+
+def host_repos(box):
+    """The host's guest/repos.conf beside this file (claude-vm-git.sh's HREPOS, read_host_repos's rule): [(slug,
+    repo)], every repo, public and private (the pusher writes to each). Under a test root <root>/repos.conf."""
+    p = box.root + '/repos.conf' if box.root else os.path.join(os.path.dirname(os.path.realpath(__file__)), 'guest', 'repos.conf')
+    out = []
+    for n, line in enumerate((read_file(p, CONF_MAX, box.trust) or b'').decode('ascii').split('\n'), 1):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        m = REPOS_LINE.fullmatch(line.strip())
+        if not m or '..' in m.group(1):
+            raise ValueError(f"{p} line {n} is not '<owner/repo> public|private [<parent> <path>]'")
+        out.append((m.group(1), m.group(1).split('/', 1)[1]))
+    if not out:
+        raise ValueError(f'{p} is missing or lists no repo')
+    return out
+
+
+def as_pusher(box, argv, limit=KEYS_LIMIT):
+    """argv as claude-push through runuser, in a session of its own (a timeout kills the whole group): (exit,
+    stdout, stderr), or (None, b'', why) when it could not start or ran past limit. A fixed environment, cwd /,
+    stdin empty."""
+    try:
+        p = subprocess.Popen([box.root + '/usr/sbin/runuser', '-u', PUSHER, '--', *argv], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
+                             cwd='/', start_new_session=True)
+    except OSError as e:
+        return None, b'', str(e).encode()
+    try:
+        out, err = p.communicate(timeout=limit)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        return None, b'', f'no answer within {limit} s'.encode()
+
+
+def owned_dir(path, uid):
+    st = os.lstat(path)
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700
+
+
+def keys(box, check):
+    """Plan 1.9.5: per repo, keys/gh-<repo> made by claude-push if missing (never over one), then printed with the
+    page that adds it; --check proves each can write instead. Exit 1 when any repo failed."""
+    try:
+        repos = host_repos(box)
+    except (OSError, ValueError) as e:
+        fail(2, f'refused: {e}')
+    pusher = box.trust if box.root else uid_of(PUSHER)
+    if pusher is None:
+        fail(2, f'no user {PUSHER}')
+    try:
+        ok = owned_dir(box.home, pusher)
+        if ok:
+            as_pusher(box, [box.root + '/usr/bin/mkdir', '-p', '-m', '0700', box.keys])
+            ok = owned_dir(box.keys, pusher)
+    except OSError:
+        ok = False
+    if not ok:
+        fail(2, f'refused: {box.home} and {box.keys} must be 0700 folders of {PUSHER} (the install makes the first)')
+    host = re.sub(r'[^A-Za-z0-9.-]', '', socket.gethostname())[:64] or 'box'
+    kh, bad = None, 0
+    try:
+        if check:   # GitHub's pinned key, readable by claude-push, in a folder of root's under /run
+            kh = tempfile.mkdtemp(dir=box.root + '/run', prefix='claude-push-keys-')
+            os.chmod(kh, 0o755)
+            with open(kh + '/known_hosts', 'x') as f:
+                f.write(f'github.com {GH_HOSTKEY}\n')
+            os.chmod(kh + '/known_hosts', 0o644)
+        for slug, repo in repos:
+            k = f'{box.keys}/gh-{repo}'
+            err = key_one(box, k, repo, slug, host, pusher, not check)
+            if not err and check:
+                err = key_check(box, k, slug, kh + '/known_hosts')
+            bad += bool(err)
+            if err:
+                say(f'gh-{repo}: FAIL: {err}')
+            elif check:
+                say(f'gh-{repo}: write allowed')
+    finally:
+        if kh:
+            shutil.rmtree(kh, ignore_errors=True)
+    if bad:
+        fail(1, f'{bad} of {len(repos)} repos failed')
+
+
+def key_one(box, k, repo, slug, host, pusher, show):
+    """The key made if missing (ssh-keygen never runs over an existing file), then checked; printed when show.
+    An error text or None."""
+    made = not os.path.lexists(k)
+    if made:
+        rc, _, err = as_pusher(box, [box.root + '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C',
+                                     f'claude-push write {host}', '-f', k])
+        if rc != 0:
+            return f'ssh-keygen failed: {printable(err.decode("ascii", "replace"), 200)}'
+    try:
+        st = os.lstat(k)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != pusher or stat.S_IMODE(st.st_mode) != 0o600:
+            return f'{k} is not a 0600 file of {PUSHER}'
+        m = EDPUB.fullmatch((read_file(k + '.pub', 4096, pusher) or b'').decode('ascii'))
+    except (OSError, ValueError) as e:
+        return f'{k}.pub: {e}'
+    if not m:
+        return f'{k}.pub is missing or not an ed25519 public key (nothing was changed)'
+    if show:
+        say(f'gh-{repo} ({slug}): {"made now" if made else "already there"}\n  key:    {m.group(1)}\n'
+            f'  title:  claude-push write {host}\n  add at: https://github.com/{slug}/settings/keys/new\n'
+            f'  Allow write access: on')
+    return None
+
+
+def key_check(box, k, slug, kh):
+    """git-receive-pack over ssh with that key alone, GitHub's host key pinned, stdin empty: a ref advertisement
+    means GitHub lets the key write. Nothing is sent back, so nothing is written and no ref is named."""
+    rc, out, err = as_pusher(box, [
+        box.root + '/usr/bin/ssh', '-F', '/dev/null', '-i', k, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+        '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={kh}', '-o', 'GlobalKnownHostsFile=/dev/null',
+        '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'HostKeyAlias=github.com', '-o', 'ForwardAgent=no',
+        '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', '-p', '443',
+        'git@ssh.github.com', f"git-receive-pack '{slug}.git'"])
+    if ADV.match(out):
+        return None
+    last = err.decode('ascii', 'replace').strip().split('\n')[-1] if err.strip() else f'exit {rc}'
+    return f'no write: GitHub sent no ref advertisement ({printable(last, 200)}); add the key with "Allow write access" on'
+
+
 # --- the command line ---
 
-LATER = {'enroll': 5, 'list': 5, 'revoke': 5, 'keys': 5, 'selftest': 6}
+LATER = {'selftest': 6}
 
 
 def fail(code, msg):
@@ -1181,10 +1848,24 @@ def main(argv):
                 fail(2, f'page runs as {WEB} only')
             box = Box()
         page(box)
+    elif (cmd, len(args)) in (('enroll', 1), ('list', 0), ('revoke', 1), ('keys', 0)) or (cmd, args) == ('keys', ['--check']):
+        if box is None:
+            if os.geteuid() != 0:
+                fail(2, f'{cmd} runs as root only (sudo claude-push {cmd})')
+            box = Box()
+        if cmd == 'enroll':
+            enroll(box, args[0])
+        elif cmd == 'list':
+            list_keys(box)
+        elif cmd == 'revoke':
+            revoke(box, args[0])
+        else:
+            keys(box, bool(args))
     elif cmd in LATER:
         fail(2, f'{cmd} is not built yet (plan section 6, chunk {LATER[cmd]})')
     else:
-        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick | page (see the file head)')
+        fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick | page | enroll LABEL | list | '
+                'revoke ID | keys [--check] (see the file head)')
 
 
 if __name__ == '__main__':

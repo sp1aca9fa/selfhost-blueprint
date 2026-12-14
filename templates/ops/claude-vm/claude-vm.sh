@@ -6,6 +6,7 @@
 # that a login shell would run unsandboxed.
 #   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
 #   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
+#   the push gate (W99): push-keys-check: each private repo's VM deploy key proven unable to write
 #   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
@@ -22,7 +23,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
-  echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]" >&2
+  echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]; push gate: push-keys-check" >&2
   echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
   exit 2
@@ -459,6 +460,16 @@ case "$cmd" in
   setup-repos)
     args $# 0 0
     vmt "sudo /usr/local/sbin/vm-setup-repos" ;;
+  push-keys-check)
+    # W99 plan 1.9.5: guest/vm-push-keycheck.sh, as root in the VM: with each private repo's deploy key, GitHub
+    # must refuse git-receive-pack (no ref advertisement, a nonzero exit) after git-upload-pack proved the key
+    # reads. One line per repo, `vm deploy-<repo>: refused` or a FAIL line; its exit code is ours.
+    args $# 0 0
+    set +e
+    vm "sudo /usr/local/sbin/vm-push-keycheck" 2>&1 | clean
+    rc="${PIPESTATUS[0]}"
+    set -e
+    exit "$rc" ;;
   sync)
     # GitHub main into the VM's main (plan section 7; W111 plan piece 2): guest/vm-sync-ops.sh main, as root in
     # the VM, git there as claude with gc and maintenance off (main and origin/main stay the loose refs the

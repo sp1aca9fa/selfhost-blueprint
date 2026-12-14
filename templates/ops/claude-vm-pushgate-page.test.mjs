@@ -329,11 +329,14 @@ test('J3 the small helpers: countdown, size, age', () => {
   assert.deepEqual([PG.ago(10), PG.ago(600), PG.ago(7200), PG.ago(200000)], ['just now', '10 min ago', '2 h ago', '2 d ago']);
 });
 test('J4 the static files hold no inline code or style and no HTML sink (the CSP and Trusted Types refuse them)', () => {
-  const html = fs.readFileSync(join(PAGE, 'index.html'), 'utf8');
-  const js = fs.readFileSync(join(PAGE, 'app.js'), 'utf8');
-  assert.deepEqual(html.match(/<script\b[^>]*>/g), ['<script src="/app.js">']);
-  assert.doesNotMatch(html, /\son[a-z]+=|\sstyle=|<style|javascript:|https?:\/\//i);
-  assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|setTimeout\("|https?:\/\//);
+  for (const [page, script] of [['index.html', 'app.js'], ['enroll.html', 'enroll.js']]) { // the approval page; enrollment's (chunk 5)
+    const html = fs.readFileSync(join(PAGE, page), 'utf8');
+    const js = fs.readFileSync(join(PAGE, script), 'utf8');
+    assert.deepEqual(html.match(/<script\b[^>]*>/g), [`<script src="/${script}">`]);
+    assert.deepEqual(html.match(/<link\b[^>]*>/g), ['<link rel="stylesheet" href="/style.css">']);
+    assert.doesNotMatch(html, /\son[a-z]+=|\sstyle=|<style|javascript:|https?:\/\//i);
+    assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|setTimeout\("|https?:\/\//);
+  }
   assert.doesNotMatch(fs.readFileSync(join(PAGE, 'style.css'), 'utf8'), /@import|url\(/);
-  assert.deepEqual(fs.readdirSync(PAGE).sort(), ['app.js', 'index.html', 'style.css']);
+  assert.deepEqual(fs.readdirSync(PAGE).sort(), ['app.js', 'enroll.html', 'enroll.js', 'index.html', 'style.css']);
 });
