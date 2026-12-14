@@ -1307,7 +1307,7 @@ def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
                 yield from walk(x)
         elif isinstance(v, str):
             yield v
-    hits = lambda n: sum(1 for t in walk(sv) if re.search(rf':0*{n}(?![0-9])', t))
+    hits = lambda n: sum(1 for t in walk(sv) if re.search(rf'(?:^|:)\+?0*{n}(?![0-9])', t))
     extra = (hits(local) > (pg in ('ours', 'ours-funnel'))) or (hits(elocal) > (en in ('ours', 'ours-funnel'))) \
         or hits(https) > 0 or hits(ehttps) > 0
     if op and op != opok:

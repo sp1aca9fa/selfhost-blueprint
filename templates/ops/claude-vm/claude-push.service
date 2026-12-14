@@ -2,6 +2,9 @@
 Description=Claude's VM: the passkey push gate's pusher (W99: reads approvals, pushes approved branches)
 After=network-online.target libvirtd.service
 Wants=network-online.target
+# claude-push.path starts it at each inbox entry; while an install holds the lock each tick exits at once,
+# so no start limit, or the path unit fails and approvals wait for the minute timer (W99 r3)
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 # Its own system user (made by claude-vm-install): it holds the GitHub write keys; tick refuses any other user.

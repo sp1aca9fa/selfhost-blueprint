@@ -293,13 +293,16 @@ test('triage fix 2: the minute check maps a missing page mapping again (bad that
   assert.deepEqual(serve(), mapping('9443', '917'));
   a = drive('watch');
   assert.match(st(), /^ok \d+\n$/, a.out);
-  for (const [sv, code] of [[mapping('9443', '3000'), 'serve-taken'], [{ ...mapping('9443', '917'), AllowFunnel: { [`${HOST}:9443`]: true } }, 'funnel-on']]) {
+  // third round (G34, code-reviewer-3 #1): unmapped page plus a Funnel 443 whose Proxy is a bare port onto ours: never re-mapped
+  const bare = { TCP: { 443: { HTTPS: true } }, Web: { [`${HOST}:443`]: { Handlers: { '/': { Proxy: '917' } } } }, AllowFunnel: { [`${HOST}:443`]: true } };
+  for (const [sv, code] of [[mapping('9443', '3000'), 'serve-taken'], [{ ...mapping('9443', '917'), AllowFunnel: { [`${HOST}:9443`]: true } }, 'funnel-on'], [bare, 'serve-taken']]) {
     w(r('ts/serve.json'), JSON.stringify(sv));
     n = maps();
     a = drive('watch');
     assert.equal(maps(), n, a.out);
     assert.match(st(), new RegExp(`^bad ${code} `));
     assert.doesNotMatch(a.out, /remapped/);
+    assert.equal(tsLog().filter((l) => l.startsWith('serve --bg')).length, n, a.out);
   }
   w(r('ts/serve.json'), '{}');
   w(r('ts/operator'), 'alice');
@@ -340,6 +343,10 @@ test('triage-2 fix 3: an uninstall stopped by a push under way names the uninsta
   assert.match(a.out, /FAIL: a push is under way \(claude-push.service\); run sudo claude-vm-install --uninstall again in a few minutes$/m);
   assert.deepEqual(fs.readdirSync(r('etc/systemd/system')).sort(), units);
   assert.ok(fs.lstatSync(r('usr/local/sbin/claude-push')).isSymbolicLink());
+});
+
+test('third round (G34, adversarial-3 #3): claude-push.service has no start limit, so ticks refused while an install holds the lock never fail claude-push.path', () => {
+  assert.match(fs.readFileSync(join(VM, 'claude-push.service'), 'utf8'), /^\[Unit\]\n(?:[^[\n].*\n|\n)*StartLimitIntervalSec=0\n(?:[^[\n].*\n|\n)*\[Service\]/m);
 });
 
 test('triage-2 fix 4: install.sh replaces the pusher\'s code only between pg_refuse and pg_install/pg_remove', () => {

@@ -414,4 +414,11 @@ test('V24 serve_judge (triage-2 fix 1): a local port followed by ?, # or written
   assert.equal(judge({ ...both, TCP: { ...both.TCP, 8443: { TCPForward: '127.0.0.1:09444' } } }), "('serve-taken', 'ours')");
   assert.equal(judge(other(`https://${H}:9443/`)), "('serve-taken', 'free')");
   assert.equal(judge({ TCP: { 8443: { TCPForward: `${H}:9443` } } }), "('serve-taken', 'free')"); // unmapped plus a way onto the port
+  // third round (G34, code-reviewer-3 #1): a bare-digit Proxy (Tailscale expands it to 127.0.0.1) and Go's '+' port
+  for (const px of ['917', '0917'])
+    assert.equal(judge(other(px)), "('serve-taken', 'free')", px);
+  assert.equal(judge({ ...page, TCP: { ...page.TCP, 8443: { TCPForward: '127.0.0.1:+917' } } }), "('serve-taken', 'free')");
+  assert.equal(judge({ TCP: { 443: { HTTPS: true } }, Web: { [`${H}:443`]: { Handlers: { '/': { Proxy: '917' } } } } }), "('serve-taken', 'free')"); // unmapped plus a bare port
+  for (const px of ['9170', 'http://127.0.0.1:19917'])
+    assert.equal(judge(other(px)), "('ok', 'free')", px);
 });
