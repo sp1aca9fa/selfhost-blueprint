@@ -33,7 +33,11 @@ watchdog and the backup check are in `/etc/selfhost-box/not-apps`.
 ## 2. The conf
 
 `/etc/selfhost-box/claude-vm.conf`, from `claude-vm.conf.example`. Every value is checked against its
-pattern; a bad one stops the script. The main ones:
+pattern; a bad one stops the script. It holds only the names in the example
+(W135 gap 11). The scripts derive the rest, so sourcing the conf does not give them: the VM's address
+is `$VM_SUBNET.10` (`VM_IP` in `claude-vm-common.sh`), and there is no `VM_IP` in the conf. A file a
+VM session made reaches the PC on its branch, never by a copy: the session commits it on its `vm/<task>`
+branch, and the branch sync (section 9) brings it to the PC as `box/vm/<task>` within two minutes. The main ones:
 
 - `SIGNIN_MODE`: `login` (the full sign-in, `claude auth login`, so the phone app opens sessions
   through Remote Control; the owner's choice, G50) or `token` (a long-lived token, sessions in tmux
@@ -200,7 +204,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `current`. A file already at one of those names is renamed to `<name>.pre-vm-parity` and kept.
   `~/.claude` is closed to the sandbox's writes. The managed settings also deny the Edit tools there
   (CLAUDE.md, `rules`, `agents`, `commands`, `skills`, `hooks`, `output-styles`, `plugins`), so a
-  session cannot add its own rules or agents. Auto-memory stays off.
+  session cannot add its own rules or agents. Auto-memory stays off, and the VM gets no copy of the
+  PC's memory (W135 gap 5): the lasting rules are in the global rules copy, the memory also holds the
+  owner's personal facts, and a worktree session's memory folder would not carry to the next session.
+  A VM session leaves what the next one needs in the repo's hand-off or its actions file.
 - **Pins.** Setup pins GitHub's main at the first install. After that a pin moves only
   by `sudo claude-vm base-advance` (both kinds to GitHub's main; it fetches and checks origin/main
   against GitHub first, so no sync is needed; the copy is made again). A rules or agent change pushed from the PC therefore waits for that command.
@@ -658,6 +665,8 @@ sign-in never enters the VM:
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
   `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
+  `sudo claude-vm verify` runs the same scan while its sessions are up (step 6), with the proxy on;
+  a hit, nothing scanned, or no sign-in held is a verify FAIL, so `claude-vm enable` waits for a clean scan.
   The scan runs within 1 GB of memory; a file that changed while it was read passes, a tar that broke
   fails it.
 - Known limits of the reply check: a streamed reply and one over the scan cap are passed on as they
@@ -669,7 +678,6 @@ sign-in never enters the VM:
   most 64 KiB) and finds exactly one PEM certificate; anything else stops the install. Each time a CA
   is made, the leaves of the old one are removed first.
 - Known limit: on the swapped Anthropic hosts a WebSocket upgrade is relayed only for the paths in proxy.py WS_PATHS (Claude Code's MCP session ingress); its frames pass unchanged and are not scanned for real values (the leak scan still checks the VM's files). Any other upgrade is refused and counted as the upgrade-refused alarm.
-- Not built yet: the leak scan as a verify check.
 
 ## 12. Uninstall
 

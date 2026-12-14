@@ -2137,6 +2137,13 @@ case "$c" in
 esac`;
 // verify's step 5 as the owner: the box-push checks and the bundle answer from $FAKE (each has its own tests).
 const RUNUSER = `echo "runuser $*" >>"$FAKE/log"
+# W107 slice 7: the leak scan as the proxy's user (its own tests run the real one): a sign-in held, then the scan
+case "$*" in
+  "-u claude-signin -- /usr/bin/env -i "*" test -s "*) [ -s "\${@: -1}" ]; exit ;;
+  "-u claude-signin -- /usr/bin/env -i "*" scan "*) cat >/dev/null
+    [ ! -f "$FAKE/scan-hit" ] || { echo "HIT tar:./home/claude/x first16"; echo "scan: FAIL hits=1"; exit 1; }
+    echo "scan: OK files=3 bytes=10"; exit 0 ;;
+esac
 [ "$1 $2 $3 $4 $5" = "-u owner -- /usr/bin/env -i" ] || exit 99
 case "$*" in
   *claude-vm-verify-push.sh*) cat "$FAKE/verify-push-out" ;;
@@ -2182,14 +2189,22 @@ const root = { env: { FAKE_USER: 'root' } };
 
 // G52 hole 9 fix 2 R6: with the proxy on, verify needs the VM's clock synced over NTP (its time only from ntp4),
 // asked right after the walls' first check and waited for up to a minute.
-test('fix 2 R6: verify with SIGNIN_PROXY=on checks the VM\'s clock synced, waiting up to a minute; off does not ask', () => {
+test('fix 2 R6 and W107 slice 7: verify with SIGNIN_PROXY=on checks the VM\'s clock synced (up to a minute) and runs the leak scan; off does neither', () => {
   const conf = r('etc/selfhost-box/claude-vm.conf');
   w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
   verifyReady();
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
   const asks = () => log().filter((l) => /^ssh .* timedatectl show -p NTPSynchronized --value$/.test(l)).length;
   let a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (64 of 64)');
+  assert.equal(tail(a.out), 'verify: PASS (65 of 65)');
+  assert.match(a.out, /^scan: OK files=3 bytes=10\nverify: leak scan: no real value of the box's sign-in in the VM: ok$/m);
+  // review 1: the VM's tar and the scan both run while the units are up (after their start, before any stop)
+  const L7 = log(), on7 = L7.findIndex((l) => /^ssh .*systemctl start --quiet claude-rc@/.test(l));
+  const tar7 = L7.findIndex((l) => /^ssh .*tar -C \/ /.test(l));
+  const scan7 = L7.findIndex((l) => /^runuser -u claude-signin -- .* scan --state-dir \S+\/var\/lib\/claude-signin\/state --uid 0 --tar - /.test(l));
+  assert.ok(on7 >= 0 && tar7 > on7 && scan7 > on7, L7.join('\n'));
+  assert.ok(!L7.slice(on7, Math.max(tar7, scan7)).some((l) => /systemctl stop --quiet claude-rc@/.test(l)), 'scanned before the units stop');
   assert.match(a.out, /^verify: walls, both: ok\nverify: time: the VM's clock synced over NTP \(ntp4\): ok$/m);
   assert.equal(asks(), 1);
   // never synced: a FAIL after 12 asks 5 s apart, naming the set to look at
@@ -2207,12 +2222,24 @@ test('fix 2 R6: verify with SIGNIN_PROXY=on checks the VM\'s clock synced, waiti
   assert.equal(a.code, 0, a.out);
   assert.equal(asks(), 3);
   fs.rmSync(f('ntp-after'));
-  // off: never asked
+  // W107 slice 7: a real value found, or no sign-in held: the leak scan FAILs verify
+  w(f('scan-hit'));
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: leak scan: no real value of the box's sign-in in the VM: FAIL a real value or an unknown sk-ant- text in the VM/m);
+  assert.equal(fs.existsSync(PASSF()), false);
+  fs.rmSync(f('scan-hit'));
+  fs.rmSync(r('var/lib/claude-signin/state/state.json'));
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: leak scan: no real value of the box's sign-in in the VM: FAIL no sign-in in the box's proxy \(sudo claude-vm signin\)$/m);
+  // off: never asked, never scanned
   w(conf, read(conf).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
   fs.writeFileSync(f('log'), '');
   a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
   assert.equal(asks(), 0);
+  assert.ok(!a.out.includes('leak scan'), a.out);
 });
 
 test('claude-vm verify: staged first, the walls each way, the attack checks in the VM, then a stamp; enable within the hour', () => {

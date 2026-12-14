@@ -356,18 +356,25 @@ proxy_signout() {
 # node_modules are left out (packed or third-party); Claude Code's own program counts only for real values.
 # Review R7: tar's exit 1 (a file changed as it was read) passes, 2 fails. Review X6: what the VM's side writes on
 # stderr is kept apart (the scan's own lines stay whole) and shown short, made safe.
-proxy_scan() {
-  [ "$me" = root ] || fail "sudo claude-vm leak-scan"
-  [ "$SIGNIN_PROXY" = on ] && asp test -s "$SPD/state/state.json" || fail "leak-scan needs SIGNIN_PROXY=on and a sign-in (sudo claude-vm signin)"
-  local o x=0 e
-  e="$(mktemp)" || fail "cannot make a temporary file"
-  SPE2="$e"
-  trap 'rm -f -- "$SPE2"' EXIT
+# scan_run <stderr file>: the scan itself, its lines shown; returns non-zero on a leak or nothing scanned (W107
+# slice 7: verify runs it too, so it never calls fail or sets a trap).
+scan_run() {
+  local o x=0 e="$1"
   o="$(set -o pipefail; { { vm "sudo /bin/sh -c 'd=\$(mktemp -d) && for p in /proc/[0-9]*; do [ \"\$(stat -c %U \$p 2>/dev/null)\" = claude ] && cat \$p/environ \$p/cmdline >\$d/proc-\${p#/proc/} 2>/dev/null; done; tar -C / --ignore-failed-read --warning=no-file-changed --exclude=node_modules --exclude=\"*/.git/objects\" -cf - home/claude etc/claude-code tmp -C \$d . 2>/dev/null; r=\$?; rm -rf \$d; [ \$r != 1 ] || r=0; exit \$r'" </dev/null 2>"$e" || echo "scan: FAIL the VM's tar stream did not finish" >&2; } |
     { spy_scan --state-dir "$SPD/state" --uid 0 --tar - --sk-ant-skip home/claude/.local/share/claude/ 2>&1; }; } 2>&1)" || x=$?
   ! grep -q "^scan: FAIL the VM's tar" <<<"$o" || x=1
   printf '%s\n' "$o" | tail -20
   [ ! -s "$e" ] || { echo "the VM's side said (first 5 lines):"; head -5 "$e" | head -c 1000 | clean; echo; }
+  return "$x"
+}
+proxy_scan() {
+  [ "$me" = root ] || fail "sudo claude-vm leak-scan"
+  [ "$SIGNIN_PROXY" = on ] && asp test -s "$SPD/state/state.json" || fail "leak-scan needs SIGNIN_PROXY=on and a sign-in (sudo claude-vm signin)"
+  local x=0 e
+  e="$(mktemp)" || fail "cannot make a temporary file"
+  SPE2="$e"
+  trap 'rm -f -- "$SPE2"' EXIT
+  scan_run "$e" || x=$?
   [ "$x" = 0 ] || fail "leak-scan: a real value or an unknown sk-ant- text in the VM, or nothing scanned (above): tell Claude; do not enable"
   echo "claude-vm: leak-scan OK: no real value in the VM"
 }
@@ -701,8 +708,9 @@ case "$cmd" in
     # A wall that does not come back stops the VM (fail closed), as the hook and the check do.
     down() { virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1; echo "verify: $VM_NAME stopped: $1"; }
     # Whatever stops verify: the test branches go and the units are staged again (steps 5 and 6).
-    MADE="" SMADE="" SERVED="" STARTED=0 GSTOP=0 GMOVE=0
+    MADE="" SMADE="" SERVED="" STARTED=0 GSTOP=0 GMOVE=0 se=""
     vclean() {
+      rm -f -- "${se:-}"
       # W111: the sync's test branches (the sync's next run removes its copies)
       [ -z "$SMADE" ] || vm "sudo /usr/local/sbin/vm-verify-ops sync-clean $SMADE" >/dev/null 2>&1 || echo "verify: the test branches vm/verify-${SMADE#* }-* may be left in the VM"
       [ -z "$SERVED" ] || asowner "$SRC/claude-vm.sh" verify-serve $SERVED clean >/dev/null 2>&1 || echo "verify: pc/verify-${SERVED#* } may be left in the box's mirror"
@@ -1007,6 +1015,16 @@ PY
       if [ -n "$v" ]; then why="a token-like variable: $v (G55 decides; tell Claude)"
       elif [ -n "$rn" ] && [ $((rn + rs)) -ge "${#REPOS[@]}" ]; then x=0; fi
       check "units: no token in a claude process's environment" "$x" "$why"
+    fi
+    # W107 slice 7: with the box sign-in proxy on, the leak scan runs while the sessions are up (their files,
+    # environments and command lines hold no real value of the box's sign-in); no sign-in is a FAIL.
+    if [ "${#FAILED[@]}" = 0 ] && [ "$SIGNIN_PROXY" = on ]; then
+      x=1 why="no sign-in in the box's proxy (sudo claude-vm signin)"
+      if asp test -s "$SPD/state/state.json"; then
+        why="a real value or an unknown sk-ant- text in the VM, or nothing scanned (above): tell Claude; do not enable"
+        if se="$(mktemp)"; then scan_run "$se" && x=0; rm -f -- "$se"; else why="cannot make a temporary file"; fi
+      fi
+      check "leak scan: no real value of the box's sign-in in the VM" "$x" "$why"
     fi
     # G52 fix 2 (triage 2 item 6): the guard takes a process holding CLAUDE_CODE_API_BASE_URL or
     # CLAUDE_BRIDGE_BASE_URL in its environment as not Claude Code (another API or bridge address), so a session
