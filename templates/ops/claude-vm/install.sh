@@ -314,8 +314,8 @@ net_bad() {
   # once for the redefine: the running VM's first install of this version needs no network change.
   if ! diff -q <(grep -F '<dnsmasq:option ' <<<"$x" | sed 's/^ *//') <(sed 's/^ *//' <<<"$DNS_OPTIONS") >/dev/null; then
     { [ "$SIGNIN_PROXY" = off ] &&
-      diff -q <(grep -F '<dnsmasq:option ' <<<"$x" | sed 's/^ *//') <(sed 's/^ *//' <<<"$DNS_OPTIONS" | grep -vF "value='nftset=/ntp.ubuntu.com/") >/dev/null; } ||
-      { echo "network $VM_NET does not hold the DNS allowlist of ALLOW_DOMAINS"; return 0; }
+      diff -q <(grep -F '<dnsmasq:option ' <<<"$x" | sed 's/^ *//') <(sed 's/^ *//' <<<"$DNS_OPTIONS" | grep -vxF "<dnsmasq:option value='nftset=/ntp.ubuntu.com/4#inet#claude_vm_wall#allow4,4#inet#claude_vm_wall#ntp4'/>") >/dev/null; } ||
+      { echo "network $VM_NET does not hold the DNS allowlist of ALLOW_DOMAINS$([ "$SIGNIN_PROXY" = off ] || echo ' (with SIGNIN_PROXY=on the VM keeps no time sync until it is redefined)')"; return 0; }
   fi
   [ "$(grep -c '<ip ' <<<"$x")" = 1 ] || { echo "network $VM_NET has more than one address"; return 0; }
   ! grep -q '<range ' <<<"$x" || echo "network $VM_NET hands out a DHCP range"
@@ -342,7 +342,7 @@ if has_virsh; then
   fi
   if "${V[@]}" net-info "$VM_NET" >/dev/null 2>&1; then
     why="$(net_bad)"
-    [ -z "$why" ] || fail "$why (not claude-vm-net.xml); nothing changed. To redefine it: sudo virsh net-destroy $VM_NET; sudo virsh net-undefine $VM_NET; then run this again"
+    [ -z "$why" ] || fail "$why (not claude-vm-net.xml); nothing changed. To redefine it: sudo virsh shutdown $VM_NAME and wait until sudo virsh domstate $VM_NAME says shut off (a running VM loses its network), then sudo virsh net-destroy $VM_NET; sudo virsh net-undefine $VM_NET; then run this again"
   fi
 fi
 

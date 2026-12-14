@@ -499,6 +499,11 @@ test('the conf example passes its own checks and sets the login mode', () => {
   for (const [k, v] of Object.entries(CONF)) assert.match(ex, new RegExp(`^${k}=${v}$`, 'm'), k); // the tests run on the example's values
   w(r('etc/selfhost-box/claude-vm.conf'), ex);
   assert.equal(run(['load']).code, 0);
+  // Each repo with phone sessions is a top-level repo of guest/repos.conf, or a new box's guest setup refuses it.
+  const top = read(join(VM, 'guest/repos.conf')).split('\n').map((l) => l.trim().split(/\s+/))
+    .filter((f) => f.length === 2 && !f[0].startsWith('#')).map((f) => f[0].split('/')[1]);
+  const rc = ex.match(/^RC_REPOS="([^"]*)"$/m)[1].split(' ');
+  assert.ok(rc.length > 0 && rc.every((n) => top.includes(n)), `${rc} not all in ${top}`);
 });
 
 test('not root, a test root without its marker, or a wrong call: refused before anything runs', () => {

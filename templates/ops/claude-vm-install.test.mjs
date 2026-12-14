@@ -926,7 +926,7 @@ test('refuses another libvirt domain, a claude-vm unlike the conf (prints the di
   w(f('net/claude-vm/xml'), oldNet);
   a = install();
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /network claude-vm does not hold the DNS allowlist of ALLOW_DOMAINS \(not claude-vm-net\.xml\); nothing changed/);
+  assert.match(a.out, /network claude-vm does not hold the DNS allowlist of ALLOW_DOMAINS \(with SIGNIN_PROXY=on the VM keeps no time sync until it is redefined\) \(not claude-vm-net\.xml\); nothing changed/);
   w(conf7, c7);
   w(f('net/claude-vm/xml'), xml);
   fs.rmSync(f('log'));
