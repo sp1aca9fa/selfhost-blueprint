@@ -289,7 +289,8 @@ function fresh() {
   w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
   // the conf a first run put in place, its GUARD_HC_URL filled (G52 hole 8: required)
   w(r('etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^OWNER_USER=.*$/m, 'OWNER_USER=owner')
-    .replace(/^GUARD_HC_URL=.*$/m, 'GUARD_HC_URL=https://hc.example/ping/guard'));
+    .replace(/^GUARD_HC_URL=.*$/m, 'GUARD_HC_URL=https://hc.example/ping/guard')
+    .replace(/^RC_REPOS=.*$/m, 'RC_REPOS="selfhost-blueprint tora-v2 saku"')); // the fixtures' three repos
   w(f('active'), 'NetworkManager\n');
   w(r('sys/class/net/wlp1s0/wireless/.keep'));
   w(r('sys/class/net/lo/.keep'));
@@ -912,6 +913,21 @@ test('refuses another libvirt domain, a claude-vm unlike the conf (prints the di
     assert.equal(a.code, 1);
     assert.match(a.out, /network claude-vm (lacks|hands out|does not hold)[^\n]*\(not claude-vm-net\.xml\); nothing changed/);
   }
+  // W107 slice 6: a network made before it lacks only the time servers' option: passes with the proxy off,
+  // stops (once, for the redefine) with it on
+  const oldNet = xml.replace(/ *<dnsmasq:option value='nftset=\/ntp\.ubuntu\.com\/[^\n]*\n/, '');
+  assert.notEqual(oldNet, xml);
+  w(f('net/claude-vm/xml'), oldNet);
+  assert.equal(install().code, 0);
+  w(f('net/claude-vm/xml'), oldNet.replace("    <dnsmasq:option value='no-hosts'/>\n", ''));
+  assert.match(install().out, /network claude-vm does not hold the DNS allowlist/);
+  const conf7 = r('etc/selfhost-box/claude-vm.conf'), c7 = read(conf7);
+  w(conf7, c7.replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  w(f('net/claude-vm/xml'), oldNet);
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /network claude-vm does not hold the DNS allowlist of ALLOW_DOMAINS \(not claude-vm-net\.xml\); nothing changed/);
+  w(conf7, c7);
   w(f('net/claude-vm/xml'), xml);
   fs.rmSync(f('log'));
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });

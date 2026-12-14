@@ -39,7 +39,7 @@ VM_HC_URL=
 
 # Remote Control (login mode): one server per repo, sessions per server (1-9); qrun: heavy checks at once (1-9).
 # The load test (`claude-vm loadtest`) prints the values to set.
-RC_REPOS="selfhost-blueprint tora-v2 saku"
+RC_REPOS="selfhost-blueprint tora-v2 saku kanri"
 RC_CAPACITY=2
 QRUN_SLOTS=2
 # The load test times this page of an app on the box each second (Tora's login page: its update script

@@ -579,10 +579,11 @@ sign-in never enters the VM:
   (NTP, udp 123) stays direct, but with the proxy on only to the addresses dnsmasq gave for
   `ntp.ubuntu.com` (the `ntp4` set; any other address on udp 123 is dropped, a running flow included, and
   each load ends the VM's udp 123 entries); `sudo claude-vm verify` then needs the VM's clock synced
-  (`timedatectl`'s `NTPSynchronized`, waited for up to a minute). The first install of this version adds that name's DNS option to the network (in
-  both modes, so switching later needs no new network); on a box set up before it, that install stops
-  once with "does not hold the DNS allowlist" and prints the `virsh net-destroy` and `net-undefine`
-  lines to run before installing again.
+  (`timedatectl`'s `NTPSynchronized`, waited for up to a minute). A new network gets that name's DNS option in
+  both modes, so switching later needs no new network. A network made before this version lacks only
+  that option: it passes while the proxy is off (the running VM's next install changes no network), and
+  the first install with `SIGNIN_PROXY=on` stops once with "does not hold the DNS allowlist" and prints
+  the `virsh net-destroy` and `net-undefine` lines to run, with the VM shut down, before installing again.
 - The proxy's own way out (fix S1): with `SIGNIN_PROXY=on` the host wall also has an output chain for
   the `claude-signin` user: it may reach the box's resolver on loopback (port 53) and global IPv4
   addresses only; every new connection to a private, LAN, router or tailnet address and all its IPv6 are
