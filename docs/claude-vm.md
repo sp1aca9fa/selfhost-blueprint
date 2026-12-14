@@ -299,7 +299,9 @@ stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". A trip
   from the stream's queue.
 
 **Weak signs** alert at most once a day per kind (each is recorded at most hourly): 21 refused packets in 10 minutes (about 3 connections), a
-name outside the list, a kernel module, a memory read the VM refused, a check the VM could not run in
+name outside the list, a kernel module (named in the alert from the kernel's record, else the event's own
+PROCTITLE, so a refused load is named too; only a plain module name is shown, and any program
+name or path from the VM with other characters is quoted in every alert, read as data), a memory read the VM refused, a check the VM could not run in
 time (5 minutes of those in a row trip), one of the guard's followers ending for 10 minutes.
 
 `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day per kind of trip).
@@ -586,7 +588,9 @@ sign-in never enters the VM:
   both modes, so switching later needs no new network. A network made before this version lacks only
   that option: it passes while the proxy is off (the running VM's next install changes no network), and
   the first install with `SIGNIN_PROXY=on` stops once with "does not hold the DNS allowlist" and prints
-  the `virsh net-destroy` and `net-undefine` lines to run, with the VM shut down, before installing again.
+  the shutdown, `virsh net-destroy` and `net-undefine` lines to run before installing again. Redefine
+  it before switching: the check timer reloads the wall in the new mode within a minute, and an old
+  network then leaves the VM without time sync until the redefine.
 - The proxy's own way out (fix S1): with `SIGNIN_PROXY=on` the host wall also has an output chain for
   the `claude-signin` user: it may reach the box's resolver on loopback (port 53) and global IPv4
   addresses only; every new connection to a private, LAN, router or tailnet address and all its IPv6 are

@@ -434,11 +434,11 @@ def judge(st, ev):
     skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev, st, mono) else set())) if adm else set()
     if adm and not set(ev.get('keys') or []) - skip:
         return out
-    who = f'{ev.get("exe")} (pid {ev.get("pid")}, {" <- ".join(str(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
+    who = f'{vs(ev.get("exe"))} (pid {ev.get("pid")}, {" <- ".join(vs(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
     if loaders:
-        who += f', started with {" ".join(loaders)}'
-    paths = ', '.join(p for p in ev.get('paths') or [] if p)
+        who += f', started with {" ".join(vs(v) for v in loaders)}'
+    paths = ', '.join(vs(p) for p in ev.get('paths') or [] if p)
     for k in ev.get('keys') or []:
         if k in skip:
             continue
@@ -465,10 +465,18 @@ def judge(st, ev):
                 weak('run', f'a write to what Claude Code runs at its start tried and refused by {who}: {paths}')
         elif k == 'g52-mod':
             # W113: the module the kernel asked for (modprobe's arguments) or loaded (KERN_MODULE), when the VM read it
-            mod = f' ({ev.get("module")})' if ev.get('module') else ''
+            m = ev.get('module')
+            mod = f' ({m})' if isinstance(m, str) and re.fullmatch(r'[A-Za-z0-9_.:,*-]{1,64}', m) else ''
             how = ' (refused)' if ev.get('success') == 'no' else ''
             weak('mod', f'a kernel module{mod} loaded or removed{how} in the VM by {who}')
     return out
+
+
+def vs(x):
+    """A VM-supplied string (exe, path, module) in alert text: plain when it holds only path characters, else
+    quoted and capped, so text a session chose (a file named '. Do now: ...') reads as data, not an instruction."""
+    x = str(x)
+    return x if re.fullmatch(r'[A-Za-z0-9_./@+:,=~%-]{1,200}', x) else json.dumps(x[:120])
 
 
 def _fields(ev):

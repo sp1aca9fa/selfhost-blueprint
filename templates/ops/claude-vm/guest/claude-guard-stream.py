@@ -35,7 +35,7 @@ LOG_WAIT = float(os.environ.get('GUARD_LOG_WAIT', '0.5'))
 DIRS = ('.local/share/claude', '.local/bin', '.claude')
 REC = re.compile(r'(?:node=\S+ )?type=(\w+) msg=audit\((\d+\.\d+):(\d+)\):\s*(.*)')
 FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
-HEXF = {'exe', 'comm', 'name', 'key', 'cwd'}
+HEXF = {'exe', 'comm', 'name', 'key', 'cwd', 'proctitle'}
 TRAIL = {'CONFIG_CHANGE', 'DAEMON_END', 'DAEMON_ABORT', 'DAEMON_ERR', 'DAEMON_CONFIG'}
 
 
@@ -127,6 +127,48 @@ def main_pid(unit, pid):
     return MAIN[unit][0]
 
 
+MODOK = re.compile(r'[A-Za-z0-9_.:,*-]{1,64}')
+
+
+def modok(n):
+    """A module name fit for the alert text, else None: a session can put any text in modprobe's arguments."""
+    return n if isinstance(n, str) and MODOK.fullmatch(n) else None
+
+
+def modargs(a):
+    """The module names in a modprobe's arguments: after `--`, else the words that are neither options nor an
+    option's value; one name, or with -a/--all every name (joined by `,`). Parameters (x=y) are left out."""
+    if '--' in a:
+        w, many = a[a.index('--') + 1:], '-a' in a[:a.index('--')] or '--all' in a[:a.index('--')]
+    else:
+        w, skip, many = [], False, False
+        for x in a[1:]:
+            if skip:
+                skip = False
+            elif x in ('-o', '-d', '-C', '-S', '--name', '--dirname', '--config', '--set-version'):
+                skip = True
+            elif x in ('-a', '--all'):
+                many = True
+            elif not x.startswith('-'):
+                w.append(x)
+    w = [x for x in w if '=' not in x] if many else w[:1]
+    n = [modok(x) for x in w[:8]]
+    return modok(','.join(n)) if n and all(n) else None
+
+
+def modset(e, rank, m):
+    """W113: the event's module name from the best source seen: 3 the kernel's KERN_MODULE record, 2 the
+    event's own PROCTITLE (the process's arguments at the call, so a refused load the kernel asked for is
+    named too), 1 /proc/<pid>/cmdline read when the event came (may be a reused pid's)."""
+    if m and rank > e.get('_rank', 0):
+        e['module'], e['_rank'] = m, rank
+
+
+def modtitle(v):
+    """The module from a PROCTITLE (the kernel keeps its first 128 bytes): none when the title may be cut."""
+    return modargs([x for x in v.split('\0') if x]) if v and len(v.encode()) < 128 else None
+
+
 def modname(pid):
     """W113: the module a modprobe was asked for (the kernel's own request runs `modprobe -q -- <name>`), read
     while it still runs; None once gone or unreadable. Only text for the alert: nothing is judged on it."""
@@ -135,8 +177,7 @@ def modname(pid):
             a = [x.decode('utf-8', 'replace') for x in f.read(4096).split(b'\0') if x]
     except OSError:
         return None
-    a = a[a.index('--') + 1:] if '--' in a else [x for x in a[1:] if not x.startswith('-')]
-    return ' '.join(a)[:120] or None
+    return modargs(a)
 
 
 def chain(pid, ppid=None):
@@ -301,12 +342,14 @@ class Events:
                                             'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid, 'ppid': ppid,
                                             'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'exe': f.get('exe'),
                                             'comm': f.get('comm'), 'paths': [], 'chain': chain(pid, ppid), 'seen': time.monotonic()}
-                    if 'g52-mod' in keys and (m := modname(pid)):
-                        self.pending[serial]['module'] = m
+                    if 'g52-mod' in keys:
+                        modset(self.pending[serial], 1, modname(pid))
             elif rtype == 'PATH' and serial in self.pending:
                 self.pending[serial]['paths'].append(f.get('name'))
-            elif rtype == 'KERN_MODULE' and serial in self.pending and f.get('name'):
-                self.pending[serial]['module'] = str(f['name'])[:120]  # W113: a load that went through names it
+            elif rtype == 'KERN_MODULE' and serial in self.pending:
+                modset(self.pending[serial], 3, modok(f.get('name')))  # W113: a load that went through names it
+            elif rtype == 'PROCTITLE' and serial in self.pending and 'g52-mod' in self.pending[serial]['keys']:
+                modset(self.pending[serial], 2, modtitle(f.get('proctitle')))
             elif rtype == 'EOE' and serial in self.pending:
                 self.flush(serial)
             elif rtype in TRAIL:
@@ -315,6 +358,7 @@ class Events:
     def flush(self, serial):
         e = self.pending.pop(serial)
         del e['seen']
+        e.pop('_rank', None)
         self.out.send(e)
 
     def from_log(self, pending):
@@ -327,6 +371,7 @@ class Events:
                     continue
                 self.missed += 1
             del e['seen']
+            e.pop('_rank', None)
             e['chain'], e['from'] = chain(e['pid'], e['ppid']), 'log'
             self.out.send(e)
 
@@ -371,8 +416,10 @@ def log_reader(ev):
                                            'exe': fl.get('exe'), 'comm': fl.get('comm'), 'paths': [], 'seen': time.monotonic()}
                 elif rtype == 'PATH' and serial in pending:
                     pending[serial]['paths'].append(fl.get('name'))
-                elif rtype == 'KERN_MODULE' and serial in pending and fl.get('name'):
-                    pending[serial]['module'] = str(fl['name'])[:120]
+                elif rtype == 'KERN_MODULE' and serial in pending:
+                    modset(pending[serial], 3, modok(fl.get('name')))
+                elif rtype == 'PROCTITLE' and serial in pending and 'g52-mod' in pending[serial]['keys']:
+                    modset(pending[serial], 2, modtitle(fl.get('proctitle')))
             ev.from_log(pending)
         except OSError as e:
             if f is not None:

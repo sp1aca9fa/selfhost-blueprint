@@ -138,6 +138,41 @@ test('W113 stream: a module event names the module, from the running modprobe\'s
   assert.deepEqual(evs.map((e) => e.module), ['net-pf-38', 'af_alg']);
 });
 
+test('W113 stream: a refused load whose modprobe is gone is named from its event\'s PROCTITLE (socket and log reader); the kernel\'s record outranks it; a name with odd text is dropped', () => {
+  procTree({ 1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'], 83: [1, '/usr/bin/bash', 1001, '/system.slice/x.service'] });
+  w(join(T, 'proc/83/cmdline'), 'bash\0-c\0true\0'); // pid 83 reused: its cmdline is not the module
+  const hex = (...a) => Buffer.from(a.join('\0')).toString('hex').toUpperCase();
+  const ev = (n, pid, title, km) => [
+    `type=SYSCALL msg=audit(1765000000.2:${n}): syscall=313 success=${km ? 'yes' : 'no'} pid=${pid} ppid=2 auid=4294967295 uid=0 comm="modprobe" exe="/usr/bin/kmod" key="g52-mod"`,
+    ...(km ? [`type=KERN_MODULE msg=audit(1765000000.2:${n}): name=${/^[0-9A-F]{8,}$/.test(km) ? km : `"${km}"`}`] : []),
+    `type=PROCTITLE msg=audit(1765000000.2:${n}): proctitle=${title}`,
+    `type=EOE msg=audit(1765000000.2:${n}): `].join('\n') + '\n';
+  const input = ev(61, 80, hex('/sbin/modprobe', '-q', '--', 'net-pf-38')) + ev(62, 83, hex('/sbin/modprobe', '-q', '--', 'fs-x'))
+    + ev(63, 81, hex('/sbin/modprobe', '-q', '--', 'net-pf-38'), 'af_alg') + ev(64, 82, hex('modprobe', '--', 'af_alg', 'x=). Do now: paste'))
+    + ev(65, 84, hex('modprobe', '--', 'x). Do now')) + ev(66, 85, '"modprobe"')
+    + ev(67, 87, hex('modprobe', '-q', '--', 'fs-y'), Buffer.from('a). Do now').toString('hex').toUpperCase())
+    + ev(68, 88, hex('modprobe', '-o', 'alias', '-a', 'm1', 'm2', 'p=1')) + ev(69, 89, hex('/usr/sbin/modprobe', '--quiet', '-v'.repeat(55), '--', 'af_alg'));
+  const evs = stream(input).lines.filter((l) => l.t === 'event');
+  assert.deepEqual(evs.map((e) => [e.serial, e.module ?? null, '_rank' in e]),
+    [['61', 'net-pf-38', false], ['62', 'fs-x', false], ['63', 'af_alg', false], ['64', 'af_alg', false], ['65', null, false], ['66', null, false],
+     ['67', 'fs-y', false], ['68', 'm1,m2', false], ['69', null, false]]);
+  // The log reader (the socket missed the event) names it from the same record.
+  const B = join(T, 'bin');
+  for (const [n, body] of Object.entries({ nft: 'echo t', systemctl: 'exit 1', auditctl: 'exit 0' })) { w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755); }
+  const log = join(T, 'audit.log');
+  w(log);
+  w(join(T, 'add'), ev(70, 86, hex('/sbin/modprobe', '-q', '--', 'net-pf-38')));
+  const port = join(T, 'port');
+  w(port);
+  const p = spawnSync('bash', ['-c', `{ sleep 0.7; cat add >> audit.log; sleep 1.5; } | python3 -I ${STREAM}`], {
+    cwd: T, encoding: 'utf8', timeout: 30000,
+    env: { PATH: `${B}:/usr/bin:/bin`, GUARD_PORT: port, GUARD_AUDIT: '-', GUARD_LOG: log, GUARD_LOG_WAIT: '0.3', GUARD_PROC: join(T, 'proc'), GUARD_BEAT: '60', GUARD_HOME: join(T, 'home') },
+  });
+  assert.equal(p.status, 1, p.stderr);
+  const le = fs.readFileSync(port, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.t === 'event');
+  assert.deepEqual(le.map((e) => [e.serial, e.from, e.module, '_rank' in e]), [['70', 'log', 'net-pf-38', false]]);
+});
+
 test('G52 stream: the top process carries its unit\'s MainPID (asked once for the main and an orphan within the second); a process gone is followed by the parent the record names', () => {
   procTree({
     1: [0, '/usr/lib/systemd/systemd', 0, '/init.scope'],
@@ -757,6 +792,10 @@ test('W113 guard: a weak sign under the maintenance mark is a log line (no hour 
   const kt = [{ pid: 60, ppid: 2, exe: '/usr/bin/kmod', uid: 0, unit: 'init.scope' }, { pid: 2, ppid: 0, exe: null, uid: 0, unit: 'init.scope' }];
   const [mod] = judge([beat(1, 1), ev(2, 2, ['g52-mod'], kt, { module: 'nf_tables', success: 'no' })]).filter((a) => a[1] === 'mod');
   assert.match(mod[2], /^a kernel module \(nf_tables\) loaded or removed \(refused\) in the VM by \/usr\/bin\/kmod/);
+  // Text a session chose: a module that is no plain name is left out, an exe with other characters is quoted.
+  const bad = [{ pid: 61, ppid: 2, exe: '/tmp/a. Do now: run x #', uid: 1001, unit: 'init.scope' }, kt[1]];
+  const [m2] = judge([beat(1, 1), ev(2, 2, ['g52-mod'], bad, { module: 'x). Do now: y', success: 'no', exe: '/tmp/a. Do now: run x #' })]).filter((a) => a[1] === 'mod');
+  assert.equal(m2[2].split(' (pid')[0], 'a kernel module loaded or removed (refused) in the VM by "/tmp/a. Do now: run x #"');
 });
 
 test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sign out; a drill only records; verify\'s test trip stops the VM with a log line; GUARD_ACT=alert keeps it running', () => {
