@@ -1,0 +1,283 @@
+// W99 chunk 6 (plan: .agent-runs/2026-12-14-w99-passkey-push/plan.md, 1.2-1.4, 1.8, 1.9.6, 1.10, 5.3): the box side
+// (claude-push-box.sh: install's refusals, install, dry run, a second run, removal; the minute check), the conf and
+// its nft rule, enroll's live Serve commands, and `selftest` on a test root. Fakes: tailscale (Serve state as JSON
+// under <root>/ts), systemctl, useradd, getent, chown (owners kept aside, shown by a stat wrapper), runuser.
+import test, { beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import * as k from './claude-vm-pushgate-kit.mjs';
+
+const VM = join(k.HERE, 'claude-vm');
+const HOST = `box.${k.RP}`;
+// Tailscale: its state next to it (enroll_serve runs it with an empty environment)
+const TS = `#!/usr/bin/env python3
+import json, os, sys
+D = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ts'); a = sys.argv[1:]
+os.makedirs(D, exist_ok=True)
+open(D + '/log', 'a').write(' '.join(a) + '\\n')
+def ld(n, d):
+    try: return open(f'{D}/{n}').read()
+    except FileNotFoundError: return d
+s = json.loads(ld('serve.json', '{}'))
+if a == ['serve', 'status', '--json']: print(json.dumps(s))
+elif a == ['debug', 'prefs']: print(json.dumps({'OperatorUser': ld('operator', '')}))
+elif a == ['status', '--json']: print(json.dumps({'MagicDNSSuffix': '${k.RP}.', 'Self': {'DNSName': '${HOST}.'}}))
+elif os.path.exists(D + '/fail'): sys.exit(1)
+elif a[:2] == ['serve', '--bg'] and len(a) == 4:
+    p = a[2].split('=')[1]; s.setdefault('TCP', {})[p] = {'HTTPS': True}
+    s.setdefault('Web', {})[f'${HOST}:{p}'] = {'Handlers': {'/': {'Proxy': a[3]}}}
+    open(D + '/serve.json', 'w').write(json.dumps(s))
+elif a[0] == 'serve' and a[-1] == 'off' and len(a) == 3:
+    p = a[1].split('=')[1]
+    for x in ('TCP', 'Web', 'AllowFunnel'):
+        s[x] = {kk: v for kk, v in s.get(x, {}).items() if kk != p and not kk.endswith(':' + p)}
+    open(D + '/serve.json', 'w').write(json.dumps(s))
+else: sys.exit(2)
+`;
+const FAKES = {
+  systemctl: `echo "systemctl $*" >>"$FAKE/log"; u="\${@: -1}"
+case "$1" in
+  is-enabled) grep -qx "$u" "$FAKE/enabled" 2>/dev/null && echo enabled ;;
+  is-active) grep -qx "$u" "$FAKE/active" 2>/dev/null ;;
+  enable) echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
+  disable) for f in enabled active; do { grep -vx "$u" "$FAKE/$f" || true; } >"$FAKE/$f.n" 2>/dev/null; mv "$FAKE/$f.n" "$FAKE/$f"; done ;;
+  show) echo inactive ;;
+esac`,
+  useradd: 'echo "useradd $*" >>"$FAKE/log"; echo "${@: -1}" >>"$FAKE/users"',
+  getent: '[ "$1" = passwd ] && grep -qx "$2" "$FAKE/users" 2>/dev/null && echo "$2:x:990:990::/nonexistent:/usr/sbin/nologin"',
+  chown: 'echo "chown $*" >>"$FAKE/log"; mkdir -p "$FAKE/own"; echo "${2/:/ }" >"$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)"',
+  stat: `if [ "$1" = -c ] && [ "$2" = '%U %G %a' ] && o="$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)" && [ -f "$o" ]; then
+  m="$(/usr/bin/stat -c %a "$3")" || exit 1; echo "$(cat "$o") $m"; else exec /usr/bin/stat "$@"; fi`,
+  // runuser -u <user> -- <command> <args>: the command by name, each /var/lib path under the test root
+  runuser: 'echo "runuser $*" >>"$FAKE/log"; shift 3; c="$(basename "$1")"; shift; a=(); for x in "$@"; do [[ "$x" != /var/lib/* ]] || x="$BOX_ROOT$x"; a+=("$x"); done; exec "$c" "${a[@]}"',
+};
+// The driver: install.sh's own helpers (act, change, put, fail), then the box side's functions; the check's put
+// and an alert that only prints, for watch.
+const DRIVER = `set -Eeuo pipefail
+NAME=claude-vm-install R="$BOX_ROOT" SRC="${VM}" SD="$BOX_ROOT/etc/systemd/system" STATE="$BOX_ROOT/var/lib/selfhost-box"
+VMLIB="$BOX_ROOT/usr/local/lib/selfhost-box/claude-vm" HOSTKEY="$STATE/claude-vm-ssh-host-ed25519" VM_IP=192.168.123.10 CHANGED=0
+W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+act() { if [ "$DRY" = 1 ]; then echo "would run: $*"; else "$@"; fi; }
+fail() { echo "$NAME: FAIL: $*"; exit 1; }
+change() { CHANGED=1; act "$@"; }
+if [ "$1" = watch ]; then put() { printf '%s\\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
+else put() { PUT=0; cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = "$3" ] && return 0; PUT=1; change install -D -m "$3" "$1" "$2"; }; fi
+alert_once() { echo "ALERT $1: $2"; }
+. "$SRC/claude-push-box.sh"
+case "$1" in
+  install) pg_refuse; pg_install; pg_pubkey; echo "PUB $PGPUB" ;;
+  remove) pg_remove ;;
+  watch) [ -z "\${HOLD:-}" ] || { exec 8>"$PGLOCK"; flock 8; }; pg_watch ;;
+esac
+[ "$CHANGED" = 1 ] || [ "$1" = watch ] || echo "$NAME: nothing to change"`;
+
+let T, ROOT, FAKE;
+const r = (p) => join(ROOT, p);
+const rd = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+const w = (p, s) => { fs.mkdirSync(join(p, '..'), { recursive: true }); fs.writeFileSync(p, s); };
+const tsLog = () => rd(r('ts/log')).split('\n').filter(Boolean);
+const serve = () => JSON.parse(rd(r('ts/serve.json')) || '{}');
+const mapping = (p, local) => ({ TCP: { [p]: { HTTPS: true } }, Web: { [`${HOST}:${p}`]: { Handlers: { '/': { Proxy: `http://127.0.0.1:${local}` } } } } });
+const both = (a, b) => ({ TCP: { ...a.TCP, ...b.TCP }, Web: { ...a.Web, ...b.Web } });
+const CONF = { PUSHGATE: 'on', PUSHGATE_TARGETS: 'vm/* fix-1', PUSHGATE_CAP: '6', PUSHGATE_HTTPS_PORT: '9443', PUSHGATE_LOCAL_PORT: '917',
+  PUSHGATE_ENROLL_HTTPS_PORT: '9444', PUSHGATE_ENROLL_LOCAL_PORT: '918', PUSHGATE_OPERATOR_OK: '' };
+function drive(mode, env = {}) {
+  const p = spawnSync('bash', ['-c', DRIVER, '_', mode], { encoding: 'utf8', timeout: 60000,
+    env: { PATH: `${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, TMPDIR: T, DRY: '0', LC_ALL: 'C', ...CONF, ...env } });
+  return { code: p.status, out: p.stdout + p.stderr };
+}
+const tree = () => spawnSync('find', [ROOT, '-path', r('ts'), '-prune', '-o', '-printf', '%P %m\n'], { encoding: 'utf8' }).stdout.split('\n').sort().join('\n');
+
+beforeEach(() => {
+  T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'pg-install-')));
+  ROOT = join(T, 'root'); FAKE = join(T, 'fake');
+  fs.mkdirSync(FAKE); fs.mkdirSync(r('var/lib/selfhost-box'), { recursive: true }); fs.mkdirSync(r('run'));
+  for (const [n, b] of Object.entries(FAKES)) { w(join(T, 'bin', n), `#!/bin/bash\n${b}\n`); fs.chmodSync(join(T, 'bin', n), 0o755); }
+  w(r('usr/bin/tailscale'), TS); fs.chmodSync(r('usr/bin/tailscale'), 0o755);
+  w(r('proc/sys/net/ipv4/ip_unprivileged_port_start'), '1024\n');
+  w(r('var/lib/selfhost-box/claude-vm-ssh-host-ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfTheVm0123456789abcdefghijklmnopqrstu claude-vm\n');
+});
+afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
+
+test('install --dry-run names every action and changes nothing; a run makes them; a second run changes nothing', () => {
+  const before = tree();
+  const d = drive('install', { DRY: '1' });
+  assert.equal(d.code, 0, d.out);
+  for (const re of [/would run: useradd --system --user-group --home-dir \/var\/lib\/claude-push --no-create-home --shell \/usr\/sbin\/nologin claude-push$/m,
+    /would run: useradd .*--home-dir \/nonexistent .* claude-push-web$/m, /would run: chown -h claude-push:claude-push-web \S+\/var\/lib\/claude-push-view$/m,
+    /would run: chmod 2750 \S+claude-push-view$/m, /would run: chmod 3770 \S+claude-push-inbox$/m, /would run: chmod 700 \S+\/var\/lib\/claude-push$/m,
+    /would run: install -D -m 644 \S+ \S+\/etc\/selfhost-box\/claude-push\/origins$/m, /would run: runuser -u claude-push -- \/usr\/bin\/ssh-keygen /m,
+    /would run: install -D -m 644 \S+ \S+\/etc\/systemd\/system\/claude-push-web.socket$/m, /would run: systemctl enable --now claude-push.timer$/m,
+    /would run: tailscale serve --bg --https=9443 http:\/\/127.0.0.1:917$/m, /no not-apps line: .*path and socket units are not scanned/]) assert.match(d.out, re);
+  assert.equal(tree(), before);
+  assert.ok(tsLog().every((l) => /^(serve status --json|debug prefs|status --json)$/.test(l)), tsLog().join('\n'));
+  const a = drive('install');
+  assert.equal(a.code, 0, a.out);
+  const e = (n) => rd(r(`etc/selfhost-box/claude-push/${n}`));
+  assert.deepEqual([e('targets'), e('rp'), e('origins'), e('enroll-origin'), e('page-port'), e('enroll-port'), e('cap'), e('operator-ok')],
+    ['vm/*\nfix-1\n', `${k.RP}\n`, `https://${HOST}:9443\n`, `https://${HOST}:9444\n`, '917\n', '918\n', '6\n', '\n']);
+  assert.match(e('vm.known_hosts'), /^192\.168\.123\.10 ssh-ed25519 AAAA\S+\n$/);
+  assert.match(rd(r('etc/systemd/system/claude-push-web.socket')), /^ListenStream=127\.0\.0\.1:917$/m);
+  assert.deepEqual(serve(), mapping('9443', '917'));
+  assert.match(a.out, /^PUB ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\S+$/m);
+  assert.equal(fs.statSync(r('var/lib/claude-push-inbox')).mode & 0o7777, 0o3770);
+  assert.equal(fs.readlinkSync(r('usr/local/sbin/claude-push')), r('usr/local/lib/selfhost-box/claude-vm/claude-push.py'));
+  const b = drive('install');
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /nothing to change/);
+  assert.doesNotMatch(b.out, /would run|tailscale serve --bg/);
+});
+
+test('install refuses, changing nothing: an operator, low ports, the page port taken or open to the internet, the enroll port in use, no tailscale', () => {
+  const cases = [
+    [() => w(r('ts/operator'), 'alice'), {}, /FAIL: operator set: refused/],
+    [() => w(r('proc/sys/net/ipv4/ip_unprivileged_port_start'), '80\n'), {}, /FAIL: low-ports-open/],
+    [() => w(r('proc/sys/net/ipv4/ip_unprivileged_port_start'), 'x\n'), {}, /FAIL: Tailscale's state cannot be read \(lowport-unreadable\)/],
+    [() => w(r('ts/serve.json'), JSON.stringify(mapping('9443', '3000'))), {}, /FAIL: serve port taken: refused/],
+    [() => w(r('ts/serve.json'), JSON.stringify({ ...mapping('9443', '917'), AllowFunnel: { [`${HOST}:9443`]: true } })), {}, /FAIL: serve port taken: refused/],
+    [() => w(r('ts/serve.json'), JSON.stringify(mapping('9444', '918'))), {}, /FAIL: serve port taken: refused \(.*9444/],
+    [() => fs.renameSync(r('usr/bin/tailscale'), r('usr/bin/ts-away')), {}, /FAIL: PUSHGATE=on but tailscale is not installed/],
+  ];
+  for (const [set, env, re] of cases) {
+    const before = tree();
+    set();
+    const a = drive('install', env);
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, re);
+    assert.ok(!fs.existsSync(r('etc/systemd/system')) && !rd(join(FAKE, 'log')), a.out);
+    if (fs.existsSync(r('usr/bin/ts-away'))) fs.renameSync(r('usr/bin/ts-away'), r('usr/bin/tailscale'));
+    fs.rmSync(r('ts'), { recursive: true, force: true });
+    w(r('proc/sys/net/ipv4/ip_unprivileged_port_start'), '1024\n');
+    assert.equal(tree(), before);
+  }
+  w(r('ts/operator'), 'alice'); // the one tolerated operator (plan 1.10)
+  assert.equal(drive('install', { PUSHGATE_OPERATOR_OK: 'alice' }).code, 0);
+  assert.equal(rd(r('etc/selfhost-box/claude-push/operator-ok')), 'alice\n');
+});
+
+test('removal (PUSHGATE=off, --uninstall): our page mapping, the units and the command go; state, settings and users stay; another\'s mapping is left', () => {
+  assert.equal(drive('install').code, 0);
+  w(r('var/lib/claude-push/store/requests/x.json'), '{}');
+  const a = drive('remove', { PUSHGATE: 'off' });
+  assert.equal(a.code, 0, a.out);
+  assert.ok(tsLog().includes('serve --https=9443 off'));
+  assert.deepEqual(serve(), { TCP: {}, Web: {}, AllowFunnel: {} });
+  assert.deepEqual(fs.readdirSync(r('etc/systemd/system')), []);
+  assert.ok(!fs.existsSync(r('usr/local/sbin/claude-push')));
+  assert.match(rd(join(FAKE, 'log')), /systemctl disable --now claude-push.timer/);
+  assert.ok(fs.existsSync(r('var/lib/claude-push/store/requests/x.json')) && fs.existsSync(r('etc/selfhost-box/claude-push/origins')));
+  assert.doesNotMatch(rd(join(FAKE, 'log')), /userdel/);
+  assert.match(a.out, /kept: the users claude-push and claude-push-web/);
+  w(r('ts/serve.json'), JSON.stringify(mapping('9443', '3000')));
+  const b = drive('remove', { PUSHGATE: 'off' });
+  assert.match(b.out, /points elsewhere \(not the page\): left as it is/);
+  assert.deepEqual(serve(), mapping('9443', '3000'));
+  fs.rmSync(r('etc/selfhost-box/claude-push'), { recursive: true });
+  fs.rmSync(r('ts'), { recursive: true });
+  assert.match(drive('remove', { PUSHGATE: 'off' }).out, /^claude-vm-install: nothing to change\n$/); // never on: no tailscale call
+  assert.deepEqual(tsLog(), []);
+});
+
+test('the minute check: ok and fresh; bad states written with last-bad; a leftover enroll mapping removed unless an enroll holds the lock', () => {
+  assert.equal(drive('install').code, 0);
+  const st = () => rd(r('run/claude-push-check/state'));
+  w(r('var/lib/claude-push/state/last-tick'), 'x');
+  let a = drive('watch');
+  assert.match(st(), /^ok \d+\n$/);
+  assert.equal(rd(r('run/claude-push-check/last-bad')), '');
+  assert.doesNotMatch(a.out, /ALERT/);
+  // an enroll window (its lock held) keeps its mapping and the state ok; none held: removed and said
+  w(r('ts/serve.json'), JSON.stringify(both(mapping('9443', '917'), mapping('9444', '918'))));
+  a = drive('watch', { HOLD: '1' });
+  assert.match(st(), /^ok /);
+  assert.ok(serve().TCP['9444']);
+  a = drive('watch');
+  assert.match(a.out, /ALERT pushgate-enroll-left/);
+  assert.deepEqual(Object.keys(serve().TCP), ['9443']);
+  assert.match(st(), /^ok /);
+  for (const [set, code] of [
+    [() => w(r('ts/serve.json'), '{}'), 'unmapped'],
+    [() => w(r('ts/operator'), 'alice'), 'operator-set'],
+    [() => w(r('ts/serve.json'), JSON.stringify(both(mapping('9443', '917'), mapping('9444', '3000')))), 'enroll-port-taken'],
+    [() => w(r('etc/selfhost-box/claude-push/origins'), 'https://old.example-tail.ts.net:9443\n'), 'origins-stale'],
+    [() => w(join(FAKE, 'active'), ''), 'socket-down'],
+  ]) {
+    drive('remove', { PUSHGATE: 'off' }); fs.rmSync(r('ts'), { recursive: true, force: true }); drive('install');
+    w(r('var/lib/claude-push/state/last-tick'), 'x');
+    set();
+    a = drive('watch');
+    assert.match(st(), new RegExp(`^bad ${code} \\d+\\n$`), a.out);
+    assert.match(rd(r('run/claude-push-check/last-bad')), /^bad \d+\n$/);
+    assert.match(a.out, /ALERT pushgate-serve: .*\(/);
+  }
+  fs.rmSync(r('var/lib/claude-push/state/last-tick'));
+  w(r('var/lib/claude-push/state/inbox-stuck'), 'x');
+  a = drive('watch');
+  assert.match(a.out, /ALERT pushgate-tick/);
+  assert.match(a.out, /ALERT pushgate-inbox/);
+});
+
+test('enroll_serve live: the exact map and unmap commands; refusals change nothing; another\'s mapping is never removed', () => {
+  const root = k.makeRoot(T);
+  fs.mkdirSync(join(root, 'usr/bin'), { recursive: true });
+  fs.copyFileSync(r('usr/bin/tailscale'), join(root, 'usr/bin/tailscale'));
+  fs.chmodSync(join(root, 'usr/bin/tailscale'), 0o755);
+  k.put(root, 'etc/selfhost-box/claude-push/page-port', '917\n');
+  k.put(root, 'etc/selfhost-box/claude-push/operator-ok', '\n');
+  k.put(root, 'proc/sys/net/ipv4/ip_unprivileged_port_start', '1024\n');
+  const L = () => rd(join(root, 'ts/log')).split('\n').filter((l) => l && !/status|prefs/.test(l));
+  const es = (on) => spawnSync('python3', ['-I', '-B', '-c', `import importlib.util as u, sys
+s = u.spec_from_file_location('cp', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+try:
+    m.enroll_serve(m.test_root(sys.argv[2]), sys.argv[3] == 'on', 9444, 918); print('ok')
+except Exception as e: print(type(e).__name__, e)`, k.PUSH, root, on ? 'on' : 'off'], { encoding: 'utf8', env: k.ENV }).stdout.trim();
+  fs.mkdirSync(join(root, 'ts'));
+  fs.writeFileSync(join(root, 'ts/serve.json'), JSON.stringify(mapping('9443', '917')));
+  assert.equal(es(true), 'ok');
+  assert.deepEqual(L(), ['serve --bg --https=9444 http://127.0.0.1:918']);
+  assert.equal(es(false), 'ok');
+  assert.deepEqual(L().slice(1), ['serve --https=9444 off']);
+  assert.equal(es(false), 'ok'); // gone already: nothing to do
+  for (const [set, re] of [[() => fs.writeFileSync(join(root, 'ts/operator'), 'alice'), /^ServeRefused .*operator-set/],
+    [() => k.put(root, 'proc/sys/net/ipv4/ip_unprivileged_port_start', '0\n'), /^ServeRefused .*low-ports-open/],
+    [() => fs.writeFileSync(join(root, 'ts/serve.json'), JSON.stringify({ ...mapping('9443', '917'), AllowFunnel: { [`${HOST}:9443`]: true } })), /^ServeRefused .*funnel-on/],
+    [() => fs.writeFileSync(join(root, 'ts/serve.json'), JSON.stringify(mapping('9444', '3000'))), /^ServeRefused .*the enroll port taken/]]) {
+    const n = L().length;
+    set();
+    assert.match(es(true), re);
+    assert.equal(L().length, n);
+    fs.rmSync(join(root, 'ts/operator'), { force: true });
+    k.put(root, 'proc/sys/net/ipv4/ip_unprivileged_port_start', '1024\n');
+  }
+  assert.match(es(false), /^RuntimeError .*points elsewhere/); // 9444 is another's: left
+  assert.deepEqual(JSON.parse(rd(join(root, 'ts/serve.json'))), mapping('9444', '3000'));
+});
+
+test('selftest on a test root: the five cases pass', () => {
+  const root = k.makeRoot(T);
+  const p = spawnSync('python3', ['-I', '-B', k.PUSH, '--test-root', root, 'selftest'], { encoding: 'utf8', env: k.ENV, timeout: 300000 });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(p.stdout, /^selftest ok: ok\nselftest bad-signature: ok\nselftest replay: ok\nselftest moved-target: ok\nselftest trust: ok\nclaude-push selftest: PASS \(5 of 5\)\n$/);
+});
+
+test('conf: the PUSHGATE names checked; on adds the nft rule that keeps all but root off the two local ports', () => {
+  const c = (over) => {
+    const d = fs.mkdtempSync(join(T, 'c-'));
+    fs.writeFileSync(join(d, '.box-test-root'), '');
+    w(join(d, 'etc/selfhost-box/claude-vm.conf'), rd(join(VM, 'claude-vm.conf.example')) + Object.entries(over).map(([a, b]) => `${a}='${b}'\n`).join(''));
+    const p = spawnSync('bash', ['-c', `NAME=t; . "${k.HERE}/box/box-common.sh" && . "${VM}/claude-vm-common.sh" && { load_vm_conf || { echo "$VMWHY"; exit 1; }; } && printf '%s' "$SIGNIN_EGRESS"`],
+      { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', BOX_ROOT: d, LC_ALL: 'C' } });
+    return { code: p.status, out: p.stdout + p.stderr };
+  };
+  assert.deepEqual(c({}), { code: 0, out: '' });
+  const on = c({ PUSHGATE: 'on' });
+  assert.equal(on.code, 0, on.out);
+  assert.match(on.out, /^chain output \{\n {4}type filter hook output priority -10; policy accept;\n {4}ip daddr 127\.0\.0\.1 tcp dport \{ 917, 918 \} ct state new meta skuid != 0 reject with tcp reset\n {2}\}$/);
+  for (const bad of [{ PUSHGATE: 'yes' }, { PUSHGATE_LOCAL_PORT: '8080' }, { PUSHGATE_ENROLL_LOCAL_PORT: '917' }, { PUSHGATE_HTTPS_PORT: '70000' },
+    { PUSHGATE_TARGETS: 'main ../x' }, { PUSHGATE: 'on', PUSHGATE_TARGETS: '' }, { PUSHGATE_CAP: '0' }, { PUSHGATE_OPERATOR_OK: 'Bad User' }]) {
+    assert.equal(c(bad).code, 1, JSON.stringify(bad));
+  }
+});

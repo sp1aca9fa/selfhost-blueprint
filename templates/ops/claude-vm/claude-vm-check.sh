@@ -23,6 +23,8 @@
 #     backups-check 26 h).
 #  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
 #  6. The branch sync (W111): its status files, the timer and the PC's contact (section 6 below).
+#  0. With PUSHGATE=on (W99), first, every minute: the push gate's Serve state and its check-state file
+#     (claude-push-box.sh pg_watch), whatever the VM does.
 # Exits 0, or 1 when it cannot run at all (the unit takes 1 as success: boot-check reads a unit failing
 # after a reboot as the kernel's fault). A finished run writes its time to claude-vm-check.last in /run/selfhost-box,
 # which wifi-watchdog watches.
@@ -33,6 +35,7 @@ SRC="$(dirname "$(readlink -f "$0")")"
 [ $# = 0 ] || { echo "usage: sudo claude-vm-check (no arguments; the timer runs it every minute)" >&2; exit 2; }
 if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
 . "$SRC/claude-vm-common.sh"
+. "$SRC/claude-push-box.sh"
 P="$RUN/claude-vm-check" V=(virsh -c qemu:///system)
 EVENTS="$R/sys/fs/cgroup/machine.slice/memory.events" BUNDLES="$STATE/claude-vm-bundles"
 FIRST="$STATE/claude-vm-check.first" OOMSTART="$STATE/claude-vm-check.oom-start" NRS="$STATE/claude-vm-check.nrestarts"
@@ -73,6 +76,9 @@ UP="${UP%%.*}"
 num "$UP" || UP=0
 [ -s "$FIRST" ] || put "$FIRST" "$NOW"
 ST="$(timeout 30 "${V[@]}" domstate "$VM_NAME" 2>/dev/null | head -1)" || ST=""
+
+# 0. the push gate (W99): the verifier refuses every approval unless this run's state is ok and fresh
+[ "$PUSHGATE" != on ] || pg_watch
 
 # 1. the host wall
 if [ "$ST" != "shut off" ] && [ "$ST" != crashed ] && ! out="$(timeout 60 claude-vm-wall verify 2>&1)"; then

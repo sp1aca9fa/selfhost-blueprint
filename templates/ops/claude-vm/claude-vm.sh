@@ -562,7 +562,7 @@ case "$cmd" in
           echo "  held: ${BASH_REMATCH[1]} at ${BASH_REMATCH[2]:0:12}, $w (${BASH_REMATCH[4]})"
         elif [[ "$x" =~ ^diverged\ (.+)$ ]]; then echo "  diverged: pc/${BASH_REMATCH[1]} and vm/${BASH_REMATCH[1]} both moved on (continue on one)"
         elif [[ "$x" =~ ^main-wait\ (.+)$ ]]; then echo "  main waits in the VM: ${BASH_REMATCH[1]}"
-        elif [[ "$x" =~ ^other-branches\ ([0-9]+)$ ]]; then echo "  ${BASH_REMATCH[1]} other branch(es) in the VM, not synced (only vm/<name>)"
+        elif [[ "$x" =~ ^other-branches\ ([0-9]+)$ ]]; then echo "  ${BASH_REMATCH[1]} other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)"
         elif [[ "$x" =~ ^pc-contact\ ([0-9]+)$ ]]; then echo "  PC contact: $(ago "${BASH_REMATCH[1]}")"
         elif [[ "$x" != last-ok\ * ]]; then echo "  unreadable status line: $x"; rc=1; fi
       done < <(tr -c '\n\40-\176' '?' <"$f")
@@ -857,6 +857,14 @@ case "$cmd" in
       o="$(asowner "$SRC/claude-vm-bundle.sh" 2>&1)" || true
       [[ "$(tail -1 <<<"$o")" == "claude-vm-bundle: OK:"* ]] && x=0 || x=1
       check "bundle: every repo bundled and checked" "$x" "$(tail -1 <<<"$o")"
+    fi
+    # Step 5c (W99 plan 5.4, R5): with PUSHGATE=on, the push gate's own five cases in a separate test root as
+    # claude-push (claude-push.py selftest), the live passkeys, counters and requests unchanged.
+    if [ "${#FAILED[@]}" = 0 ] && [ "$PUSHGATE" = on ]; then
+      o="$(timeout 1200 python3 -I "$SRC/claude-push.py" selftest 2>&1)" || true
+      clean <<<"$o" | grep -E '^(selftest |claude-push selftest: |live state )' || true
+      grep -qx 'claude-push selftest: PASS (5 of 5)' <<<"$o" && [ "$(tail -1 <<<"$o")" = "live state unchanged" ] && x=0 || x=1
+      check "pushgate ok|bad-signature|replay|moved-target|trust" "$x" "$(tail -1 <<<"$o" | clean)"
     fi
     # Step 5b (W111 plan piece 8): the branch sync, on the first repo. Its timer enabled, in selfhost-apps.target
     # (box-stop waits for it), its last run under 5 min ago; the PC key's line exact (the test below bypasses

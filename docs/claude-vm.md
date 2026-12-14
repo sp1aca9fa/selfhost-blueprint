@@ -60,6 +60,7 @@ branch, and the branch sync (section 9) brings it to the PC as `box/vm/<task>` w
 - `SANDBOX_ALLOW_GITHUB` (section 4); `PUSH_MAX_MB`, `PUSH_FREE_FLOOR_GB`, `PUSH_KEY` (`box-push`); `SYNC_DAY_MB`, `PC_TS_NAME` (the branch
   sync); `LOADTEST_URL`; `WIFI_RESTART_MIN`, `WIFI_REBOOT_MIN`; `TORA_BACKUP_DIR`, `SAKU_BACKUP_DIR`
   (the backup check); `OWNER_USER` (written by the install).
+- `PUSHGATE` and the `PUSHGATE_*` names: pushes approved with a passkey ("Passkey push approval", at the end).
 
 A first install on a box with no conf writes it from the example and stops at
 `FAIL: GUARD_HC_URL ... is empty`: set both URLs, then `--dry-run`.
@@ -701,4 +702,106 @@ diversion removed, the AppArmor line dropped, also when an earlier run stopped p
 stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles, the state (a standing
 guard trip included) and the guard's record, and prints what it kept. The sync: its timer stops once a
 run ends and the PC key's line leaves `authorized_keys`; the mirrors, its status and the
-`claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too).
+`claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too). The push gate: what goes and what stays is in its
+section's "Undo" ("Passkey push approval").
+
+## 13. Passkey push approval
+
+Off by default (`PUSHGATE=off`). With it on, a session in the VM can ask for its branch to go to GitHub,
+and the owner allows it on the phone with a passkey (a fingerprint or face check); without that tap nothing
+is pushed. `box-push` keeps working beside it and is the way back if this path ever stops. The plan with the
+reasons for every choice: `.agent-runs/2026-12-14-w99-passkey-push/plan.md`.
+
+**The path of a push.**
+1. A session runs `push-request <repo> <branch> [<target>]` in the VM. That only writes two git refs in the
+   repo: a snapshot of the branch as it is now (`box-push/<key>`, what gets pushed even if the branch moves
+   on) and the target's name. Nothing leaves the VM yet.
+2. Every minute the box's pusher (`claude-push.timer`, user `claude-push`) fetches new requests from the VM
+   with its own key, which can only read and leave a result. It checks each one with the same gates as
+   `box-push` (no rewrite of GitHub's branch, no trust path, size) and shows it on the approval page.
+   The target must match `PUSHGATE_TARGETS` (`vm/*` by default: never `main`).
+3. The owner opens `https://<box>.<tailnet>.ts.net:9443` on the phone (tailnet only, never the internet),
+   checks the repo, branch, target and commits shown, and taps Approve; the phone asks for the passkey.
+   Deny closes the request. A request not approved within its time expires; "prepare again" makes a new one.
+4. Within about 20 seconds the pusher checks the passkey's signature, fetches the snapshot again, checks
+   that neither it nor GitHub's branch moved, and pushes (fast-forward only, never force). The session sees
+   the result with `push-request status`.
+
+**What is signed (plan 1.6).** The passkey signs the SHA-256 of ten fixed lines: `claude-push-v1`, then the
+request id, repo, GitHub slug, branch, target, tip commit, base commit (or `none`), expiry time and a random
+nonce. The box recomputes them from its own record, so a page that showed one request but asked to sign
+another, or a signature reused for a second push, is refused.
+
+**The approval contract (plan 1.7), what a future page (Kanri's) must speak.** `GET /api/view` gives the
+requests; the page asks the passkey with the request's challenge, user verification required; it posts the
+result to `POST /api/approve/<id>`, `POST /api/deny/<id>` denies, `POST /api/prepare/<id>` renews an expired
+one. The pusher refuses at the first failed check, pushing nothing, with a short code shown on the page:
+the minute check not `ok` (`serve-bad`, `serve-unchecked`), not open (a replay, denied or done), expired,
+an unknown or revoked passkey, a wrong challenge, origin, site or authenticator data, no presence or no
+user check (`no-up`, `no-uv`), a bad signature, a counter going back; then at the push: the snapshot or
+GitHub's branch moved (`moved-tip`, `moved-target`), a trust path, or the push failed. A push whose end is
+not certain is `unknown` and never retried by itself: look at GitHub, then request it again.
+
+**Who runs what.** `claude-push` (made by install, no login, no sudo) runs the pusher and holds the GitHub
+write keys under `/var/lib/claude-push` (requests, the event log, keys; only that user reads it).
+`claude-push-web` runs the page: it holds no key, reads the list of requests and can only drop an
+approval or a denial into an inbox for the pusher. Root adds and removes passkeys and owns the settings in
+`/etc/selfhost-box/claude-push` (the passkeys, targets, the page's address, which install reads from
+Tailscale). The page listens only on `127.0.0.1:917`; a firewall rule lets only root (Tailscale) reach it
+and the enroll port 918.
+
+**Turning it on.**
+1. In `/etc/selfhost-box/claude-vm.conf`: `PUSHGATE=on`. The other names (ports 9443, 917, 9444, 918;
+   `PUSHGATE_TARGETS`, `PUSHGATE_CAP` requests per hour; `PUSHGATE_OPERATOR_OK`) have working defaults.
+2. `sudo claude-vm-install --dry-run`, then `sudo claude-vm-install`. It refuses, changing nothing, when
+   Tailscale has an operator user (`operator set`, see below), when port 9443 or 9444 is already used or
+   open to the internet with Funnel (`serve port taken`), or when ordinary users may open low ports
+   (`low-ports-open`). It adds the users, the units, the settings, the pusher's own VM key (given to the VM
+   through its setup) and the Serve mapping of port 9443 to the page. Then verify and enable as section 7
+   says; verify also runs `claude-push selftest` (five pushes in a test copy, nothing live touched).
+3. `sudo claude-push keys`: one GitHub write key per repo. Add each on the page it prints, with "Allow
+   write access" ticked; then `sudo claude-push keys --check` (each must write) and `claude-vm
+   push-keys-check` (the VM's own keys must still be refused).
+4. `sudo claude-push enroll <name>` adds a passkey: open the address it prints on the phone, type the code,
+   create the passkey, confirm with `y`. For ten minutes it maps port 9444, then removes it. `sudo
+   claude-push list` shows the passkeys; `sudo claude-push revoke <id>` stops one at once.
+
+**The minute check.** `claude-vm-check` reads Tailscale every minute and writes
+`/run/claude-push-check/state`: `ok`, or `bad <code>`. While it is not `ok` (or older than 3 minutes) every
+approval is refused. Bad codes: the page's port unmapped, pointed elsewhere or open to the internet
+(`unmapped`, `serve-taken`, `funnel-on`), an operator set, low ports open, port 9444 in use outside an
+enroll (`enroll-port-taken`), the page's socket down (`socket-down`), or the box's Tailscale name no longer
+matching the stored address (`origins-stale`: run the install again). A leftover enroll mapping is removed.
+It alerts on each, and when the pusher has not finished a run for 10 minutes or its inbox holds an entry it
+cannot remove. `sudo claude-vm-install` puts a missing page mapping back.
+
+**The Tailscale operator (plan 1.10).** Tailscale can name one user who may change Serve without sudo
+(Tora's setup names the owner's user, and its funnel check needs it). Such a user could point the page's
+address at a fake page for a moment. So install refuses while one is set, unless
+`PUSHGATE_OPERATOR_OK=<that user>` accepts exactly that one. With it set, anything running as that user
+could, within one minute, show the owner one request while the passkey signs another. What still limits
+it: the minute check refuses everything while the mapping is not exactly the page's, the firewall rule
+keeps other users off the page's port, the settings stay root's, and only `vm/*` targets are allowed,
+fast-forward, so `main` is never reached this way. Whether to set it is the owner's choice.
+
+**What it does not cover.**
+- The write keys can push any branch, `main` included, and force-push: GitHub's free plan has no branch
+  rules for private repos. Only the pusher's own target check keeps it to `vm/*`, so the real boundary is
+  the `claude-push` user and root on the box.
+- Tailscale Serve: anyone who can change Serve on the box (root, or an operator) can move the page.
+  The minute check notices within a minute; between two checks, a swap and its undo could go unseen.
+- Workflows: a push to a `vm/` branch starts any GitHub workflow with `on: push` not limited to `main`,
+  running code the session wrote, with the repo's secrets. The trust check refuses `.github/` changes,
+  not a changed test script. `box-push` has the same gap. The fix is per project: limit `on: push` to
+  `branches: [main]`.
+- The page checks that the browser's `Host` header is the box's address. That Tailscale Serve passes it
+  through unchanged has been tested only with a stand-in, not yet on the box: if approvals fail with a
+  refused page, this is the first thing to look at.
+
+**Undo.** A wrong push: delete or reset that `vm/` branch on GitHub from the PC. `PUSHGATE=off` and `sudo
+claude-vm-install` (or `--uninstall`) stop and remove the units, the command and the firewall rule, and
+remove the page's Serve mapping only while it still points at the page (another app's mapping on that port
+is left and named). They keep the users, `/var/lib/claude-push*` (requests, event log, keys) and
+`/etc/selfhost-box/claude-push` (passkeys, settings). The VM's next setup drops the pusher's key line and
+keeps its result files. To remove the rest by hand: the write keys on GitHub (each repo's settings, Deploy
+keys), then `sudo userdel claude-push` and `sudo userdel claude-push-web`, then those folders.

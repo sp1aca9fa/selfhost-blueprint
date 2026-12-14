@@ -65,6 +65,11 @@ load_vm_conf() {
   # W114: the VM logs a reset copies (MB), and all the trips' incident folders together (GB)
   FORENSIC_COPY_MAX_MB="${FORENSIC_COPY_MAX_MB:-4096}" INCIDENTS_MAX_GB="${INCIDENTS_MAX_GB:-20}"
   VM_HC_URL="${VM_HC_URL:-}" VM_IO_BYTES_SEC="${VM_IO_BYTES_SEC:-157286400}" VM_IO_IOPS="${VM_IO_IOPS:-3000}"
+  # W99 (plan 1.8): the passkey push gate; off installs nothing of it.
+  PUSHGATE="${PUSHGATE:-off}" PUSHGATE_TARGETS="${PUSHGATE_TARGETS-vm/*}" PUSHGATE_CAP="${PUSHGATE_CAP:-6}"
+  PUSHGATE_HTTPS_PORT="${PUSHGATE_HTTPS_PORT:-9443}" PUSHGATE_LOCAL_PORT="${PUSHGATE_LOCAL_PORT:-917}"
+  PUSHGATE_ENROLL_HTTPS_PORT="${PUSHGATE_ENROLL_HTTPS_PORT:-9444}" PUSHGATE_ENROLL_LOCAL_PORT="${PUSHGATE_ENROLL_LOCAL_PORT:-918}"
+  PUSHGATE_OPERATOR_OK="${PUSHGATE_OPERATOR_OK:-}"
   local pats=("SIGNIN_MODE:^(login|token)$" "VM_NAME:^[a-z][a-z0-9-]{0,30}$" "VM_NET:^[a-z][a-z0-9-]{0,30}$"
     "VM_BRIDGE:^virbr-[a-z0-9]{1,9}$" "VM_SUBNET:^$octet\.$octet\.$octet$" "VM_MAC:^52:54:00(:[0-9a-f]{2}){3}$"
     "VM_RAM_MB:^[1-9][0-9]{3,5}$" "VM_VCPUS:^[1-9]$" "VM_DISK_GB:^[1-9][0-9]{1,3}$" "VM_DIR:^/[A-Za-z0-9._/-]+$"
@@ -73,7 +78,9 @@ load_vm_conf() {
     "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$" "SIGNIN_PROXY:^(off|on)$" "SIGNIN_PROXY_PORT:^[1-9][0-9]{3,4}$"
     "VM_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$" "VM_IO_BYTES_SEC:^[1-9][0-9]{6,10}$" "VM_IO_IOPS:^[1-9][0-9]{2,6}$"
     "GUARD_ACT:^(stop|alert)$" "GUARD_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$"
-    "FORENSIC_COPY_MAX_MB:^[1-9][0-9]{1,5}$" "INCIDENTS_MAX_GB:^[1-9][0-9]{0,4}$")
+    "FORENSIC_COPY_MAX_MB:^[1-9][0-9]{1,5}$" "INCIDENTS_MAX_GB:^[1-9][0-9]{0,4}$"
+    "PUSHGATE:^(off|on)$" "PUSHGATE_CAP:^[1-9][0-9]?$" "PUSHGATE_HTTPS_PORT:^[1-9][0-9]{0,4}$" "PUSHGATE_ENROLL_HTTPS_PORT:^[1-9][0-9]{0,4}$"
+    "PUSHGATE_LOCAL_PORT:^[1-9][0-9]{0,3}$" "PUSHGATE_ENROLL_LOCAL_PORT:^[1-9][0-9]{0,3}$" "PUSHGATE_OPERATOR_OK:^([a-z_][a-z0-9_-]{0,31})?$")
   for v in "${pats[@]}"; do
     k="${v%%:*}"
     [[ "${!k:-}" =~ ${v#*:} ]] || { VMWHY="$k='${!k:-}' in $VMCONF is not valid"; return 1; }
@@ -109,6 +116,20 @@ load_vm_conf() {
   # W107 review R4: the proxy carries login mode's sign-in only (token mode keeps its token in the VM).
   [ "$SIGNIN_PROXY" = off ] || [ "$SIGNIN_MODE" = login ] || { VMWHY="SIGNIN_PROXY=on in $VMCONF needs SIGNIN_MODE=login (it has $SIGNIN_MODE)"; return 1; }
   [ "$SIGNIN_PROXY_PORT" -le 65535 ] || { VMWHY="SIGNIN_PROXY_PORT='$SIGNIN_PROXY_PORT' in $VMCONF is not a port"; return 1; }
+  # W99 plan 1.8: the local ports below 1024 (R3: no unprivileged user may bind them), four distinct ports; each
+  # target an exact branch name or <prefix>/* (git's full name rules: claude-push.py's targets_parse, at install).
+  local p
+  for p in PUSHGATE_HTTPS_PORT PUSHGATE_ENROLL_HTTPS_PORT; do [ "${!p}" -le 65535 ] || { VMWHY="$p='${!p}' in $VMCONF is not a port"; return 1; }; done
+  for p in PUSHGATE_LOCAL_PORT PUSHGATE_ENROLL_LOCAL_PORT; do [ "${!p}" -le 1023 ] || { VMWHY="$p='${!p}' in $VMCONF is not a port below 1024"; return 1; }; done
+  [ "$(printf '%s\n' "$PUSHGATE_HTTPS_PORT" "$PUSHGATE_ENROLL_HTTPS_PORT" "$PUSHGATE_LOCAL_PORT" "$PUSHGATE_ENROLL_LOCAL_PORT" | sort -u | wc -l)" = 4 ] ||
+    { VMWHY="the four PUSHGATE_*_PORT values in $VMCONF must differ"; return 1; }
+  local -a tg
+  read -ra tg <<<"$PUSHGATE_TARGETS" # no glob: vm/* stays as written
+  for p in "${tg[@]}"; do
+    [[ "$p" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}(/\*)?$ ]] && [[ "$p" != *..* ]] ||
+      { VMWHY="PUSHGATE_TARGETS: '$p' in $VMCONF is not a branch name or <prefix>/*"; return 1; }
+  done
+  [ "$PUSHGATE" = off ] || [ "${#tg[@]}" -ge 1 ] || { VMWHY="PUSHGATE_TARGETS in $VMCONF is empty"; return 1; }
   # W107 review X8: the host wall's one rule for the proxy, only with it on: the VM's address to the box's
   # bridge address at the proxy's port, tcp; off leaves the line empty (claude-vm-wall.nft, @SIGNIN_WALL@).
   SIGNIN_WALL=""
@@ -142,13 +163,19 @@ load_vm_conf() {
   # install's load after it makes the user renders the chain (the render hash changes with it).
   # Fix 2 R3: refused with an ICMP admin-prohibited answer, never a silent drop, so a box-side claude login or
   # update run as claude-signin fails at once instead of hanging until its timeout.
-  SIGNIN_EGRESS=""
-  [ "$SIGNIN_PROXY" = off ] || ! getent passwd claude-signin >/dev/null 2>&1 || SIGNIN_EGRESS="chain output {
-    type filter hook output priority -10; policy accept;
+  # W99 plan 1.4 (R3): with PUSHGATE on, only root (tailscaled, the enroll listener's owner) opens a connection to
+  # the page's and the enroll listener's local ports, in the same output chain (rendered when either is on).
+  local eg=""
+  [ "$PUSHGATE" = off ] || eg="
+    ip daddr 127.0.0.1 tcp dport { $PUSHGATE_LOCAL_PORT, $PUSHGATE_ENROLL_LOCAL_PORT } ct state new meta skuid != 0 reject with tcp reset"
+  [ "$SIGNIN_PROXY" = off ] || ! getent passwd claude-signin >/dev/null 2>&1 || eg+="
     meta skuid \"claude-signin\" ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept
     meta skuid \"claude-signin\" ct state new ip daddr @private4 reject with icmpx admin-prohibited
     meta skuid \"claude-signin\" ct state new ip daddr @wan4 reject with icmpx admin-prohibited
-    meta skuid \"claude-signin\" meta nfproto ipv6 reject with icmpx admin-prohibited
+    meta skuid \"claude-signin\" meta nfproto ipv6 reject with icmpx admin-prohibited"
+  SIGNIN_EGRESS=""
+  [ -z "$eg" ] || SIGNIN_EGRESS="chain output {
+    type filter hook output priority -10; policy accept;$eg
   }"
   b="$(size_bytes "$SLICE_MEMORY_HIGH")" && [ "$b" -lt "$(size_bytes "$SLICE_MEMORY_MAX")" ] ||
     { VMWHY="SLICE_MEMORY_HIGH ($SLICE_MEMORY_HIGH) must be below SLICE_MEMORY_MAX ($SLICE_MEMORY_MAX)"; return 1; }

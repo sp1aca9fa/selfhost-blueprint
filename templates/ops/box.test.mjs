@@ -298,6 +298,15 @@ test('the app timers join selfhost-apps.target; the window calendar is valid and
   assert.equal(spawnSync('systemd-analyze', ['calendar', ...cal]).status, 0);
 });
 
+test('W99: the push gate joins selfhost-apps.target by its timer and page; its job, path and socket are not members', () => {
+  const u = (n) => read(join(OPS, 'claude-vm', n));
+  assert.match(u('claude-push.timer'), /^WantedBy=timers.target selfhost-apps.target$/m);
+  assert.match(u('claude-push-web.service'), /^WantedBy=selfhost-apps.target$/m);
+  assert.doesNotMatch(u('claude-push.service'), /^\[Install\]/m); // a job of a member timer: box-stop counts it
+  assert.match(u('claude-push.path'), /^PartOf=claude-push.timer$/m);
+  for (const n of ['claude-push.path', 'claude-push-web.socket']) assert.doesNotMatch(u(n), /selfhost-apps/, n);
+});
+
 test('BOX_ROOT without its marker file is refused', () => {
   fs.rmSync(r('.box-test-root'));
   for (const s of ['box-stop', 'reboot-window', 'boot-check']) assert.match(run(s, ['--check']).out, /BOX_ROOT is set but .* missing/);

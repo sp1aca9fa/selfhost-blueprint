@@ -355,10 +355,11 @@ test('namespaces: other VM branches only counted; a name in both places moving a
   branch('app', 'feature', 'main', { 'f.txt': 'f\n' });
   const w1 = branch('app', 'vm/w', 'main', { 'w.txt': 'w\n' });
   g(app, 'update-ref', 'refs/heads/vm/-x', w1);
+  g(app, 'update-ref', 'refs/heads/box-push/0123456789abcdef', w1); // W99: a push request's snapshot, neither counted nor fetched
   let a = sync();
   assert.equal(a.code, 0, a.out);
   assert.match(status(), /^other-branches 2$/m);
-  assert.doesNotMatch(refs(pub()), /feature|-x/);
+  assert.doesNotMatch(refs(pub()), /feature|-x|box-push/);
   // the PC: pc/p at vm/w's tip, pc/q at its parent (each a head an ancestor of a VM tip), pc/w apart from vm/w
   g(T, 'clone', '-q', '--no-checkout', pub(), PC);
   g(PC, 'update-ref', 'refs/heads/pc/p', w1);

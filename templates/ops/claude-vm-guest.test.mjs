@@ -1776,6 +1776,26 @@ test('guest-setup: SANDBOX_ALLOW_GITHUB=yes adds github.com and *.github.com to 
   assert.match(b.out, /FAIL: setup\.env: SANDBOX_ALLOW_GITHUB 'maybe' is not no or yes/);
 });
 
+// W99 (chunk 6): a whole guest setup with the push gate's key, as install.sh writes it with PUSHGATE=on; off again
+// drops its line and the push-request link, and keeps the results folder.
+test('guest-setup: PUSHER_PUBKEY adds the pusher line, the results folder and push-request; without it they go, results kept', () => {
+  const PUSHER = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPusherKeyOfTheBoxForVmGitServePusher0123456789';
+  const base = read(join(LIBD, 'setup.env'));
+  w(join(LIBD, 'setup.env'), `${base}PUSHER_PUBKEY="${PUSHER}"\n`);
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(r('etc/ssh/authorized_keys/vmfetch')),
+    `restrict,command="/usr/local/sbin/vm-git-serve" ${FETCH}\nrestrict,command="/usr/local/sbin/vm-git-serve pusher" ${PUSHER}\n`);
+  assert.ok(fs.statSync(r('var/lib/claude-vm-push/results')).isDirectory());
+  assert.match(fs.readlinkSync(r('usr/local/bin/push-request')), /push-request\.sh$/);
+  w(join(LIBD, 'setup.env'), base);
+  const b = setup();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(read(r('etc/ssh/authorized_keys/vmfetch')), `restrict,command="/usr/local/sbin/vm-git-serve" ${FETCH}\n`);
+  assert.ok(!fs.existsSync(r('usr/local/bin/push-request')));
+  assert.ok(fs.statSync(r('var/lib/claude-vm-push/results')).isDirectory());
+});
+
 // W107 (G52 part 5): SIGNIN_PROXY=<ip>:<port> points Claude's own traffic at the box's proxy and installs the kit CA;
 // off (or a setup.env from before it) keeps both files' proxy keys empty and no CA file.
 test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed file (the phone file holds only sandbox keys); off removes them; a bad value, a key in the CA file or a CA file changed after setup are refused', () => {

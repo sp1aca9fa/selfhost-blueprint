@@ -1,0 +1,9 @@
+[Unit]
+Description=Claude's VM: the passkey push gate's page, its local port (W99; Tailscale Serve sends to it)
+[Socket]
+# A port below 1024 (no unprivileged user may take it) on 127.0.0.1 only; claude-vm-install writes the port.
+ListenStream=127.0.0.1:@PUSHGATE_LOCAL_PORT@
+# Never stopped by a burst of visits (a stopped socket would free the port).
+TriggerLimitIntervalSec=0
+[Install]
+WantedBy=sockets.target

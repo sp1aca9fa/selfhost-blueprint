@@ -65,6 +65,12 @@ From each repo's `ops/systemd/` templates (replace `<user>`), into `/etc/systemd
   reach it. Several apps: one HTTPS port each (`--https=8443`).
 - A `tailscale funnel reset` clears every app's mapping: a watchdog that resets must set the other
   apps' mappings up again (from `.env`, never hardcoded).
+- Claude's VM push approval (claude-vm.md, "Passkey push approval"), when `PUSHGATE=on`: Serve port 9443
+  goes to the approval page on local port 917, always; Serve port 9444 to local 918 only while
+  `claude-push enroll` runs. Tailnet only, never Funnel. Local 917 and 918 are below 1024 so no ordinary
+  user can take them. Its install refuses while Tailscale has an operator user (one who may change Serve
+  without sudo) unless `PUSHGATE_OPERATOR_OK` names exactly that user; a `serve reset` or `funnel reset`
+  removes the page's mapping too (its minute check alerts; `sudo claude-vm-install` puts it back).
 
 ## 5. Watching from outside
 
@@ -203,7 +209,10 @@ join each by its full name.
 Claude's VM (section 10): its install lists its own units in `not-apps` (the guard, its checks,
 the bundle, the backups check, the Wi-Fi watchdog) and joins the branch sync's timer to the target, so box-stop waits for a
 running sync and leaves the VM and its guard on; a reboot or power-off then shuts the VM down
-cleanly (`libvirt-guests`).
+cleanly (`libvirt-guests`). With the push approval on, `claude-push.timer` (its job
+`claude-push.service`, waited for) and the page `claude-push-web.service` join the target too, with no
+`not-apps` line; `claude-push.path` stops with its timer, and the page's socket stays on (a visit while
+stopped can only leave an approval for after the restart).
 
 `ops/safe-shutdown.sh` still works and calls `box-stop --poweroff` (`--no-poweroff` means
 `--stop-only`; `--also` is no longer needed).

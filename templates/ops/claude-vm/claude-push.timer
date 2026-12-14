@@ -1,0 +1,10 @@
+[Unit]
+Description=Claude's VM: the passkey push gate's pusher each minute (W99; the path unit starts it sooner)
+# Its start brings the path unit back too (after a box-stop restore, which starts the members).
+Wants=claude-push.path
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+[Install]
+# A member of the box's apps: box-stop stops it first, and so the path unit (PartOf) and its job.
+WantedBy=timers.target selfhost-apps.target

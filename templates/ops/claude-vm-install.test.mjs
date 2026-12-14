@@ -1746,7 +1746,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
     `  held: vm/fix at ${M.slice(0, 12)}, a commit changes a trust path: review it on the PC (.claude/settings.json)`,
     `  held: vm/t at ${M.slice(0, 12)}, its tip differs from main on a trust path: rebase it on main (CLAUDE.md)`,
     '  diverged: pc/fix and vm/fix both moved on (continue on one)', '  main waits in the VM: the VM has uncommitted work',
-    '  2 other branch(es) in the VM, not synced (only vm/<name>)', '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
+    '  2 other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)', '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
     '  unreadable status line: weird line ?[31m'].join('\n'));
   // a failing direction alone exits 1
   w(r(`${SY}/saku`), `dir gh fail ${now - 600} ${now - 30} cannot reach GitHub\ndir vm-in ok ${now}\n`);

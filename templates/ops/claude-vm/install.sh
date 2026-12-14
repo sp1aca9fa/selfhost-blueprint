@@ -73,6 +73,8 @@ put() {
   change install -D -m "$3" "$1" "$2"
 }
 has_virsh() { command -v virsh >/dev/null; }
+# W99: the passkey push gate's box side (its functions only; PUSHGATE in the conf turns it on)
+. "$SRC/claude-push-box.sh"
 domstate() { "${V[@]}" domstate "$VM_NAME" 2>/dev/null || true; }
 
 # The conf: installed once from the example (OWNER_USER from sudo), never overwritten. A dry run, and an
@@ -143,6 +145,7 @@ if [ "$UN" = 1 ]; then
   # before an uninstall ends it upstream), and so does its user, who owns them.
   [ ! -e "$SPUNIT" ] || { [ "$(systemctl is-enabled claude-signin-proxy.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-signin-proxy.service; change rm -f "$SPUNIT"; change systemctl daemon-reload; }
   [ ! -e "$SPENV" ] || change rm -f "$SPENV"
+  pg_remove
   # The guard only once the VM is gone (G52): until then it watches the VM's shutdown.
   [ "$(systemctl is-enabled claude-vm-guard.service 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-guard.service
   [ ! -x "$WALL" ] || change "$WALL" unload
@@ -218,6 +221,8 @@ if [ "$SIGNIN_PROXY" = on ]; then
       fail "SIGNIN_PROXY=on but /etc/resolv.conf names nameserver $x, outside 127.0.0.0/8: the proxy's lookups may go only to a loopback resolver (its wall refuses the rest); $RHOW"
   done
 fi
+# W99: with PUSHGATE=on, Tailscale's state as plan 1.9.6 requires (operator, low ports, the two Serve ports)
+pg_refuse
 
 # The host's own networks: every IPv4 address and route in every table (Tailscale's too), except the
 # VM's bridge. The VM's /24 must share no address with them, or its traffic to them would stay on the
@@ -368,7 +373,7 @@ if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
 fi
 
 # This folder, the commands and the hook.
-for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py; do
+for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py "$SRC"/claude-push-page/*; do
   [ -f "$s" ] || continue
   m=644 && [ ! -x "$s" ] || m=755
   put "$s" "$VMLIB/${s#"$SRC"/}" "$m"
@@ -554,6 +559,8 @@ if [ -e "$HOSTKEY.pub" ]; then
 else
   echo "would run: pin the VM's host key ($HOSTKEY.pub) in $OKH"
 fi
+# W99: the passkey push gate (docs/claude-vm.md, Passkey push approval); off: its units and mapping go, state stays
+if [ "$PUSHGATE" = on ]; then pg_install; else pg_remove; fi
 
 # The image, only to make a missing disk: the signed list, then the image's sum; any miss stops here.
 DL="$VD/download"
@@ -727,6 +734,8 @@ if [ "$SIGNIN_PROXY" = on ]; then
   fi
 fi
 printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\nSIGNIN_PROXY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" "$spx" >"$W/g/setup.env"
+# W99: the pusher's key, its line in the VM's vmfetch file (vm-git-serve pusher); off: no line
+[ "$PUSHGATE" != on ] || { pg_pubkey; printf 'PUSHER_PUBKEY="%s"\n' "$PGPUB" >>"$W/g/setup.env"; }
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
 gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
 GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"

@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude's VM: the passkey push gate's pusher, started when the page files an approval (W99)
+# Stopping the timer stops this (box-stop): no push starts during a stop. Not a box-stop member (only .service
+# and .timer files are), started again by the timer's Wants.
+PartOf=claude-push.timer
+[Path]
+DirectoryNotEmpty=/var/lib/claude-push-inbox
+Unit=claude-push.service

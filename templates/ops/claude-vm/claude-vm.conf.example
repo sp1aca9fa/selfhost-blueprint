@@ -104,3 +104,20 @@ SYNC_DAY_MB=800
 # hour with no sync contact for a day alerts once a day (its sync unit is dead). Empty: not checked, and verify
 # fails once the PC's key is in.
 PC_TS_NAME=
+
+# The passkey push gate (W99; docs/claude-vm.md, "Passkey push approval"): a session's push request is
+# approved on your phone with a passkey, then the box pushes it. off: nothing of it is installed.
+PUSHGATE=off
+# Branches it may push to: each an exact name or <prefix>/* (any name under the prefix).
+PUSHGATE_TARGETS="vm/*"
+# Preparations per rolling hour (1-99).
+PUSHGATE_CAP=6
+# The page's tailnet HTTPS port (Tailscale Serve) and its local port on 127.0.0.1 (1-1023).
+PUSHGATE_HTTPS_PORT=9443
+PUSHGATE_LOCAL_PORT=917
+# The same two for adding a passkey (sudo claude-push enroll): mapped only while one runs.
+PUSHGATE_ENROLL_HTTPS_PORT=9444
+PUSHGATE_ENROLL_LOCAL_PORT=918
+# Tailscale's operator (a user who may change Serve without sudo): empty refuses any; a user name allows that
+# one (docs say what it risks).
+PUSHGATE_OPERATOR_OK=

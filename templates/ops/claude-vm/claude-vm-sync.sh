@@ -98,7 +98,8 @@ dir_gh() {
   res gh ok
 }
 
-# The VM's refs, as data (vmfetch ls-remote): main, origin/main, vm/* (valid names), refs/remotes/box/pc/*.
+# The VM's refs, as data (vmfetch ls-remote): main, origin/main, vm/* (valid names), refs/remotes/box/pc/*;
+# other branches only counted, box-push/* (W99's request snapshots) not even that.
 vm_refs() {
   local o s rf
   VMV=() VPC=() VMAIN="" VORIG="" OTHER=0 VPCBAD=0
@@ -110,6 +111,7 @@ vm_refs() {
       refs/remotes/origin/main) VORIG=$s ;;
       refs/heads/vm/*) if okb "${rf#refs/heads/vm/}"; then VMV[${rf#refs/heads/vm/}]=$s; else OTHER=$((OTHER + 1)); fi ;;
       refs/remotes/box/pc/*) if okb "${rf#refs/remotes/box/pc/}"; then VPC[${rf#refs/remotes/box/pc/}]=$s; else VPCBAD=1; fi ;;
+      refs/heads/box-push/*) ;; # W99: the push gate's request snapshots (push-request), never synced nor counted
       refs/heads/*) OTHER=$((OTHER + 1)) ;;
     esac
   done <<<"$o"

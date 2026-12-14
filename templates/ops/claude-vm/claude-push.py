@@ -20,7 +20,11 @@ or claude-push).
                                  revoked; the entry stays (append-only, plan 1.5)
   [--test-root D] keys [--check] as root: the pusher's GitHub write deploy keys, made if missing and printed
                                  with the page that adds each; --check proves each can write (plan 1.9.5)
-  selftest                       chunk 6 (plan section 6), not built yet
+  selftest                       as root (claude-vm verify): five cases in a fresh test root as claude-push, the
+                                 live credentials, counters and store unchanged (see selftest() below)
+  serve-judge HTTPS LOCAL EHTTPS ELOCAL UNPRIV [OPERATOR]
+                                 the Serve rules of plan 1.9.6 on {serve, prefs, status} (Tailscale's JSON) on
+                                 stdin: `<page> <enroll> <rp> <host> <page port alone>` (install, claude-vm-check)
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
@@ -246,6 +250,7 @@ class Box:
         # chunk 5, rendered by install (chunk 6): the enroll origin (https://<the box's tailnet name>:<PUSHGATE_ENROLL_
         # HTTPS_PORT>) and the enroll listener's port (PUSHGATE_ENROLL_LOCAL_PORT)
         s.enrollorigin, s.enrollport = etc + '/enroll-origin', etc + '/enroll-port'
+        s.operatorok = etc + '/operator-ok'     # chunk 6: PUSHGATE_OPERATOR_OK, rendered by install (may be empty)
         s.enrolllock, s.credslock = root + '/run/claude-push-enroll.lock', root + '/run/claude-push-creds.lock'
         s.keys = s.home + '/keys'
         s.inbox, s.view = root + '/var/lib/claude-push-inbox', root + '/var/lib/claude-push-view/view.json'
@@ -1189,18 +1194,128 @@ class ServeRefused(Exception):
     """The Serve mapping was not made and nothing was changed (so there is nothing to remove)."""
 
 
+TAILSCALE = '/usr/bin/tailscale'
+LOWPORT = '/proc/sys/net/ipv4/ip_unprivileged_port_start'
+TS_LIMIT = 30
+
+
+def serve_judge(j, https, local, ehttps, elocal, unpriv, opok, raw=False):
+    """Plan 1.9.6 (R1, R3) on the three Tailscale readings j = {serve: `tailscale serve status --json`, prefs:
+    `tailscale debug prefs`, status: `tailscale status --json`}: (page, enroll, rp, host). page: ok (the page port
+    mapped exactly to http://127.0.0.1:<local>, Funnel off), unmapped, or a bad code in this order:
+    tailscale-unreadable, operator-set (OperatorUser set and not opok), low-ports-open (an unprivileged user may
+    bind a local port), funnel-on, serve-taken (any other use of the port). enroll: free, ours (exactly
+    https://<host>:<ehttps> to http://127.0.0.1:<elocal>), ours-funnel (that with Funnel on) or taken. rp: the
+    tailnet's MagicDNS suffix; host: this box's MagicDNS name (both None when unreadable). raw: a fifth, the page port
+    alone as the enroll port is judged (an uninstall removes only exactly ours, whatever the operator)."""
+    try:
+        sv, pr, st = j['serve'], j['prefs'], j['status']
+        rp, host = st['MagicDNSSuffix'].rstrip('.').lower(), st['Self']['DNSName'].rstrip('.').lower()
+        op = pr.get('OperatorUser') or ''
+        if not (isinstance(sv, dict) and isinstance(op, str) and RP(rp) and RP(host) and host.endswith('.' + rp)):
+            raise ValueError('not the expected shapes')
+        cfgs = [sv] + list((sv.get('Foreground') or {}).values())
+        if not all(isinstance(c, dict) for c in cfgs):
+            raise ValueError('not the expected shapes')
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return ('tailscale-unreadable', 'taken', None, None) + (('taken',) if raw else ())
+
+    def port(p, loc):
+        tcp = [c['TCP'][str(p)] for c in cfgs if isinstance(c.get('TCP'), dict) and str(p) in c['TCP']]
+        web = [(k, v) for c in cfgs if isinstance(c.get('Web'), dict) for k, v in c['Web'].items() if k.endswith(f':{p}')]
+        fun = [k for c in cfgs if isinstance(c.get('AllowFunnel'), dict) for k, v in c['AllowFunnel'].items()
+               if k.endswith(f':{p}') and v]
+        if not tcp and not web and not fun:
+            return 'free'
+        ours = (tcp == [{'HTTPS': True}] and len(web) == 1 and web[0][0] == f'{host}:{p}' and (sv.get('Web') or {}).get(web[0][0]) is web[0][1]
+                and web[0][1] == {'Handlers': {'/': {'Proxy': f'http://127.0.0.1:{loc}'}}})
+        return ('ours-funnel' if fun else 'ours') if ours else 'taken'
+    pg, en = port(https, local), port(ehttps, elocal)
+    if op and op != opok:
+        code = 'operator-set'
+    elif unpriv <= max(local, elocal):
+        code = 'low-ports-open'
+    else:
+        code = {'free': 'unmapped', 'ours': 'ok', 'ours-funnel': 'funnel-on', 'taken': 'serve-taken'}[pg]
+    return (code, en, rp, host) + ((pg,) if raw else ())
+
+
+def ts_read(box):
+    """The three readings serve_judge takes, from the tailscale command (under a test root <root>/usr/bin/
+    tailscale); ValueError when one does not run or is not JSON."""
+    j = {}
+    for k, argv in (('serve', ['serve', 'status', '--json']), ('prefs', ['debug', 'prefs']), ('status', ['status', '--json'])):
+        try:
+            r = subprocess.run([box.root + TAILSCALE, *argv], stdin=subprocess.DEVNULL, capture_output=True, timeout=TS_LIMIT,
+                               env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, cwd='/')
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ValueError(f'tailscale {" ".join(argv)}: {e}')
+        if r.returncode != 0:
+            raise ValueError(f'tailscale {" ".join(argv)}: exit {r.returncode}')
+        j[k] = jload(r.stdout or b'{}' if k == 'serve' else r.stdout)
+    return j
+
+
+def ts_run(box, argv):
+    """One Serve change; OSError when tailscale does not run, exits non-zero or runs past TS_LIMIT."""
+    try:
+        r = subprocess.run([box.root + TAILSCALE, *argv], stdin=subprocess.DEVNULL, capture_output=True, timeout=TS_LIMIT,
+                           env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, cwd='/')
+    except (OSError, subprocess.SubprocessError) as e:
+        raise OSError(f'tailscale {" ".join(argv)}: {e}')
+    if r.returncode != 0:
+        raise OSError(f'tailscale {" ".join(argv)}: exit {r.returncode}: {printable(r.stderr.decode("ascii", "replace"), 200)}')
+
+
+def serve_state(box, https, local):
+    """serve_judge on the box's own readings, its settings from root-owned files: the page's https port (the
+    first approval origin's), the page's local port, operator-ok (the one tolerated operator; empty: none),
+    and the low-port floor. ServeRefused when a setting is missing or Tailscale cannot be read."""
+    cfg = load_config(box)
+    pp = load_lines(box.pageport, box.trust, rx(r'[1-9][0-9]{0,4}'))
+    try:
+        ok = read_file(box.operatorok, 64, box.trust)
+        low = int((read_file(box.root + LOWPORT, 64, 0 if not box.root else box.trust) or b'x').decode('ascii').strip())
+        j = ts_read(box)
+    except (OSError, ValueError) as e:
+        raise ServeRefused(f'cannot read the Serve state or its settings ({e})')
+    op = (ok or b'').decode('ascii', 'replace').strip()
+    port = ORIGIN.fullmatch(cfg[0][0]).group(ORIGIN.groups) if cfg else None  # the last group: ':<port>' (HOST has its own)
+    if not port or not pp or ok is None:
+        raise ServeRefused(f'no page port, approval origin or {box.operatorok}')
+    return serve_judge(j, int(port[1:]), int(pp[0]), https, local, low, op)
+
+
 def enroll_serve(box, on, https, local):
     """The one place enrollment touches Tailscale Serve (plan 1.9.1, 1.9.6). on: check the Serve state, then map
     https://<this box>:<https> to http://127.0.0.1:<local>; raises ServeRefused when it refused before changing
     anything, any other error once a change may have begun. off: remove exactly that mapping (`tailscale serve
     --https=<https> off`, never `serve reset`). enroll() calls off after every on that did not raise ServeRefused.
-    Live: chunk 6 wires the commands and their checks; until then on refuses and nothing is mapped. Under a test
-    root a double: each call appends `map <https> <local>` or `unmap <https>` to <root>/serve.log; the file
-    serve-refuse makes on refuse first (nothing logged), serve-fail-map makes on fail after logging (a mapping half
-    made), serve-fail-unmap makes off fail after logging."""
-    if not box.root:
+    Live (and under a test root holding usr/bin/tailscale): on refuses unless the operator rule and the low-port
+    rule hold, the page port is ours or unmapped (not another's, Funnel off) and the enroll port is free or ours
+    (Funnel off); it maps, then reads again and requires exactly that mapping. off removes the mapping only
+    while it points at our local port (gone already: nothing to do; another's: refused, said). Under a test root
+    without it, a double: each call appends `map <https> <local>` or `unmap <https>` to <root>/serve.log; the
+    file serve-refuse makes on refuse first (nothing logged), serve-fail-map makes on fail after logging (a
+    mapping half made), serve-fail-unmap makes off fail after logging."""
+    if not box.root or os.path.lexists(box.root + TAILSCALE):
+        pg, en, _, _ = serve_state(box, https, local)
         if on:
-            raise ServeRefused('the Serve mapping is not wired yet (plan section 6, chunk 6)')
+            if pg not in ('ok', 'unmapped') or en not in ('free', 'ours'):
+                raise ServeRefused(f'Serve: the page port is {pg}, the enroll port {en}')
+            ts_run(box, ['serve', '--bg', f'--https={https}', f'http://127.0.0.1:{local}'])
+            try:
+                pg, en, _, _ = serve_state(box, https, local)
+            except ServeRefused as e:      # a change was made: never 'nothing was mapped'
+                raise RuntimeError(str(e))
+            if en != 'ours' or pg not in ('ok', 'unmapped'):
+                raise RuntimeError(f'after mapping, the page port is {pg} and the enroll port {en}')
+        elif en in ('ours', 'ours-funnel'):
+            ts_run(box, ['serve', f'--https={https}', 'off'])
+            if serve_state(box, https, local)[1] != 'free':
+                raise RuntimeError(f'https port {https} is still mapped after its removal')
+        elif en != 'free':
+            raise RuntimeError(f'https port {https} now points elsewhere (not ours): left as it is')
         return
     if on and os.path.lexists(box.root + '/serve-refuse'):
         raise ServeRefused('the Serve state is not as plan 1.9.6 requires (test double)')
@@ -1791,10 +1906,227 @@ def key_check(box, k, slug, kh):
     return f'no write: GitHub sent no ref advertisement ({printable(last, 200)}); add the key with "Allow write access" on'
 
 
+# --- the selftest (plan 3.17, 5.4; chunk 6) ---
+
+ME = os.path.realpath(__file__)
+ST_LIMIT = 900
+ST_CASES = ('ok', 'bad-signature', 'replay', 'moved-target', 'trust')
+ST_RP = 'selftest.example'
+ST_ORIGIN = f'https://box.{ST_RP}:9443'
+
+
+def live_marks(home):
+    """Plan 3.17: SHA-256 of the live credentials and sign counters and of the store's listing ('none' for a
+    missing file), compared before and after the selftest."""
+    out = []
+    for p in ('/etc/selfhost-box/claude-push/credentials.json', home + '/state/counters.json'):
+        try:
+            with open(p, 'rb') as f:
+                out.append(hashlib.sha256(f.read()).hexdigest())
+        except FileNotFoundError:
+            out.append('none')
+    try:
+        names = sorted(os.listdir(home + '/store/requests'))
+    except FileNotFoundError:
+        names = []
+    return out + [hashlib.sha256('\n'.join(names).encode()).hexdigest()]
+
+
+def selftest_live():
+    """As root (claude-vm verify, R5): the five cases as claude-push in a fresh test root under its home, its
+    live lock held meanwhile (never made here: a missing lock means no tick ever ran), then the live state
+    compared and the test root removed. Exit 0 only when every case passed and the live state is unchanged."""
+    pu = uid_of(PUSHER)
+    st = os.lstat(LIVE_HOME) if pu is not None and os.path.lexists(LIVE_HOME) else None
+    if not st or not stat.S_ISDIR(st.st_mode) or st.st_uid != pu or stat.S_IMODE(st.st_mode) != 0o700:
+        fail(2, f'no {PUSHER} user with a 0700 home {LIVE_HOME} (PUSHGATE=on in claude-vm.conf, then sudo claude-vm-install)')
+    try:
+        lk = os.open(LIVE_HOME + '/run.lock', os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        lk = None
+    for _ in range(120 if lk is not None else 0):
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(1)
+    else:
+        if lk is not None:
+            fail(1, 'a live tick held the lock for 2 minutes: nothing tested, try again')
+    before = live_marks(LIVE_HOME)
+    d = f'{LIVE_HOME}/selftest-{secrets.token_hex(4)}'
+    os.mkdir(d, 0o700)
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fchown(fd, pu, pwd.getpwuid(pu).pw_gid)
+            m = os.open(MARK, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=fd)
+            os.fchown(m, pu, pwd.getpwuid(pu).pw_gid)
+            os.close(m)
+        finally:
+            os.close(fd)
+        rc, out, err = as_pusher(Box(), ['/usr/bin/python3', '-I', '-B', ME, '--test-root', d, 'selftest'], ST_LIMIT)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    sys.stdout.write(out.decode('ascii', 'replace'))
+    sys.stdout.flush()
+    if rc != 0:
+        tail = err.decode('ascii', 'replace').strip().split('\n')[-3:]
+        print('\n'.join(f'  {printable(t)}' for t in tail), file=sys.stderr)
+    after = live_marks(LIVE_HOME)
+    names = [n for n, a, b in zip(('credentials', 'sign counters', 'store'), before, after) if a != b]
+    print('live state unchanged' if not names else f'live state CHANGED: {", ".join(names)}')
+    sys.exit(0 if rc == 0 and not names else 1)
+
+
+def selftest(box):
+    """Plan 3.17, 5.4, under a test root only (selftest_live makes it): a world like the tick tests' (a VM
+    stand-in reached by a fake ssh running the real vm-git-serve in pusher mode, a bare repo for GitHub, a
+    software passkey from openssl), then the real tick and verifier on five cases: ok (approved, pushed, GitHub
+    shows the tip), bad-signature, replay (case ok's assertion again), moved-target (GitHub's target moved after
+    prepare: nothing pushed) and trust (a .github change refused at prepare). The first repo of the host's
+    repos.conf with no parent names the world's repo. A fake `id` says claude-push (pusher_ctx), so a test user
+    can run it too."""
+    os.umask(0o077)
+    D, here = box.root, os.path.dirname(ME)
+    gen = {'PATH': '/usr/bin:/bin', 'HOME': D + '/tmp', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+           'GIT_AUTHOR_NAME': 'selftest', 'GIT_AUTHOR_EMAIL': 'selftest@example.com', 'GIT_COMMITTER_NAME': 'selftest',
+           'GIT_COMMITTER_EMAIL': 'selftest@example.com'}
+
+    def run(argv, env=None, inp=None, what=None):
+        r = subprocess.run(argv, input=inp, capture_output=True, env=env or gen, timeout=ST_LIMIT, cwd='/')
+        if what and r.returncode != 0:
+            raise RuntimeError(f'{what}: exit {r.returncode}: {printable(r.stderr.decode("ascii", "replace").strip()[-200:])}')
+        return r
+
+    def git(d, *a):
+        return run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'init.defaultBranch=main', '-C', d, *a],
+                   what=f'git {a[0]}').stdout.decode('ascii', 'replace').strip()
+
+    def put(rel, data, mode=0o644):
+        p = f'{D}/{rel}'
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        write_bytes(p, data.encode() if isinstance(data, str) else data, mode=mode)
+
+    try:
+        slug = next(m.group(1) for m in (REPOS_LINE.fullmatch(x.strip()) for x in open(here + '/guest/repos.conf'))
+                    if m and not (m.group(3) or '').strip())
+        repo = slug.split('/', 1)[1]
+        conf = open(here + '/claude-vm.conf.example').read()
+        put('etc/selfhost-box/claude-vm.conf', re.sub(r'(?m)^PUSH_FREE_FLOOR_GB=.*$', 'PUSH_FREE_FLOOR_GB=0', conf))
+        put('.box-test-root', '')
+        for n, v in (('rp', ST_RP), ('origins', ST_ORIGIN), ('targets', 'vm/*'), ('cap', '6')):
+            put(f'etc/selfhost-box/claude-push/{n}', v + '\n')
+        for d in (box.store, box.tmp, box.inbox, os.path.dirname(box.view), os.path.dirname(box.check), D + '/bin'):
+            os.makedirs(d, 0o700, exist_ok=True)
+        put('var/lib/claude-push/keys/vmfetch', 'not a key\n', 0o600)
+        pem = box.tmp + '/selftest-key.pem'
+        run([OPENSSL, 'genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', pem], what='openssl genpkey')
+        spki = run([OPENSSL, 'pkey', '-in', pem, '-pubout', '-outform', 'DER'], what='openssl pkey').stdout
+        cid = b64u(os.urandom(16))
+        write_json(box.creds, {'v': 1, 'keys': [{'id': cid, 'label': 'selftest', 'spki': b64u(spki), 'aaguid': '0' * 32,
+                                                 'be': False, 'bs': False, 'added': utc_now(), 'revoked': None}]}, mode=0o644)
+        put('vm/.guest-test-root', '')
+        put('vm/etc/claude-vm/repos.conf', f'{slug} public\n')
+        os.makedirs(f'{D}/vm/var/lib/claude-vm-push/results', exist_ok=True)
+        app, gh = f'{D}/vm/home/claude/code/{repo}', f'{D}/github/{slug}.git'
+        os.makedirs(app)
+        git(app, 'init', '-q')
+        put(f'vm/home/claude/code/{repo}/README.md', 'selftest\n')
+        git(app, 'add', 'README.md')
+        git(app, 'commit', '-q', '-m', 'c1')
+        base = git(app, 'rev-parse', 'HEAD')
+        os.makedirs(gh)
+        git(gh, 'init', '-q', '--bare')
+        git(app, 'push', '-q', gh, 'main')
+        for c, f in (('ok', 'selftest/ok.txt'), ('bad', 'selftest/bad.txt'), ('move', 'selftest/move.txt'),
+                     ('trust', '.github/workflows/selftest.yml')):
+            git(app, 'checkout', '-q', '-b', f'vm/selftest-{c}', 'main')
+            put(f'vm/home/claude/code/{repo}/{f}', c + '\n')
+            git(app, 'add', f)
+            git(app, 'commit', '-q', '-m', f'selftest {c}')
+            git(app, 'checkout', '-q', 'main')
+        sh = '#!/bin/bash\n'
+        put('bin/ssh', sh + 'key=""\nwhile [ $# -gt 0 ]; do case "$1" in -i) key="$2"; shift 2 ;; -[FopSlcEJLRDWwbBeIm]) shift 2 ;; '
+            '-*) shift ;; *) break ;; esac; done\nshift\n'
+            f'[[ "$key" == {box.keys}/vmfetch ]] || {{ echo "selftest ssh: key $key" >&2; exit 255; }}\n'
+            f'exec env -i PATH=/usr/bin:/bin TMPDIR={box.tmp} GUEST_ROOT={D}/vm "SSH_ORIGINAL_COMMAND=$*" /bin/bash '
+            f'{here}/guest/vm-git-serve.sh pusher\n', 0o700)
+        put('bin/id', sh + 'case "$*" in -un) echo claude-push ;; *) exec /usr/bin/id "$@" ;; esac\n', 0o700)
+    except (OSError, ValueError, StopIteration, RuntimeError, subprocess.SubprocessError) as e:
+        fail(1, f'selftest: the test world could not be made: {e}')
+
+    def tick(poll=False):
+        write_bytes(box.check, f'ok {int(time.time())}\n'.encode(), mode=0o644)
+        if poll and os.path.lexists(box.lastpoll):
+            os.unlink(box.lastpoll)
+        r = run([sys.executable, '-I', '-B', ME, '--test-root', D, 'tick'], env={'PATH': f'{D}/bin:/usr/bin:/bin', 'LC_ALL': 'C'})
+        if r.returncode != 0 or r.stdout != b'ok\n':
+            raise RuntimeError(f'tick: exit {r.returncode}: {printable(r.stderr.decode("ascii", "replace").strip()[-200:])}')
+
+    def rec(vk):
+        rs = [r for r in all_records(box) if r.get('vmkey') == vk]
+        return max(rs, key=made) if rs else {'state': 'none', 'reason': 'no record'}
+
+    def assertion(r, n, wrong=False):
+        ad = hashlib.sha256(ST_RP.encode()).digest() + bytes([UP | UV]) + n.to_bytes(4, 'big')
+        cd = json.dumps({'type': 'webauthn.get', 'challenge': b64u(challenge(r)), 'origin': ST_ORIGIN, 'crossOrigin': False},
+                        separators=(',', ':')).encode()
+        data = ad + hashlib.sha256(cd + (b' ' if wrong else b'')).digest()
+        sig = run([OPENSSL, 'dgst', '-sha256', '-sign', pem], inp=data, what='openssl dgst').stdout
+        return json.dumps({'id': r['id'], 'credential': cid, 'clientDataJSON': b64u(cd), 'authenticatorData': b64u(ad),
+                           'signature': b64u(sig)}).encode()
+
+    def approve_by_page(m, rid):
+        write_bytes(f'{box.inbox}/assert-{rid}-{secrets.token_hex(8)}.json', m, mode=0o644)
+        tick()
+
+    def verify(m, rid):
+        f = f'{box.tmp}/selftest-msg-{secrets.token_hex(8)}.json'
+        write_bytes(f, m)
+        return run([sys.executable, '-I', '-B', ME, '--test-root', D, 'verify', rid, f]).stdout.decode('ascii', 'replace').strip()
+
+    def ghref(t):
+        return run(['git', '-C', gh, 'rev-parse', '-q', '--verify', f'refs/heads/{t}']).stdout.decode('ascii', 'replace').strip()
+
+    got = {c: 'not run' for c in ST_CASES}
+    try:
+        vk = {}
+        for c in ('ok', 'bad', 'move', 'trust'):
+            vk[c] = f'{int(time.time())}-{secrets.token_hex(8)}'
+            git(app, 'symbolic-ref', f'refs/box-push/{vk[c]}/vm/selftest-{c}', f'refs/heads/vm/selftest-{c}')
+            git(app, 'update-ref', f'refs/heads/box-push/{vk[c]}', f'refs/heads/vm/selftest-{c}')
+        tick(poll=True)
+        r = {c: rec(vk[c]) for c in vk}
+        got['trust'] = f"{r['trust']['state']} {r['trust']['reason']}"
+        m1 = assertion(r['ok'], 1) if r['ok']['state'] == 'open' else None
+        if m1:
+            approve_by_page(m1, r['ok']['id'])
+            ro, tip = rec(vk['ok']), git(app, 'rev-parse', 'vm/selftest-ok')
+            got['ok'] = 'pushed' if ro['state'] == 'pushed' and ro['tip'] == tip == ghref('vm/selftest-ok') else f"{ro['state']} {ro['reason']}"
+            got['replay'] = verify(m1, r['ok']['id'])
+        else:
+            got['ok'] = f"{r['ok']['state']} {r['ok']['reason']}"
+        if r['bad']['state'] == 'open':
+            got['bad-signature'] = verify(assertion(r['bad'], 2, wrong=True), r['bad']['id'])
+        if r['move']['state'] == 'open':
+            git(app, 'push', '-q', gh, f'{base}:refs/heads/vm/selftest-move')
+            approve_by_page(assertion(r['move'], 3), r['move']['id'])
+            rm = rec(vk['move'])
+            got['moved-target'] = f"{rm['state']} {rm['reason']}" + ('' if ghref('vm/selftest-move') == base else ' (GitHub moved)')
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        log(f'selftest: {e}')
+    want = {'ok': 'pushed', 'bad-signature': 'refused bad-signature', 'replay': 'refused not-open',
+            'moved-target': 'failed moved-target', 'trust': 'refused trust-path'}
+    n = 0
+    for c in ST_CASES:
+        n += got[c] == want[c]
+        print(f'selftest {c}: ' + ('ok' if got[c] == want[c] else f'FAIL (wanted {want[c]}, got {printable(got[c])})'))
+    print(f'claude-push selftest: {"PASS" if n == len(ST_CASES) else "FAIL"} ({n} of {len(ST_CASES)})')
+    sys.exit(0 if n == len(ST_CASES) else 1)
+
+
 # --- the command line ---
-
-LATER = {'selftest': 6}
-
 
 def fail(code, msg):
     print(f'claude-push: {msg}', file=sys.stderr)
@@ -1861,11 +2193,23 @@ def main(argv):
             revoke(box, args[0])
         else:
             keys(box, bool(args))
-    elif cmd in LATER:
-        fail(2, f'{cmd} is not built yet (plan section 6, chunk {LATER[cmd]})')
+    elif cmd == 'selftest' and not args:
+        if box is None:
+            if os.geteuid() != 0:
+                fail(2, 'selftest runs as root only (sudo claude-push selftest)')
+            selftest_live()
+        selftest(box)
+    elif cmd == 'serve-judge' and len(args) in (5, 6) and all(re.fullmatch(r'[1-9][0-9]{0,4}', a) for a in args[:4]) and re.fullmatch(r'0|[1-9][0-9]{0,4}', args[4]):
+        try:
+            j = jload(sys.stdin.buffer.read(CONF_MAX + 1))
+        except ValueError:
+            j = None
+        pg, en, rp, host, raw = serve_judge(j, *map(int, args[:5]), args[5] if len(args) == 6 else '', raw=True)
+        print(pg, en, rp or '-', host or '-', raw)
     else:
         fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick | page | enroll LABEL | list | '
-                'revoke ID | keys [--check] (see the file head)')
+                'revoke ID | keys [--check] | selftest | serve-judge HTTPS LOCAL EHTTPS ELOCAL UNPRIV [OPERATOR] '
+                '(see the file head)')
 
 
 if __name__ == '__main__':

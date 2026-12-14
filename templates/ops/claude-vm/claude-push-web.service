@@ -1,0 +1,47 @@
+[Unit]
+Description=Claude's VM: the passkey push gate's page (W99: shows requests, files approvals; no key, no secret)
+Requires=claude-push-web.socket
+After=claude-push-web.socket
+# A crash loop never fails the socket: restarted without end.
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+User=claude-push-web
+Group=claude-push-web
+ExecStart=/usr/bin/python3 -I /usr/local/lib/selfhost-box/claude-vm/claude-push.py page
+Restart=on-failure
+RestartSec=2
+MemoryMax=128M
+TasksMax=64
+# It only writes the inbox; reads the view and the root-owned settings; never sees the pusher's home.
+ReadWritePaths=/var/lib/claude-push-inbox
+ReadOnlyPaths=/var/lib/claude-push-view /etc/selfhost-box/claude-push
+InaccessiblePaths=-/var/lib/claude-push
+# It only uses the socket it is given (fd 3).
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+[Install]
+# An app of the box: box-stop stops it with the others; the socket stays (a visit starts it again, and it can
+# only file into the inbox, which nothing reads until the restore).
+WantedBy=selfhost-apps.target
