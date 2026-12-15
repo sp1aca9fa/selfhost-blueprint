@@ -1737,7 +1737,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
   w(r(`${SY}/saku`), [`dir gh fail ${now - 600} ${now - 30} cannot reach GitHub`, `dir vm-main skip ${now} the VM is not running`,
     `dir vm-in fail ${now - 9000} ${now - 30} vm/x is over PUSH_MAX_MB`, `last-ok vm-in ${now - 9100}`, `dir vm-out ok ${now}`,
     `held vm/fix ${M} each .claude/settings.json`, `held vm/t ${M} tip CLAUDE.md`, 'diverged fix', 'main-wait the VM has uncommitted work',
-    'other-branches 2', `pc-contact ${now - 300}`, 'pc-contact x', 'weird line \x1b[31m', ''].join('\n'));
+    'other-branches 2', 'waits 1', 'waits 3', 'waits 0', `pc-contact ${now - 300}`, 'pc-contact x', 'weird line \x1b[31m', ''].join('\n'));
   const b = cli(['sync-status']);
   assert.equal(b.code, 1, b.out);
   const s = b.out.split('saku:\n')[1].split(/\n(?=\S)/)[0];
@@ -1746,7 +1746,9 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
     `  held: vm/fix at ${M.slice(0, 12)}, a commit changes a trust path: review it on the PC (.claude/settings.json)`,
     `  held: vm/t at ${M.slice(0, 12)}, its tip differs from main on a trust path: rebase it on main (CLAUDE.md)`,
     '  diverged: pc/fix and vm/fix both moved on (continue on one)', '  main waits in the VM: the VM has uncommitted work',
-    '  2 other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)', '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
+    '  2 other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)',
+    "  1 to-do entry waits for the owner's approval", "  3 to-do entries wait for the owner's approval", '  unreadable status line: waits 0',
+    '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
     '  unreadable status line: weird line ?[31m'].join('\n'));
   // a failing direction alone exits 1
   w(r(`${SY}/saku`), `dir gh fail ${now - 600} ${now - 30} cannot reach GitHub\ndir vm-in ok ${now}\n`);

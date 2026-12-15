@@ -31,8 +31,18 @@
   - Tora: `/opt/claude-vm/todo/tora-collectors/current/ops/actions.md`
   - Kanri: `/opt/claude-vm/todo/kanri/current/private/ops/actions.md`
   Read them there with the Read tool. A Read refused there: say so in your reply, with the path.
-- Filing from the VM is not available yet: put each new item (an action, a decision, a global item, a
-  note) in your reply, written in full, and the owner files it on the PC.
+- File each new item (an action, a decision, a global item) with
+  `todo-file new <kind> <prefix> <title>`, its body on stdin (a heredoc, or `</dev/null` for none), and
+  a note on an existing item with `todo-file note <id>`, its text on stdin. The kind is a section of
+  that list and the prefix one its ids use (both in the index above). One entry per item: never two
+  items in one entry. It goes to the list of the repo your session is in, never to a public repo; you
+  never pick an id: the PC files it with one of its own once the owner taps to approve it on the phone.
+- `todo-file list` shows this VM's entries in that list over the last 30 days, and which are pushed.
+  An entry made but its push request not (the error names it): file it again with the `push-request`
+  line the error gives.
+- `todo-file` refused (no list reachable from here, as in a blueprint phone session; the push gate off;
+  the day's cap reached; the title or text refused: reword it and try again), or missing: put the item
+  in your reply, written in full, and the owner files it on the PC.
 - Never run `actions-index.mjs` `new`, `done` or `build`, and never edit an actions file, its item files
   or the done files in this VM, in any repo or branch.
 - Never copy text from `/opt/claude-vm/todo/` into a tracked file of a public repo: it is private.

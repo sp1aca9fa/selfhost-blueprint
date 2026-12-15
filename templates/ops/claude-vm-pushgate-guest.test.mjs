@@ -728,9 +728,20 @@ test('guest-setup: the pusher key line, the results folder and the push-request 
   assert.match(l.stdout, /FAIL: \/var\/lib\/claude-vm-push\/results is a link/);
 });
 
-test('managed CLAUDE.md tells sessions how to file a push request and read its state, and keeps the to-do rules', () => {
+test('managed CLAUDE.md tells sessions how to file a push request and a to-do entry, and keeps the to-do nevers', () => {
   const md = read(join(GUEST, 'managed-CLAUDE.md'));
   assert.match(md, /`push-request <repo> <branch>`/);
   assert.match(md, /`push-request status \[<repo>\]`/);
-  assert.match(md, /Filing from the VM is not available yet/);
+  // part 2b (plan C5): how to file, list and file again; refused or missing: the reply; the nevers stay
+  assert.doesNotMatch(md, /Filing from the VM is not available yet/);
+  assert.match(md, /`todo-file new <kind> <prefix> <title>`/);
+  assert.match(md, /`todo-file note <id>`/);
+  assert.match(md, /`todo-file list`/);
+  assert.match(md, /One entry per item/);
+  assert.match(md, /never to a public repo/);
+  assert.match(md, /taps to approve/);
+  assert.match(md, /no list reachable from here, as in a blueprint phone session/);
+  assert.match(md, /or missing: put the item\s+in your reply/);
+  assert.match(md, /Never run `actions-index\.mjs` `new`, `done` or `build`/);
+  assert.match(md, /Never copy text from `\/opt\/claude-vm\/todo\/` into a tracked file of a public repo/);
 });

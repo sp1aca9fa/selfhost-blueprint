@@ -18,7 +18,8 @@
 # on the PC means approved.
 # Status, read as data by claude-vm-check and sync-status, written whole: $STATE/claude-vm-sync/<repo> (dir <d>
 # ok <t> | fail <first> <last> <why> | skip <t> <why>; last-ok <d> <t>; held vm/<x> <tip> each|tip <why>;
-# diverged <x>; main-wait <why>; other-branches <n>; pc-contact <t>) and .last-run (last-run <t> <seconds>).
+# diverged <x>; main-wait <why>; other-branches <n>; waits <n> (to-do entries waiting, part 2b); pc-contact <t>)
+# and .last-run (last-run <t> <seconds>).
 # Another run going: "busy", exit 0. CLAUDE_VM_SYNC_TEST="<lock wait s> <git timeout s> <folder standing in
 # for GitHub's https>" (with BOX_ROOT only).
 set -euo pipefail
@@ -344,7 +345,7 @@ sync_repo() {
 }
 # The status file of repo r, whole; a failure keeps its first time from the last file.
 write_status() {
-  local now k d s a rest x f="$STD/$r" t
+  local now k d s a rest x n f="$STD/$r" t
   declare -A OF=() OL=()
   now="$(date +%s)"
   while read -r k d s a rest; do
@@ -362,6 +363,10 @@ write_status() {
       [ -z "${OL[$d]:-}" ] || echo "last-ok $d ${OL[$d]}"
     done
     for x in $(printf '%s\n' "${!RT[@]}" | sort); do [ "${RS[$x]}" != held ] || echo "held vm/$x ${RT[$x]} ${RK[$x]} ${RW[$x]}"; done
+    # part 2b (plan C5): the to-do entries waiting for the owner's approval, counted from the records
+    n=0
+    for x in "${!RT[@]}"; do [ "${RS[$x]}" != waits ] || n=$((n + 1)); done
+    [ "$n" = 0 ] || echo "waits $n"
     for x in ${DIV[@]+"${DIV[@]}"}; do echo "diverged $x"; done
     [ -z "$MAINWAIT" ] || echo "main-wait ${MAINWAIT#main waits: }"
     [ "${OTHER:-0}" = 0 ] || echo "other-branches $OTHER"

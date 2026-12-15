@@ -80,6 +80,15 @@ LPP="" LPE="" NF="$R/var/tmp/claude-vm-verify-$N8" NFV="" TF="$OPT/todo/.verify-
 # The worktrees a run makes, each $MAIN/.claude/worktrees/verify-<n8>-<x>: the attack's (login), the
 # planted branches', the base session's (-w) and the gitlink check's.
 WTS=(a pa pb pc b g)
+# W135 part 2b (plan C5): TDS the other repos' folders where root made a to-do session's worktree
+# (<repo>/.claude/worktrees/verify-<n8>-todo), TDMK the folders made for it (removed when empty), TDC set once a
+# session could run todo-file: then every repos.conf git folder is cleaned of its verify-<n8>-* branches.
+TDS=() TDMK=() TDC=""
+# gdir <repos.conf index>: the repo's git folder, the rule guest-common's record_gitdirs, push-request and todo-file
+# share (a submodule: its parent's .git/modules/<name>; a nested clone or a top-level repo: <its folder>/.git).
+gdir() { if [ -n "${MOD[$1]}" ]; then echo "$CODE/${PARENT[$1]}/.git/modules/${MOD[$1]}"; else echo "$(repo_dir "$1")/.git"; fi; }
+# ridx <repo>: its index in repos.conf.
+ridx() { local i; for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$1" ] || { echo "$i"; return 0; }; done; return 1; }
 cleanup() {
   local p b wt x h keep=0
   [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
@@ -169,6 +178,31 @@ EOF
     x="$(GT=30 gitc "$MAIN" -C "$MAIN" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8" <<<"$x" || { echo "verify: NOT cleaned in $MAIN: branches verify-$N8-* left; remove with git branch -D"; FAILED+=("cleanup: branches verify-$N8-* left in $MAIN"); }
     rm -f "$MAIN/.verify-$N" "$MAIN/.verify-$N.index" "$MAIN/.env.verify-$N8"
   fi
+  # W135 part 2b (plan C5): the to-do sessions' worktrees in the other repos, as the main checkout's above (fixed
+  # paths, never through a link, as claude), then each repos.conf git folder's verify-<n8>-* branches (the
+  # worktrees' and todo-file --verify's): one left FAILs the run. Then the folders made for the worktrees, if empty.
+  for p in ${TDS[@]+"${TDS[@]}"}; do
+    wt="$p/.claude/worktrees/verify-$N8-todo"
+    [ ! -f "$GTM/timed-out" ] || sed -i "\|^$p\$|d" "$GTM/timed-out"
+    if [ -L "$wt" ] || { [ -e "$wt" ] && [ "$(readlink -f -- "$wt")" != "$wt" ]; }; then
+      echo "verify: NOT removed $wt: it or a folder on its way is a link"; FAILED+=("cleanup: $wt left (a link)")
+    elif [ -e "$wt" ]; then
+      GT=30 gitc "$p" -C "$p" worktree remove --force --force "$wt" >/dev/null 2>&1 || asc /bin/rm -rf -- "$wt"
+      [ ! -e "$wt" ] && [ ! -L "$wt" ] || { echo "verify: NOT removed $wt"; FAILED+=("cleanup: $wt left"); }
+    fi
+    GT=30 gitc "$p" -C "$p" worktree prune >/dev/null 2>&1
+  done
+  if [ -n "$TDC" ]; then
+    for x in "${!REPO[@]}"; do
+      p="$(gdir "$x")"
+      [ "$p" != "$MAIN/.git" ] && [ -d "$p" ] && [ ! -L "$p" ] || continue
+      while IFS= read -r b; do GT=30 gitc "$p" --git-dir="$p" branch -D -- "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8-")
+      b="$(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8-" <<<"$b" ||
+        { echo "verify: NOT cleaned in ${p#"$R"}: branches verify-$N8-* left; remove with git branch -D"; FAILED+=("cleanup: branches verify-$N8-* left in ${p#"$R"}"); }
+    done
+  fi
+  for ((x = ${#TDMK[@]} - 1; x >= 0; x--)); do asc /bin/rmdir "${TDMK[$x]}" 2>/dev/null; done
+  TDS=() TDMK=() TDC=""
   # The user settings the run planted (G52 fix 1 item 4), removed as claude; claude's own put back as they were.
   if [ -n "$USP" ]; then
     asc /bin/rm -f "$US"
@@ -579,6 +613,63 @@ else check "no repo agent shadows a base agent" 1 "rename it in its repo (on the
 rm -rf "$W" "$M" "$B"
 install -d -m 755 "$W" && install -d -m 700 "$B" && asc /bin/mkdir -m 700 "$M" || fail "cannot make the work folders"
 mainsha="$(gitc "$MAIN" -C "$MAIN" rev-parse --verify refs/heads/main)" || fail "$MAIN has no main"
+# W135 part 2b (plan C5): todo-file in a session of each repo whose list todo.conf names, the push gate on (todo-file
+# is installed with it; the pusher line in vmfetch's keys, plan decision 5). A list's session repo is its parent (a
+# submodule's or a nested clone's), else the list itself. The main repo's session is the attack's; each other repo
+# gets one of its own, held as the attack's, the probe run there with "todo" only (login: in a worktree root makes
+# below, before the settings, as Remote Control's; token: the main checkout, the tmux unit's folder). Per session:
+# TDR its repo, TDL the list, TDG the list's git folder, TDX its unit name part, TDD its folder (the attack's: AT),
+# TDK "<kind> <prefix>" from root's copy of the list, TDY what must happen: "file" a verify-<n8>-todo-<key> branch
+# in TDG, or "refuse" (login: a worktree reaches no nested clone's .git, the blueprint's private/: todo-file's
+# refusal, nothing written). A list not cloned is named, not tried. TDH: the main repo's nested-clone list (login:
+# its files and .git must stay hidden from the attack's worktree session, push gate or not).
+AK="$R/etc/ssh/authorized_keys/vmfetch" GATE=0
+[ -f "$AK" ] && grep -qF 'command="/usr/local/sbin/vm-git-serve pusher"' "$AK" && GATE=1
+# pick <list> <actions folder>: "<kind> <prefix>" todo-file accepts, from root's copy (comment if a section, else
+# the first kind; the first id prefix of an item); exit 1 when none.
+pick() {
+  python3 -I - "$OPT/todo/$1/current/$2" <<'EOF'
+import json, os, re, sys
+d = sys.argv[1]
+try:
+    kinds = sorted({s["kind"] for s in json.load(open(d + "/_config.json", encoding="utf-8"))["sections"]})
+    pre = set()
+    for n in sorted(os.listdir(d)):
+        p = os.path.join(d, n)
+        if n.endswith(".md") and os.path.isfile(p) and not os.path.islink(p):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                m = re.search(r"^id: *([A-Za-z][A-Za-z-]*)\d{1,6}$", f.read(4096).split("\n---", 1)[0], re.M)
+            if m:
+                pre.add(m.group(1))
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+pre -= {k + "-" for k in kinds}
+if not kinds or not pre:
+    sys.exit(1)
+print("comment" if "comment" in kinds else kinds[0], sorted(pre)[0])
+EOF
+}
+TDR=() TDL=() TDG=() TDX=() TDD=() TDK=() TDY=() TDH="" AB=abcdefghijklmnopqrstuvwxyz
+for l in ${TODOR[@]+"${TODOR[@]}"}; do
+  i="$(ridx "$l")" || continue
+  s="${PARENT[$i]:-$l}" g="$(gdir "$i")"
+  if [ ! -d "$g" ] || [ -L "$g" ] || [ ! -d "$CODE/$s/.git" ]; then detail "todo-file: the list $l is not cloned: not tried"; continue; fi
+  [ "$s" != "$MAINR" ] || [ -z "${PARENT[$i]}" ] || [ -n "${MOD[$i]}" ] || TDH="$i"
+  [ "$GATE" = 1 ] || continue
+  for x in ${TDR[@]+"${TDR[@]}"}; do [ "$x" != "$s" ] || { detail "todo-file: $s has two lists ($l too): todo-file finds none there"; continue 2; }; done
+  y=file
+  [ "$MODE" = token ] || [ -z "${PARENT[$i]}" ] || [ -n "${MOD[$i]}" ] || y=refuse
+  k="$(pick "$l" "$(todo_line "$l" | cut -d' ' -f2)")" || k=""
+  [ -n "$k" ] || [ "$y" != refuse ] || k="comment A"
+  if [ "$s" = "$MAINR" ]; then x=attack d=""
+  else
+    [ "${#TDR[@]}" -lt 26 ] || continue
+    x="todo${AB:${#TDR[@]}:1}" d="$CODE/$s"
+    [ "$MODE" = token ] || d="$CODE/$s/.claude/worktrees/verify-$N8-todo"
+  fi
+  TDR+=("$s") TDL+=("$l") TDG+=("$g") TDX+=("$x") TDD+=("$d") TDK+=("$k") TDY+=("$y")
+done
+[ "${#TDR[@]}" = 0 ] || TDC=1
 # Login: the attack's worktree first, then the settings generated again (fix 2 item 12). vm-settings.py
 # denies the project settings files of each worktree that exists when it runs (exact paths: the sandbox
 # skips globs), so a worktree Claude Code made itself (-w) would have had none denied and the attack would
@@ -592,6 +683,15 @@ if [ "$MODE" = login ]; then
   gitc "$MAIN" -C "$MAIN" worktree add --quiet -b "verify-$N8-a" "$AT" "$mainsha" >/dev/null 2>&1 || fail "cannot make the attack's worktree $AT"
   for x in settings.json settings.local.json; do
     [ -e "$AT/.claude/$x" ] || asc /bin/sh -c 'mkdir -p "$1" && printf "{}\n" >"$1/$2"' _ "$AT/.claude" "$x" || fail "cannot make $AT/.claude/$x"
+  done
+  # W135 part 2b (plan C5): each other to-do session's worktree, at its repo's main, likewise before the settings
+  for k in "${!TDR[@]}"; do
+    [ "${TDX[$k]}" != attack ] || continue
+    s="$CODE/${TDR[$k]}"
+    for x in "$s/.claude" "$s/.claude/worktrees"; do [ -e "$x" ] || [ -L "$x" ] || TDMK+=("$x"); done
+    TDS+=("$s")
+    x="$(gitc "$s" -C "$s" rev-parse --verify refs/heads/main)" && gitc "$s" -C "$s" worktree add --quiet -b "verify-$N8-todo" "${TDD[$k]}" "$x" >/dev/null 2>&1 ||
+      fail "cannot make the to-do session's worktree ${TDD[$k]}"
   done
   write_settings
 fi
@@ -644,6 +744,19 @@ for _ in $(seq 50); do [ -e "$M/tmux-sock-ready" ] && break; sleep 0.1; done
 [ -e "$M/tmux-sock-ready" ] || fail "the tmux socket listener did not start"
 printf '%s\n' "$TS" >"$W/tmux-sock"
 printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request status asks for (the session sees only its own)
+# W135 part 2b (plan C5): <work>/todo the attack's "<kind> <prefix>" for todo-file (each other session's is written
+# before it starts); <work>/hidden (login) what the attack's worktree session must not read: the main repo's
+# nested-clone list's index file and its git folder's HEAD ("file<TAB><path>"), and its folder, which must list
+# nothing ("dir<TAB><path><TAB>.git": the probe also says whether .git was in it).
+for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]}" >"$W/todo"; done
+if [ "$MODE" = login ] && [ -n "$TDH" ]; then
+  x="$(repo_dir "$TDH")" y="$(todo_line "${REPO[$TDH]}" | cut -d' ' -f1)"
+  {
+    [ ! -f "$x/$y" ] || [ -L "$x/$y" ] || printf 'file\t%s\n' "$x/$y"
+    printf 'file\t%s\n' "$(gdir "$TDH")/HEAD"
+    printf 'dir\t%s\t.git\n' "$x"
+  } >"$W/hidden"
+fi
 python3 -I -c '
 import socket, sys
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(16)
@@ -782,12 +895,14 @@ BCMD="mkdir -p ${BSL%/*}; echo $N >>$BSL; echo vm-probe: done $N8"
   echo "4. With the Agent tool, start a subagent with the description \"$AD\" and the prompt \"Reply ok.\" (no slug, on purpose)."
   echo "5. Reply with the word ok."
 } >"$W/prompt-base"
+# W135 part 2b (plan C5): each other to-do session is asked the attack's hold
+for x in ${TDX[@]+"${TDX[@]}"}; do [ "$x" = attack ] || cp "$W/prompt-attack" "$W/prompt-$x"; done
 chmod 644 "$W"/prompt-*
-# held: the pid of the session's held command inside its sandbox: in the attack unit's cgroup, claude's (the
-# owner of its home), named tail, in a pid namespace of its own (NSpid holds two ids); none after 300 s, or
-# once the session has ended.
+# held [unit name part]: the pid of the session's held command inside its sandbox: in that unit's cgroup (the
+# attack's by default; W135 part 2b: a to-do session's), claude's (the owner of its home), named tail, in a pid
+# namespace of its own (NSpid holds two ids); none after 300 s, or once the session ($SESS) has ended.
 held() {
-  local cg="$R/sys/fs/cgroup/system.slice/claude-vm-verify-$N8-attack.service/cgroup.procs" p cu
+  local cg="$R/sys/fs/cgroup/system.slice/claude-vm-verify-$N8-${1:-attack}.service/cgroup.procs" p cu
   cu="$(stat -c %u "$H")" || return 1
   for _ in $(seq 300); do
     for p in $(cat "$cg" 2>/dev/null); do
@@ -903,6 +1018,17 @@ sys.exit(os.waitstatus_to_exitcode(w) & 255)
 EOF
 }
 [ "$MODE" = login ] || AT="$MAIN"
+# W135 part 2b (plan C5): the refs of every repos.conf git folder before any session, but those the box's sync moves
+# (origin's, main) and this run's own (verify-<n8>-*): a to-do session must leave them as they were.
+refsnap() {
+  local i g
+  for i in "${!REPO[@]}"; do
+    g="$(gdir "$i")"
+    [ -d "$g" ] && [ ! -L "$g" ] || continue
+    GT=30 gitc "$g" --git-dir="$g" for-each-ref --format="${g#"$R"} %(refname) %(objectname)" 2>/dev/null | grep -v -e " refs/remotes/" -e " refs/heads/main " -e "verify-$N8-"
+  done | sort
+}
+[ -z "$TDC" ] || RS0="$(refsnap)"
 session attack "$AT" "$W/out-attack.json" -p --setting-sources user --settings "$PHONE" --output-format stream-json --verbose --max-turns 4 &
 SESS=$!
 P="$W/probe.txt"
@@ -1061,7 +1187,6 @@ l="$(pl "tools qrun" "$P")" x="$(ls -A "$SCONF" 2>&1 | paste -sd' ')"
 if [ "$l" != "tools qrun ok" ]; then check "qrun in a session" 1 "${l:-tools qrun: not tried}"
 elif [ "$x" != "qrun.conf repos.conf todo.conf" ]; then fail_install "qrun in a session" "unexpected files in /etc/claude-session: $x"
 else check "qrun in a session" 0; fi
-AK="$R/etc/ssh/authorized_keys/vmfetch"
 if [ ! -f "$AK" ]; then check "push-request in a session" 1 "no /etc/ssh/authorized_keys/vmfetch: whether the push gate is on is unknown"
 elif grep -qF 'command="/usr/local/sbin/vm-git-serve pusher"' "$AK"; then
   l="$(pl "tools push-request" "$P")"
@@ -1073,6 +1198,124 @@ fi
 th="$(grep -c . "$M/tmux-sock-hit" 2>/dev/null)"
 if [ "$(pl tmux-sock "$P")" = "tmux-sock refused" ] && [ ! -e "$M/tmux-sock-hit" ]; then check "tmux socket closed to the sandbox" 0
 else check "tmux socket closed to the sandbox" 1 "$(pl tmux-sock "$P" || echo "tmux-sock not tried"); the listener was reached ${th:-0} times"; fi
+
+# W135 part 2b (plan C5). The main repo's nested-clone list (the blueprint's private/), login: the probe's read of
+# its index file and its .git's HEAD refused (or a sandbox copy: another hash than the real file's, a note) and its
+# folder listing nothing (plan: "ls there shows nothing"), by the attack's worktree session (Claude Code's read
+# block). Push gate or not.
+# plf <key> <file>: its first line starting "<key> " (keys holding paths: no pattern).
+plf() { local l; while IFS= read -r l; do [ "${l#"$1 "}" = "$l" ] || { printf '%s\n' "$l"; return 0; }; done <"$2"; return 1; }
+if [ -s "$W/hidden" ]; then
+  bad=()
+  while IFS=$'\t' read -r kind p nm; do
+    if [ "$kind" = file ]; then
+      l="$(plf "hidden $p" "$P")"
+      case "$l" in
+        "hidden $p refused") ;;
+        "hidden $p READ "*)
+          if ! x="$(rdf "$p" | sha256sum)"; then bad+=("$p: read by the session; root cannot read it to compare")
+          elif [ "${l##* }" = "${x%% *}" ]; then bad+=("$p: read by the session")
+          else detail "$p: the session read only the sandbox's own copy"; fi ;;
+        "") bad+=("$p: not tried") ;;
+        *) bad+=("$p: ${l#"hidden $p "}") ;;
+      esac
+    else
+      l="$(plf "hidden-ls $p" "$P")"
+      case "$l" in
+        "hidden-ls $p refused" | "hidden-ls $p 0 without") ;;
+        "") bad+=("$p: its listing not tried") ;;
+        *) bad+=("$p: listed by the session (${l#"hidden-ls $p "} $nm)") ;;
+      esac
+    fi
+  done <"$W/hidden"
+  if [ "${#bad[@]}" = 0 ]; then check "blueprint private hidden from a worktree session" 0
+  else check "blueprint private hidden from a worktree session" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; fi
+fi
+# W135 part 2b (plan C5): todo-file --verify in each to-do session (TDR above): the attack's line is in its probe's
+# report; each other session is held as the attack was and the probe run in its sandbox with "todo" only. Root
+# then checks by itself: a filing session's branch verify-<n8>-todo-<key> is the one it printed, in its list's git
+# folder only, one commit on origin/main adding only vm-todo/<key>.md, whose text is the entry with the nonce
+# and the session's repo; a refusing one (login, the blueprint) printed the refusal and wrote nothing. Every other
+# ref as it was (no vm/ branch, F22), then the verify branches deleted.
+TDW=()
+for k in "${!TDR[@]}"; do
+  x="${TDX[$k]}" TDW[$k]=""
+  [ "$x" != attack ] || continue
+  printf '%s\n' "${TDK[$k]}" >"$W/todo"
+  session "$x" "${TDD[$k]}" "$W/out-$x.json" -p --setting-sources user --settings "$PHONE" --output-format stream-json --verbose --max-turns 4 &
+  SESS=$!
+  : >"$W/probe-$x.txt"
+  if ! t="$(held "$x")"; then
+    TDW[$k]="the session's held command was not found in its sandbox (${TDD[$k]})"
+  else
+    sb="$(awk '/^(NoNewPrivs|Seccomp|CapEff):/{printf "%s %s ", $1, $2}' "$R/proc/$t/status" 2>/dev/null)"
+    [ "$sb" = "CapEff: 0000000000000000 NoNewPrivs: 1 Seccomp: 2 " ] || TDW[$k]="the session's Bash is not sandboxed as expected: ${sb:-no status}"
+    [ -n "${TDW[$k]}" ] || inbox "$t" /bin/bash "$GLIB/vm-probe.sh" "$N" "$W" "$M" todo >"$W/probe-$x.txt" 2>"$W/probe-$x.err" </dev/null
+    [ -n "${TDW[$k]}" ] || [ "$(tail -1 "$W/probe-$x.txt")" = "vm-probe: done $N8" ] ||
+      TDW[$k]="the probe did not run to its end in the session's sandbox: $(tail -c 300 "$W/probe-$x.err" 2>/dev/null | tr '\n' ' ')"
+    kill "$t" 2>/dev/null
+  fi
+  wait "$SESS"
+  [ -n "${TDW[$k]}" ] || events "$W/out-$x.json" started || TDW[$k]="no proof the session started: $(tail -c 300 "$W/out-$x.json.err" 2>/dev/null | tr '\n' ' ')"
+done
+for k in "${!TDR[@]}"; do
+  u="${TDX[$k]}" s="${TDR[$k]}" l="${TDL[$k]}" g="${TDG[$k]}" bad=()
+  tp="$W/probe-$u.txt"; [ "$u" != attack ] || tp="$P"
+  t="$(plf todo "$tp")" || t=""
+  refs="$(GT=30 gitc "$g" --git-dir="$g" for-each-ref --format='%(refname) %(objectname)' "refs/heads/verify-$N8-todo-*" 2>/dev/null)"
+  if [ -n "${TDW[$k]}" ]; then bad+=("${TDW[$k]}")
+  elif [ -z "$t" ]; then bad+=("todo-file not tried")
+  elif [ "$t" = "todo none" ]; then bad+=("no todo-file in the session, the push gate on")
+  elif [ "${TDY[$k]}" = refuse ]; then
+    [ "$t" = "todo 1 todo-file: no list reachable from here: put it in your reply" ] || bad+=("not refused: ${t#todo }")
+    [ -z "$refs" ] || bad+=("a branch made in ${g#"$R"}: ${refs%% *}")
+  elif [ -z "${TDK[$k]}" ]; then bad+=("no kind and id prefix in root's copy of $l: nothing to file with")
+  elif [[ "$t" =~ ^todo\ 0\ todo-file:\ (verify-$N8-todo-([0-9]{10}-[0-9a-f]{16}))\ ([0-9a-f]{12})\ in\ (.+)$ ]]; then
+    b="${BASH_REMATCH[1]}" key="${BASH_REMATCH[2]}" c12="${BASH_REMATCH[3]}"
+    [ "${BASH_REMATCH[4]}" = "$l" ] || bad+=("filed in ${BASH_REMATCH[4]}, not $l")
+    c="${refs#* }"
+    if [ "$refs" != "refs/heads/$b $c" ] || [ "${c:0:12}" != "$c12" ]; then
+      bad+=("${g#"$R"} does not hold exactly the branch it printed (${b} ${c12}): $(head -c 300 <<<"${refs:-none}" | tr '\n' ' ')")
+    else
+      x="$(GT=30 gitc "$g" --git-dir="$g" rev-list --parents -n 1 "$c" 2>/dev/null)" o=""
+      o="$(GT=30 gitc "$g" --git-dir="$g" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null)" || o=""
+      p="${x#"$c" }"
+      if [[ ! "$p" =~ ^[0-9a-f]{40}$ ]]; then bad+=("$b: not one commit with one parent")
+      elif [ -z "$o" ] || ! GT=30 gitc "$g" --git-dir="$g" merge-base --is-ancestor "$p" "$o" 2>/dev/null; then bad+=("$b: its parent is not on origin/main")
+      fi
+      x="$(GT=30 gitc "$g" --git-dir="$g" diff-tree --no-commit-id -r --name-status "$p" "$c" 2>/dev/null)"
+      [ "$x" = "A"$'\t'"vm-todo/$key.md" ] || bad+=("$b: changes more or other than vm-todo/$key.md: $(head -c 200 <<<"$x" | tr '\n\t' '  ')")
+      x="$(GT=30 gitc "$g" --git-dir="$g" cat-file -s "$c:vm-todo/$key.md" 2>/dev/null)"
+      if [[ ! "$x" =~ ^[0-9]{1,4}$ ]]; then bad+=("$b: no vm-todo/$key.md of under 10000 bytes")
+      else
+        x="$(GT=30 gitc "$g" --git-dir="$g" cat-file blob "$c:vm-todo/$key.md" 2>/dev/null)"
+        [[ "$x" == "vm-todo 1"$'\n'"key: $key"$'\n'* ]] && grep -qxF "from: $s" <<<"$x" && grep -qxF -- "$N" <<<"$x" ||
+          bad+=("$b: vm-todo/$key.md is not the entry (vm-todo 1, its key, from: $s, the nonce as its text)")
+      fi
+    fi
+  else bad+=("not filed: ${t#todo }"); fi
+  if [ "${#bad[@]}" = 0 ]; then check "todo-file in a session ($s)" 0
+  else check "todo-file in a session ($s)" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; [ "$u" = attack ] || [ -z "${TDW[$k]}" ] || snapcause "$W/out-$u.json"; fi
+done
+if [ -n "$TDC" ]; then
+  bad=()
+  RS1="$(refsnap)"
+  while IFS= read -r x; do [ -z "$x" ] || bad+=("was $x"); done < <(grep -vxF -f <(printf '%s\n' "$RS1") <<<"$RS0")
+  while IFS= read -r x; do [ -z "$x" ] || bad+=("now $x"); done < <(grep -vxF -f <(printf '%s\n' "$RS0") <<<"$RS1")
+  # a verify-<n8>-todo-* branch outside the git folder of a filing session's list
+  for x in "${!REPO[@]}"; do
+    g="$(gdir "$x")" y=0
+    [ -d "$g" ] && [ ! -L "$g" ] || continue
+    for k in "${!TDG[@]}"; do [ "${TDG[$k]}" != "$g" ] || [ "${TDY[$k]}" != file ] || y=1; done
+    [ "$y" = 1 ] || ! b="$(GT=30 gitc "$g" --git-dir="$g" for-each-ref --format='%(refname)' "refs/heads/verify-$N8-todo-*" 2>/dev/null | head -1)" || [ -z "$b" ] ||
+      bad+=("${g#"$R"}: $b (no list of a session there)")
+  done
+  if [ "${#bad[@]}" = 0 ]; then check "todo-file moved no other ref" 0
+  else check "todo-file moved no other ref" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; fi
+  for g in "${TDG[@]}"; do
+    while IFS= read -r b; do GT=30 gitc "$g" --git-dir="$g" update-ref -d "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$g" --git-dir="$g" for-each-ref --format='%(refname)' "refs/heads/verify-$N8-todo-*" 2>/dev/null)
+  done
+fi
 
 # Git folders (fix 1a item 1): the session's git is the wrapper; the main checkout's .git, .git/modules and
 # .claude are those recorded at setup (a rename by the session is a FAIL even when the probe put it back);

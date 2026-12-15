@@ -598,7 +598,8 @@ test('part 2a todo: only the listed paths at the given sha, root modes, dot file
   assert.deepEqual(tree(opt('todo', PV, s1)), ['actions d 755', 'actions/A1.md f 644', 'actions/detail d 755', 'actions/detail/A0.md f 644', 'global-actions.md f 644']);
   assert.equal(st(`todo-${PV}.sha`), s1);
   assert.equal(fs.statSync(opt('todo')).mode & 0o777, 0o755);
-  assert.ok(fs.statSync(opt('todo/pending')).isDirectory());
+  // part 2b (plan C5): no reserved pending folder any more
+  assert.ok(!fs.existsSync(opt('todo/pending')));
   a = ops(['todo', PV, s1]);
   assert.equal(a.out, `todo ${PV} ${s1} current\n`);
   // part 2a review item 3: the state naming an older copy (a run cut off after the swap): repaired, current
@@ -672,9 +673,9 @@ test('part 2a todo refuses: a git folder setup did not record, a link, a gitlink
 });
 
 // Part 2a review item 7: the to-do copy's own limits (6 parts, 2000 files, 16 MiB) and the rehash of every object
-// read; each refusal leaves current and the state file as they were; vm-base.py refuses a repo named pending (the
-// folder the box's sync stages copies in).
-test('part 2a review item 7: to-do limits: a 5- and 6-part path copies, 7 parts, 2001 files, over 16 MiB, a replaced object are refused, nothing changes; a repo named pending is refused', () => {
+// read; each refusal leaves current and the state file as they were. Part 2b (plan C5): the name pending is no
+// longer reserved (2a kept it for a filing queue; entries are branches now): vm-base.py copies it like any repo.
+test('part 2a review item 7: to-do limits: a 5- and 6-part path copies, 7 parts, 2001 files, over 16 MiB, a replaced object are refused, nothing changes; a repo named pending copies', () => {
   todoSetup();
   const gd = vm(BP, 'private/.git');
   const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'i\n', 'actions/a/b/c/A.md': 'five\n', 'actions/a/b/c/d/B.md': 'six\n' });
@@ -713,9 +714,9 @@ test('part 2a review item 7: to-do limits: a 5- and 6-part path copies, 7 parts,
   assert.match(a.out, new RegExp(`object ${blob} does not hash to its name`));
   assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s2);
   assert.equal(st(`todo-${PV}.sha`), s2);
-  // vm-base.py refuses a repo named pending
-  const p = spawnSync('python3', ['-I', join(GUEST, 'vm-base.py'), 'todo', gd, s2, 'pending', opt('todo'), join(GROOT, 'var/lib/claude-vm'), 'global-actions.md'], { encoding: 'utf8' });
-  assert.equal(p.status, 1, p.stdout + p.stderr);
-  assert.match(p.stdout + p.stderr, /'pending' is not a repo name/);
-  assert.ok(!fs.existsSync(opt('todo', 'pending', s2)));
+  // a repo named pending copies like any other (no longer reserved)
+  const p = spawnSync('python3', ['-I', join(GUEST, 'vm-base.py'), 'todo', gd, s2, 'pending', opt('todo'), join(GROOT, 'var/lib/claude-vm'), 'global-actions.md'],
+    { encoding: 'utf8', env: { PATH: `${join(FAKE, 'bin')}:/usr/bin:/bin`, GUEST_ROOT: GROOT, TMPDIR: join(T, 'tmp'), FAKE } });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.equal(read(opt('todo', 'pending', s2, 'global-actions.md')), 'i\n');
 });

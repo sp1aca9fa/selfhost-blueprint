@@ -233,7 +233,7 @@ def todo_main(gitdir, sha, repo, root, state, paths):
     """The to-do copy of one private repo (P-8: <root>/<repo> made 755, a link refused)."""
     if not HEX.match(sha):
         raise Refused(f"'{sha[:80]}' is not a 40-hex commit name")
-    if not REPO.match(repo) or ".." in repo or repo == "pending":
+    if not REPO.match(repo) or ".." in repo:
         raise Refused(f"'{repo[:80]}' is not a repo name")
     for t in paths:
         parts = t.split("/")

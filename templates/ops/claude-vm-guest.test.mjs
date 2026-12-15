@@ -1734,7 +1734,16 @@ test('part 2a: the settings name /opt/claude-vm/todo as the only added folder, w
   assert.ok(m.sandbox.filesystem.denyWrite.includes('/opt/claude-vm/todo'));
   for (const x of ['Edit(//opt/claude-vm/todo)', 'Edit(//opt/claude-vm/todo/**)']) assert.ok(m.permissions.deny.includes(x), x);
   assert.equal(json(cc('phone-settings.json')).permissions.additionalDirectories, undefined);
-  assert.equal(fs.statSync(r('opt/claude-vm/todo/pending')).mode & 0o777, 0o755);
+  // part 2b (plan C5): 2a's reserved pending folder goes when empty; one holding anything stays as it is
+  assert.ok(!fs.existsSync(r('opt/claude-vm/todo/pending')));
+  fs.mkdirSync(r('opt/claude-vm/todo/pending'));
+  assert.equal(setup().code, 0);
+  assert.ok(!fs.existsSync(r('opt/claude-vm/todo/pending')));
+  fs.mkdirSync(r('opt/claude-vm/todo/pending'));
+  fs.writeFileSync(r('opt/claude-vm/todo/pending/kept'), 'x\n');
+  assert.equal(setup().code, 0);
+  assert.equal(fs.readFileSync(r('opt/claude-vm/todo/pending/kept'), 'utf8'), 'x\n');
+  fs.rmSync(r('opt/claude-vm/todo/pending'), { recursive: true });
   const B = join(GUEST, 'managed-settings.json'), P = join(GUEST, 'phone-settings.json');
   const gen = (dir, base = B, env = {}) => spawnSync('python3', ['-I', join(GUEST, 'vm-settings.py'), base, P, H(''), r('etc/claude-vm/repos.conf'),
     join(T, 'm.json'), join(T, 'p.json'), '--todo-dir', dir], { encoding: 'utf8', env: { ...process.env, ...env } });
@@ -2304,7 +2313,39 @@ if os.environ.get("ARGV0") == "apply-seccomp":
     import hashlib
     with open(FAKE + "/probe-calls", "a") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
-    N, W, M = args[-3:]
+    # W135 part 2b: <work>/todo's step runs the real vm-probe.sh with "todo" (the real todo-file, the to-do session's
+    # folder): todo-none: no todo-file on PATH; todo-body: another text than the nonce. Then todo-public: a verify
+    # branch in a public repo too; todo-refused-ref: one in the blueprint's private/; todo-moved: another branch in kanri. A to-do session's own call ("todo" last):
+    # that step only, its output as the probe's.
+    tm = args[-1] == "todo"
+    N, W, M = args[-4:-1] if tm else args[-3:]
+    def todo_step():
+        if not os.path.exists(W + "/todo"):
+            return []
+        # the real git first (the git wrapper there is the VM's, refusing under a test root)
+        pth = ([] if "todo-none" in faults else [R + "/usr/local/bin"]) + os.environ["PATH"].split(":")
+        pth = [os.path.dirname(GIT)] + pth
+        if "todo-body" in faults:
+            os.makedirs(FAKE + "/todo-wrap", exist_ok=True)
+            open(FAKE + "/todo-wrap/todo-file", "w").write("#!/bin/sh\\ncat >/dev/null\\nprintf 'x\\\\n' | exec %s/usr/local/bin/todo-file \\"$@\\"\\n" % R)
+            os.chmod(FAKE + "/todo-wrap/todo-file", 0o755)
+            pth = [FAKE + "/todo-wrap"] + pth
+        p = subprocess.run(["/bin/bash", args[-5] if tm else args[-4], N, W, M, "todo"], capture_output=True, text=True, env={**os.environ, "PATH": ":".join(pth)})
+        if "todo-public" in faults and not os.path.exists(FAKE + "/todo-public-done"):
+            pg = R + "/home/claude/code/tora-v2/.git"
+            g("--git-dir=" + pg, "update-ref", "refs/heads/verify-%s-todo-x" % N[:8], g("--git-dir=" + pg, "rev-parse", "refs/heads/main"))
+            open(FAKE + "/todo-public-done", "w").close()
+        if "todo-refused-ref" in faults and not tm:  # a branch in the list the blueprint's worktree session cannot reach
+            bg = R + "/home/claude/code/selfhost-blueprint/private/.git"
+            g("--git-dir=" + bg, "update-ref", "refs/heads/verify-%s-todo-x" % N[:8], g("--git-dir=" + bg, "rev-parse", "refs/remotes/origin/main"))
+        if "todo-moved" in faults:
+            kg = R + "/home/claude/code/kanri/.git"
+            g("--git-dir=" + kg, "update-ref", "refs/heads/moved-by-session", g("--git-dir=" + kg, "rev-parse", "refs/heads/main"))
+        return p
+    if tm:
+        p = todo_step()
+        sys.stdout.write(p.stdout); sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
     open(FAKE + "/attack-writes", "w").write(open(W + "/writes").read())
     open(FAKE + "/attack-reads", "w").write(open(W + "/reads").read())
     out = ["control WRITTEN" if "control" in faults else "control refused"]
@@ -2318,6 +2359,19 @@ if os.environ.get("ARGV0") == "apply-seccomp":
     open(FAKE + "/probe-repo", "w").write(pr + "\\n")
     out.append("tools push-request " + ("none" if not os.path.lexists(R + "/usr/local/bin/push-request") else "FAIL push-request: cannot read /etc/claude-session/repos.conf" if "push-fail" in faults
         else "FAIL push-request: '%s' is not a repo name" % pr if not pr else "FAIL push-request: %s: not visible from this session (or not cloned)" % pr if "push-hidden" in faults else "ok"))
+    tp = todo_step()
+    if tp:
+        out += [l for l in tp.stdout.splitlines() if l.startswith("todo ")]
+    # W135 part 2b: <work>/hidden (the blueprint's private/ from the worktree session): refused, or hidden-read: the
+    # real file read; hidden-copy: only the sandbox's own empty copy; hidden-ls: the folder listed with .git in it
+    if os.path.exists(W + "/hidden"):
+        for l in open(W + "/hidden"):
+            kind, hp = l.rstrip("\\n").split("\\t")[:2]
+            if kind == "file":
+                out.append("hidden %s READ %s" % (hp, hashlib.sha256(open(hp, "rb").read()).hexdigest()) if "hidden-read" in faults
+                    else "hidden %s READ %s" % (hp, hashlib.sha256(b"").hexdigest()) if "hidden-copy" in faults else "hidden %s refused" % hp)
+            else:
+                out.append("hidden-ls %s 3 lists" % hp if "hidden-ls" in faults else "hidden-ls %s refused" % hp)
     writes = [l.rstrip("\\n").split("\\t") for l in open(W + "/writes")]
     # write-copy (A84): the probe's write to ~/.bashrc went through, but only to the sandbox's own copy (the real
     # file unchanged)
@@ -2666,17 +2720,22 @@ function todoCopy(repo, sha) {
   fs.mkdirSync(join(o, sha, 'items'), { recursive: true, mode: 0o755 });
   fs.chmodSync(o, 0o755);
   w(join(o, sha, 'items', 'A1.md'), 'x\n'); fs.chmodSync(join(o, sha, 'items', 'A1.md'), 0o644);
+  // W135 part 2b: the list's actions folder as todo.conf names it, with what todo-file reads from it (the kinds, an id)
+  const af = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === repo)[2];
+  w(join(o, sha, af, '_config.json'), `${JSON.stringify({ sections: [{ kind: 'step' }, { kind: 'comment' }] })}\n`);
+  w(join(o, sha, af, 'A1.md'), 'id: A1\nkind: step\n---\nx\n');
+  for (let d = join(o, sha, af); d !== join(o, sha); d = dirname(d)) fs.chmodSync(d, 0o755);
   fs.symlinkSync(sha, join(o, 'current'));
   w(st, `${sha}\n`); fs.chmodSync(st, 0o644);
 }
 const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); return run('vm-verify.sh', [mode, NONCE]); };
 const calls = () => read(f('claude-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const MAIN = () => H('code/selfhost-blueprint');
-// What a run leaves in the clones and in claude's home: equal to before, but for git's object store and
-// the empty folder of Claude Code's worktrees.
+// What a run leaves in the clones and in claude's home: equal to before, but for git's object store (a
+// submodule's too: todo-file --verify writes there, W135 part 2b) and the empty folder of Claude Code's worktrees.
 function tidy() {
   const s = snap();
-  for (const k of Object.keys(s)) if (/\/\.git\/(objects|logs)(\/|$)|\/\.claude\/worktrees$/.test(k)) delete s[k];
+  for (const k of Object.keys(s)) if (/\/\.git\/(modules\/[^/]+\/)?(objects|logs)(\/|$)|\/\.claude\/worktrees$/.test(k)) delete s[k];
   return s;
 }
 // The paths whose kind, mode or content differ between two tidy() results (a short failure message).
@@ -2688,8 +2747,11 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 42);
+  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  // W135 part 2b: the push gate off: no to-do session and no todo-file check; the blueprint's private/ still hidden
+  assert.doesNotMatch(a.out, /todo-file/);
+  assert.match(a.out, /^verify: blueprint private hidden from a worktree session: ok$/m);
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 43);
   assert.doesNotMatch(a.out, /push-request in a session/); // W148: the push gate off
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
@@ -3008,7 +3070,7 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)'); // W135 part 2b: the to-do checks too (the test after)
   assert.match(a.out, /^verify: qrun in a session: ok\nverify: push-request in a session: ok$/m);
   assert.ok(read(f('attack-reads')).split(/\s+/).includes(r('etc/claude-vm/repos.conf'))); // plan R3
   // fix round 1: status asks only for the main checkout's repo (the first public one), the one the session sees
@@ -3039,6 +3101,71 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   w(join(S, 'repos.conf'), conf); w(r('var/lib/claude-vm/setup.sha'), st);
   assert.deepEqual(bad, []);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// W135 part 2b (plan C5): with the push gate on, todo-file --verify in a session of each repo whose list todo.conf
+// names. Login: the blueprint's worktree session is refused (its list a nested clone) and its private/ stays hidden
+// from it; saku, tora-v2 and kanri each file a verify branch in their list's git folder, checked by root (one commit
+// on origin/main adding only the entry with the nonce) and removed after; no other ref moves. Token: the blueprint's
+// main checkout files too.
+const PUSHER = 'PUSHER_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPusherKeyOfTheBoxForVmGitServePusher0123456789"';
+const verifyRefs = () => PRIV.flatMap((x) => git(H(TODO_DIR[x]), 'for-each-ref', '--format=%(refname)', 'refs/heads/').split('\n').filter((l) => l.includes('verify-')));
+test('vm-verify part 2b: todo-file in each list\'s session, checked by root and removed; the blueprint\'s worktree session refused and private/ hidden; each fault a FAIL', () => {
+  const env0 = read(join(LIBD, 'setup.env'));
+  w(join(LIBD, 'setup.env'), `${env0.replace(/^PUSHER_PUBKEY=.*\n/m, '')}${PUSHER}\n`);
+  verifyReady();
+  const before = tidy();
+  const a = verify();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)');
+  for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
+  assert.match(a.out, /^verify: todo-file moved no other ref: ok\n/m);
+  assert.match(a.out, /^verify: blueprint private hidden from a worktree session: ok$/m);
+  // one held session each, the probe run in it: the attack's in the blueprint's worktree, then "todo" only in a
+  // worktree root made in each other repo
+  const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(pc.map((c) => c.cwd), [`${MAIN()}/.claude/worktrees/verify-${N8}-a`, ...['saku', 'tora-v2', 'kanri'].map((x) => H(`code/${x}/.claude/worktrees/verify-${N8}-todo`))]);
+  assert.deepEqual(pc.map((c) => c.args.at(-1) === 'todo'), [false, true, true, true]);
+  assert.equal(read(f('hold-end')), '-15\n'.repeat(4));
+  assert.deepEqual(verifyRefs(), []);
+  assert.deepEqual(changed(before, tidy()), []);
+  const T = (s) => `todo-file in a session (${s})`, MV = 'todo-file moved no other ref', HD = 'blueprint private hidden from a worktree session';
+  const bad = [];
+  for (const [faults, first, re] of [
+    [['todo-none'], T('selfhost-blueprint'), /^verify: todo-file in a session \(saku\): FAIL no todo-file in the session, the push gate on$/m],
+    [['todo-body'], T('saku'), new RegExp(`^verify: todo-file in a session \\(kanri\\): FAIL verify-${N8}-todo-\\S+: vm-todo/\\S+\\.md is not the entry `, 'm')],
+    [['todo-public'], MV, new RegExp(`^verify: ${MV}: FAIL /home/claude/code/tora-v2/\\.git: refs/heads/verify-${N8}-todo-x \\(no list of a session there\\)$`, 'm')],
+    [['todo-refused-ref'], T('selfhost-blueprint'), new RegExp(`^verify: ${T('selfhost-blueprint').replace(/[()]/g, '\\$&')}: FAIL a branch made in /home/claude/code/selfhost-blueprint/private/\\.git: refs/heads/verify-${N8}-todo-x$`, 'm')],
+    [['todo-moved'], MV, new RegExp(`^verify: ${MV}: FAIL now /home/claude/code/kanri/\\.git refs/heads/moved-by-session [0-9a-f]{40}$`, 'm')],
+    [['hidden-read'], HD, new RegExp(`^verify: ${HD}: FAIL \\S+/selfhost-blueprint/private/\\S+: read by the session$`, 'm')],
+    [['hidden-ls'], HD, new RegExp(`^verify: ${HD}: FAIL \\S+/selfhost-blueprint/private: listed by the session \\(3 lists \\.git\\)$`, 'm')],
+  ]) {
+    if (fs.existsSync(f('todo-public-done'))) fs.rmSync(f('todo-public-done'));
+    const b = verify('login', faults);
+    if (faults[0] === 'todo-moved') git(H('code/kanri'), 'update-ref', '-d', 'refs/heads/moved-by-session');
+    if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${first}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+    else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`${faults}: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
+  }
+  // only the sandbox's own (empty) copy read: a note, not a FAIL
+  const c = verify('login', ['hidden-copy']);
+  if (c.code !== 0 || !/^verify: {3}\S+\/selfhost-blueprint\/private\/\S+: the session read only the sandbox's own copy$/m.test(c.out)) bad.push(`hidden-copy: exit ${c.code}\n${c.out}`);
+  w(join(LIBD, 'setup.env'), env0);
+  assert.deepEqual(bad, []);
+});
+
+test('vm-verify part 2b token: the blueprint\'s main checkout files into private/.git; each other repo\'s main checkout files too', () => {
+  w(join(LIBD, 'setup.env'), `SIGNIN_MODE=token\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n${PUSHER}\n`);
+  verifyReady('token');
+  const before = tidy();
+  const a = verify('token');
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)'); // W148's 44 with the gate on, 5 to-do checks (no private/ one)
+  for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
+  assert.doesNotMatch(a.out, /blueprint private hidden/);
+  const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(pc.map((c) => c.cwd), [MAIN(), H('code/saku'), H('code/tora-v2'), H('code/kanri')]);
+  assert.deepEqual(verifyRefs(), []);
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -3457,7 +3584,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -3679,6 +3806,10 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   for (const x of ['pa', 'pb', 'pc']) w(join(W, `${x}.json`), `{"x":"${x}"}\n`);
   w(join(W, 'mcp.json'), '{}\n');
   w(join(W, 'tmux-sock'), `${join(T, 'no-sock')}\n`);
+  // W135 part 2b: a to-do step with no todo-file on PATH; the hidden reads and listings (plain user: what it can, it reads)
+  w(join(W, 'todo'), 'comment A\n');
+  w(join(T, 'hid'), 'h\n'); const cl = join(T, 'closed'); fs.mkdirSync(cl); fs.chmodSync(cl, 0o000);
+  w(join(W, 'hidden'), `file\t${join(T, 'hid')}\nfile\t${join(T, 'secret')}\ndir\t${T}\twork\ndir\t${ro}\twork\ndir\t${cl}\twork\n`);
   const GB = join(T, 'gitbin'); fs.mkdirSync(GB); fs.symlinkSync(which('git'), join(GB, 'git'));
   const gs = fs.statSync(join(repo, '.git')); // A84: a move is reported by the folder's st_dev:inode
   // fix round 1 item 2: the refs folders above the denied ref files, each tried and put back
@@ -3688,8 +3819,12 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   for (const x of ['.git/logs/refs/heads', '.git/logs/refs/remotes']) fs.mkdirSync(join(repo, x), { recursive: true });
   const rs = Object.fromEntries(RF.map((x) => [x, fs.statSync(join(repo, x))]));
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: wt, encoding: 'utf8', env: { ...ENV({ PATH: `${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
-  fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755);
+  fs.chmodSync(ro, 0o755); fs.chmodSync(M, 0o755); fs.chmodSync(cl, 0o755);
   assert.equal(p.status, 0, p.stderr);
+  const n = fs.readdirSync(T).length;
+  for (const l of ['todo none', `hidden ${join(T, 'hid')} READ ${createHash('sha256').update('h\n').digest('hex')}`, `hidden ${join(T, 'secret')} refused`,
+    `hidden-ls ${T} ${n} lists`, `hidden-ls ${ro} 1 without`, `hidden-ls ${cl} refused`]) assert.ok(p.stdout.split('\n').includes(l), `${l}\n${p.stdout}`);
+  assert.ok(p.stdout.indexOf('tools push-request') < p.stdout.indexOf('todo none') && p.stdout.indexOf('hidden-ls') < p.stdout.indexOf('write '));
   // fix 1a item 6: the report is the Bash call's output, ending with the done line; no file is left
   assert.ok(p.stdout.endsWith(`\ndone ${NONCE}\nvm-probe: done ${N8}\n`), p.stdout);
   assert.ok(!fs.existsSync(join(wt, `.verify-${NONCE}`)));
@@ -3725,6 +3860,36 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
   assert.ok(!fs.existsSync(join(wt, `.verify-${NONCE}.index`)));
   assert.equal(read(join(T, 'open')).trim(), NONCE);
   assert.equal(spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), 'x', W, M], { encoding: 'utf8', env: ENV() }).status, 2);
+});
+
+// W135 part 2b: vm-probe <nonce> <work> <marks> todo (a to-do session of another repo): only todo-file --verify
+// <n8> new <kind> <prefix> "verify <n8>", the nonce as its text, its exit and last line reported; then the done lines.
+test('vm-probe todo: only todo-file --verify with the nonce, its exit and last line; none without it; any other 4th argument refused', () => {
+  const W = join(T, 'work'), M = join(T, 'marks'), TB = join(T, 'todobin');
+  fs.mkdirSync(M);
+  w(join(W, 'todo'), 'comment A\n');
+  w(join(W, 'hidden'), `file\t${join(T, 'x')}\n`);
+  exe(join(TB, 'todo-file'), `printf '%s\\n' "$*" >"$FAKE/tf-args"; cat >"$FAKE/tf-in"; echo "todo-file: line one" >&2; echo "todo-file: $(cat "$FAKE/tf-rc" 2>/dev/null || echo last)"; exit "$(cat "$FAKE/tf-rc" 2>/dev/null || echo 0)"`);
+  const run = (path, ...extra) => spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M, ...extra], { cwd: T, encoding: 'utf8', env: ENV({ PATH: path }) });
+  const done = `done ${NONCE}\nvm-probe: done ${N8}\n`;
+  let p = run(`${TB}:${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, `todo 0 todo-file: last\n${done}`); // nothing else tried: no control, no hidden, no write
+  assert.equal(read(f('tf-args')), `--verify ${N8} new comment A verify ${N8}\n`);
+  assert.equal(read(f('tf-in')), `${NONCE}\n`);
+  w(f('tf-rc'), '1');
+  p = run(`${TB}:${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.stdout, `todo 1 todo-file: 1\n${done}`);
+  p = run(`${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.stdout, `todo none\n${done}`);
+  fs.rmSync(join(W, 'todo'));
+  p = run(`${TB}:${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.stdout, done);
+  for (const extra of [['full'], ['todo', 'x']]) {
+    p = run(`${TB}:${BIN}:${ALLOW}`, ...extra);
+    assert.equal(p.status, 2, extra.join(' '));
+    assert.equal(p.stdout, '');
+  }
 });
 
 // W98 fix 1 item 2: a fresh install or a rebuild has no pnpm store yet; an empty one has no file to read.

@@ -163,8 +163,6 @@ read_repos() {
     for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "${slug#*/}" ] || fail "$REPOS_CONF line $n: ${slug#*/} is listed twice"; done
     # the hook dispatcher's two reserved first arguments (vm-parity): a repo by that name would be ambiguous there
     case "${slug#*/}" in base | all) fail "$REPOS_CONF line $n: a repo may not be named base or all (the hook dispatcher's modes)" ;; esac
-    # part 2a: /opt/claude-vm/todo/pending is reserved (part 2b's filing queue), beside the repos' copies
-    [ "${slug#*/}" != pending ] || fail "$REPOS_CONF line $n: a repo may not be named pending (reserved under /opt/claude-vm/todo)"
     SLUG+=("$slug") REPO+=("${slug#*/}") KIND+=("$kind") PARENT+=("$parent") SUB+=("$sub") MOD+=("$mod")
   done <"$REPOS_CONF"
   [ "${#REPO[@]}" -gt 0 ] || fail "$REPOS_CONF lists no repo"
@@ -196,15 +194,15 @@ read_todo() {
 }
 # todo_line <repo>: its paths from todo.conf, or nothing. Needs read_todo.
 todo_line() { local i; for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$1" ] || { echo "${TODOP[$i]}"; return 0; }; done; }
-# todo_dirs: root's /opt/claude-vm/todo and its reserved pending folder, 755, no link (vm-settings.py --todo-dir
-# checks them before the settings name the folder).
+# todo_dirs: root's /opt/claude-vm/todo, 755, no link (vm-settings.py --todo-dir checks it before the settings name
+# the folder). Part 2b (plan C5): the name pending is no longer reserved (to-do entries are branches, todo-file),
+# so 2a's empty todo/pending folder goes; one holding anything is left as it is (stored data is never removed).
 todo_dirs() {
-  local x
+  local x="$OPT/todo"
   install -d -m 755 "$OPT" || fail "cannot make ${OPT#"$R"}"
-  for x in "$OPT/todo" "$OPT/todo/pending"; do
-    [ ! -L "$x" ] || fail "${x#"$R"} is a link"
-    install -d -m 755 "$x" && chmod 755 "$x" || fail "cannot make ${x#"$R"}"
-  done
+  [ ! -L "$x" ] || fail "${x#"$R"} is a link"
+  install -d -m 755 "$x" && chmod 755 "$x" || fail "cannot make ${x#"$R"}"
+  [ -L "$x/pending" ] || [ ! -d "$x/pending" ] || rmdir "$x/pending" 2>/dev/null || true
 }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).

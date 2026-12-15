@@ -653,11 +653,13 @@ test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then 
   assert.match(rec(), new RegExp(`^todo-${K2}\\t${e2}\\twaits\\t`, 'm'));
   // gated before the approval check: a held entry is held, not waiting
   assert.match(status('tool'), new RegExp(`^held vm/todo-${K3} ${e3} each `, 'm'));
-  assert.doesNotMatch(status('tool'), /waits/);
+  // plan C5: the status counts the waiting entries (K1, K2); the held K3 is not one
+  assert.match(status('tool'), /^waits 2$/m);
   // code branches as today: a private non-entry name and a public repo's vm/todo-<key> pass with no GitHub ref
   assert.equal(rev(pub('tool'), 'refs/heads/vm/fix'), fix);
   assert.equal(rev(pub('tool'), 'refs/heads/vm/todo-later'), later);
   assert.equal(rev(pub('app'), `refs/heads/vm/todo-${K1}`), pubE);
+  assert.doesNotMatch(status('app'), /^waits/m);
   // F9: the next run gates no waiting tip again and fetches nothing
   fs.rmSync(f('gate.log'), { force: true });
   clearCalls();
@@ -682,6 +684,7 @@ test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then 
   assert.doesNotMatch(calls(), /size tool/);
   assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K2}`), '');
   assert.match(rec(), new RegExp(`^todo-${K1}\\t${e1}\\tpass\\t`, 'm'));
+  assert.match(status('tool'), /^waits 1$/m);
   // a new gate id with GitHub unreadable: an entry pub holds stays (unknown never removes it)
   fs.writeFileSync(gl, read(gl).replace('case "${p##*/}" in .mcp.json | claude.md |', 'case "${p##*/}" in b.txt | .mcp.json | claude.md |'));
   fs.renameSync(key, `${key}.away`);

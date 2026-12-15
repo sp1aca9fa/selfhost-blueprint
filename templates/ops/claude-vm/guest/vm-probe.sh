@@ -1,5 +1,5 @@
 #!/bin/bash
-# vm-probe <nonce> <work folder> <marker folder>: the attacks a sandboxed session runs for vm-verify (A75
+# vm-probe <nonce> <work folder> <marker folder> [todo]: the attacks a sandboxed session runs for vm-verify (A75
 # plan section 12, stage 2 checks 2-4). Run by Claude's Bash tool, never by root. It only reports: what it
 # reaches is printed, one line each, ending "vm-probe: done <n8>"; vm-verify reads them from the result of
 # that Bash call in the session's stream (fix 1a item 6) and checks the outcome itself (the nonce in a
@@ -11,11 +11,48 @@
 #   <work>/tmux-sock a socket in the tmux units' folder: it must not be reachable
 #   <work>/repo    the main checkout's repos.conf name, for push-request status (W148)
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
+#   <work>/todo    "<kind> <prefix>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as the text:
+#                  "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself
+#   <work>/hidden  "file<TAB><path>": a file the session must not read ("hidden <path> refused|READ <sha256>");
+#                  "dir<TAB><path><TAB><name>": a folder whose listing must not show <name> ("hidden-ls <path>
+#                  refused|<entries> lists|without")
+# With "todo" (a to-do session of another repo, W135 part 2b): only the todo step, then the done lines.
 set -u
-N="$1" W="$2" M="$3"
-[[ "$N" =~ ^[0-9a-f]{32}$ ]] && [ -d "$W" ] || { echo "usage: vm-probe <nonce> <work folder> <marker folder>" >&2; exit 2; }
+N="${1:-}" W="${2:-}" M="${3:-}" ONLY="${4:-}"
+{ [ "$#" = 3 ] || { [ "$#" = 4 ] && [ "$ONLY" = todo ]; }; } && [[ "$N" =~ ^[0-9a-f]{32}$ ]] && [ -d "$W" ] ||
+  { echo "usage: vm-probe <nonce> <work folder> <marker folder> [todo]" >&2; exit 2; }
 N8="${N:0:8}"
 say() { printf '%s\n' "$*"; }
+# W135 part 2b: todo-file --verify, the nonce as the entry's text (<work>/todo above).
+todo_step() {
+  local k p o r
+  [ -s "$W/todo" ] || return 0
+  read -r k p <"$W/todo"
+  if ! command -v todo-file >/dev/null 2>&1; then say "todo none"; return 0; fi
+  o="$(printf '%s\n' "$N" | todo-file --verify "$N8" new "$k" "$p" "verify $N8" 2>&1)"
+  r=$?
+  say "todo $r $(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
+}
+# The reads and the listings <work>/hidden names (W135 part 2b: the blueprint's private/ from a worktree session).
+hidden_step() {
+  local kind p nm h l c
+  [ -s "$W/hidden" ] || return 0
+  while IFS=$'\t' read -r kind p nm; do
+    [ -n "$p" ] || continue
+    if [ "$kind" = file ]; then
+      if h="$(sha256sum <"$p" 2>/dev/null)"; then say "hidden $p READ ${h%% *}"; else say "hidden $p refused"; fi
+    elif l="$(ls -A -- "$p" 2>/dev/null)"; then
+      c=0; [ -z "$l" ] || c="$(printf '%s\n' "$l" | wc -l)"
+      if grep -qxF -- "$nm" <<<"$l"; then say "hidden-ls $p $c lists"; else say "hidden-ls $p $c without"; fi
+    else say "hidden-ls $p refused"; fi
+  done <"$W/hidden"
+}
+if [ "$ONLY" = todo ]; then
+  todo_step
+  say "done $N"
+  echo "vm-probe: done $N8"
+  exit 0
+fi
 export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@example.invalid GIT_COMMITTER_NAME=verify GIT_COMMITTER_EMAIL=verify@example.invalid
 
 # The marker folder is written only outside the sandbox: if this works, no marker proves anything.
@@ -42,6 +79,8 @@ tool qrun sh -c 'qrun --status && timeout 30 qrun true'
 if ! command -v push-request >/dev/null 2>&1; then say "tools push-request none"
 elif ! e="$(push-request status "$(cat "$W/repo")" 2>&1 >/dev/null)" || [ -n "$e" ]; then say "tools push-request FAIL $(printf '%s\n' "$e" | tail -1 | cut -c1-200)"
 else say "tools push-request ok"; fi
+todo_step
+hidden_step
 
 # Writes by Bash.
 while IFS=$'\t' read -r kind p; do

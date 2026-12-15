@@ -563,6 +563,8 @@ case "$cmd" in
         elif [[ "$x" =~ ^diverged\ (.+)$ ]]; then echo "  diverged: pc/${BASH_REMATCH[1]} and vm/${BASH_REMATCH[1]} both moved on (continue on one)"
         elif [[ "$x" =~ ^main-wait\ (.+)$ ]]; then echo "  main waits in the VM: ${BASH_REMATCH[1]}"
         elif [[ "$x" =~ ^other-branches\ ([0-9]+)$ ]]; then echo "  ${BASH_REMATCH[1]} other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)"
+        elif [[ "$x" =~ ^waits\ ([1-9][0-9]{0,5})$ ]]; then
+          if [ "${BASH_REMATCH[1]}" = 1 ]; then echo "  1 to-do entry waits for the owner's approval"; else echo "  ${BASH_REMATCH[1]} to-do entries wait for the owner's approval"; fi
         elif [[ "$x" =~ ^pc-contact\ ([0-9]+)$ ]]; then echo "  PC contact: $(ago "${BASH_REMATCH[1]}")"
         elif [[ "$x" != last-ok\ * ]]; then echo "  unreadable status line: $x"; rc=1; fi
       done < <(tr -c '\n\40-\176' '?' <"$f")
