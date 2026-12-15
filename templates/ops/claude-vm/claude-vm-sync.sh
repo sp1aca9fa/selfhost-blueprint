@@ -12,7 +12,10 @@
 # bundle, vm-sync-ops recv; exit 5: the whole branches once). The VM not running: vm-* skipped. Part 2a (W135
 # gap 6): after vm-main, a private repo's to-do copy (vm-sync-ops todo <repo> <GitHub's main>) when that main
 # moved or the hour changed ($SD/<repo>.todo holds the last good key); a failure is vm-main's ("todo: ..."),
-# tried again each run.
+# tried again each run. Part 2b (W135, plan C3): a private repo's vm/todo-<key> (an owner to-do entry, todo-file) goes
+# into pub only when GitHub's refs/heads/vm/todo-<key> is that tip (the owner approved its push); until then
+# its record is "waits" (gated, kept in in's refs/vm, not gated again while GitHub lacks it), so box/vm/todo-*
+# on the PC means approved.
 # Status, read as data by claude-vm-check and sync-status, written whole: $STATE/claude-vm-sync/<repo> (dir <d>
 # ok <t> | fail <first> <last> <why> | skip <t> <why>; last-ok <d> <t>; held vm/<x> <tip> each|tip <why>;
 # diverged <x>; main-wait <why>; other-branches <n>; pc-contact <t>) and .last-run (last-run <t> <seconds>).
@@ -60,7 +63,7 @@ res() { [[ "${RES[$1]:-}" == fail* ]] || RES[$1]="$2${3:+ $(one "$3")}"; }
 DOWN="" st="$(timeout 30 virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
 [ -z "$st" ] || [ "$st" = running ] || DOWN="VM down ($(one "$st"))"
 
-# The records of vm-in: "<x> <tip> pass|held <gate id> <main> each|tip|- <why>", tab-separated, one per branch.
+# The records of vm-in: "<x> <tip> pass|held|waits <gate id> <main> each|tip|- <why>", tab-separated, one per branch.
 load_rec() {
   local x t s g m k w
   RT=() RS=() RG=() RM=() RK=() RW=()
@@ -78,7 +81,7 @@ save_rec() {
 unrec() { unset "RT[$1]" "RS[$1]" "RG[$1]" "RM[$1]" "RK[$1]" "RW[$1]"; }
 
 dir_gh() {
-  local url ssh="" x=() s k
+  local url ssh="" x=() s k pats=(refs/heads/main) n
   if [ "$KIND" = public ]; then
     url="https://github.com/$SLUG.git" x=(-c protocol.https.allow=always)
     [ -z "$TGH" ] || url="$TGH/$SLUG.git" x=(-c protocol.file.allow=always)
@@ -86,8 +89,16 @@ dir_gh() {
     k="$H/.ssh/claude-vm-sync-gh-$r"
     [ -r "$k" ] || { res gh fail "no deploy key $k (claude-vm sync-keys)"; return; }
     url="git@github.com:$SLUG.git" ssh="$(ghssh "$k" "$SD/github_known_hosts") -o IdentityAgent=none -o BatchMode=yes"
+    pats+=('refs/heads/vm/todo-*')
   fi
-  s="$(hgit "$ssh" "${x[@]}" ls-remote "$url" refs/heads/main)" || { res gh fail "cannot read $SLUG on GitHub"; return; }
+  s="$(hgit "$ssh" "${x[@]}" ls-remote "$url" "${pats[@]}")" || { res gh fail "cannot read $SLUG on GitHub"; return; }
+  # Part 2b: the approved to-do entries, GHT[todo-<key>] = GitHub's tip; GHR=1: read this run. Not read (above:
+  # GitHub unreachable, no key): GHT stays empty, so no entry enters pub (fail closed).
+  while IFS=$'\t' read -r k n; do
+    [[ "$k" =~ ^[0-9a-f]{40}$ ]] && [[ "$n" =~ ^refs/heads/vm/(todo-[0-9]{10}-[0-9a-f]{16})$ ]] || continue
+    GHT[${BASH_REMATCH[1]}]=$k
+  done <<<"$s"
+  GHR=1
   s="$(sed -nE 's#^([0-9a-f]{40})\trefs/heads/main$#\1#p' <<<"$s")"
   [ -n "$s" ] || { res gh fail "$SLUG on GitHub has no main"; return; }
   if [ "$s" != "$(ref refs/heads/main)" ]; then
@@ -181,8 +192,13 @@ fetch_tip() {
   [ "$got" -le "$MAXB" ] || { vm_drop "$SD/tmp" "refs/vm/$x"; res vm-in fail "vm/$x adds $(mb "$got") on the box (the VM said $(mb "$sz")): above PUSH_MAX_MB, removed"; return 1; }
 }
 
+# Part 2b: todo_x <x>: vm/<x> is a to-do entry's branch (a private repo's vm/todo-<key>); TK is the key.
+# approved <x> <tip>: GitHub holds vm/<x> at that tip; GitHub not read this run, a tip pub already holds stays
+# (it went in approved; unknown never removes it), a new one waits.
+todo_x() { [ "$KIND" = private ] && [[ "$1" =~ ^todo-([0-9]{10}-[0-9a-f]{16})$ ]] && TK="${BASH_REMATCH[1]}"; }
+approved() { [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ]; }; }
 dir_vmin() {
-  local pm x t o s rc have excl n
+  local pm x t o s rc have excl n TK
   pm="$(ref refs/heads/main)"
   [ -n "$pm" ] || { res vm-in fail "no GitHub main on the box yet"; return; }
   declare -A PUBV=() INV=() INH=() OKT=()
@@ -190,9 +206,10 @@ dir_vmin() {
   while read -r s n; do [ -z "$s" ] || PUBV[${n#refs/heads/vm/}]=$s; done <<<"$o"
   o="$(mg for-each-ref --format='%(objectname) %(refname)' refs/vm/ refs/held/)" || { res vm-in fail "cannot list in's refs"; return; }
   while read -r s n; do case "$n" in refs/vm/*) INV[${n#refs/vm/}]=$s ;; refs/held/*) INH[${n#refs/held/}]=$s ;; esac; done <<<"$o"
-  # Gone in the VM: out of pub, in and the records.
+  # Gone in the VM: out of pub, in and the records; an approved to-do entry stays (the PC files it from pub).
   for x in "${!RT[@]}" "${!PUBV[@]}" "${!INV[@]}" "${!INH[@]}"; do
     [ -z "${VMV[$x]:-}" ] || continue
+    ! todo_x "$x" || [ -z "${PUBV[$x]:-}" ] || ! approved "$x" "${PUBV[$x]}" || continue
     [ -z "${PUBV[$x]:-}" ] || { pg update-ref -d "refs/heads/vm/$x" && CHG=1; } || { res vm-in fail "cannot remove vm/$x from pub"; continue; }
     [ -z "${INH[$x]:-}" ] || GC=1
     mg update-ref -d "refs/vm/$x" && mg update-ref -d "refs/held/$x" || { res vm-in fail "cannot remove vm/$x from in"; continue; }
@@ -205,7 +222,8 @@ dir_vmin() {
   for x in $(printf '%s\n' "${!VMV[@]}" | sort); do
     t="${VMV[$x]}"
     if [ "${RT[$x]:-}" = "$t" ] && [ "${RG[$x]}" = "$GATE_ID" ] && [ "${RM[$x]}" = "$pm" ] &&
-      { { [ "${RS[$x]}" = pass ] && [ "${PUBV[$x]:-}" = "$t" ]; } || { [ "${RS[$x]}" = held ] && [ "${INH[$x]:-}" = "$t" ]; }; }; then continue; fi
+      { { [ "${RS[$x]}" = pass ] && [ "${PUBV[$x]:-}" = "$t" ]; } || { [ "${RS[$x]}" = held ] && [ "${INH[$x]:-}" = "$t" ]; } ||
+        { [ "${RS[$x]}" = waits ] && ! approved "$x" "$t"; }; }; then continue; fi
     have=0
     [ "${INV[$x]:-}" != "$t" ] && [ "${INH[$x]:-}" != "$t" ] && [ "${PUBV[$x]:-}" != "$t" ] || have=1
     if [ "$have" = 1 ]; then mg update-ref "refs/vm/$x" "$t" || { res vm-in fail "cannot set in's refs/vm/$x"; continue; }
@@ -214,9 +232,18 @@ dir_vmin() {
       [ "$rc" = 0 ] || continue
       t="$FT"
     fi
-    excl=("${OKT[@]}")
-    rc=0 && o="$(GATE_MAX=2000 gate_vm "$r" "$t" "$pm" "${excl[@]}")" || rc=$?
+    excl=("${OKT[@]}") TK=""
+    todo_x "$x" || TK=""
+    rc=0 && o="$(GATE_MAX=2000 GATE_TODO="$TK" gate_vm "$r" "$t" "$pm" "${excl[@]}")" || rc=$?
+    # passed, a to-do entry not approved: waits, out of pub (in keeps refs/vm/<x>: no transfer once approved)
+    if [ "$rc" = 0 ] && [ -n "$TK" ] && ! approved "$x" "$t"; then
+      { [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
+        { res vm-in fail "vm/$x waits for the owner's approval but its refs did not move"; continue; }
+      rc=waits RS[$x]=waits RK[$x]=- RW[$x]=-
+      unset "OKT[$x]"
+    fi
     case "$rc" in
+      waits) ;;
       0) if [ -n "$(ref "$t")" ]; then pg update-ref "refs/heads/vm/$x" "$t"
         else hgit "" -c protocol.file.allow=always -C "$P" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc \
           "$M" "+refs/vm/$x:refs/heads/vm/$x"; fi || { res vm-in fail "vm/$x passed but cannot go into pub"; continue; }
@@ -285,8 +312,8 @@ dir_vmout() {
 }
 sync_repo() {
   local o s n x a b
-  P="$SD/pub/$r.git" M="$SD/in/$r.git" CHG=0 GC=0 MAINWAIT="" OTHER="" DIV=()
-  RES=() PCS=() VMV=() VPC=()
+  P="$SD/pub/$r.git" M="$SD/in/$r.git" CHG=0 GC=0 MAINWAIT="" OTHER="" DIV=() GHR=0
+  RES=() PCS=() VMV=() VPC=() GHT=()
   load_rec
   exec 9>"$SD/$r.lock"
   if ! flock -w "$LW" 9; then
@@ -348,7 +375,7 @@ mapfile -t ORDER < <(for i in "${!ALLREPOS[@]}"; do
   [[ "$t" =~ ^[0-9]{1,12}$ ]] || t=0
   echo "$t $i"
 done | sort -k1,1nr -k2,2n | cut -d' ' -f2)
-declare -A RES=() PCS=() VMV=() VPC=() RT=() RS=() RG=() RM=() RK=() RW=()
+declare -A RES=() PCS=() VMV=() VPC=() GHT=() RT=() RS=() RG=() RM=() RK=() RW=()
 NF=0 FAILS=""
 for i in "${ORDER[@]}"; do
   r="${ALLREPOS[$i]}" SLUG="${ALLSLUGS[$i]}" KIND="${ALLKINDS[$i]}" MOD="${ALLMODS[$i]}"

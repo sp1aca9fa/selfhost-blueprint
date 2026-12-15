@@ -252,13 +252,16 @@ gate_commits() {
 # commit not in main or a passed vm/ tip (never pc/*: a held tip relabelled pc/ and extended in the VM would
 # skip its check), then list tip on the tip's tree against main's, then list each on the whole change from each
 # fork point with main (box-push's own step: a merge that keeps an older CLAUDE.md, merge -s ours, passes the
-# per-commit rule). Prints the flags; 0 passed, 1 held, 2 a git error.
+# per-commit rule). Prints the flags; 0 passed, 1 held, 2 a git error. GATE_TODO=<key> (the sync, for a private
+# repo's vm/todo-<key> only): a tip that is a to-do entry (todo_only) skips the tip list; the other two still run.
 gate_vm() {
-  local r="$1" t="$2" m="$3" a b c="" bs x
+  local r="$1" t="$2" m="$3" a b="" c="" bs x
   shift 3
   a="$(gate_commits each "$r" "$t" "$m" "$@")" || return 2
-  b="$(changes tip "$r" "$m" "$t")" || return 2
-  b="$(printf '%s\n' "$b" | flagged "differs from main")"
+  if ! todo_only "$t" "$m"; then
+    b="$(changes tip "$r" "$m" "$t")" || return 2
+    b="$(printf '%s\n' "$b" | flagged "differs from main")"
+  fi
   bs="$(mg merge-base --all "$m" "$t")" || [ $? = 1 ] || return 2 # 1: no common commit
   for x in $bs; do
     x="$(changes each "$r" "$x" "$t")" || return 2
@@ -268,8 +271,23 @@ gate_vm() {
   printf '%s\n' "$a" "$b" "$c" | grep -v '^$' | awk '!s[$0]++'
   return 1
 }
+# todo_only <tip> <main>: the tip is the to-do entry GATE_TODO names (W135 2b, plan C3; reviewer 6): one commit,
+# its one parent an ancestor of main, adding exactly vm-todo/<GATE_TODO>.md as a plain file (mode 100644) and
+# nothing else. The PC files only that file's text and never checks the branch out, so the tip list (a rollback
+# of main's settings) does not apply; without this, main adding a tip path after the entry held it forever. Any
+# other shape, or a git error, is "no": the tip list runs as for every branch.
+todo_only() {
+  local o k="${GATE_TODO:-}"
+  local -a p
+  [[ "$k" =~ ^[0-9]{10}-[0-9a-f]{16}$ ]] || return 1
+  o="$(mg rev-list --parents -n 1 "$1")" || return 1
+  read -ra p <<<"$o"
+  [ "${#p[@]}" = 2 ] && mg merge-base --is-ancestor "${p[1]}" "$2" || return 1
+  o="$(mg diff-tree -r --raw --no-renames --no-commit-id "${p[1]}" "$1")" || return 1
+  [[ "$o" =~ ^:000000\ 100644\ 0+\ [0-9a-f]+\ A$'\t'vm-todo/$k\.md$ ]]
+}
 # gate_id: a hash of the gate's lists and rules; when it changes, the sync gates every tip again.
-gate_id() { declare -f outside_run path_in seg_in trust_why each_why tip_why gate_why changes gate_commits gate_vm | sha256sum | cut -c1-16; }
+gate_id() { declare -f outside_run path_in seg_in trust_why each_why tip_why gate_why changes gate_commits todo_only gate_vm | sha256sum | cut -c1-16; }
 
 # push_gates (W99 plan 1.9.4, R4): box-push's steps 1-6, shared by box-push and the push gate's runner. The
 # caller sets REPO BR TG SLUG GHURL M MD T, defines fail (prints, exits), gh (git to GitHub) and mg (git in M).

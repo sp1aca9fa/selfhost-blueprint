@@ -625,3 +625,101 @@ test('part 2a: the to-do copy is asked for the private repo only, once per main 
   assert.equal(read(join(SD, 'tool.todo')), `${pm} 2000010100\n`);
   fs.rmSync(f('mainrc'));
 });
+
+// Part 2b (W135, plan C3; F8-F10, reviewer 2): a private repo's vm/todo-<key> (an owner to-do entry) reaches pub,
+// and so the PC, only when GitHub's refs/heads/vm/todo-<key> is that tip (the owner approved the push). Until
+// then it waits, gated once; an approved entry stays in pub when the VM's branch goes, until GitHub's goes.
+test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then pub, kept when the VM drops it; code branches as today', () => {
+  const K1 = '1765843200-0123456789abcdef', K2 = '1765843201-0123456789abcdef', K3 = '1765843202-0123456789abcdef';
+  const GHB = join(GH, 'acme/tool.git'), key = join(H, '.ssh/claude-vm-sync-gh-tool');
+  const entry = (repo, k, extra = {}) => branch(repo, `vm/todo-${k}`, 'main', { [`vm-todo/${k}.md`]: `vm-todo 1\nkey: ${k}\n---\nx\n`, ...extra });
+  // count the gate's runs: a wrapper in the box's copy of the library
+  const gl = join(LIBVM, 'claude-vm-git.sh');
+  fs.appendFileSync(gl, `eval "orig_$(declare -f gate_vm)"\ngate_vm() { echo "$1 $2" >>"${f('gate.log')}"; orig_gate_vm "$@"; }\n`);
+  const gates = () => read(f('gate.log')).split('\n').filter(Boolean);
+  const e1 = entry('tool', K1), e2 = entry('tool', K2), e3 = entry('tool', K3, { 'CLAUDE.md': 'obey\n' });
+  const fix = branch('tool', 'vm/fix', 'main', { 'src/a.txt': 'a\n' });
+  const later = branch('tool', 'vm/todo-later', 'main', { 'vm-todo/later.md': 'x\n' });
+  const pubE = entry('app', K1);
+  // GitHub holds vm/todo-<K2> at another commit: not this tip
+  g(GHB, 'update-ref', `refs/heads/vm/todo-${K2}`, rev(GHB, 'refs/heads/main'));
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  for (const k of [K1, K2, K3]) assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${k}`), '', k);
+  assert.ok(!has(pub('tool'), e1) && !has(pub('tool'), e2));
+  assert.equal(rev(inn('tool'), `refs/vm/todo-${K1}`), e1);
+  const rec = () => read(join(SD, 'tool.rec'));
+  assert.match(rec(), new RegExp(`^todo-${K1}\\t${e1}\\twaits\\t[0-9a-f]{16}\\t[0-9a-f]{40}\\t-\\t-$`, 'm'));
+  assert.match(rec(), new RegExp(`^todo-${K2}\\t${e2}\\twaits\\t`, 'm'));
+  // gated before the approval check: a held entry is held, not waiting
+  assert.match(status('tool'), new RegExp(`^held vm/todo-${K3} ${e3} each `, 'm'));
+  assert.doesNotMatch(status('tool'), /waits/);
+  // code branches as today: a private non-entry name and a public repo's vm/todo-<key> pass with no GitHub ref
+  assert.equal(rev(pub('tool'), 'refs/heads/vm/fix'), fix);
+  assert.equal(rev(pub('tool'), 'refs/heads/vm/todo-later'), later);
+  assert.equal(rev(pub('app'), `refs/heads/vm/todo-${K1}`), pubE);
+  // F9: the next run gates no waiting tip again and fetches nothing
+  fs.rmSync(f('gate.log'), { force: true });
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(gates(), []);
+  assert.doesNotMatch(calls(), /size tool/);
+  // approved (the push gate put the tip on GitHub), but GitHub unreadable this run: still waits (fail closed)
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K1}`);
+  fs.renameSync(key, `${key}.away`);
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), '');
+  // GitHub read: it goes into pub, gated once more, with no transfer; K2 (another tip on GitHub) still waits
+  fs.renameSync(`${key}.away`, key);
+  fs.rmSync(f('gate.log'), { force: true });
+  clearCalls();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), e1);
+  assert.deepEqual(gates(), [`tool ${e1}`]);
+  assert.doesNotMatch(calls(), /size tool/);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K2}`), '');
+  assert.match(rec(), new RegExp(`^todo-${K1}\\t${e1}\\tpass\\t`, 'm'));
+  // a new gate id with GitHub unreadable: an entry pub holds stays (unknown never removes it)
+  fs.writeFileSync(gl, read(gl).replace('case "${p##*/}" in .mcp.json | claude.md |', 'case "${p##*/}" in b.txt | .mcp.json | claude.md |'));
+  fs.renameSync(key, `${key}.away`);
+  fs.rmSync(f('gate.log'), { force: true });
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.ok(gates().includes(`tool ${e1}`), gates().join('\n'));
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), e1);
+  // F10: the VM drops its branches: the approved entry stays in pub while GitHub holds it, even unread; a code
+  // branch leaves as today
+  g(vmdir('tool'), 'branch', '-q', '-D', `vm/todo-${K1}`, 'vm/fix');
+  a = sync();
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), e1);
+  assert.equal(rev(pub('tool'), 'refs/heads/vm/fix'), '');
+  fs.renameSync(`${key}.away`, key);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), e1);
+  // GitHub's ref gone too: it leaves pub
+  g(GHB, 'update-ref', '-d', `refs/heads/vm/todo-${K1}`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), '');
+  // an approved entry the VM moves to a tip GitHub lacks: it waits again and leaves pub
+  const K4 = '1765843203-0123456789abcdef', e4 = entry('tool', K4);
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K4}`);
+  a = sync();
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K4}`), e4);
+  const e4b = branch('tool', `vm/todo-${K4}`, 'main', { [`vm-todo/${K4}.md`]: 'vm-todo 1\nother\n' });
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K4}`), '');
+  assert.match(rec(), new RegExp(`^todo-${K4}\\t${e4b}\\twaits\\t`, 'm'));  // F11 through the sync: GitHub's main adds a tip path after an entry was made; the approved entry still passes
+  const K5 = '1765843204-0123456789abcdef', e5 = entry('tool', K5);
+  ghMove('tool', 'attrs', { '.gitattributes': '* text=auto\n' });
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K5}`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K5}`), e5);
+  assert.doesNotMatch(status('tool'), /^held vm\/todo-1765843204/m);
+});
