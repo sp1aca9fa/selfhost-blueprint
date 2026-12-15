@@ -1118,3 +1118,24 @@ test('W132: check warns on a numbered line of an open step item with no command,
   assert.equal(stale.status, 1, 'a real problem still fails check');
   assert.equal(stale.stdout.split('\n').filter((l) => l.startsWith('warning: S1.md: step')).length, 4);
 });
+
+test('W135 2b: without actions-ingest.mjs beside it, check, new, done and split run; build prints one line and goes on', () => {
+  const bare = mkdtempSync(join(tmpdir(), 'actions-bare-'));
+  const tool = join(bare, 'actions-index.mjs');
+  writeFileSync(tool, readFileSync(TOOL)); // a project copy with only this script refreshed
+  const run = (...args) => spawnSync(process.execPath, [tool, ...args], { encoding: 'utf8' });
+  const { index, dir } = doneSetup();
+  for (const on of [false, true]) {
+    writeFileSync(join(dir, '_config.json'), JSON.stringify({ ...DONE_CONFIG, ...(on ? { vmIngest: true } : {}) }));
+    const b = run('build', index);
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal(b.stdout, on ? 'ingest: actions-ingest.mjs is not beside actions-index.mjs: VM entries not filed\n' : 'ingest: off\n');
+  }
+  assert.equal(run('new', index, 'step', 'A', 'A new one').status, 0);
+  assert.equal(run('build', index).status, 0);
+  assert.equal(run('done', index, 'W22', 'built').status, 0);
+  const c = run('check', index);
+  assert.equal(c.status, 0, c.stdout + c.stderr);
+  const whole = wholeSetup();
+  assert.equal(run('split', whole.index).status, 0);
+});

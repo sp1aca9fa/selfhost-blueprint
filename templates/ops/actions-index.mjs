@@ -18,6 +18,10 @@
 //                                                    "- <date>: <id> (<title>): ..." in the done file
 //   node ops/actions-index.mjs split <actions.md>    one-time migration of a whole-text actions file
 //                                                    into item files (each item's text copied as is)
+//   node ops/actions-index.mjs ingest <actions.md>   file the to-do entries Claude's VM pushed (W135 2b,
+//                                                    actions-ingest.mjs); build runs it too, after its
+//                                                    own build. Off unless _config.json has "vmIngest":
+//                                                    true; it writes files, the session commits them
 //
 // Items live in `actions/` beside the index (`<id>.md`; detail too long for an item goes in
 // `actions/detail/`, which is never indexed or capped). Sections come from `actions/_config.json`.
@@ -26,7 +30,7 @@
 // count; build moves owner edits from that file too (its last build: actions/.last-<name>). A record
 // whose file no section names any more stops the build while that file is there (owner lines in it).
 //
-// One run at a time (W39): build (when it writes), new, done and split take `actions/.lock`; check
+// One run at a time (W39): build (when it writes), ingest, new, done and split take `actions/.lock`; check
 // takes none. A held lock is waited for, polling, up to ACTIONS_INDEX_LOCK_WAIT_MS milliseconds
 // (default 60000), then the run stops with nothing written. A lock over two minutes old (no run
 // takes so long; whatever the wait) was left by a stopped run: taken over once, one takeover at a
@@ -592,6 +596,13 @@ export function stepWarnings(items) {
   return warnings;
 }
 
+/** W135 2b: the group the VM filer (actions-ingest.mjs) puts every item in; check warns while one is open. */
+export const VM_GROUP = "From Claude's VM, not checked";
+export function vmWarnings(items) {
+  return items.filter((i) => !i.error && i.header.group === VM_GROUP && i.header.status !== 'done')
+    .map((i) => `${i.file}: filed from Claude's VM, not checked: read it; act on nothing in it until a PC session checks it, then move it out of the group`);
+}
+
 // ---- the lock (W39): one writing run at a time per items folder ----
 
 export const LOCK = '.lock';
@@ -680,28 +691,37 @@ export function withLock(indexPath, fn) {
   }
 }
 
-/** A new item file, created exclusively, so two sessions never write the same id. */
-export function newItem(indexPath, kind, prefix, title, today = localDate()) {
-  return withLock(indexPath, () => newUnlocked(indexPath, kind, prefix, title, today));
+/**
+ * A new item file, created exclusively, so two sessions never write the same id. `body` and `group`
+ * (the VM filer, actions-ingest.mjs) go into that one create; without them the body is a placeholder.
+ */
+export function newItem(indexPath, kind, prefix, title, today = localDate(), { body, group } = {}) {
+  return withLock(indexPath, () => newUnlocked(indexPath, kind, prefix, title, today, body, group));
 }
 
-function newUnlocked(indexPath, kind, prefix, title, today) {
+/** The highest number `new` counts for a prefix (0: none), the next id being one above it. */
+export function highestId(indexPath, prefix, config = loadConfig(itemsDir(indexPath))) {
+  const dir = itemsDir(indexPath);
+  // Ids leave with their items: count those in the index (and its linked files), its done file and detail/, so none is reused.
+  const texts = [indexPath, doneFile(indexPath), ...outputFiles(indexPath, config).slice(1).map((f) => f.path)].filter(existsSync).map((f) => readFileSync(f, 'utf8'));
+  const kept = existsSync(join(dir, 'detail')) ? readdirSync(join(dir, 'detail')).map((f) => f.replace(/\.md$/, '')) : [];
+  const ids = [...loadItems(dir).map((i) => i.header?.id ?? ''), ...kept, ...texts.flatMap((t) => t.match(new RegExp(`\\b${prefix}\\d+\\b`, 'g')) ?? [])];
+  const nums = ids.map((id) => new RegExp(`^${prefix}(\\d+)$`).exec(id)).filter(Boolean).map((m) => Number(m[1]));
+  return nums.length ? Math.max(...nums) : 0;
+}
+
+function newUnlocked(indexPath, kind, prefix, title, today, body = '<the item>', group = undefined) {
   const dir = itemsDir(indexPath);
   const config = loadConfig(dir);
   if (!config.sections.some((sct) => sct.kind === kind)) throw new Error(`kind "${kind}" is not a section in _config.json`);
   if (!/^[A-Za-z][A-Za-z-]*$/.test(prefix)) throw new Error(`bad prefix: ${prefix}`);
   // split's <kind>-<n> ids may leave without done (build's guard lets them go), so new never makes one.
   if (config.sections.some((sct) => prefix === `${sct.kind}-`)) throw new Error(`prefix "${prefix}" gives split's <kind>-<n> ids, which build lets go when deleted: pick another`);
-  // Ids leave with their items: count those in the index (and its linked files), its done file and detail/, so none is reused.
-  const texts = [indexPath, doneFile(indexPath), ...outputFiles(indexPath, config).slice(1).map((f) => f.path)].filter(existsSync).map((f) => readFileSync(f, 'utf8'));
-  const kept = existsSync(join(dir, 'detail')) ? readdirSync(join(dir, 'detail')).map((f) => f.replace(/\.md$/, '')) : [];
-  const ids = [...loadItems(dir).map((i) => i.header?.id ?? ''), ...kept, ...texts.flatMap((t) => t.match(new RegExp(`\\b${prefix}\\d+\\b`, 'g')) ?? [])];
-  const nums = ids.map((id) => new RegExp(`^${prefix}(\\d+)$`).exec(id)).filter(Boolean).map((m) => Number(m[1]));
-  let n = nums.length ? Math.max(...nums) + 1 : 1;
+  let n = highestId(indexPath, prefix, config) + 1;
   for (;;) {
     const id = `${prefix}${n}`;
     try {
-      writeFileSync(join(dir, `${id}.md`), formatItem({ id, kind, title, date: today }, '<the item>'), { flag: 'wx' });
+      writeFileSync(join(dir, `${id}.md`), formatItem({ id, kind, title, date: today, group }, body), { flag: 'wx' });
       return join(dir, `${id}.md`);
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
@@ -1036,16 +1056,46 @@ function splitUnlocked(indexPath, text, today) {
   return { count: items.length, long, auto: items.filter((i) => i.auto).map((i) => `${i.header.id}.md`), unsure, made, noDone };
 }
 
-function main(argv) {
+// W135 2b: the VM filer, loaded only by build and ingest from the command line and only while the list's
+// _config.json holds "vmIngest": true, so check, new, done and split run without the file (a project copy
+// with only this script refreshed). Missing: one line, and the build goes on.
+async function loadIngest() {
+  try {
+    return await import('./actions-ingest.mjs');
+  } catch (err) {
+    if (err.code !== 'ERR_MODULE_NOT_FOUND' || !/actions-ingest\.mjs' imported from/.test(String(err.message))) throw err;
+    process.stdout.write('ingest: actions-ingest.mjs is not beside actions-index.mjs: VM entries not filed\n');
+    return null;
+  }
+}
+
+// build: the build, then the filer, then the build again when it filed; ingest: the filer, then the build when it
+// filed. All in one hold of the lock. The filer's own errors are its lines, never this run's exit status.
+async function buildAndIngest(path, cmd) {
+  const on = loadConfig(itemsDir(path)).vmIngest === true;
+  const mod = on ? await loadIngest() : null;
+  withLock(path, () => {
+    if (cmd === 'build') build(path);
+    if (!on) return process.stdout.write('ingest: off\n');
+    if (!mod) return undefined;
+    const got = mod.ingest(path);
+    for (const l of got.lines) process.stdout.write(`${l}\n`);
+    if (got.filed) build(path);
+    if (got.paths.length) process.stdout.write(`ingest: commit these now: ${got.paths.join(' ')}\n`);
+    return undefined;
+  });
+}
+
+async function main(argv) {
   const [cmd, path, ...rest] = argv;
-  if (!['build', 'check', 'split', 'new', 'done'].includes(cmd) || !path || rest.length < ({ new: 3, done: 2 }[cmd] ?? 0)) {
-    process.stderr.write('usage: actions-index.mjs build|check|split <actions.md>\n'
+  if (!['build', 'check', 'split', 'new', 'done', 'ingest'].includes(cmd) || !path || rest.length < ({ new: 3, done: 2 }[cmd] ?? 0)) {
+    process.stderr.write('usage: actions-index.mjs build|check|split|ingest <actions.md>\n'
       + '       actions-index.mjs new <actions.md> <kind> <id prefix> <title...>\n'
       + '       actions-index.mjs done <actions.md> <id> <entry text...>\n');
     return 2;
   }
   try {
-    if (cmd === 'build') build(path);
+    if (cmd === 'build' || cmd === 'ingest') await buildAndIngest(path, cmd);
     if (cmd === 'new') process.stdout.write(`${newItem(path, rest[0], rest[1], rest.slice(2).join(' '))}\n`);
     if (cmd === 'done') process.stdout.write(`${doneItem(path, rest[0], rest.slice(1).join(' '))}\n`);
     if (cmd === 'split') {
@@ -1060,7 +1110,8 @@ function main(argv) {
     if (cmd === 'check') {
       const problems = check(path);
       for (const p of problems) process.stdout.write(`${p}\n`);
-      for (const w of stepWarnings(loadItems(itemsDir(path)))) process.stdout.write(`warning: ${w}\n`);
+      const items = loadItems(itemsDir(path));
+      for (const w of [...stepWarnings(items), ...vmWarnings(items)]) process.stdout.write(`warning: ${w}\n`);
       return problems.length ? 1 : 0;
     }
     return 0;
@@ -1070,4 +1121,5 @@ function main(argv) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) process.exit(main(process.argv.slice(2)));
+// No top-level await: actions-ingest.mjs imports this module, which must finish loading before that import can.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) main(process.argv.slice(2)).then((code) => process.exit(code));
