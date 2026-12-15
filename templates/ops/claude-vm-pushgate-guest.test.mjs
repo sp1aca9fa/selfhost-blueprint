@@ -36,7 +36,9 @@ function commit(dir, msg) { git(dir, 'commit', '-q', '--allow-empty', '-m', msg)
 const refs = (repo, ...pats) => git(vmdir(repo), 'for-each-ref', '--format=%(refname)', ...pats).split('\n').filter(Boolean);
 
 // The session's helper and the box's ops, as the session and as sshd's forced command run them.
-const pr = (...args) => spawnSync('bash', [join(GUEST, 'push-request.sh'), ...args], { encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT } });
+// prIn <folder>: run there (status with no repo acts on that folder's repo); pr runs in T, in no repo.
+const prIn = (cwd, ...args) => spawnSync('bash', [join(GUEST, 'push-request.sh'), ...args], { cwd, encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT } });
+const pr = (...args) => prIn(T, ...args);
 const serve = (cmd, mode = ['pusher']) => spawnSync('bash', [join(GUEST, 'vm-git-serve.sh'), ...mode],
   { encoding: 'utf8', input: '0000', env: { PATH: process.env.PATH, TMPDIR: T, GUEST_ROOT: GROOT, SSH_ORIGINAL_COMMAND: cmd } });
 const requests = (repo = 'app') => { const p = serve(`requests ${repo}`); assert.equal(p.status, 0, p.stderr); return p.stdout.split('\n').filter(Boolean); };
@@ -51,7 +53,8 @@ beforeEach(() => {
   T = fs.mkdtempSync(join(tmpdir(), 'pushgate-guest-'));
   GROOT = join(T, 'groot');
   w(join(GROOT, '.guest-test-root'));
-  w(join(GROOT, 'etc/claude-vm/repos.conf'), 'acme/app public\nacme/tool public\nacme/inner private app sub/inner\n');
+  // root's copy (vm-git-serve) and the sessions' (push-request, W148), as guest-setup writes both
+  for (const d of ['claude-vm', 'claude-session']) w(join(GROOT, `etc/${d}/repos.conf`), 'acme/app public\nacme/tool public\nacme/inner private app sub/inner\n');
   fs.mkdirSync(RES(), { recursive: true });
   for (const [repo, dir] of [['app', vmdir('app')], ['tool', vmdir('tool')], ['inner', join(vmdir('app'), 'sub/inner')]]) {
     fs.mkdirSync(dir, { recursive: true });
@@ -294,6 +297,64 @@ test('push-request status: each result in words; none yet is waiting, then not p
   assert.equal(one.status, 0, one.stderr);
   assert.doesNotMatch(one.stdout, /^app:/m);
   assert.match(pr('status', 'a/b').stderr, /'a\/b' is not a repo name/);
+});
+
+test('push-request W148: reads /etc/claude-session/repos.conf; only the old path is a refusal, status too; a repo it cannot see is named on stderr when asked for, on stdout in the no-repo list', () => {
+  fs.rmSync(join(GROOT, 'etc/claude-session'), { recursive: true });
+  for (const args of [['app', 'vm/fix-1'], ['status'], ['status', 'app']]) {
+    const p = pr(...args);
+    assert.equal(p.status, 1, args.join(' '));
+    assert.equal(p.stderr, 'push-request: cannot read /etc/claude-session/repos.conf\n', args.join(' '));
+    assert.equal(p.stdout, '', args.join(' '));
+  }
+  assert.deepEqual(refs('app', 'refs/heads/box-push/', 'refs/box-push/'), []);
+  w(join(GROOT, 'etc/claude-session/repos.conf'), read(join(GROOT, 'etc/claude-vm/repos.conf')));
+  const f = pr('app', 'vm/fix-1');
+  assert.equal(f.status, 0, f.stderr);
+  // tool's clone gone (or hidden by the session's read block): in the no-repo list a stdout line without the
+  // push-request: prefix (sessions report those as errors), the others still listed, exit 0; asked for by name:
+  // an error on stderr
+  fs.rmSync(vmdir('tool'), { recursive: true });
+  const p = pr('status');
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stderr, '');
+  assert.match(p.stdout, /^tool: not visible from this session \(or not cloned\)$/m);
+  assert.match(p.stdout, /^app:$/m);
+  assert.doesNotMatch(p.stdout, /^tool:$/m);
+  assert.equal(pr('status', 'tool').stderr, 'push-request: tool: not visible from this session (or not cloned)\n');
+});
+
+// W148 fix round 1: a session sees only its own repo, so status with no repo acts on the current folder's (by git's
+// common dir: a worktree or a submodule's checkout too); a folder in no listed repo gets every repo.
+test('push-request W148: status with no repo: the current folder\'s repo (a worktree, a folder inside, a submodule), else every repo', () => {
+  for (const x of ['app', 'tool', 'inner']) assert.equal(pr(x, 'vm/fix-1').status, 0, x);
+  // inner as a submodule: its git folder in app's .git/modules, a .git file in its checkout
+  const inner = join(vmdir('app'), 'sub/inner'), mod = join(vmdir('app'), '.git/modules/inner');
+  fs.mkdirSync(dirname(mod), { recursive: true });
+  fs.renameSync(join(inner, '.git'), mod);
+  w(join(inner, '.git'), `gitdir: ${mod}\n`);
+  git(inner, 'config', 'core.worktree', inner);
+  git(vmdir('app'), 'worktree', 'add', '-q', join(T, 'wt'), 'vm/fix-1');
+  fs.rmSync(vmdir('tool'), { recursive: true }); // hidden from the session: never named when not asked for
+  w(join(vmdir('app'), 'src/x'), '');
+  const only = (cwd, repo) => {
+    const p = prIn(cwd, 'status');
+    assert.deepEqual([p.status, p.stderr], [0, ''], cwd);
+    assert.deepEqual(p.stdout.split('\n').filter((l) => /^\S/.test(l)), [`${repo}:`], cwd);
+  };
+  only(join(T, 'wt'), 'app');
+  only(join(vmdir('app'), 'src'), 'app');
+  only(vmdir('app'), 'app');
+  only(inner, 'inner');
+  // in no listed repo (no repo at all, or another one): every repo, the hidden one named
+  fs.mkdirSync(join(T, 'other')); git(join(T, 'other'), 'init', '-q');
+  for (const cwd of [T, join(T, 'other')]) {
+    const p = prIn(cwd, 'status');
+    assert.equal(p.status, 0, p.stderr);
+    assert.equal(p.stderr, '', cwd);
+    assert.deepEqual(p.stdout.split('\n').filter((l) => /^\S/.test(l)),
+      ['app:', 'tool: not visible from this session (or not cloned)', 'inner:'], cwd);
+  }
 });
 
 // --- guest-setup ---

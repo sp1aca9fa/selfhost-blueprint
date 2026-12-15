@@ -44,7 +44,9 @@ branch, and the branch sync (section 9) brings it to the PC as `box/vm/<task>` w
   reached over ssh).
 - `RC_REPOS`: the repos with a session server (`claude-rc@<repo>`, or tmux in token mode). The VM clones
   every repo of `/etc/claude-vm/repos.conf` (from `guest/repos.conf`: public, private, private
-  submodules), and the branch sync and the bundle cover all of them.
+  submodules), and the branch sync and the bundle cover all of them. Sessions' tools read their own copies in
+  `/etc/claude-session` (`repos.conf`, the same bytes, and `qrun.conf`): the managed Read deny of
+  `/etc/claude-vm` closes it to the sandbox too (W148).
 - The VM's size and caps (section 1). A changed `VM_IO_BYTES_SEC` or `VM_IO_IOPS` reaches the VM when
   the install runs again (set in place, no new VM).
 - `RC_CAPACITY` (sessions per Remote Control server) and `QRUN_SLOTS` (check runs at once): set by the
@@ -185,7 +187,8 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `logs/refs/heads` (main checkouts) and `logs/refs/remotes` are pinned the same way, so no link can stand there between the fetch's link check and its write. The pins keep the contents writable: a session
   still makes and moves its `vm/*` branches. `vm-verify` has its session try to move each pinned folder of the main checkout, its submodules' git folders included. A change to that list restarts the units that run (their sessions end).
   The repos' git folders have no `commondir`; root's git and `vm-git-serve` pin `GIT_COMMON_DIR`.
-- Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once.
+- Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once (its count is in
+  `/etc/claude-session/qrun.conf`).
 
 ### The owner's agents, commands, rules and hooks (vm-parity)
 
@@ -384,7 +387,8 @@ install):
   denied writes and reads (also through a link), the sign-in, token and deploy keys, refs moved, the
   network off the list; planted settings, a planted plugin and planted user settings in throwaway
   branches, each of which must run nothing; a new worktree starting at main; the git wrapper; the
-  work slices' caps; no snapd or fwupd;
+  work slices' caps; no snapd or fwupd; `qrun` and, with the push gate on, `push-request status` run in
+  the session's sandbox (status only; A120 step 13 proves filing);
 - the owner's agents, commands, rules and hooks (section 5): the copies at their pins, none STALE
   (status only reports a STALE pin; verify fails on it: run `sudo claude-vm base-advance`), root's, with
   no link inside; claude's three links; no repo agent or command shadowing a base one; the session
@@ -725,7 +729,9 @@ reasons for every choice: `.agent-runs/2026-12-14-w99-passkey-push/plan.md`.
    Deny closes the request. A request not approved within its time expires; "prepare again" makes a new one.
 4. Within about 20 seconds the pusher checks the passkey's signature, fetches the snapshot again, checks
    that neither it nor GitHub's branch moved, and pushes (fast-forward only, never force). The session sees
-   the result with `push-request status`.
+   the result with `push-request status`. A session may see only its own repo (the read block can hide the
+   other clones), so `push-request status` with no repo shows the current folder's repo; run elsewhere, it
+   lists every repo and names those it cannot see.
 
 **What is signed (plan 1.6).** The passkey signs the SHA-256 of ten fixed lines: `claude-push-v1`, then the
 request id, repo, GitHub slug, branch, target, tip commit, base commit (or `none`), expiry time and a random

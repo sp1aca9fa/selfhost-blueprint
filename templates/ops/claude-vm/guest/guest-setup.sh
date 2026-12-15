@@ -145,7 +145,16 @@ if [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] && [ "$(stat -c '%U %a' "$H/.ssh")" = 
   put "$t" "$c" 644
 fi
 rm -f "$t"
+# W148: the sessions' folder (guest-common's SCONF) and its copy of repos.conf, from the same source as root's.
+[ ! -L "$SCONF" ] || fail "${SCONF#"$R"} is a link"
+[ -d "$SCONF" ] || [ ! -e "$SCONF" ] || fail "${SCONF#"$R"} is not a folder"
+[ -d "$SCONF" ] || { CHANGED=1; mkdir -m 755 "$SCONF"; }
+fix root 755 "$SCONF"
+# Nothing else in it (spec criterion 2; vm-verify fails on any other entry): rm takes a link itself, never its target.
+while IFS= read -r -d '' x; do CHANGED=1; rm -rf -- "$x"; done < <(find "$SCONF" -mindepth 1 -maxdepth 1 ! -name qrun.conf ! -name repos.conf -print0)
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
+put "$GLIB/repos.conf" "$SCONF/repos.conf" 644
+fix root 644 "$SCONF/repos.conf"
 put "$GLIB/todo.conf" "$TODO_CONF" 644
 read_repos
 read_todo
@@ -274,7 +283,11 @@ CHANGED=$((c0 | CHANGED))
 # qrun (plan section 9): the slot count, and one lock file per slot, made now and at each boot (tmpfiles.d).
 t="$(mktemp)"
 printf 'QRUN_SLOTS=%s\n' "$QRUN_SLOTS" >"$t"
-put "$t" "$ETC/qrun.conf" 644
+put "$t" "$SCONF/qrun.conf" 644
+fix root 644 "$SCONF/qrun.conf"
+# W148: the old copy, which sessions cannot read; qrun was its only reader. The new one first, so a setup that
+# stops between the two leaves both.
+if [ -e "$ETC/qrun.conf" ] || [ -L "$ETC/qrun.conf" ]; then CHANGED=1; rm -f "$ETC/qrun.conf"; fi
 { echo "d /run/qrun 0755 root root -"; for ((i = 1; i <= QRUN_SLOTS; i++)); do echo "f /run/qrun/slot.$i 0644 root root -"; done; } >"$t"
 c0="$CHANGED"; CHANGED=0; put "$t" "$R/etc/tmpfiles.d/claude-qrun.conf" 644
 [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-qrun.conf

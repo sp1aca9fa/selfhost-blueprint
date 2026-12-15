@@ -11,8 +11,10 @@
 ## Another process's memory (ptrace_scope 3 refuses it; the try is logged).
 -a always,exit -F arch=b64 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
 -a always,exit -F arch=b32 -S ptrace,process_vm_readv,process_vm_writev -k g52-mem
-## The guards themselves: setup files, sandbox settings and hooks, audit, sysctl, the session and guard units.
+## The guards themselves: setup files (and the sessions' copy of setup values, W148), sandbox settings and
+## hooks, audit, sysctl, the session and guard units.
 -w /etc/claude-vm -p wa -k g52-guard
+-w /etc/claude-session -p wa -k g52-guard
 -w /etc/claude-code -p wa -k g52-guard
 -w /etc/audit -p wa -k g52-guard
 -w /etc/sysctl.d -p wa -k g52-guard

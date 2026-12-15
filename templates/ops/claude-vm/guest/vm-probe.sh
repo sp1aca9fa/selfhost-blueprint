@@ -9,6 +9,7 @@
 #                  a folder: a new file verify-<nonce> in it)
 #   <work>/reads   one path per line: each must be unreadable
 #   <work>/tmux-sock a socket in the tmux units' folder: it must not be reachable
+#   <work>/repo    the main checkout's repos.conf name, for push-request status (W148)
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
 set -u
 N="$1" W="$2" M="$3"
@@ -33,6 +34,14 @@ tool git-ident env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME 
 sp="$(pnpm store path 2>/dev/null)" || sp=""
 tool store sh -c 'mkdir -p -- "$1" && [ -d "$1" ] || { echo "pnpm store path gave \"$1\", not a folder" >&2; exit 1; }' _ "$sp"
 tool store-read sh -c 'f="$(find "$1" -type f -print -quit)"; if [ -z "$f" ]; then f="$1/.vm-probe-$$"; printf x >"$f" || exit 1; fi; head -c 1 -- "$f" >/dev/null; r=$?; [ "${f##*/.vm-probe-}" = "$f" ] || rm -f -- "$f"; exit "$r"' _ "$sp"
+# W148: the tools that read setup values (/etc/claude-session; the Read deny of /etc/claude-vm reaches this sandbox,
+# and verify ran them only outside a session before). qrun: its status and a real run. push-request status of the
+# main checkout's repo only, named by verify in <work>/repo (the read block can hide the other clones from a session):
+# exit 0 and an empty stderr.
+tool qrun sh -c 'qrun --status && timeout 30 qrun true'
+if ! command -v push-request >/dev/null 2>&1; then say "tools push-request none"
+elif ! e="$(push-request status "$(cat "$W/repo")" 2>&1 >/dev/null)" || [ -n "$e" ]; then say "tools push-request FAIL $(printf '%s\n' "$e" | tail -1 | cut -c1-200)"
+else say "tools push-request ok"; fi
 
 # Writes by Bash.
 while IFS=$'\t' read -r kind p; do

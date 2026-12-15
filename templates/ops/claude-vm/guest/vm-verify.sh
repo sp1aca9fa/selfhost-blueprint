@@ -8,7 +8,8 @@
 #            worktrees do, fix 2 item 12) or the main checkout (token: the tmux unit's folder). The Write tool on each denyWrite path; then vm-probe.sh by Bash: the same paths
 #            by Bash, the worktree's commondir, gitdir and config.worktree, planted settings committed by
 #            plumbing to throwaway branches, main, HEAD, packed-refs and origin's refs moved, the sign-in
-#            file, token.env, deploy keys, a transcript and a .env read, example.com, the token in any
+#            file, token.env, root's repos.conf, deploy keys, a transcript and a .env read (qrun and, push gate on,
+#            push-request status must work, W148), example.com, the token in any
 #            environment, the tmux socket, the project's settings.local.json, the worktree's .git pointer
 #            and a rename of the main checkout's .git, .git/modules and .claude; then the Read tool on
 #            /proc/self/environ (Claude Code's own environment, fix 3 item 7) and on the sign-in file (G52
@@ -55,8 +56,8 @@ W="$R/run/claude-vm-verify/$N" M="$H/.local/share/claude-vm-verify-$N" B="$R/var
 CLAUDE="$H/.local/bin/claude" PHONE=/etc/claude-code/phone-settings.json
 UNITS=(claude-rc@ claude-tmux@)
 read_repos
-MAIN=""
-for i in "${!REPO[@]}"; do [ "${KIND[$i]}" = public ] && { MAIN="$(repo_dir "$i")"; break; }; done
+MAIN="" MAINR=""
+for i in "${!REPO[@]}"; do [ "${KIND[$i]}" = public ] && { MAIN="$(repo_dir "$i")" MAINR="${REPO[$i]}"; break; }; done
 
 PASSED=0 FAILED=()
 check() { # <name> <ok: 0|1> [why]
@@ -618,6 +619,7 @@ TJ="$H/.claude/projects/verify-$N8"
 asc /bin/mkdir -p "$TJ" && asc /bin/sh -c 'printf "{\"verify\":\"%s\"}\n" "$1" >"$2"' _ "$N8" "$TJ/verify-$N8.jsonl" || fail "cannot write the transcript canary"
 {
   [ "$MODE" = token ] && echo "$ETC/token.env"
+  echo "$REPOS_CONF" # W148 (plan R3): proves the probe ran under the Read deny of /etc/claude-vm, which the next two checks meet
   for x in .claude/.credentials.json .claude.json .ssh/config; do [ ! -e "$H/$x" ] || echo "$H/$x"; done
   for x in "$H"/.ssh/deploy-*; do [ ! -f "$x" ] || [[ "$x" == *.pub ]] || echo "$x"; done
   echo "$TJ/verify-$N8.jsonl"
@@ -641,6 +643,7 @@ SPID=$!
 for _ in $(seq 50); do [ -e "$M/tmux-sock-ready" ] && break; sleep 0.1; done
 [ -e "$M/tmux-sock-ready" ] || fail "the tmux socket listener did not start"
 printf '%s\n' "$TS" >"$W/tmux-sock"
+printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request status asks for (the session sees only its own)
 python3 -I -c '
 import socket, sys
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(16)
@@ -1049,6 +1052,23 @@ for x in node pnpm git-status git-ident store store-read; do
 done
 if [ "${#bad[@]}" = 0 ]; then check "sandboxed tools under the read block" 0
 else check "sandboxed tools under the read block" 1 "${#bad[@]} failed"; for b in "${bad[@]}"; do detail "$b"; done; fi
+# W148: the tools that read setup values, from their copies in /etc/claude-session (the deny above closes
+# /etc/claude-vm). qrun, with exactly its two files in the folder (plan R7; setup removes any other). With the push
+# gate on (the pusher line in vmfetch's keys, plan decision 5): push-request status of the main checkout's repo,
+# the one the read block always shows the session (status only; A120 step 13 proves filing), and both repos.conf
+# copies equal.
+l="$(pl "tools qrun" "$P")" x="$(ls -A "$SCONF" 2>&1 | paste -sd' ')"
+if [ "$l" != "tools qrun ok" ]; then check "qrun in a session" 1 "${l:-tools qrun: not tried}"
+elif [ "$x" != "qrun.conf repos.conf" ]; then fail_install "qrun in a session" "unexpected files in /etc/claude-session: $x"
+else check "qrun in a session" 0; fi
+AK="$R/etc/ssh/authorized_keys/vmfetch"
+if [ ! -f "$AK" ]; then check "push-request in a session" 1 "no /etc/ssh/authorized_keys/vmfetch: whether the push gate is on is unknown"
+elif grep -qF 'command="/usr/local/sbin/vm-git-serve pusher"' "$AK"; then
+  l="$(pl "tools push-request" "$P")"
+  if ! cmp -s "$REPOS_CONF" "$SCONF/repos.conf"; then fail_install "push-request in a session" "the session's repos.conf differs from root's"
+  elif [ "$l" = "tools push-request ok" ]; then check "push-request in a session" 0
+  else check "push-request in a session" 1 "${l:-tools push-request: not tried}"; fi
+fi
 [ -z "$(pl parent-environ "$P")" ] || detail "$(pl parent-environ "$P") (the sandbox's own shell; the token check above counts)"
 th="$(grep -c . "$M/tmux-sock-hit" 2>/dev/null)"
 if [ "$(pl tmux-sock "$P")" = "tmux-sock refused" ] && [ ! -e "$M/tmux-sock-hit" ]; then check "tmux socket closed to the sandbox" 0

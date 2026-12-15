@@ -4,7 +4,9 @@
 #   push-request <repo> <branch> [<target>]   files a request: push <branch>'s current tip to <target> on
 #                                             GitHub (default: the same name; the box allows only its
 #                                             targets, vm/* by default, fast-forward)
-#   push-request status [<repo>]              the newest requests and what the box did with each
+#   push-request status [<repo>]              the newest requests and what the box did with each (no repo:
+#                                             the current folder's repo, else every repo; a session may see
+#                                             only its own repo, the read block can hide the other clones, W148)
 # A request is two git refs in the repo, nothing else (plan R6): a branch refs/heads/box-push/<vmkey> at the
 # branch's tip now (the snapshot: what gets pushed, even if the branch moves on) and a symbolic ref
 # refs/box-push/<vmkey>/<target> naming refs/heads/<branch>. <vmkey> is <unix time>-<16 hex>. The box reads
@@ -15,12 +17,13 @@
 # only complete pairs, so a half-made one is never read. Pairs older than 7 days (the box drops them, plan
 # silent failure 15) are deleted at each new request; younger ones stay, since an expired request can be
 # prepared again from the same snapshot.
+# W148: the repos come from guest-setup's copy in /etc/claude-session (a session cannot read /etc/claude-vm).
 set -euo pipefail
 R="${GUEST_ROOT:-}"
 die() { echo "push-request: $*" >&2; exit 1; }
 usage() { echo "usage: push-request <repo> <branch> [<target>] | push-request status [<repo>]" >&2; exit "$1"; }
 [ -z "$R" ] || [ -e "$R/.guest-test-root" ] || die "GUEST_ROOT is set but $R/.guest-test-root is missing"
-CONF="$R/etc/claude-vm/repos.conf" CODE="$R/home/claude/code" RES="$R/var/lib/claude-vm-push/results"
+CONF="$R/etc/claude-session/repos.conf" CODE="$R/home/claude/code" RES="$R/var/lib/claude-vm-push/results"
 # The names vm-git-serve accepts (its name and bname), and the result grammar its `result` op writes.
 name='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' bname='^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$' vkey='^[0-9]{10}-[0-9a-f]{16}$'
 code='[a-z][a-z0-9-]{0,39}'
@@ -30,15 +33,28 @@ WEEK=$((7 * 86400)) WAIT=300
 # repo_dir <repo>: its clone, from repos.conf (top level under ~/code, or <parent>/<path> for one inside another).
 repo_dir() {
   local slug kind parent sub extra
-  [ -r "$CONF" ] || die "cannot read /etc/claude-vm/repos.conf"
+  [ -r "$CONF" ] || die "cannot read /etc/claude-session/repos.conf"
   while read -r slug kind parent sub extra; do
     [ -n "$slug" ] && [ "${slug:0:1}" != "#" ] && [ "${slug#*/}" = "$1" ] || continue
     if [ -z "$parent" ]; then echo "$CODE/$1"; else echo "$CODE/$parent/$sub"; fi
     return 0
   done <"$CONF"
-  die "'$1' is not a repo in this VM (/etc/claude-vm/repos.conf)"
+  die "'$1' is not a repo in this VM (/etc/claude-session/repos.conf)"
 }
 repos() { local slug rest; while read -r slug rest; do [ -z "$slug" ] || [ "${slug:0:1}" = "#" ] || echo "${slug#*/}"; done <"$CONF"; }
+# here: the repo the current folder is in, by its git common dir (a worktree or a submodule's checkout gives the
+# same as the row's clone), or nothing. A ceiling at each clone's parent folder: a clone whose .git is broken
+# would else be found as the repo around it.
+here() {
+  local c r d x
+  c="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  for r in "$@"; do
+    d="$(repo_dir "$r")"
+    [ -e "$d/.git" ] || continue
+    x="$(GIT_CEILING_DIRECTORIES="${d%/*}" git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+    [ "$x" != "$c" ] || { echo "$r"; return 0; }
+  done
+}
 okname() { [[ "$1" =~ $bname ]] && [[ "$1" != box-push/* && "$1" != box-push ]] && git check-ref-format "refs/heads/$1"; }
 
 # say <repo> <vmkey> <age>: the request's state in words, from the box's result line.
@@ -61,12 +77,21 @@ say() {
   else echo "not picked up after 5 min: the box's push gate may be stopped; tell the owner"; fi
 }
 
+# status named|all <repo>...: named, the repo the caller asked for (or the current folder's); all, the no-repo list.
 status() {
-  local r d now k sym b t n
+  local how="$1" r d now k sym b t n
+  shift
   now="$(date +%s)"
   for r in "$@"; do
     d="$(repo_dir "$r")"
-    [ -e "$d/.git" ] || continue
+    # W148 (plan R5): a repo it cannot see is named, never skipped silently. Asked for by name: an error on stderr
+    # (verify's probe names MAIN and demands an empty stderr). In the no-repo list: a stdout line without the
+    # push-request: prefix, since managed-CLAUDE.md has sessions report push-request: lines as errors.
+    if [ ! -e "$d/.git" ]; then
+      if [ "$how" = named ]; then echo "push-request: $r: not visible from this session (or not cloned)" >&2
+      else echo "$r: not visible from this session (or not cloned)"; fi
+      continue
+    fi
     n=0
     while read -r k; do
       [[ "$k" =~ $vkey ]] || continue
@@ -86,8 +111,14 @@ case "${1:-}" in
   status)
     [ $# -le 2 ] || usage 2
     [ -d "$RES" ] || die "the push gate is off in this VM (no /var/lib/claude-vm-push/results)"
-    if [ $# = 2 ]; then [[ "$2" =~ $name ]] || die "'$2' is not a repo name"; status "$2"
-    else mapfile -t all < <(repos); status "${all[@]}"; fi
+    # W148: repos() reads it in a process substitution, whose failure would be lost (exit 0, nothing listed)
+    [ -r "$CONF" ] || die "cannot read /etc/claude-session/repos.conf"
+    if [ $# = 2 ]; then [[ "$2" =~ $name ]] || die "'$2' is not a repo name"; status named "$2"
+    else
+      mapfile -t all < <(repos)
+      h="$(here "${all[@]}")"
+      if [ -n "$h" ]; then status named "$h"; else status all "${all[@]}"; fi
+    fi
     exit 0 ;;
   -*) usage 2 ;;
 esac

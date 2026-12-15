@@ -11,6 +11,9 @@ CH=/home/claude H="$R/home/claude"
 CODE="$H/code" ETC="$R/etc/claude-vm" CC="$R/etc/claude-code" OPT="$R/opt/claude-vm" STAMP="$R/var/lib/claude-vm/setup.sha"
 GITDIRS="$R/var/lib/claude-vm/gitdirs" FRESH=()
 REPOS_CONF="$ETC/repos.conf" TODO_CONF="$ETC/todo.conf"
+# W148: what a session's tools read (push-request's copy of repos.conf, qrun.conf), root 755 with root 644 files.
+# Not in $ETC: the managed Read deny of /etc/claude-vm (G52 fix 2 item 8) reaches the sandbox's reads too.
+SCONF="$R/etc/claude-session"
 # The repos' .nvmrc and packageManager (tora-v2 and saku at GitHub main, 2026-12-03).
 NODE_VERSION=24.22.1 PNPM_VERSION=12.10.1
 NODEDIR="$CH/.nvm/versions/node/v$NODE_VERSION"

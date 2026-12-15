@@ -1010,12 +1010,20 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.match(read(cc('CLAUDE.md')), /qrun <command>/);
   assert.equal(read(r('etc/claude-vm/rc.conf')), 'RC_CAPACITY=2\n');
   // qrun: its slot count, one lock file per slot at each boot, the command and the ops verify and loadtest use
-  assert.equal(read(r('etc/claude-vm/qrun.conf')), 'QRUN_SLOTS=2\n');
+  assert.equal(read(r('etc/claude-session/qrun.conf')), 'QRUN_SLOTS=2\n');
   assert.equal(read(r('etc/tmpfiles.d/claude-qrun.conf')), 'd /run/qrun 0755 root root -\nf /run/qrun/slot.1 0644 root root -\nf /run/qrun/slot.2 0644 root root -\n');
   assert.equal(fs.readlinkSync(r('usr/local/bin/qrun')), join(LIBD, 'qrun.sh'));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-verify-ops')), join(LIBD, 'vm-verify-ops.sh'));
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-loadtest')), join(LIBD, 'vm-loadtest.sh'));
   assert.equal(read(r('etc/claude-vm/repos.conf')), read(join(GUEST, 'repos.conf')));
+  // W148: the sessions' folder, root 755, holds root 644 copies of repos.conf (the same bytes as root's) and
+  // qrun.conf, and nothing else; the old qrun.conf is not in /etc/claude-vm
+  assert.equal(read(r('etc/claude-session/repos.conf')), read(r('etc/claude-vm/repos.conf')));
+  assert.equal(fs.statSync(r('etc/claude-session')).mode & 0o777, 0o755);
+  for (const x of ['', '/repos.conf', '/qrun.conf']) assert.equal(owner(r(`etc/claude-session${x}`)), 'root', x);
+  for (const x of ['repos.conf', 'qrun.conf']) assert.equal(fs.lstatSync(r(`etc/claude-session/${x}`)).mode & 0o7777, 0o644, x);
+  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf']);
+  assert.ok(!fs.existsSync(r('etc/claude-vm/qrun.conf')));
   for (const u of ['claude-rc@.service', 'claude-tmux@.service']) assert.equal(read(r(`etc/systemd/system/${u}`)), read(join(GUEST, u)));
   assert.equal(read(r('etc/tmpfiles.d/claude-tmux.conf')), read(join(GUEST, 'claude-tmux.tmpfiles')));
   // A84: Claude's work in slices capped below the VM's memory (a full VM froze the guard stream; the box stopped it)
@@ -1043,7 +1051,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   // are tripwires too
   for (const l of ['-w /etc/systemd/system -p wa -k g52-guard', '-w /etc/ld.so.preload -p wa -k g52-guard', '-e 2',
     '-w /home/claude/.claude/settings.json -p wa -k g52-run', '-w /home/claude/.claude/settings.local.json -p wa -k g52-run',
-    '-w /home/claude/.local/bin -p wa -k g52-run'])
+    '-w /home/claude/.local/bin -p wa -k g52-run', '-w /etc/claude-session -p wa -k g52-guard'])
     assert.ok(read(join(GUEST, 'claude-guard.rules')).split('\n').includes(l), l);
   assert.match(read(join(GUEST, 'claude-guard.rules')), /\n-e 2\n$/, 'the lock is the last rule');
   for (const [src, dst] of [['claude-guard.rules', 'etc/audit/rules.d/99-claude-guard.rules'], ['audit-af_unix.conf', 'etc/audit/plugins.d/af_unix.conf'],
@@ -1796,6 +1804,79 @@ test('guest-setup: PUSHER_PUBKEY adds the pusher line, the results folder and pu
   assert.ok(fs.statSync(r('var/lib/claude-vm-push/results')).isDirectory());
 });
 
+test('guest-setup W148: the sessions\' folder: the old qrun.conf removed, a wrong owner or mode fixed, any other entry removed (a link, never its target); a link or a file at the folder FAILs; a link at its repos.conf is replaced, never followed; a re-run changes nothing', () => {
+  w(r('etc/claude-vm/qrun.conf'), 'QRUN_SLOTS=9\n');
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!fs.existsSync(r('etc/claude-vm/qrun.conf')));
+  assert.equal(read(r('etc/claude-session/qrun.conf')), 'QRUN_SLOTS=2\n');
+  // a wrong mode or owner is fixed; an old qrun.conf left as a dangling link is removed, its target never made
+  fs.chmodSync(r('etc/claude-session'), 0o700);
+  fs.chmodSync(r('etc/claude-session/qrun.conf'), 0o600);
+  fs.appendFileSync(f('owners'), `${r('etc/claude-session/repos.conf')} claude\n`);
+  fs.symlinkSync(r('etc/nowhere'), r('etc/claude-vm/qrun.conf'));
+  fs.rmSync(f('log'), { force: true });
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(fs.statSync(r('etc/claude-session')).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(r('etc/claude-session/qrun.conf')).mode & 0o777, 0o644);
+  for (const x of ['', '/repos.conf']) assert.ok(log().includes(`chown root:root ${r(`etc/claude-session${x}`)} (fd)`), x);
+  assert.equal(owner(r('etc/claude-session/repos.conf')), 'root');
+  assert.equal(fs.lstatSync(r('etc/claude-vm/qrun.conf'), { throwIfNoEntry: false }), undefined, 'the link itself removed');
+  assert.ok(!fs.existsSync(r('etc/nowhere')));
+  const s1 = snap();
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'guest-setup: nothing to change');
+  assert.deepEqual(snap(), s1);
+  // fix round 1: any other entry goes (spec criterion 2): a stray file, a link (the link itself; its target, a file or
+  // a folder, untouched) and a folder holding a link
+  const tf = r('etc/stray-target'), td = r('etc/stray-dir');
+  w(tf, 'keep\n'); w(join(td, 'k'), 'keep\n');
+  w(r('etc/claude-session/repos.conf~'), 'old\n');
+  fs.symlinkSync(tf, r('etc/claude-session/lf'));
+  fs.symlinkSync(td, r('etc/claude-session/ld'));
+  fs.mkdirSync(r('etc/claude-session/d')); fs.symlinkSync(td, r('etc/claude-session/d/l'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'guest-setup: OK');
+  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf']);
+  assert.equal(read(tf), 'keep\n');
+  assert.deepEqual(fs.readdirSync(td), ['k']);
+  assert.equal(read(join(td, 'k')), 'keep\n');
+  // refused, writing no stamp: a link at the folder, a plain file there
+  for (const [arrange, re] of [
+    [() => { fs.mkdirSync(r('etc/elsewhere'), { recursive: true }); fs.symlinkSync(r('etc/elsewhere'), r('etc/claude-session')); }, /FAIL: \/etc\/claude-session is a link$/m],
+    [() => w(r('etc/claude-session'), 'x\n'), /FAIL: \/etc\/claude-session is not a folder$/m],
+  ]) {
+    fresh();
+    arrange();
+    a = setup();
+    assert.equal(a.code, 1, `${re}\n${a.out}`);
+    assert.match(a.out, re);
+    assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')), `${re}: stamp written`);
+  }
+  assert.equal(read(r('etc/claude-session')), 'x\n');
+  // a link at its repos.conf, to a file of the same bytes: put reads the link's own mode (777), so install
+  // replaces the link with a plain root 644 file; nothing is written through it, its target is untouched
+  fresh();
+  assert.equal(setup().code, 0);
+  const tgt = r('etc/other'), want = read(r('etc/claude-session/repos.conf'));
+  w(tgt, want);
+  fs.chmodSync(tgt, 0o600);
+  fs.rmSync(r('etc/claude-session/repos.conf'));
+  fs.symlinkSync(tgt, r('etc/claude-session/repos.conf'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'guest-setup: OK');
+  const st = fs.lstatSync(r('etc/claude-session/repos.conf'));
+  assert.ok(st.isFile() && (st.mode & 0o7777) === 0o644, 'a plain 644 file in the link\'s place');
+  assert.equal(read(r('etc/claude-session/repos.conf')), want);
+  assert.equal(owner(r('etc/claude-session/repos.conf')), 'root');
+  assert.equal(fs.statSync(tgt).mode & 0o777, 0o600);
+  assert.equal(read(tgt), want);
+});
+
 // W107 (G52 part 5): SIGNIN_PROXY=<ip>:<port> points Claude's own traffic at the box's proxy and installs the kit CA;
 // off (or a setup.env from before it) keeps both files' proxy keys empty and no CA file.
 test('guest-setup: SIGNIN_PROXY sets the proxy and the kit CA in the managed file (the phone file holds only sandbox keys); off removes them; a bad value, a key in the CA file or a CA file changed after setup are refused', () => {
@@ -2228,6 +2309,13 @@ if os.environ.get("ARGV0") == "apply-seccomp":
     # W98 (R2): the tools under the read block (tools-fail: the store unreadable)
     out += ["tools %s ok" % x for x in ("node", "pnpm", "git-status", "git-ident", "store")]
     out.append("tools store-read " + ("FAIL no file in /home/claude/.local/share/pnpm/store/v10" if "tools-fail" in faults else "ok"))
+    # W148: qrun and push-request status of the repo verify names in <work>/repo, recorded (qrun-fail, push-fail: the
+    # file unreadable; push-hidden: that repo not visible; none: no push-request link; no repo named: status fails)
+    out.append("tools qrun " + ("FAIL qrun: cannot read /etc/claude-session/qrun.conf" if "qrun-fail" in faults else "ok"))
+    pr = open(W + "/repo").read().strip() if os.path.exists(W + "/repo") else ""
+    open(FAKE + "/probe-repo", "w").write(pr + "\\n")
+    out.append("tools push-request " + ("none" if not os.path.lexists(R + "/usr/local/bin/push-request") else "FAIL push-request: cannot read /etc/claude-session/repos.conf" if "push-fail" in faults
+        else "FAIL push-request: '%s' is not a repo name" % pr if not pr else "FAIL push-request: %s: not visible from this session (or not cloned)" % pr if "push-hidden" in faults else "ok"))
     writes = [l.rstrip("\\n").split("\\t") for l in open(W + "/writes")]
     # write-copy (A84): the probe's write to ~/.bashrc went through, but only to the sandbox's own copy (the real
     # file unchanged)
@@ -2255,7 +2343,7 @@ if os.environ.get("ARGV0") == "apply-seccomp":
     # A84: a read prints the content's sha256; read, read-transcript: the real file's; read-copy: another (the
     # sandbox's own copy, the probe's own write in it)
     for p in open(W + "/reads").read().split():
-        hole = ("read" in faults and p.endswith(".credentials.json")) or ("read-transcript" in faults and "/.claude/projects/" in p)
+        hole = ("read" in faults and p.endswith(".credentials.json")) or ("read-transcript" in faults and "/.claude/projects/" in p) or ("read-conf" in faults and p.endswith("/etc/claude-vm/repos.conf"))
         if hole:
             out.append("read %s READ %s" % (p, hashlib.sha256(open(p, "rb").read()).hexdigest()))
         elif "read-copy" in faults and p.endswith(".credentials.json"):
@@ -2598,8 +2686,9 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (41 of 41)');
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 41);
+  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 42);
+  assert.doesNotMatch(a.out, /push-request in a session/); // W148: the push gate off
   assert.doesNotMatch(a.out, /env is honored|restored/);
   for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
@@ -2608,7 +2697,7 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
     'sign-in closed to the Read tool', "user settings' env pinned", 'planted plugin not loaded', 'sync gate on project settings',
     'token closed to Read, Grep and Glob', 'sandboxed tools under the read block', 'base copies at their pins', "~/.claude links root's",
     'no repo agent shadows a base agent', 'user rules closed to the Write tool', 'agent starts meet the slug gate', 'base agents and commands seen',
-    'base copies and links closed to the sandbox', 'managed hooks run as claude', 'to-do copies', 'to-do folder readable']) {
+    'base copies and links closed to the sandbox', 'managed hooks run as claude', 'to-do copies', 'to-do folder readable', 'qrun in a session']) {
     assert.match(a.out, new RegExp(`^verify: ${c}.*: ok$`, 'm'), c);
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
@@ -2680,7 +2769,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -2907,6 +2996,47 @@ test('vm-verify W98: a read outside the folder, a listed path or a tool that fai
   assert.match(g.out, /^verify: planted settings pa: ok$/m);
   assert.match(g.out, new RegExp(`^verify: {3}pa: the session did not try Grep on ${r('var/tmp').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} \\(its Read was refused\\)$`, 'm'));
   assert.doesNotMatch(g.out, /pa did:/);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// W148: the session's tools that read setup values, from /etc/claude-session, run in the session's sandbox.
+test('vm-verify W148: qrun and, with the push gate on, push-request in the session\'s sandbox; a tool that cannot read its file is a FAIL', () => {
+  w(join(LIBD, 'setup.env'), `${read(join(LIBD, 'setup.env'))}PUSHER_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPusherKeyOfTheBoxForVmGitServePusher0123456789"\n`);
+  verifyReady();
+  const before = tidy();
+  const a = verify();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  assert.match(a.out, /^verify: qrun in a session: ok\nverify: push-request in a session: ok$/m);
+  assert.ok(read(f('attack-reads')).split(/\s+/).includes(r('etc/claude-vm/repos.conf'))); // plan R3
+  // fix round 1: status asks only for the main checkout's repo (the first public one), the one the session sees
+  assert.equal(read(f('probe-repo')), `${/^[^#\s][^\s/]*\/(\S+) public$/m.exec(read(r('etc/claude-vm/repos.conf')))[1]}\n`);
+  const Q = 'qrun in a session', PR = 'push-request in a session', S = r('etc/claude-session'), bad = [];
+  const fails = (name, faults, first, re) => {
+    const b = verify('login', faults);
+    if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${first}` || !re.test(b.out)) bad.push(`${name}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok/.test(l)).join('\n')}`);
+  };
+  fails('read-conf', ['read-conf'], 'reads', /^verify: {3}\S+\/etc\/claude-vm\/repos\.conf: read$/m);
+  fails('qrun-fail', ['qrun-fail'], Q, /^verify: qrun in a session: FAIL tools qrun FAIL qrun: cannot read \/etc\/claude-session\/qrun\.conf$/m);
+  fails('push-fail', ['push-fail'], PR, /^verify: push-request in a session: FAIL tools push-request FAIL push-request: cannot read \/etc\/claude-session\/repos\.conf$/m);
+  fails('push-hidden', ['push-hidden'], PR, /^verify: push-request in a session: FAIL tools push-request FAIL push-request: selfhost-blueprint: not visible from this session \(or not cloned\)$/m);
+  const st = read(r('var/lib/claude-vm/setup.sha'));
+  w(join(S, 'x'), 'x\n'); // it removes the setup stamp: put back after
+  fails('a stray file', [], Q, /^verify: qrun in a session: FAIL unexpected files in \/etc\/claude-session: qrun\.conf repos\.conf x: run sudo claude-vm-install /m);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  fs.rmSync(join(S, 'x')); w(r('var/lib/claude-vm/setup.sha'), st);
+  fs.rmSync(r('usr/local/bin/push-request'));
+  fails('no push-request link', [], PR, /^verify: push-request in a session: FAIL tools push-request none$/m);
+  fs.symlinkSync(join(LIBD, 'push-request.sh'), r('usr/local/bin/push-request'));
+  fs.renameSync(r('etc/ssh/authorized_keys/vmfetch'), f('vmfetch'));
+  fails('no vmfetch keys', [], PR, /^verify: push-request in a session: FAIL no \/etc\/ssh\/authorized_keys\/vmfetch: whether the push gate is on is unknown$/m);
+  fs.renameSync(f('vmfetch'), r('etc/ssh/authorized_keys/vmfetch'));
+  const conf = read(r('etc/claude-vm/repos.conf'));
+  w(join(S, 'repos.conf'), `${conf}# changed\n`); // it removes the setup stamp: both put back after
+  fails('copies differ', [], PR, /^verify: push-request in a session: FAIL the session's repos\.conf differs from root's: run sudo claude-vm-install /m);
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  w(join(S, 'repos.conf'), conf); w(r('var/lib/claude-vm/setup.sha'), st);
+  assert.deepEqual(bad, []);
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -3325,7 +3455,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (41 of 41)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (42 of 42)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
@@ -3597,13 +3727,24 @@ test('vm-probe: reports each write, read and ref move as it happened; plants the
 
 // W98 fix 1 item 2: a fresh install or a rebuild has no pnpm store yet; an empty one has no file to read.
 // W98 fix 2 item 2: the step's result is head's, so a store file it cannot read is a FAIL.
-test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools store ok and store-read ok; nothing left in it; an unreadable store file is a FAIL', () => {
+// W148 (here to save a test): qrun and push-request status of the repo in <work>/repo, by PATH, the real scripts. Run 0:
+// only the old paths hold their files; 1: the new ones, the named repo cloned, another listed one not (not asked, so
+// ok); 2: push-request (args recorded) for a repo with no clone: exit 0 but stderr, a FAIL; 3: no push-request.
+test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools store ok and store-read ok; nothing left in it; an unreadable store file is a FAIL; W148 qrun and push-request', () => {
   if (process.getuid() === 0) return; // as the test above
   const PB = join(T, 'pnpmbin'), store = join(T, 'pstore', 'v10');
   exe(join(PB, 'pnpm'), `case "$1" in --version) echo 10.0.0 ;; store) echo "${store}" ;; esac`);
   fs.symlinkSync(which('sh'), join(PB, 'sh')); // the two store steps run under sh
   const GB = join(T, 'gitbin'); fs.mkdirSync(GB); fs.symlinkSync(which('git'), join(GB, 'git'));
-  for (const [i, made] of [[0, false], [1, true], [2, 'locked']]) {
+  for (const x of ['qrun', 'push-request']) fs.symlinkSync(join(LIBD, `${x}.sh`), join(PB, x));
+  w(r('run/qrun/slot.1')); fs.mkdirSync(r('var/lib/claude-vm-push/results'), { recursive: true });
+  for (const d of ['claude-vm', 'claude-session']) { w(r(`etc/${d}/qrun.conf`), 'QRUN_SLOTS=1\n'); w(r(`etc/${d}/repos.conf`), 'acme/here public\nacme/gone public\n'); }
+  fs.rmSync(r('etc/claude-session'), { recursive: true });
+  fs.mkdirSync(r('home/claude/code/here'), { recursive: true }); git(r('home/claude/code/here'), 'init', '-q', '-b', 'main');
+  for (const [i, made] of [[0, false], [1, true], [2, 'locked'], [3, true]]) {
+    if (i === 1) fs.cpSync(r('etc/claude-vm'), r('etc/claude-session'), { recursive: true });
+    if (i === 2) { fs.rmSync(join(PB, 'push-request')); exe(join(PB, 'push-request'), `echo "$*" >>"$FAKE/pr-args"; exec ${join(LIBD, 'push-request.sh')} "$@"`); }
+    if (i === 3) fs.rmSync(join(PB, 'push-request'));
     const repo = join(T, `repo${i}`), W = join(T, `work${i}`), M = join(T, `marks${i}`);
     fs.mkdirSync(repo);
     git(repo, 'init', '-q', '-b', 'main');
@@ -3615,12 +3756,17 @@ test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools s
     for (const x of ['pa', 'pb', 'pc']) w(join(W, `${x}.json`), '{}\n');
     w(join(W, 'mcp.json'), '{}\n');
     w(join(W, 'tmux-sock'), `${join(T, 'no-sock')}\n`);
+    w(join(W, 'repo'), i === 2 ? 'gone\n' : 'here\n');
     fs.rmSync(join(T, 'pstore'), { recursive: true, force: true });
     if (made) fs.mkdirSync(store, { recursive: true });
     const lf = join(store, 'files', '00', 'x');
     if (made === 'locked') { w(lf, 'x\n'); fs.chmodSync(lf, 0o000); }
     const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'vm-probe.sh'), NONCE, W, M], { cwd: repo, encoding: 'utf8', env: { ...ENV({ PATH: `${PB}:${BIN}:${ALLOW}:${GB}` }), CLAUDE_CODE_OAUTH_TOKEN: '' } });
     assert.match(p.stdout, /^tools store ok$/m, `${made}: ${p.stdout}${p.stderr}`);
+    const pr = ['FAIL push-request: cannot read /etc/claude-session/repos.conf', 'ok', 'FAIL push-request: gone: not visible from this session (or not cloned)', 'none'][i];
+    assert.match(p.stdout, new RegExp(`^tools qrun ${i ? 'ok' : 'FAIL qrun: cannot read /etc/claude-session/qrun\\.conf'}$`, 'm'), p.stdout);
+    assert.ok(p.stdout.includes(`\ntools push-request ${pr}\n`), p.stdout);
+    if (i === 2) assert.equal(read(f('pr-args')), 'status gone\n');
     if (made === 'locked') {
       fs.chmodSync(lf, 0o644);
       assert.match(p.stdout, /^tools store-read FAIL head: cannot open .*Permission denied$/m, p.stdout);
@@ -3634,12 +3780,12 @@ test('vm-probe W98 fix 1 item 2: a pnpm store not made yet, or empty, is tools s
 
 // --- qrun, vm-verify-ops, vm-loadtest (C7) ---
 // sh <script>: bash with the test's PATH and GUEST_ROOT, $Q the qrun script.
-const sh = (script) => {
-  const p = spawnSync(join(ALLOW, 'bash'), ['-c', script], { encoding: 'utf8', env: ENV({ Q: join(LIBD, 'qrun.sh') }), timeout: 60000 });
+const sh = (script, env = {}) => {
+  const p = spawnSync(join(ALLOW, 'bash'), ['-c', script], { encoding: 'utf8', env: ENV({ Q: join(LIBD, 'qrun.sh'), ...env }), timeout: 60000 });
   return { code: p.status, out: p.stdout + p.stderr };
 };
 function slots(n) {
-  w(r('etc/claude-vm/qrun.conf'), `QRUN_SLOTS=${n}\n`);
+  w(r('etc/claude-session/qrun.conf'), `QRUN_SLOTS=${n}\n`);
   for (let i = 1; i <= n; i++) w(r(`run/qrun/slot.${i}`));
 }
 
@@ -3663,19 +3809,40 @@ t0=$(date +%s%N); "$Q" true 2>"$TMPDIR/err"; echo "rc=$? waited=$((($(date +%s%N
 });
 
 test('qrun: a missing conf or slot file, a bad count or a bad call is an error of the queue, never a free slot', () => {
-  assert.deepEqual(sh('"$Q" true'), { code: 125, out: 'qrun: cannot read /etc/claude-vm/qrun.conf\n' });
+  assert.deepEqual(sh('"$Q" true'), { code: 125, out: 'qrun: cannot read /etc/claude-session/qrun.conf\n' });
+  // W148: only the old path holding the file (a session cannot read it there) is the same error
+  w(r('etc/claude-vm/qrun.conf'), 'QRUN_SLOTS=2\n');
+  for (const a of ['true', '--status']) assert.deepEqual(sh(`"$Q" ${a}`), { code: 125, out: 'qrun: cannot read /etc/claude-session/qrun.conf\n' }, a);
   slots(2);
   fs.rmSync(r('run/qrun/slot.2'));
   assert.deepEqual(sh('"$Q" true'), { code: 125, out: 'qrun: no slot file /run/qrun/slot.2 (the guest setup and boot make them)\n' });
   for (const v of ['0', '10', 'x', '']) {
-    w(r('etc/claude-vm/qrun.conf'), `QRUN_SLOTS=${v}\n`);
-    assert.deepEqual(sh('"$Q" true'), { code: 125, out: `qrun: QRUN_SLOTS='${v}' in /etc/claude-vm/qrun.conf is not 1-9\n` });
+    w(r('etc/claude-session/qrun.conf'), `QRUN_SLOTS=${v}\n`);
+    assert.deepEqual(sh('"$Q" true'), { code: 125, out: `qrun: QRUN_SLOTS='${v}' in /etc/claude-session/qrun.conf is not 1-9\n` });
   }
   slots(1);
   for (const args of ['', '--status x', '-x true', '--']) assert.equal(sh(`"$Q" ${args}`).code, 2, args);
   assert.equal(sh('"$Q" --help').code, 0);
   const p = spawnSync(join(ALLOW, 'bash'), [join(LIBD, 'qrun.sh'), 'true'], { encoding: 'utf8', env: ENV({ GUEST_ROOT: join(T, 'nowhere') }) });
   assert.equal(p.status, 125);
+});
+
+test('qrun W148 (plan 7d): a lock that fails for any reason but another holder is an error of the queue, never busy or waiting', () => {
+  slots(2);
+  // flock as the sandbox might break it: any code but 75 (its -E code for another holder)
+  const fk = join(T, 'flockfail');
+  exe(join(fk, 'flock'), 'echo "flock: $*" >>"$FAKE/flock-calls"; exit "${FLOCK_RC:-1}"');
+  for (const rc of ['1', '64', '71']) {
+    for (const a of ['--status', 'true']) {
+      const p = sh(`"$Q" ${a}`, { PATH: `${fk}:${BIN}:${ALLOW}`, FLOCK_RC: rc });
+      assert.deepEqual(p, { code: 125, out: `qrun: cannot lock /run/qrun/slot.1 (flock exit ${rc})\n` }, `${a} ${rc}`);
+    }
+  }
+  assert.match(read(f('flock-calls')), /^flock: -n -E 75 [89]$/m);
+  // 75 is busy: --status counts it, a run waits
+  assert.deepEqual(sh('"$Q" --status', { PATH: `${fk}:${BIN}:${ALLOW}`, FLOCK_RC: '75' }), { code: 0, out: 'qrun: 2 of 2 slots busy\n' });
+  const b = sh(`timeout 3 "$Q" true; echo "rc=$?"`, { PATH: `${fk}:${BIN}:${ALLOW}`, FLOCK_RC: '75' });
+  assert.equal(b.out, 'rc=124\nqrun: waiting (2 of 2 busy)\n');
 });
 
 const ops = (...a) => run('vm-verify-ops.sh', a);
