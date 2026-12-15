@@ -1,0 +1,329 @@
+#!/usr/bin/python3 -I
+"""todo-file: files an owner to-do item, or a note on one, from a session in Claude's VM into the private repo that
+holds its project's list (W135 part 2b, plan section 1 C2; docs/claude-vm.md section 5). Installed as
+/usr/local/bin/todo-file when the push gate is on.
+
+  todo-file new <kind> <prefix> <title>   a new item; its body on stdin (may be empty: </dev/null)
+  todo-file note <id>                     a note on the item <id>; its text on stdin
+  todo-file list                          this VM's entries in the session's list, the last 30 days
+
+An entry is one commit on top of the private repo's origin/main that adds vm-todo/<key>.md, on a new branch
+vm/todo-<key>, made by plumbing only (no checkout, no index, no work tree, no ref but that branch), then
+push-request for that branch: the owner's approval on the phone pushes it to GitHub, and the PC files it with an id
+of its own (spec criterion 2: the VM never takes an id, never runs actions-index.mjs, never edits a list).
+
+The list: the session's repo (push-request where) maps to the todo.conf repo whose repos.conf parent it is, or to
+itself when private. Its git folder is reached as push-request reaches it (git_dir, plan C1): GIT_DIR=<git folder>
+with GIT_WORK_TREE=<the session's own top>; every GIT_* variable of the caller goes first (plan F2). A linked
+worktree whose list is a nested clone (the blueprint's private/) gets "no list reachable from here": that folder is
+outside its shared git folder (spec criterion 3; no session gains a read or write).
+
+Checks before anything is written, in this order (plan C2): the push gate on; the list reachable; kind and prefix
+in the list's read-only copy (/opt/claude-vm/todo/<repo>/current/<actions dir>); the grammar; the owner-line
+refusal; the cap. The PC checks all of it again (plan C4): these walls only spare the owner a tap on a bad entry.
+
+--verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
+never carries it; no push gate check, no push-request.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+
+for _k in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_k]
+
+R = os.environ.get("GUEST_ROOT", "")
+CONF, TODO_CONF = R + "/etc/claude-session/repos.conf", R + "/etc/claude-session/todo.conf"
+CODE, RES, COPY = R + "/home/claude/code", R + "/var/lib/claude-vm-push/results", R + "/opt/claude-vm/todo"
+PUSH_REQUEST = os.path.join(os.path.dirname(os.path.realpath(__file__)), "push-request.sh")
+GITC = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=false"]
+NOLIST = "no list reachable from here: put it in your reply"
+# The grammar (plan C2 check 4; the PC's filer holds the same, plan C4). TITLE_MAX is under actions-index.mjs's
+# TITLE_MAX (160); PREFIX and the <kind>- refusal are newUnlocked's.
+TITLE_MAX, BODY_LINES, LINE_MAX, BODY_BYTES, CAP, LIST_DAYS = 150, 28, 300, 4096, 20, 30
+TITLE_BAD = set("[]*<>|\\`")
+PREFIX = re.compile(r"^[A-Za-z][A-Za-z-]*$")
+ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
+KEY = re.compile(r"^\d{10}-[0-9a-f]{16}$")
+# Body lines actions-index.mjs could read as the owner's or as Claude's reply (ownerWroteLast, ticks), after NFKC
+# and casefold (a fullwidth ＞ is >). Narrowed (plan F16): "Owner: renew the domain" passes.
+OWNERISH = [re.compile(r"^\s*>"), re.compile(r"^\s*[-*+]\s*\[[ x]\]"), re.compile(r"^\s*(>\s*)?claude \(\d{4}-\d{2}-\d{2}")]
+
+
+def die(msg, code=1):
+    print(f"todo-file: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def usage(code):
+    print("usage: todo-file new <kind> <prefix> <title> <body | todo-file note <id> <text | todo-file list", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(args, inp=None, env=None):
+    p = subprocess.run(args, input=inp, capture_output=True, env=env)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def rows():
+    """repos.conf: {repo: (kind, parent, path, submodule name)}."""
+    out = {}
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for line in f:
+                p = line.split()
+                if p and not p[0].startswith("#"):
+                    p += [""] * 5
+                    out[p[0].split("/", 1)[-1]] = (p[1], p[2], p[3], p[4])
+    except OSError:
+        die("cannot read /etc/claude-session/repos.conf")
+    return out
+
+
+def git_dir(conf, repo):
+    """The repo's git folder, push-request's and guest-common.sh's rule (a parity test keeps the three equal)."""
+    kind, parent, sub, mod = conf[repo]
+    if mod:
+        return f"{CODE}/{parent}/.git/modules/{mod}"
+    return f"{CODE}/{parent}/{sub}/.git" if parent else f"{CODE}/{repo}/.git"
+
+
+def repo_dir(conf, repo):
+    kind, parent, sub, mod = conf[repo]
+    return f"{CODE}/{parent}/{sub}" if parent else f"{CODE}/{repo}"
+
+
+class Git:
+    def __init__(self, gd, wt):
+        self.env = dict(os.environ, GIT_DIR=gd, GIT_WORK_TREE=wt, GIT_AUTHOR_NAME="Claude VM", GIT_AUTHOR_EMAIL="vm@invalid",
+                        GIT_COMMITTER_NAME="Claude VM", GIT_COMMITTER_EMAIL="vm@invalid")
+
+    def __call__(self, *args, inp=None, ok=False):
+        c, out, err = run(["git", *GITC, *args], inp, self.env)
+        if ok:
+            return c == 0, out
+        if c != 0:
+            die(f"git {args[0]} failed: {err.strip()}")
+        return out
+
+
+def here_git(*args):
+    c, out, _ = run(["git", *args])
+    return out.strip() if c == 0 else ""
+
+
+def real(p):
+    return os.path.realpath(p) if p else ""
+
+
+def the_list(gate):
+    """(list repo, its todo.conf paths, session repo, Git) or a refusal."""
+    if gate and not os.path.isdir(RES):
+        die("push gate off: put it in your reply")
+    conf = rows()
+    c, out, err = run(["bash", PUSH_REQUEST, "where"])
+    if c != 0:
+        die(err.strip().removeprefix("push-request: ") + ": " + NOLIST)
+    me = out.strip()
+    todo = {}
+    try:
+        with open(TODO_CONF, encoding="utf-8") as f:
+            for line in f:
+                p = line.split()
+                if p and not p[0].startswith("#"):
+                    todo[p[0]] = p[1:]
+    except OSError:
+        die("cannot read /etc/claude-session/todo.conf: " + NOLIST)
+    found = [r for r in todo if r in conf and conf[r][0] == "private" and (conf[r][1] == me or r == me)]
+    if len(found) != 1:
+        die(NOLIST)
+    lst = found[0]
+    # A linked worktree (its git folder is not the common one) reaches its parent's shared git folder, a submodule's
+    # included, never a nested clone's .git (the blueprint's private/): refused, nothing tried.
+    linked = real(here_git("rev-parse", "--absolute-git-dir")) != real(here_git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if linked and conf[lst][1] and not conf[lst][3]:
+        die(NOLIST)
+    gd = git_dir(conf, lst)
+    wt = here_git("rev-parse", "--show-toplevel") or repo_dir(conf, lst)
+    if not os.path.isdir(gd) or not os.path.isdir(wt):
+        die(NOLIST)
+    g = Git(gd, wt)
+    if not g("rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}", ok=True)[0]:
+        die(NOLIST)
+    return lst, todo[lst], me, g
+
+
+def copy_of(lst, paths):
+    """The kinds (_config.json's sections) and the id prefixes in use, from root's read-only copy of the list."""
+    if len(paths) < 2:
+        die(f"todo.conf names no actions folder for {lst}: {NOLIST}")
+    d = f"{COPY}/{lst}/current/{paths[1]}"
+    try:
+        with open(f"{d}/_config.json", encoding="utf-8") as f:
+            kinds = {s["kind"] for s in json.load(f)["sections"]}
+        prefixes = set()
+        for n in os.listdir(d):
+            if n.endswith(".md") and os.path.isfile(f"{d}/{n}"):
+                with open(f"{d}/{n}", encoding="utf-8", errors="replace") as f:
+                    head = f.read(4096).split("\n---", 1)[0]
+                m = re.search(r"^id: *(\S+)$", head, re.M)
+                if m and ID.match(m.group(1)):
+                    prefixes.add(ID.match(m.group(1)).group(1))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({e.__class__.__name__}): {NOLIST}")
+    return kinds, prefixes
+
+
+def hidden(s):
+    """A Unicode control or format character (bidi marks, a tab, a zero-width space), or a line or paragraph
+    separator (Python's splitlines would split there, JavaScript's split('\\n') not): hidden text."""
+    return next((f"U+{ord(ch):04X}" for ch in s if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")), None)
+
+
+def check_title(title):
+    if not title.strip() or title != title.strip():
+        die("the title is empty or starts or ends with a space")
+    if len(title) > TITLE_MAX:
+        die(f"the title is over {TITLE_MAX} characters")
+    if hidden(title):
+        die(f"the title holds a hidden character ({hidden(title)})")
+    bad = sorted(set(title) & TITLE_BAD)
+    if bad or title.startswith("#"):
+        die("the title holds " + (" ".join(bad) if bad else "# at its start") + " (none of [ ] * < > | \\ ` and no # first)")
+
+
+def read_body(need):
+    if sys.stdin is None or sys.stdin.isatty():
+        die("give the text on stdin (a heredoc, or </dev/null for none)")
+    raw = sys.stdin.buffer.read(BODY_BYTES * 4 + 1)
+    try:
+        body = raw.decode("utf-8").rstrip("\n")
+    except UnicodeDecodeError:
+        die("the text is not UTF-8")
+    if need and not body.strip():
+        die("the note is empty")
+    if len(body.encode()) > BODY_BYTES:
+        die(f"the text is over {BODY_BYTES} bytes")
+    lines = body.split("\n") if body else []
+    if len(lines) > BODY_LINES:
+        die(f"the text is over {BODY_LINES} lines")
+    for n, line in enumerate(lines, 1):
+        if len(line) > LINE_MAX:
+            die(f"line {n} is over {LINE_MAX} characters")
+        if hidden(line):
+            die(f"line {n} holds a hidden character ({hidden(line)})")
+        folded = unicodedata.normalize("NFKC", line).casefold()
+        if any(p.search(folded) for p in OWNERISH):
+            die(f"line {n} reads as an owner line, a tick or a reply (starts with >, - [ ], or Claude (<date>)): reword it")
+    return body
+
+
+def entries(g, prefix):
+    """{key: subject} of this git folder's <prefix><key> branches (refs/heads/vm/todo-<key>)."""
+    out = {}
+    for line in g("for-each-ref", "--format=%(refname)\t%(contents:subject)", "refs/heads/vm/").splitlines():
+        ref, _, subj = line.partition("\t")
+        k = ref.removeprefix("refs/heads/" + prefix)
+        if ref.startswith("refs/heads/" + prefix) and KEY.match(k):
+            out[k] = subj
+    return out
+
+
+def file_entry(args, verify):
+    cmd = args[0]
+    if (cmd == "new" and len(args) != 4) or (cmd == "note" and len(args) != 2):
+        usage(2)
+    lst, paths, me, g = the_list(gate=not verify)
+    kinds, prefixes = copy_of(lst, paths)
+    if cmd == "new":
+        _, kind, prefix, title = args
+        if kind not in kinds:
+            die(f"kind '{kind}' is not a section of {lst}'s list ({' '.join(sorted(kinds))})")
+        if not PREFIX.match(prefix) or prefix in {f"{k}-" for k in kinds} or prefix not in prefixes:
+            die(f"prefix '{prefix}' is not one {lst}'s list uses ({' '.join(sorted(prefixes))})")
+        check_title(title)
+        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"vm-todo: {title}"
+    else:
+        m = ID.match(args[1])
+        if not m:
+            die(f"'{args[1]}' is not an item id (letters, then 1 to 6 digits)")
+        if "comment" not in kinds:
+            die(f"{lst}'s list has no comment section: a note cannot be filed")
+        head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"vm-todo: note on {args[1]}"
+    body = read_body(need=cmd == "note")
+    lt = time.localtime()
+    today = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    if sum(1 for k in entries(g, "vm/todo-") if int(k[:10]) >= today) >= CAP:
+        die(f"{CAP} entries today already: put the rest in your reply")
+    base = g("rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
+    if g("cat-file", "-e", f"{base}:vm-todo", ok=True)[0]:
+        die(f"{lst}'s origin/main already holds vm-todo/ (an entry merged by hand?): tell the owner, put it in your reply")
+    key = f"{int(time.time())}-{os.urandom(8).hex()}"
+    if not KEY.match(key):
+        die(f"the clock reads {key[:-17]}")
+    text = f"vm-todo 1\nkey: {key}\n{head}\nfrom: {me}\n---\n{body}\n" if body else f"vm-todo 1\nkey: {key}\n{head}\nfrom: {me}\n---\n"
+    blob = g("hash-object", "-w", "--no-filters", "--stdin", inp=text.encode()).strip()
+    sub = g("mktree", "-z", inp=f"100644 blob {blob}\t{key}.md\0".encode()).strip()
+    top = g("ls-tree", "-z", base).encode() + f"040000 tree {sub}\tvm-todo\0".encode()
+    tree = g("mktree", "-z", inp=top).strip()
+    commit = g("commit-tree", "--no-gpg-sign", tree, "-p", base, "-m", msg).strip()
+    branch = f"verify-{verify}-todo-{key}" if verify else f"vm/todo-{key}"
+    g("update-ref", f"refs/heads/{branch}", commit, "")  # create only: an existing ref fails
+    print(f"todo-file: {branch} {commit[:12]} in {lst}")
+    if verify:
+        return
+    c, out, err = run(["bash", PUSH_REQUEST, lst, branch])
+    sys.stdout.write(out)
+    if c != 0:
+        sys.stderr.write(err)
+        die(f"the entry is made, its push request not: file it with: push-request {lst} {branch}")
+
+
+def list_entries():
+    lst, _, _, g = the_list(gate=True)
+    since, pushed, shown = int(time.time()) - LIST_DAYS * 86400, 0, []
+    for k, subj in sorted(entries(g, "vm/todo-").items(), reverse=True):
+        if int(k[:10]) < since:
+            continue
+        c, out, err = run(["bash", PUSH_REQUEST, "state", lst, f"vm/todo-{k}"])
+        vk, _, word = out.strip().partition(" ")
+        if c != 0 or not word:
+            word = "unknown"
+        if word == "pushed":
+            pushed += 1
+            continue
+        again = f"; again: push-request {lst} vm/todo-{k}"
+        say = {"open": "waiting for the owner's approval", "queued": "the box is preparing the request",
+               "none": "no push request" + again if vk == "-" else "not picked up by the box yet"}.get(word, word + again)
+        shown.append(f"  {k} {word}: {subj.removeprefix('vm-todo: ')} ({say})")
+    print(f"todo-file: {lst}: {len(shown)} not pushed, {pushed} pushed (last {LIST_DAYS} days)")
+    for line in shown:
+        print(line)
+
+
+def main(argv):
+    if R and not os.path.exists(R + "/.guest-test-root"):
+        die(f"GUEST_ROOT is set but {R}/.guest-test-root is missing")
+    verify = ""
+    if argv[:1] == ["--verify"]:
+        if len(argv) < 2 or not re.fullmatch(r"[0-9a-f]{8}", argv[1]):
+            usage(2)
+        verify, argv = argv[1], argv[2:]
+    if not argv:
+        usage(2)
+    if argv[0] in ("-h", "--help"):
+        usage(0)
+    if argv[0] in ("new", "note"):
+        file_entry(argv, verify)
+    elif argv == ["list"] and not verify:
+        list_entries()
+    else:
+        usage(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

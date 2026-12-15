@@ -146,16 +146,19 @@ if [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] && [ "$(stat -c '%U %a' "$H/.ssh")" = 
 fi
 rm -f "$t"
 # W148: the sessions' folder (guest-common's SCONF) and its copy of repos.conf, from the same source as root's.
+# W135 part 2b (plan C2): also todo.conf, which todo-file reads to find a session's list.
 [ ! -L "$SCONF" ] || fail "${SCONF#"$R"} is a link"
 [ -d "$SCONF" ] || [ ! -e "$SCONF" ] || fail "${SCONF#"$R"} is not a folder"
 [ -d "$SCONF" ] || { CHANGED=1; mkdir -m 755 "$SCONF"; }
 fix root 755 "$SCONF"
 # Nothing else in it (spec criterion 2; vm-verify fails on any other entry): rm takes a link itself, never its target.
-while IFS= read -r -d '' x; do CHANGED=1; rm -rf -- "$x"; done < <(find "$SCONF" -mindepth 1 -maxdepth 1 ! -name qrun.conf ! -name repos.conf -print0)
+while IFS= read -r -d '' x; do CHANGED=1; rm -rf -- "$x"; done < <(find "$SCONF" -mindepth 1 -maxdepth 1 ! -name qrun.conf ! -name repos.conf ! -name todo.conf -print0)
 put "$GLIB/repos.conf" "$REPOS_CONF" 644
 put "$GLIB/repos.conf" "$SCONF/repos.conf" 644
 fix root 644 "$SCONF/repos.conf"
 put "$GLIB/todo.conf" "$TODO_CONF" 644
+put "$GLIB/todo.conf" "$SCONF/todo.conf" 644
+fix root 644 "$SCONF/todo.conf"
 read_repos
 read_todo
 # Every folder recorded at the last setup is as recorded, before any git runs in a repo (fix 2 item 3).
@@ -422,7 +425,8 @@ printf 'restrict,command="/usr/local/sbin/vm-git-serve" %s\n' "$FETCH_PUBKEY" >"
 [ -z "$PUSHER_PUBKEY" ] || printf 'restrict,command="/usr/local/sbin/vm-git-serve pusher" %s\n' "$PUSHER_PUBKEY" >>"$t"
 put "$t" "$R/etc/ssh/authorized_keys/vmfetch" 644
 rm -f "$t"
-# --- W99 push gate (VM side): the results folder (vmfetch writes, sessions read) and push-request. ---
+# --- W99 push gate (VM side): the results folder (vmfetch writes, sessions read), push-request and (W135 part 2b)
+# todo-file, which files only through push-request: both links come and go with the gate. ---
 if [ -n "$PUSHER_PUBKEY" ]; then
   for x in "$R/var/lib/claude-vm-push" "$R/var/lib/claude-vm-push/results"; do
     [ ! -L "$x" ] || fail "${x#"$R"} is a link"
@@ -430,9 +434,13 @@ if [ -n "$PUSHER_PUBKEY" ]; then
   done
   fix root 755 "$R/var/lib/claude-vm-push"
   fix vmfetch 755 "$R/var/lib/claude-vm-push/results"
-  [ "$(readlink "$R/usr/local/bin/push-request" 2>/dev/null)" = "$GLIB/push-request.sh" ] || { CHANGED=1; ln -sfn "$GLIB/push-request.sh" "$R/usr/local/bin/push-request"; }
-elif [ "$(readlink "$R/usr/local/bin/push-request" 2>/dev/null)" = "$GLIB/push-request.sh" ]; then
-  CHANGED=1; rm -f "$R/usr/local/bin/push-request"
+  for l in push-request.sh:push-request todo-file.py:todo-file; do
+    [ "$(readlink "$R/usr/local/bin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/bin/${l#*:}"; }
+  done
+else
+  for l in push-request.sh:push-request todo-file.py:todo-file; do
+    [ "$(readlink "$R/usr/local/bin/${l#*:}" 2>/dev/null)" != "$GLIB/${l%%:*}" ] || { CHANGED=1; rm -f "$R/usr/local/bin/${l#*:}"; }
+  done
 fi
 for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-serve.sh:vm-git-serve vm-verify.sh:vm-verify \
   vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate vm-push-keycheck.sh:vm-push-keycheck; do

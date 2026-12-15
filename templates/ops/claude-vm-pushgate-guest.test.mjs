@@ -330,6 +330,8 @@ test('push-request W148: status with no repo: the current folder\'s repo (a work
   for (const x of ['app', 'tool', 'inner']) assert.equal(pr(x, 'vm/fix-1').status, 0, x);
   // inner as a submodule: its git folder in app's .git/modules, a .git file in its checkout
   const inner = join(vmdir('app'), 'sub/inner'), mod = join(vmdir('app'), '.git/modules/inner');
+  // W135 part 2b (C1): a submodule is a 5-field row, its git folder found from the row, never from its checkout
+  for (const d of ['claude-vm', 'claude-session']) w(join(GROOT, `etc/${d}/repos.conf`), 'acme/app public\nacme/tool public\nacme/inner private app sub/inner inner\n');
   fs.mkdirSync(dirname(mod), { recursive: true });
   fs.renameSync(join(inner, '.git'), mod);
   w(join(inner, '.git'), `gitdir: ${mod}\n`);
@@ -358,6 +360,281 @@ test('push-request W148: status with no repo: the current folder\'s repo (a work
 });
 
 // --- guest-setup ---
+// --- W135 part 2b (plan C1, C2): todo-file, and push-request reaching a private repo by its git folder ---
+// layout() (the one fixture builder, cut e): the shipped repos.conf and todo.conf; each repo as setup leaves it (a
+// submodule's git folder in its parent's .git/modules with a relative core.worktree, the blueprint's private/ a
+// nested clone), origin/main set by hand, a linked worktree of each top-level repo, and root's read-only copy of
+// each list (its kinds, and items with the ids A3 and W7).
+const C = (p) => join(GROOT, 'home/claude/code', p);
+const WT = (repo) => C(`${repo}/.claude/worktrees/w`);
+let GD;
+const gdOf = () => ({ kanri: C('kanri/.git'), 'saku-private': C('saku/.git/modules/plugins'), 'tora-collectors': C('tora-v2/.git/modules/collectors'),
+  'selfhost-blueprint-private': C('selfhost-blueprint/private/.git') });
+const TOPS = ['saku', 'tora-v2', 'kanri', 'selfhost-blueprint'];
+// --work-tree: a submodule's core.worktree may name a checkout a test removed
+const gdo = (gd, ...a) => git(T, `--git-dir=${gd}`, `--work-tree=${T}`, ...a);
+const ENTRY = /^todo-file: vm\/todo-([0-9]{10}-[0-9a-f]{16}) ([0-9a-f]{12}) in (\S+)$/m;
+function layout() {
+  GD = gdOf();
+  for (const d of ['claude-vm', 'claude-session']) w(join(GROOT, `etc/${d}/repos.conf`), read(join(GUEST, 'repos.conf')));
+  w(join(GROOT, 'etc/claude-session/todo.conf'), read(join(GUEST, 'todo.conf')));
+  for (const repo of TOPS) { fs.mkdirSync(C(repo), { recursive: true }); git(C(repo), 'init', '-q'); commit(C(repo), repo); }
+  const top = { kanri: C('kanri'), 'saku-private': C('saku/private'), 'tora-collectors': C('tora-v2/collectors'), 'selfhost-blueprint-private': C('selfhost-blueprint/private') };
+  for (const [list, up] of [['saku-private', '../../../private'], ['tora-collectors', '../../../collectors'], ['selfhost-blueprint-private', '']]) {
+    fs.mkdirSync(top[list], { recursive: true });
+    if (up) { fs.mkdirSync(dirname(GD[list]), { recursive: true }); git(T, 'init', '-q', `--separate-git-dir=${GD[list]}`, top[list]); git(top[list], 'config', 'core.worktree', up); } else git(top[list], 'init', '-q');
+  }
+  for (const [list, gd] of Object.entries(GD)) {
+    w(join(top[list], 'list.md'), `${list}\n`); git(top[list], 'add', 'list.md'); commit(top[list], `${list} 1`);
+    gdo(gd, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  }
+  for (const repo of TOPS) git(C(repo), 'worktree', 'add', '-q', '-b', 'w', WT(repo));
+  for (const l of read(join(GUEST, 'todo.conf')).split('\n').filter((x) => x && !x.startsWith('#'))) {
+    const [list, , dir] = l.split(/\s+/), d = join(GROOT, `opt/claude-vm/todo/${list}/current/${dir}`);
+    w(join(d, '_config.json'), JSON.stringify({ sections: ['step', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
+    for (const id of ['A3', 'W7']) w(join(d, `${id}.md`), `---\nid: ${id}\nkind: step\ntitle: x\n---\nbody\n`);
+  }
+}
+// tf <folder> <args> [<stdin>] [<env>]: todo-file as a session runs it (python3 -I; push-request beside it).
+const tf = (cwd, args, input = '', env = {}) => spawnSync('python3', ['-I', join(GUEST, 'todo-file.py'), ...args],
+  { cwd, input, encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT, TZ: 'UTC', ...env } });
+const prAt = (cwd, ...args) => spawnSync('bash', [join(GUEST, 'push-request.sh'), ...args], { cwd, encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT } });
+// gsnap(): every ref of every git folder, each index (size, mtime) and each checkout's status, minus the refs an
+// entry and its request add (plan F5). GIT_OPTIONAL_LOCKS=0: the status never rewrites an index itself.
+function gsnap() {
+  const o = {};
+  for (const gd of [...Object.values(GD), C('saku/.git'), C('tora-v2/.git'), C('selfhost-blueprint/.git')]) {
+    o[gd] = gdo(gd, 'for-each-ref', '--format=%(refname) %(objectname)').split('\n').filter((l) => !/^refs\/(heads\/vm\/todo-|heads\/box-push\/|box-push\/)/.test(l)).join('\n');
+    for (const f of fs.readdirSync(gd, { recursive: true }).filter((x) => /(^|\/)index$/.test(x))) o[`${gd}/${f}`] = `${fs.statSync(join(gd, f)).size}:${fs.statSync(join(gd, f)).mtimeMs}`;
+  }
+  for (const d of [...TOPS.flatMap((r) => [C(r), WT(r)]), C('saku/private'), C('tora-v2/collectors'), C('selfhost-blueprint/private')]) {
+    o[d] = spawnSync('git', ['-C', d, 'status', '--porcelain', '--ignored'], { encoding: 'utf8', env: { ...GENV(), GIT_OPTIONAL_LOCKS: '0' } }).stdout;
+  }
+  return o;
+}
+const entries = (gd) => gdo(gd, 'for-each-ref', '--format=%(refname)', 'refs/heads/vm/', 'refs/heads/verify-*').split('\n').filter(Boolean);
+const noEntries = () => { for (const gd of Object.values(GD)) assert.deepEqual(entries(gd), [], gd); };
+
+test('todo-file F5, F6, F16: from a worktree of saku, tora-v2 and kanri, the blueprint main checkout and a submodule, one plumbing commit on origin/main in the list\'s own git folder, then its push request; nothing else changed', () => {
+  layout();
+  const before = gsnap();
+  for (const [cwd, list, me] of [[WT('saku'), 'saku-private', 'saku'], [WT('tora-v2'), 'tora-collectors', 'tora-v2'], [WT('kanri'), 'kanri', 'kanri'],
+    [C('selfhost-blueprint'), 'selfhost-blueprint-private', 'selfhost-blueprint'], [C('saku/private'), 'saku-private', 'saku-private']]) {
+    const p = tf(cwd, ['new', 'step', 'W', `Rehearsal ${me} #1`], 'Owner: renew the domain\nsee A122\n');
+    assert.equal(p.status, 0, `${cwd}: ${p.stderr}`);
+    const m = ENTRY.exec(p.stdout);
+    assert.ok(m, p.stdout);
+    const [, key, sha, where] = m, gd = GD[list], br = `refs/heads/vm/todo-${key}`;
+    assert.equal(where, list);
+    const f = new RegExp(`filed ([0-9]{10}-[0-9a-f]{16}): push vm/todo-${key} \\(${sha}\\) to vm/todo-${key} in ${list}\\b`).exec(p.stdout);
+    assert.ok(f, p.stdout);
+    assert.equal(gdo(gd, 'log', '-1', '--format=%P', br), gdo(gd, 'rev-parse', 'refs/remotes/origin/main'));
+    assert.equal(gdo(gd, 'diff-tree', '-r', '--no-renames', '--name-status', `${br}^`, br), `A\tvm-todo/${key}.md`);
+    assert.equal(gdo(gd, 'cat-file', 'blob', `${br}:vm-todo/${key}.md`),
+      `vm-todo 1\nkey: ${key}\nkind: step\nprefix: W\ntitle: Rehearsal ${me} #1\nfrom: ${me}\n---\nOwner: renew the domain\nsee A122`);
+    assert.equal(gdo(gd, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%s', br), `Claude VM <vm@invalid>|Claude VM <vm@invalid>|vm-todo: Rehearsal ${me} #1`);
+    assert.equal(gdo(gd, 'symbolic-ref', `refs/box-push/${f[1]}/vm/todo-${key}`), br);
+  }
+  assert.deepEqual(gsnap(), before);
+  for (const r of ['saku', 'tora-v2', 'selfhost-blueprint']) assert.deepEqual(entries(C(`${r}/.git`)), [], r);
+  // a note: a comment entry naming the id
+  const n = tf(WT('kanri'), ['note', 'A3'], 'Seen from the phone.\n');
+  assert.equal(n.status, 0, n.stderr);
+  const k = ENTRY.exec(n.stdout)[1];
+  assert.equal(gdo(GD.kanri, 'cat-file', 'blob', `vm/todo-${k}:vm-todo/${k}.md`), `vm-todo 1\nkey: ${k}\nkind: comment\nprefix: A\nnote: A3\nfrom: kanri\n---\nSeen from the phone.`);
+  assert.equal(gdo(GD.kanri, 'log', '-1', '--format=%s', `vm/todo-${k}`), 'vm-todo: note on A3');
+  // an empty body: the header alone
+  const e = tf(WT('kanri'), ['new', 'idea', 'W', 'No body'], '');
+  assert.equal(e.status, 0, e.stderr);
+  const ek = ENTRY.exec(e.stdout)[1];
+  assert.equal(gdo(GD.kanri, 'cat-file', 'blob', `vm/todo-${ek}:vm-todo/${ek}.md`), `vm-todo 1\nkey: ${ek}\nkind: idea\nprefix: W\ntitle: No body\nfrom: kanri\n---`);
+});
+
+test('todo-file F1: the saku submodule\'s checkout gone, todo-file and push-request still reach its git folder, through the VM\'s git wrapper', () => {
+  layout();
+  // the wrapper as guest-setup installs it (its own root; the package's git as git.distrib; the exec path) and the
+  // git folders setup records
+  const root = fs.realpathSync(GROOT), bin = join(root, 'opt/claude-vm/bin'), wrap = join(bin, 'git'), ex = join(root, 'opt/claude-vm/git-exec');
+  const realGit = spawnSync('bash', ['-c', 'type -P git'], { encoding: 'utf8' }).stdout.trim();
+  w(wrap, read(join(GUEST, 'git-wrapper.sh')).replace(/^ROOT=""$/m, `ROOT=${JSON.stringify(root)}`));
+  fs.chmodSync(wrap, 0o755);
+  fs.mkdirSync(join(root, 'usr/bin'), { recursive: true });
+  fs.symlinkSync(realGit, join(root, 'usr/bin/git.distrib'));
+  const gx = spawnSync(realGit, ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(ex);
+  for (const n of fs.readdirSync(gx)) if (n !== 'git') fs.symlinkSync(join(gx, n), join(ex, n));
+  fs.symlinkSync(wrap, join(ex, 'git'));
+  const gds = [...Object.values(GD), C('saku/.git'), C('tora-v2/.git'), C('selfhost-blueprint/.git')].map((g) => fs.realpathSync(g));
+  w(join(root, 'var/lib/claude-vm/gitdirs'), gds.map((g) => `${fs.statSync(g).ino}\tgit\t${g}\n`).join(''));
+  fs.rmSync(C('saku/private'), { recursive: true });
+  const env = { PATH: `${bin}:${process.env.PATH}` }, cwd = fs.realpathSync(WT('saku'));
+  // the wrapper is the git these runs meet: a git folder it does not know is refused
+  const refused = spawnSync('git', ['status'], { cwd, encoding: 'utf8', env: { ...GENV(), ...env, GIT_DIR: join(T, 'nowhere') } });
+  assert.match(refused.stderr, /^git \(claude-vm\): refused: /);
+  const p = tf(cwd, ['new', 'idea', 'A', 'Checkout gone'], 'x\n', env);
+  assert.equal(p.status, 0, p.stderr);
+  assert.match(p.stdout, /^todo-file: vm\/todo-\S+ [0-9a-f]{12} in saku-private$/m);
+  assert.match(p.stdout, /filed [0-9]{10}-[0-9a-f]{16}: push vm\/todo-/);
+  const s = spawnSync('bash', [join(GUEST, 'push-request.sh'), 'status', 'saku-private'], { cwd, encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT, ...env } });
+  assert.deepEqual([s.status, s.stderr], [0, '']);
+  assert.match(s.stdout, /vm\/todo-\S+ -> vm\/todo-\S+/);
+  assert.equal(entries(GD['saku-private']).length, 1);
+  assert.equal(tf(cwd, ['list'], '', env).stdout.split('\n')[0], 'todo-file: saku-private: 1 not pushed, 0 pushed (last 30 days)');
+});
+
+test('todo-file F2: the caller\'s GIT_* variables are dropped: the entry goes to the session\'s own list, its objects to that git folder', () => {
+  layout();
+  const objs = join(T, 'objs');
+  fs.mkdirSync(objs);
+  const p = tf(WT('kanri'), ['new', 'step', 'A', 'Env'], '', { GIT_DIR: C('saku/.git'), GIT_WORK_TREE: C('saku'), GIT_OBJECT_DIRECTORY: objs, GIT_INDEX_FILE: join(T, 'ix') });
+  assert.equal(p.status, 0, p.stderr);
+  assert.match(p.stdout, / in kanri$/m);
+  const k = ENTRY.exec(p.stdout)[1];
+  assert.match(gdo(GD.kanri, 'cat-file', 'blob', `vm/todo-${k}:vm-todo/${k}.md`), /^from: kanri$/m);
+  assert.deepEqual(fs.readdirSync(objs), []);
+  for (const gd of [GD['saku-private'], C('saku/.git')]) assert.deepEqual(entries(gd), [], gd);
+  assert.ok(!fs.existsSync(join(T, 'ix')));
+  // push-request alone drops them too
+  const q = spawnSync('bash', [join(GUEST, 'push-request.sh'), 'where'], { cwd: WT('kanri'), encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT, GIT_DIR: C('saku/.git') } });
+  assert.equal(q.stdout, 'kanri\n');
+});
+
+test('todo-file F4, F7, F22: a blueprint worktree, a hidden git folder and a gate off are refused before any write; --verify makes no vm/ ref and files no request', () => {
+  layout();
+  const refuse = (cwd, args, msg) => {
+    const p = tf(cwd, args, 'x\n');
+    assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], `${cwd} ${args}`);
+  };
+  const NOLIST = 'no list reachable from here: put it in your reply';
+  refuse(WT('selfhost-blueprint'), ['new', 'step', 'W', 'From the phone'], NOLIST);
+  refuse(WT('selfhost-blueprint'), ['list'], NOLIST);
+  fs.renameSync(GD['tora-collectors'], `${GD['tora-collectors']}.x`);
+  refuse(WT('tora-v2'), ['new', 'step', 'W', 'Hidden'], NOLIST);
+  fs.renameSync(`${GD['tora-collectors']}.x`, GD['tora-collectors']);
+  refuse(T, ['new', 'step', 'W', 'Nowhere'], `this folder is in no repo of this VM: ${NOLIST}`);
+  gdo(GD.kanri, 'update-ref', '-d', 'refs/remotes/origin/main');
+  refuse(WT('kanri'), ['new', 'step', 'W', 'No origin'], NOLIST);
+  gdo(GD.kanri, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  noEntries();
+  fs.rmSync(RES(), { recursive: true });
+  for (const a of [['new', 'step', 'W', 'Gate off'], ['note', 'A3'], ['list']]) refuse(WT('kanri'), a, 'push gate off: put it in your reply');
+  noEntries();
+  const v = tf(WT('kanri'), ['--verify', '0123abcd', 'new', 'comment', 'A', 'verify 0123abcd'], '0123abcd\n');
+  assert.equal(v.status, 0, v.stderr);
+  assert.match(v.stdout, /^todo-file: verify-0123abcd-todo-[0-9]{10}-[0-9a-f]{16} [0-9a-f]{12} in kanri\n$/);
+  assert.deepEqual(entries(GD.kanri).map((r) => r.replace(/[0-9]{10}-[0-9a-f]{16}$/, 'K')), ['refs/heads/verify-0123abcd-todo-K']);
+  assert.equal(gdo(GD.kanri, 'for-each-ref', 'refs/box-push/', 'refs/heads/box-push/'), '');
+  for (const bad of [['--verify', '0123ABCD', 'list'], ['--verify', '0123abcd', 'list'], ['--verify']]) assert.equal(tf(WT('kanri'), bad).status, 2, bad.join(' '));
+});
+
+test('todo-file refuses bad input before any write (F21 and the owner-line refusal on the VM side); the cap; a base holding vm-todo/', () => {
+  layout();
+  const no = (args, input, re) => {
+    const p = tf(WT('saku'), args, input);
+    assert.equal(p.status, 1, `${args} ${JSON.stringify(input)}: ${p.stdout}`);
+    assert.match(p.stderr, re, `${args} ${JSON.stringify(input)}`);
+  };
+  const ok = ['new', 'step', 'W', 'Fine'];
+  no(['new', 'check', 'W', 'x'], '', /kind 'check' is not a section of saku-private's list \(comment idea step\)/);
+  for (const pf of ['Q', 'step-', 'W1', '-W']) no(['new', 'step', pf, 'x'], '', /prefix '.*' is not one saku-private's list uses \(A W\)/);
+  for (const t of ['a [b]', 'a*b', 'a <b>', 'a | b', 'a\\b', 'a `b`', '# x']) no(['new', 'step', 'W', t], '', /the title holds/);
+  no(['new', 'step', 'W', 'x'.repeat(151)], '', /over 150 characters/);
+  for (const t of [' x', 'x ', '']) no(['new', 'step', 'W', t], '', /empty or starts or ends with a space/);
+  no(['new', 'step', 'W', 'a‮b'], '', /hidden character \(U\+202E\)/);
+  for (const b of ['a‮b', 'a\tb', 'a\rb', 'a​b', 'a b']) no(ok, b, /line 1 holds a hidden character/);
+  no(ok, 'x\n'.repeat(29), /over 28 lines/);
+  no(ok, `${'x'.repeat(301)}\n`, /line 1 is over 300 characters/);
+  no(ok, `${'é'.repeat(150)}\n`.repeat(14), /over 4096 bytes/);
+  no(ok, Buffer.from([0x61, 0xff, 0x0a]), /not UTF-8/);
+  for (const b of ['> owner: yes', '>owner', '＞ｏｗｎｅｒ yes', '  - [x] done', '* [ ] x', '+ [X] y', 'Claude (2026-12-16): ok', '> Claude (2026-12-16): ok', 'CLAUDE (2026-12-16'])
+    no(ok, `fine\n${b}\n`, /line 2 reads as an owner line, a tick or a reply/);
+  for (const id of ['W', '12', 'W1234567', 'W-1x']) no(['note', id], 'x', /is not an item id/);
+  no(['note', 'A3'], '\n\n', /the note is empty/);
+  for (const a of [[], ['new', 'step', 'W'], ['note'], ['list', 'x'], ['other']]) assert.equal(tf(WT('saku'), a).status, 2, a.join(' '));
+  noEntries();
+  // these pass: # inside a title, "Owner:" not after a quote mark, a bracket that is no tick, Claude without a date
+  const p = tf(WT('saku'), ['new', 'step', 'W', 'Renew #2 now'], 'Owner: renew the domain\n- [link] text\nClaude said so\n');
+  assert.equal(p.status, 0, p.stderr);
+  // the cap, in tora-collectors: 19 today's (stamped a minute ahead, so midnight cannot pass under the test) and
+  // one two days old: the 20th passes, the 21st is refused and writes nothing
+  const gd = GD['tora-collectors'], t = now();
+  for (let i = 0; i < 19; i++) gdo(gd, 'update-ref', `refs/heads/vm/todo-${t + 60}-${i.toString(16).padStart(16, '0')}`, 'refs/remotes/origin/main');
+  gdo(gd, 'update-ref', `refs/heads/vm/todo-${t - 2 * 86400}-${'f'.repeat(16)}`, 'refs/remotes/origin/main');
+  assert.equal(tf(WT('tora-v2'), ok, '').status, 0);
+  const before = entries(gd);
+  const c = tf(WT('tora-v2'), ok, '');
+  assert.deepEqual([c.status, c.stderr], [1, 'todo-file: 20 entries today already: put the rest in your reply\n']);
+  assert.deepEqual(entries(gd), before);
+  // origin/main already holding vm-todo/ (an entry merged by hand): refused
+  const k = tf(WT('kanri'), ['new', 'step', 'A', 'first'], '');
+  assert.equal(k.status, 0, k.stderr);
+  gdo(GD.kanri, 'update-ref', 'refs/remotes/origin/main', `vm/todo-${ENTRY.exec(k.stdout)[1]}`);
+  const m = tf(WT('kanri'), ['new', 'step', 'A', 'second'], '');
+  assert.equal(m.status, 1);
+  assert.match(m.stderr, /kanri's origin\/main already holds vm-todo\//);
+});
+
+test('push-request state and where, and todo-file list: the newest request\'s word; pushed ones counted, the others listed with the line to rerun', () => {
+  layout();
+  const st = (br) => prAt(WT('kanri'), 'state', 'kanri', br).stdout;
+  const keys = [];
+  for (const t of ['one', 'two', 'three', 'four']) { const p = tf(WT('kanri'), ['new', 'step', 'A', t], ''); assert.equal(p.status, 0, p.stderr); keys.push(ENTRY.exec(p.stdout)[1]); }
+  const req = (k) => /^refs\/box-push\/([0-9]{10}-[0-9a-f]{16})\//.exec(gdo(GD.kanri, 'for-each-ref', '--format=%(refname) %(symref)', 'refs/box-push/').split('\n').find((l) => l.endsWith(` refs/heads/vm/todo-${k}`)))[1];
+  const res = (k, line) => w(join(RES(), 'kanri', req(k)), `${line}\n`);
+  res(keys[0], `open ${HEX}`); res(keys[1], `pushed ${'a'.repeat(40)}`); res(keys[2], 'pushed nothex');
+  assert.equal(st(`vm/todo-${keys[0]}`), `${req(keys[0])} open\n`);
+  assert.equal(st(`vm/todo-${keys[2]}`), `${req(keys[2])} unknown\n`);
+  assert.equal(st(`vm/todo-${keys[3]}`), `${req(keys[3])} none\n`);
+  // the newest of two requests for one branch counts; one whose snapshot is gone does not
+  const old = req(keys[0]), newer = `${Number(old.split('-')[0]) + 5}-${'9'.repeat(16)}`, newest = `${Number(old.split('-')[0]) + 9}-${'8'.repeat(16)}`;
+  pair('kanri', newer, `vm/todo-${keys[0]}`, `vm/todo-${keys[0]}`);
+  git(C('kanri'), 'symbolic-ref', `refs/box-push/${newest}/vm/todo-${keys[0]}`, `refs/heads/vm/todo-${keys[0]}`);
+  w(join(RES(), 'kanri', newer), 'denied\n');
+  assert.equal(st(`vm/todo-${keys[0]}`), `${newer} denied\n`);
+  gdo(GD.kanri, 'branch', 'vm/todo-1700000000-0000000000000000', 'refs/remotes/origin/main');
+  assert.equal(st('vm/todo-1700000000-0000000000000000'), '- none\n');
+  const l = tf(WT('kanri'), ['list']);
+  assert.equal(l.status, 0, l.stderr);
+  assert.equal(l.stdout.split('\n')[0], 'todo-file: kanri: 3 not pushed, 1 pushed (last 30 days)');
+  assert.match(l.stdout, new RegExp(`^  ${keys[0]} denied: one \\(denied; again: push-request kanri vm/todo-${keys[0]}\\)$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^  ${keys[2]} unknown: three \\(unknown; again: push-request kanri vm/todo-${keys[2]}\\)$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^  ${keys[3]} none: four \\(not picked up by the box yet\\)$`, 'm'));
+  assert.doesNotMatch(l.stdout, /two|1700000000/);
+  res(keys[3], `open ${HEX}`);
+  assert.match(tf(WT('kanri'), ['list']).stdout, new RegExp(`^  ${keys[3]} open: four \\(waiting for the owner's approval\\)$`, 'm'));
+  const t = now();
+  gdo(GD.kanri, 'branch', `vm/todo-${t}-${'1'.repeat(16)}`, 'refs/remotes/origin/main');
+  assert.match(tf(WT('kanri'), ['list']).stdout, new RegExp(`^  ${t}-1{16} none: kanri 1 \\(no push request; again: push-request kanri vm/todo-${t}-1{16}\\)$`, 'm'));
+  // where: the session's repo from each place; none outside
+  for (const [cwd, r] of [[WT('saku'), 'saku'], [C('saku/private'), 'saku-private'], [C('tora-v2/collectors'), 'tora-collectors'], [WT('selfhost-blueprint'), 'selfhost-blueprint'], [C('selfhost-blueprint/private'), 'selfhost-blueprint-private'], [join(C('kanri'), 'sub'), 'kanri']]) {
+    fs.mkdirSync(cwd, { recursive: true });
+    assert.equal(prAt(cwd, 'where').stdout, `${r}\n`, cwd);
+  }
+  const x = prAt(T, 'where');
+  assert.deepEqual([x.status, x.stderr], [1, 'push-request: this folder is in no repo of this VM\n']);
+  for (const a of [['state', 'kanri'], ['state', 'kanri', '../x'], ['where', 'x']]) assert.notEqual(prAt(WT('kanri'), ...a).status, 0, a.join(' '));
+});
+
+test('the git folder rule F3: guest-common.sh, push-request and todo-file agree on every row of the shipped repos.conf', () => {
+  layout();
+  const conf = join(GUEST, 'repos.conf'), rows = read(conf).split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/\s+/)[0].split('/')[1]);
+  const env = { PATH: process.env.PATH, TMPDIR: T, GUEST_ROOT: GROOT };
+  const gc = spawnSync('bash', ['-c', `. "${join(GUEST, 'guest-common.sh')}" && REPOS_CONF="${conf}" && read_repos &&
+    for r in ${rows.join(' ')}; do BASE_REPO=$r; base_git base; echo "$r $KG"; done`], { encoding: 'utf8', env });
+  const pr2 = spawnSync('bash', ['-c', `CONF="${conf}" CODE="${C('kanri').replace(/\/kanri$/, '')}"; die() { echo "$*" >&2; exit 1; }
+    eval "$(sed -n '/^repo_dir() /p; /^git_dir() /p; /^row() {/,/^}/p' "${join(GUEST, 'push-request.sh')}")"
+    for r in ${rows.join(' ')}; do echo "$r $(git_dir $r)"; done`], { encoding: 'utf8', env });
+  const py = spawnSync('python3', ['-I', '-c', `import importlib.util as u, sys
+s = u.spec_from_file_location("tf", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+c = m.rows()
+for r in sys.argv[2:]: print(r, m.git_dir(c, r))`, join(GUEST, 'todo-file.py'), ...rows], { encoding: 'utf8', env });
+  for (const p of [gc, pr2, py]) assert.equal(p.status, 0, p.stderr);
+  assert.equal(rows.length, 7);
+  assert.equal(pr2.stdout, gc.stdout);
+  assert.equal(py.stdout, gc.stdout);
+  for (const [list, gd] of Object.entries(GD)) assert.match(gc.stdout, new RegExp(`^${list} ${gd}$`, 'm'));
+});
+
 function setupEnv(extra) {
   const lib = join(T, 'lib');
   fs.cpSync(GUEST, lib, { recursive: true });
@@ -405,7 +682,7 @@ echo "CHANGED=$CHANGED"`;
     env: { PATH: process.env.PATH, TMPDIR: T, GROOT, GLIB: glib, LOG: join(T, 'fixlog'), FETCH_PUBKEY: FETCH, PUSHER_PUBKEY: pusherKey } });
 }
 
-test('guest-setup: the pusher key line, the results folder and the push-request link, on and then off', () => {
+test('guest-setup: the pusher key line, the results folder and the push-request and todo-file links, on and then off', () => {
   fs.rmSync(join(GROOT, 'var/lib/claude-vm-push'), { recursive: true });
   fs.mkdirSync(join(GROOT, 'usr/local/bin'), { recursive: true });
   const AK = join(GROOT, 'etc/ssh/authorized_keys/vmfetch');
@@ -417,6 +694,7 @@ test('guest-setup: the pusher key line, the results folder and the push-request 
   for (const x of ['var/lib/claude-vm-push', 'var/lib/claude-vm-push/results']) assert.equal(fs.statSync(join(GROOT, x)).mode & 0o777, 0o755, x);
   assert.deepEqual(read(join(T, 'fixlog')).trim().split('\n'), ['fix root 755 /var/lib/claude-vm-push', 'fix vmfetch 755 /var/lib/claude-vm-push/results']);
   assert.equal(fs.readlinkSync(join(GROOT, 'usr/local/bin/push-request')), '/usr/local/lib/claude-vm/push-request.sh');
+  assert.equal(fs.readlinkSync(join(GROOT, 'usr/local/bin/todo-file')), '/usr/local/lib/claude-vm/todo-file.py');
   // a second run changes nothing
   assert.match(block(PUSHER).stdout, /CHANGED=0/);
   w(join(RES(), 'app', vk(now())), 'denied\n');
@@ -425,13 +703,22 @@ test('guest-setup: the pusher key line, the results folder and the push-request 
   assert.equal(off.status, 0, off.stdout + off.stderr);
   assert.match(off.stdout, /CHANGED=1/);
   assert.equal(read(AK), `restrict,command="/usr/local/sbin/vm-git-serve" ${FETCH}\n`);
-  assert.ok(!fs.existsSync(join(GROOT, 'usr/local/bin/push-request')));
+  for (const n of ['push-request', 'todo-file']) assert.ok(!fs.existsSync(join(GROOT, `usr/local/bin/${n}`)), n);
   assert.equal(fs.readdirSync(join(RES(), 'app')).length, 1);
   assert.match(block('').stdout, /CHANGED=0/);
   // a push-request that is not ours is left alone
-  fs.symlinkSync('/elsewhere', join(GROOT, 'usr/local/bin/push-request'));
+  for (const n of ['push-request', 'todo-file']) fs.symlinkSync('/elsewhere', join(GROOT, `usr/local/bin/${n}`));
   assert.match(block('').stdout, /CHANGED=0/);
-  assert.equal(fs.readlinkSync(join(GROOT, 'usr/local/bin/push-request')), '/elsewhere');
+  for (const n of ['push-request', 'todo-file']) assert.equal(fs.readlinkSync(join(GROOT, `usr/local/bin/${n}`)), '/elsewhere', n);
+  // on again: a todo-file link pointing elsewhere is put right (only a session-proof root folder holds it)
+  for (const n of ['push-request', 'todo-file']) fs.rmSync(join(GROOT, `usr/local/bin/${n}`));
+  assert.match(block(PUSHER).stdout, /CHANGED=1/);
+  fs.rmSync(join(GROOT, 'usr/local/bin/todo-file'));
+  fs.symlinkSync('/elsewhere', join(GROOT, 'usr/local/bin/todo-file'));
+  assert.match(block(PUSHER).stdout, /CHANGED=1/);
+  assert.equal(fs.readlinkSync(join(GROOT, 'usr/local/bin/todo-file')), '/usr/local/lib/claude-vm/todo-file.py');
+  assert.match(block(PUSHER).stdout, /CHANGED=0/);
+  block('');
   // a link where the results folder goes stops the setup
   fs.rmSync(join(GROOT, 'var/lib/claude-vm-push'), { recursive: true });
   fs.mkdirSync(join(GROOT, 'var/lib/claude-vm-push'));

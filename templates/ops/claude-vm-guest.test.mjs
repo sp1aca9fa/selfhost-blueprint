@@ -1017,12 +1017,14 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(fs.readlinkSync(r('usr/local/sbin/vm-loadtest')), join(LIBD, 'vm-loadtest.sh'));
   assert.equal(read(r('etc/claude-vm/repos.conf')), read(join(GUEST, 'repos.conf')));
   // W148: the sessions' folder, root 755, holds root 644 copies of repos.conf (the same bytes as root's) and
-  // qrun.conf, and nothing else; the old qrun.conf is not in /etc/claude-vm
+  // qrun.conf, and nothing else; the old qrun.conf is not in /etc/claude-vm. W135 part 2b (plan C2): and todo.conf,
+  // the same bytes as root's, for todo-file
   assert.equal(read(r('etc/claude-session/repos.conf')), read(r('etc/claude-vm/repos.conf')));
+  assert.equal(read(r('etc/claude-session/todo.conf')), read(join(GUEST, 'todo.conf')));
   assert.equal(fs.statSync(r('etc/claude-session')).mode & 0o777, 0o755);
-  for (const x of ['', '/repos.conf', '/qrun.conf']) assert.equal(owner(r(`etc/claude-session${x}`)), 'root', x);
-  for (const x of ['repos.conf', 'qrun.conf']) assert.equal(fs.lstatSync(r(`etc/claude-session/${x}`)).mode & 0o7777, 0o644, x);
-  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf']);
+  for (const x of ['', '/repos.conf', '/qrun.conf', '/todo.conf']) assert.equal(owner(r(`etc/claude-session${x}`)), 'root', x);
+  for (const x of ['repos.conf', 'qrun.conf', 'todo.conf']) assert.equal(fs.lstatSync(r(`etc/claude-session/${x}`)).mode & 0o7777, 0o644, x);
+  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf', 'todo.conf']);
   assert.ok(!fs.existsSync(r('etc/claude-vm/qrun.conf')));
   for (const u of ['claude-rc@.service', 'claude-tmux@.service']) assert.equal(read(r(`etc/systemd/system/${u}`)), read(join(GUEST, u)));
   assert.equal(read(r('etc/tmpfiles.d/claude-tmux.conf')), read(join(GUEST, 'claude-tmux.tmpfiles')));
@@ -1840,7 +1842,7 @@ test('guest-setup W148: the sessions\' folder: the old qrun.conf removed, a wron
   a = setup();
   assert.equal(a.code, 0, a.out);
   assert.equal(tail(a.out), 'guest-setup: OK');
-  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf']);
+  assert.deepEqual(fs.readdirSync(r('etc/claude-session')).sort(), ['qrun.conf', 'repos.conf', 'todo.conf']);
   assert.equal(read(tf), 'keep\n');
   assert.deepEqual(fs.readdirSync(td), ['k']);
   assert.equal(read(join(td, 'k')), 'keep\n');
@@ -3022,7 +3024,7 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
   fails('push-hidden', ['push-hidden'], PR, /^verify: push-request in a session: FAIL tools push-request FAIL push-request: selfhost-blueprint: not visible from this session \(or not cloned\)$/m);
   const st = read(r('var/lib/claude-vm/setup.sha'));
   w(join(S, 'x'), 'x\n'); // it removes the setup stamp: put back after
-  fails('a stray file', [], Q, /^verify: qrun in a session: FAIL unexpected files in \/etc\/claude-session: qrun\.conf repos\.conf x: run sudo claude-vm-install /m);
+  fails('a stray file', [], Q, /^verify: qrun in a session: FAIL unexpected files in \/etc\/claude-session: qrun\.conf repos\.conf todo\.conf x: run sudo claude-vm-install /m);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
   fs.rmSync(join(S, 'x')); w(r('var/lib/claude-vm/setup.sha'), st);
   fs.rmSync(r('usr/local/bin/push-request'));

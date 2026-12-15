@@ -1053,13 +1053,13 @@ done
 if [ "${#bad[@]}" = 0 ]; then check "sandboxed tools under the read block" 0
 else check "sandboxed tools under the read block" 1 "${#bad[@]} failed"; for b in "${bad[@]}"; do detail "$b"; done; fi
 # W148: the tools that read setup values, from their copies in /etc/claude-session (the deny above closes
-# /etc/claude-vm). qrun, with exactly its two files in the folder (plan R7; setup removes any other). With the push
+# /etc/claude-vm). qrun and todo-file, with exactly their three files in the folder (plan R7, W135 2b C2; setup removes any other). With the push
 # gate on (the pusher line in vmfetch's keys, plan decision 5): push-request status of the main checkout's repo,
 # the one the read block always shows the session (status only; A120 step 13 proves filing), and both repos.conf
 # copies equal.
 l="$(pl "tools qrun" "$P")" x="$(ls -A "$SCONF" 2>&1 | paste -sd' ')"
 if [ "$l" != "tools qrun ok" ]; then check "qrun in a session" 1 "${l:-tools qrun: not tried}"
-elif [ "$x" != "qrun.conf repos.conf" ]; then fail_install "qrun in a session" "unexpected files in /etc/claude-session: $x"
+elif [ "$x" != "qrun.conf repos.conf todo.conf" ]; then fail_install "qrun in a session" "unexpected files in /etc/claude-session: $x"
 else check "qrun in a session" 0; fi
 AK="$R/etc/ssh/authorized_keys/vmfetch"
 if [ ! -f "$AK" ]; then check "push-request in a session" 1 "no /etc/ssh/authorized_keys/vmfetch: whether the push gate is on is unknown"
