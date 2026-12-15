@@ -269,7 +269,14 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   (`vm-todo 1`, the key, kind, prefix, title or note, `from: <session repo>`, then the body) to a
   branch `vm/todo-<key>` of its own repo's list (the private repo todo.conf names: a submodule's or a
   nested clone's, or the repo itself), never a public repo, then files its push request; the owner
-  approves it on the phone and the PC's `actions-index.mjs build` files it (off until `vmIngest`). No
+  approves it on the phone and the PC's `actions-index.mjs build` files it (off until `vmIngest`). The
+  commit's whole message is `vm-todo: <kind> <prefix>: <title>` (a note: `vm-todo: note on <id>`) and the
+  PC files only an entry whose message matches its file byte for byte; kinds are the list's `vmKinds`
+  (default step, decision, comment, idea; never `waiting`), the body at most 20 lines, and a title
+  reading "your reply waits" is refused. The PC turns `vmIngest` on in a list only after one test
+  entry from that list's sessions, approved on the phone, files as expected; to roll back, it first
+  sets `vmIngest` false in every list, and only then is the box reverted (an older sync re-gates a
+  waiting tip and could pass it unapproved). No
   id is picked in the VM. Refused, with "put it in your reply": no list reachable (a worktree reaches
   no nested clone's `.git`, so a blueprint phone session puts its items in its reply), the gate off,
   20 entries that day, a title or body outside the grammar. The managed CLAUDE.md says so. `claude-vm
@@ -283,7 +290,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   for the others, in a worktree root makes in login mode, the main checkout in token mode): "todo-file
   in a session (<repo>)" fails unless a branch `verify-<n8>-todo-<key>` (never `vm/`, so the sync never
   carries it) is the one printed, in that list's git folder only, one commit on `origin/main` adding
-  only its entry with the nonce; in login mode the blueprint's worktree session must get the refusal
+  only its entry with the nonce, and `push-request <list>` on that branch (target its own name, which the box refuses) is listed by `vm-git-serve pusher requests <list>` run as vmfetch (the pair is deleted after); in login mode the blueprint's worktree session must get the refusal
   and write nothing. "todo-file moved no other ref" fails when a branch (but main, which the sync
   moves) changed in any repo's git folder or a verify branch appears where no list is. The verify
   branches are removed after, and each extra session is a real Claude call. "blueprint private hidden

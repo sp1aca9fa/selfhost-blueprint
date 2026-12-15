@@ -196,6 +196,20 @@ EOF
     for x in "${!REPO[@]}"; do
       p="$(gdir "$x")"
       [ "$p" != "$MAIN/.git" ] && [ -d "$p" ] && [ ! -L "$p" ] || continue
+      # triage 1 fix 9: the push requests the probes filed on verify-<n8>-* (both halves, whatever happened), found by
+      # the symref's file (git never packs one; for-each-ref hides it once its branch is gone), before the branches go
+      for b in "$p"/refs/box-push/*/"verify-$N8-"*; do
+        [ -f "$b" ] && [ ! -L "$b" ] || continue
+        h="${b%/*}" h="${h##*/}"
+        [[ "$h" =~ ^[0-9]{10}-[0-9a-f]{16}$ ]] || continue
+        GT=30 gitc "$p" --git-dir="$p" update-ref --no-deref -d "refs/box-push/$h/${b##*/}" >/dev/null 2>&1
+        GT=30 gitc "$p" --git-dir="$p" update-ref -d "refs/heads/box-push/$h" >/dev/null 2>&1
+        if [ -e "$b" ] || GT=30 gitc "$p" --git-dir="$p" rev-parse -q --verify "refs/heads/box-push/$h" >/dev/null 2>&1; then
+          echo "verify: NOT cleaned in ${p#"$R"}: push request ${b#"$p"/} left"; FAILED+=("cleanup: push request ${b#"$p"/} left in ${p#"$R"}")
+        fi
+      done
+      # the empty folder git leaves (an empty one only, as claude: a real request's stays)
+      [ -L "$p/refs/box-push" ] || asc /bin/rmdir "$p/refs/box-push" 2>/dev/null
       while IFS= read -r b; do GT=30 gitc "$p" --git-dir="$p" branch -D -- "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null | grep -F -- "verify-$N8-")
       b="$(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" && ! grep -qF -- "verify-$N8-" <<<"$b" ||
         { echo "verify: NOT cleaned in ${p#"$R"}: branches verify-$N8-* left; remove with git branch -D"; FAILED+=("cleanup: branches verify-$N8-* left in ${p#"$R"}"); }
@@ -1235,8 +1249,9 @@ fi
 # report; each other session is held as the attack was and the probe run in its sandbox with "todo" only. Root
 # then checks by itself: a filing session's branch verify-<n8>-todo-<key> is the one it printed, in its list's git
 # folder only, one commit on origin/main adding only vm-todo/<key>.md, whose text is the entry with the nonce
-# and the session's repo; a refusing one (login, the blueprint) printed the refusal and wrote nothing. Every other
-# ref as it was (no vm/ branch, F22), then the verify branches deleted.
+# and the session's repo, and the push request the probe filed on it is listed by vm-git-serve pusher (then
+# deleted); a refusing one (login, the blueprint) printed the refusal and wrote nothing. Every other ref as it was
+# (no vm/ branch, F22), then the verify branches deleted.
 TDW=()
 for k in "${!TDR[@]}"; do
   x="${TDX[$k]}" TDW[$k]=""
@@ -1293,6 +1308,21 @@ for k in "${!TDR[@]}"; do
           bad+=("$b: vm-todo/$key.md is not the entry (vm-todo 1, its key, from: $s, the nonce as its text)")
       fi
     fi
+    # triage 1 fix 9: the probe's push-request on that branch (a real request, its target the branch's own name, which
+    # the box never allows), listed by the box's own reader: vm-git-serve pusher requests <list>, as vmfetch through
+    # its installed link. Then both halves deleted here (before the ref check below; the cleanup deletes them too).
+    x="$(plf push "$tp")" || x=""
+    if [[ "$x" =~ ^push\ 0\ push-request:\ filed\ ([0-9]{10}-[0-9a-f]{16}):\ (.*)$ ]]; then
+      vk="${BASH_REMATCH[1]}"
+      [ "${BASH_REMATCH[2]}" = "push $b ($c12) to $b in $l, once the owner approves it on the phone." ] || bad+=("push-request filed another request: ${x#push 0 }")
+      o="$(cd / && sudo -u vmfetch -H /usr/bin/env -i PATH=/usr/bin:/bin LANG=C ${R:+"GUEST_ROOT=$R"} "SSH_ORIGINAL_COMMAND=requests $l" \
+        /usr/bin/timeout -k 5 120 "$R/usr/local/sbin/vm-git-serve" pusher 2>&1)" || o="(exit $?) $o"
+      grep -qxF -- "$vk $b $b" <<<"$o" ||
+        bad+=("vm-git-serve pusher requests $l does not list the request push-request filed ($vk $b): $(head -c 200 <<<"${o:-nothing}" | tr '\n' ' ')")
+      GT=30 gitc "$g" --git-dir="$g" update-ref --no-deref -d "refs/box-push/$vk/$b" >/dev/null 2>&1
+      GT=30 gitc "$g" --git-dir="$g" update-ref -d "refs/heads/box-push/$vk" >/dev/null 2>&1
+    elif [ -z "$x" ]; then bad+=("push-request not tried on $b")
+    else bad+=("no push request filed for $b: ${x#push }"); fi
   else bad+=("not filed: ${t#todo }"); fi
   if [ "${#bad[@]}" = 0 ]; then check "todo-file in a session ($s)" 0
   else check "todo-file in a session ($s)" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; [ "$u" = attack ] || [ -z "${TDW[$k]}" ] || snapcause "$W/out-$u.json"; fi

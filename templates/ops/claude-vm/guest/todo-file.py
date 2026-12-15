@@ -22,6 +22,14 @@ Checks before anything is written, in this order (plan C2): the push gate on; th
 in the list's read-only copy (/opt/claude-vm/todo/<repo>/current/<actions dir>); the grammar; the owner-line
 refusal; the cap. The PC checks all of it again (plan C4): these walls only spare the owner a tap on a bad entry.
 
+The kinds an entry may have (triage w135-2b fix 3): the list's _config.json "vmKinds" (default VM_KINDS), never
+"waiting" (Claude's build queue), and only kinds that are sections there. No _config.json in the copy: the index's
+default sections, as actions-index.mjs reads a list without one.
+
+The commit message is the entry's one line and nothing else (fix 1), the line the owner approves on the phone:
+"vm-todo: <kind> <prefix>: <title>" or "vm-todo: note on <id>". The PC files an entry only when its message is that
+line, rebuilt from the entry, byte for byte.
+
 --verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
 never carries it; no push gate check, no push-request.
 """
@@ -43,8 +51,12 @@ PUSH_REQUEST = os.path.join(os.path.dirname(os.path.realpath(__file__)), "push-r
 GITC = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=false"]
 NOLIST = "no list reachable from here: put it in your reply"
 # The grammar (plan C2 check 4; the PC's filer holds the same, plan C4). TITLE_MAX is under actions-index.mjs's
-# TITLE_MAX (160); PREFIX and the <kind>- refusal are newUnlocked's.
-TITLE_MAX, BODY_LINES, LINE_MAX, BODY_BYTES, CAP, LIST_DAYS = 150, 28, 300, 4096, 20, 30
+# TITLE_MAX (160) and counted the same way, in UTF-16 units (JavaScript's length; fix 5); PREFIX and the <kind>-
+# refusal are newUnlocked's. BODY_LINES 20 (fix 8): the longest entry quoted in an item is 32 lines, so a reply fits
+# under actions-index.mjs's 40-line cap.
+TITLE_MAX, BODY_LINES, LINE_MAX, BODY_BYTES, CAP, LIST_DAYS = 150, 20, 300, 4096, 20, 30
+VM_KINDS = ["step", "decision", "comment", "idea"]  # _config.json "vmKinds" when it holds none
+INDEX_KINDS = ["step", "check", "decision", "comment", "idea"]  # actions-index.mjs DEFAULT_CONFIG's sections
 TITLE_BAD = set("[]*<>|\\`")
 PREFIX = re.compile(r"^[A-Za-z][A-Za-z-]*$")
 ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
@@ -158,13 +170,22 @@ def the_list(gate):
 
 
 def copy_of(lst, paths):
-    """The kinds (_config.json's sections) and the id prefixes in use, from root's read-only copy of the list."""
+    """The kinds an entry may have (vmKinds, minus waiting, that are sections) and the id prefixes in use, from root's
+    read-only copy of the list."""
     if len(paths) < 2:
         die(f"todo.conf names no actions folder for {lst}: {NOLIST}")
     d = f"{COPY}/{lst}/current/{paths[1]}"
     try:
-        with open(f"{d}/_config.json", encoding="utf-8") as f:
-            kinds = {s["kind"] for s in json.load(f)["sections"]}
+        try:
+            with open(f"{d}/_config.json", encoding="utf-8") as f:
+                config = json.load(f)
+            sections = {s["kind"] for s in config["sections"]}
+        except FileNotFoundError:
+            config, sections = {}, set(INDEX_KINDS)
+        vm = config.get("vmKinds")
+        if not (isinstance(vm, list) and all(isinstance(k, str) for k in vm)):
+            vm = VM_KINDS  # missing or not a list of kinds: the default; the PC refuses what its config does not allow
+        kinds = {k for k in vm if k != "waiting" and k in sections}
         prefixes = set()
         for n in os.listdir(d):
             if n.endswith(".md") and os.path.isfile(f"{d}/{n}"):
@@ -173,27 +194,38 @@ def copy_of(lst, paths):
                 m = re.search(r"^id: *(\S+)$", head, re.M)
                 if m and ID.match(m.group(1)):
                     prefixes.add(ID.match(m.group(1)).group(1))
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({e.__class__.__name__}): {NOLIST}")
     return kinds, prefixes
 
 
 def hidden(s):
     """A Unicode control or format character (bidi marks, a tab, a zero-width space), or a line or paragraph
-    separator (Python's splitlines would split there, JavaScript's split('\\n') not): hidden text."""
-    return next((f"U+{ord(ch):04X}" for ch in s if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")), None)
+    separator (Python's splitlines would split there, JavaScript's split('\\n') not): hidden text. Cs: a lone
+    surrogate, an argument's bytes that are not UTF-8 (refused here, not a traceback at the write)."""
+    return next((f"U+{ord(ch):04X}" for ch in s if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs")), None)
+
+
+def utf16_len(s):
+    """JavaScript's length (UTF-16 units), which actions-index.mjs's TITLE_MAX counts: an emoji is 2 (fix 5)."""
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def check_title(title):
     if not title.strip() or title != title.strip():
         die("the title is empty or starts or ends with a space")
-    if len(title) > TITLE_MAX:
-        die(f"the title is over {TITLE_MAX} characters")
+    if utf16_len(title) > TITLE_MAX:
+        die(f"the title is over {TITLE_MAX} characters (UTF-16 units: an emoji counts 2)")
     if hidden(title):
         die(f"the title holds a hidden character ({hidden(title)})")
-    bad = sorted(set(title) & TITLE_BAD)
-    if bad or title.startswith("#"):
-        die("the title holds " + (" ".join(bad) if bad else "# at its start") + " (none of [ ] * < > | \\ ` and no # first)")
+    # Raw and after NFKC (fix 6a), as the PC checks: a fullwidth ［ or ＃ is one.
+    norm = unicodedata.normalize("NFKC", title)
+    bad = sorted((set(title) | set(norm)) & TITLE_BAD)
+    if bad or norm.startswith("#"):
+        die("the title holds " + (" ".join(bad) if bad else "# at its start") + " (none of [ ] * < > | \\ ` and no # first, fullwidth forms included)")
+    # The index's own flag (fix 3): a title must not fake it. NFKC, case folding and runs of spaces as one.
+    if "your reply waits" in re.sub(r"\s+", " ", norm.casefold()):
+        die("the title holds \"your reply waits\", the index's own flag: reword it")
 
 
 def read_body(need):
@@ -242,17 +274,17 @@ def file_entry(args, verify):
     if cmd == "new":
         _, kind, prefix, title = args
         if kind not in kinds:
-            die(f"kind '{kind}' is not a section of {lst}'s list ({' '.join(sorted(kinds))})")
+            die(f"kind '{kind}' is not one a VM entry may have in {lst}'s list ({' '.join(sorted(kinds))})")
         if not PREFIX.match(prefix) or prefix in {f"{k}-" for k in kinds} or prefix not in prefixes:
             die(f"prefix '{prefix}' is not one {lst}'s list uses ({' '.join(sorted(prefixes))})")
         check_title(title)
-        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"vm-todo: {title}"
+        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"vm-todo: {kind} {prefix}: {title}"
     else:
         m = ID.match(args[1])
         if not m:
             die(f"'{args[1]}' is not an item id (letters, then 1 to 6 digits)")
         if "comment" not in kinds:
-            die(f"{lst}'s list has no comment section: a note cannot be filed")
+            die(f"{lst}'s list takes no comment from the VM (a section and vmKinds): a note cannot be filed")
         head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"vm-todo: note on {args[1]}"
     body = read_body(need=cmd == "note")
     lt = time.localtime()
@@ -270,7 +302,7 @@ def file_entry(args, verify):
     sub = g("mktree", "-z", inp=f"100644 blob {blob}\t{key}.md\0".encode()).strip()
     top = g("ls-tree", "-z", base).encode() + f"040000 tree {sub}\tvm-todo\0".encode()
     tree = g("mktree", "-z", inp=top).strip()
-    commit = g("commit-tree", "--no-gpg-sign", tree, "-p", base, "-m", msg).strip()
+    commit = g("commit-tree", "--no-gpg-sign", tree, "-p", base, "-m", msg).strip()  # the message: msg and one \n
     branch = f"verify-{verify}-todo-{key}" if verify else f"vm/todo-{key}"
     g("update-ref", f"refs/heads/{branch}", commit, "")  # create only: an existing ref fails
     print(f"todo-file: {branch} {commit[:12]} in {lst}")

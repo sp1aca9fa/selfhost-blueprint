@@ -1069,8 +1069,8 @@ async function loadIngest() {
   }
 }
 
-// build: the build, then the filer, then the build again when it filed; ingest: the filer, then the build when it
-// filed. All in one hold of the lock. The filer's own errors are its lines, never this run's exit status.
+// build: the build, then the filer, then the build again when it filed (an item or a refusal's notice item); ingest:
+// the filer, then the build when it filed. All in one hold of the lock. The filer's own errors are its lines, never this run's exit status.
 async function buildAndIngest(path, cmd) {
   const on = loadConfig(itemsDir(path)).vmIngest === true;
   const mod = on ? await loadIngest() : null;
@@ -1080,7 +1080,7 @@ async function buildAndIngest(path, cmd) {
     if (!mod) return undefined;
     const got = mod.ingest(path);
     for (const l of got.lines) process.stdout.write(`${l}\n`);
-    if (got.filed) build(path);
+    if (got.filed || got.notices) build(path);
     if (got.paths.length) process.stdout.write(`ingest: commit these now: ${got.paths.join(' ')}\n`);
     return undefined;
   });

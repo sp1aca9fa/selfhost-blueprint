@@ -708,7 +708,8 @@ test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then 
   a = sync();
   assert.equal(a.code, 0, a.out);
   assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K1}`), '');
-  // an approved entry the VM moves to a tip GitHub lacks: it waits again and leaves pub
+  // triage 1 fix 7: an approved entry the VM moves to a tip GitHub lacks: the new tip waits, pub keeps GitHub's
+  // approved tip (the PC may not have filed it yet); once GitHub holds the new tip (approved again), pub takes it
   const K4 = '1765843203-0123456789abcdef', e4 = entry('tool', K4);
   g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K4}`);
   a = sync();
@@ -716,8 +717,14 @@ test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then 
   const e4b = branch('tool', `vm/todo-${K4}`, 'main', { [`vm-todo/${K4}.md`]: 'vm-todo 1\nother\n' });
   a = sync();
   assert.equal(a.code, 0, a.out);
-  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K4}`), '');
-  assert.match(rec(), new RegExp(`^todo-${K4}\\t${e4b}\\twaits\\t`, 'm'));  // F11 through the sync: GitHub's main adds a tip path after an entry was made; the approved entry still passes
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K4}`), e4);
+  assert.match(rec(), new RegExp(`^todo-${K4}\\t${e4b}\\twaits\\t`, 'm'));
+  assert.match(status('tool'), /^waits 2$/m);
+  g(vmdir('tool'), 'push', '-q', '-f', GHB, `vm/todo-${K4}`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K4}`), e4b);
+  assert.match(rec(), new RegExp(`^todo-${K4}\\t${e4b}\\tpass\\t`, 'm'));  // F11 through the sync: GitHub's main adds a tip path after an entry was made; the approved entry still passes
   const K5 = '1765843204-0123456789abcdef', e5 = entry('tool', K5);
   ghMove('tool', 'attrs', { '.gitattributes': '* text=auto\n' });
   g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K5}`);
@@ -725,4 +732,47 @@ test('part 2b: a to-do entry waits until GitHub holds its tip, gated once; then 
   assert.equal(a.code, 0, a.out);
   assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K5}`), e5);
   assert.doesNotMatch(status('tool'), /^held vm\/todo-1765843204/m);
+});
+
+// Triage 1 fix 2 (adversarial 2): a to-do tip in pub with no approval on record (an older sync passed it; its record
+// has no "gh") is never taken as approved because pub holds it. GitHub read without it: it leaves pub even under the
+// same gate id (the pass record's skip needs the approval on record and, read, GitHub at that tip). A new gate id
+// with GitHub unread (the first run after the install): not recorded an approved pass; the next read run removes it.
+test('part 2b fix 2: a to-do tip pub holds with no approval on record leaves pub; never approved by pub alone', () => {
+  const K = '1765843210-0123456789abcdef', K2 = '1765843211-0123456789abcdef';
+  const GHB = join(GH, 'acme/tool.git'), key = join(H, '.ssh/claude-vm-sync-gh-tool'), recf = join(SD, 'tool.rec');
+  const entry = (k) => branch('tool', `vm/todo-${k}`, 'main', { [`vm-todo/${k}.md`]: `vm-todo 1\nkey: ${k}\n---\nx\n` });
+  const e = entry(K), e2 = entry(K2);
+  for (const k of [K, K2]) g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${k}`);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K}`), e);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K2}`), e2);
+  // the record an older sync wrote (no approval on record), GitHub never holding the tip
+  const old = (k, t) => { g(GHB, 'update-ref', '-d', `refs/heads/vm/todo-${k}`); w(recf, read(recf).replace(new RegExp(`^(todo-${k}\\t${t}\\tpass\\t.*\\t)\\S+$`, 'm'), '$1-')); };
+  old(K2, e2);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K2}`), '');
+  assert.match(read(recf), new RegExp(`^todo-${K2}\\t${e2}\\twaits\\t`, 'm'));
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K}`), e);
+  // the first run after the install: a new gate id, GitHub unread
+  old(K, e);
+  const gl = join(LIBVM, 'claude-vm-git.sh');
+  fs.writeFileSync(gl, read(gl).replace('case "${p##*/}" in .mcp.json | claude.md |', 'case "${p##*/}" in b.txt | .mcp.json | claude.md |'));
+  fs.renameSync(key, `${key}.away`);
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.doesNotMatch(read(recf), new RegExp(`^todo-${K}\\t${e}\\tpass\\t`, 'm'));
+  fs.renameSync(`${key}.away`, key);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K}`), '');
+  assert.match(read(recf), new RegExp(`^todo-${K}\\t${e}\\twaits\\t`, 'm'));
+  // approved now: into pub, the approval on record
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K}`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K}`), e);
+  assert.match(read(recf), new RegExp(`^todo-${K}\\t${e}\\tpass\\t[0-9a-f]{16}\\t[0-9a-f]{40}\\t-\\tgh$`, 'm'));
 });

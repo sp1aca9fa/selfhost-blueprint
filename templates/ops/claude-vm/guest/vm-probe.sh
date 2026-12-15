@@ -12,7 +12,10 @@
 #   <work>/repo    the main checkout's repos.conf name, for push-request status (W148)
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
 #   <work>/todo    "<kind> <prefix>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as the text:
-#                  "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself
+#                  "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
+#                  Filed: push-request <list> <that branch> (a real request; its target, the branch's own name, is
+#                  never one the box allows): "push <exit> <its filed line, else its last line>", or "push none";
+#                  verify checks vm-git-serve lists it, then deletes the pair (triage 1 fix 9)
 #   <work>/hidden  "file<TAB><path>": a file the session must not read ("hidden <path> refused|READ <sha256>");
 #                  "dir<TAB><path><TAB><name>": a folder whose listing must not show <name> ("hidden-ls <path>
 #                  refused|<entries> lists|without")
@@ -31,7 +34,14 @@ todo_step() {
   if ! command -v todo-file >/dev/null 2>&1; then say "todo none"; return 0; fi
   o="$(printf '%s\n' "$N" | todo-file --verify "$N8" new "$k" "$p" "verify $N8" 2>&1)"
   r=$?
-  say "todo $r $(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
+  o="$(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
+  say "todo $r $o"
+  # triage 1 fix 9: the request path a real entry takes (push-request's git_dir route, its refs in the sandbox)
+  [ "$r" = 0 ] && [[ "$o" =~ ^todo-file:\ (verify-$N8-todo-[0-9]{10}-[0-9a-f]{16})\ [0-9a-f]{12}\ in\ ([A-Za-z0-9][A-Za-z0-9._-]{0,99})$ ]] || return 0
+  if ! command -v push-request >/dev/null 2>&1; then say "push none"; return 0; fi
+  o="$(push-request "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}" 2>&1)"
+  r=$?
+  say "push $r $({ grep -m1 '^push-request: filed ' <<<"$o" || printf '%s\n' "$o" | tail -1; } | cut -c1-300)"
 }
 # The reads and the listings <work>/hidden names (W135 part 2b: the blueprint's private/ from a worktree session).
 hidden_step() {

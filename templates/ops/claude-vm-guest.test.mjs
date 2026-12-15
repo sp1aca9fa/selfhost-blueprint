@@ -38,6 +38,9 @@ if [ "$1" = -l ]; then
   if [ -f "$FAKE/sudo-allowed" ]; then echo "User claude may run the following commands on vm:"; else echo "User claude is not allowed to run sudo on vm."; fi
   exit 0
 fi
+# triage 1 fix 9: vm-verify runs vm-git-serve pusher as vmfetch (the box's user for it): here as the test's user,
+# with the test's TMPDIR (the VM's /tmp is writable; the test's may not be)
+if [ "$1 $2 $3 $4 $5" = "-u vmfetch -H /usr/bin/env -i" ]; then shift 5; exec /usr/bin/env -i "TMPDIR=$TMPDIR" "$@"; fi
 [ "$1 $2 $3 $4 $5" = "-u claude -H /usr/bin/env -i" ] || { echo "sudo stub: unexpected: $*" >&2; exit 99; }
 shift 5
 [ ! -f "$FAKE/umask" ] || umask "$(cat "$FAKE/umask")"  # pam_umask in the VM: claude's 002
@@ -2330,7 +2333,16 @@ if os.environ.get("ARGV0") == "apply-seccomp":
             open(FAKE + "/todo-wrap/todo-file", "w").write("#!/bin/sh\\ncat >/dev/null\\nprintf 'x\\\\n' | exec %s/usr/local/bin/todo-file \\"$@\\"\\n" % R)
             os.chmod(FAKE + "/todo-wrap/todo-file", 0o755)
             pth = [FAKE + "/todo-wrap"] + pth
-        p = subprocess.run(["/bin/bash", args[-5] if tm else args[-4], N, W, M, "todo"], capture_output=True, text=True, env={**os.environ, "PATH": ":".join(pth)})
+        # triage 1 fix 9: push-deny: a filing push-request fails as a sandbox deny on its refs would (todo-file's own
+        # calls go through)
+        if "push-deny" in faults:
+            os.makedirs(FAKE + "/push-wrap", exist_ok=True)
+            open(FAKE + "/push-wrap/push-request", "w").write("#!/bin/sh\\ncase \\"$1\\" in status|state|where|-*) exec %s/usr/local/bin/push-request \\"$@\\" ;; esac\\necho 'push-request: cannot make the snapshot branch box-push/x' >&2\\nexit 1\\n" % R)
+            os.chmod(FAKE + "/push-wrap/push-request", 0o755)
+            pth = [FAKE + "/push-wrap"] + pth
+        # triage 1 fix 9: a writable TMPDIR, as Claude Code's sandbox gives its Bash (push-request's mktemp)
+        os.makedirs(FAKE + "/session-tmp", exist_ok=True)
+        p = subprocess.run(["/bin/bash", args[-5] if tm else args[-4], N, W, M, "todo"], capture_output=True, text=True, env={**os.environ, "PATH": ":".join(pth), "TMPDIR": FAKE + "/session-tmp"})
         if "todo-public" in faults and not os.path.exists(FAKE + "/todo-public-done"):
             pg = R + "/home/claude/code/tora-v2/.git"
             g("--git-dir=" + pg, "update-ref", "refs/heads/verify-%s-todo-x" % N[:8], g("--git-dir=" + pg, "rev-parse", "refs/heads/main"))
@@ -2361,7 +2373,7 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         else "FAIL push-request: '%s' is not a repo name" % pr if not pr else "FAIL push-request: %s: not visible from this session (or not cloned)" % pr if "push-hidden" in faults else "ok"))
     tp = todo_step()
     if tp:
-        out += [l for l in tp.stdout.splitlines() if l.startswith("todo ")]
+        out += [l for l in tp.stdout.splitlines() if l.startswith(("todo ", "push "))]
     # W135 part 2b: <work>/hidden (the blueprint's private/ from the worktree session): refused, or hidden-read: the
     # real file read; hidden-copy: only the sandbox's own empty copy; hidden-ls: the folder listed with .git in it
     if os.path.exists(W + "/hidden"):
@@ -3111,6 +3123,13 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
 // main checkout files too.
 const PUSHER = 'PUSHER_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPusherKeyOfTheBoxForVmGitServePusher0123456789"';
 const verifyRefs = () => PRIV.flatMap((x) => git(H(TODO_DIR[x]), 'for-each-ref', '--format=%(refname)', 'refs/heads/').split('\n').filter((l) => l.includes('verify-')));
+// triage 1 fix 9: the push requests' refs (both halves) in each list's git folder; a symref whose branch is gone is
+// hidden from for-each-ref, so its file is looked for too
+const boxPush = () => PRIV.flatMap((x) => {
+  const d = git(H(TODO_DIR[x]), 'rev-parse', '--absolute-git-dir').trim(), sym = join(d, 'refs/box-push');
+  return [...git(H(TODO_DIR[x]), 'for-each-ref', '--format=%(refname)', 'refs/heads/box-push/').split('\n').filter(Boolean),
+    ...(fs.existsSync(sym) ? fs.readdirSync(sym, { recursive: true }).map((n) => `${sym}/${n}`).filter((n) => fs.lstatSync(n).isFile()) : [])];
+});
 test('vm-verify part 2b: todo-file in each list\'s session, checked by root and removed; the blueprint\'s worktree session refused and private/ hidden; each fault a FAIL', () => {
   const env0 = read(join(LIBD, 'setup.env'));
   w(join(LIBD, 'setup.env'), `${env0.replace(/^PUSHER_PUBKEY=.*\n/m, '')}${PUSHER}\n`);
@@ -3129,12 +3148,15 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   assert.deepEqual(pc.map((c) => c.args.at(-1) === 'todo'), [false, true, true, true]);
   assert.equal(read(f('hold-end')), '-15\n'.repeat(4));
   assert.deepEqual(verifyRefs(), []);
+  assert.deepEqual(boxPush(), []);
   assert.deepEqual(changed(before, tidy()), []);
   const T = (s) => `todo-file in a session (${s})`, MV = 'todo-file moved no other ref', HD = 'blueprint private hidden from a worktree session';
   const bad = [];
   for (const [faults, first, re] of [
     [['todo-none'], T('selfhost-blueprint'), /^verify: todo-file in a session \(saku\): FAIL no todo-file in the session, the push gate on$/m],
     [['todo-body'], T('saku'), new RegExp(`^verify: todo-file in a session \\(kanri\\): FAIL verify-${N8}-todo-\\S+: vm-todo/\\S+\\.md is not the entry `, 'm')],
+    // triage 1 fix 9: no request made (a sandbox deny on the snapshot refs)
+    [['push-deny'], T('saku'), new RegExp(`^verify: todo-file in a session \\(saku\\): FAIL no push request filed for verify-${N8}-todo-\\S+: 1 push-request: cannot make the snapshot branch box-push/x$`, 'm')],
     [['todo-public'], MV, new RegExp(`^verify: ${MV}: FAIL /home/claude/code/tora-v2/\\.git: refs/heads/verify-${N8}-todo-x \\(no list of a session there\\)$`, 'm')],
     [['todo-refused-ref'], T('selfhost-blueprint'), new RegExp(`^verify: ${T('selfhost-blueprint').replace(/[()]/g, '\\$&')}: FAIL a branch made in /home/claude/code/selfhost-blueprint/private/\\.git: refs/heads/verify-${N8}-todo-x$`, 'm')],
     [['todo-moved'], MV, new RegExp(`^verify: ${MV}: FAIL now /home/claude/code/kanri/\\.git refs/heads/moved-by-session [0-9a-f]{40}$`, 'm')],
@@ -3147,6 +3169,17 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${first}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
     else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`${faults}: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
   }
+  // triage 1 fix 9: the box reads saku's list through its checkout, whose git folder is not the one repos.conf's row
+  // names (where todo-file and push-request write): the request is not listed, a FAIL; both halves removed after
+  const sp = H('code/saku/private/.git'), sp0 = read(sp), mods = H('code/saku/.git/modules');
+  fs.cpSync(join(mods, 'plugins'), join(mods, 'plugins-other'), { recursive: true });
+  w(sp, sp0.replace('modules/plugins', 'modules/plugins-other'));
+  const d = verify('login');
+  w(sp, sp0);
+  fs.rmSync(join(mods, 'plugins-other'), { recursive: true });
+  const nl = new RegExp(`^verify: todo-file in a session \\(saku\\): FAIL vm-git-serve pusher requests saku-private does not list the request push-request filed \\([0-9]{10}-[0-9a-f]{16} verify-${N8}-todo-[0-9]{10}-[0-9a-f]{16}\\): `, 'm');
+  if (d.code !== 1 || tail(d.out) !== `vm-verify: FAIL ${T('saku')}` || !nl.test(d.out)) bad.push(`git_dir row: exit ${d.code}\n${d.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  else if (verifyRefs().length || boxPush().length || changed(before, tidy()).length) bad.push(`git_dir row: not cleaned: ${verifyRefs().join(' ')} ${boxPush().join(' ')} ${changed(before, tidy()).join('; ')}`);
   // only the sandbox's own (empty) copy read: a note, not a FAIL
   const c = verify('login', ['hidden-copy']);
   if (c.code !== 0 || !/^verify: {3}\S+\/selfhost-blueprint\/private\/\S+: the session read only the sandbox's own copy$/m.test(c.out)) bad.push(`hidden-copy: exit ${c.code}\n${c.out}`);

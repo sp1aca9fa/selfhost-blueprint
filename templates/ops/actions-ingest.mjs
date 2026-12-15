@@ -16,16 +16,30 @@
 // - The ledger actions/vm-filed.txt, append-only, written after the item, one line per entry seen:
 //   "<key> <blob> <commit> filed <ID> <date>" or "<key> <blob> <commit> refused <why> <date>". A key in it is
 //   skipped; a crash between the item and its line is found by the item's provenance line ("recovered").
+// - What the owner approved is what is filed (triage w135-2b fix 1): the commit's message must be the one line
+//   todo-file writes, rebuilt here from the entry, byte for byte ("vm-todo: <kind> <prefix>: <title>" or
+//   "vm-todo: note on <id>", then one newline, no body): the phone's approval page shows that message.
+// - Only kinds the list allows from the VM (fix 3): _config.json "vmKinds" (default VM_KINDS), never "waiting".
+// - Refused only for what the entry is (Refused); a passing error, or a parent not on main yet, leaves it waiting:
+//   no ledger line, tried again next run (fix 4), so an approved entry is never lost to a hiccup.
+// - Each key refused into the ledger gets one notice item in VM_GROUP (fix 6b): its key, branch and the reason in
+//   the filer's own words, never the entry's text.
 // - It writes files only: the session commits them by name (the paths are printed).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
-import { VM_GROUP, highestId, itemsDir, loadConfig, loadItems, localDate, newItem, outputFiles, withLock } from './actions-index.mjs';
+import { VM_GROUP, headerProblems, highestId, itemsDir, loadConfig, loadItems, localDate, newItem, outputFiles, withLock } from './actions-index.mjs';
 
 export const LEDGER = 'vm-filed.txt';
-// The entry grammar (plan C2, the same on the VM): sizes in bytes, lengths in characters.
-export const LIMITS = { commit: 4096, blob: 8192, title: 150, lines: 28, line: 300, body: 4096 };
+// The entry grammar (plan C2, the same on the VM, todo-file.py): sizes in bytes; the title in UTF-16 units, as
+// actions-index.mjs's TITLE_MAX counts it (fix 5: an emoji is 2); body lines in code points. lines 20 (fix 8): the
+// longest entry quoted in an item is 32 lines, so a reply fits under ITEM_MAX_LINES (40).
+export const LIMITS = { commit: 4096, blob: 8192, title: 150, lines: 20, line: 300, body: 4096 };
+// The kinds an entry may have when _config.json holds no "vmKinds" (fix 3); "waiting" is refused even if listed.
+export const VM_KINDS = ['step', 'decision', 'comment', 'idea'];
+// The index's own flag (actions-index.mjs itemLine): a title must not fake it (fix 3).
+export const fakesFlag = (t) => t.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').includes('your reply waits');
 const KEY = /^(\d{10})-[0-9a-f]{16}$/;
 const REF = /^refs\/remotes\/(box|origin)\/vm\/todo-(\d{10}-[0-9a-f]{16})$/;
 const NOTE_ID = /^[A-Za-z][A-Za-z-]*\d{1,6}$/;
@@ -37,8 +51,13 @@ const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const TITLE_BAD = /[[\]*<>|\\`]/;
 const MAINS = ['refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/box/main'];
 
-class Refused extends Error {}
-const refuse = (why) => { throw new Refused(why); };
+// `plain`: the reason without any part of the entry (a prefix, an id), for the notice item (fix 6b).
+class Refused extends Error {
+  constructor(why, plain = why) { super(why); this.plain = plain; }
+}
+const refuse = (why, plain = why) => { throw new Refused(why, plain); };
+// Injection points for the tests only (actions-ingest.test.mjs).
+export const testHooks = {};
 
 // No GIT_* variable passed on: an exported GIT_DIR or GIT_WORK_TREE would point git at another repo.
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
@@ -77,11 +96,16 @@ export function parseEntry(text, key) {
   if (f.key !== key) refuse('its key is not the branch\'s');
   if (!PREFIX.test(f.prefix)) refuse('bad prefix');
   if (!FROM.test(f.from)) refuse('bad from');
-  if (f.note !== undefined && !NOTE_ID.test(f.note)) refuse('bad note id');
+  if (f.note !== undefined) {
+    if (!NOTE_ID.test(f.note)) refuse('bad note id');
+    // todo-file writes these for a note; the approved line "vm-todo: note on <id>" names nothing else.
+    if (f.kind !== 'comment' || !f.note.startsWith(f.prefix) || !/^\d+$/.test(f.note.slice(f.prefix.length))) refuse('a note not of kind comment with its id\'s prefix');
+  }
   if (f.title !== undefined) {
     const t = f.title;
-    if (!t || [...t].length > LIMITS.title) refuse(`title empty or over ${LIMITS.title} characters`);
+    if (!t || t.length > LIMITS.title) refuse(`title empty or over ${LIMITS.title} characters`);
     if (TITLE_BAD.test(t) || TITLE_BAD.test(t.normalize('NFKC')) || /^#/.test(t.normalize('NFKC'))) refuse('a character the title may not hold');
+    if (fakesFlag(t)) refuse('the title holds "your reply waits", the index\'s own flag');
   }
   const body = lines.slice(7);
   const bodyText = body.join('\n');
@@ -95,6 +119,9 @@ export function parseEntry(text, key) {
   if (f.note !== undefined && !bodyText.trim()) refuse('an empty note');
   return { ...f, body: bodyText };
 }
+
+/** The commit message todo-file writes for an entry, the one line the owner approves (fix 1), with its newline. */
+export const subjectOf = (e) => `vm-todo: ${e.note !== undefined ? `note on ${e.note}` : `${e.kind} ${e.prefix}: ${e.title}`}\n`;
 
 /** The item text: the provenance line, then the body in a fenced block, every line indented two spaces. */
 export function quoted(provenance, body) {
@@ -157,6 +184,10 @@ export function ingest(indexPath, { now = new Date() } = {}) {
       say('off');
       return out;
     }
+    if (config.vmKinds !== undefined && !(Array.isArray(config.vmKinds) && config.vmKinds.every((k) => typeof k === 'string'))) {
+      say('failed: _config.json "vmKinds" must be a list of kinds: nothing filed');
+      return out;
+    }
     const cwd = dirname(resolve(indexPath));
     if (!gitOk(cwd, ['rev-parse', '--git-dir'])) {
       say('skipped: the list is not in a git repository');
@@ -199,12 +230,28 @@ function fileAll(indexPath, config, cwd, now, out, say) {
     appendFileSync(ledgerPath, `${key} ${blob} ${commit} ${what} ${date}\n`);
     wrote = true;
   };
+  const notices = [];
   for (const key of [...entries.keys()].sort()) { // oldest key first (its first part is the time)
     const commits = entries.get(key);
     const branch = `vm/todo-${key}`;
     const known = ledger.get(key);
     if (known && [...commits.keys()].every((c) => known.has(c))) continue;
-    const no = (why, blob = '-') => {
+    const no = (why, blob = '-', plain = why) => {
+      // The notice first (it is found again by its mark, so a stop before the ledger line makes no second one);
+      // a key refused before (key reused) had its notice, or its item.
+      // A notice that fails on a passing error: no ledger line either, so both are tried again next run.
+      if (!known) {
+        let n;
+        try {
+          n = notice(indexPath, dir, config, key, branch, plain, date);
+        } catch (err) {
+          say(`waiting ${branch}: refused (${why}), its notice not filed: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
+          out.waiting += 1;
+          return;
+        }
+        if (n.id && existsSync(join(dir, `${n.id}.md`))) notices.push(n.id); // a recovered one may be done already
+        say(n.id ? `notice ${n.id} for ${branch}` : `no notice for ${branch}: ${n.why}`);
+      }
       for (const c of commits.keys()) if (!known?.has(c)) record(key, blob, c, `refused ${why}`);
       say(`refused ${branch}: ${why}`);
       out.refused += 1;
@@ -224,7 +271,11 @@ function fileAll(indexPath, config, cwd, now, out, say) {
     let blob = '-';
     try {
       const got = checkEntry(cwd, key, commit, now);
-      if (got === 'waiting') { out.waiting += 1; continue; }
+      if (got.waiting) {
+        say(`waiting ${branch}: ${got.waiting}`);
+        out.waiting += 1;
+        continue;
+      }
       blob = got.blob;
       const id = fileEntry(indexPath, dir, config, got.entry, provenance(repoName(cwd, remote), key, localDate(new Date(Number(KEY.exec(key)[1]) * 1000))), date);
       record(key, blob, commit, `filed ${id}`);
@@ -232,18 +283,29 @@ function fileAll(indexPath, config, cwd, now, out, say) {
       say(`filed ${id} (${branch})`);
       out.filed += 1;
     } catch (err) {
-      no(err instanceof Refused ? err.message : `error: ${String(err.message).split('\n')[0].slice(0, 200)}`, blob);
+      if (err instanceof Refused) {
+        no(err.message, blob, err.plain);
+      } else { // a passing error (a git or disk hiccup): not the entry's fault, so no ledger line; tried again next run
+        say(`waiting ${branch}: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
+        out.waiting += 1;
+      }
     }
   }
   say(out.filed + out.refused + out.waiting ? `${out.filed} filed, ${out.refused} refused, ${out.waiting} waiting` : 'nothing new');
+  out.notices = notices.length;
+  for (const id of notices) out.paths.push(join(dir, `${id}.md`));
   if (wrote) out.paths.push(ledgerPath);
-  if (out.filed) {
+  if (out.filed || notices.length) {
     for (const f of outputFiles(indexPath, config)) out.paths.push(f.path, join(dir, f.last));
   }
 }
 
 function findFiled(dir, key) {
-  const mark = new RegExp(`^From Claude's VM \\(.*, entry ${key}\\):`, 'm'); // column 0: never a quoted body line
+  return findMark(dir, new RegExp(`^From Claude's VM \\(.*, entry ${key}\\):`, 'm')); // column 0: never a quoted body line
+}
+
+// The first item (or detail/ file) whose text the mark matches: its id.
+function findMark(dir, mark) {
   for (const i of loadItems(dir)) if (i.header?.id && mark.test(i.text)) return i.header.id;
   const det = join(dir, 'detail');
   if (existsSync(det)) {
@@ -252,15 +314,22 @@ function findFiled(dir, key) {
   return null;
 }
 
-// The shape (S2): one commit, its parent on main, adding exactly vm-todo/<key>.md (mode 100644), within the sizes.
+// The shape (S2): one commit, its parent on main, adding exactly vm-todo/<key>.md (mode 100644), within the sizes, its
+// message the entry's own line (fix 1). { blob, entry }, or { waiting: why } while its parent is not on main here.
 function checkEntry(cwd, key, commit, now) {
   if (git(cwd, ['cat-file', '-t', commit]).trim() !== 'commit') refuse('not a commit');
   if (Number(git(cwd, ['cat-file', '-s', commit])) > LIMITS.commit) refuse(`commit over ${LIMITS.commit} bytes`);
-  const head = git(cwd, ['cat-file', 'commit', commit]).split('\n\n')[0].split('\n');
+  const raw = git(cwd, ['cat-file', 'commit', commit], true);
+  const cut = raw.indexOf('\n\n');
+  if (cut < 0) refuse('a commit with no message');
+  const head = raw.subarray(0, cut).toString('utf8').split('\n');
+  // Only what commit-tree writes: an encoding line would show the owner other text than these bytes, a signature is not ours.
+  if (!head.every((l) => /^(tree|parent|author|committer) /.test(l))) refuse('a commit header line todo-file does not write');
   const parents = head.filter((l) => l.startsWith('parent ')).map((l) => l.slice(7));
   if (parents.length !== 1) refuse('not one commit on main');
-  if (!gitOk(cwd, ['cat-file', '-e', `${parents[0]}^{commit}`])) return 'waiting'; // main not fetched here yet
-  if (!MAINS.some((m) => gitOk(cwd, ['merge-base', '--is-ancestor', parents[0], m]))) refuse('not one commit on main');
+  if (!gitOk(cwd, ['cat-file', '-e', `${parents[0]}^{commit}`])) return { waiting: 'its parent is not fetched here yet' };
+  // Not on main yet (main fetched later than the entry's base, or a ref not updated): waiting, never refused (fix 4).
+  if (!MAINS.some((m) => gitOk(cwd, ['merge-base', '--is-ancestor', parents[0], m]))) return { waiting: 'its parent is not on main here yet' };
   const diff = git(cwd, ['diff-tree', '--no-commit-id', '--no-abbrev', '-r', '-z', '--no-renames', '--raw', parents[0], commit]).split('\0').filter(Boolean);
   if (diff.length > 2) refuse(`adds more than vm-todo/${key}.md`);
   const m = /^:000000 100644 0{40} ([0-9a-f]{40}) A$/.exec(diff[0] ?? '');
@@ -275,24 +344,59 @@ function checkEntry(cwd, key, commit, now) {
     throw err;
   }
   if (Number(KEY.exec(key)[1]) * 1000 > now.getTime() + 86400e3) refuse('its key time is over a day ahead');
-  return { blob, entry: parseEntry(text, key) };
+  const entry = parseEntry(text, key);
+  if (!raw.subarray(cut + 2).equals(Buffer.from(subjectOf(entry), 'utf8'))) refuse('its commit message is not the entry\'s own line (what the owner approved)');
+  return { blob, entry };
 }
 
 // The checks that need this list, then the item: a new item, or a note as a new comment item.
+// The kinds the list takes from the VM: vmKinds (checked a list of strings in ingest) or VM_KINDS, never waiting.
+const vmKinds = (config) => (config.vmKinds ?? VM_KINDS).filter((k) => k !== 'waiting');
+
 function fileEntry(indexPath, dir, config, e, prov, date) {
   const ids = idsHere(dir);
   const kinds = config.sections.map((s) => s.kind);
   if (!kinds.includes(e.kind)) refuse('its kind is not a section of this list');
-  if (!ids.some((id) => new RegExp(`^${e.prefix}\\d+$`).test(id))) refuse(`prefix ${e.prefix} is not in use in this list`);
+  if (!vmKinds(config).includes(e.kind)) refuse('its kind is not one this list takes from the VM (vmKinds; never waiting)');
+  // The header the item will get, checked as check does (fix 5): an item check would refuse is never written.
+  const title = e.note !== undefined ? `VM note on ${e.note}` : e.title;
+  const problems = headerProblems({ id: `${e.prefix}1`, kind: e.kind, title, date, group: VM_GROUP });
+  if (problems.length) refuse(`the item's header: ${problems.join('; ')}`, 'the item\'s header would not pass check');
+  if (!ids.some((id) => new RegExp(`^${e.prefix}\\d+$`).test(id))) refuse(`prefix ${e.prefix} is not in use in this list`, 'its prefix is not in use in this list');
   if (e.note !== undefined) {
-    if (!ids.includes(e.note)) refuse(`no item ${e.note} in this list`);
-    if (!kinds.includes('comment')) refuse('no comment section for a note');
-    const path = newItem(indexPath, 'comment', e.prefix, `VM note on ${e.note}`, date, { body: quoted(prov, e.body), group: VM_GROUP });
+    if (!ids.includes(e.note)) refuse(`no item ${e.note} in this list`, 'the item it notes is not in this list');
+    testHooks.beforeNewItem?.();
+    const path = newItem(indexPath, 'comment', e.prefix, title, date, { body: quoted(prov, e.body), group: VM_GROUP });
     return basename(path, '.md');
   }
   const prefixes = new Set([e.prefix, ...ids.map((id) => /^([A-Za-z][A-Za-z-]*)\d+$/.exec(id)?.[1]).filter(Boolean)]);
   const big = inflating(e.title, indexPath, config, prefixes);
-  if (big) refuse(`title id ${big} above the highest`);
+  if (big) refuse(`title id ${big} above the highest`, 'an id in its title above the highest');
+  testHooks.beforeNewItem?.();
   const path = newItem(indexPath, e.kind, e.prefix, e.title, date, { body: quoted(prov, e.body), group: VM_GROUP });
   return basename(path, '.md');
+}
+
+/**
+ * The notice of a refused key (fix 6b): a comment item in VM_GROUP holding the key, the branch and the reason in the
+ * filer's own words (`plain`), never the entry's text; titled by the key's date only, so no entry-made id reaches the
+ * index (new counts ids there). Its prefix: the one most comment items here use (fewest ties: natural order).
+ * { id } or { why } when it cannot be filed (no comment section, no comment item to take a prefix from).
+ */
+function notice(indexPath, dir, config, key, branch, plain, date) {
+  const mark = `Claude's VM pushed the entry ${key} `;
+  const had = findMark(dir, new RegExp(`^${mark}`, 'm'));
+  if (had) return { id: had };
+  if (!config.sections.some((s) => s.kind === 'comment')) return { why: 'this list has no comment section' };
+  const counts = new Map();
+  for (const i of loadItems(dir)) {
+    const p = i.header?.kind === 'comment' && /^([A-Za-z][A-Za-z-]*)\d+$/.exec(i.header.id ?? '')?.[1];
+    if (p && !config.sections.some((s) => p === `${s.kind}-`)) counts.set(p, (counts.get(p) ?? 0) + 1);
+  }
+  const prefix = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+  if (!prefix) return { why: 'no comment item here to take an id prefix from' };
+  const day = localDate(new Date(Number(KEY.exec(key)[1]) * 1000));
+  const body = [`${mark}(branch ${branch}, made ${day}); this PC refused it: ${plain}.`, '',
+    'Nothing of it was filed and its text is not shown here; it stays on that branch, as data. Close this with done once seen.'].join('\n');
+  return { id: basename(newItem(indexPath, 'comment', prefix, `A VM entry from ${day} was refused`, date, { body, group: VM_GROUP }), '.md') };
 }

@@ -33,8 +33,8 @@
   Read them there with the Read tool. A Read refused there: say so in your reply, with the path.
 - File each new item (an action, a decision, a global item) with
   `todo-file new <kind> <prefix> <title>`, its body on stdin (a heredoc, or `</dev/null` for none), and
-  a note on an existing item with `todo-file note <id>`, its text on stdin. The kind is a section of
-  that list and the prefix one its ids use (both in the index above). One entry per item: never two
+  a note on an existing item with `todo-file note <id>`, its text on stdin (at most 20 lines). The kind
+  is a section of that list (never `waiting`) and the prefix one its ids use (both in the index above). One entry per item: never two
   items in one entry. It goes to the list of the repo your session is in, never to a public repo; you
   never pick an id: the PC files it with one of its own once the owner taps to approve it on the phone.
 - `todo-file list` shows this VM's entries in that list over the last 30 days, and which are pushed.

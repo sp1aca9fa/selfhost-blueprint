@@ -15,7 +15,8 @@
 # tried again each run. Part 2b (W135, plan C3): a private repo's vm/todo-<key> (an owner to-do entry, todo-file) goes
 # into pub only when GitHub's refs/heads/vm/todo-<key> is that tip (the owner approved its push); until then
 # its record is "waits" (gated, kept in in's refs/vm, not gated again while GitHub lacks it), so box/vm/todo-*
-# on the PC means approved.
+# on the PC means approved. A to-do entry's pass record ends in "gh" (the approval seen on GitHub); a pass record
+# without it (an older sync's) is gated again once.
 # Status, read as data by claude-vm-check and sync-status, written whole: $STATE/claude-vm-sync/<repo> (dir <d>
 # ok <t> | fail <first> <last> <why> | skip <t> <why>; last-ok <d> <t>; held vm/<x> <tip> each|tip <why>;
 # diverged <x>; main-wait <why>; other-branches <n>; waits <n> (to-do entries waiting, part 2b); pc-contact <t>)
@@ -64,7 +65,8 @@ res() { [[ "${RES[$1]:-}" == fail* ]] || RES[$1]="$2${3:+ $(one "$3")}"; }
 DOWN="" st="$(timeout 30 virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
 [ -z "$st" ] || [ "$st" = running ] || DOWN="VM down ($(one "$st"))"
 
-# The records of vm-in: "<x> <tip> pass|held|waits <gate id> <main> each|tip|- <why>", tab-separated, one per branch.
+# The records of vm-in: "<x> <tip> pass|held|waits <gate id> <main> each|tip|- <why>", tab-separated, one per branch;
+# <why> is the held reason, "gh" for a to-do entry passed approved (part 2b), else "-".
 load_rec() {
   local x t s g m k w
   RT=() RS=() RG=() RM=() RK=() RW=()
@@ -194,10 +196,14 @@ fetch_tip() {
 }
 
 # Part 2b: todo_x <x>: vm/<x> is a to-do entry's branch (a private repo's vm/todo-<key>); TK is the key.
-# approved <x> <tip>: GitHub holds vm/<x> at that tip; GitHub not read this run, a tip pub already holds stays
-# (it went in approved; unknown never removes it), a new one waits.
+# approved <x> <tip>: GitHub holds vm/<x> at that tip; GitHub not read this run, a tip pub holds stays only when its
+# record says it passed approved ("gh": seen on GitHub; unknown never removes it), any other one waits. Pub holding a
+# tip alone is no approval (an older sync, or a fault, may have put it there; triage 1 fix 2).
 todo_x() { [ "$KIND" = private ] && [[ "$1" =~ ^todo-([0-9]{10}-[0-9a-f]{16})$ ]] && TK="${BASH_REMATCH[1]}"; }
-approved() { [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ]; }; }
+approved() {
+  [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ] && [ "${RT[$1]:-}" = "$2" ] &&
+    [ "${RS[$1]:-}" = pass ] && [ "${RW[$1]:-}" = gh ]; }
+}
 dir_vmin() {
   local pm x t o s rc have excl n TK
   pm="$(ref refs/heads/main)"
@@ -222,8 +228,11 @@ dir_vmin() {
   for x in "${!RT[@]}"; do [ "${RS[$x]}" != pass ] || [ "${RG[$x]}" != "$GATE_ID" ] || [ "${PUBV[$x]:-}" != "${RT[$x]}" ] || OKT[$x]=${RT[$x]}; done
   for x in $(printf '%s\n' "${!VMV[@]}" | sort); do
     t="${VMV[$x]}"
+    # a to-do entry's pass stands only approved on record and, GitHub read, still GitHub's tip (else gated again)
     if [ "${RT[$x]:-}" = "$t" ] && [ "${RG[$x]}" = "$GATE_ID" ] && [ "${RM[$x]}" = "$pm" ] &&
-      { { [ "${RS[$x]}" = pass ] && [ "${PUBV[$x]:-}" = "$t" ]; } || { [ "${RS[$x]}" = held ] && [ "${INH[$x]:-}" = "$t" ]; } ||
+      { { [ "${RS[$x]}" = pass ] && [ "${PUBV[$x]:-}" = "$t" ] &&
+          { ! todo_x "$x" || { [ "${RW[$x]}" = gh ] && { [ "$GHR" = 0 ] || [ "${GHT[$x]:-}" = "$t" ]; }; }; }; } ||
+        { [ "${RS[$x]}" = held ] && [ "${INH[$x]:-}" = "$t" ]; } ||
         { [ "${RS[$x]}" = waits ] && ! approved "$x" "$t"; }; }; then continue; fi
     have=0
     [ "${INV[$x]:-}" != "$t" ] && [ "${INH[$x]:-}" != "$t" ] && [ "${PUBV[$x]:-}" != "$t" ] || have=1
@@ -236,9 +245,10 @@ dir_vmin() {
     excl=("${OKT[@]}") TK=""
     todo_x "$x" || TK=""
     rc=0 && o="$(GATE_MAX=2000 GATE_TODO="$TK" gate_vm "$r" "$t" "$pm" "${excl[@]}")" || rc=$?
-    # passed, a to-do entry not approved: waits, out of pub (in keeps refs/vm/<x>: no transfer once approved)
+    # passed, a to-do entry not approved: waits, out of pub (in keeps refs/vm/<x>: no transfer once approved). An
+    # approved tip pub holds stays when the VM moves the entry past it (triage 1 fix 7: the PC files what GitHub holds).
     if [ "$rc" = 0 ] && [ -n "$TK" ] && ! approved "$x" "$t"; then
-      { [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
+      { [ -z "${PUBV[$x]:-}" ] || approved "$x" "${PUBV[$x]}" || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
         { res vm-in fail "vm/$x waits for the owner's approval but its refs did not move"; continue; }
       rc=waits RS[$x]=waits RK[$x]=- RW[$x]=-
       unset "OKT[$x]"
@@ -249,7 +259,8 @@ dir_vmin() {
         else hgit "" -c protocol.file.allow=always -C "$P" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc \
           "$M" "+refs/vm/$x:refs/heads/vm/$x"; fi || { res vm-in fail "vm/$x passed but cannot go into pub"; continue; }
         [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; } || { res vm-in fail "cannot drop in's refs/held/$x"; continue; }
-        RS[$x]=pass RK[$x]=- RW[$x]=- OKT[$x]=$t ;;
+        RS[$x]=pass RK[$x]=- RW[$x]=- OKT[$x]=$t
+        [ -z "$TK" ] || RW[$x]=gh ;;
       1) s=each
         ! grep -qv '^differs from main: ' <<<"$o" && s=tip
         [ -z "${INH[$x]:-}" ] || [ "${INH[$x]}" = "$t" ] || GC=1

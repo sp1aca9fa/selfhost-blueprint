@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as ING from './actions-ingest.mjs';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
 const GUEST = join(OPS, 'claude-vm/guest');
@@ -432,7 +433,12 @@ test('todo-file F5, F6, F16: from a worktree of saku, tora-v2 and kanri, the blu
     assert.equal(gdo(gd, 'diff-tree', '-r', '--no-renames', '--name-status', `${br}^`, br), `A\tvm-todo/${key}.md`);
     assert.equal(gdo(gd, 'cat-file', 'blob', `${br}:vm-todo/${key}.md`),
       `vm-todo 1\nkey: ${key}\nkind: step\nprefix: W\ntitle: Rehearsal ${me} #1\nfrom: ${me}\n---\nOwner: renew the domain\nsee A122`);
-    assert.equal(gdo(gd, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%s', br), `Claude VM <vm@invalid>|Claude VM <vm@invalid>|vm-todo: Rehearsal ${me} #1`);
+    assert.equal(gdo(gd, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%s', br), `Claude VM <vm@invalid>|Claude VM <vm@invalid>|vm-todo: step W: Rehearsal ${me} #1`);
+    // fix 1: the message is that one line and its newline, nothing else; the PC's filer rebuilds the same bytes
+    const raw = spawnSync('git', [`--git-dir=${gd}`, 'cat-file', 'commit', br], { env: GENV() }).stdout;
+    const msg = raw.subarray(raw.indexOf('\n\n') + 2).toString('utf8');
+    assert.equal(msg, `vm-todo: step W: Rehearsal ${me} #1\n`);
+    if (ING.subjectOf) assert.equal(ING.subjectOf(ING.parseEntry(gdo(gd, 'cat-file', 'blob', `${br}:vm-todo/${key}.md`), key)), msg);
     assert.equal(gdo(gd, 'symbolic-ref', `refs/box-push/${f[1]}/vm/todo-${key}`), br);
   }
   assert.deepEqual(gsnap(), before);
@@ -442,7 +448,8 @@ test('todo-file F5, F6, F16: from a worktree of saku, tora-v2 and kanri, the blu
   assert.equal(n.status, 0, n.stderr);
   const k = ENTRY.exec(n.stdout)[1];
   assert.equal(gdo(GD.kanri, 'cat-file', 'blob', `vm/todo-${k}:vm-todo/${k}.md`), `vm-todo 1\nkey: ${k}\nkind: comment\nprefix: A\nnote: A3\nfrom: kanri\n---\nSeen from the phone.`);
-  assert.equal(gdo(GD.kanri, 'log', '-1', '--format=%s', `vm/todo-${k}`), 'vm-todo: note on A3');
+  assert.equal(gdo(GD.kanri, 'log', '-1', '--format=%B', `vm/todo-${k}`), 'vm-todo: note on A3');
+  assert.equal(ING.subjectOf?.(ING.parseEntry(gdo(GD.kanri, 'cat-file', 'blob', `vm/todo-${k}:vm-todo/${k}.md`), k)), 'vm-todo: note on A3\n');
   // an empty body: the header alone
   const e = tf(WT('kanri'), ['new', 'idea', 'W', 'No body'], '');
   assert.equal(e.status, 0, e.stderr);
@@ -535,14 +542,14 @@ test('todo-file refuses bad input before any write (F21 and the owner-line refus
     assert.match(p.stderr, re, `${args} ${JSON.stringify(input)}`);
   };
   const ok = ['new', 'step', 'W', 'Fine'];
-  no(['new', 'check', 'W', 'x'], '', /kind 'check' is not a section of saku-private's list \(comment idea step\)/);
+  no(['new', 'check', 'W', 'x'], '', /kind 'check' is not one a VM entry may have in saku-private's list \(comment idea step\)/);
   for (const pf of ['Q', 'step-', 'W1', '-W']) no(['new', 'step', pf, 'x'], '', /prefix '.*' is not one saku-private's list uses \(A W\)/);
   for (const t of ['a [b]', 'a*b', 'a <b>', 'a | b', 'a\\b', 'a `b`', '# x']) no(['new', 'step', 'W', t], '', /the title holds/);
   no(['new', 'step', 'W', 'x'.repeat(151)], '', /over 150 characters/);
   for (const t of [' x', 'x ', '']) no(['new', 'step', 'W', t], '', /empty or starts or ends with a space/);
   no(['new', 'step', 'W', 'a‮b'], '', /hidden character \(U\+202E\)/);
   for (const b of ['a‮b', 'a\tb', 'a\rb', 'a​b', 'a b']) no(ok, b, /line 1 holds a hidden character/);
-  no(ok, 'x\n'.repeat(29), /over 28 lines/);
+  no(ok, 'x\n'.repeat(21), /over 20 lines/);
   no(ok, `${'x'.repeat(301)}\n`, /line 1 is over 300 characters/);
   no(ok, `${'é'.repeat(150)}\n`.repeat(14), /over 4096 bytes/);
   no(ok, Buffer.from([0x61, 0xff, 0x0a]), /not UTF-8/);
@@ -574,6 +581,43 @@ test('todo-file refuses bad input before any write (F21 and the owner-line refus
   assert.match(m.stderr, /kanri's origin\/main already holds vm-todo\//);
 });
 
+test('todo-file fixes 3, 5, 6a, 8: kinds from vmKinds (never waiting), the index flag, UTF-16 title length, NFKC title characters, 20 body lines', () => {
+  layout();
+  const no = (args, input, re, cwd = WT('saku')) => {
+    const p = tf(cwd, args, input);
+    assert.equal(p.status, 1, `${args} ${JSON.stringify(input)}: ${p.stdout}`);
+    assert.match(p.stderr, re, `${args} ${JSON.stringify(input)}`);
+  };
+  // 6a: fullwidth forms, as the PC reads them after NFKC
+  for (const t of ['＃1 renew', 'Check ［draft］', 'a ＊ b']) no(['new', 'step', 'W', t], '', /the title holds/);
+  // 3: the index's own flag, any case, width or spacing
+  for (const t of ['Deploy (your reply waits)', 'Deploy （ｙｏｕｒ ｒｅｐｌｙ ｗａｉｔｓ）', 'YOUR  reply\u00a0waits']) no(['new', 'step', 'W', t], '', /holds "your reply waits", the index's own flag/);
+  // 5: UTF-16 units, as actions-index.mjs counts: 130 x and 20 emoji are 150 code points, 170 units
+  no(['new', 'step', 'W', `${'x'.repeat(130)}${'\u{1F600}'.repeat(20)}`], '', /over 150 characters \(UTF-16 units/);
+  // 8: 20 lines pass, 21 do not
+  no(['new', 'step', 'W', 'Long'], 'x\n'.repeat(21), /over 20 lines/);
+  noEntries();
+  assert.equal(tf(WT('saku'), ['new', 'step', 'W', `${'x'.repeat(130)}${'\u{1F600}'.repeat(10)}`], 'x\n'.repeat(20)).status, 0);
+  // 3b: vmKinds; waiting refused even when listed and a section; no _config.json: the index's defaults
+  const cfg = (list, o) => {
+    const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === list);
+    const p = join(GROOT, `opt/claude-vm/todo/${list}/current/${dir}/_config.json`);
+    if (o === null) fs.rmSync(p); else w(p, JSON.stringify(o));
+  };
+  const all = ['step', 'check', 'decision', 'comment', 'idea', 'waiting'].map((kind) => ({ kind, heading: kind }));
+  cfg('kanri', { sections: all, vmKinds: ['step', 'waiting'] });
+  no(['new', 'waiting', 'A', 'Queue it'], '', /kind 'waiting' is not one a VM entry may have in kanri's list \(step\)/, WT('kanri'));
+  no(['new', 'idea', 'A', 'An idea'], '', /kind 'idea' is not one a VM entry may have in kanri's list \(step\)/, WT('kanri'));
+  no(['note', 'A3'], 'x', /kanri's list takes no comment from the VM/, WT('kanri'));
+  cfg('kanri', { sections: all });
+  no(['new', 'check', 'A', 'Check it'], '', /kind 'check' is not one a VM entry may have in kanri's list \(comment decision idea step\)/, WT('kanri'));
+  no(['new', 'waiting', 'A', 'Queue it'], '', /kind 'waiting' is not one/, WT('kanri'));
+  assert.equal(tf(WT('kanri'), ['new', 'decision', 'A', 'Pick one'], '').status, 0);
+  cfg('kanri', null);
+  assert.equal(tf(WT('kanri'), ['new', 'decision', 'A', 'Pick two'], '').status, 0);
+  no(['new', 'check', 'A', 'Check it'], '', /kind 'check' is not one a VM entry may have in kanri's list \(comment decision idea step\)/, WT('kanri'));
+});
+
 test('push-request state and where, and todo-file list: the newest request\'s word; pushed ones counted, the others listed with the line to rerun', () => {
   layout();
   const st = (br) => prAt(WT('kanri'), 'state', 'kanri', br).stdout;
@@ -596,12 +640,12 @@ test('push-request state and where, and todo-file list: the newest request\'s wo
   const l = tf(WT('kanri'), ['list']);
   assert.equal(l.status, 0, l.stderr);
   assert.equal(l.stdout.split('\n')[0], 'todo-file: kanri: 3 not pushed, 1 pushed (last 30 days)');
-  assert.match(l.stdout, new RegExp(`^  ${keys[0]} denied: one \\(denied; again: push-request kanri vm/todo-${keys[0]}\\)$`, 'm'));
-  assert.match(l.stdout, new RegExp(`^  ${keys[2]} unknown: three \\(unknown; again: push-request kanri vm/todo-${keys[2]}\\)$`, 'm'));
-  assert.match(l.stdout, new RegExp(`^  ${keys[3]} none: four \\(not picked up by the box yet\\)$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^  ${keys[0]} denied: step A: one \\(denied; again: push-request kanri vm/todo-${keys[0]}\\)$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^  ${keys[2]} unknown: step A: three \\(unknown; again: push-request kanri vm/todo-${keys[2]}\\)$`, 'm'));
+  assert.match(l.stdout, new RegExp(`^  ${keys[3]} none: step A: four \\(not picked up by the box yet\\)$`, 'm'));
   assert.doesNotMatch(l.stdout, /two|1700000000/);
   res(keys[3], `open ${HEX}`);
-  assert.match(tf(WT('kanri'), ['list']).stdout, new RegExp(`^  ${keys[3]} open: four \\(waiting for the owner's approval\\)$`, 'm'));
+  assert.match(tf(WT('kanri'), ['list']).stdout, new RegExp(`^  ${keys[3]} open: step A: four \\(waiting for the owner's approval\\)$`, 'm'));
   const t = now();
   gdo(GD.kanri, 'branch', `vm/todo-${t}-${'1'.repeat(16)}`, 'refs/remotes/origin/main');
   assert.match(tf(WT('kanri'), ['list']).stdout, new RegExp(`^  ${t}-1{16} none: kanri 1 \\(no push request; again: push-request kanri vm/todo-${t}-1{16}\\)$`, 'm'));
