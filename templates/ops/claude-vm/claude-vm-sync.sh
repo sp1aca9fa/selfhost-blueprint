@@ -16,7 +16,8 @@
 # into pub only when GitHub's refs/heads/vm/todo-<key> is that tip (the owner approved its push); until then
 # its record is "waits" (gated, kept in in's refs/vm, not gated again while GitHub lacks it), so box/vm/todo-*
 # on the PC means approved. A to-do entry's pass record ends in "gh" (the approval seen on GitHub); a pass record
-# without it (an older sync's) is gated again once.
+# without it (an older sync's) is gated again once. A to-do entry the VM moves past an approved tip pub holds (to a tip
+# that waits or is held): pub keeps that tip, its approval on record (triage 2 fix 1).
 # Status, read as data by claude-vm-check and sync-status, written whole: $STATE/claude-vm-sync/<repo> (dir <d>
 # ok <t> | fail <first> <last> <why> | skip <t> <why>; last-ok <d> <t>; held vm/<x> <tip> each|tip <why>;
 # diverged <x>; main-wait <why>; other-branches <n>; waits <n> (to-do entries waiting, part 2b); pc-contact <t>)
@@ -65,23 +66,26 @@ res() { [[ "${RES[$1]:-}" == fail* ]] || RES[$1]="$2${3:+ $(one "$3")}"; }
 DOWN="" st="$(timeout 30 virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1)" || st=""
 [ -z "$st" ] || [ "$st" = running ] || DOWN="VM down ($(one "$st"))"
 
-# The records of vm-in: "<x> <tip> pass|held|waits <gate id> <main> each|tip|- <why>", tab-separated, one per branch;
-# <why> is the held reason, "gh" for a to-do entry passed approved (part 2b), else "-".
+# The records of vm-in: "<x> <tip> pass|held|waits <gate id> <main> each|tip|- <why>[ <approved>]", tab-separated, one
+# per branch; <why> is the held reason, "gh" for a to-do entry passed approved (part 2b), else "-". <approved> (triage 2
+# fix 1), only on a to-do entry's waits or held record: the older tip pub keeps for it, approved when recorded (GitHub
+# held it, or its own record said so); a record without it (an older sync's) gives no approval.
 load_rec() {
-  local x t s g m k w
-  RT=() RS=() RG=() RM=() RK=() RW=()
+  local x t s g m k w a
+  RT=() RS=() RG=() RM=() RK=() RW=() RA=()
   [ -f "$SD/$r.rec" ] || return 0
-  while IFS=$'\t' read -r x t s g m k w; do
+  while IFS=$'\t' read -r x t s g m k w a; do
     okb "$x" && [[ "$t" =~ ^[0-9a-f]{40}$ ]] || continue
     RT[$x]=$t RS[$x]=$s RG[$x]=$g RM[$x]=$m RK[$x]=$k RW[$x]=$w
+    [[ ! "$a" =~ ^[0-9a-f]{40}$ ]] || RA[$x]=$a
   done <"$SD/$r.rec"
 }
 save_rec() {
-  local x
-  for x in "${!RT[@]}"; do printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$x" "${RT[$x]}" "${RS[$x]}" "${RG[$x]}" "${RM[$x]}" "${RK[$x]}" "${RW[$x]}"; done |
+  local x tab=$'\t'
+  for x in "${!RT[@]}"; do printf '%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n' "$x" "${RT[$x]}" "${RS[$x]}" "${RG[$x]}" "${RM[$x]}" "${RK[$x]}" "${RW[$x]}" "${RA[$x]:+$tab${RA[$x]}}"; done |
     sort >"$SD/$r.rec.new" && mv -f "$SD/$r.rec.new" "$SD/$r.rec"
 }
-unrec() { unset "RT[$1]" "RS[$1]" "RG[$1]" "RM[$1]" "RK[$1]" "RW[$1]"; }
+unrec() { unset "RT[$1]" "RS[$1]" "RG[$1]" "RM[$1]" "RK[$1]" "RW[$1]" "RA[$1]"; }
 
 dir_gh() {
   local url ssh="" x=() s k pats=(refs/heads/main) n
@@ -197,15 +201,19 @@ fetch_tip() {
 
 # Part 2b: todo_x <x>: vm/<x> is a to-do entry's branch (a private repo's vm/todo-<key>); TK is the key.
 # approved <x> <tip>: GitHub holds vm/<x> at that tip; GitHub not read this run, a tip pub holds stays only when its
-# record says it passed approved ("gh": seen on GitHub; unknown never removes it), any other one waits. Pub holding a
-# tip alone is no approval (an older sync, or a fault, may have put it there; triage 1 fix 2).
+# record says it passed approved ("gh": seen on GitHub; unknown never removes it) or names it the approved tip pub keeps
+# (<approved>, triage 2 fix 1), any other one waits. Pub holding a tip alone is no approval (an older sync, or a
+# fault, may have put it there; triage 1 fix 2).
+# keep_approved <x>: AK = the tip pub holds for to-do entry <x> when it is approved, else empty (pub's ref is then
+# removed by the caller); evaluated before the record changes.
 todo_x() { [ "$KIND" = private ] && [[ "$1" =~ ^todo-([0-9]{10}-[0-9a-f]{16})$ ]] && TK="${BASH_REMATCH[1]}"; }
 approved() {
-  [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ] && [ "${RT[$1]:-}" = "$2" ] &&
-    [ "${RS[$1]:-}" = pass ] && [ "${RW[$1]:-}" = gh ]; }
+  [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ] &&
+    { { [ "${RT[$1]:-}" = "$2" ] && [ "${RS[$1]:-}" = pass ] && [ "${RW[$1]:-}" = gh ]; } || [ "${RA[$1]:-}" = "$2" ]; }; }
 }
+keep_approved() { AK="" && { [ -z "${PUBV[$1]:-}" ] || ! approved "$1" "${PUBV[$1]}" || AK=${PUBV[$1]}; }; }
 dir_vmin() {
-  local pm x t o s rc have excl n TK
+  local pm x t o s rc have excl n TK AK
   pm="$(ref refs/heads/main)"
   [ -n "$pm" ] || { res vm-in fail "no GitHub main on the box yet"; return; }
   declare -A PUBV=() INV=() INH=() OKT=()
@@ -246,11 +254,14 @@ dir_vmin() {
     todo_x "$x" || TK=""
     rc=0 && o="$(GATE_MAX=2000 GATE_TODO="$TK" gate_vm "$r" "$t" "$pm" "${excl[@]}")" || rc=$?
     # passed, a to-do entry not approved: waits, out of pub (in keeps refs/vm/<x>: no transfer once approved). An
-    # approved tip pub holds stays when the VM moves the entry past it (triage 1 fix 7: the PC files what GitHub holds).
+    # approved tip pub holds stays when the VM moves the entry past it (triage 1 fix 7: the PC files what GitHub holds),
+    # its approval on record (triage 2 fix 1: a later run that cannot read GitHub keeps it, the branch gone too).
+    AK=""
+    [ -z "$TK" ] || keep_approved "$x"
     if [ "$rc" = 0 ] && [ -n "$TK" ] && ! approved "$x" "$t"; then
-      { [ -z "${PUBV[$x]:-}" ] || approved "$x" "${PUBV[$x]}" || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
+      { [ -n "$AK" ] || [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
         { res vm-in fail "vm/$x waits for the owner's approval but its refs did not move"; continue; }
-      rc=waits RS[$x]=waits RK[$x]=- RW[$x]=-
+      rc=waits RS[$x]=waits RK[$x]=- RW[$x]=- RA[$x]=$AK
       unset "OKT[$x]"
     fi
     case "$rc" in
@@ -259,14 +270,15 @@ dir_vmin() {
         else hgit "" -c protocol.file.allow=always -C "$P" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc \
           "$M" "+refs/vm/$x:refs/heads/vm/$x"; fi || { res vm-in fail "vm/$x passed but cannot go into pub"; continue; }
         [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; } || { res vm-in fail "cannot drop in's refs/held/$x"; continue; }
-        RS[$x]=pass RK[$x]=- RW[$x]=- OKT[$x]=$t
+        RS[$x]=pass RK[$x]=- RW[$x]=- RA[$x]="" OKT[$x]=$t
         [ -z "$TK" ] || RW[$x]=gh ;;
       1) s=each
         ! grep -qv '^differs from main: ' <<<"$o" && s=tip
         [ -z "${INH[$x]:-}" ] || [ "${INH[$x]}" = "$t" ] || GC=1
-        mg update-ref "refs/held/$x" "$t" && { [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } ||
+        # a to-do entry's approved tip pub holds stays there, on record (triage 2 fix 1, A7: a held move dropped it)
+        mg update-ref "refs/held/$x" "$t" && { [ -n "$AK" ] || [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } ||
           { res vm-in fail "vm/$x is held but its refs did not move"; continue; }
-        RS[$x]=held RK[$x]=$s RW[$x]="$(one "$(head -1 <<<"$o")")"
+        RS[$x]=held RK[$x]=$s RW[$x]="$(one "$(head -1 <<<"$o")")" RA[$x]=$AK
         unset "OKT[$x]" ;;
       *) res vm-in fail "vm/$x: cannot check it (git failed): not passed"; continue ;;
     esac
@@ -391,7 +403,7 @@ mapfile -t ORDER < <(for i in "${!ALLREPOS[@]}"; do
   [[ "$t" =~ ^[0-9]{1,12}$ ]] || t=0
   echo "$t $i"
 done | sort -k1,1nr -k2,2n | cut -d' ' -f2)
-declare -A RES=() PCS=() VMV=() VPC=() GHT=() RT=() RS=() RG=() RM=() RK=() RW=()
+declare -A RES=() PCS=() VMV=() VPC=() GHT=() RT=() RS=() RG=() RM=() RK=() RW=() RA=()
 NF=0 FAILS=""
 for i in "${ORDER[@]}"; do
   r="${ALLREPOS[$i]}" SLUG="${ALLSLUGS[$i]}" KIND="${ALLKINDS[$i]}" MOD="${ALLMODS[$i]}"

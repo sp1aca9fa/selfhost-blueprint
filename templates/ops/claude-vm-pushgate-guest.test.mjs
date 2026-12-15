@@ -618,6 +618,29 @@ test('todo-file fixes 3, 5, 6a, 8: kinds from vmKinds (never waiting), the index
   no(['new', 'check', 'A', 'Check it'], '', /kind 'check' is not one a VM entry may have in kanri's list \(comment decision idea step\)/, WT('kanri'));
 });
 
+// Triage 2 fix 3 (re-review N2): a list holding split ids (check-3) puts check- among its prefixes; check is no VM kind, yet
+// check- gives split's <kind>-<n> ids, which new refuses: refused here, for an item and a note. Fix 5 (adversarial
+// re-review A3): Hangul fillers and the braille blank are hidden characters, so they cannot fake the index's flag.
+test('todo-file triage 2 fixes 3 and 5: a split <kind>- prefix of any section refused; fillers and the braille blank hidden', () => {
+  layout();
+  const no = (args, input, re) => {
+    const p = tf(WT('kanri'), args, input);
+    assert.equal(p.status, 1, `${args} ${JSON.stringify(input)}: ${p.stdout}`);
+    assert.match(p.stderr, re, `${args} ${JSON.stringify(input)}`);
+  };
+  const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === 'kanri');
+  const d = join(GROOT, `opt/claude-vm/todo/kanri/current/${dir}`);
+  w(join(d, '_config.json'), JSON.stringify({ sections: ['step', 'check', 'decision', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
+  w(join(d, 'check-3.md'), '---\nid: check-3\nkind: check\ntitle: x\n---\nbody\n');
+  no(['new', 'step', 'check-', 'Check it'], '', /prefix 'check-' is not one kanri's list uses/);
+  no(['note', 'check-3'], 'x', /prefix 'check-' is not one kanri's list uses/);
+  for (const c of ['\u2800', '\u3164', '\u115f', '\u1160', '\uffa0']) {
+    no(['new', 'step', 'A', `Deploy (your${c}reply${c}waits)`], '', new RegExp(`the title holds a hidden character \\(U\\+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}\\)`));
+    no(['new', 'step', 'A', 'Fine'], `a${c}b`, /line 1 holds a hidden character/);
+  }
+  noEntries();
+});
+
 test('push-request state and where, and todo-file list: the newest request\'s word; pushed ones counted, the others listed with the line to rerun', () => {
   layout();
   const st = (br) => prAt(WT('kanri'), 'state', 'kanri', br).stdout;

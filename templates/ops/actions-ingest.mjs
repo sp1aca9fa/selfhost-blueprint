@@ -29,7 +29,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
-import { VM_GROUP, headerProblems, highestId, itemsDir, loadConfig, loadItems, localDate, newItem, outputFiles, withLock } from './actions-index.mjs';
+import { VM_GROUP, doneFile, headerProblems, highestId, itemsDir, loadConfig, loadItems, localDate, newItem, outputFiles, withLock } from './actions-index.mjs';
 
 export const LEDGER = 'vm-filed.txt';
 // The entry grammar (plan C2, the same on the VM, todo-file.py): sizes in bytes; the title in UTF-16 units, as
@@ -46,8 +46,9 @@ const NOTE_ID = /^[A-Za-z][A-Za-z-]*\d{1,6}$/;
 const PREFIX = /^[A-Za-z][A-Za-z-]*$/;
 const FROM = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/; // a repo name, as push-request's
 // Control and format characters (tab, CR, bidi overrides, zero-width), and the line and paragraph separators
-// (U+2028, U+2029): hidden text, as todo-file refuses it.
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+// (U+2028, U+2029): hidden text, as todo-file refuses it. Also the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) and
+// the braille blank (U+2800), which render as a space (triage 2 fix 5, adversarial re-review A3: they faked the flag).
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]/u;
 const TITLE_BAD = /[[\]*<>|\\`]/;
 const MAINS = ['refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/box/main'];
 
@@ -362,6 +363,9 @@ function fileEntry(indexPath, dir, config, e, prov, date) {
   const title = e.note !== undefined ? `VM note on ${e.note}` : e.title;
   const problems = headerProblems({ id: `${e.prefix}1`, kind: e.kind, title, date, group: VM_GROUP });
   if (problems.length) refuse(`the item's header: ${problems.join('; ')}`, 'the item\'s header would not pass check');
+  // split's <kind>-<n> prefix of any section (triage 2 fix 3, re-review N2): newItem throws a plain Error on it, which
+  // would leave the entry waiting for good; the note's prefix too (its comment item takes that prefix).
+  if (config.sections.some((s) => e.prefix === `${s.kind}-`)) refuse(`prefix ${e.prefix} gives split's <kind>-<n> ids`, 'its prefix gives split\'s <kind>-<n> ids');
   if (!ids.some((id) => new RegExp(`^${e.prefix}\\d+$`).test(id))) refuse(`prefix ${e.prefix} is not in use in this list`, 'its prefix is not in use in this list');
   if (e.note !== undefined) {
     if (!ids.includes(e.note)) refuse(`no item ${e.note} in this list`, 'the item it notes is not in this list');
@@ -378,23 +382,55 @@ function fileEntry(indexPath, dir, config, e, prov, date) {
 }
 
 /**
+ * The notice's id prefix (fix 6b; triage 2 fix 4, re-review N3: once every comment item was done, a refusal had no
+ * notice): the one most open comment items use; none, the one most comment ids use in detail/ (an item text holding
+ * "kind: comment") and under the done file's comment heading; none, the one most ids of the list use (items, detail/,
+ * the done file). Never a split <kind>- prefix; ties: natural order. Undefined only for a list with no id at all.
+ */
+function noticePrefix(indexPath, dir, config) {
+  const split = (p) => config.sections.some((s) => p === `${s.kind}-`);
+  const best = (ids) => {
+    const counts = new Map();
+    for (const id of new Set(ids)) {
+      const p = /^([A-Za-z][A-Za-z-]*)\d+$/.exec(id ?? '')?.[1];
+      if (p && !split(p)) counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+  };
+  const items = loadItems(dir).filter((i) => i.header?.id);
+  const open = best(items.filter((i) => i.header.kind === 'comment').map((i) => i.header.id));
+  if (open) return open;
+  const det = join(dir, 'detail');
+  const detail = existsSync(det) ? readdirSync(det).filter((n) => n.endsWith('.md')).map((n) => [n.replace(/\.md$/, ''), join(det, n)]) : [];
+  const done = existsSync(doneFile(indexPath)) ? readFileSync(doneFile(indexPath), 'utf8').split('\n') : [];
+  const heading = config.doneHeadings?.comment;
+  const doneIds = (under) => {
+    let at = null;
+    const ids = [];
+    for (const l of done) {
+      if (/^## /.test(l)) at = l.slice(3).trim();
+      const m = /^- \d{4}-\d{2}-\d{2}: (\S+) \(/.exec(l);
+      if (m && (under === undefined || (heading && at === heading))) ids.push(m[1]);
+    }
+    return ids;
+  };
+  const closed = best([...detail.filter(([, p]) => /^kind: comment$/m.test(readFileSync(p, 'utf8'))).map(([id]) => id), ...doneIds('comment')]);
+  return closed ?? best([...items.map((i) => i.header.id), ...detail.map(([id]) => id), ...doneIds()]);
+}
+
+/**
  * The notice of a refused key (fix 6b): a comment item in VM_GROUP holding the key, the branch and the reason in the
  * filer's own words (`plain`), never the entry's text; titled by the key's date only, so no entry-made id reaches the
- * index (new counts ids there). Its prefix: the one most comment items here use (fewest ties: natural order).
- * { id } or { why } when it cannot be filed (no comment section, no comment item to take a prefix from).
+ * index (new counts ids there). Its prefix: noticePrefix.
+ * { id } or { why } when it cannot be filed (no comment section, no id in the list to take a prefix from).
  */
 function notice(indexPath, dir, config, key, branch, plain, date) {
   const mark = `Claude's VM pushed the entry ${key} `;
   const had = findMark(dir, new RegExp(`^${mark}`, 'm'));
   if (had) return { id: had };
   if (!config.sections.some((s) => s.kind === 'comment')) return { why: 'this list has no comment section' };
-  const counts = new Map();
-  for (const i of loadItems(dir)) {
-    const p = i.header?.kind === 'comment' && /^([A-Za-z][A-Za-z-]*)\d+$/.exec(i.header.id ?? '')?.[1];
-    if (p && !config.sections.some((s) => p === `${s.kind}-`)) counts.set(p, (counts.get(p) ?? 0) + 1);
-  }
-  const prefix = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
-  if (!prefix) return { why: 'no comment item here to take an id prefix from' };
+  const prefix = noticePrefix(indexPath, dir, config);
+  if (!prefix) return { why: 'no id in this list to take an id prefix from' };
   const day = localDate(new Date(Number(KEY.exec(key)[1]) * 1000));
   const body = [`${mark}(branch ${branch}, made ${day}); this PC refused it: ${plain}.`, '',
     'Nothing of it was filed and its text is not shown here; it stays on that branch, as data. Close this with done once seen.'].join('\n');

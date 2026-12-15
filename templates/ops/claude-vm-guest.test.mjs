@@ -3187,6 +3187,29 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   assert.deepEqual(bad, []);
 });
 
+// Triage 2 fix 2 (re-review N1): push-request deletes a list's requests older than 7 days (push-request.sh WEEK); verify's
+// own request does that in kanri's git folder, so a week-old real request there is left out of "moved no other ref";
+// a younger one stays in it, untouched.
+test('vm-verify part 2b: a request older than a week, pruned by the probe\'s own push-request, is no FAIL; a younger one stays', () => {
+  const env0 = read(join(LIBD, 'setup.env'));
+  w(join(LIBD, 'setup.env'), `${env0.replace(/^PUSHER_PUBKEY=.*\n/m, '')}${PUSHER}\n`);
+  verifyReady();
+  const k = H(TODO_DIR.kanri), now = Math.floor(Date.now() / 1000);
+  const old = `${now - 8 * 86400}-00000000000000aa`, young = `${now - 86400}-00000000000000bb`;
+  for (const v of [old, young]) {
+    git(k, 'update-ref', `refs/heads/box-push/${v}`, 'refs/heads/main');
+    git(k, 'symbolic-ref', `refs/box-push/${v}/main`, 'refs/heads/main');
+  }
+  const a = verify();
+  const mine = () => git(k, 'for-each-ref', '--format=%(refname)', 'refs/heads/box-push/', 'refs/box-push/').split('\n').filter(Boolean).sort();
+  const left = mine();
+  for (const v of [young]) { git(k, 'update-ref', '--no-deref', '-d', `refs/box-push/${v}/main`); git(k, 'update-ref', '-d', `refs/heads/box-push/${v}`); }
+  w(join(LIBD, 'setup.env'), env0);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: todo-file moved no other ref: ok$/m);
+  assert.deepEqual(left, [`refs/box-push/${young}/main`, `refs/heads/box-push/${young}`]);
+});
+
 test('vm-verify part 2b token: the blueprint\'s main checkout files into private/.git; each other repo\'s main checkout files too', () => {
   w(join(LIBD, 'setup.env'), `SIGNIN_MODE=token\nRC_REPOS="selfhost-blueprint tora-v2 saku"\nRC_CAPACITY=2\nQRUN_SLOTS=2\nFETCH_PUBKEY="${FETCH}"\n${PUSHER}\n`);
   verifyReady('token');

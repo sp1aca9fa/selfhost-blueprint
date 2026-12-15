@@ -58,6 +58,7 @@ TITLE_MAX, BODY_LINES, LINE_MAX, BODY_BYTES, CAP, LIST_DAYS = 150, 20, 300, 4096
 VM_KINDS = ["step", "decision", "comment", "idea"]  # _config.json "vmKinds" when it holds none
 INDEX_KINDS = ["step", "check", "decision", "comment", "idea"]  # actions-index.mjs DEFAULT_CONFIG's sections
 TITLE_BAD = set("[]*<>|\\`")
+BLANKS = set("\u115f\u1160\u3164\uffa0\u2800")  # hidden() (fix 5)
 PREFIX = re.compile(r"^[A-Za-z][A-Za-z-]*$")
 ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
 KEY = re.compile(r"^\d{10}-[0-9a-f]{16}$")
@@ -170,8 +171,8 @@ def the_list(gate):
 
 
 def copy_of(lst, paths):
-    """The kinds an entry may have (vmKinds, minus waiting, that are sections) and the id prefixes in use, from root's
-    read-only copy of the list."""
+    """The kinds an entry may have (vmKinds, minus waiting, that are sections), the id prefixes in use and every
+    section's kind, from root's read-only copy of the list."""
     if len(paths) < 2:
         die(f"todo.conf names no actions folder for {lst}: {NOLIST}")
     d = f"{COPY}/{lst}/current/{paths[1]}"
@@ -196,14 +197,16 @@ def copy_of(lst, paths):
                     prefixes.add(ID.match(m.group(1)).group(1))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({e.__class__.__name__}): {NOLIST}")
-    return kinds, prefixes
+    return kinds, prefixes, sections
 
 
 def hidden(s):
     """A Unicode control or format character (bidi marks, a tab, a zero-width space), or a line or paragraph
     separator (Python's splitlines would split there, JavaScript's split('\\n') not): hidden text. Cs: a lone
-    surrogate, an argument's bytes that are not UTF-8 (refused here, not a traceback at the write)."""
-    return next((f"U+{ord(ch):04X}" for ch in s if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs")), None)
+    surrogate, an argument's bytes that are not UTF-8 (refused here, not a traceback at the write). BLANKS: the Hangul
+    fillers and the braille blank, letters or symbols that render as a space (triage 2 fix 5, adversarial re-review A3:
+    "your<U+2800>reply<U+2800>waits" faked the index's flag); actions-ingest.mjs HIDDEN holds the same."""
+    return next((f"U+{ord(ch):04X}" for ch in s if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") or ch in BLANKS), None)
 
 
 def utf16_len(s):
@@ -270,12 +273,15 @@ def file_entry(args, verify):
     if (cmd == "new" and len(args) != 4) or (cmd == "note" and len(args) != 2):
         usage(2)
     lst, paths, me, g = the_list(gate=not verify)
-    kinds, prefixes = copy_of(lst, paths)
+    kinds, prefixes, sections = copy_of(lst, paths)
+    # Every section's <kind>- (triage 2 fix 3, re-review N2), not only the VM kinds': split's <kind>-<n> ids, which
+    # actions-index.mjs's new refuses, so the PC could never file the entry.
+    split = {f"{k}-" for k in sections}
     if cmd == "new":
         _, kind, prefix, title = args
         if kind not in kinds:
             die(f"kind '{kind}' is not one a VM entry may have in {lst}'s list ({' '.join(sorted(kinds))})")
-        if not PREFIX.match(prefix) or prefix in {f"{k}-" for k in kinds} or prefix not in prefixes:
+        if not PREFIX.match(prefix) or prefix in split or prefix not in prefixes:
             die(f"prefix '{prefix}' is not one {lst}'s list uses ({' '.join(sorted(prefixes))})")
         check_title(title)
         head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"vm-todo: {kind} {prefix}: {title}"
@@ -285,6 +291,8 @@ def file_entry(args, verify):
             die(f"'{args[1]}' is not an item id (letters, then 1 to 6 digits)")
         if "comment" not in kinds:
             die(f"{lst}'s list takes no comment from the VM (a section and vmKinds): a note cannot be filed")
+        if m.group(1) in split:
+            die(f"prefix '{m.group(1)}' is not one {lst}'s list uses for a VM note (split's <kind>-<n> ids)")
         head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"vm-todo: note on {args[1]}"
     body = read_body(need=cmd == "note")
     lt = time.localtime()

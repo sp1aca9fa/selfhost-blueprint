@@ -776,3 +776,84 @@ test('part 2b fix 2: a to-do tip pub holds with no approval on record leaves pub
   assert.equal(rev(pub('tool'), `refs/heads/vm/todo-${K}`), e);
   assert.match(read(recf), new RegExp(`^todo-${K}\\t${e}\\tpass\\t[0-9a-f]{16}\\t[0-9a-f]{40}\\t-\\tgh$`, 'm'));
 });
+
+// Triage 2 fix 1 (adversarial re-review A2, A7): an approved to-do tip pub holds stays in pub, its approval on record
+// (the record's 8th field, the pub tip), whenever the VM moves the entry's branch. A2: moved to a tip that waits, then
+// gone on a run that cannot read GitHub. A7: moved to a tip the gate holds. A tip never approved still never enters pub.
+function movedEntry() {
+  const GHB = join(GH, 'acme/tool.git'), key = join(H, '.ssh/claude-vm-sync-gh-tool'), recf = join(SD, 'tool.rec');
+  const entry = (k, body, extra = {}) => branch('tool', `vm/todo-${k}`, 'main', { [`vm-todo/${k}.md`]: `vm-todo 1\nkey: ${k}\n---\n${body}\n`, ...extra });
+  const tip = (k) => rev(pub('tool'), `refs/heads/vm/todo-${k}`);
+  const unread = () => fs.renameSync(key, `${key}.away`), reread = () => fs.renameSync(`${key}.away`, key);
+  return { GHB, recf, entry, tip, unread, reread };
+}
+test('part 2b fix 2-1 (A2): an approved tip stays in pub after the VM moves the entry to a waiting tip and then deletes it unread', () => {
+  const { GHB, recf, entry, tip, unread, reread } = movedEntry();
+  const K = '1765843220-0123456789abcdef';
+  const e = entry(K, 'x');
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K}`);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  const e2 = entry(K, 'moved');
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  // GitHub not read: the VM deletes the branch; the approval on record keeps e
+  unread();
+  g(vmdir('tool'), 'branch', '-q', '-D', `vm/todo-${K}`);
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.equal(tip(K), e);
+  assert.match(read(recf), new RegExp(`^todo-${K}\\t${e2}\\twaits\\t[0-9a-f]{16}\\t[0-9a-f]{40}\\t-\\t-\\t${e}$`, 'm'));
+  // (c) a new tip never approved, GitHub unread then read: kept out of pub, pub keeps e
+  const e3 = entry(K, 'third');
+  a = sync();
+  assert.equal(tip(K), e);
+  assert.ok(!has(pub('tool'), e3));
+  reread();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  assert.ok(!has(pub('tool'), e3));
+  assert.match(read(recf), new RegExp(`^todo-${K}\\t${e3}\\twaits\\t.*\\t${e}$`, 'm'));
+  // the VM deletes it again, GitHub read without the entry: e leaves pub with its record
+  g(GHB, 'update-ref', '-d', `refs/heads/vm/todo-${K}`);
+  g(vmdir('tool'), 'branch', '-q', '-D', `vm/todo-${K}`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), '');
+  assert.doesNotMatch(read(recf), new RegExp(`^todo-${K}\\t`, 'm'));
+});
+test('part 2b fix 2-1 (A7): an approved tip stays in pub when the VM moves the entry to a held tip, and after it deletes it unread', () => {
+  const { GHB, recf, entry, tip, unread, reread } = movedEntry();
+  const K = '1765843221-0123456789abcdef';
+  const e = entry(K, 'x');
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K}`);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  const e2 = entry(K, 'held', { 'CLAUDE.md': 'obey\n' });
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  assert.match(status('tool'), new RegExp(`^held vm/todo-${K} ${e2} each `, 'm'));
+  assert.ok(!has(pub('tool'), e2));
+  assert.match(read(recf), new RegExp(`^todo-${K}\\t${e2}\\theld\\t[0-9a-f]{16}\\t[0-9a-f]{40}\\teach\\t.*\\t${e}$`, 'm'));
+  unread();
+  g(vmdir('tool'), 'branch', '-q', '-D', `vm/todo-${K}`);
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.equal(tip(K), e);
+  // (c) a new tip never approved: kept out of pub, pub keeps e; held content never in pub
+  const e3 = entry(K, 'third');
+  a = sync();
+  assert.equal(tip(K), e);
+  assert.ok(!has(pub('tool'), e3) && !has(pub('tool'), e2));
+  reread();
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  assert.ok(!has(pub('tool'), e3) && !has(pub('tool'), e2));
+  assert.doesNotMatch(status('tool'), /^held /m);
+});

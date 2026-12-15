@@ -273,8 +273,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   commit's whole message is `vm-todo: <kind> <prefix>: <title>` (a note: `vm-todo: note on <id>`) and the
   PC files only an entry whose message matches its file byte for byte; kinds are the list's `vmKinds`
   (default step, decision, comment, idea; never `waiting`), the body at most 20 lines, and a title
-  reading "your reply waits" is refused. The PC turns `vmIngest` on in a list only after one test
-  entry from that list's sessions, approved on the phone, files as expected; to roll back, it first
+  reading "your reply waits" is refused. The PC turns `vmIngest` on in a list (its `_config.json`:
+  `private/actions/` in the blueprint, `private/ops/actions/` in saku and kanri, `collectors/ops/actions/` in
+  tora-v2) only after one test entry from that list's sessions, approved on the phone, files as expected, and
+  again after a rollback only once a sync run that read GitHub shows every `box/vm/todo-*` tip equal to GitHub's; to roll back, it first
   sets `vmIngest` false in every list, and only then is the box reverted (an older sync re-gates a
   waiting tip and could pass it unapproved). No
   id is picked in the VM. Refused, with "put it in your reply": no list reachable (a worktree reaches

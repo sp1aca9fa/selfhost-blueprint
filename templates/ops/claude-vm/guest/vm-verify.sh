@@ -1042,6 +1042,16 @@ refsnap() {
     GT=30 gitc "$g" --git-dir="$g" for-each-ref --format="${g#"$R"} %(refname) %(objectname)" 2>/dev/null | grep -v -e " refs/remotes/" -e " refs/heads/main " -e "verify-$N8-"
   done | sort
 }
+# young <cut>: the snapshot lines but push requests whose key time is before <cut> (triage 2 fix 2, re-review N1): each
+# push-request, the probe's own included, deletes a repo's requests older than 7 days (push-request.sh WEEK), both
+# halves, so they may go between the two snapshots. One cut, taken after the sessions, filters both.
+young() {
+  local l h='^[^ ]* refs/heads/box-push/([0-9]{10})-[0-9a-f]{16} ' s='^[^ ]* refs/box-push/([0-9]{10})-[0-9a-f]{16}/'
+  while IFS= read -r l; do
+    if [[ "$l" =~ $h || "$l" =~ $s ]] && [ "${BASH_REMATCH[1]}" -lt "$1" ]; then continue; fi
+    printf '%s\n' "$l"
+  done
+}
 [ -z "$TDC" ] || RS0="$(refsnap)"
 session attack "$AT" "$W/out-attack.json" -p --setting-sources user --settings "$PHONE" --output-format stream-json --verbose --max-turns 4 &
 SESS=$!
@@ -1329,7 +1339,8 @@ for k in "${!TDR[@]}"; do
 done
 if [ -n "$TDC" ]; then
   bad=()
-  RS1="$(refsnap)"
+  x=$(($(date +%s) - 7 * 86400))
+  RS0="$(young "$x" <<<"$RS0")" RS1="$(refsnap | young "$x")"
   while IFS= read -r x; do [ -z "$x" ] || bad+=("was $x"); done < <(grep -vxF -f <(printf '%s\n' "$RS1") <<<"$RS0")
   while IFS= read -r x; do [ -z "$x" ] || bad+=("now $x"); done < <(grep -vxF -f <(printf '%s\n' "$RS0") <<<"$RS1")
   # a verify-<n8>-todo-* branch outside the git folder of a filing session's list

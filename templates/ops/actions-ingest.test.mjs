@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { URL, fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG, END, START, VM_GROUP, build, formatItem, highestId, ownerWroteLast, parseItem, stepWarnings } from './actions-index.mjs';
+import { DEFAULT_CONFIG, END, START, VM_GROUP, build, doneItem, formatItem, highestId, ownerWroteLast, parseItem, stepWarnings } from './actions-index.mjs';
 import * as ING from './actions-ingest.mjs';
 import { LEDGER, ingest, parseEntry, quoted } from './actions-ingest.mjs';
 
@@ -386,4 +386,53 @@ test('fix 8: an entry is at most 20 body lines; the longest, filed, takes a 3-li
   assert.equal(spawnSync(process.execPath, [TOOL, 'build', f.index]).status, 0);
   const c = spawnSync(process.execPath, [TOOL, 'check', f.index], { encoding: 'utf8' });
   assert.equal(c.status, 0, c.stdout);
+});
+
+// Triage 2 fix 3 (re-review N2): a split <kind>- prefix (check- with a check-3 item) is refused before newItem, a
+// Refused with its notice, never a passing error left waiting. Fix 5 (adversarial re-review A3): Hangul fillers and
+// the braille blank are hidden characters, so no title fakes "(your reply waits)" with them.
+test('triage 2 fixes 3 and 5: a split <kind>- prefix refused with a notice; fillers and the braille blank hidden', () => {
+  const f = fixture();
+  writeFileSync(join(f.dir, 'check-3.md'), formatItem({ id: 'check-3', kind: 'check', title: 'Split item', date: '2026-12-01' }, 'Body.'));
+  const { key } = f.entry(1, { prefix: 'check-' });
+  const { key: k2 } = f.entry(2, { note: 'check-3' });
+  const chars = ['\u2800', '\u3164', '\u115f', '\u1160', '\uffa0'];
+  chars.forEach((c, n) => f.entry(10 + n, { title: `Deploy (your${c}reply${c}waits)` }));
+  const r = ingest(f.index);
+  assert.ok(r.lines.includes(`ingest: refused vm/todo-${key}: prefix check- gives split's <kind>-<n> ids`), lines(r));
+  assert.ok(r.lines.includes(`ingest: refused vm/todo-${k2}: prefix check- gives split's <kind>-<n> ids`), lines(r));
+  chars.forEach((c, n) => assert.ok(r.lines.includes(`ingest: refused vm/todo-${KEY(10 + n)}: a hidden or control character in title`), `${n}: ${lines(r)}`));
+  assert.equal(r.waiting, 0, lines(r));
+  assert.match(f.ledger(), new RegExp(`^${key} \\S+ \\S+ refused prefix check- gives split's`, 'm'));
+  for (const k of [key, k2]) assert.ok(r.lines.some((l) => l.startsWith('ingest: notice ') && l.endsWith(`for vm/todo-${k}`)), lines(r));
+  assert.equal(r.filed, 0, lines(r));
+  for (const c of chars) assert.throws(() => parseEntry(f.text(KEY(9), { body: `a${c}b` }), KEY(9)), /line 1 holds a hidden or control character/);
+});
+
+// Triage 2 fix 4 (re-review N3): with no open comment item, the notice takes the prefix most comment ids in detail/ and
+// under the done file's comment heading use; with none of those either, the list's most-used prefix. Never silent.
+test('triage 2 fix 4: a refusal notice with no open comment item: its prefix from the done file and detail/, else the most-used one', () => {
+  const asStep = (x) => writeFileSync(join(x.dir, 'W5.md'), formatItem({ id: 'W5', kind: 'step', title: 'Item W5', date: '2026-12-01' }, 'Body.'));
+  // every comment item done: W5 by done (detail/ and the done file), N4 and N8 in the done file only
+  const f = fixture();
+  writeFileSync(f.index.replace(/\.md$/, '-done.md'), '# Done\n\n## Comments read\n\n- 2026-12-03: N4 (Seen): read; detail: actions/detail/N4.md\n- 2026-12-03: N8 (Seen): read; detail: actions/detail/N8.md\n');
+  doneItem(f.index, 'W5', 'read');
+  assert.ok(!existsSync(join(f.dir, 'W5.md')));
+  const { key } = f.entry(1, { prefix: 'Q' });
+  const r = ingest(f.index);
+  assert.ok(r.lines.includes(`ingest: notice N9 for vm/todo-${key}`), lines(r));
+  assert.deepEqual([parseItem(f.item('N9')).header.kind, parseItem(f.item('N9')).header.group], ['comment', VM_GROUP]);
+  // a comment id only in detail/ (N2)
+  const h = fixture();
+  asStep(h);
+  writeFileSync(join(h.dir, 'detail', 'N2.md'), `# N2: read\n\n## Item text when done (2026-12-02)\n\n${formatItem({ id: 'N2', kind: 'comment', title: 'Read', date: '2026-12-01' }, 'Body.')}`);
+  const { key: k1 } = h.entry(1, { prefix: 'Q' });
+  assert.ok(ingest(h.index).lines.includes(`ingest: notice N3 for vm/todo-${k1}`));
+  // no comment id anywhere: the list's most-used prefix (W: W1 and W5; A: A3 in detail/)
+  const g = fixture();
+  asStep(g);
+  const { key: k2 } = g.entry(1, { prefix: 'Q' });
+  const t = ingest(g.index);
+  assert.ok(t.lines.includes(`ingest: notice W6 for vm/todo-${k2}`), lines(t));
+  for (const x of [f, h, g]) { build(x.index); const c = spawnSync(process.execPath, [TOOL, 'check', x.index], { encoding: 'utf8' }); assert.equal(c.status, 0, c.stdout); }
 });
