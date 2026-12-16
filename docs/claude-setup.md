@@ -400,6 +400,42 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   <paths>` (a notice makes `build` build again too): it
   commits nothing, the session commits those files by name. Nothing merges or deletes a `vm/todo-*`
   branch: its file never reaches main, and the ledger is how a filed one is ignored.
+
+  Entries for the global list (W159): `todo-file ... --for global` files the entry in the session's
+  own list repo, as above, but marked: one header line `for: global` right after `from:` (exactly
+  that; any other line there is `bad entry header`) and the message starting `vm-todo for global: `
+  instead of `vm-todo: `. The one predicate `marked()` (the commit's message starts with that mark,
+  read from the commit alone, at most 4 KB) decides both sides, so they are exact complements: a
+  project list's filer forwards a marked entry (ledger line `<key> - <commit> forwarded global
+  <date>`, `ingest: forwarded vm/todo-<key> to the global list`, no item, no notice; the summary
+  adds `, <n> forwarded to the global list`; a key with two commits, every one marked, is forwarded
+  too, one ledger line each, while a mixed one is refused as before), and files every other one as
+  before (a mark in the file but not the message is refused there, the byte check). The list
+  `global-actions.md` never forwards, even before `vmGlobal` is on. The global list files them: its
+  `_config.json` holds `"vmGlobal": true` (refused on any index but `global-actions.md`) and
+  `"vmGlobalRepos"`, the other list repos as paths relative to the index's folder (`../../kanri`,
+  ...). Its build reads, after its own refs, each named repo's `refs/remotes/{box,origin}/vm/todo-*`
+  directly, keeps only the marked ones, and checks and files them against its own kinds, prefixes
+  and ids with the same rules, ledger, notices and recovery; the provenance line and a refusal
+  notice name the repo the entry was found in by its todo.conf name. Every run it checks
+  `vmGlobalRepos` against todo.conf's other rows mapped to worktrees by `/etc/pc-box-sync.conf`: a
+  path that is no private list repo there (a public repo's `vm/todo-*` reaches the box unapproved) is
+  never read, a list repo missing from it is named (its marked entries would wait unread), and each
+  of these is named and skipped alone, the others still read: a repo the conf has no row for, a path
+  that is not its repository's top folder, a repo whose refs cannot be listed, and a repo whose own
+  list's `vmIngest` (that list's kill switch) is not on both in its worktree's `_config.json` and in
+  `main`'s, or whose actions folder or `_config.json` is a link (so a checked-out branch cannot turn
+  it on). An unreadable todo.conf or pc-box-sync conf reads no other repo (its own entries still
+  file). A skipped repo's entries stay on their branches and file once it is fixed: so a project's
+  global entries wait until that project has the new `actions-ingest.mjs` copied in and its own
+  `vmIngest` on. Within a read repo, a key with any unmarked commit is left whole (its own list
+  refuses it, with the notice), and a key with a ref that cannot be read waits whole that run (one
+  `waiting`, no ledger line). `node templates/ops/actions-ingest.mjs global-check
+  private/global-actions.md [--conf <path>]` (in the blueprint) runs the same checks alone, every
+  per-repo one included, after checking the list holds `"vmGlobal": true` (`global-check: ok, <n>
+  repos`, exit 0, else the lines and exit 1): run it when turning `vmGlobal` on and after adding a
+  project. The PC's projects need the new `actions-ingest.mjs` copied in before any marked entry is
+  approved: an old copy refuses a marked entry as `bad entry header`, with a notice.
 - `actions-done.md`: what the owner marked done or decided, newest first, dated; the work log.
 - `notes.md`: the owner's setup, sources' quirks, Claude's own to-dos.
 - `agent-ledger.csv`: one row per reviewer run,

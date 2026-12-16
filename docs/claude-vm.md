@@ -269,13 +269,22 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   (`vm-todo 1`, the key, kind, prefix, title or note, `from: <session repo>`, then the body) to a
   branch `vm/todo-<key>` of its own repo's list (the private repo todo.conf names: a submodule's or a
   nested clone's, or the repo itself), never a public repo, then files its push request; the owner
-  approves it on the phone and the PC's `actions-index.mjs build` files it (off until `vmIngest`). The
+  approves it on the phone and the PC's `actions-index.mjs build` files it (off until `vmIngest`). With
+  `--for global` after its arguments (W159) the kind, prefix and a note's id (its item or `detail/` file)
+  are checked against the global list's copy (todo.conf's row whose first path is `global-actions.md`;
+  it can be an hour behind, so a note on a newer item goes in the reply), before the body is read, and
+  the entry is marked (`for: global` after `from:`, the message `vm-todo for global: ...`) for the
+  global list's filer to read from the project's refs, only while that project's own list has
+  `vmIngest` on in its worktree and on `main` (until then, and until that project re-copies
+  `actions-ingest.mjs`, its global entries wait on their branches); a session whose own list is that row (the blueprint's main checkout) writes it
+  unmarked, as without the flag. The
   commit's whole message is `vm-todo: <kind> <prefix>: <title>` (a note: `vm-todo: note on <id>`) and the
   PC files only an entry whose message matches its file byte for byte; kinds are the list's `vmKinds`
   (default step, decision, comment, idea; never `waiting`), the body at most 20 lines, and a title
   reading "your reply waits" is refused. The PC turns `vmIngest` on in a list (its `_config.json`:
   `private/actions/` in the blueprint, `private/ops/actions/` in saku and kanri, `collectors/ops/actions/` in
-  tora-v2) only after one test entry from that list's sessions, approved on the phone, files as expected, and
+  tora-v2; it also stops the global list reading that repo's marked entries) only after one test entry from
+  that list's sessions, approved on the phone, files as expected, and
   again after a rollback only once a sync run that read GitHub shows every `box/vm/todo-*` tip equal to GitHub's; to roll back, it first
   sets `vmIngest` false in every list, and only then is the box reverted (an older sync re-gates a
   waiting tip and could pass it unapproved). No

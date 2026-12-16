@@ -37,6 +37,12 @@
   is a section of that list (never `waiting`) and the prefix one its ids use (both in the index above). One entry per item: never two
   items in one entry. It goes to the list of the repo your session is in, never to a public repo; you
   never pick an id: the PC files it with one of its own once the owner taps to approve it on the phone.
+- A to-do about the shared setup (the `/build` loop, agents, rules, this VM, the box) goes to the global
+  list from any session with a list: `todo-file new idea I "<title>" --for global`; one that needs the
+  owner's hands: `todo-file new step A "<title>" --for global`; a tick or answer on a global item:
+  `todo-file note <id> --for global` (never `waiting`). The kind, prefix and id are the global list's.
+  A blueprint phone session cannot file: it gives the item in full in its reply (title, body and the
+  `todo-file ... --for global` line) for a Kanri phone session to file.
 - `todo-file list` shows this VM's entries in that list over the last 30 days, and which are pushed.
   An entry made but its push request not (the error names it): file it again with the `push-request`
   line the error gives.

@@ -5,6 +5,7 @@ holds its project's list (W135 part 2b, plan section 1 C2; docs/claude-vm.md sec
 
   todo-file new <kind> <prefix> <title>   a new item; its body on stdin (may be empty: </dev/null)
   todo-file note <id>                     a note on the item <id>; its text on stdin
+  ... --for global                        (after new or note) for the global list, not the session's (W159)
   todo-file list                          this VM's entries in the session's list, the last 30 days
 
 An entry is one commit on top of the private repo's origin/main that adds vm-todo/<key>.md, on a new branch
@@ -30,6 +31,12 @@ The commit message is the entry's one line and nothing else (fix 1), the line th
 "vm-todo: <kind> <prefix>: <title>" or "vm-todo: note on <id>". The PC files an entry only when its message is that
 line, rebuilt from the entry, byte for byte.
 
+--for global (W159 plan C1): the entry still goes to the session's own list (every check above), but kind, prefix and
+a note's id (its prefix, and <id>.md or detail/<id>.md there) are checked against the global list's copy: todo.conf's
+row whose first path is global-actions.md. It is marked: a header line "for: global" after "from:", and the message
+"vm-todo for global: ..."; each project's PC filer forwards it, the global list's filer files it. A session whose own
+list is that row writes it unmarked, today's form byte for byte (R5): no marked entry ever sits in the global repo.
+
 --verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
 never carries it; no push gate check, no push-request.
 """
@@ -50,6 +57,7 @@ CODE, RES, COPY = R + "/home/claude/code", R + "/var/lib/claude-vm-push/results"
 PUSH_REQUEST = os.path.join(os.path.dirname(os.path.realpath(__file__)), "push-request.sh")
 GITC = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=false"]
 NOLIST = "no list reachable from here: put it in your reply"
+GLOBAL_INDEX = "global-actions.md"  # todo.conf's global row: its first path (W159; no repo name in code)
 # The grammar (plan C2 check 4; the PC's filer holds the same, plan C4). TITLE_MAX is under actions-index.mjs's
 # TITLE_MAX (160) and counted the same way, in UTF-16 units (JavaScript's length; fix 5); PREFIX and the <kind>-
 # refusal are newUnlocked's. BODY_LINES 20 (fix 8): the longest entry quoted in an item is 32 lines, so a reply fits
@@ -133,15 +141,8 @@ def real(p):
     return os.path.realpath(p) if p else ""
 
 
-def the_list(gate):
-    """(list repo, its todo.conf paths, session repo, Git) or a refusal."""
-    if gate and not os.path.isdir(RES):
-        die("push gate off: put it in your reply")
-    conf = rows()
-    c, out, err = run(["bash", PUSH_REQUEST, "where"])
-    if c != 0:
-        die(err.strip().removeprefix("push-request: ") + ": " + NOLIST)
-    me = out.strip()
+def todo_rows():
+    """todo.conf: {repo: [paths]}."""
     todo = {}
     try:
         with open(TODO_CONF, encoding="utf-8") as f:
@@ -151,6 +152,19 @@ def the_list(gate):
                     todo[p[0]] = p[1:]
     except OSError:
         die("cannot read /etc/claude-session/todo.conf: " + NOLIST)
+    return todo
+
+
+def the_list(gate):
+    """(list repo, its todo.conf paths, session repo, Git) or a refusal."""
+    if gate and not os.path.isdir(RES):
+        die("push gate off: put it in your reply")
+    conf = rows()
+    c, out, err = run(["bash", PUSH_REQUEST, "where"])
+    if c != 0:
+        die(err.strip().removeprefix("push-request: ") + ": " + NOLIST)
+    me = out.strip()
+    todo = todo_rows()
     found = [r for r in todo if r in conf and conf[r][0] == "private" and (conf[r][1] == me or r == me)]
     if len(found) != 1:
         die(NOLIST)
@@ -270,30 +284,52 @@ def entries(g, prefix):
 
 def file_entry(args, verify):
     cmd = args[0]
+    target = None  # --for: only the exact trailing pair, after new's three or note's one argument
+    if (cmd == "new" and len(args) == 6 and args[4] == "--for") or (cmd == "note" and len(args) == 4 and args[2] == "--for"):
+        target, args = args[-1], args[:-2]
     if (cmd == "new" and len(args) != 4) or (cmd == "note" and len(args) != 2):
         usage(2)
+    if target is not None and target != "global":
+        die("--for takes only the value global")
     lst, paths, me, g = the_list(gate=not verify)
-    kinds, prefixes, sections = copy_of(lst, paths)
+    clst, cpaths, where = lst, paths, f"{lst}'s list"  # the list whose copy checks the entry, and its name in messages
+    if target:
+        todo = todo_rows()
+        glob = [r for r, p in todo.items() if p[:1] == [GLOBAL_INDEX]]
+        if len(glob) != 1:
+            die(f"todo.conf names no global list ({GLOBAL_INDEX}): put it in your reply")
+        clst, cpaths, where = glob[0], todo[glob[0]], "the global list"
+    mark = bool(target) and clst != lst  # the global row's own sessions write unmarked (R5)
+    kinds, prefixes, sections = copy_of(clst, cpaths)
     # Every section's <kind>- (triage 2 fix 3, re-review N2), not only the VM kinds': split's <kind>-<n> ids, which
     # actions-index.mjs's new refuses, so the PC could never file the entry.
     split = {f"{k}-" for k in sections}
     if cmd == "new":
         _, kind, prefix, title = args
         if kind not in kinds:
-            die(f"kind '{kind}' is not one a VM entry may have in {lst}'s list ({' '.join(sorted(kinds))})")
+            die(f"kind '{kind}' is not one a VM entry may have in {where} ({' '.join(sorted(kinds))})")
         if not PREFIX.match(prefix) or prefix in split or prefix not in prefixes:
-            die(f"prefix '{prefix}' is not one {lst}'s list uses ({' '.join(sorted(prefixes))})")
+            die(f"prefix '{prefix}' is not one {where} uses ({' '.join(sorted(prefixes))})")
         check_title(title)
-        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"vm-todo: {kind} {prefix}: {title}"
+        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"{kind} {prefix}: {title}"
     else:
         m = ID.match(args[1])
         if not m:
             die(f"'{args[1]}' is not an item id (letters, then 1 to 6 digits)")
         if "comment" not in kinds:
-            die(f"{lst}'s list takes no comment from the VM (a section and vmKinds): a note cannot be filed")
+            die(f"{where} takes no comment from the VM (a section and vmKinds): a note cannot be filed")
         if m.group(1) in split:
-            die(f"prefix '{m.group(1)}' is not one {lst}'s list uses for a VM note (split's <kind>-<n> ids)")
-        head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"vm-todo: note on {args[1]}"
+            die(f"prefix '{m.group(1)}' is not one {where} uses for a VM note (split's <kind>-<n> ids)")
+        if target:  # the PC's note checks, made before the body is read (R6): no stdin needed, no write, no request
+            # The id's item or detail/ file, as the PC's idsHere counts (triage 1 fix 6: no open-prefix check, the
+            # global list's closed ids are all in detail/). The copy syncs when main moves or hourly (fix 11).
+            d = f"{COPY}/{clst}/current/{cpaths[1]}"
+            if not (os.path.isfile(f"{d}/{args[1]}.md") or os.path.isfile(f"{d}/detail/{args[1]}.md")):
+                die(f"no item {args[1]} in the global list's copy, which can be up to an hour behind: "
+                    "check the id; for an item filed since, put the note in your reply")
+        head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"note on {args[1]}"
+    msg = ("vm-todo for global: " if mark else "vm-todo: ") + msg
+    head += f"\nfrom: {me}" + ("\nfor: global" if mark else "")
     body = read_body(need=cmd == "note")
     lt = time.localtime()
     today = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
@@ -305,7 +341,7 @@ def file_entry(args, verify):
     key = f"{int(time.time())}-{os.urandom(8).hex()}"
     if not KEY.match(key):
         die(f"the clock reads {key[:-17]}")
-    text = f"vm-todo 1\nkey: {key}\n{head}\nfrom: {me}\n---\n{body}\n" if body else f"vm-todo 1\nkey: {key}\n{head}\nfrom: {me}\n---\n"
+    text = f"vm-todo 1\nkey: {key}\n{head}\n---\n{body}\n" if body else f"vm-todo 1\nkey: {key}\n{head}\n---\n"
     blob = g("hash-object", "-w", "--no-filters", "--stdin", inp=text.encode()).strip()
     sub = g("mktree", "-z", inp=f"100644 blob {blob}\t{key}.md\0".encode()).strip()
     top = g("ls-tree", "-z", base).encode() + f"040000 tree {sub}\tvm-todo\0".encode()

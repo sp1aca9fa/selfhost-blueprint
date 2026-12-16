@@ -795,6 +795,69 @@ test('guest-setup: the pusher key line, the results folder and the push-request 
   assert.match(l.stdout, /FAIL: \/var\/lib\/claude-vm-push\/results is a link/);
 });
 
+// W159 plan C1: --for global checks kind, prefix and a note's id against the global list's copy, marks the entry
+// (file and message), and leaves it unmarked in the global list's own repo; everything else as without the flag.
+test('todo-file --for global (W159): checked against the global copy before any write, marked in a project list, unmarked in the global list\'s own repo', () => {
+  layout();
+  const copy = (list) => join(GROOT, `opt/claude-vm/todo/${list}/current/${read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === list)[2]}`);
+  const item = (list, id) => w(join(copy(list), `${id}.md`), `---\nid: ${id}\nkind: step\ntitle: x\n---\nbody\n`);
+  item('kanri', 'K1'); item('selfhost-blueprint-private', 'I2');
+  w(join(copy('kanri'), '_config.json'), JSON.stringify({ sections: ['step', 'decision', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
+  const no = (args, input, msg, cwd = WT('kanri')) => {
+    const p = tf(cwd, args, input);
+    assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], args.join(' '));
+  };
+  const blob = (gd, k) => gdo(gd, 'cat-file', 'blob', `vm/todo-${k}:vm-todo/${k}.md`);
+  const rawMsg = (gd, k) => { const r = spawnSync('git', [`--git-dir=${gd}`, 'cat-file', 'commit', `vm/todo-${k}`], { env: GENV() }).stdout; return r.subarray(r.indexOf('\n\n') + 2).toString('utf8'); };
+  // refused before any write: another value, the global list's prefixes, kinds and ids; the id before the body
+  no(['new', 'idea', 'I', 'Other', '--for', 'kanri'], '', '--for takes only the value global');
+  no(['new', 'step', 'K', 'Kanri only', '--for', 'global'], '', "prefix 'K' is not one the global list uses (A I W)");
+  no(['new', 'idea', 'I', 'Global only'], '', "prefix 'I' is not one kanri's list uses (A K W)");
+  no(['new', 'decision', 'A', 'Pick', '--for', 'global'], '', "kind 'decision' is not one a VM entry may have in the global list (comment idea step)");
+  // the id's file, not an open prefix (triage 1 fix 6); the message names the copy's lag (fix 11)
+  no(['note', 'W99998', '--for', 'global'], '', 'no item W99998 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
+  no(['note', 'K1', '--for', 'global'], 'x', 'no item K1 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
+  no(['new', 'idea', 'I', 'From a worktree', '--for', 'global'], '', 'no list reachable from here: put it in your reply', WT('selfhost-blueprint'));
+  for (const a of [['new', 'step', 'W', 'x', '--for'], ['note', 'A3', '--for'], ['list', '--for', 'global'], ['new', 'step', 'W', 'x', '--for', 'global', 'y'],
+    ['new', 'step', 'W', 'x', '--fo', 'global'], ['note', 'A3', 'global', '--for'], ['--for', 'global', 'note', 'A3']]) assert.equal(tf(WT('kanri'), a, 'x').status, 2, a.join(' '));
+  noEntries();
+  assert.equal(tf(WT('kanri'), ['new', 'step', 'K', 'Kanri only'], '').status, 0);
+  assert.equal(tf(WT('kanri'), ['new', 'decision', 'A', 'Pick'], '').status, 0);
+  // marked: "for: global" after from, the message's MARK; the PC's filer rebuilds the same bytes
+  const n = tf(WT('kanri'), ['new', 'idea', 'I', 'Setup idea', '--for', 'global'], 'line one\n');
+  assert.equal(n.status, 0, n.stderr);
+  const [, k, , where] = ENTRY.exec(n.stdout);
+  assert.equal(where, 'kanri');
+  assert.equal(blob(GD.kanri, k), `vm-todo 1\nkey: ${k}\nkind: idea\nprefix: I\ntitle: Setup idea\nfrom: kanri\nfor: global\n---\nline one`);
+  assert.equal(rawMsg(GD.kanri, k), `${ING.MARK}idea I: Setup idea\n`);
+  assert.equal(ING.subjectOf(ING.parseEntry(blob(GD.kanri, k), k)), rawMsg(GD.kanri, k));
+  const o = tf(WT('saku'), ['note', 'W7', '--for', 'global'], 'Done.\n');
+  assert.equal(o.status, 0, o.stderr);
+  const ok = ENTRY.exec(o.stdout)[1];
+  assert.equal(blob(GD['saku-private'], ok), `vm-todo 1\nkey: ${ok}\nkind: comment\nprefix: W\nnote: W7\nfrom: saku\nfor: global\n---\nDone.`);
+  assert.equal(rawMsg(GD['saku-private'], ok), `${ING.MARK}note on W7\n`);
+  // a closed id, only in the global copy's detail/, no open C item (triage 1 fix 6): filed
+  w(join(copy('selfhost-blueprint-private'), 'detail', 'C3.md'), '# C3: done\n');
+  const c3 = tf(WT('kanri'), ['note', 'C3', '--for', 'global'], 'Seen.\n');
+  assert.equal(c3.status, 0, c3.stderr);
+  assert.match(blob(GD.kanri, ENTRY.exec(c3.stdout)[1]), /\nprefix: C\nnote: C3\nfrom: kanri\nfor: global\n---\nSeen\.$/);
+  // the global list's own repo: unmarked, the flag's checks still made
+  const g = tf(C('selfhost-blueprint'), ['new', 'idea', 'I', 'Own', '--for', 'global'], '');
+  assert.equal(g.status, 0, g.stderr);
+  const gk = ENTRY.exec(g.stdout)[1], gd = GD['selfhost-blueprint-private'];
+  assert.equal(blob(gd, gk), `vm-todo 1\nkey: ${gk}\nkind: idea\nprefix: I\ntitle: Own\nfrom: selfhost-blueprint\n---`);
+  assert.equal(rawMsg(gd, gk), 'vm-todo: idea I: Own\n');
+  // --verify, then --for
+  const v = tf(WT('kanri'), ['--verify', '0123abcd', 'new', 'comment', 'A', 'verify 0123abcd', '--for', 'global'], '0123abcd\n');
+  assert.equal(v.status, 0, v.stderr);
+  assert.match(gdo(GD.kanri, 'log', '-1', '--format=%B', `verify-0123abcd-todo-${/todo-([0-9]{10}-[0-9a-f]{16})/.exec(v.stdout)[1]}`), /^vm-todo for global: comment A: verify 0123abcd/);
+  // no global row in todo.conf: the flag refused, the rest as before
+  const tc = join(GROOT, 'etc/claude-session/todo.conf');
+  w(tc, read(tc).split('\n').filter((l) => !l.startsWith('selfhost-blueprint-private ')).join('\n'));
+  no(['new', 'idea', 'W', 'No row', '--for', 'global'], '', 'todo.conf names no global list (global-actions.md): put it in your reply');
+  assert.equal(tf(WT('kanri'), ['new', 'idea', 'W', 'No row'], '').status, 0);
+});
+
 test('managed CLAUDE.md tells sessions how to file a push request and a to-do entry, and keeps the to-do nevers', () => {
   const md = read(join(GUEST, 'managed-CLAUDE.md'));
   assert.match(md, /`push-request <repo> <branch>`/);
@@ -811,4 +874,7 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /or missing: put the item\s+in your reply/);
   assert.match(md, /Never run `actions-index\.mjs` `new`, `done` or `build`/);
   assert.match(md, /Never copy text from `\/opt\/claude-vm\/todo\/` into a tracked file of a public repo/);
+  // W159: setup to-dos to the global list, with the flag
+  assert.match(md, /`todo-file new idea I "<title>" --for global`/);
+  assert.match(md, /`todo-file note <id> --for global`/);
 });
