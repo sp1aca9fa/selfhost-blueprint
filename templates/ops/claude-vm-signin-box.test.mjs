@@ -81,7 +81,7 @@ printf '{"oauthAccount": {"emailAddress": "someone@example.org", "organizationUu
     // ssh: logs its command; what it reads on stdin is kept per call; the VM's own sign-in file is FAKE/vm-creds
     ssh: `n=$(ls "$FAKE" | grep -c '^ssh-in-' || true); c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"
 [ "$c" = true ] && exit 0
-case "$c" in *"|| cat /home/claude/.claude/.credentials.json'") [ ! -f "$FAKE/vm-creds" ] || cat "$FAKE/vm-creds"; exit 0 ;; esac; cat >"$FAKE/ssh-in-$n"; [ ! -f "$FAKE/ssh-fail" ]`,
+case "$c" in *"' read /home/claude claude") [ ! -f "$FAKE/vm-read-fail" ] || { echo 'credfile: not a plain file' >&2; exit 1; }; [ ! -f "$FAKE/vm-creds" ] || cat "$FAKE/vm-creds"; exit 0 ;; esac; cat >"$FAKE/ssh-in-$n"; [ ! -f "$FAKE/ssh-fail" ]`,
   };
   for (const [n, b] of Object.entries(fakes)) exe(join(BIN, n), b);
 });
@@ -119,16 +119,23 @@ test('W107 signin: the real sign-in only in the proxy\'s state; the VM gets fake
   assert.deepEqual(JSON.parse(account), { emailAddress: 'someone@example.org', organizationUuid: 'o-1' }, 'only oauthAccount');
   const L = log();
   const at = (re) => L.findIndex((l) => re.test(l));
-  const put = /_ \/home\/claude\/\.claude\/\.credentials\.json$/;
+  const put = /' put \/home\/claude claude$/;
   assert.ok(at(/^systemctl stop claude-signin-proxy\.service$/) >= 0 && at(/^systemctl stop/) < at(put), L.join('\n'));
-  assert.ok(at(/^systemctl start claude-signin-proxy\.service$/) > at(/\.claude\.json/), L.join('\n'));
+  assert.ok(at(/' acct \/home\/claude claude$/) > at(put) && at(/^systemctl start claude-signin-proxy\.service$/) > at(/' acct \/home\/claude claude$/), L.join('\n'));
+  // adversarial re-check 1: signin never stops the VM's sessions (a routine signin keeps Remote Control up)
+  assert.ok(!L.some((l) => /^ssh .*systemctl (stop|disable)/.test(l)), L.join('\n'));
   // R4: the VM's own Claude signs out before it gets the fakes
   assert.ok(at(/^ssh sudo -u claude -H .* claude auth logout$/) >= 0 && at(/claude auth logout/) < at(put), L.join('\n'));
   // S2: the VM's own file is read first (none here: nothing revoked); C2: the box's Claude Code updated before the login
-  assert.ok(at(/\|\| cat \/home\/claude\/\.claude\/\.credentials\.json'$/) >= 0 && at(/\|\| cat /) < at(/^systemctl stop/), L.join('\n'));
+  assert.ok(at(/' read \/home\/claude claude$/) >= 0 && at(/' read \/home\/claude claude$/) < at(/^systemctl stop/), L.join('\n'));
   assert.ok(at(/^claude update$/) >= 0 && at(/^claude update$/) < at(/^runuser --pty$/), L.join('\n'));
   assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
-  assert.match(L[at(put)], /^ssh sudo -u claude -H \/usr\/bin\/env -i HOME=\/home\/claude \/bin\/sh -c 'umask 077 .*mv -f .* _ \/home\/claude\/\.claude\/\.credentials\.json$/);
+  // A131 review: root reads, writes and removes the VM's sign-in file (the guard's admin_cred); never sudo -u claude
+  // (the helper's code spans lines in the log: its first line holds the sudo form, its last the op)
+  const heads = L.filter((l) => /import json, os, pwd, stat, sys$/.test(l));
+  assert.equal(heads.length, 3, L.join('\n'));
+  for (const h of heads) assert.match(h, /^ssh sudo \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ \/usr\/bin\/python3 -I -c 'import json, os, pwd, stat, sys$/);
+  assert.ok(!L.some((l) => /sudo -u claude.*(credentials|claude\.json)/.test(l)), L.join('\n'));
 });
 
 test('W107 signin: a sign-in that does not finish changes nothing in the VM and leaves no state', () => {
@@ -148,7 +155,7 @@ test('W107 signin and signout need root with the proxy on; signout with no sign-
   exe(join(BIN, 'id'), `case "$*" in -un) echo root ;; "-u claude-signin") echo ${UID} ;; *) echo 0 ;; esac`);
   const o = cli(['signout']);
   assert.equal(o.code, 0, o.out);
-  assert.ok(log().some((l) => /^ssh sudo -u claude -H .* rm -f \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)), log().join('\n'));
+  assert.ok(log().some((l) => /' rm \/home\/claude claude$/.test(l)), log().join('\n'));
   assert.ok(!log().some((l) => /^systemctl start/.test(l)));
 });
 
@@ -480,7 +487,7 @@ test('W107 R3: signout on a dead grant (upstream 400 invalid_grant) calls revoke
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /had already ended: it is marked spent/);
   assert.equal(fs.existsSync(r(`${SPD}/state/state.json`)), false);
-  assert.ok(log().some((l) => /^ssh sudo -u claude -H .* rm -f \/home\/claude\/\.claude\/\.credentials\.json$/.test(l)));
+  assert.ok(log().some((l) => /' rm \/home\/claude claude$/.test(l)));
 });
 
 test('W107 R4: with SIGNIN_PROXY switched off, signout as root still ends the sign-in the box holds, then signs the VM out on its own; with none held it is the plain logout', () => {
@@ -551,4 +558,121 @@ case "$c" in *"tar -C /"*) eval "\${c#sudo }" ;; esac`);
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /^HIT tar:\.\/home\/claude\/\.local\/share\/claudeX\/f unknown-sk-ant/m);
   assert.ok(pylog().some((l) => l.includes('--sk-ant-skip home/claude/.local/share/claude/')));
+});
+
+// A131 review: the root helper for the VM's sign-in file (CREDPY), run here as the user it names: it never goes
+// through a link (the file, its .new name or the .claude folder), reads only a plain file, and puts a 0600 file
+test('A131 credfile helper: read, put and rm of the VM\'s sign-in file never follow a link', () => {
+  const src = fs.readFileSync(join(VM, 'claude-vm.sh'), 'utf8');
+  const py = src.match(/^CREDPY='([^']*)'$/m)[1];
+  // it rides inside '...' in the VM's shell and "..." on the box: no quote, $ or backquote may enter it
+  assert.doesNotMatch(py, /['$`\\]/);
+  const me = spawnSync('id', ['-un'], { encoding: 'utf8' }).stdout.trim();
+  const home = join(T, 'home'), cd = join(home, '.claude'), cf = join(cd, '.credentials.json'), out = join(T, 'outside');
+  fs.mkdirSync(home);
+  const run = (op, input = '') => spawnSync('/usr/bin/python3', ['-I', '-c', py, op, home, me], { input, encoding: 'utf8' });
+  let p = run('read');
+  assert.equal(p.status, 0, p.stderr); assert.equal(p.stdout, '', 'no folder: nothing, no failure');
+  // no folder: put refuses and makes none (a watched folder: the guard would trip on it)
+  p = run('put', '{"fake": 1}');
+  assert.notEqual(p.status, 0); assert.match(p.stderr, /no \.claude folder/); assert.equal(fs.existsSync(cd), false);
+  fs.mkdirSync(cd);
+  p = run('put', '{"fake": 1}');
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(read(cf), '{"fake": 1}');
+  assert.equal(fs.statSync(cf).mode & 0o777, 0o600);
+  assert.equal(run('read').stdout, '{"fake": 1}');
+  w(out, 'secret');
+  // a planted link at the file: read refuses, put replaces the link itself, the target untouched
+  fs.rmSync(cf); fs.symlinkSync(out, cf);
+  assert.notEqual(run('read').status, 0);
+  assert.equal(run('put', 'new').status, 0);
+  assert.equal(fs.lstatSync(cf).isSymbolicLink(), false); assert.equal(read(out), 'secret');
+  // a planted link at the old .new name: never used
+  fs.symlinkSync(out, cf + '.new');
+  assert.equal(run('put', 'again').status, 0);
+  assert.equal(read(out), 'secret'); assert.equal(read(cf), 'again');
+  // a folder or a fifo at the name: not read, and a fifo never blocks the read (O_NONBLOCK)
+  fs.rmSync(cf); fs.mkdirSync(cf);
+  assert.notEqual(run('read').status, 0);
+  fs.rmSync(cf, { recursive: true });
+  assert.equal(spawnSync('mkfifo', [cf]).status, 0);
+  p = spawnSync('/usr/bin/python3', ['-I', '-c', py, 'read', home, me], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(p.signal, null, 'not blocked'); assert.notEqual(p.status, 0);
+  fs.rmSync(cf);
+  // a hard link to another file of the user's (or any other one): not read
+  w(join(T, 'h1'), 'other'); fs.linkSync(join(T, 'h1'), cf);
+  assert.notEqual(run('read').status, 0);
+  fs.rmSync(cf);
+  // folders of another user than the one named: every op refuses, the file untouched
+  w(cf, 'mine');
+  for (const op of ['read', 'put', 'rm', 'acct']) {
+    p = spawnSync('/usr/bin/python3', ['-I', '-c', py, op, home, 'nobody'], { input: '{}', encoding: 'utf8' });
+    assert.notEqual(p.status, 0, op); assert.match(p.stderr, /a folder not owned by the user/);
+  }
+  assert.equal(read(cf), 'mine');
+  // nothing to put: refused, the old file kept
+  assert.notEqual(run('put', '').status, 0); assert.equal(read(cf), 'mine');
+  fs.rmSync(cf);
+  // the .claude folder a link: every op refuses
+  fs.rmSync(cd, { recursive: true }); fs.mkdirSync(join(T, 'elsewhere')); w(join(T, 'elsewhere/.credentials.json'), 'x');
+  fs.symlinkSync(join(T, 'elsewhere'), cd);
+  for (const op of ['read', 'put', 'rm']) assert.notEqual(run(op, 'y').status, 0, op);
+  assert.equal(read(join(T, 'elsewhere/.credentials.json')), 'x');
+  // rm: the file gone, a missing one fine
+  fs.rmSync(cd); fs.mkdirSync(cd); w(cf, 'z');
+  assert.equal(run('rm').status, 0); assert.equal(fs.existsSync(cf), false);
+  assert.equal(run('rm').status, 0);
+  // more than 64 KiB: at most 64 KiB + 1 read (the box refuses it)
+  w(cf, 'a'.repeat(70000));
+  assert.equal(run('read').stdout.length, 65537);
+  assert.notEqual(run('frob').status, 0);
+  // adversarial review 1: the new file never has a name the VM's claude could open before it is in place, and a
+  // file planted at the name during the put is never taken for the fake
+  const wrap = (patch, op, input) => spawnSync('/usr/bin/python3', ['-I', '-c',
+    `import os, sys\npy = sys.argv.pop(1)\nD = sys.argv.pop(1)\n${patch}\nexec(compile(py, "credpy", "exec"), {"__name__": "__main__"})`,
+    py, cd, op, home, me], { input, encoding: 'utf8' });
+  fs.rmSync(cf);
+  p = wrap(`def hook(n):
+    r = getattr(os, n)
+    def f(*a, **k):
+        x = [e for e in os.listdir(D) if e != ".credentials.json"]
+        if x: sys.exit("visible: " + ",".join(x))
+        return r(*a, **k)
+    setattr(os, n, f)
+for n in ("fsync", "fchown", "link", "replace"): hook(n)`, 'put', 'tmp');
+  assert.equal(p.status, 0, p.stderr); assert.equal(read(cf), 'tmp');
+  p = wrap(`for n in ("link", "replace"):
+    def f(*a, _r=getattr(os, n), **k):
+        q = os.path.join(D, ".credentials.json")
+        if os.path.lexists(q): os.unlink(q)
+        open(q, "w").write("planted"); return _r(*a, **k)
+    setattr(os, n, f)`, 'put', 'fake');
+  assert.notEqual(p.status, 0); assert.equal(read(cf), 'planted');
+  // acct (the account entry in ~/.claude.json): kept keys, the user's 0600 file; a link or fifo there refused
+  const cj = join(home, '.claude.json');
+  assert.equal(run('acct', '{"emailAddress": "e"}').status, 0);
+  assert.deepEqual(JSON.parse(read(cj)), { oauthAccount: { emailAddress: 'e' } });
+  assert.equal(fs.statSync(cj).mode & 0o777, 0o600);
+  w(cj, '{"other": 1, "oauthAccount": {"old": 1}}');
+  assert.equal(run('acct', '{"emailAddress": "f"}').status, 0);
+  assert.deepEqual(JSON.parse(read(cj)), { other: 1, oauthAccount: { emailAddress: 'f' } });
+  assert.notEqual(run('acct', '[1]').status, 0);
+  fs.rmSync(cj); fs.symlinkSync('.claude/.credentials.json', cj);
+  assert.notEqual(run('acct', '{"emailAddress": "g"}').status, 0);
+  assert.equal(fs.lstatSync(cj).isSymbolicLink(), true); assert.equal(read(cf), 'planted');
+  fs.rmSync(cj); assert.equal(spawnSync('mkfifo', [cj]).status, 0);
+  p = spawnSync('/usr/bin/python3', ['-I', '-c', py, 'acct', home, me], { input: '{}', encoding: 'utf8', timeout: 5000 });
+  assert.equal(p.signal, null, 'not blocked'); assert.notEqual(p.status, 0);
+});
+
+// A131 review round 2: a read of the VM's file the helper refuses (a link, a fifo, another user's) stops the sign-in
+// before anything changes: the VM's own grant is never skipped as none
+test('A131 signin: a refused read of the VM\'s sign-in file stops before the proxy or the VM changes', () => {
+  w(f('vm-read-fail'));
+  const a = cli(['signin']);
+  assert.notEqual(a.code, 0, a.out);
+  assert.match(a.out, /cannot read the VM's sign-in file; nothing changed/);
+  assert.ok(!log().some((l) => /^systemctl stop|' put \/home\/claude claude$/.test(l)), log().join('\n'));
+  assert.deepEqual(sshIn(), []);
 });

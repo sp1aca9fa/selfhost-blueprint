@@ -189,6 +189,69 @@ if os.path.lexists(t): os.unlink(t)
 fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 with os.fdopen(fd, "wb") as f: f.write(d); f.flush(); os.fsync(f.fileno())
 os.replace(t, sys.argv[2])'
+# W107 A131 review: the VM's sign-in file (and the account entry in ~/.claude.json) is read, written and removed by
+# root (sudo in vmadmin's session), which the guard counts as vmadmin's act (admin_cred, uid 0); a shell or python
+# run as claude touching it trips the guard (g52-cred). Root never goes through a link: each folder opened
+# O_NOFOLLOW and owned by the user, a file read only when regular, the user's and with one link (O_NONBLOCK: a fifo
+# never blocks); a put (never empty) is written to a nameless file (O_TMPFILE), given to the user, then linked in
+# and checked to be that file (adversarial review 1: a .new name let claude hold the live file open, or swap it).
+# ~/.claude missing: a broken VM (guest setup makes it), never made here (a watched folder; review 3).
+# argv: read|put|rm|acct, the home folder, the user.
+CREDPY='import json, os, pwd, stat, sys
+op, home, user = sys.argv[1:4]
+F = ".credentials.json"; ND = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW; pw = pwd.getpwnam(user)
+h = os.open(home, ND)
+def mine(d):
+    if os.fstat(d).st_uid != pw.pw_uid: sys.exit("credfile: a folder not owned by the user")
+def get(d, name, cap):
+    try: f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+    except FileNotFoundError: return None
+    st = os.fstat(f)
+    if not stat.S_ISREG(st.st_mode): sys.exit("credfile: not a plain file")
+    if st.st_uid != pw.pw_uid or st.st_nlink != 1: sys.exit("credfile: not the user own file")
+    b = b""
+    while len(b) < cap:
+        r = os.read(f, cap - len(b))
+        if not r: break
+        b += r
+    return b
+def put(d, name, data):
+    if not data: sys.exit("credfile: nothing to put")
+    f = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=d)
+    v = memoryview(data)
+    while v: v = v[os.write(f, v):]
+    os.fsync(f); os.fchown(f, pw.pw_uid, pw.pw_gid)
+    try: os.unlink(name, dir_fd=d)
+    except FileNotFoundError: pass
+    os.link("/proc/self/fd/%d" % f, name, dst_dir_fd=d, follow_symlinks=True)
+    a = os.fstat(f); b = os.stat(name, dir_fd=d, follow_symlinks=False)
+    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino): sys.exit("credfile: the file changed under the put")
+    os.fsync(d)
+mine(h)
+if op == "acct":
+    a = json.loads(sys.stdin.buffer.read())
+    if not isinstance(a, dict): sys.exit("credfile: the account entry is not an object")
+    b = get(h, ".claude.json", (64 << 20) + 1)
+    if b is not None and len(b) > 64 << 20: sys.exit("credfile: .claude.json is over 64 MiB")
+    j = json.loads(b) if b is not None else {}
+    if not isinstance(j, dict): sys.exit("credfile: .claude.json is not an object")
+    j["oauthAccount"] = a
+    put(h, ".claude.json", json.dumps(j, indent=2).encode())
+    sys.exit(0)
+try: c = os.open(".claude", ND, dir_fd=h)
+except FileNotFoundError:
+    if op == "put": sys.exit("credfile: the VM has no .claude folder: run sudo claude-vm-install")
+    sys.exit(0)
+mine(c)
+if op == "read":
+    b = get(c, F, 65537)
+    if b: sys.stdout.buffer.write(b)
+elif op == "put": put(c, F, sys.stdin.buffer.read())
+elif op == "rm":
+    try: os.unlink(F, dir_fd=c)
+    except FileNotFoundError: pass
+else: sys.exit("credfile: no such op")'
+vm_cred() { vm "$SUW /usr/bin/python3 -I -c '$CREDPY' $1 /home/claude claude"; }
 # W107 S2: before the VM gets the fakes, a sign-in of its own it still holds (the switch to the proxy, or one it
 # made since) is ended upstream from the box; the sign-in stops unless Anthropic answers 2xx or invalid_grant.
 # Root's copy of the file sits in a 0700 folder of its own under SPWP, gone on exit.
@@ -198,7 +261,7 @@ vm_own_revoke() {
   SPVT="$vt"
   # at most 64 KiB is read; a longer file is not Claude Code's
   # (the size first: the VM side of a cut-off read may end on a broken pipe)
-  vm "$AS /bin/sh -c 'test ! -e /home/claude/.claude/.credentials.json || cat /home/claude/.claude/.credentials.json'" </dev/null | head -c 65537 >"$vt/creds" || x=$?
+  vm_cred read </dev/null | head -c 65537 >"$vt/creds" || x=$?
   [ "$(wc -c <"$vt/creds")" -le 65536 ] || fail "the VM's sign-in file is over 64 KiB; nothing changed: tell Claude"
   [ "$x" = 0 ] || fail "cannot read the VM's sign-in file; nothing changed"
   k="$(asp /usr/bin/python3 -I -c "$VMCPY" "$SPD/state/state.json" "$w/vm" "$CC_CLIENT_ID" <"$vt/creds")" || fail "cannot read the VM's sign-in file (above); nothing changed"
@@ -215,8 +278,6 @@ vm_own_revoke() {
   elif [ "$k" != none ] && [ "$k" != fake ]; then fail "cannot read the VM's sign-in file; nothing changed"; fi
   rm -rf -- "$vt"
 }
-# The VM's claude user writes its own file (a link it planted there is replaced, never written through).
-vm_put() { vm "sudo -u claude -H /usr/bin/env -i HOME=/home/claude /bin/sh -c 'umask 077 && mkdir -p /home/claude/.claude && rm -f \"\$1.new\" && cat >\"\$1.new\" && mv -f \"\$1.new\" \"\$1\"' _ /home/claude/$1"; }
 # G52 hole 9 fix C1: the stamp that the switch to the proxy is complete (claude-vm-common.sh, WEBCLOSED) and the
 # host wall reloaded to match: written only when the box's record of the last guest setup names this proxy
 # (GUESTPROXY, install's), so the VM's fetches never lose their way before its setup points them at the proxy.
@@ -241,6 +302,10 @@ proxy_signin() {
   install -d -m 755 "$SPWP" && w="$(mktemp -d "$SPWP/signin.XXXXXX")" && chown -h "$SPU:$SPU" "$w" || fail "cannot make a work folder in $SPWP"
   SPW="$w" SPVT=
   trap 'rm -rf -- ${SPW:+"$SPW"} ${SPVT:+"$SPVT"}' EXIT
+  # adversarial review 4 (a session refreshing the VM's own grant between the read and the revoke): the VM holds a
+  # sign-in of its own only at the first switch to the proxy, and the install before it reran the guest setup,
+  # which stops the session units (guest-setup.sh); signin itself leaves them as they are (re-check 1: a stop here
+  # left Remote Control down after every routine signin)
   vm_own_revoke
   if ! asp test -x "$SPLG/.local/bin/claude"; then
     echo "claude-vm: installing Claude Code for the box's sign-in (as $SPU, in ${SPLG#"$R"})"
@@ -306,15 +371,9 @@ json.dump(a, open(sys.argv[2], "w")) if isinstance(a, dict) else None' "$SPLG/.c
   # Review R4: the VM's own Claude signs out first (at the switch to the proxy, its own sign-in); its file is then
   # replaced by the fakes anyway.
   vm "$AS claude auth logout" </dev/null >/dev/null 2>&1 || echo "claude-vm: claude auth logout in the VM failed; its sign-in file is replaced below"
-  asp cat "$w/fake-creds.json" | vm_put .claude/.credentials.json || fail "the VM did not take the fake sign-in"
+  asp cat "$w/fake-creds.json" | vm_cred put || fail "the VM did not take the fake sign-in"
   if asp test -s "$w/account.json"; then
-    asp cat "$w/account.json" | vm "sudo -u claude -H /usr/bin/python3 -I -c 'import json, os, sys
-p = \"/home/claude/.claude.json\"; a = json.load(sys.stdin)
-try: j = json.load(open(p))
-except FileNotFoundError: j = {}
-j[\"oauthAccount\"] = a; t = p + \".new\"
-fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600); os.write(fd, json.dumps(j, indent=2).encode()); os.close(fd); os.replace(t, p)'" ||
-      fail "the VM did not take the account entry"
+    asp cat "$w/account.json" | vm_cred acct || fail "the VM did not take the account entry"
   fi
   systemctl start claude-signin-proxy.service && systemctl is-active --quiet claude-signin-proxy.service || fail "claude-signin-proxy.service does not run (journalctl -u claude-signin-proxy)"
   echo "claude-vm: signed in; the real sign-in stays in the box's proxy, the VM holds fakes"
@@ -345,7 +404,7 @@ proxy_signout() {
     rm -f "$WEBCLOSED" && web_wall || fail "the sign-in is ended, but the host wall did not load again (above); run sudo claude-vm-install"
   fi
   if [ "$SIGNIN_PROXY" = on ]; then
-    vm "$AS rm -f /home/claude/.claude/.credentials.json" </dev/null || fail "the VM did not remove its fake sign-in (the real one is ended)"
+    vm_cred rm </dev/null || fail "the VM did not remove its fake sign-in (the real one is ended)"
   else
     vm "$AS claude auth logout" </dev/null || fail "claude auth logout in the VM failed (the box's sign-in is ended)"
   fi

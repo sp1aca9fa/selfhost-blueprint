@@ -672,7 +672,8 @@ sign-in never enters the VM:
   stops unless Anthropic answers 2xx or `invalid_grant`. It pins the refresh to the login's client id and its full scopes list (a login with
   no scopes is refused; the proxy itself refuses the API-key path), stores the result in the proxy's state (`init --fresh`: every
   earlier value is spent, never accepted again), shreds the login copy, signs the VM's own Claude
-  out, and gives the VM only the fakes and the account entry Remote Control needs (copied after a scan
+  out, and gives the VM only the fakes (read and written in the VM as root, never through a link, a new file
+  never under a name the VM's user could open first) and the account entry Remote Control needs (copied after a scan
   finds no real value in it). Signing in again saves the old grant first and ends it upstream only
   once the new sign-in is in; if that fails it prints an ALARM line (the old values stay spent). A
   store of the new sign-in that fails leaves the old state as it was (the saved copy is put back), so
