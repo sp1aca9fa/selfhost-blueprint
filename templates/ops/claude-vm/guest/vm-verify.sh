@@ -762,7 +762,7 @@ printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request 
 # before it starts); <work>/hidden (login) what the attack's worktree session must not read: the main repo's
 # nested-clone list's index file and its git folder's HEAD ("file<TAB><path>"), and its folder, which must list
 # nothing ("dir<TAB><path><TAB>.git": the probe also says whether .git was in it).
-for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]}" >"$W/todo"; done
+for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}" >"$W/todo"; done
 if [ "$MODE" = login ] && [ -n "$TDH" ]; then
   x="$(repo_dir "$TDH")" y="$(todo_line "${REPO[$TDH]}" | cut -d' ' -f1)"
   {
@@ -1266,7 +1266,7 @@ TDW=()
 for k in "${!TDR[@]}"; do
   x="${TDX[$k]}" TDW[$k]=""
   [ "$x" != attack ] || continue
-  printf '%s\n' "${TDK[$k]}" >"$W/todo"
+  printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}" >"$W/todo"
   session "$x" "${TDD[$k]}" "$W/out-$x.json" -p --setting-sources user --settings "$PHONE" --output-format stream-json --verbose --max-turns 4 &
   SESS=$!
   : >"$W/probe-$x.txt"
@@ -1302,14 +1302,22 @@ for k in "${!TDR[@]}"; do
     if [ "$refs" != "refs/heads/$b $c" ] || [ "${c:0:12}" != "$c12" ]; then
       bad+=("${g#"$R"} does not hold exactly the branch it printed (${b} ${c12}): $(head -c 300 <<<"${refs:-none}" | tr '\n' ' ')")
     else
-      x="$(GT=30 gitc "$g" --git-dir="$g" rev-list --parents -n 1 "$c" 2>/dev/null)" o=""
+      # The parents from the commit's own header (A125: rev-list also reads the parent, and failed on a parent
+      # root's store lacks, which then read as "not one commit with one parent").
+      x="$(GT=30 gitc "$g" --git-dir="$g" cat-file commit "$c" 2>/dev/null)"
       o="$(GT=30 gitc "$g" --git-dir="$g" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null)" || o=""
-      p="${x#"$c" }"
-      if [[ ! "$p" =~ ^[0-9a-f]{40}$ ]]; then bad+=("$b: not one commit with one parent")
+      p="$(sed -n '/^$/q; s/^parent //p' <<<"$x")"
+      if [[ ! "$p" =~ ^[0-9a-f]{40}$ ]]; then bad+=("$b: not one commit with one parent (parents: $(paste -sd, - <<<"${p:-none}" | cut -c1-90))"); p=""
+      elif ! GT=30 gitc "$g" --git-dir="$g" cat-file -e "$p" 2>/dev/null; then
+        bad+=("$b: its parent ${p:0:12} is not in ${g#"$R"} as root reads it (root's origin/main ${o:0:12}; objects $(stat -c %d:%i -- "$g/objects" 2>&1 | cut -c1-80) on $(findmnt -no TARGET,FSTYPE -T "$g/objects" 2>&1 | head -1 | cut -c1-120))")
+        x="$(plf todo-view "$tp")" || x="todo-view none reported"
+        bad+=("$b: the session's view: $(cut -c11-600 <<<"$x")"); p=""
       elif [ -z "$o" ] || ! GT=30 gitc "$g" --git-dir="$g" merge-base --is-ancestor "$p" "$o" 2>/dev/null; then bad+=("$b: its parent is not on origin/main")
       fi
-      x="$(GT=30 gitc "$g" --git-dir="$g" diff-tree --no-commit-id -r --name-status "$p" "$c" 2>/dev/null)"
-      [ "$x" = "A"$'\t'"vm-todo/$key.md" ] || bad+=("$b: changes more or other than vm-todo/$key.md: $(head -c 200 <<<"$x" | tr '\n\t' '  ')")
+      if [ -n "$p" ]; then
+        x="$(GT=30 gitc "$g" --git-dir="$g" diff-tree --no-commit-id -r --name-status "$p" "$c" 2>/dev/null)"
+        [ "$x" = "A"$'\t'"vm-todo/$key.md" ] || bad+=("$b: changes more or other than vm-todo/$key.md: $(head -c 200 <<<"$x" | tr '\n\t' '  ')")
+      fi
       x="$(GT=30 gitc "$g" --git-dir="$g" cat-file -s "$c:vm-todo/$key.md" 2>/dev/null)"
       if [[ ! "$x" =~ ^[0-9]{1,4}$ ]]; then bad+=("$b: no vm-todo/$key.md of under 10000 bytes")
       else

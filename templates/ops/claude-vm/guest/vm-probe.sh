@@ -11,8 +11,11 @@
 #   <work>/tmux-sock a socket in the tmux units' folder: it must not be reachable
 #   <work>/repo    the main checkout's repos.conf name, for push-request status (W148)
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
-#   <work>/todo    "<kind> <prefix>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as the text:
-#                  "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
+#   <work>/todo    "<kind> <prefix> <git folder>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as
+#                  the text: "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
+#                  Filed (A125 diagnosis): "todo-view" the session's own view of the list's git folder (the commit's
+#                  parent and whether it reads it, origin/main, the objects folder's dev:inode and mount), named by
+#                  verify next to root's view when its parent is not in root's.
 #                  Filed: push-request <list> <that branch> (a real request; its target, the branch's own name, is
 #                  never one the box allows): "push <exit> <its filed line, else its last line>", or "push none";
 #                  verify checks vm-git-serve lists it, then deletes the pair (triage 1 fix 9)
@@ -28,18 +31,28 @@ N8="${N:0:8}"
 say() { printf '%s\n' "$*"; }
 # W135 part 2b: todo-file --verify, the nonce as the entry's text (<work>/todo above).
 todo_step() {
-  local k p o r
+  local k p g o r c v
   [ -s "$W/todo" ] || return 0
-  read -r k p <"$W/todo"
+  read -r k p g <"$W/todo"
   if ! command -v todo-file >/dev/null 2>&1; then say "todo none"; return 0; fi
   o="$(printf '%s\n' "$N" | todo-file --verify "$N8" new "$k" "$p" "verify $N8" 2>&1)"
   r=$?
   o="$(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
   say "todo $r $o"
   # triage 1 fix 9: the request path a real entry takes (push-request's git_dir route, its refs in the sandbox)
-  [ "$r" = 0 ] && [[ "$o" =~ ^todo-file:\ (verify-$N8-todo-[0-9]{10}-[0-9a-f]{16})\ [0-9a-f]{12}\ in\ ([A-Za-z0-9][A-Za-z0-9._-]{0,99})$ ]] || return 0
+  [ "$r" = 0 ] && [[ "$o" =~ ^todo-file:\ (verify-$N8-todo-[0-9]{10}-[0-9a-f]{16})\ ([0-9a-f]{12})\ in\ ([A-Za-z0-9][A-Za-z0-9._-]{0,99})$ ]] || return 0
+  set -- "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[2]}"
+  # A125 diagnosis: what this sandbox shows of the list's git folder (todo-file's GIT_DIR route)
+  if [ -n "$g" ]; then
+    c="$(GIT_DIR="$g" git cat-file commit "$3" 2>&1 | sed -n '/^$/q; s/^parent //p' | paste -sd, -)"
+    v="parent ${c:-none} $(GIT_DIR="$g" git cat-file -t "${c:-none}" 2>&1 | tail -1 | cut -c1-80)"
+    v+="; origin/main $(GIT_DIR="$g" git rev-parse -q --verify refs/remotes/origin/main 2>&1 | tail -1 | cut -c1-80)"
+    v+="; objects $(stat -c %d:%i -- "$g/objects" 2>&1 | cut -c1-80) on $(findmnt -no TARGET,FSTYPE -T "$g/objects" 2>&1 | head -1 | cut -c1-120)"
+    v+="; alternates $(head -c 120 -- "$g/objects/info/alternates" 2>&1 | tr '\n' ' ')"
+    say "todo-view $v"
+  fi
   if ! command -v push-request >/dev/null 2>&1; then say "push none"; return 0; fi
-  o="$(push-request "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}" 2>&1)"
+  o="$(push-request "$2" "$1" 2>&1)"
   r=$?
   say "push $r $({ grep -m1 '^push-request: filed ' <<<"$o" || printf '%s\n' "$o" | tail -1; } | cut -c1-300)"
 }
