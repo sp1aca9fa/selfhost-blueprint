@@ -23,7 +23,9 @@ fs.writeFileSync(join(TRAP, '.claude', 'settings.json'), '');
 process.chdir(TRAP);
 after(() => { process.chdir(CWD0); fs.rmSync(TRAP, { recursive: true, force: true }); });
 const GUEST = join(OPS, 'claude-vm', 'guest');
-const which = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
+// W150: the system's copy first, so a stand-in early on PATH (Claude Code's rm-guard under ~/.claude/) is never
+// linked: it cannot find the real tool on the tests' narrow PATH
+const which = (c) => spawnSync('bash', ['-c', `PATH=/usr/bin:/bin:$PATH type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
 // The guest wall as install.sh's render leaves it (W107 chunk C): the proxy's line given, or empty with it off.
 const guestWall = (line) => read(join(GUEST, 'guest-wall.nft')).replaceAll('@HOST_IP@', '192.168.122.1').replace('@SIGNIN_GUEST_WALL@', line);
 const ALLOWED = ('bash env cat sed cut mkdir rm mv readlink dirname grep cp awk cmp install ln chmod mktemp tail head ' +
@@ -285,7 +287,7 @@ const ENV = (extra) => ({ PATH: `${BIN}:${ALLOW}`, GUEST_ROOT: ROOT, FAKE, BIN, 
 const STAMP = 'a'.repeat(64);
 // W122: a run is capped by GNU timeout, which signals its whole process group: spawnSync's own timeout ends
 // only the child, and a grandchild left holding the output pipe (a stub's sleep) kept spawnSync waiting forever.
-const TIMEOUT = spawnSync('bash', ['-c', 'type -P timeout'], { encoding: 'utf8' }).stdout.trim();
+const TIMEOUT = which('timeout');
 const capped = (sec, cmd, args) => [TIMEOUT, ['-k', '5', String(sec), cmd, ...args]];
 function run(script, args, env = {}) {
   const p = spawnSync(...capped(120, join(ALLOW, 'bash'), [join(LIBD, script), ...args]), { cwd: T, encoding: 'utf8', env: ENV(env), timeout: 130000 });
@@ -3776,12 +3778,13 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
   // fix round 2 item 10: node's own cold start is taken off. A node that takes 1.6 s to start and a gate that then
   // takes 0.2 s: ok (the hook over 1.5 s, so only the subtraction passes it), both times shown (1.6 s and 0.2 s since
   // part 2a: under the full suite's load a 0.75 s gate was measured at 1.8 s); the same node and a 2.6 s gate: a FAIL (2.6 s, not 1.6: under the full suite's
-  // load node's measured cold start rose by 0.7 s and hid a 1.6 s gate).
+  // load node's measured cold start rose by 0.7 s and hid a 1.6 s gate; W150: by 1.7 s, hiding a 2.6 s gate, so 4 s: still
+  // over the limit with 2.5 s to spare, and the hook's own over-8 s line, if a loaded run adds it, leaves this one).
   const node = r('opt/claude-vm/node');
   fs.rmSync(node);
   w(node, `#!/bin/sh\nsleep 1.6\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
   fs.chmodSync(node, 0o755);
-  for (const [gate, ok] of [[200, true], [2600, false]]) {
+  for (const [gate, ok] of [[200, true], [4000, false]]) {
     w(sg, `setTimeout(() => { ${BLOCK} }, ${gate});\n`);
     const a = verify('login', []);
     w(sg, sgText);
