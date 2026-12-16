@@ -14,6 +14,9 @@
 #   units <login|token> <repo>...  the mode's unit files are the guest setup's copies, each repo's unit runs
 #                                  from them with one drop-in, the binds of the folders recorded now (fix 2
 #                                  item 2), and each repo's folder is trusted
+#   drop-branch <repo> <vm/branch> (W131) deletes one vm/ branch (a session cannot when its ref is packed: the
+#                                  sandbox keeps packed-refs read-only), git as claude with hooks off; never main,
+#                                  never outside vm/, never a branch a worktree has checked out; prints its commit
 #   forget-gitdir <repo>           drops <repo>'s lines (its git folder, its .claude) from the git wrapper's
 #                                  list, after the owner checked a folder setup found replaced; the next
 #                                  `claude-vm setup-repos` records them again (fix 1b item 29)
@@ -22,13 +25,14 @@ set -euo pipefail
 export LC_ALL=C
 NAME=vm-verify-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | sync-make|sync-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo>" >&2; exit 2; }
+usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | sync-make|sync-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo> | drop-branch <repo> <vm/branch>" >&2; exit 2; }
 name='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
 case "${1:-}" in
   push-make) [ $# = 4 ] && [[ "$4" =~ ^[1-9][0-9]{0,5}$ ]] || usage ;;
   push-clean | sync-make | sync-clean) [ $# = 3 ] || usage ;;
   units) [ $# -ge 3 ] && [[ "$2" =~ ^(login|token)$ ]] || usage ;;
   forget-gitdir) [ $# = 2 ] && [[ "$2" =~ $name ]] && [[ "$2" != *..* ]] || usage ;;
+  drop-branch) [ $# = 3 ] && [[ "$2" =~ $name ]] && [[ "$2" != *..* ]] || usage ;;
   *) usage ;;
 esac
 [ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
@@ -58,6 +62,40 @@ if [ "$OP" = units ]; then
   python3 -I "$GLIB/vm-trust.py" --check "$H/.claude.json" "${dirs[@]}" || rc=$?
   [ "$rc" = 0 ] || fail "folder trust is not intact for ${*} (vm-trust.py exit $rc)"
   echo "$NAME: OK: units ${T}{$(IFS=,; echo "$*")} from the setup's files, folders trusted"
+  exit 0
+fi
+
+# W131: the same name rule as the host's vmbranch_arg; git's own check-ref-format after it.
+if [ "$OP" = drop-branch ]; then
+  b="$3"
+  [[ "$b" =~ ^vm(/[A-Za-z0-9][A-Za-z0-9._-]*)+$ ]] && [ "${#b}" -le 100 ] && [[ "$b" != *..* ]] && [[ "$b" != *.lock ]] &&
+    [[ "$b" != *.lock/* ]] && [[ "$b" != *. ]] || fail "'$b' is not a vm/ branch name"
+  "$GITREAL" check-ref-format "refs/heads/$b" || fail "'$b' is not a vm/ branch name"
+  read_repos
+  i=""
+  for j in "${!REPO[@]}"; do [ "${REPO[$j]}" != "$2" ] || i="$j"; done
+  [ -n "$i" ] || fail "'$2' is not in repos.conf"
+  g="$(repo_dir "$i")/.git"
+  if [ -n "${PARENT[$i]}" ]; then
+    m="$(submodule_name "$CODE/${PARENT[$i]}" "${SUB[$i]}")"
+    [ -z "$m" ] || g="$CODE/${PARENT[$i]}/.git/modules/$m" # as forget-gitdir: else the submodule's own .git
+  fi
+  [ -d "$g" ] && [ ! -L "$g" ] || fail "$2 is not cloned in the VM"
+  s=0 c="$(gitc "$g" --git-dir="$g" rev-parse -q --verify "refs/heads/$b^{commit}")" || s=$?
+  [ "$s" != 124 ] || fail "git timed out in $2"
+  [ "$s" != 1 ] || fail "$b is not a branch in $2"
+  [ "$s" = 0 ] && [[ "$c" =~ ^[0-9a-f]{40}$ ]] || fail "git could not read $b in $2 (status $s)"
+  # branch -D, not update-ref -d: git refuses a branch a worktree has checked out
+  s=0 o="$(gitc "$g" --git-dir="$g" branch -D "$b" 2>&1)" || s=$?
+  [ "$s" != 124 ] || fail "git timed out in $2"
+  [ "$s" = 0 ] || fail "git did not delete $b in $2: $(tail -1 <<<"$o")"
+  # a session may move the branch between the read and the delete: git's own "(was <id>)" names what it deleted
+  w="$(sed -n 's/.*(was \([0-9a-f]\{4,\}\)).*/\1/p' <<<"$o" | tail -1)"
+  if [ -n "$w" ] && [[ "$c" != "$w"* ]]; then
+    echo "$NAME: OK: $b deleted in $2 (it moved while being deleted; git says it held $w; in a VM session, git rev-parse $w gives its full id for git branch $b <id>)"
+    exit 0
+  fi
+  echo "$NAME: OK: $b deleted in $2 (it held $c; to bring it back, in a VM session: git branch $b $c)"
   exit 0
 fi
 

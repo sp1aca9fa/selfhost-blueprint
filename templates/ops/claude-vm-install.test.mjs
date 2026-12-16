@@ -1594,6 +1594,29 @@ test('claude-vm forget-gitdir: root only, a repo name only, the VM\'s answer sho
   assert.equal(cli(['forget-gitdir', 'nope'], root).code, 1);
 });
 
+// W131: drop-branch as the owner (it deletes only a vm/ branch); a vm/ branch name only, checked before ssh
+test('claude-vm drop-branch: a repo and a vm/ branch name only, the VM\'s answer shown cleaned', () => {
+  installed();
+  fs.rmSync(f('log'));
+  w(f('ssh-out'), 'vm-verify-ops: OK: vm/x deleted in saku (it held 1234\x1b[1m)\n');
+  const a = cli(['drop-branch', 'saku', 'vm/x']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(sshLog()[0], / -o BatchMode=yes vmadmin@192\.168\.123\.10 sudo \/usr\/local\/sbin\/vm-verify-ops drop-branch saku vm\/x$/);
+  assert.equal(a.out, 'vm-verify-ops: OK: vm/x deleted in saku (it held 1234?[1m)\n');
+  for (const bad of ['main', 'vm', 'vm/', 'vm/../x', 'vm/x.lock', 'vm/x.lock/y', 'vm/-x', 'vm/a b', 'vm//x', 'vm/x;id', 'vm/x.', 'refs/heads/vm/x', `vm/${'a'.repeat(98)}`, '']) {
+    const o = cli(['drop-branch', 'saku', bad]);
+    assert.equal(o.code, 1, bad);
+    assert.match(o.out, /is not a vm\/ branch name/, bad);
+  }
+  for (const args of [['drop-branch', '../etc', 'vm/x'], ['drop-branch', 'saku'], ['drop-branch', 'saku', 'vm/x', 'y']]) assert.notEqual(cli(args).code, 0, `${args}`);
+  assert.equal(sshLog().length, 1, 'nothing refused reached the VM');
+  assert.equal(cli(['drop-branch', 'saku', `vm/${'a'.repeat(97)}`]).code, 0, '100 characters: taken');
+  assert.equal(sshLog().length, 2);
+  w(f('ssh-out'), 'vm-verify-ops: FAIL: vm/x is not a branch in saku\n');
+  w(f('ssh-rc'), '1\n');
+  assert.equal(cli(['drop-branch', 'saku', 'vm/x']).code, 1);
+});
+
 test('claude-vm: commands as claude run with an empty environment and no login shell; git with hooks off', () => {
   installed();
   fs.rmSync(f('log'));

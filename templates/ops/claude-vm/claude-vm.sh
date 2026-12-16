@@ -10,6 +10,7 @@
 #   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
 #   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
+#   drop-branch <repo> <vm/branch>: deletes a vm/ branch a session cannot (its ref packed: W131), printing its commit;
 #   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
 #   base-advance [<blueprint sha> <private sha>]: pin and install the VM's base and rules copies (vm-parity);
 #   wifi-test: one Wi-Fi restart by the watchdog, timed (plan section 10)
@@ -23,7 +24,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
-  echo "       branch sync: sync-status | add-pc-key | sync-keys [--check]; push gate: push-keys-check" >&2
+  echo "       branch sync: sync-status | add-pc-key | sync-keys [--check] | drop-branch <repo> <vm/branch>; push gate: push-keys-check" >&2
   echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
   exit 2
@@ -61,6 +62,10 @@ EDRE='^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [^[:cntrl:]]*)?$'
 PCOPT='restrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve"'
 pcline() { local b="${1#"$PCOPT ssh-ed25519 "}"; b="${b% pc-sync}"; [[ "$b" =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2}$ ]] && [ "$1" = "$PCOPT ssh-ed25519 $b pc-sync" ]; }
 repo_arg() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]] || fail "'${1:-}' is not a repo name"; }
+# vmbranch_arg <name> (W131): a branch under vm/ in plain parts (letters, digits, . _ -; each part starting with a letter
+# or digit), at most 100 characters, no '..', none ending '.lock': never main, never a ref outside vm/, nothing the
+# ssh command line could read as more than one word.
+vmbranch_arg() { [[ "${1:-}" =~ ^vm(/[A-Za-z0-9][A-Za-z0-9._-]*)+$ ]] && [ "${#1}" -le 100 ] && [[ "$1" != *..* ]] && [[ "$1" != *.lock ]] && [[ "$1" != *.lock/* ]] && [[ "$1" != *. ]] || fail "'${1:-}' is not a vm/ branch name"; }
 mode() { [ "$SIGNIN_MODE" = "$1" ] || fail "this command is for SIGNIN_MODE=$1; $VMCONF has $SIGNIN_MODE"; }
 args() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || usage; }
 domstate() { virsh -r -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1; }
@@ -513,6 +518,17 @@ case "$cmd" in
     repo_arg "$1"
     set +e
     vm "sudo /usr/local/sbin/vm-verify-ops forget-gitdir $1" 2>&1 | clean
+    rc="${PIPESTATUS[0]}"
+    set -e
+    exit "$rc" ;;
+  drop-branch)
+    # W131: a vm/ branch whose ref is in packed-refs, which a session's sandbox keeps read-only: root in the VM
+    # deletes it as claude with hooks off (guest/vm-verify-ops.sh drop-branch). Only vm/ branches; never main.
+    args $# 2 2
+    repo_arg "$1"
+    vmbranch_arg "$2"
+    set +e
+    vm "sudo /usr/local/sbin/vm-verify-ops drop-branch $1 $2" 2>&1 | clean
     rc="${PIPESTATUS[0]}"
     set -e
     exit "$rc" ;;

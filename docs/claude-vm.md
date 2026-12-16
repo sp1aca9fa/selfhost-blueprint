@@ -461,6 +461,11 @@ the mode's units for good. `claude-vm status` shows the sign-in and each unit.
   a settings file the VM holds as an empty `{}` stand-in, and says how to go on. When setup stops on a
   git folder "not the folder recorded" (moved or replaced), check it, then `sudo claude-vm
   forget-gitdir <repo>` and `claude-vm setup-repos` record it again.
+- `claude-vm drop-branch <repo> vm/<branch>` (W131) deletes a `vm/` branch a session cannot: its ref
+  is in `packed-refs`, which the sandbox keeps read-only, so `git branch -D` there fails with "Device or
+  resource busy". Root in the VM runs git as claude with hooks off; only `vm/` branches, never main, and
+  not one a worktree has checked out. It prints the commit the branch held; a session brings it back with
+  `git branch <branch> <commit>` (gc is off in the VM, so the commit stays).
 - `box-push <repo> <branch> [<target>]`, as the owner: it shows the commits and pushes with the
   owner's key on the box (`PUSH_KEY`) after `yes`. Refused: a rewrite of GitHub's branch, a trust path
   (workflows, Claude's settings and hooks, dependency files; the list is `claude-vm-git.sh`'s) or a branch over

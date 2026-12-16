@@ -4225,6 +4225,60 @@ test('vm-verify-ops units: the setup\'s unit files, no drop-in, folders trusted;
   for (const args of [['forget-gitdir'], ['forget-gitdir', '../x'], ['forget-gitdir', 'saku', 'x']]) assert.equal(ops(...args).code, 2, `${args}`);
 });
 
+// W131: drop-branch deletes one vm/ branch, packed or loose, as claude with hooks off; never main, never outside vm/,
+// never a checked-out one; its commit printed with the way back
+test('vm-verify-ops drop-branch: a packed and a loose vm/ branch deleted with the commit named; refusals', () => {
+  const a = setup();
+  assert.equal(a.code, 0, a.out);
+  // a submodule's branch, in its git folder under the parent's .git/modules; not cloned yet: refused
+  // (first: setup-repos needs main as a loose ref, which pack-refs below packs)
+  assert.deepEqual(ops('drop-branch', 'tora-collectors', 'vm/t-sub'), { code: 1, out: 'vm-verify-ops: FAIL: tora-collectors is not cloned in the VM\n' });
+  const sr = setupRepos();
+  assert.equal(sr.code, 0, sr.out);
+  const sub = H('code/tora-v2/collectors'), sh = git(sub, 'rev-parse', 'HEAD');
+  git(sub, 'branch', 'vm/t-sub');
+  assert.deepEqual(ops('drop-branch', 'tora-collectors', 'vm/t-sub'), { code: 0, out: `vm-verify-ops: OK: vm/t-sub deleted in tora-collectors (it held ${sh}; to bring it back, in a VM session: git branch vm/t-sub ${sh})\n` });
+  assert.equal(git(H('code/tora-v2/.git/modules/collectors'), 'for-each-ref', 'refs/heads/vm/t-sub'), '');
+  const repo = H('code/saku');
+  const head = git(repo, 'rev-parse', 'HEAD'), sym = git(repo, 'symbolic-ref', 'HEAD');
+  git(repo, 'branch', 'vm/t-packed');
+  git(repo, 'pack-refs', '--all');
+  git(repo, 'branch', 'vm/t/loose');
+  assert.match(read(join(repo, '.git/packed-refs')), /refs\/heads\/vm\/t-packed$/m);
+  for (const b of ['vm/t-packed', 'vm/t/loose']) {
+    assert.deepEqual(ops('drop-branch', 'saku', b), { code: 0, out: `vm-verify-ops: OK: ${b} deleted in saku (it held ${head}; to bring it back, in a VM session: git branch ${b} ${head})\n` });
+    assert.equal(git(repo, 'for-each-ref', `refs/heads/${b}`), '');
+  }
+  assert.doesNotMatch(read(join(repo, '.git/packed-refs')), /vm\/t-packed/);
+  assert.match(ops('drop-branch', 'saku', 'vm/t-packed').out, /^vm-verify-ops: FAIL: vm\/t-packed is not a branch in saku\n$/);
+  // 100 characters is a name (it reaches the repo); 101 is not
+  assert.match(ops('drop-branch', 'saku', `vm/${'a'.repeat(97)}`).out, /^vm-verify-ops: FAIL: vm\/a+ is not a branch in saku\n$/);
+  for (const b of ['main', 'vm', 'vm/', 'vm/../x', 'vm/x.lock', 'vm/x.lock/y', 'vm/x.', 'vm/-x', 'vm//x', 'refs/heads/vm/x', `vm/${'a'.repeat(98)}`]) {
+    const o = ops('drop-branch', 'saku', b);
+    assert.equal(o.code, 1, `${b}: ${o.out}`);
+    assert.match(o.out, /is not a vm\/ branch name\n$/, b);
+  }
+  assert.match(ops('drop-branch', 'nothere', 'vm/x').out, /FAIL: 'nothere' is not in repos\.conf/);
+  for (const args of [['drop-branch', 'saku'], ['drop-branch', '../x', 'vm/x'], ['drop-branch', 'saku', 'vm/x', 'y']]) assert.equal(ops(...args).code, 2, `${args}`);
+  // a branch the checkout has: git refuses, the branch stays
+  git(repo, 'branch', 'vm/t-co');
+  git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/vm/t-co');
+  const c = ops('drop-branch', 'saku', 'vm/t-co');
+  git(repo, 'symbolic-ref', 'HEAD', sym);
+  assert.equal(c.code, 1, c.out);
+  assert.match(c.out, /^vm-verify-ops: FAIL: git did not delete vm\/t-co in saku: .*(checked out|used by worktree)/m); // git's wording by version
+  assert.equal(git(repo, 'rev-parse', 'vm/t-co'), head);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+  // a git that hangs (HEAD a fifo): FAIL by name, never "not a branch"
+  const hf = join(repo, '.git/HEAD'), h0 = read(hf);
+  fs.rmSync(hf); assert.equal(spawnSync('mkfifo', [hf]).status, 0);
+  const t = run('vm-verify-ops.sh', ['drop-branch', 'saku', 'vm/t-co'], { GT: '2' });
+  fs.rmSync(hf); w(hf, h0);
+  assert.equal(t.code, 1, t.out);
+  assert.match(t.out, /^vm-verify-ops: FAIL: git timed out in saku$/m);
+  assert.equal(git(repo, 'rev-parse', 'vm/t-co'), head);
+});
+
 function loadReady() {
   const a = setup();
   assert.equal(a.code, 0, a.out);
