@@ -1254,8 +1254,11 @@ PY
     # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no
     # alert), its start refused while the trip stands, the reset, the VM back.
     if [ "${#FAILED[@]}" = 0 ]; then
-      gcount() { cat "$GREC.1" "$GREC" 2>/dev/null | grep -c "$1" || true; } # the record kept as two files
-      gtrips() { gcount "\"$1\":\[\"trip\""; }
+      # <pattern> <epoch>: the record's lines (kept as two files) that match and whose "time" is at or after the
+      # epoch. W146: a rotation mid-drill (record.jsonl past GUARD_RECORD_MAX becomes .1, the old .1 is dropped)
+      # drops only older lines, so a count from the drill's start never falls; a total across both files did.
+      gcount() { { cat "$GREC.1" "$GREC" 2>/dev/null || true; } | grep -e "$1" | grep -oE '^\{"time":[0-9]+' | cut -d: -f2 | awk -v t="$2" '$1 >= t { n++ } END { print n + 0 }' || true; }
+      gtrips() { gcount "\"$1\":\[\"trip\"" "$2"; }
       # G52 fix 2 (triage 2 item 4): each drill's command lives on a few seconds past its act (sleep), so the
       # stream finds the drill's unit in a live parent; the act alone, gone with its parent, would be judged for
       # real. Not waited for: the test trip stops the VM under ssh's feet, and the guard-down drill would keep the
@@ -1265,12 +1268,12 @@ PY
       # <what> <trip | trip:TEXT (the trip's text begins so) | alert:KIND> <unit options> <command> [<label>]
       # [<seconds> to wait, 10]: the guard's record must show that act
       gdrill() {
-        local n0 n i x=1 pat='"drill":\["trip"' how=trip w="${6:-10}"
+        local n0 n i x=1 pat='"drill":\["trip"' how=trip w="${6:-10}" t0="$(date +%s)"
         case "$2" in trip:*) pat+=",\"${2#trip:}" ;; alert:*) pat="\"drill\":\[\"alert\",\"${2#alert:}\"" how="weak alert" ;; esac
-        n0="$(gcount "$pat")"
+        n0="$(gcount "$pat" "$t0")"
         touch "$GDRILL"
         gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") $3" "$4" # only this unit's events are drills
-        for ((i = 0; i < w; i++)); do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+        for ((i = 0; i < w; i++)); do sleep 1; n="$(gcount "$pat" "$t0")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
         [ "$x" = 0 ] || { touch "$GDRILL"; sleep 60; }; rm -f "$GDRILL"
         check "${5:-guard drill}: $1 -> $how" "$x" "no $how in $GREC within $w s"
       }
@@ -1335,14 +1338,14 @@ EOF
         vm "test ! -e $LB && $AS mv -T $LB.drill $LB" >/dev/null 2>&1 || true
         vm "test -d $LB && test ! -e $LB.drill" >/dev/null 2>&1
       }
-      x=1 why="no trip for a moved folder in $GREC within 15 s" pat='"drill":\["trip","[^"]*a watched folder was moved or replaced'
-      n0="$(gcount "$pat")"
+      x=1 why="no trip for a moved folder in $GREC within 15 s" pat='"drill":\["trip","[^"]*a watched folder was moved or replaced' t0="$(date +%s)"
+      n0="$(gcount "$pat" "$t0")"
       touch "$GDRILL" && GMOVE=1
       gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$(cat <<'EOF'
 /bin/sh -c 'b=/home/claude/.local/bin; trap "[ -e $b ] || mv -T $b.drill $b; sleep 3" EXIT; trap "exit 1" TERM INT HUP; mv -T $b $b.drill; sleep 5'
 EOF
 )"
-      for _ in {1..15}; do sleep 1; n="$(gcount "$pat")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+      for _ in {1..15}; do sleep 1; n="$(gcount "$pat" "$t0")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
       gback || x=1 why="the folder is not back at $LB in the VM (look for $LB.drill)"
       sleep 3 # the move back's own lines judged under the drill mark
       rm -f "$GDRILL"
@@ -1352,7 +1355,8 @@ EOF
       # back: the VM's stream keeps it. The guard stopped under the maint mark, a sign-in read as a drill, the
       # guard started; its record must show the drill's trip.
       if [ "${#FAILED[@]}" = 0 ]; then
-        x=1 why="the guard did not stop" n0="$(gcount '"drill":\["trip"')"
+        x=1 why="the guard did not stop" t0="$(date +%s)"
+        n0="$(gcount '"drill":\["trip"' "$t0")"
         GSTOP=1
         if systemctl stop claude-vm-guard.service; then
           touch "$GDRILL"
@@ -1361,7 +1365,7 @@ EOF
           why="the guard did not start again"
           if systemctl start claude-vm-guard.service; then
             GSTOP=0 why="no drill trip in $GREC within 30 s of the guard's start (a line made while it was down is lost)"
-            for _ in {1..30}; do sleep 1; n="$(gcount '"drill":\["trip"')"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
+            for _ in {1..30}; do sleep 1; n="$(gcount '"drill":\["trip"' "$t0")"; [ "${n:-0}" -gt "${n0:-0}" ] && { x=0; break; }; done
           fi
           rm -f "$GDRILL"
         fi
@@ -1371,12 +1375,13 @@ EOF
       fi
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
-      x=1 why="still running 20 s after the read" n0="$(gtrips test)" t0="$(date +%s)"
+      x=1 why="still running 20 s after the read" t0="$(date +%s)"
+      n0="$(gtrips test "$t0")"
       touch "$GTEST"
       gdo "--unit=claude-vm-drill-$(printf '%04x%04x' "$RANDOM" "$RANDOM") -p User=claude" "$READ"
       for _ in {1..20}; do sleep 1; [ "$(domstate)" = running ] || { x=0; break; }; done
       rm -f "$GTEST"
-      n="$(gtrips test)"
+      n="$(gtrips test "$t0")"
       [ "$x" = 1 ] || [ "${n:-0}" -gt "${n0:-0}" ] || x=1 why="stopped, but no test trip in $GREC"
       # G52 hole 10: a read of the sign-in is the VM's own act, so its trip asks for a new VM at the reset
       [ "$x" = 1 ] || grep -q '"rebuild": *true' "$STATE/claude-vm-guard.tripped" 2>/dev/null ||

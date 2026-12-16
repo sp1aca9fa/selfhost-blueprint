@@ -2028,7 +2028,7 @@ test('the guest wall probes refuse bad arguments before probing anything', () =>
 const VMSSH = `echo "ssh $*" >>"$FAKE/log"
 c="\${*: -1}"
 case "$c" in
-  # G52's drills as the guard answers them: the drill mark, a recorded trip ($FAKE/drill-miss: none); the test
+  # G52's drills as the guard answers them (W146: each line's time now, as the guard's): the drill mark, a recorded trip ($FAKE/drill-miss: none); the test
   # mark, the plug pulled (the trip's state file marked for a rebuild, the VM shut off; $FAKE/test-miss: nothing
   # happens; $FAKE/test-not-own: not marked)
   "sudo systemd-run --quiet "*)
@@ -2053,12 +2053,12 @@ case "$c" in
     # its sign-in read, after its attaches' alerts)
     k='"trip","x"'; case "$c" in
       *'mv -T $b $b.drill'*) k='"trip","a watched folder was moved or replaced (x)",true' ;;
-      *setsid*) echo '{"time":1,"drill":["alert","mem","x"]}' >>"$g/record.jsonl"; k='"trip","the sign-in read by x",true' ;;
+      *setsid*) echo '{"time":'"$(date +%s)"',"drill":["alert","mem","x"]}' >>"$g/record.jsonl"; k='"trip","the sign-in read by x",true' ;;
       *ptrace*|*strace*) k='"alert","mem","x"' ;;
     esac
     # a line made while the guard is down ($FAKE/guard-down): $FAKE/late-lost loses it
     if [ -e "$FAKE/guard-down" ] && [ -f "$FAKE/late-lost" ]; then :
-    elif [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":1,"drill":['"$k"']}' >>"$g/record.jsonl"
+    elif [ -e "$r/claude-vm-guard.drill" ]; then [ -f "$FAKE/drill-miss" ] || echo '{"time":'"$(date +%s)"',"drill":['"$k"']}' >>"$g/record.jsonl"
     elif [ -e "$r/claude-vm-guard.test" ] && [ ! -f "$FAKE/test-miss" ]; then
       n="$(date +%s)"; echo '{"time":'"$n"',"test":["trip","x"]}' >>"$g/record.jsonl"; o=true; [ ! -f "$FAKE/test-not-own" ] || o=false
       printf '{"time": %s, "why": "the test trip: x", "rebuild": %s}\\n' "$n" "$o" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-guard.tripped"
