@@ -17,3 +17,5 @@
 /.zshrc
 # Python byte code the tests leave beside the guard scripts.
 __pycache__/
+# Command output the owner keeps for Claude (templates/ops/run-log.sh).
+/run-logs/

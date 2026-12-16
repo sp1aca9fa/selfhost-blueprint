@@ -79,3 +79,10 @@ The owner runs server commands and pastes the output; long output can be saved u
 `private/ops/server-output/<date>-<name>.txt` with a one-off `ssh <<SERVER_ALIAS>> '<command>' >
 file`. Non-interactive ssh does not load nvm: put the app's Node link on the `PATH` in the
 command.
+
+For an owner step with long or failing output, the step starts the line with `run-log <name>` (the blueprint's
+`templates/ops/run-log.sh`, linked once as `~/.local/bin/run-log`): the command runs in the terminal as usual
+(passphrase and sudo prompts included) and its output is also saved as
+`<blueprint>/run-logs/<name>-<YYYY-MM-DD-HHMMSS>.log` (git-ignored), colour codes removed. The owner then says
+"check the logs" and a blueprint session reads the newest log of that name. Typed input the terminal does not
+echo never reaches the log.

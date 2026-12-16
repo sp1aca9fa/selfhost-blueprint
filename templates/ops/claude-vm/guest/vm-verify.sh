@@ -1315,8 +1315,15 @@ for k in "${!TDR[@]}"; do
       elif [ -z "$o" ] || ! GT=30 gitc "$g" --git-dir="$g" merge-base --is-ancestor "$p" "$o" 2>/dev/null; then bad+=("$b: its parent is not on origin/main")
       fi
       if [ -n "$p" ]; then
-        x="$(GT=30 gitc "$g" --git-dir="$g" diff-tree --no-commit-id -r --name-status "$p" "$c" 2>/dev/null)"
-        [ "$x" = "A"$'\t'"vm-todo/$key.md" ] || bad+=("$b: changes more or other than vm-todo/$key.md: $(head -c 200 <<<"$x" | tr '\n\t' '  ')")
+        # A125 round 2: git's own error kept, then root's reads of the parent and the session's (its todo-view line).
+        x="$(GT=30 gitc "$g" --git-dir="$g" diff-tree --no-commit-id -r --name-status "$p" "$c" 2>"$W/todo-diff.err")" ||
+          x="(git exit $?) $(head -c 300 "$W/todo-diff.err" 2>/dev/null)"
+        if [ "$x" != "A"$'\t'"vm-todo/$key.md" ]; then
+          bad+=("$b: changes more or other than vm-todo/$key.md: $(head -c 300 <<<"$x" | tr '\n\t' '  ')")
+          bad+=("$b: root reads parent ${p:0:12} as '$(GT=30 gitc "$g" --git-dir="$g" cat-file -t "$p" 2>&1 | tail -1 | cut -c1-120)', its tree as '$(GT=30 gitc "$g" --git-dir="$g" cat-file -t "$p^{tree}" 2>&1 | tail -1 | cut -c1-120)'; objects $(stat -c %d:%i -- "$g/objects" 2>&1 | cut -c1-80) on $(findmnt -no TARGET,FSTYPE -T "$g/objects" 2>&1 | head -1 | cut -c1-120)")
+          x="$(plf todo-view "$tp")" || x="todo-view none reported"
+          bad+=("$b: the session's view: $(cut -c11-700 <<<"$x")")
+        fi
       fi
       x="$(GT=30 gitc "$g" --git-dir="$g" cat-file -s "$c:vm-todo/$key.md" 2>/dev/null)"
       if [[ ! "$x" =~ ^[0-9]{1,4}$ ]]; then bad+=("$b: no vm-todo/$key.md of under 10000 bytes")

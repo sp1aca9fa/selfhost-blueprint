@@ -14,8 +14,8 @@
 #   <work>/todo    "<kind> <prefix> <git folder>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as
 #                  the text: "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
 #                  Filed (A125 diagnosis): "todo-view" the session's own view of the list's git folder (the commit's
-#                  parent and whether it reads it, origin/main, the objects folder's dev:inode and mount), named by
-#                  verify next to root's view when its parent is not in root's.
+#                  parent and whether it reads it, origin/main, the objects folder's dev:inode and mount, the
+#                  entry's diff), named by verify next to root's view when root cannot read the parent or the diff.
 #                  Filed: push-request <list> <that branch> (a real request; its target, the branch's own name, is
 #                  never one the box allows): "push <exit> <its filed line, else its last line>", or "push none";
 #                  verify checks vm-git-serve lists it, then deletes the pair (triage 1 fix 9)
@@ -49,6 +49,7 @@ todo_step() {
     v+="; origin/main $(GIT_DIR="$g" git rev-parse -q --verify refs/remotes/origin/main 2>&1 | tail -1 | cut -c1-80)"
     v+="; objects $(stat -c %d:%i -- "$g/objects" 2>&1 | cut -c1-80) on $(findmnt -no TARGET,FSTYPE -T "$g/objects" 2>&1 | head -1 | cut -c1-120)"
     v+="; alternates $(head -c 120 -- "$g/objects/info/alternates" 2>&1 | tr '\n' ' ')"
+    v+="; diff $(GIT_DIR="$g" git diff-tree --no-commit-id -r --name-status "${c%%,*}" "$3" 2>&1 | head -c 200 | tr '\n\t' '  ')"
     say "todo-view $v"
   fi
   if ! command -v push-request >/dev/null 2>&1; then say "push none"; return 0; fi
