@@ -198,7 +198,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
 ### The owner's agents, commands, rules and hooks (vm-parity)
 
 - **Copies.** Root keeps two copies, each at a pinned commit: `base`, the blueprint's
-  `claude/agents/`, `claude/commands/` and `tools/{stop-gate,agent-slug-gate,usage}.mjs`, and
+  `claude/agents/`, `claude/commands/` and `tools/{stop-gate,agent-slug-gate,usage,nested-git-check}.mjs`, and
   `rules`, the private repo's `claude-global/global-rules.md` (an exact copy of the PC's
   `~/.claude/CLAUDE.md`, [claude-setup.md](claude-setup.md)). They sit in
   `/opt/claude-vm/{base,rules}/<sha>/`, with `current` naming the one in use. `guest/vm-base.py` reads
@@ -236,15 +236,16 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `name:`, a project command with the same file name in any subfolder, or a project skill
   (`.claude/skills/<name>/SKILL.md`, named by its `name:` or its folder) with a base command's or
   agent's name. Verify fails on any of these in any main checkout.
-- **Hooks.** The managed settings run three hooks through `/etc/claude-code/hooks/dispatch`; the
-  slug gate in every session, wherever it started, the other two only under `/home/claude/code`:
+- **Hooks.** The managed settings run four hooks through `/etc/claude-code/hooks/dispatch`; the
+  slug gate in every session, wherever it started, the other three only under `/home/claude/code`:
   - the slug gate before Agent and Task (5 s);
   - the VM's tracker after Edit, Write, MultiEdit and NotebookEdit (5 s, `|| true`);
   - the stop gate at Stop (its own 1.8 s budget inside a 10 s hook timeout, `|| true`, unlike the
     PC; verify times it on a cold cache, subtracts node's own cold start, and fails when the rest
-    is over 1.5 s or the whole hook over 8 s; it also requires the hook's stderr in the journal). A missing copy makes dispatch exit 2,
-    which blocks; on Stop that would trap every session, so the stop gate is off until the copy is
-    back, and `claude-vm status` names it.
+    is over 1.5 s or the whole hook over 8 s; it also requires the hook's stderr in the journal);
+  - the nested git check at Stop, after the stop gate (10 s, `|| true`; below).
+  A missing copy makes dispatch exit 2, which blocks; on Stop that would trap every session, so both
+  Stop hooks are off until the copy is back, and `claude-vm status` names it.
 - **How the hooks run.** `dispatch base <script>` runs root's copy of `tools/<script>`; `dispatch all
   <script>` runs a VM script from `/etc/claude-code/hooks/all/`. Both run:
   - without `CLAUDE_PROJECT_DIR`, so the gate takes its root from the hook's folder, the session's
@@ -312,8 +313,21 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   branches are removed after, and each extra session is a real Claude call. "blueprint private hidden
   from a worktree session" (login, gate on or off) fails when that session reads
   `private/global-actions.md` or `private/.git/HEAD` as they are, or lists anything in `private/`.
-- **Not covered.** The PC's nested git check does not run in the VM.
-  `blockWritesOutsideWorkingDirectories` is not set, since it would stop `isolation: worktree`
+- **Nested git check (W140).** A second managed Stop hook, after the stop gate: `dispatch base
+  nested-git-check.mjs` runs root's base copy of `tools/nested-git-check.mjs` (timeout 10 s, above its
+  7 s scan budget; `|| true`, since it refuses by its JSON). Under the dispatcher's
+  `CLAUDE_VM_HOOK_GIT=strict`, with `/var/lib/claude-vm` root's, it runs in VM mode: the protected repos
+  are the git wrapper's list (`/var/lib/claude-vm/gitdirs`), each recorded `.git` folder that still holds
+  its recorded inode; one moved, replaced or gone is flagged, and its repo's tree is still scanned. A
+  submodule's `.git` file passes only when it leads to a recorded folder under its repo's
+  `.git/modules/` whose `core.worktree` is that file's folder. The rest of the scan is the PC's
+  ([claude-setup.md](claude-setup.md), "Nested git check"). Its record of refused paths,
+  `/home/claude/.local/state/nested-git-check/`, is outside the sandbox's writes and denied to the Edit
+  and Write tools. A list missing or unreadable lets the stop through, with a line in the journal (tag
+  claude-vm-hook); the git wrapper then refuses every git under `~/code` anyway. A base copy older than
+  the VM mode runs in PC mode: the VM's settings deny no commondir, so it scans nothing and lets every
+  stop through. `--vm --list` prints what it flags.
+- `blockWritesOutsideWorkingDirectories` is not set, since it would stop `isolation: worktree`
   subagents.
 - Hardening: kernel modules and kexec switched off once boot is done (a new module needs a reboot),
   cron closed to every user, io_uring off, no core dumps, ptrace closed.

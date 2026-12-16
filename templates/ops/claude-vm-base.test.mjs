@@ -20,7 +20,7 @@ const BP = 'selfhost-blueprint', PV = 'selfhost-blueprint-private';
 const BASE_FILES = {
   'claude/agents/builder.md': 'builder\n', 'claude/agents/code-reviewer.md': 'reviewer\n',
   'claude/commands/build.md': 'build\n', 'tools/stop-gate.mjs': 'gate\n', 'tools/agent-slug-gate.mjs': 'slug\n',
-  'tools/usage.mjs': 'usage\n', 'tools/other.mjs': 'not taken\n', 'README.md': 'not taken\n',
+  'tools/usage.mjs': 'usage\n', 'tools/nested-git-check.mjs': 'nested\n', 'tools/other.mjs': 'not taken\n', 'README.md': 'not taken\n',
 };
 
 let T, GROOT, FAKE, GH;
@@ -154,7 +154,7 @@ test('base pin with no shas pins and installs origin/main of both repos: only th
   assert.equal(fs.readlinkSync(opt('rules/current')), p);
   const files = spawnSync('find', [opt('base', b), '-mindepth', '1', '-printf', '%P %y %m\n'], { encoding: 'utf8' }).stdout.trim().split('\n').sort();
   assert.deepEqual(files, ['claude d 755', 'claude/agents d 755', 'claude/agents/builder.md f 644', 'claude/agents/code-reviewer.md f 644',
-    'claude/commands d 755', 'claude/commands/build.md f 644', 'tools d 755', 'tools/agent-slug-gate.mjs f 644', 'tools/stop-gate.mjs f 644', 'tools/usage.mjs f 644']);
+    'claude/commands d 755', 'claude/commands/build.md f 644', 'tools d 755', 'tools/agent-slug-gate.mjs f 644', 'tools/nested-git-check.mjs f 644', 'tools/stop-gate.mjs f 644', 'tools/usage.mjs f 644']);
   assert.equal(read(opt('rules/current/claude-global/global-rules.md')), '- rule one\n');
   assert.deepEqual(fs.readdirSync(opt('rules', p)), ['claude-global']);
   // a second run: current, nothing rewritten
@@ -163,6 +163,25 @@ test('base pin with no shas pins and installs origin/main of both repos: only th
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, new RegExp(`^base ${b} current\nrules ${p} current\nvm-sync-ops: OK: base install\n$`));
   assert.equal(fs.statSync(opt('base', b, 'tools/usage.mjs')).mtimeMs, m);
+  // W140: a copy at the pin that lacks a listed file (made before the file joined the list) gets it; review finding
+  // 3: the live copy is filled in place (same folder, other files untouched), never removed and rewritten
+  const dirIno = fs.statSync(opt('base', b)).ino;
+  fs.rmSync(opt('base', b, 'tools/nested-git-check.mjs'));
+  a = ops(['base', 'install']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, new RegExp(`^base ${b} installed\nrules ${p} current\n`));
+  assert.equal(read(opt('base', b, 'tools/nested-git-check.mjs')), 'nested\n');
+  assert.equal(fs.readlinkSync(opt('base/current')), b);
+  assert.equal(fs.statSync(opt('base', b)).ino, dirIno);
+  assert.equal(fs.statSync(opt('base', b, 'tools/usage.mjs')).mtimeMs, m);
+  assert.equal(fs.statSync(opt('base', b, 'tools/nested-git-check.mjs')).mode & 0o777, 0o644);
+  // re-review N2: a lost sub-folder is made again, in place
+  fs.rmSync(opt('base', b, 'tools'), { recursive: true });
+  a = ops(['base', 'install']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(opt('base', b, 'tools/nested-git-check.mjs')), 'nested\n');
+  assert.equal(fs.statSync(opt('base', b, 'tools')).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(opt('base', b)).ino, dirIno);
   // part 2a review item 3: a run cut off after the swap of current left the state naming another copy (or none):
   // the next run, current, repairs it
   w(join(GROOT, 'var/lib/claude-vm/base.sha'), `${'0'.repeat(40)}\n`);

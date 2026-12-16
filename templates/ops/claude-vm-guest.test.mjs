@@ -237,7 +237,7 @@ before(() => {
   // vm-parity: the real guards (vm-verify runs them from the base copy); .agent-runs/ ignored as in the blueprint
   const tool = (t) => read(join(OPS, '..', '..', 'tools', t));
   bare('sp1aca9fa/selfhost-blueprint', { 'README.md': 'bp\n', '.gitignore': '/private/\n.agent-runs/\n', 'claude/agents/code-reviewer.md': 'r\n', 'claude/commands/build.md': 'b\n',
-    'tools/stop-gate.mjs': tool('stop-gate.mjs'), 'tools/agent-slug-gate.mjs': tool('agent-slug-gate.mjs'), 'tools/usage.mjs': tool('usage.mjs'), 'tools/other.mjs': 'not copied\n' });
+    'tools/stop-gate.mjs': tool('stop-gate.mjs'), 'tools/agent-slug-gate.mjs': tool('agent-slug-gate.mjs'), 'tools/usage.mjs': tool('usage.mjs'), 'tools/nested-git-check.mjs': tool('nested-git-check.mjs'), 'tools/other.mjs': 'not copied\n' });
   bare('sp1aca9fa/tora-v2', { '.nvmrc': '24.22.1\n', '.gitmodules': gm('collectors', 'collectors', 'sp1aca9fa/tora-collectors') }, { collectors: sub['tora-collectors'] });
   bare('sp1aca9fa/saku', { '.nvmrc': '22\n', '.gitmodules': gm('plugins', 'private', 'sp1aca9fa/saku-private') }, { private: sub['saku-private'] });
   REMOTES = join(T0, 'remotes');
@@ -991,8 +991,16 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
     PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: `${D} tora-v2 no-turso.py` }] },
       { matcher: 'Agent|Task', hooks: [{ type: 'command', command: `${D} base agent-slug-gate.mjs`, timeout: 5 }] }],
     PostToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: `${D} all stop-gate-track.py || true`, timeout: 5 }] }],
-    Stop: [{ hooks: [{ type: 'command', command: `${D} base stop-gate.mjs || true`, timeout: 10 }] }],
+    // W140: the nested git check after the stop gate, its timeout above the check's own budget (BUDGET_MS)
+    Stop: [{ hooks: [{ type: 'command', command: `${D} base stop-gate.mjs || true`, timeout: 10 }] },
+      { hooks: [{ type: 'command', command: `${D} base nested-git-check.mjs || true`, timeout: 10 }] }],
   });
+  const budget = Number(read(join(OPS, '../../tools/nested-git-check.mjs')).match(/^export const BUDGET_MS = (\d+);$/m)[1]);
+  assert.ok(m.hooks.Stop[1].hooks[0].timeout * 1000 > budget, String(budget));
+  // W140: the check's record of refused paths (~/.local/state/nested-git-check, written by the hook outside the
+  // sandbox) closed to the Edit and Write tools; the sandbox's writes never reach it (not in allowWrite)
+  for (const x of ['Edit(~/.local/state/nested-git-check)', 'Edit(~/.local/state/nested-git-check/**)']) assert.ok(m.permissions.deny.includes(x), x);
+  assert.ok(!m.sandbox.filesystem.allowWrite.some((p) => '~/.local/state/nested-git-check/'.startsWith(`${p}/`)), m.sandbox.filesystem.allowWrite.join());
   for (const k of Object.keys(m.hooks)) for (const h of m.hooks[k]) for (const c of h.hooks) {
     const [, kind, script] = c.command.match(/dispatch (\S+) (\S+)/);
     assert.ok(fs.existsSync(kind === 'base' ? join(OPS, '../../tools', script) : join(GUEST, 'hooks', kind, script)), c.command);
@@ -1603,7 +1611,7 @@ test('guest-setup and vm-setup-repos (vm-parity T5, T6): the base copy pinned on
   assert.equal(read(r('var/lib/claude-vm/base.pin')), `${bsha}\n`);
   assert.equal(fs.readlinkSync(r('opt/claude-vm/base/current')), bsha);
   assert.equal(read(r(`opt/claude-vm/base/${bsha}/claude/commands/build.md`)), 'b\n');
-  assert.deepEqual(fs.readdirSync(r(`opt/claude-vm/base/${bsha}/tools`)).sort(), ['agent-slug-gate.mjs', 'stop-gate.mjs', 'usage.mjs']);
+  assert.deepEqual(fs.readdirSync(r(`opt/claude-vm/base/${bsha}/tools`)).sort(), ['agent-slug-gate.mjs', 'nested-git-check.mjs', 'stop-gate.mjs', 'usage.mjs']);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/rules.pin')));
   // the private repos cloned: the rules pinned and installed; the base already pinned, left as it is
   const b = setupRepos();
@@ -2247,7 +2255,7 @@ test('dispatch: a repo hook runs only in that repo and its worktrees; a missing 
 const TOOLS = join(OPS, '..', '..', 'tools');
 const BSHA = 'c0ffee'.padEnd(40, '0');
 function baseCopy() {
-  for (const t of ['stop-gate.mjs', 'agent-slug-gate.mjs', 'usage.mjs']) w(r(`opt/claude-vm/base/${BSHA}/tools/${t}`), read(join(TOOLS, t)));
+  for (const t of ['stop-gate.mjs', 'agent-slug-gate.mjs', 'usage.mjs', 'nested-git-check.mjs']) w(r(`opt/claude-vm/base/${BSHA}/tools/${t}`), read(join(TOOLS, t)));
   fs.symlinkSync(BSHA, r('opt/claude-vm/base/current'));
   w(r('etc/claude-code/hooks/all/stop-gate-track.py'), read(join(GUEST, 'hooks/all/stop-gate-track.py')));
   fs.symlinkSync(process.execPath, r('opt/claude-vm/node'));
@@ -2311,6 +2319,29 @@ test('dispatch base and all (vm-parity T8): the stop gate blocks a worktree sess
     assert.equal(p.status, 0, dir);
     assert.ok(!fs.existsSync(join(dir, '.agent-runs')), dir);
   }
+});
+
+// W140: the managed Stop hook `dispatch base nested-git-check.mjs` runs root's base copy with CLAUDE_VM_HOOK_GIT=strict.
+// The real copy here may be the PC-mode tool (before the W140 patch) or the VM-mode one: outside the VM (no root
+// /var/lib/claude-vm) both read the settings, and settings with no commondir deny (the VM's, A84) protect no repo,
+// so a stop is let through even with a planted .git: harmless while the wiring lands first.
+test('dispatch base nested-git-check.mjs (W140): runs root\'s base copy with CLAUDE_VM_HOOK_GIT=strict; with no protected repo it lets the stop through', () => {
+  const { m, wt } = baseCopy();
+  const copy = r(`opt/claude-vm/base/${BSHA}/tools/nested-git-check.mjs`);
+  w(copy, 'process.stdout.write(JSON.stringify({ file: process.argv[1], args: process.argv.slice(2), strict: process.env.CLAUDE_VM_HOOK_GIT, dir: process.env.CLAUDE_PROJECT_DIR ?? null }));\n');
+  const stop = { session_id: 'n1', cwd: wt, stop_hook_active: false, hook_event_name: 'Stop' };
+  let p = dsp(['base', 'nested-git-check.mjs'], m, stop, wt);
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout), { file: fs.realpathSync(copy), args: [], strict: 'strict', dir: null });
+  // the tool itself, in a home whose settings deny no commondir, a .git planted in the checkout
+  w(copy, read(join(TOOLS, 'nested-git-check.mjs')));
+  const home = join(T, 'ngc-home');
+  w(join(home, '.claude', 'settings.json'), '{"permissions":{"deny":[]},"sandbox":{"filesystem":{"denyWrite":[]}}}\n');
+  fs.mkdirSync(join(m, 'sub', '.git'), { recursive: true });
+  p = spawnSync(join(ALLOW, 'bash'), [join(GUEST, 'hook-dispatch.sh'), 'base', 'nested-git-check.mjs'], { cwd: wt, encoding: 'utf8', input: JSON.stringify(stop),
+    env: { PATH: '/usr/bin:/bin', GUEST_ROOT: ROOT, HOME: home, CLAUDE_PROJECT_DIR: m } });
+  assert.deepEqual([p.status, p.stdout, p.stderr], [0, '', '']);
+  assert.ok(!fs.existsSync(join(home, '.local')), 'no record kept');
 });
 
 test('dispatch base and all (fix round 1 item 5): a script\'s stderr reaches Claude Code and, cleaned and capped, the journal; its exit code and stdout kept; a repo hook is not logged', () => {

@@ -54,6 +54,8 @@
       "Edit(~/.claude/hooks/**)",
       "Edit(~/.claude/output-styles/**)",
       "Edit(~/.claude/plugins/**)",
+      "Edit(~/.local/state/nested-git-check)",
+      "Edit(~/.local/state/nested-git-check/**)",
       "Read(~/.claude/.credentials.json)",
       "Read(~/.claude.json)",
       "Read(//etc/claude-vm/**)",
@@ -87,6 +89,9 @@
     "Stop": [
       {
         "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch base stop-gate.mjs || true", "timeout": 10 }]
+      },
+      {
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch base nested-git-check.mjs || true", "timeout": 10 }]
       }
     ]
   }

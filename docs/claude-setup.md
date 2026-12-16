@@ -196,7 +196,9 @@ layers (C58 a, W126):
   repos, about 370k entries, takes about 1 s; node_modules is scanned too, since a session can write
   there and package scripts run git there); any other error lets the stop through. `--list` prints what it
   flags; `--disable` makes each inert, reversibly (`.git` renamed `.git-off-w126`, a git folder's
-  `HEAD` renamed `HEAD-off-w126`).
+  `HEAD` renamed `HEAD-off-w126`). In Claude's VM it runs as a managed Stop hook in VM mode (W140,
+  [claude-vm.md](claude-vm.md)): the protected repos come from the git wrapper's list of recorded git
+  folders, not from the settings.
 - The owner's git: `git config --global safe.bareRepository explicit`, so git never takes a bare
   repo it walks into (the shell, a prompt, an editor); `--git-dir` still works.
 - Scratch repos (rehearsals, test clones) go in `$TMPDIR`, never inside a project repo.

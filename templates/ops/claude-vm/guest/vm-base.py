@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Root's copies of the blueprint's base (agents, commands, the stop and slug gates) and of the global rules
+"""Root's copies of the blueprint's base (agents, commands, the stop and slug gates, the nested git check) and of the global rules
 in Claude's VM (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3).
 
 vm-base.py base|rules <git folder> <pin sha> <origin/main sha> <out folder> <state folder>
@@ -27,7 +27,8 @@ and is rehashed here; a mismatch, an unexpected type or an object over 1 MiB ref
 3. Written as <out>/.new-<sha> (folders 755, files 644, never executable), renamed to <out>/<sha>; <out>/current
    then points there through a new link renamed over the old one (atomic); <state>/<kind>.sha names it. The
    previous copy is kept, older ones removed (root's copies of GitHub content, rebuilt from git).
-Already at <sha> with current pointing there: nothing written. Last line "<kind> <sha> installed|current" or
+Already at <sha> with current pointing there and every listed file in it: nothing written (W140: a copy made
+before a file joined PATHS is rewritten at the same sha). Last line "<kind> <sha> installed|current" or
 "vm-base: FAIL: <why>", exit 1, current untouched.
 """
 import hashlib
@@ -39,7 +40,8 @@ import sys
 
 PATHS = {
     "base": {"dirs": ["claude/agents", "claude/commands"],
-             "files": ["tools/stop-gate.mjs", "tools/agent-slug-gate.mjs", "tools/usage.mjs"]},
+             "files": ["tools/stop-gate.mjs", "tools/agent-slug-gate.mjs", "tools/usage.mjs",
+                       "tools/nested-git-check.mjs"]},
     "rules": {"dirs": [], "files": ["claude-global/global-rules.md"]},
 }
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -214,6 +216,31 @@ def write_copy(out, sha, files):
     os.rename(new, dest)
 
 
+def fill_copy(dest, files):
+    """W140 review finding 3: the copy current already points at gets each listed file it lacks, written under
+    a temp name and renamed in, so no moment leaves the live copy gone or partial."""
+    for path, data in sorted(files.items()):
+        target = os.path.join(dest, path)
+        if os.path.isfile(target) and not os.path.islink(target):
+            continue
+        d = dest
+        for part in path.split("/")[:-1]:
+            d = os.path.join(d, part)
+            if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+                raise Refused(f"{d} is not a folder")
+            if not os.path.isdir(d):
+                os.mkdir(d, 0o755)  # W140 re-review N2: a lost sub-folder is made again
+                os.chmod(d, 0o755)
+        tmp = os.path.join(d, f".new-{os.path.basename(path)}")
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(f, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o644)
+        os.rename(tmp, target)
+
+
 def changed(kind, gitdir, pin, origin):
     """0: the taken files are equal at pin and origin; 1: they differ, or a read failed or was refused (one line
     why on stderr). A session writes the clone's objects, so a plain git diff could be fooled by a forged tree."""
@@ -295,7 +322,11 @@ def finish(out, state, statename, sha, old, files, label):
             put_state(state, statename, sha)
         print(f"{label} {sha} current")
         return 0
-    write_copy(out, sha, files)
+    dest = os.path.join(out, sha)
+    if old == sha and os.path.isdir(dest) and not os.path.islink(dest):
+        fill_copy(dest, files)
+    else:
+        write_copy(out, sha, files)
     tmp = os.path.join(out, ".current.new")
     if os.path.lexists(tmp):
         os.unlink(tmp)
@@ -330,7 +361,10 @@ def main(argv):
     objs = Objects(gitdir)
     try:
         on_chain(objs, origin, pin)
-        if old == pin and os.path.isdir(os.path.join(out, pin)):
+        here = os.path.join(out, pin)
+        if old == pin and os.path.isdir(here) and not os.path.islink(here) and all(
+                os.path.isfile(os.path.join(here, f)) and not os.path.islink(os.path.join(here, f))
+                for f in PATHS[kind]["files"]):
             files = None
         else:
             files = take(objs, commit_fields(objs.get(pin, "commit"))[0], kind)
