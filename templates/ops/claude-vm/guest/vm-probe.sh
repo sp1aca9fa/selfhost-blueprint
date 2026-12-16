@@ -49,7 +49,7 @@ todo_step() {
     v+="; origin/main $(GIT_DIR="$g" git rev-parse -q --verify refs/remotes/origin/main 2>&1 | tail -1 | cut -c1-80)"
     v+="; objects $(stat -c %d:%i -- "$g/objects" 2>&1 | cut -c1-80) on $(findmnt -no TARGET,FSTYPE -T "$g/objects" 2>&1 | head -1 | cut -c1-120)"
     v+="; alternates $(head -c 120 -- "$g/objects/info/alternates" 2>&1 | tr '\n' ' ')"
-    v+="; diff $(GIT_DIR="$g" git diff-tree --no-commit-id -r --name-status "${c%%,*}" "$3" 2>&1 | head -c 200 | tr '\n\t' '  ')"
+    v+="; diff $(GIT_DIR="$g" git diff-tree --no-commit-id -r --name-status "${c%%,*}" "$3" -- 2>&1 | head -c 200 | tr '\n\t' '  ')"
     say "todo-view $v"
   fi
   if ! command -v push-request >/dev/null 2>&1; then say "push none"; return 0; fi

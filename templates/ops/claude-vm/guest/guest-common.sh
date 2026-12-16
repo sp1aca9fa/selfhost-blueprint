@@ -65,7 +65,9 @@ gitc() {
   elif [ "$k" != - ] && [ -d "$k/.git" ] && [ ! -L "$k/.git" ]; then cd=("GIT_COMMON_DIR=$k/.git")
   elif [ "$k" != - ] && [ -f "$k/HEAD" ] && [ -d "$k/objects" ] && [ ! -L "$k" ]; then cd=("GIT_COMMON_DIR=$k"); fi
   local AS=("${AS[@]}" ${cd[@]+"${cd[@]}"})  # asc runs it with this AS (bash's dynamic scope)
-  asc /usr/bin/timeout -k 5 "${GT:-300}" "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" || s=$?
+  # From / (A125 round 4): git checks a revision is not also a file in the current folder, and claude cannot stat
+  # in root's (/root): "failed to stat '<sha>': Permission denied". A submodule's core.worktree also needs a cwd to return to.
+  (cd / && asc /usr/bin/timeout -k 5 "${GT:-300}" "$GITREAL" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@") || s=$?
   [ "$s" = 124 ] || [ "$s" = 137 ] || return "$s"
   [ "$k" = - ] || printf '%s\n' "$k" >>"$GTM/timed-out"
   echo "$NAME: git timed out after ${GT:-300} s in ${k#"$R"} (a FIFO or lock planted?)" >&"$GTERR"

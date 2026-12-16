@@ -44,6 +44,11 @@ if [ "$1 $2 $3 $4 $5" = "-u vmfetch -H /usr/bin/env -i" ]; then shift 5; exec /u
 [ "$1 $2 $3 $4 $5" = "-u claude -H /usr/bin/env -i" ] || { echo "sudo stub: unexpected: $*" >&2; exit 99; }
 shift 5
 [ ! -f "$FAKE/umask" ] || umask "$(cat "$FAKE/umask")"  # pam_umask in the VM: claude's 002
+# A125 round 4: root's folder (/root on the VM) is one claude cannot search: a command root starts there runs as
+# claude in a folder of its own made unsearchable (the test's user is both)
+if [ -f "$FAKE/claude-cwd-locked" ] && [ "$PWD" = "$(cat "$FAKE/claude-cwd-locked")" ]; then
+  cd "$(mktemp -d "$FAKE/locked.XXXXXX")" && chmod 0 . || exit 98
+fi
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
 # asc's live-parent shell (G52 fix 2): taken off, so its second costs no test time; the command runs as before
@@ -185,6 +190,7 @@ echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$G
 };
 
 let T, ROOT, FAKE, BIN, ALLOW, LIBD, REMOTES;
+const runDir = () => T; // T is shadowed in some tests
 const r = (p) => join(ROOT, p), f = (p) => join(FAKE, p), H = (p) => r(`home/claude/${p}`);
 const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
 const w = (p, s = '') => { fs.mkdirSync(dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
@@ -3135,7 +3141,11 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   w(join(LIBD, 'setup.env'), `${env0.replace(/^PUSHER_PUBKEY=.*\n/m, '')}${PUSHER}\n`);
   verifyReady();
   const before = tidy();
+  // A125 round 4: run as on the VM, where claude cannot search root's folder (git once failed there: "failed to stat '<sha>'")
+  w(f('claude-cwd-locked'), runDir());
   const a = verify();
+  for (const n of fs.readdirSync(f('.'))) if (n.startsWith('locked.')) fs.chmodSync(f(n), 0o755);
+  fs.rmSync(f('claude-cwd-locked'));
   assert.equal(a.code, 0, a.out);
   assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)');
   for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
