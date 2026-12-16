@@ -6,7 +6,8 @@ file). The generic rules are in the public `CLAUDE.md`; this file keeps only wha
 ## Where things are
 - At the start of every session run `node ops/actions-index.mjs build private/ops/actions.md` (in a
   git worktree: on the main checkout's file, by its absolute path), then
-  read `private/ops/actions.md`, the To-dos in `private/ops/notes.md`, and the latest CI runs
+  read `private/ops/actions.md` (any items in "From Claude's VM, not checked" are checked first:
+  `CLAUDE.md`, "The owner's actions file"), the To-dos in `private/ops/notes.md`, and the latest CI runs
   (`gh run list --workflow CI --branch main --limit 3`): a red run on a pushed commit is fixed first, since it
   holds back the server's update.
 - Separately, `gh run list --workflow Process --limit 3`: a red process run means review the open
