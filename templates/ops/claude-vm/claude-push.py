@@ -1672,13 +1672,32 @@ def utc_now(): return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
 def ask(prompt, limit):
-    """y or yes (any case) within limit seconds is yes; anything else, end of input or no answer is no."""
-    print(prompt, end='', flush=True)
-    r, _, _ = select.select([sys.stdin], [], [], limit)
-    if not r:
-        print()
-        return False
-    return sys.stdin.readline().strip().lower() in ('y', 'yes')
+    """y or yes (any case) within limit seconds is yes; n, no, an empty line, end of input or no answer is no.
+    W147: keys typed before the prompt (on a terminal) are dropped, so they never join the answer; an answer that is
+    neither yes nor no is shown back and asked once more (within what is left of limit), then it is no."""
+    end = time.monotonic() + limit
+    try:  # never a crash before the prompt (termios.error is no OSError; isatty() on a closed stdin raises)
+        if sys.stdin.isatty():
+            import termios
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass
+    for again in (False, True):
+        print(prompt, end='', flush=True)
+        r, _, _ = select.select([sys.stdin], [], [], max(0, end - time.monotonic()))
+        if not r:
+            print()
+            return False
+        a = sys.stdin.readline()
+        if not a:  # end of input
+            return False
+        raw = a.strip()
+        if raw.lower() in ('y', 'yes'):
+            return True
+        if raw.lower() in ('', 'n', 'no') or again:
+            return False
+        say(f'claude-push: read {raw[:20]!r}, which is neither y nor n.')
+    return False
 
 
 def enroll(box, label):

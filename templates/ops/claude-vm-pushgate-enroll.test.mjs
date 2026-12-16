@@ -688,3 +688,35 @@ test('G3 vm-push-keycheck: linked by guest-setup.sh; claude-vm push-keys-check r
   assert.match(cv.split('\nusage()')[1].split('\n}')[0], /push gate: push-keys-check/);
   assert.match(cv.split('\nset -euo')[0], /#   the push gate \(W99\): push-keys-check/);
 });
+
+// W147 (A120 2026-12-15): on a terminal, keys typed while enroll waited ("23") joined the y/N answer, so "y" read
+// as no. ask() drops what was typed before its prompt, and shows back an answer that is neither y nor n and asks
+// once more. Run on a pseudo-terminal: queued "23", then "y" -> yes; "x" then "y" -> yes, shown back; "x" twice ->
+// no; "23" queued on a pipe (no terminal to flush) still reads as no.
+test('W147 ask(): keys typed before the prompt are dropped on a terminal; an unclear answer is asked once more', () => {
+  const py = `import importlib.util as u, os, pty, sys, threading, time, io
+s = u.spec_from_file_location("cp", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+def run(before, after, tty=True):
+    if tty:
+        mfd, sfd = pty.openpty()
+    else:
+        sfd, mfd = os.pipe()
+    os.dup2(sfd, 0); sys.stdin = io.TextIOWrapper(io.FileIO(0, closefd=False))
+    if before: os.write(mfd, before.encode())
+    def later():
+        for a in after:
+            time.sleep(0.4); os.write(mfd, a.encode())
+    t = threading.Thread(target=later); t.start()
+    r = m.ask('Q? [y/N] ', 5 if tty else 1); t.join(); os.close(mfd); os.close(sfd)
+    print('RESULT', r, flush=True)
+run('23', ['y\\n'])
+run('', ['X\\n', 'y\\n'])
+run('', ['x\\n', 'x\\n'])
+run('23', ['y\\n'], tty=False)
+`;
+  const p = spawnSync('python3', ['-I', '-B', '-c', py, join(k.HERE, 'claude-vm/claude-push.py')], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(p.stdout.match(/RESULT \w+/g), ['RESULT True', 'RESULT True', 'RESULT False', 'RESULT False']);
+  assert.equal((p.stdout.match(/read '[xX]', which is neither y nor n\./g) || []).length, 2);
+  assert.match(p.stdout, /read 'X', which/, 'shown as typed');
+});
