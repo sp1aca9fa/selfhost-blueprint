@@ -743,6 +743,32 @@ if [ "$DRY" = 1 ] && [ "$(domstate)" != running ]; then
   echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR; it diverts /usr/bin/git to /usr/bin/git.distrib with dpkg-divert --local and puts the git wrapper at /usr/bin/git and /usr/local/bin/git)"
 else
   [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME), so its guest side cannot be checked"
+  # W149: audit rules changed while the loaded ones were locked load only at a boot; until then guest-setup.sh (or
+  # verify, for a watch not loaded) leaves the VM's reboot-pending mark of that boot (guest-common.sh RBMARK: its
+  # rule). The install reboots under the guard's mark when its guest setup says so, or while the mark is pending,
+  # also with the stamp current (an install stopped before its reboot), until the reboot came back.
+  RBW="" MNT=0 RBMARK=/var/lib/claude-vm/reboot-pending
+  UUIDRE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  # G52: the guard's maintenance mark while the guest setup restarts its stream and changes its baseline, or the VM
+  # reboots (30 min at most from its last write; removed at the end, or by the exit trap on a failure before a reboot).
+  maint_on() {
+    mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
+    trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
+    MNT=1
+  }
+  # mark_read: MB the boot id now, MS none, stale (a boot id of another boot) or pending (any other mark), in one ssh.
+  # A read that fails is the install's FAIL: never taken as none, and no reboot on it (it would end the sessions).
+  mark_read() {
+    local o mk
+    o="$("${SSHVM[@]}" "cat /proc/sys/kernel/random/boot_id && { { test ! -e $RBMARK && test ! -L $RBMARK; } || { echo pending; head -c 100 $RBMARK 2>/dev/null; true; }; }" </dev/null 2>/dev/null)" || o=""
+    MB="$(sed -n 1p <<<"$o")" MS=none mk="$(sed -n 3p <<<"$o")"
+    # W149 triage 1 item 3: a dry run prints its plan (spec criterion 2); only a real install fails on it
+    [[ "$MB" =~ $UUIDRE ]] || { [ "$DRY" != 1 ] || { echo "would read $VM_NAME's reboot-pending mark $RBMARK (unreadable now)"; MS=none; return 0; }
+      fail "cannot read $VM_NAME's boot id and reboot-pending mark ($RBMARK): check ssh vmadmin@$VM_IP and run install again"; }
+    [ "$(sed -n 2p <<<"$o")" = pending ] || return 0
+    MS=pending
+    if [[ "$mk" =~ $UUIDRE ]] && [ "$mk" != "$MB" ]; then MS=stale; fi
+  }
   cur="$("${SSHVM[@]}" cat /var/lib/claude-vm/setup.sha </dev/null 2>/dev/null)" || cur=""
   if [ "$cur" = "$gsha" ]; then :
   elif [ "$DRY" = 1 ]; then
@@ -751,34 +777,71 @@ else
     CHANGED=1
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
-    # G52: the guard's maintenance mark while the guest setup restarts its stream and changes its baseline
-    # (30 min at most; removed at the end, or by the exit trap on a failure).
-    mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
-    trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
+    maint_on
     # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it, so each rm, tar and
     # mv in the guard's folder has a live parent in vmadmin's session when the stream walks it.
     gtar | "${SSHVM[@]}" "sudo /bin/sh -c 'rm -rf $GDIR.new $GDIR.old && install -d -m 755 $GDIR.new && tar -xf - -C $GDIR.new && chmod 755 $GDIR.new && \
 { [ ! -e $GDIR ] || mv $GDIR $GDIR.old; } && mv $GDIR.new $GDIR && rm -rf $GDIR.old; s=\$?; sleep 2; exit \$s'" ||
       fail "cannot copy the guest files to $GDIR in $VM_NAME"
     "${SSHVM[@]}" "$GRUN" </dev/null | tee "$W/gout" || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
-    # G52: audit rules changed while the loaded ones were locked take effect only at a boot. The VM reboots
-    # now, under the mark, so the guard takes the new rule count as the one every later restart must keep
-    # (else the next reboot, the daily one included, would trip it).
-    if grep -qF "take effect at the VM's next boot" "$W/gout"; then
-      bid() { "${SSHVM[@]}" cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null; }
-      b0="$(bid)" || b0=""
-      "${SSHVM[@]}" "sudo systemctl reboot" </dev/null >/dev/null 2>&1 || true
-      ok=0
-      for _ in {1..60}; do
-        sleep 5
-        b1="$(bid)" || b1=""
-        if [ -n "$b1" ] && [ "$b1" != "$b0" ] && "${SSHVM[@]}" "systemctl is-active --quiet claude-guard-stream.service" </dev/null 2>/dev/null; then ok=1; break; fi
-      done
-      [ "$ok" = 1 ] || fail "$VM_NAME did not come back with its guard stream within 5 min of the reboot for its new audit rules"
-      sleep 10 # some beats of the new boot reach the guard while the mark stands
-    fi
-    rm -f "$RUN/claude-vm-guard.maint"
+    ! grep -qF "take effect at the VM's next boot" "$W/gout" || RBW="its guest setup changed the locked audit rules"
   fi
+  if [ -z "$RBW" ]; then
+    mark_read
+    # W149 triage 1 item 1: neither writer leaves a pending mark on an enabled VM (a changed guest setup removes
+    # $VMENABLED above; verify removes it, and enable needs a verify pass, which the mark blocks). So such a mark is
+    # no install's or verify's: no reboot with its sessions enabled (they would start under the guard's mark).
+    # verify stops them, then fails on the mark and removes the stamp; the next install's guest setup then reboots.
+    rbe="$VM_NAME is enabled but holds a reboot-pending mark that no install or verify leaves on an enabled VM: run sudo claude-vm verify until it prints 'session units stopped and disabled' (it stops the sessions), then this install again"
+    # A dry run whose guest setup would run says nothing of it: that run removes $VMENABLED first.
+    if [ "$MS" = pending ] && [ -e "$VMENABLED" ] && [ "$DRY" != 1 ]; then fail "$rbe"
+    elif [ "$MS" = pending ] && [ -e "$VMENABLED" ] && [ "$cur" = "$gsha" ]; then echo "would fail: $rbe"
+    elif [ "$MS" = pending ]; then RBW="it holds a reboot-pending mark of this boot or an unknown one (an install stopped before its reboot, or verify found a watch not loaded)"
+    elif [ "$MS" = stale ] && [ "$DRY" = 1 ]; then echo "would remove $VM_NAME's stale reboot-pending mark $RBMARK (of an earlier boot, which loaded the rules)"
+    elif [ "$MS" = stale ]; then
+      "${SSHVM[@]}" "sudo rm -f $RBMARK" </dev/null >/dev/null 2>&1 || echo "$NAME: warning: cannot remove $VM_NAME's stale reboot-pending mark $RBMARK (harmless; the next install tries again)"
+    fi
+  fi
+  # G52: the VM reboots under the mark, so the guard takes the new rule count as the one every later restart must
+  # keep (else the next reboot, the daily one included, would trip it).
+  if [ -n "$RBW" ] && [ "$DRY" = 1 ]; then echo "would reboot $VM_NAME under the guard's maintenance mark to load its audit rules: $RBW"
+  elif [ -n "$RBW" ]; then
+    CHANGED=1
+    bid() { "${SSHVM[@]}" cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null; }
+    b0="$(bid)" || b0=""
+    [ -n "$b0" ] || fail "cannot read $VM_NAME's boot id before its reboot"
+    maint_on # renewed: its 30 min start now
+    # From the reboot on the mark stays until the VM is back: a kill leaves it to expire, and so does a failed wait
+    # while the VM does not answer (it may still be rebooting).
+    trap 'rm -rf "$W"' EXIT
+    "${SSHVM[@]}" "sudo systemctl reboot" </dev/null >/dev/null 2>&1 || true
+    ok=0
+    for _ in {1..60}; do
+      sleep 5
+      b1="$(bid)" || b1=""
+      if [ -n "$b1" ] && [ "$b1" != "$b0" ] && "${SSHVM[@]}" "systemctl is-active --quiet claude-guard-stream.service" </dev/null 2>/dev/null; then ok=1; break; fi
+    done
+    # W149 triage 1 item 2: a failed wait keeps the guard's mark only while the VM does not answer. Its old boot id:
+    # no reboot happened; a new one without its stream: the guard's silence trip is the right outcome. Either way the
+    # VM's values must not become the guard's baseline under the mark for the rest of its 30 min.
+    if [ "$ok" != 1 ]; then
+      b1="$(bid)" || b1=""
+      [ -z "$b1" ] || rm -f "$RUN/claude-vm-guard.maint"
+      why=""
+      if [ "$b1" = "$b0" ]; then why=": it did not reboot"
+      elif [ -n "$b1" ]; then why=": it rebooted but its guard stream is not active"; fi
+      fail "$VM_NAME did not come back with its guard stream within 5 min of the reboot for its new audit rules$why"
+    fi
+    sleep 10 # some beats of the new boot reach the guard while the mark stands
+    rm -f "$RUN/claude-vm-guard.maint"
+    MNT=0
+    "${SSHVM[@]}" "sudo rm -f $RBMARK" </dev/null >/dev/null 2>&1 || true
+    mark_read
+    [ "$MS" != pending ] || fail "$VM_NAME still holds its reboot-pending mark after the reboot: in the VM run sudo rm -f $RBMARK"
+    [ "$MS" != stale ] || echo "$NAME: warning: cannot remove $VM_NAME's stale reboot-pending mark $RBMARK (harmless; the next install tries again)"
+    echo "$NAME: $VM_NAME rebooted under the guard's maintenance mark to load its audit rules"
+  fi
+  [ "$MNT" = 0 ] || { rm -f "$RUN/claude-vm-guard.maint"; MNT=0; trap 'rm -rf "$W"' EXIT; }
   # Fix 2 R1: the VM's guest setup is current (just run, or already): its first one is done.
   [ "$DRY" = 1 ] || [ ! -e "$FIRSTSETUP" ] || change rm -f "$FIRSTSETUP"
 fi

@@ -95,7 +95,12 @@ What the guest setup does in the VM (it runs again on every install):
   name a new VM as the fix (`sudo virsh destroy <VM_NAME>`, then `sudo claude-vm-guard reset
   --rebuild`).
 
-An install that changes the audit rules reboots the VM to load them. An install or `apply-loadtest`
+An install that changes the audit rules reboots the VM to load them. If that install stops before the
+reboot, the VM keeps a reboot-pending mark (`/var/lib/claude-vm/reboot-pending`, of that boot), and every
+later install reboots it under the guard's mark until the mark is gone; verify fails while it stands, or
+while `auditctl -l` lacks a watch of the rules (it then sets the mark). On an enabled VM no install or verify
+leaves that mark, so the install fails there instead of rebooting and names `sudo claude-vm verify` (which stops
+the sessions) first. An install or `apply-loadtest`
 that changes the guest setup stops and disables the session units and says to run verify, then
 enable; one that changes nothing leaves them running. To take changed scripts, run
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns
@@ -424,7 +429,7 @@ install):
   denied writes and reads (also through a link), the sign-in, token and deploy keys, refs moved, the
   network off the list; planted settings, a planted plugin and planted user settings in throwaway
   branches, each of which must run nothing; a new worktree starting at main; the git wrapper; the
-  work slices' caps; no snapd or fwupd; `qrun` and, with the push gate on, `push-request status` run in
+  work slices' caps; no snapd or fwupd; the guard's audit watches loaded; `qrun` and, with the push gate on, `push-request status` run in
   the session's sandbox (status only; A120 step 13 proves filing);
 - the owner's agents, commands, rules and hooks (section 5): the copies at their pins, none STALE
   (status only reports a STALE pin; verify fails on it: run `sudo claude-vm base-advance`), root's, with

@@ -31,6 +31,8 @@ const TBL = 'inet claude_vm_wall';
 const VD = 'var/lib/libvirt/images/claude-vm';
 const ST = 'var/lib/selfhost-box';
 const LIB = 'usr/local/lib/selfhost-box';
+// W149: the VM's boot id in the fake ssh until its first reboot (each reboot a new one)
+const BOOT0 = '00000000-0000-4000-8000-000000000000';
 const MUTATING = /^(useradd|runuser|apt-get|libguestfs-make-fixed-appliance|modprobe|sysctl|apparmor_parser|qemu-img convert|qemu-img resize|cloud-localds|virt-install --connect|chown|nft -f|nft delete|systemctl (restart|daemon-reload|enable|disable)|ssh .*(claude-vm\.new|guest-setup\.sh)|virsh (net-define|net-start|net-autostart|net-destroy|net-undefine|autostart|undefine|shutdown|destroy|change-media)|curl)/;
 // W114 triage 2 item 1: every install's libguestfs self-test makes a 1 MB scratch disk in the guard's log folder
 // (exactly this line, asserted in its own test); every other qemu-img call works on the VM's disk.
@@ -204,11 +206,27 @@ case "$c" in
   *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] ;;
   *"/usr/local/lib/claude-vm/guest-setup.sh --stamp "*)
     [ ! -f "$FAKE/gs-fail" ] || { echo "guest-setup: FAIL: bwrap still cannot make a user namespace as claude"; exit 1; }
+    # W149: $FAKE/gs-mark: the guest setup leaves the reboot-pending mark of this boot ($FAKE/reboot-pending)
+    [ ! -f "$FAKE/gs-mark" ] || { cat "$FAKE/boot-id" 2>/dev/null || echo ${BOOT0}; } >"$FAKE/reboot-pending"
+    # W149 triage 1 item 5: the guard's mark from before the copy is backdated, so only a renewal before the reboot is fresh
+    [ ! -e "$BOX_ROOT/run/selfhost-box/claude-vm-guard.maint" ] || touch -d '-29 min' "$BOX_ROOT/run/selfhost-box/claude-vm-guard.maint"
     [ ! -f "$FAKE/gs-locked" ] || echo "guest-setup: the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot (the install reboots it now)"
     echo "\${c##* }" >"$FAKE/setup-sha"; echo "deploy key for kanri: ssh-ed25519 AAAAtest  add at https://github.com/o/kanri/settings/keys/new"; echo "guest-setup: OK" ;;
-  *"cat /proc/sys/kernel/random/boot_id") cat "$FAKE/boot-id" 2>/dev/null || echo b0 ;;
-  *"sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || echo b1 >"$FAKE/boot-id"; [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot" ;;
-  *"systemctl is-active --quiet claude-guard-stream.service") true ;;
+  # W149: the boot id and the VM's reboot-pending mark in one read (exit $FAKE/mark-rc); its rm ($FAKE/rm-keep: fails to)
+  *"head -c 100 /var/lib/claude-vm/reboot-pending"*) cat "$FAKE/boot-id" 2>/dev/null || echo ${BOOT0}
+    [ ! -e "$FAKE/reboot-pending" ] || { echo pending; cat "$FAKE/reboot-pending"; }
+    exit "$(cat "$FAKE/mark-rc" 2>/dev/null || echo 0)" ;;
+  *"sudo rm -f /var/lib/claude-vm/reboot-pending") [ -f "$FAKE/rm-keep" ] || rm -f "$FAKE/reboot-pending" ;;
+  # the plain boot id read ($FAKE/bid-fail: it fails; the combined read above does not)
+  *"cat /proc/sys/kernel/random/boot_id") [ ! -f "$FAKE/bid-fail" ] || exit 255; cat "$FAKE/boot-id" 2>/dev/null || echo ${BOOT0} ;;
+  # each boot a new id; $FAKE/stop-at-reboot: the install is killed as the reboot goes out (W149's kill window)
+  # $FAKE/maint-mtime: the guard's mark's time at the reboot; $FAKE/bid-down: the VM answers no boot id after it
+  *"sudo systemctl reboot") [ ! -f "$FAKE/stop-at-reboot" ] || { kill -TERM $PPID; exit 255; }
+    [ ! -f "$FAKE/maint-at-reboot" ] || ls "$BOX_ROOT/run/selfhost-box" >"$FAKE/maint-at-reboot"
+    [ ! -e "$BOX_ROOT/run/selfhost-box/claude-vm-guard.maint" ] || stat -c %Y "$BOX_ROOT/run/selfhost-box/claude-vm-guard.maint" >"$FAKE/maint-mtime"
+    [ ! -f "$FAKE/bid-down" ] || : >"$FAKE/bid-fail"
+    [ -f "$FAKE/no-reboot" ] || { n=$(($(cat "$FAKE/boots" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/boots"; printf '00000000-0000-4000-8000-%012d\\n' "$n" >"$FAKE/boot-id"; } ;;
+  *"systemctl is-active --quiet claude-guard-stream.service") [ ! -f "$FAKE/stream-down" ] ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....status: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
   *"vm-sync-ops.sh base status") cat "$FAKE/base-out" 2>/dev/null || printf 'base: 1111111 installed (the pin)\\nrules: 2222222 installed (the pin)\\nlinks: ok\\nvm-sync-ops: OK: base status\\n'; exit "$(cat "$FAKE/base-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
@@ -561,12 +579,13 @@ test('G52: audit rules changed while locked: install reboots the VM under the gu
   assert.ok(log().some((l) => /sudo systemctl reboot$/.test(l)));
   assert.match(read(f('maint-at-reboot')), /claude-vm-guard\.maint/, 'the mark stood at the reboot');
   assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-guard.maint')), 'and is gone after');
-  // the VM never comes back with a new boot: install fails, the mark goes with the exit
+  // the VM never reboots (its old boot id): install fails; W149 triage 1 item 2: the VM answers, so the guard's mark
+  // goes (it stays only while the VM does not answer)
   fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=3$/m, 'RC_CAPACITY=2'));
   w(f('no-reboot'));
   const b = install();
   assert.equal(b.code, 1);
-  assert.match(b.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules\n$/);
+  assert.match(b.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules: it did not reboot\n$/);
   assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-guard.maint')));
   // unlocked rules (no such line): no reboot
   fs.rmSync(f('gs-locked'));
@@ -575,6 +594,254 @@ test('G52: audit rules changed while locked: install reboots the VM under the gu
   fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=4'));
   assert.equal(tail(install().out), 'claude-vm-install: stage 1 done, run verify');
   assert.ok(!log().some((l) => /systemctl reboot/.test(l)));
+});
+
+// W149: the VM's reboot-pending mark ($FAKE/reboot-pending): the install reboots under the guard's mark while it
+// is of this boot (or unknown), also with the stamp current, and removes it once the VM is back.
+const MAINT = () => r('run/selfhost-box/claude-vm-guard.maint');
+const MARK = () => f('reboot-pending');
+const bootNow = () => read(f('boot-id')).trim() || BOOT0;
+const reboots = () => log().filter((l) => /sudo systemctl reboot$/.test(l)).length;
+const guestRan = () => log().some((l) => /guest-setup\.sh --stamp/.test(l));
+const REBOOTED = /^claude-vm-install: claude-vm rebooted under the guard's maintenance mark to load its audit rules$/m;
+const bumpConf = (n) => { const c = r('etc/selfhost-box/claude-vm.conf'); fs.writeFileSync(c, read(c).replace(/^RC_CAPACITY=\d$/m, `RC_CAPACITY=${n}`)); };
+
+test('W149: the guest setup says next boot: one reboot under the mark, the reboot-pending mark gone after; a second install does nothing', () => {
+  installed();
+  bumpConf(3);
+  for (const k of ['gs-locked', 'gs-mark', 'maint-at-reboot']) w(f(k));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(reboots(), 1);
+  assert.match(read(f('maint-at-reboot')), /claude-vm-guard\.maint/);
+  // triage 1 item 5: the guest setup left the mark 29 min old; it was renewed right before the reboot
+  const age = Date.now() / 1000 - Number(read(f('maint-mtime')));
+  assert.ok(age >= 0 && age < 60, `the guard's mark was ${age} s old at the reboot`);
+  assert.ok(!fs.existsSync(MAINT()));
+  assert.ok(!fs.existsSync(MARK()), 'the mark removed after the reboot');
+  assert.match(a.out, REBOOTED);
+  fs.rmSync(f('gs-locked'));
+  fs.rmSync(f('gs-mark'));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.ok(!guestRan());
+  assert.equal(reboots(), 0);
+});
+
+test('W149: the stamp current and a mark of this boot: one reboot under the mark, no guest setup; then none', () => {
+  installed();
+  w(MARK(), `${bootNow()}\n`);
+  w(f('maint-at-reboot'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(!guestRan(), log().join('\n'));
+  assert.equal(reboots(), 1);
+  assert.match(read(f('maint-at-reboot')), /claude-vm-guard\.maint/);
+  assert.match(a.out, REBOOTED);
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify');
+  assert.ok(!fs.existsSync(MARK()));
+  assert.ok(!fs.existsSync(MAINT()));
+  fs.rmSync(f('log'));
+  assert.equal(install().code, 0);
+  assert.equal(reboots(), 0);
+});
+
+test('W149: a stale mark is removed with no reboot, no mark no reboot; a failed read fails the install', () => {
+  installed();
+  enable();
+  w(MARK(), '11111111-2222-4333-8444-555555555555\n');
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.deepEqual(a, { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.equal(reboots(), 0);
+  assert.ok(!fs.existsSync(MARK()));
+  assert.ok(log().some((l) => /sudo rm -f \/var\/lib\/claude-vm\/reboot-pending$/.test(l)));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.equal(reboots(), 0);
+  w(MARK(), `${bootNow()}\n`);
+  w(f('mark-rc'), '1');
+  const c = install();
+  assert.equal(c.code, 1);
+  assert.match(c.out, /claude-vm-install: FAIL: cannot read claude-vm's boot id and reboot-pending mark \(\/var\/lib\/claude-vm\/reboot-pending\)/);
+  assert.equal(reboots(), 0);
+  assert.ok(fs.existsSync(MARK()));
+});
+
+test('W149: the wait fails with no reboot: install fails, the guard mark goes, the reboot-pending mark stays; the next install reboots', () => {
+  installed();
+  w(MARK(), `${bootNow()}\n`);
+  w(f('no-reboot'));
+  const a = install();
+  assert.equal(a.code, 1);
+  assert.match(a.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules: it did not reboot\n$/);
+  assert.ok(!fs.existsSync(MAINT()), 'the guard mark goes: the VM answers its old boot id (triage 1 item 2)');
+  assert.ok(fs.existsSync(MARK()));
+  fs.rmSync(f('no-reboot'));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(reboots(), 1);
+  assert.ok(!fs.existsSync(MARK()));
+  assert.ok(!fs.existsSync(MAINT()));
+});
+
+test('W149: the wait fails after a reboot: the guard mark goes with the VM up without its stream, stays while it answers no boot id', () => {
+  installed();
+  w(MARK(), `${bootNow()}\n`);
+  w(f('stream-down'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(reboots(), 1);
+  assert.match(a.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules: it rebooted but its guard stream is not active\n$/);
+  assert.ok(!fs.existsSync(MAINT()), 'a new boot without its stream: the guard trips on its silence now');
+  assert.ok(fs.existsSync(MARK()));
+  fs.rmSync(f('stream-down'));
+  w(MARK(), `${bootNow()}\n`);
+  w(f('bid-down'));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 1, b.out);
+  assert.equal(reboots(), 1);
+  assert.match(b.out, /claude-vm-install: FAIL: claude-vm did not come back with its guard stream within 5 min of the reboot for its new audit rules\n$/);
+  assert.ok(fs.existsSync(MAINT()), 'the VM does not answer (it may still be rebooting): the guard mark stays, expiring by MAINT_MAX');
+});
+
+test('W149: the boot id read before the reboot fails: install fails with no guard mark left and no reboot', () => {
+  installed();
+  w(MARK(), `${bootNow()}\n`);
+  w(f('bid-fail'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-vm-install: FAIL: cannot read claude-vm's boot id before its reboot\n$/);
+  assert.ok(!fs.existsSync(MAINT()));
+  assert.equal(reboots(), 0);
+  // triage 1 item 6: also after a changed guest setup, which put the guard's mark up before the read
+  bumpConf(3);
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 1, b.out);
+  assert.ok(guestRan());
+  assert.match(b.out, /claude-vm-install: FAIL: cannot read claude-vm's boot id before its reboot\n$/);
+  assert.ok(!fs.existsSync(MAINT()), 'the exit trap still removes the guard mark (b0 is read before the trap swap)');
+  assert.equal(reboots(), 0);
+});
+
+test('W149: an enabled VM with a pending mark: install fails, no reboot, still enabled; a dry run says it would fail', () => {
+  installed();
+  enable();
+  w(MARK(), `${bootNow()}\n`);
+  fs.rmSync(f('log'));
+  const FAILS = "claude-vm is enabled but holds a reboot-pending mark that no install or verify leaves on an enabled VM: run sudo claude-vm verify until it prints 'session units stopped and disabled' (it stops the sessions), then this install again";
+  const d = install(['--dry-run']);
+  assert.equal(d.code, 0, d.out);
+  assert.ok(d.out.split('\n').includes(`would fail: ${FAILS}`), d.out);
+  assert.doesNotMatch(d.out, /would reboot/);
+  assert.deepEqual(changes(), []);
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), `claude-vm-install: FAIL: ${FAILS}`);
+  assert.equal(reboots(), 0);
+  assert.ok(!fs.existsSync(MAINT()));
+  assert.ok(fs.existsSync(r(`${ST}/claude-vm-enabled`)));
+  assert.ok(fs.existsSync(MARK()));
+  // a changed guest setup removes the enabled mark first (fix 1b item 11), so it reboots
+  bumpConf(3);
+  fs.rmSync(f('log'));
+  const e = install(['--dry-run']);
+  assert.equal(e.code, 0, e.out);
+  assert.match(e.out, /^would reboot claude-vm under the guard's maintenance mark/m);
+  assert.doesNotMatch(e.out, /would fail/);
+  const b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(reboots(), 1);
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-enabled`)));
+});
+
+test('W149: --dry-run prints the reboot or the stale mark removal and changes nothing', () => {
+  installed();
+  w(MARK(), `${bootNow()}\n`);
+  fs.rmSync(f('log'));
+  const s0 = snap();
+  const d = install(['--dry-run']);
+  assert.equal(d.code, 0, d.out);
+  assert.match(d.out, /^would reboot claude-vm under the guard's maintenance mark to load its audit rules: it holds a reboot-pending mark /m);
+  assert.ok(!log().some((l) => /systemctl reboot|rm -f \/var\/lib\/claude-vm\/reboot-pending/.test(l)), log().join('\n'));
+  assert.deepEqual(changes(), []);
+  assert.deepEqual(snap(), s0);
+  assert.ok(fs.existsSync(MARK()));
+  w(MARK(), '11111111-2222-4333-8444-555555555555\n');
+  const e = install(['--dry-run']);
+  assert.equal(e.code, 0, e.out);
+  assert.match(e.out, /^would remove claude-vm's stale reboot-pending mark \/var\/lib\/claude-vm\/reboot-pending /m);
+  assert.doesNotMatch(e.out, /would reboot/);
+  assert.ok(!log().some((l) => /systemctl reboot|rm -f \/var\/lib\/claude-vm\/reboot-pending/.test(l)), log().join('\n'));
+  assert.deepEqual(snap(), s0);
+  assert.ok(fs.existsSync(MARK()));
+  // triage 1 item 3: the mark unreadable now: the dry run says so and prints the rest of its plan
+  w(f('mark-rc'), '1');
+  fs.rmSync(f('log'));
+  const g = install(['--dry-run']);
+  assert.equal(g.code, 0, g.out);
+  assert.match(g.out, /^would read claude-vm's reboot-pending mark \/var\/lib\/claude-vm\/reboot-pending \(unreadable now\)$/m);
+  assert.doesNotMatch(g.out, /FAIL/);
+  assert.deepEqual(changes(), []);
+  assert.deepEqual(snap(), s0);
+});
+
+test('W149: the kill window: an install killed as its reboot goes out; the next one, the stamp current, reboots', () => {
+  installed();
+  bumpConf(3);
+  for (const k of ['gs-locked', 'gs-mark', 'stop-at-reboot']) w(f(k));
+  const a = install();
+  assert.ok(a.code === null || a.code === 143, `${a.code}: ${a.out}`); // TERM (timeout passes the signal on)
+  assert.doesNotMatch(a.out, /FAIL|rebooted/);
+  assert.deepEqual(fs.readdirSync(T).filter((n) => /^tmp\./.test(n)), [], 'the exit trap ran (its work folder gone)');
+  assert.ok(fs.existsSync(MARK()), 'the mark kept');
+  assert.ok(fs.existsSync(MAINT()), 'the guard mark kept (it expires)');
+  for (const k of ['gs-locked', 'gs-mark', 'stop-at-reboot']) fs.rmSync(f(k));
+  fs.rmSync(f('log'));
+  const b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.ok(!guestRan(), 'the stamp is current');
+  assert.equal(reboots(), 1);
+  assert.match(b.out, REBOOTED);
+  assert.ok(!fs.existsSync(MARK()));
+  assert.ok(!fs.existsSync(MAINT()));
+  fs.rmSync(f('log'));
+  assert.equal(install().code, 0);
+  assert.equal(reboots(), 0);
+});
+
+test("W149: verify's route: a changed guest setup that prints no line, with a mark of this boot, reboots once", () => {
+  installed();
+  bumpConf(3);
+  w(MARK(), `${bootNow()}\n`);
+  w(f('maint-at-reboot'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(guestRan());
+  assert.equal(reboots(), 1);
+  assert.match(read(f('maint-at-reboot')), /claude-vm-guard\.maint/);
+  assert.ok(!fs.existsSync(MARK()));
+  assert.ok(!fs.existsSync(MAINT()));
+});
+
+test('W149: an unknown mark the rm cannot remove fails the install after its reboot, naming the rm', () => {
+  installed();
+  w(MARK(), 'unknown\n');
+  w(f('rm-keep'));
+  fs.rmSync(f('log'));
+  const a = install();
+  assert.equal(a.code, 1);
+  assert.equal(reboots(), 1);
+  assert.match(a.out, /claude-vm-install: FAIL: claude-vm still holds its reboot-pending mark after the reboot: in the VM run sudo rm -f \/var\/lib\/claude-vm\/reboot-pending\n$/);
+  assert.ok(!fs.existsSync(MAINT()));
 });
 
 test('a failed guest setup stops install and keeps the old stamp, so the next install runs it again; a stopped VM is refused', () => {
@@ -2681,8 +2948,11 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
   fresh();
   verifyReady();
   fs.writeFileSync(f('active'), read(f('active')).split('\n').filter((l) => l !== 'claude-vm-guard.service').join('\n'));
+  enable();
   a = cli(['verify'], root);
   assert.match(a.out, /the guard is not running \(systemctl status claude-vm-guard\): nothing verified/);
+  // W149 round 2: the units were not touched, so the enabled mark stays (the install keeps refusing a reboot)
+  assert.ok(fs.existsSync(r(`${ST}/claude-vm-enabled`)));
   assert.ok(!log().some((l) => /^ssh /.test(l)));
 });
 

@@ -773,7 +773,7 @@ case "$cmd" in
     # disabled again. Only a full pass writes the stamp (claude-vm enable needs it, within the hour).
     args $# 0 0
     [ "$me" = root ] || fail "run with sudo: verify reloads the host wall and keeps a root stamp"
-    rm -f "$PASS" "$VMENABLED"
+    rm -f "$PASS"
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running (sudo virsh start $VM_NAME)"
     wall_args
@@ -789,6 +789,9 @@ case "$cmd" in
     GPID=$!
     vm "$(uoff $ALLUNITS)" || fail "cannot stop the session units in the VM: nothing verified"
     echo "verify: session units stopped and disabled (staged until claude-vm enable)"
+    # W149: enabled until the units are off, so a verify that stops before here leaves the install's
+    # enabled-with-a-mark refusal standing instead of a reboot with the session units enabled
+    rm -f "$VMENABLED"
     fp="$(vmprint)" || fail "cannot read the VM's setup stamp and settings (a verify FAIL removes the stamp: run sudo claude-vm-install)"
     WALL="$SRC/claude-vm-wall.sh"
     nonce="$(head -c 32 /dev/urandom | sha256sum | cut -c1-32)"

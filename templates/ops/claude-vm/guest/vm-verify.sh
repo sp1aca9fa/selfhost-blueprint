@@ -468,6 +468,36 @@ sf="${sf# }" sf="${sf%;}"
 if [ -z "$sf" ]; then check "no snapd or fwupd" 0
 elif [ -n "$newvm" ]; then check "no snapd or fwupd" 1 "$sf"
 else fail_install "no snapd or fwupd" "$sf"; fi
+# W149 (spec criterion 3): the G52 watches loaded. A pending reboot-pending mark (guest-common.sh) fails. Else
+# every (path, key) pair of the installed rules' -w lines must be in `auditctl -l`, read as audit_guarded reads it.
+# auditctl prints each watch as `-w <path> -p <perms> -k <key>` (audit-userspace auditctl-listing.c), its fields
+# in the kernel's order: tokens are taken by name, one pair per -k, paths verbatim; -a lines never count (an
+# `-a ... dir=` rule is narrower than the watch). A missing pair sets the mark, so the install it names reboots.
+AW="G52 audit watches loaded" AR="$R/etc/audit/rules.d/99-claude-guard.rules"
+pairs() { awk '$1 == "-w" { n = 0; for (i = 3; i < NF; i++) if ($i == "-k") { print $2 "\t" $(i + 1); n++ } if (!n) print $2 "\t" }' "$@"; }
+if reboot_pending; then
+  fail_install "$AW" "a reboot is pending (${RBMARK#"$R"}): audit rules changed while the loaded ones were locked; the install reboots the VM under the guard's mark"
+elif ! aw="$(pairs "$AR" 2>/dev/null | sort -u)" || [ -z "$aw" ]; then
+  fail_install "$AW" "${AR#"$R"} is unreadable or has no -w line (the guest setup puts it)"
+else
+  lrc=0
+  al="$(auditctl -l 2>/dev/null)" || { lrc=$?; al="$(auditctl -l 2>&1)" || true; }
+  if [ "$al" = "No rules" ]; then miss="$aw" # none loaded, whatever the exit code
+  elif [ "$lrc" != 0 ] || [ -z "$al" ]; then miss=-
+  else miss="$(grep -vxF -f <(pairs <<<"$al") <<<"$aw")"; fi
+  if [ "$miss" = - ]; then
+    l1="$(head -1 <<<"$al" | tr -c '\40-\176\n' '?')"
+    check "$AW" 1 "auditctl -l gave no listing (exit $lrc: ${l1:-no output}): journalctl -u auditd in the VM"
+  elif [ -z "$miss" ]; then check "$AW" 0
+  else
+    mr=0; mark_reboot || mr=1
+    fail_install "$AW" "$(grep -c . <<<"$miss") watches not loaded: the install reboots the VM to load them"
+    while IFS=$'\t' read -r p k; do detail "not loaded: -w $p -k $k"; done <<<"$miss"
+    # W149 triage 1 item 4: a watch the boot's load never takes fails here after every reboot
+    detail "if this repeats after the install's reboot, the rules do not load at boot: journalctl -b -u auditd -u audit-rules in the VM"
+    [ "$mr" = 0 ] || detail "the mark ${RBMARK#"$R"} could not be written: the install will not reboot"
+  fi
+fi
 if [ "$MODE" = login ]; then
   if [ -s "$H/.claude/.credentials.json" ]; then check "signed in" 0; else check "signed in" 1 "no sign-in file: run claude-vm signin"; fi
 else

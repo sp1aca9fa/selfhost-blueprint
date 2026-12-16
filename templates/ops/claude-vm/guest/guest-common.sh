@@ -598,6 +598,26 @@ write_settings() {
 # none is there yet, at the owner's install or setup-repos (the first pin: origin/main then). Each kind on its
 # own: a rules failure never touches the base copy (F-8). ~/.claude's three links point at the current copies.
 BASE_REPO=selfhost-blueprint RULES_REPO=selfhost-blueprint-private VMSTATE="$R/var/lib/claude-vm"
+# W149 (spec criteria 1-3): the reboot-pending mark. Audit rules changed while the loaded ones are locked load
+# only at a boot; until then this file names the boot it was written in (the kernel's boot_id, or `unknown`).
+# Stale (the rules loaded since): its first line a boot_id, the boot_id now readable, and the two differ. Any
+# other mark that exists is pending (unknown stays unknown: never read as loaded). install.sh reboots the VM
+# under the guard's mark while it is pending, and verify fails. No unit or pid 1 writes it (not a G52 path).
+RBMARK="$VMSTATE/reboot-pending"
+UUIDRE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+boot_now() { local b; b="$(head -c 100 "$R/proc/sys/kernel/random/boot_id" 2>/dev/null | head -1)" && [[ "$b" =~ $UUIDRE ]] && echo "$b"; }
+mark_reboot() {
+  local b
+  b="$(boot_now)" || b=unknown
+  install -d -m 755 "$VMSTATE" && printf '%s\n' "$b" >"$RBMARK.new" && chmod 644 "$RBMARK.new" && mv -f "$RBMARK.new" "$RBMARK"
+}
+reboot_pending() {
+  local m n
+  [ -e "$RBMARK" ] || [ -L "$RBMARK" ] || return 1
+  m="$(head -c 100 "$RBMARK" 2>/dev/null | head -1)" || return 0
+  [[ "$m" =~ $UUIDRE ]] && n="$(boot_now)" && [ "$m" != "$n" ] && return 1
+  return 0
+}
 LINKS=("agents /opt/claude-vm/base/current/claude/agents" "commands /opt/claude-vm/base/current/claude/commands"
   "CLAUDE.md /opt/claude-vm/rules/current/claude-global/global-rules.md")
 # base_git <kind>: KG, the git folder of that kind's repo (repos.conf; a submodule's under its parent's

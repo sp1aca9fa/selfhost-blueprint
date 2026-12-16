@@ -267,7 +267,10 @@ than Claude Code read the sign-in, read another program's memory, changed the wa
 the guard or Claude Code, or cut the guard's stream; thresholds in claude-vm.md section 6) stops the VM
 within seconds and sends the alert "Claude VM stopped: <why> ... Do now: claude.ai, Settings, sign out
 of all devices" to the phone (through healthchecks.io, `GUARD_HC_URL`). Weaker signs alert at most once
-a day per kind. The VM does not start while the guard is down or a trip stands.
+a day per kind. The VM does not start while the guard is down or a trip stands. An install that
+changes the audit rules reboots the VM under the guard's mark to load them, at every install until the
+VM's reboot-pending mark is gone (on an enabled VM the install fails instead and names
+`sudo claude-vm verify`); verify fails while it stands.
 
 **Verify and enable.** `sudo claude-vm verify` (about 20 minutes; the phone's sessions are off
 meanwhile) attacks or drills the walls, planted settings and plugins, `box-push`, the sync, a reboot

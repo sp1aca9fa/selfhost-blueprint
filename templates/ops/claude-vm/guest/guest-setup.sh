@@ -369,8 +369,6 @@ if [ "$(cat "$R/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null)" != 3 ] || [ "$(
   sysctl -q -p "$R/etc/sysctl.d/60-claude-guard.conf" || fail "could not set the values of /etc/sysctl.d/60-claude-guard.conf"
 fi
 c0="$CHANGED"; CHANGED=0
-put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
-put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
 # auditd's own keys (G52 fix 2 item 3b; auditd-claude-guard.conf: q_depth, its queue for the stream's socket).
 # auditd.conf has no drop-in folder: each key line there replaces the first line of that key in it (a later
 # line of the same key is dropped, as it would win) or is added at its end; every other line stays as it was.
@@ -388,6 +386,17 @@ awk 'function key(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]=].*/, "", s)
   { print }
   END { for (i = 1; i <= n; i++) if (!(o[i] in d)) print k[o[i]] }' "$GLIB/auditd-claude-guard.conf" "$f" >"$t" ||
   { rm -f "$t"; fail "cannot put $GLIB/auditd-claude-guard.conf's keys in $f"; }
+# W149 (spec criterion 1): a change to any of the three, with the loaded rules locked or the lock unreadable (fail
+# closed: anything but exactly `enabled 0` or `1`), leaves the reboot-pending mark of this boot before the first
+# write, so an install stopped anywhere from here to its reboot still reboots the VM at its next run.
+if ! cmp -s "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" || ! cmp -s "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" ||
+  ! cmp -s "$t" "$f"; then
+  lk="$(auditctl -s 2>/dev/null)" || lk=""
+  grep -qx 'enabled [01]' <<<"$lk" || mark_reboot ||
+    { rm -f "$t"; fail "cannot write ${RBMARK#"$R"} (the install would not reboot for the new audit rules)"; }
+fi
+put "$GLIB/claude-guard.rules" "$R/etc/audit/rules.d/99-claude-guard.rules" 640
+put "$GLIB/audit-af_unix.conf" "$R/etc/audit/plugins.d/af_unix.conf" 640
 put "$t" "$f" 640
 rm -f "$t"
 if [ "$CHANGED" = 1 ]; then

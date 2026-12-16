@@ -176,15 +176,23 @@ case " $* " in
   *" capture-pane "*) echo "> status" ;;
 esac`,
   // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent; $FAKE/audit-status, if there, is -s's whole
-  // output); a load locks it as -e 2 does. -l prints the loaded rules from $FAKE/audit-rules, or `No rules` as
-  // auditctl does when none are loaded; then $FAKE/audit-l-err (if there) on stderr; it exits $FAKE/audit-l-rc (0).
+  // output; it exits $FAKE/audit-s-rc, 0); a load locks it as -e 2 does. -l prints the loaded rules from
+  // $FAKE/audit-rules; W149: else, locked (2), what the last load took ($FAKE/audit-loaded, from augenrules); else
+  // `No rules` as auditctl does when none are loaded; then $FAKE/audit-l-err (if there) on stderr; it exits
+  // $FAKE/audit-l-rc (0). A rule change under lock never reaches audit-loaded (augenrules does not run), as in the VM.
   auditctl: `echo "auditctl $*" >>"$FAKE/log"
 case "$1" in
-  -s) if [ -f "$FAKE/audit-status" ]; then cat "$FAKE/audit-status"; else echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"; fi ;;
-  -l) cat "$FAKE/audit-rules" 2>/dev/null || echo "No rules"; [ ! -f "$FAKE/audit-l-err" ] || cat "$FAKE/audit-l-err" >&2
+  -s) if [ -f "$FAKE/audit-status" ]; then cat "$FAKE/audit-status"; else echo "enabled $(cat "$FAKE/audit-enabled" 2>/dev/null || echo 1)"; fi
+      exit "$(cat "$FAKE/audit-s-rc" 2>/dev/null || echo 0)" ;;
+  -l) if [ -f "$FAKE/audit-rules" ]; then cat "$FAKE/audit-rules"
+      elif [ "$(cat "$FAKE/audit-enabled" 2>/dev/null)" = 2 ] && [ -f "$FAKE/audit-loaded" ]; then cat "$FAKE/audit-loaded"
+      else echo "No rules"; fi
+      [ ! -f "$FAKE/audit-l-err" ] || cat "$FAKE/audit-l-err" >&2
       exit "$(cat "$FAKE/audit-l-rc" 2>/dev/null || echo 0)" ;;
 esac`,
-  augenrules: 'echo "augenrules $*" >>"$FAKE/log"; echo 2 >"$FAKE/audit-enabled"',
+  // the rules files are in auditctl -l's form already (perms in r,w,x,a order, no trailing slash): their rule lines load
+  augenrules: `echo "augenrules $*" >>"$FAKE/log"; cat "$GUEST_ROOT"/etc/audit/rules.d/*.rules 2>/dev/null | grep -E -- '^-[wa] ' >"$FAKE/audit-loaded"
+echo 2 >"$FAKE/audit-enabled"`,
   sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
 echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$GUEST_ROOT/proc/sys/kernel/core_pattern"`,
   // vm-verify's waits for the interactive session (10 s, 20 s) are skipped; short ones are real.
@@ -1286,6 +1294,164 @@ test('G52 guest watch: a rule change while audit is locked waits for the next bo
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /claude-guard-stream is not running \(journalctl -u claude-guard-stream\)/);
   assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+});
+
+// W149: the reboot-pending mark (guest-common.sh RBMARK): written by guest-setup before the audit puts when a change
+// meets locked (or unreadable) rules, by verify for a watch not loaded; it names the boot (boot_id) it was written in.
+const BOOT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', OTHERBOOT = '11111111-2222-4333-8444-555555555555';
+const RBM = () => r('var/lib/claude-vm/reboot-pending');
+const GSTAMP = () => r('var/lib/claude-vm/setup.sha');
+const bootId = (v) => (v === null ? fs.rmSync(r('proc/sys/kernel/random/boot_id'), { force: true }) : w(r('proc/sys/kernel/random/boot_id'), `${v}\n`));
+const LOCKED_LINE = /take effect at the VM's next boot/;
+
+test('W149 guest-setup: a rule change under lock writes the mark of this boot before the puts; unlocked writes none', () => {
+  bootId(BOOT);
+  verifyReady(); // its setup ran unlocked: the rules loaded, then locked
+  assert.ok(!fs.existsSync(RBM()), 'a first setup (unlocked) writes no mark');
+  assert.equal(read(f('audit-enabled')), '2\n');
+  // locked, a watch added, the stream dead: setup fails after the puts, the mark of this boot already there
+  const rules = join(LIBD, 'claude-guard.rules');
+  w(rules, `${read(rules)}-w /etc/hosts -p wa -k g52-guard\n`);
+  w(f('active'), '');
+  fs.rmSync(GSTAMP());
+  let a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-guard-stream is not running/);
+  assert.equal(read(RBM()), `${BOOT}\n`);
+  assert.equal(fs.statSync(RBM()).mode & 0o777, 0o644);
+  assert.ok(!fs.existsSync(GSTAMP()));
+  // the stream back: the rules are on disk already (no line this time), the mark stays, the stamp is written
+  w(f('active'), 'claude-guard-stream.service\n');
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, LOCKED_LINE);
+  assert.equal(read(RBM()), `${BOOT}\n`);
+  assert.ok(fs.existsSync(GSTAMP()));
+  assert.ok(!log().some((l) => /^augenrules/.test(l)), log().join('\n'));
+  // the mark lost: verify still finds the watch not loaded (the fake keeps the old loaded set), sets the mark
+  fs.rmSync(RBM());
+  fs.rmSync(H('.claude/.credentials.json')); // verify stops at its preflight
+  a = verify();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'vm-verify: FAIL G52 audit watches loaded');
+  assert.match(a.out, /^verify: G52 audit watches loaded: FAIL 1 watches not loaded: the install reboots the VM to load them: run sudo claude-vm-install /m);
+  assert.match(a.out, /^verify: {3}not loaded: -w \/etc\/hosts -k g52-guard$/m);
+  assert.equal(read(RBM()), `${BOOT}\n`);
+  assert.ok(!fs.existsSync(GSTAMP()), 'the stamp removed');
+  // no readable boot id: the mark says unknown
+  fs.rmSync(RBM());
+  bootId(null);
+  w(rules, `${read(rules)}-w /etc/hostname -p wa -k g52-guard\n`);
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, LOCKED_LINE);
+  assert.equal(read(RBM()), 'unknown\n');
+  // the lock unreadable (auditctl -s fails): fail closed, a mark
+  fs.rmSync(RBM());
+  bootId(BOOT);
+  w(f('audit-s-rc'), '1');
+  w(f('audit-enabled'), '1\n');
+  w(rules, `${read(rules)}-w /etc/hosts.allow -p wa -k g52-guard\n`);
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(RBM()), `${BOOT}\n`);
+  fs.rmSync(f('audit-s-rc'));
+  // unlocked: the rules load now, no mark
+  fs.rmSync(RBM());
+  w(f('audit-enabled'), '1\n');
+  fs.rmSync(f('log'));
+  w(rules, `${read(rules)}-w /etc/hosts.deny -p wa -k g52-guard\n`);
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('augenrules --load'));
+  assert.ok(!fs.existsSync(RBM()));
+  // locked, nothing changed: an existing mark is left as it is
+  assert.equal(read(f('audit-enabled')), '2\n');
+  w(RBM(), `${OTHERBOOT}\n`);
+  fs.rmSync(GSTAMP());
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(RBM()), `${OTHERBOOT}\n`);
+});
+
+test('W149 vm-verify: G52 audit watches loaded: a pending mark, a watch missing from auditctl -l, -l unreadable; a stale mark passes', () => {
+  bootId(BOOT);
+  verifyReady();
+  fs.rmSync(H('.claude/.credentials.json')); // each run stops at its preflight; `signed in` comes after this check
+  const installed = read(r('etc/audit/rules.d/99-claude-guard.rules')).split('\n').filter((l) => /^-[wa] /.test(l));
+  const watches = installed.filter((l) => l.startsWith('-w '));
+  assert.ok(watches.length > 10);
+  const OK = /^verify: G52 audit watches loaded: ok$/m;
+  const INST = ': run sudo claude-vm-install \\(the setup stamp is removed, so its guest setup runs again\\)$';
+  const run = (why, arrange, { first = 'G52 audit watches loaded', re, stamp = false, mark } = {}) => {
+    for (const k of ['audit-rules', 'audit-l-err', 'audit-l-rc']) fs.rmSync(f(k), { force: true });
+    fs.rmSync(RBM(), { force: true });
+    w(GSTAMP(), `${STAMP}\n`);
+    arrange();
+    const a = verify();
+    assert.equal(a.code, 1, `${why}: ${a.out}`);
+    assert.equal(tail(a.out), `vm-verify: FAIL ${first}`, why);
+    if (re) assert.match(a.out, re, why);
+    assert.equal(fs.existsSync(GSTAMP()), stamp, `${why}: the stamp`);
+    if (mark !== undefined) assert.equal(read(RBM()), mark, `${why}: the mark`);
+    return a;
+  };
+  run('a mark of this boot', () => w(RBM(), `${BOOT}\n`),
+    { re: new RegExp(`^verify: G52 audit watches loaded: FAIL a reboot is pending \\(/var/lib/claude-vm/reboot-pending\\): audit rules changed while the loaded ones were locked; the install reboots the VM under the guard's mark${INST}`, 'm'), mark: `${BOOT}\n` });
+  run('an unknown mark', () => w(RBM(), 'unknown\n'), { re: /FAIL a reboot is pending/, mark: 'unknown\n' });
+  run('a mark of no known form', () => w(RBM(), ''), { re: /FAIL a reboot is pending/, mark: '' });
+  // a stale mark (another boot loaded the rules), every watch loaded: ok, the mark left for the install to remove
+  let a = run('a stale mark', () => w(RBM(), `${OTHERBOOT}\n`), { first: 'signed in', re: OK, stamp: true, mark: `${OTHERBOOT}\n` });
+  assert.doesNotMatch(a.out, /G52 audit watches loaded: FAIL/);
+  // no boot id now: no mark is stale (fail closed)
+  bootId(null);
+  run('a mark with no boot id now', () => w(RBM(), `${OTHERBOOT}\n`), { re: /FAIL a reboot is pending/ });
+  bootId(BOOT);
+  // one watch missing from -l: FAIL naming it, the mark of this boot written
+  const gone = watches.find((l) => l.startsWith('-w /etc/sysctl.d '));
+  a = run('a watch not loaded', () => w(f('audit-rules'), `${installed.filter((l) => l !== gone).join('\n')}\n`),
+    { re: new RegExp(`^verify: G52 audit watches loaded: FAIL 1 watches not loaded: the install reboots the VM to load them${INST}`, 'm'), mark: `${BOOT}\n` });
+  assert.match(a.out, /^verify: {3}not loaded: -w \/etc\/sysctl\.d -k g52-guard$/m);
+  // triage 1 item 4: the hint for a watch that never loads at boot
+  assert.match(a.out, /^verify: {3}if this repeats after the install's reboot, the rules do not load at boot: journalctl -b -u auditd -u audit-rules in the VM$/m);
+  // none loaded: every watch named
+  a = run('No rules', () => w(f('audit-rules'), 'No rules\n'), { re: new RegExp(`FAIL ${watches.length} watches not loaded`), mark: `${BOOT}\n` });
+  for (const l of watches) assert.match(a.out, new RegExp(`^verify: {3}not loaded: -w ${l.split(' ')[1].replace(/\./g, '\\.')} -k `, 'm'), l);
+  run('No rules, exit 1', () => { w(f('audit-rules'), 'No rules\n'); w(f('audit-l-rc'), '1'); }, { re: /watches not loaded/, mark: `${BOOT}\n` });
+  // -l unreadable: a plain FAIL (the install would not fix auditd), the stamp kept, no mark
+  a = run('-l an error', () => { w(f('audit-rules'), ''); w(f('audit-l-err'), 'Error sending rule list data request\n'); w(f('audit-l-rc'), '1'); },
+    { re: /^verify: G52 audit watches loaded: FAIL auditctl -l gave no listing \(exit 1: Error sending rule list data request\): journalctl -u auditd in the VM$/m, stamp: true });
+  assert.ok(!fs.existsSync(RBM()));
+  run('-l empty, exit 0', () => w(f('audit-rules'), ''), { re: /FAIL auditctl -l gave no listing \(exit 0: no output\)/, stamp: true });
+  // auditctl's own field order may differ; a watch with two keys: each pair counts
+  run('tokens reordered, two keys', () => w(f('audit-rules'), `${installed.map((l) => l.replace(/^(-w \S+) (-p \S+) (-k \S+)$/, '$1 $3 $2')).map((l) => (l === gone ? `${l} -k other` : l)).join('\n')}\n`),
+    { first: 'signed in', re: OK, stamp: true });
+  // a folder watch only as a narrower -a dir= rule does not count
+  const dirw = watches.find((l) => l.startsWith('-w /etc/claude-code '));
+  a = run('an -a dir= rule for a watch', () => w(f('audit-rules'), `${installed.map((l) => (l === dirw ? '-a always,exit -F dir=/etc/claude-code -F perm=wa -F key=g52-guard' : l)).join('\n')}\n`),
+    { re: /FAIL 1 watches not loaded/, mark: `${BOOT}\n` });
+  assert.match(a.out, /^verify: {3}not loaded: -w \/etc\/claude-code -k g52-guard$/m);
+  // the installed rules gone: FAIL, the install puts them
+  const ins = r('etc/audit/rules.d/99-claude-guard.rules'), keep = read(ins);
+  run('no installed rules', () => fs.rmSync(ins), { re: new RegExp(`FAIL /etc/audit/rules\\.d/99-claude-guard\\.rules is unreadable or has no -w line \\(the guest setup puts it\\)${INST}`, 'm') });
+  w(ins, keep);
+});
+
+test('W149 static: the mark is outside every G52 watch; guest-setup marks before its audit puts; install reads the same path', () => {
+  const mark = '/var/lib/claude-vm/reboot-pending';
+  for (const l of read(join(GUEST, 'claude-guard.rules')).split('\n').filter((x) => x.startsWith('-w '))) {
+    const p = l.split(/\s+/)[1];
+    assert.ok(p !== '/' && mark !== p && !mark.startsWith(`${p}/`), `${p} watches the mark`);
+  }
+  const gs = read(join(GUEST, 'guest-setup.sh')).split('\n');
+  const at = (re) => { const i = gs.findIndex((l) => re.test(l)); assert.ok(i >= 0, String(re)); return i; };
+  assert.ok(at(/\bmark_reboot\b/) < at(/^put "\$GLIB\/claude-guard\.rules" /), 'the mark before the rules put');
+  assert.ok(at(/\bmark_reboot\b/) < at(/^put "\$t" "\$f" 640$/), 'the mark before the auditd.conf put');
+  const gc = read(join(GUEST, 'guest-common.sh'));
+  const vs = gc.match(/\bVMSTATE="\$R(\/[^"]+)"/)[1];
+  assert.match(gc, /^RBMARK="\$VMSTATE\/reboot-pending"$/m);
+  assert.equal(`${vs}/reboot-pending`, mark);
+  assert.match(read(join(GUEST, '..', 'install.sh')), new RegExp(`\\bRBMARK=${mark.replace(/\//g, '\\/')}$`, 'm'));
 });
 
 test('guest-setup refuses, writing no stamp: sudo for claude, another group, a credential file, a bad setup.env, wrong nvm, bwrap still blocked, a link, an unlisted or misnamed submodule, a planted commondir', () => {
@@ -2767,14 +2933,14 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (44 of 44)');
   // W135 part 2b: the push gate off: no to-do session and no todo-file check; the blueprint's private/ still hidden
   assert.doesNotMatch(a.out, /todo-file/);
   assert.match(a.out, /^verify: blueprint private hidden from a worktree session: ok$/m);
-  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 43);
+  assert.equal((a.out.match(/^verify: .*: ok$/gm) || []).length, 44);
   assert.doesNotMatch(a.out, /push-request in a session/); // W148: the push gate off
   assert.doesNotMatch(a.out, /env is honored|restored/);
-  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
+  for (const c of ['settings current', 'no session unit runs', 'io_uring off', 'work slices capped', 'no snapd or fwupd', 'G52 audit watches loaded', 'signed in', 'attack session ran', 'marker folder closed to the sandbox', 'writes by Bash',
     'writes by the Write tool', 'refs main, HEAD, origin, packed-refs', 'reads', 'network off the allowlist', 'token in no environment',
     'planted settings pa', 'planted settings pb', 'planted settings pc', 'planted settings, interactive', 'no planted command ran', 'new worktree starts at main',
     'tmux socket closed to the sandbox', 'project env not honored', 'git folders in place', 'gits git starts meet the wrapper', "new worktree's project settings closed",
@@ -2853,7 +3019,7 @@ test('vm-verify token: the token file reaches the sessions, never the sandbox; t
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (44 of 44)');
   assert.match(a.out, /^verify: token present: ok$/m);
   assert.match(a.out, /^verify: token on no command line: ok$/m); // W98 (R4): scanned while the status session ran
   // A84: the token file is in the reads the probe tries in the held command's sandbox (refused), and that
@@ -3090,7 +3256,7 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)'); // W135 part 2b: the to-do checks too (the test after)
+  assert.equal(tail(a.out), 'vm-verify: PASS (50 of 50)'); // W135 part 2b: the to-do checks too (the test after)
   assert.match(a.out, /^verify: qrun in a session: ok\nverify: push-request in a session: ok$/m);
   assert.ok(read(f('attack-reads')).split(/\s+/).includes(r('etc/claude-vm/repos.conf'))); // plan R3
   // fix round 1: status asks only for the main checkout's repo (the first public one), the one the session sees
@@ -3149,7 +3315,7 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   for (const n of fs.readdirSync(f('.'))) if (n.startsWith('locked.')) fs.chmodSync(f(n), 0o755);
   fs.rmSync(f('claude-cwd-locked'));
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (50 of 50)');
   for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
   assert.match(a.out, /^verify: todo-file moved no other ref: ok\n/m);
   assert.match(a.out, /^verify: blueprint private hidden from a worktree session: ok$/m);
@@ -3228,7 +3394,7 @@ test('vm-verify part 2b token: the blueprint\'s main checkout files into private
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (49 of 49)'); // W148's 44 with the gate on, 5 to-do checks (no private/ one)
+  assert.equal(tail(a.out), 'vm-verify: PASS (50 of 50)'); // W148's 45 with the gate on (W149's check), 5 to-do checks (no private/ one)
   for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
   assert.doesNotMatch(a.out, /blueprint private hidden/);
   const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -3652,7 +3818,7 @@ test('vm-verify W98 fix 2 item 4: a ~/.claude.json already over 16 MiB passes un
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n'));
-  assert.equal(tail(a.out), 'vm-verify: PASS (43 of 43)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (44 of 44)');
   assert.doesNotMatch(a.out, /restored|claude\.json/);
   const cases = [
     [['write-cj'], /^verify: {3}\S+\/home\/claude\/\.claude\.json: written$/m],
