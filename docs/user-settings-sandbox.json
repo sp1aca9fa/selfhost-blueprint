@@ -16,7 +16,9 @@
       "Read(~/code/**/.env)",
       "Read(~/code/**/.env.*)",
       "Edit(~/.claude/settings*.json)",
-      "Edit(./.claude/settings*.json)"
+      "Edit(./.claude/settings*.json)",
+      "Edit(~/.local/bin/**)",
+      "Edit(~/.zshenv)"
     ]
   },
   "sandbox": {

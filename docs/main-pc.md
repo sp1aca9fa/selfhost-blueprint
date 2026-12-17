@@ -86,3 +86,5 @@ For an owner step with long or failing output, the step starts the line with `ru
 `<blueprint>/run-logs/<name>-<YYYY-MM-DD-HHMMSS>.log` (git-ignored), colour codes removed. The owner then says
 "check the logs" and a blueprint session reads the newest log of that name. Typed input the terminal does not
 echo never reaches the log.
+Sessions cannot change run-log.sh (W158: denied in the user settings; changes come as patches the owner
+applies), and it refuses a `run-logs/` that is missing or a link, or a log name that already exists.

@@ -42,6 +42,13 @@ and an `Edit` deny, same path rule): the owner runs scripts there outside the sa
 (`tools/land-all.sh`, the status line), so a session that could rewrite one would run its code
 with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails.
 
+So are `templates/ops/run-log.sh` (each owner step runs through it) and `templates/ops/claude-vm/pc/` (its
+installer runs in place with sudo), and the Edit tool is denied `~/.local/bin/**` and `~/.zshenv` (W158; a machine
+merged before it adds them with W158's paste). Changes to them go as patches the owner applies, as for `tools/`;
+the land queue and a patch rewritten after review still reach them unreviewed (an apply step prints `git apply
+--stat` first; follow-up F7). Moving one: the owner's W158 undo, the move (a deny makes each folder above it a mount
+point, so `git mv` fails part way), then a paste for the new path.
+
 Wire it (the owner; Claude never edits `~/.claude`). Run from the blueprint folder; `merge` keeps a
 copy at `~/.claude/settings.json.before-sandbox`, a second `merge` writes nothing, `undo` restores
 that copy byte for byte, or removes only the block's entries if the file changed since. `merge` fills
@@ -77,6 +84,11 @@ const dirsOk = () => { for (const d of block.sandbox.filesystem.allowWrite.filte
 if (fs.existsSync('private')) block.sandbox.filesystem.allowWrite.push(path.resolve('private'));
 // Its tools/ holds scripts the owner runs outside the sandbox: no session may rewrite them.
 if (fs.existsSync('tools')) { const t = path.resolve('tools'), fsb = block.sandbox.filesystem;
+  fsb.denyWrite = [...(fsb.denyWrite || []), t]; block.permissions.deny.push('Edit(/' + t + '/**)'); }
+// So do run-log (a file: no /**), which every owner step runs, and claude-vm/pc, whose installer runs with sudo (W158).
+if (fs.existsSync('templates/ops/run-log.sh')) { const t = path.resolve('templates/ops/run-log.sh'), fsb = block.sandbox.filesystem;
+  fsb.denyWrite = [...(fsb.denyWrite || []), t]; block.permissions.deny.push('Edit(/' + t + ')'); }
+if (fs.existsSync('templates/ops/claude-vm/pc')) { const t = path.resolve('templates/ops/claude-vm/pc'), fsb = block.sandbox.filesystem;
   fsb.denyWrite = [...(fsb.denyWrite || []), t]; block.permissions.deny.push('Edit(/' + t + '/**)'); }
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const canon = (v) => JSON.stringify(v, (k, x) => isObj(x) ? Object.fromEntries(Object.entries(x).sort()) : x);

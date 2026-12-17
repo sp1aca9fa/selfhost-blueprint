@@ -153,9 +153,10 @@ seg_in() {
 }
 # Paths the owner runs outside the PC's sandbox (compare 1): a session's edit there would run with the owner's
 # rights. The test reads the blueprint's denyWrite wiring (docs/sandbox.md) and fails on one missing here.
+# W158: run-log (every owner step runs through it) and claude-vm/pc (its installer runs in place with sudo).
 outside_run() {
   case "$1" in
-    selfhost-blueprint) echo "tools claude ops/copy-backups.sh" ;;
+    selfhost-blueprint) echo "tools claude ops/copy-backups.sh templates/ops/run-log.sh templates/ops/claude-vm/pc" ;;
     tora-v2) echo "ops/copy-backups.sh ops/scrub-analysis.sql" ;;
     *) echo "ops/copy-backups.sh" ;;
   esac

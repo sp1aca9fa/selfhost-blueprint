@@ -9,20 +9,24 @@ set -u
 [ $# -ge 2 ] || { echo "usage: run-log <name> <command...>   (e.g. run-log verify ssh -t box 'sudo claude-vm verify')" >&2; exit 2; }
 name="$1"; shift
 [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$ ]] || { echo "run-log: the name '$name' may hold only letters, digits, . _ -" >&2; exit 2; }
-command -v script >/dev/null || { echo "run-log: no 'script' command (util-linux): sudo apt install bsdutils" >&2; exit 2; }
 dir="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)/run-logs"
-mkdir -p "$dir" || exit 1
+# W158: sessions can write run-logs/, and a link planted there (the folder, a log's name) would aim the owner's writes
+# elsewhere: so a real folder only, the log opened once and only new (noclobber: any existing name refused), then fd 3.
+[ -d "$dir" ] && [ ! -L "$dir" ] || { echo "run-log: $dir is missing, a link or not a folder: nothing run (make it a plain folder: mkdir $dir)" >&2; exit 2; }
+command -v script >/dev/null || { echo "run-log: no 'script' command (util-linux): sudo apt install bsdutils" >&2; exit 2; }
 f="$dir/$name-$(date +%Y-%m-%d-%H%M%S).log"
+set -C
+{ [ ! -e "$f" ] && [ ! -L "$f" ] && exec 3>"$f" && [ ! -L "$f" ]; } || { echo "run-log: $f already exists or is a link: nothing run" >&2; exit 2; }
 cmd="$(printf '%q ' "$@")"
 raw="$(mktemp)" || exit 1
 trap 'rm -f -- "$raw"' EXIT
-printf 'run-log: %s\nstarted: %s\ncommand: %s\n\n' "$name" "$(date '+%Y-%m-%d %H:%M:%S %z')" "${cmd% }" >"$f"
+printf 'run-log: %s\nstarted: %s\ncommand: %s\n\n' "$name" "$(date '+%Y-%m-%d %H:%M:%S %z')" "${cmd% }" >&3
 trap '' INT  # Ctrl-C reaches the command (script's own terminal), not this script: the log below is still written
-script -q -e -f -c "$cmd" "$raw"
+script -q -e -f -c "$cmd" "$raw" 3>&-
 s=$?
 trap - INT
 sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\x1b[()][A-Za-z0-9]//g' -e 's/\x1b[=>]//g' -e 's/\r*$//' -e 's/.*\r//' "$raw" |
-  grep -av '^Script \(started\|done\) on ' >>"$f"
-printf '\nexit: %s\nended: %s\n' "$s" "$(date '+%Y-%m-%d %H:%M:%S %z')" >>"$f"
+  grep -av '^Script \(started\|done\) on ' >&3
+printf '\nexit: %s\nended: %s\n' "$s" "$(date '+%Y-%m-%d %H:%M:%S %z')" >&3
 echo "run-log: saved ${f/#"$HOME"/\~} (exit $s)" >&2
 exit "$s"

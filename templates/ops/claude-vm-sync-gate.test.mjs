@@ -112,15 +112,23 @@ test('lists: each path on its list in any case and as p or p/, at any depth wher
 });
 
 test('outside-run holds every in-repo path the blueprint wiring write-protects for the owner\'s own runs', () => {
-  // docs/sandbox.md's wire-user-settings block adds a repo folder to denyWrite as `fs.existsSync('<x>')` ... denyWrite
+  // docs/sandbox.md's wire-user-settings block adds a repo path to denyWrite as `fs.existsSync('<x>')` ... denyWrite,
+  // its Edit deny ending in /** for a folder only (W158: on a file, /** would leave the Edit tool free)
   const md = read(join(DOCS, 'sandbox.md'));
   const at = md.indexOf('\n```js wire-user-settings\n');
   const block = md.slice(at, md.indexOf('\n```\n', at + 10));
-  const wired = [...block.matchAll(/if \(fs\.existsSync\('([^']+)'\)\) \{[^\n]*\n[^\n]*denyWrite/g)].map((m) => m[1]);
-  assert.ok(wired.includes('tools'), `the wiring block was not read: ${wired}`);
-  for (const x of wired) {
+  const wired = [...block.matchAll(/if \(fs\.existsSync\('([^']+)'\)\) \{[^\n]*\n([^\n]*denyWrite[^\n]*)/g)];
+  for (const x of ['tools', 'templates/ops/run-log.sh', 'templates/ops/claude-vm/pc']) assert.ok(wired.some((m) => m[1] === x), `${x} not wired`);
+  assert.equal(block.split('\n').filter((l) => l.includes('denyWrite')).length, wired.length, 'a denyWrite line of another shape');
+  for (const [, x, line] of wired) { // a wired path that moved fails here until its wiring moves with it
+    assert.match(line, fs.statSync(join(DOCS, '..', x)).isDirectory() ? /'Edit\(\/' \+ t \+ '\/\*\*\)'/ : /'Edit\(\/' \+ t \+ '\)'/, x);
     assert.equal(why('each', 'selfhost-blueprint', x), 'run outside the sandbox', x);
     assert.equal(why('tip', 'selfhost-blueprint', x), 'run outside the sandbox', x);
+  }
+  for (const list of ['each', 'tip']) { // held for the blueprint only, the folder's files too, near names not
+    assert.equal(why(list, 'selfhost-blueprint', 'templates/ops/claude-vm/pc/pc-box-sync.sh'), 'run outside the sandbox', list);
+    for (const [r, p] of [['saku', 'templates/ops/run-log.sh'], ...['run-log.sh.bak', 'other.sh', 'claude-vm/pcx/a'].map((x) => ['selfhost-blueprint', `templates/ops/${x}`])])
+      assert.equal(why(list, r, p), '', `${list} ${r} ${p}`);
   }
   // the installer adds no repo path to denyWrite (only its area and --env files outside the repos)
   const inst = read(join(OPS, '../../tools/run-pushed-install.sh'));
