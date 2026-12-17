@@ -662,28 +662,35 @@ private submodule, so it can copy private text into a public file. `box-push` an
 every push to a repo the box's `repos.conf` names `public` against GitHub's `main` of every private repo
 there (fetched fresh each push, only what changed since the last one; an unreadable repo, a missing main or a
 failed check stops the push, `gate-error`). Private text is each private main's files and all its commit messages.
-Words are runs of a-z and 0-9 after lowercasing; `_` and any other character split them, and each text is also
-read split at a case change inside a word (`camelCase`), so both `bAnk` and `fooBar` are found. Read as the plain
-word: fullwidth letters; characters and marks GitHub shows as nothing (zero-width, soft hyphen, variation selectors,
-combining marks, Hangul fillers); HTML entities (`t&#104;e`); a UTF-16 or UTF-32 file with a byte-order mark.
-Markup is read as text, never dropped (dropping `<...>` would also drop a passage put between a `<` and a `>`). Refused (`private-content`): a file that is a
-copy of one in a private repo's history; a file of which at least 30% of the 8-word runs (at least 10) are found
-only in private text, or with 600 such runs whatever its size; a commit with 40 such runs in its message, its
-author or any other header, or with half of its message's text. Text a public repo already holds never counts.
-Over 64 MB of new files and commits (`PUSH_TEXT_MB`), or one file or commit over 8 MB (`PUSH_FILE_MB`, so the
-check stays within its memory), the push is refused unread
-(`too-much-text`). A push to a private repo is not checked. It misses: a passage under both limits, or split over
-several files or commits each under them; reworded or translated text; words run together with no space, `_` or
-capital between them, or split by an HTML tag or comment (`th<b></b>e`); an `&` put before a word that begins
-with an HTML entity name (`&notify` is read as `¬ify`); a passage under 30% of a file once
-capitals are put inside its words (both readings count toward the file's size, so the share falls by up to half); look-alike letters from other alphabets (Cyrillic `а` for `a`) and other non-ASCII words
-(they split runs); any encoding (base64, gzip, UTF-16 without a byte-order mark); private text no longer on main
-(only exact copies of old files are found); private branches other than main; the PC's unpushed work; file
-names. A crafted push can also stop the check rather than pass it: files built to share many runs with private
-text can take the check past its memory, and 64 MB of camelCase text near its 180 s; both end as `gate-error`
-(fail closed, with a misleading message; Claude's to-do to tighten them). A private repo's session (Kanri) can also leave its text where another repo's session reads it (`/tmp`,
-`/var/tmp`, `/dev/shm`, `~/.cache`: the sessions share one user); this step still checks what that session
-pushes, with the same misses. A false refusal has no override on the box: push that branch from the PC.
+Words are runs of a-z and 0-9 after lowercasing; `_` and any other character split them. Each text is read as a
+browser shows it, again split at a case change inside a word (`camelCase`), so both `bAnk` and `fooBar` are found,
+and, where it differs, once more with only the named HTML entities GitHub's Markdown decodes (ending in `;`, as
+CommonMark reads them) and numeric ones left as written, so `&notify` is read both as `¬ify` and as `notify`, and
+`&#2500;` also as `&#2500;`, as a raw view shows it (W162). Read as the plain word: fullwidth letters; characters and marks GitHub shows as
+nothing (zero-width, soft hyphen, variation selectors, combining marks, Hangul fillers); HTML entities (`t&#104;e`);
+a UTF-16 or UTF-32 file with a byte-order mark. Markup is read as text, never dropped (dropping `<...>` would also
+drop a passage put between a `<` and a `>`). Each reading, and each union of them, is judged on its own. Refused
+(`private-content`): a file that is a copy of one in a private repo's history; a file of which, in some reading, at
+least 30% of the 8-word runs (at least 10) are found only in private text, or with 600 such runs whatever its size;
+a commit with 40 such runs in its message, its author or any other header, or with half of its message's text. Text
+a public repo already holds never counts; it is read the first two ways only, so text a public main shows only the
+Markdown way (`&notify the team`) still counts: such a push can be refused. Over 20 MB of new files and commits
+(`PUSH_TEXT_MB`, each commit counted twice: its message is read twice), over 200,000 new files, folders and commits
+(`PUSH_OBJECTS`), or with one file or commit over 8 MB (`PUSH_FILE_MB`), the push is refused unread
+(`too-much-text`), so the check stays within its memory and its 180 s. A push to a private repo is not checked. It
+misses: a passage under both limits, or split over several files or commits each under them; reworded or translated
+text; words run together with no space, `_` or capital between them, or split by an HTML tag or comment
+(`th<b></b>e`); a word that begins with an HTML entity name, with an `&` before it and a capital inside it
+(`&notifyList`: the Markdown reading is not split at capitals); a named entity ending in `;` in a file or code span
+GitHub shows as written (`.txt`, `.csv`, code: `&and;` is read as its character); a numeric entity in the same 8
+words as an `&` name (`&notify t&#104;e`); look-alike
+letters from other alphabets (Cyrillic `а` for `a`) and other non-ASCII words (they split runs); any encoding
+(base64, gzip, UTF-16 without a byte-order mark); private text no longer on main (only exact copies of old files are
+found); private branches other than main; the PC's unpushed work; file names. A check that still runs out of memory
+or past its 180 s (a slower box than measured) ends as `gate-error`: fail closed. A private repo's session (Kanri)
+can also leave its text where another repo's session reads it (`/tmp`, `/var/tmp`, `/dev/shm`, `~/.cache`: the
+sessions share one user); this step still checks what that session pushes, with the same misses. A false refusal has
+no override on the box: push that branch from the PC.
 
 A one-off test of a proxy that keeps the sign-in on the box (only fakes in the VM): `sudo
 templates/ops/claude-vm/signin-proxy/kit.sh run`, then its verdict in `~/signin-proxy-kit-result.txt`;

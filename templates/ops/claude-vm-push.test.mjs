@@ -1217,15 +1217,15 @@ test('box-push W157: gate-error, nothing pushed: GitHub unreadable after a good 
 
 test('box-push W157: too-much-text over PUSH_TEXT_MB counts files uncompressed, before any corpus fetch; the cache is keyed by kinds and mains, rebuilt when cut, two kept', () => {
   secret();
-  const lib = join(LIBVM, 'claude-vm-git.sh');
-  w(lib, read(lib).replace(/^PUSH_TEXT_MB=64$/m, 'PUSH_TEXT_MB=1'));
+  const lib = join(LIBVM, 'claude-vm-git.sh'), lt = read(lib);
+  w(lib, lt.replace(/^PUSH_TEXT_MB=\d+$/m, 'PUSH_TEXT_MB=1'));
   const big = words(50000); // 450 KB, three versions: about 1.3 MB of files, a few KB packed
   leak('many', ...[1, 2, 3].map((n) => [`v${n}`, { 'docs/big.md': `${n}\n${big}` }]));
   const a = push(['app', 'many']);
   assert.equal(a.code, 1, a.out);
-  assert.equal(tail(a.out), 'box-push: FAIL: many holds 2 MB of new files and commits, over the 1 MB the content check reads: push it from the PC');
+  assert.equal(tail(a.out), 'box-push: FAIL: many holds 2 MB of new files and commits (each commit counted twice), over the 1 MB the content check reads: push it from the PC');
   assert.ok(!fs.existsSync(join(CD(), 'secret.git')) && !pushed());
-  w(lib, read(lib).replace(/^PUSH_TEXT_MB=1$/m, 'PUSH_TEXT_MB=64'));
+  w(lib, lt);
   leak('copy', ['copy', { 'docs/copy.md': LIST }]);
   const idx = () => fs.readdirSync(CD()).filter((n) => n.endsWith('.idx')).sort();
   refusedPC(push(['app', 'copy']), 'copy');
@@ -1352,7 +1352,7 @@ test('box-push W157 fix 1 items 5, 7: the corpus copy fetches only what GitHub\'
   assert.equal(cnt('packs'), 1);
 });
 
-test('box-push W157 fix 1 item 6, fix 2 item 1: one file over 8 MB is refused too-much-text before any corpus fetch, the push under 64 MB', () => {
+test('box-push W157 fix 1 item 6, fix 2 item 1: one file over 8 MB is refused too-much-text before any corpus fetch, the push under PUSH_TEXT_MB', () => {
   secret();
   assert.match(read(join(LIBVM, 'claude-vm-git.sh')), /^PUSH_FILE_MB=8$/m);
   leak('huge', ['huge', { 'data/huge.txt': Buffer.alloc(9 << 20, 'a ') }]);
@@ -1389,9 +1389,10 @@ for trial in range(30):
         t = m.CT_TOK.findall(v.lower().encode("ascii", "replace"))
         want |= {int.from_bytes(hashlib.blake2b(b" ".join(t[i:i + 8]), digest_size=8).digest(), "big") for i in range(len(t) - 7)}
     for ch in (1, 3, 7, 50, 1 << 20):
-        m.CT_CHUNK = ch
-        P, n = m.ct_hits(d, want)
-        bad += m.ct_shingles(d) != want or P != want or n != len(want)
+      for sm in (0, 1 << 16):
+        m.CT_CHUNK, m.CT_SMALL = ch, sm
+        H, C = m.ct_hits(d, want)
+        bad += m.ct_shingles(d) != want or set().union(*map(set, H.values())) != want or sum(C) != len(want)
 print(bad)`, join(LIBVM, 'claude-push.py')], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
   assert.equal(p.stdout.trim(), '0');
@@ -1400,6 +1401,10 @@ print(bad)`, join(LIBVM, 'claude-push.py')], { encoding: 'utf8' });
 // private text of letters only (a-p), so a capital can follow a lower-case letter inside any word
 const lwords = (n) => words(n).replace(/[0-9a-f]/g, (c) => 'abcdefghijklmnop'[parseInt(c, 16)]);
 const LL = Array.from({ length: 60 }, () => lwords(12)).join('\n') + '\n';
+// private words that start with an entity name a browser decodes with no ";" (W162 item 4): `&notabcd` shows as "¬abcd"
+const NAMES = ['not', 'copy', 'reg', 'sect', 'deg', 'cent', 'para', 'micro', 'times', 'pound', 'macr', 'yen'];
+const EW = Array.from({ length: 60 }, () => NAMES.map((n) => n + lwords(1)).join(' ')).join('\n') + '\n';
+const AMP = EW.split(' ').map((x, i) => (i % 3 === 0 ? `&${x}` : x)).join(' ');
 
 test('box-push W157 fix 2 item 2: a private passage with a capital inside an ordinary word every 5th word ("bAnk") is refused', () => {
   secret({ 'list.md': LL });
@@ -1442,4 +1447,171 @@ test('box-push W157 adv-3 finding 1: a private passage between < and >, &lt; and
     refusedPC(a, br);
     assert.match(a.out, new RegExp(`^docs/${br}\\.md: \\d+% of its text is in a private repo$`, 'm'), br);
   }
+});
+
+// --- W162: each reading judged on its own, hits in arrays, the Markdown reading, commits counted twice, an object cap ---
+
+test('claude-push W162 items 1, 3, 4: per-reading hits partition the private shingles in arrays at any chunk size; the old rule refusing implies the new one does', () => {
+  const p = spawnSync('python3', ['-I', '-c', String.raw`import array, hashlib, importlib.util, random, sys
+s = importlib.util.spec_from_file_location("cp", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+assert (m.CT_FILE_HITS, m.CT_FILE_FRAC, m.CT_FILE_H, m.CT_MSG_HITS, m.CT_MSG_MIN, m.CT_MSG_FRAC) == (10, 0.3, 600, 40, 40, 0.5)
+r, bad, more, three = random.Random(11), 0, 0, 0
+def sh(v):
+    t = m.CT_TOK.findall(v.lower().encode("ascii", "replace"))
+    return {int.from_bytes(hashlib.blake2b(b" ".join(t[i:i + 8]), digest_size=8).digest(), "big") for i in range(len(t) - 7)}
+PIECES = ["ab", "cd", "eF", "notify", "&notify", "&not", "&amp;", "&#104", "&#x68;", "&shy", "&notit;", "&copy;", "&reg", "9",
+          ".", "\n", "_", "aBcD", "\uff4e\uff4f\uff54\uff49\uff46\uff59", "\u00ad", "\u33c6", "\U0001f600"]
+for trial in range(150):
+    d = " ".join("".join(r.choice(PIECES) for _ in range(r.randint(1, 3))) for _ in range(r.randint(0, 250))).encode()
+    t0, t2 = m.ct_text(d), m.ct_text(d, 2)
+    D = [sh(t0), sh(m.CT_CAMEL.sub(" ", t0)) if m.CT_CAMEL.search(t0) else set(), sh(t2) if t2 is not None else set()]
+    U, O = set().union(*D), D[0] | D[1]
+    three += bool(D[1]) and bool(D[2])
+    S = {x for x in U if r.random() < r.choice([0.1, 0.5, 0.9])} | {r.getrandbits(64) for _ in range(20)}
+    want = {}
+    for x in U & S:
+        want.setdefault(sum(1 << v for v in range(3) if x in D[v]), set()).add(x)
+    bad += m.ct_shingles(d) != U or m.ct_shingles(d, 2) != O
+    for ch, sm in ((3, 0), (50, 0), (1 << 20, 0), (3, 1 << 16), (1 << 20, 1 << 16)):
+        m.CT_CHUNK, m.CT_SMALL = ch, sm
+        H, C = m.ct_hits(d, S)
+        H2, C2 = m.ct_hits(d, S, 2)
+        bad += {k: set(a) for k, a in H.items()} != want or sum(C) != len(U) \
+            or any(type(a) is not array.array or len(set(a)) != len(a) for a in H.values()) \
+            or [sum(C[k] for k in range(8) if k >> v & 1) for v in range(3)] != [len(x) for x in D] \
+            or set().union(*map(set, H2.values())) != O & S or sum(C2) != len(O)
+    P, n = O & S, len(O)
+    for _ in range(5):
+        ts, X = {x for x in U if r.random() < 0.3}, {x for x in U if r.random() < 0.2}
+        h, hd = len(P - ts), len(P - X - ts)
+        old = (h >= 10 and h / n >= 0.3) or h >= 600
+        oldm = (hd / n >= 0.5 and n >= 40) or hd >= 40 if n else False
+        h2, c2 = m.ct_share(H, C, 1, 10, ts)
+        hd2, cm2 = m.ct_share(H, C, 40, 0, X, ts)
+        new, newm = c2 >= 0.3 or h2 >= 600, cm2 >= 0.5 or hd2 >= 40
+        bad += (old and not new) + (oldm and not newm) + (h2 != len(U & S - ts)) + (hd2 != len(U & S - X - ts))
+        more += (new and not old) + (newm and not oldm)
+print(bad, more > 0, three > 0)`, join(LIBVM, 'claude-push.py')], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout.trim(), '0 True True');
+});
+
+test('box-push W162 item 3: a private passage with a capital inside every word, in a longer file, is refused (each reading judged on its own)', () => {
+  secret({ 'list.md': LL });
+  const rows = LL.split('\n').slice(0, 40).map((l) => l.split(' ').map((x) => x[0] + x[1].toUpperCase() + x.slice(2)).join(' '));
+  leak('camel', ['camel', { 'docs/camel.md': [...rows, ...Array.from({ length: 40 }, () => lwords(8))].join('\n') + '\n' }]);
+  plant();
+  const a = push(['app', 'camel']);
+  refusedPC(a, 'camel');
+  assert.match(a.out, /^docs\/camel\.md: \d+% of its text is in a private repo$/m);
+  assert.equal(pwned(), '');
+});
+
+test('claude-push W162 item 4, fix rounds 1 and 2: reading 2 decodes only named entities Markdown decodes (with the ";", a known name), never numeric ones, after the browser\'s reading 0', () => {
+  const cases = {
+    '&notify': ['¬ify', '&notify'], '&copy': ['©', '&copy'], '&notit;': ['¬it;', '&notit;'], 't&#104e': ['the', 't&#104e'],
+    't&#104;e': ['the', 't&#104;e'], '&copy;': ['©', null], '&amp;lt;': ['&lt;', null], 'pri&shyvate': ['private', 'pri&shyvate'],
+    '&notify ｔｈｅ ｔｅａｍ': ['¬ify the team', '&notify the team'], '&#12345678;': ['\uFFFD', '&#12345678;'], '&#2500': ['', '&#2500'],
+    '&#x1234567;': ['\uFFFD', '&#x1234567;'], '&#1234567;': ['\uFFFD', '&#1234567;'], '&#x68;': ['h', '&#x68;'], '&and; t&#104;e': ['∧ the', '∧ t&#104;e'],
+  };
+  const p = spawnSync('python3', ['-I', '-c', `import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("cp", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+print(json.dumps([[m.ct_text(x.encode()), m.ct_text(x.encode(), 2)] for x in sys.argv[2:]]))
+plain = "notify the team has met today and agreed on plans"
+full = "&notify " + "".join(c if c == " " else chr(ord(c) + 0xfee0) for c in plain[7:])
+print(len(m.ct_shingles(plain.encode())), m.ct_shingles(plain.encode()) <= m.ct_shingles(full.encode()))`,
+  join(LIBVM, 'claude-push.py'), ...Object.keys(cases)], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  const [got, sup] = p.stdout.trim().split('\n');
+  assert.deepEqual(JSON.parse(got), Object.values(cases));
+  assert.equal(sup, '3 True');
+});
+
+test('box-push W162 item 4: private words with an entity name and no ";" before every 3rd word (`&notabcd`), or `&shy` inside every word, are refused', () => {
+  secret({ 'list.md': LIST, 'names.md': EW });
+  leak('amp', ['amp', { 'docs/amp.md': AMP }]);
+  leak('shy', ['shy', { 'docs/shy.md': LIST.split(' ').map((x) => `${x.slice(0, 2)}&shy${x.slice(2)}`).join(' ') }]);
+  plant();
+  for (const [br, want] of [['amp', /^docs\/amp\.md: 100% of its text is in a private repo$/m], ['shy', /^docs\/shy\.md: \d+% of its text is in a private repo$/m]]) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, want);
+  }
+  assert.equal(pwned(), '');
+});
+
+test('box-push W162 fix 3: a public main that shows private words only the Markdown way (`&notabcd`) never clears them: the plain words and that form are both refused', () => {
+  secret({ 'list.md': LIST, 'names.md': EW });
+  commit(vmdir('tool'), 'names', { 'names.md': AMP });
+  g(vmdir('tool'), 'push', '-q', join(GH, 'acme/tool.git'), 'main');
+  leak('plain', ['plain', { 'docs/plain.md': `intro\n${EW}` }]);
+  leak('ampf', ['ampf', { 'docs/ampf.md': `intro\n${AMP}` }]);
+  plant();
+  for (const br of ['plain', 'ampf']) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, new RegExp(`^docs/${br}\\.md: \\d+% of its text is in a private repo$`, 'm'));
+  }
+});
+
+test('box-push W162 item 2 (plan fix 1), item 5: a commit counts twice toward PUSH_TEXT_MB; PUSH_OBJECTS counts files, folders and commits; both refused too-much-text before any corpus fetch', () => {
+  secret();
+  const lib = join(LIBVM, 'claude-vm-git.sh'), lt = read(lib);
+  assert.match(lt, /^PUSH_TEXT_MB=20$/m);
+  assert.match(lt, /^PUSH_OBJECTS=200000$/m);
+  const app = vmdir('app'), who = 'A <a@example.com> 1700000000 +0000';
+  // 1 file in a new folder, then an empty commit: 2 commits, 2 trees, 1 file; a cap of 3 holds files with commits, or with trees
+  leak('objs', ['objs', { 'sub/a.txt': `${words(20)}\n` }]);
+  g(app, 'update-ref', 'refs/heads/objs', rawCommit(app, `tree ${g(app, 'rev-parse', 'objs^{tree}')}\nparent ${g(app, 'rev-parse', 'objs')}\nauthor ${who}\ncommitter ${who}\n\nempty\n`));
+  // a message of 0.63 MB: under 1 MB once, over it twice
+  g(app, 'update-ref', 'refs/heads/longmsg', rawCommit(app, `tree ${g(app, 'rev-parse', 'main^{tree}')}\nparent ${g(app, 'rev-parse', 'main')}\nauthor ${who}\ncommitter ${who}\n\nlong\n\n${'q '.repeat(5 << 16)}\n`));
+  plant();
+  w(lib, lt.replace(/^PUSH_OBJECTS=\d+$/m, 'PUSH_OBJECTS=3').replace(/^PUSH_TEXT_MB=\d+$/m, 'PUSH_TEXT_MB=1'));
+  const a = push(['app', 'objs']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'box-push: FAIL: objs adds 5 new files, folders and commits, over the 3 the content check reads: push it from the PC');
+  const b = push(['app', 'longmsg']);
+  assert.equal(b.code, 1, b.out);
+  assert.equal(tail(b.out), 'box-push: FAIL: longmsg holds 2 MB of new files and commits (each commit counted twice), over the 1 MB the content check reads: push it from the PC');
+  assert.ok(!fs.existsSync(join(CD(), 'secret.git')) && !pushed());
+  assert.equal(pwned(), '');
+});
+
+// --- W162 fix round 1: figures written with `&#` and no ";", a message diluted by capitals ---
+// private figures: 60 rows of 8 numbers of 3 to 7 digits
+const NUMS = Array.from({ length: 60 }, () => Array.from({ length: 8 }, (_, k) => String(randomBytes(4).readUInt32BE() % 10 ** (3 + (k % 5)))).join(' ')).join('\n') + '\n';
+
+test('box-push W162 fix round 1: private figures with `&#` and no ";" before every 4th number (GitHub shows the digits) are refused', () => {
+  secret({ 'list.md': LIST, 'figures.md': NUMS });
+  // a browser reads `&#4096` as one character, so every 8-word run of the plain reading differs from the private one
+  leak('nums', ['nums', { 'docs/nums.md': NUMS.split(' ').map((x, i) => (i % 4 === 0 ? `&#${x}` : x)).join(' ') }]);
+  plant();
+  const a = push(['app', 'nums']);
+  refusedPC(a, 'nums');
+  assert.match(a.out, /^docs\/nums\.md: \d+% of its text is in a private repo$/m);
+  assert.equal(pwned(), '');
+});
+
+test('box-push W162 fix round 2: private figures written `&#N;` before every 8th number in a .csv (a raw view shows the digits) are refused', () => {
+  secret({ 'list.md': LIST, 'figures.md': NUMS });
+  // reading 0 reads `&#4096;` as one character; reading 2 keeps the digits, as GitHub's raw view shows them
+  leak('numsc', ['numsc', { 'data/nums.csv': NUMS.split(' ').map((x, i) => (i % 8 === 0 ? `&#${x};` : x)).join(' ') }]);
+  plant();
+  const a = push(['app', 'numsc']);
+  refusedPC(a, 'numsc');
+  assert.match(a.out, /^data\/nums\.csv: \d+% of its text is in a private repo$/m);
+  assert.equal(pwned(), '');
+});
+
+test('box-push W162 item 3 (fix round 1): a commit message quoting a private passage with a capital inside every word is refused on its plain reading', () => {
+  secret({ 'list.md': LL });
+  // 47 words, 40 runs, 35 of them private as written; split at the capitals, 82 runs and none private: over both
+  // readings together 35 of 122 runs, under half and under 40
+  const pw = LL.split(/\s+/).slice(0, 42).map((x) => x[0] + x[1].toUpperCase() + x.slice(2)).join(' ');
+  leak('cmsg', [`Notes\n\n${pw}\n${lwords(4)}`, { 'n.txt': 'n\n' }]);
+  plant();
+  const a = push(['app', 'cmsg']);
+  refusedPC(a, 'cmsg');
+  assert.match(a.out, /^commit [0-9a-f]{12} message: \d+% of its text is in a private repo$/m);
+  assert.equal(pwned(), '');
 });

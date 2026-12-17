@@ -32,7 +32,7 @@ or claude-push).
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
-import array, base64, bisect, fcntl, hashlib, html, http.server, json, os, pwd, re, secrets, select, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time, unicodedata
+import array, base64, bisect, fcntl, hashlib, html, html.entities, http.server, json, os, pwd, re, secrets, select, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time, unicodedata
 
 OPENSSL = '/usr/bin/openssl'
 PUSHER = 'claude-push'
@@ -2267,38 +2267,56 @@ def selftest(box):
 
 # --- W157: the private-content check (claude-vm-git.sh push_gates step 7; plan D4, D5) ---
 # The rule (plan D5; thresholds re-measured 2026-12-17 on the PC's clones, R7 R8; R10 for H; fix rounds 1 and 2,
-# R3 re-run in r3/results-fix1.md, r3/results-fix2.md). Text (ct_text): a UTF-32 or UTF-16 BOM decodes as such,
-# anything else as UTF-8 (a bad byte a separator); HTML entities are read as their characters (GitHub renders
-# `t&#104;e` as "the"); no text is ever dropped as markup (adv-3 finding 1: a strip of `<...>` deleted whole passages
-# between a `<` and a `>`, so `th<b></b>e` is a miss, docs section 11); then NFKC, and every character of
-# categories Cf, Mn and Me and the other Default_Ignorable code points dropped (zero-width, soft hyphen, bidi marks,
-# BOM, variation selectors, combining marks, the Hangul fillers). Each text is read twice, as it is and with a
-# lower-to-upper case step split (camelCase), and the shingles of both are taken (so "bAnk" still reads as "bank").
+# R3 re-run in r3/results-fix1.md, r3/results-fix2.md; W162 items 1-4). Text (ct_text): a UTF-32 or UTF-16 BOM
+# decodes as such, anything else as UTF-8 (a bad byte a separator); no text is ever dropped as markup (adv-3 finding
+# 1: a strip of `<...>` deleted whole passages between a `<` and a `>`, so `th<b></b>e` is a miss, docs section 11);
+# then NFKC, and every character of categories Cf, Mn and Me and the other Default_Ignorable code points dropped
+# (zero-width, soft hyphen, bidi marks, BOM, variation selectors, combining marks, the Hangul fillers). Each text is
+# read up to three ways (W162 item 4), and the shingles of every reading are taken: 0, every HTML entity read as its
+# character, as a browser shows it (`t&#104;e` is "the", `&notify` is "¬ify"); 1, reading 0 split at a lower-to-upper
+# case step (camelCase, so "fooBar" reads as "foo bar"; lowercasing already reads "bAnk" as "bank"); 2, only a named
+# entity read, as GitHub's Markdown (CommonMark) reads it: with its ';' and a known name; a numeric one stays as
+# written, since a raw view shows its digits and reading 0 already reads it (`&notify`, `&#2500;` and `&#2500` stay
+# as written; W162 fix round 2), made only when it differs from reading 0.
 # Tokens are runs of [a-z0-9] after lowercasing (`_` and everything else
 # separate); a shingle is 8 tokens in a row, blake2b to 64 bits. Private-only shingles: the private mains' current
-# files and their whole history's commit messages, minus every public main's current files and messages (all cached),
-# minus the target's refs/gh/* trees (at query time). A new blob is refused as a copy when it has at least 32 bytes, is
-# reachable from a private main and from no public history (the public mains', the target's refs/gh/*); as a
-# near-copy when at least 10 of its distinct shingles are private-only and make at least 0.3 of them, or when 600 are
-# (H: a list appended to a large doc). A new commit is refused at 40 hits over its whole object (headers, author and
-# committer included), or when its message (the text after the headers) has 40 distinct shingles at containment 0.5;
+# files and their whole history's commit messages (all readings), minus every public main's current files and
+# messages (all cached), minus the target's refs/gh/* trees (at query time); the public side is read with readings
+# 0 and 1 only (W162 fix 3: so reading 2 only ever adds refusals). A new blob is refused as a copy when it has at
+# least 32 bytes, is reachable from a private main and from no public history (the public mains', the target's
+# refs/gh/*); as a near-copy when a reading, or a union of readings, has at least 10 private-only distinct shingles
+# making at least 0.3 of its distinct shingles, or when 600 are, over all readings (H: a list appended to a large
+# doc). Every reading and union is judged on its own (W162 item 3: capitals inside words, whose split shingles match
+# nothing, never lower the share; the union of readings 0 and 1 is the share before W162, so nothing refused then
+# passes). A new commit is refused at 40 hits over its whole object (headers, author and committer included), or
+# when its message (the text after the headers) has, in a reading or union, 40 distinct shingles at containment 0.5;
 # hits also drop the public mains' message shingles found in the private files (X). Misses (docs section 11):
-# paraphrase, fragments under 10 runs, a passage under 30% of a file and 600 runs or split over files or commits,
-# words run together or split by markup, `&` before a word starting with an entity name (`&notify`), other
-# alphabets, encodings (base64, gzip, UTF-16 without a BOM), private branches other than main, file names.
-CT_RULE = 'w157-4'
+# paraphrase, fragments under 10 runs, a passage under 30% of every reading of a file and 600 runs or split over
+# files or commits, words run together or split by markup, an `&` name joined to a camelCase word (`&notifyList`:
+# reading 2 is not split), a ';'-ended named entity in a file or code span GitHub shows as written (`.txt`, `.csv`,
+# code: every reading decodes `&and;`), a numeric entity in the same 8 runs as an `&` name (`&notify t&#104;e`:
+# reading 0 reads both, reading 2 neither), other alphabets, encodings (base64, gzip, UTF-16 without a BOM),
+# private branches other than main, file names.
+CT_RULE = 'w162-3'
 CT_K, CT_MIN_BLOB = 8, 32
 CT_FILE_HITS, CT_FILE_FRAC, CT_FILE_H = 10, 0.3, 600
 CT_MSG_HITS, CT_MSG_MIN, CT_MSG_FRAC = 40, 40, 0.5
 CT_TOK = re.compile(rb'[a-z0-9]+')
 CT_TOKEND = re.compile(rb'[a-z0-9]*')
 CT_CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
+# W162 item 4, fix rounds 1 and 2: reading 2's entities, CommonMark's named ones (spec 0.31, entity references): each
+# with its ';', read when the name is known. Numeric ones stay as written in reading 2 (fix round 2, adversarial
+# re-review finding 1): reading 0 already reads them, and a raw view (`.txt`, `.csv`, code) shows `&#2500;` as
+# written, so keeping their digits refuses private figures hidden as `&#N;` in any file.
+CT_ENT = re.compile(r'&([A-Za-z][A-Za-z0-9]{1,31};)')
+CT_RD = 3           # readings (ct_hashes): 0 as a browser shows the text, 1 that split at camelCase, 2 as Markdown
 # The Default_Ignorable code points outside Cf (Unicode DerivedCoreProperties), as fix 2 item 3 lists them.
 CT_IGN = [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x3164, *range(0xFE00, 0xFE10), 0xFFA0,
           *range(0xE0100, 0xE01F0)]
 CT_DROP = None  # {code point: None} for each character dropped, made on the first non-ASCII text (str.translate)
 CT_CHUNK = 1 << 20  # bytes of text tokenized at a time: the token list stays small whatever the file's size
 CT_NB = 32          # buckets ct_hits splits a file's shingles into: one bucket's set at a time is in memory
+CT_SMALL = 1 << 16  # W162 fix 7: a text of this many bytes or fewer goes into one bucket (no 3 x 32 arrays per blob)
 CT_MAGIC = b'claude-push corpus idx 1\n'
 
 
@@ -2359,10 +2377,18 @@ def ct_tree(gd, rev):
     return sorted(out)
 
 
-def ct_text(data):
-    """The text tokens are cut from (the rule above; W157 fix 1 item 2, fix 2 item 3, adv-3 finding 1): so that a word split
-    by an invisible character or mark or an entity, written in fullwidth letters, or in UTF-16 or UTF-32 with a BOM, is
-    read as its words. Markup is kept as text: dropping it could delete a whole passage. The camelCase split is ct_hashes'."""
+def ct_ent(mo):
+    """Reading 2's entity (CT_ENT, a named one with its ';'): read as html.unescape reads it when the name is known."""
+    return html.unescape(mo[0]) if mo[1] in html.entities.html5 else mo[0]
+
+
+def ct_text(data, v=0):
+    """Reading v (0 or 2) of data's text, the rule above (W157 fix 1 item 2, fix 2 item 3, adv-3 finding 1; W162 item
+    4), so that a word split by an invisible character or mark or an entity, written in fullwidth letters, or in UTF-16
+    or UTF-32 with a BOM, is read as its words: 0 with every entity html.unescape knows read as its character; 2 with
+    only the named ones CommonMark reads (CT_ENT: with the ';', known names; numeric ones kept as written), or
+    None when that is reading 0's text. Markup is kept as text: dropping it could delete a whole passage. The camelCase
+    split (reading 1) is ct_hashes'."""
     global CT_DROP
     if data[:4] in (b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff'):
         s = data.decode('utf-32', 'replace')
@@ -2370,8 +2396,17 @@ def ct_text(data):
         s = data.decode('utf-16', 'replace')
     else:
         s = data.decode('utf-8', 'replace')
-    if '&' in s:
-        s = html.unescape(s)
+    if v == 0:
+        if '&' in s:
+            s = html.unescape(s)
+    elif '&' not in s:
+        return None
+    else:
+        t = CT_ENT.sub(ct_ent, s)
+        if t == html.unescape(s):
+            return None
+        s = t
+        del t
     if not s.isascii():
         if CT_DROP is None:
             CT_DROP = dict.fromkeys([*(c for c in range(sys.maxunicode + 1) if unicodedata.category(chr(c)) in ('Cf', 'Mn', 'Me')),
@@ -2380,55 +2415,96 @@ def ct_text(data):
     return s
 
 
-def ct_hashes(data):
-    """The shingle hashes of data, one list per chunk of text, duplicates kept: the text as it is, then (when it has
-    a lower-to-upper step) camelCase split (fix 2 item 2: the union, so one capital inside a word never hides it)."""
+def ct_hashes(data, rd=CT_RD):
+    """(reading, its shingle hashes) for data's readings 0 to rd - 1 (the rule above), one list per chunk of text,
+    duplicates kept; a reading that is not made (no camelCase step, reading 2 the same as 0) yields nothing. Reading 2
+    is built only once readings 0 and 1 are freed (W162 fix 2), so the peak is that of the two before W162."""
     s = ct_text(data)
-    vs = [s, CT_CAMEL.sub(' ', s)] if CT_CAMEL.search(s) else [s]
+    vs = [s, CT_CAMEL.sub(' ', s) if CT_CAMEL.search(s) else None]
     del s
     b2 = hashlib.blake2b
-    while vs:
+    for v in range(rd):
+        if v == 2:
+            vs.append(ct_text(data, 2))
+        if vs[v] is None:
+            continue
         # non-ASCII left after NFKC becomes '?', a separator: it never joins the ASCII on either side
-        b = vs.pop(0).lower().encode('ascii', 'replace')
+        b, vs[v] = vs[v].lower().encode('ascii', 'replace'), None
         i, n, tail = 0, len(b), []
         while i < n:
             j = CT_TOKEND.match(b, min(n, i + CT_CHUNK)).end()    # a chunk ends where a token does
             t = tail + CT_TOK.findall(b, i, j)
-            yield [int.from_bytes(b2(b' '.join(t[k:k + CT_K]), digest_size=8).digest(), 'big') for k in range(len(t) - CT_K + 1)]
+            yield v, [int.from_bytes(b2(b' '.join(t[k:k + CT_K]), digest_size=8).digest(), 'big') for k in range(len(t) - CT_K + 1)]
             tail = t[-(CT_K - 1):]                                  # the next chunk's shingles start with these
             i = j
+        b = t = tail = None
 
 
-def ct_shingles(data):
-    """The distinct shingles of data (the corpus side: the repos' mains)."""
+def ct_shingles(data, rd=CT_RD):
+    """The distinct shingles of data's readings 0 to rd - 1 (the corpus side: the repos' mains; a public one with
+    readings 0 and 1 only, W162 fix 3)."""
     D = set()
-    for h in ct_hashes(data):
+    for _, h in ct_hashes(data, rd):
         D.update(h)
     return D
 
 
-def ct_hits(data, S):
-    """(D & S, len(D)) for D = ct_shingles(data), without D's whole set in memory (fix 2 item 1: a VM-made file of
-    one-letter words has one shingle per 2 bytes): the hashes go into CT_NB buckets by their top bits as 8-byte
-    array items, then one bucket's set at a time."""
-    arr = [array.array('Q') for _ in range(CT_NB)]
-    sh = 64 - (CT_NB - 1).bit_length()
-    for h in ct_hashes(data):
+def ct_hits(data, S, rd=CT_RD):
+    """(H, C) for the distinct shingles D of data's readings 0 to rd - 1, sorted by the readings that have each (a bit
+    mask, bit v for reading v): H {mask: array('Q') of the hits D & S} (W162 item 1: 8 bytes a hit, where a set item
+    takes about 60), C [count of D] by mask. D's whole set is never in memory (W157 fix 2 item 1: a VM-made file of
+    one-letter words has one shingle per 2 bytes): the hashes go into CT_NB buckets by their top bits as array items,
+    then one bucket's sets at a time; a text of CT_SMALL bytes or fewer into one bucket."""
+    nb = CT_NB if len(data) > CT_SMALL else 1
+    arr = [[array.array('Q') for _ in range(nb)] for _ in range(rd)]
+    sh = 64 - (nb - 1).bit_length()
+    for v, h in ct_hashes(data, rd):
         h.sort()
         lo = 0
-        for k in range(CT_NB):
+        for k in range(nb):
             hi = bisect.bisect_left(h, (k + 1) << sh, lo)
-            arr[k].extend(h[lo:hi])
+            arr[v][k].extend(h[lo:hi])
             lo = hi
         del h
-    P, n = set(), 0
-    for k in range(CT_NB):
-        u = set(arr[k])
-        arr[k] = None
-        n += len(u)
-        P |= u & S
-        del u
-    return P, n
+    H, C = {}, [0] * (1 << CT_RD)
+    for k in range(nb):
+        G = {}    # {mask: this bucket's shingles in exactly the readings of mask}, disjoint
+        for v in range(rd):
+            y = set(arr[v][k])
+            arr[v][k] = None
+            rest = y.difference(*G.values())
+            G = {m | b << v: g for m, z in G.items() for b, g in ((1, z & y), (0, z - y)) if g}
+            if rest:
+                G[1 << v] = rest
+            del y, rest
+        for m, g in G.items():
+            C[m] += len(g)
+            g &= S
+            if g:
+                H.setdefault(m, array.array('Q')).extend(g)
+        del G
+    return H, C
+
+
+def ct_left(H, *drop):
+    """The hits of all readings in none of the sets in drop."""
+    return sum(len(set(a).difference(*drop)) for a in H.values())
+
+
+def ct_share(H, C, nmin, hmin, *drop):
+    """(the hits of all readings, the highest private share of a reading or a union of readings that has at least nmin
+    shingles and hmin hits), counting the hits in none of the sets in drop. W162 item 3: every reading and union is
+    judged on its own, so capitals inside words (whose split shingles match nothing) never lower the share; the union
+    of readings 0 and 1 is the share before W162, with the same nmin and hmin, so no file or message refused then passes."""
+    L = [0] * (1 << CT_RD)
+    for m, a in H.items():
+        L[m] = len(set(a).difference(*drop)) if drop else len(a)
+    best = 0.0
+    for u in range(1, 1 << CT_RD):
+        h, n = sum(L[m] for m in range(1 << CT_RD) if m & u), sum(C[m] for m in range(1 << CT_RD) if m & u)
+        if n >= nmin and n and h >= hmin:
+            best = max(best, h / n)
+    return sum(L), best
 
 
 def ct_corpus(path):
@@ -2449,7 +2525,9 @@ def ct_corpus(path):
 def ct_build(corpus):
     """(S, X, B): private-only shingles, those of them in public messages, private-only blob ids (bytes). S also
     holds the private mains' commit messages (W157 fix 1 item 3: Saku and Tora sessions read their submodule's
-    history), less every public main's files and messages."""
+    history), less every public main's files and messages. The private side with every reading, the public side with
+    readings 0 and 1 only (W162 fix 3: what a public main shows the Markdown way, `&notify the team`, never takes the
+    plain words out of S, so reading 2 only ever adds refusals)."""
     S, PM, X, B = set(), set(), set(), set()
     for _, kind, sha, gd in corpus:
         if kind == 'private':
@@ -2463,13 +2541,13 @@ def ct_build(corpus):
     pub = [c for c in corpus if c[1] == 'public']
     for _, _, sha, gd in pub:
         for _, _, _, d in ct_cat(gd, ct_tree(gd, sha)):
-            D = ct_shingles(d)
+            D = ct_shingles(d, 2)
             S -= D
             PM -= D
         B -= {bytes.fromhex(i) for i in ct_objects(gd, sha)}
     for _, _, sha, gd in pub:
         for m in ct_run(gd, 'log', '--format=%B%x00', sha).split(b'\0'):
-            D = ct_shingles(m)
+            D = ct_shingles(m, 2)
             X |= D & S
             PM -= D
     S |= PM
@@ -2544,28 +2622,23 @@ def ct_query(m, excl, S, X, B):
     """The finding lines for what refs/vm/incoming adds over excl in the mirror m."""
     revs = ['refs/vm/incoming', '--not', *excl]
     blobs = [i for i, t, _, _ in ct_cat(m, ct_objects(m, *revs), False) if t == 'blob']
-    names = {}
-    for line in ct_run(m, 'rev-list', '--objects', *revs).decode('utf-8', 'replace').split('\n'):
-        i, _, nm = line.partition(' ')
-        if nm and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', i):
-            names.setdefault(i, nm)
     exact, near, msgs = [], [], []
-    # only each candidate's private shingles and its size are kept (fix 1 item 6: memory follows one file, not all)
+    # only each candidate's hits (arrays, W162 item 1) and counts are kept (fix 1 item 6: memory follows one file)
     # (fix 2 item 1: nothing of a file outlives its pass, so two large files are never in memory together)
     for i, _, n, d in ct_cat(m, blobs):
         if n >= CT_MIN_BLOB and bytes.fromhex(i) in B:
             exact.append(i)
         else:
-            P, k = ct_hits(d, S)
-            if len(P) >= CT_FILE_HITS:
-                near.append((i, P, k))
-            del P
+            H, k = ct_hits(d, S)
+            if sum(map(len, H.values())) >= CT_FILE_HITS:
+                near.append((i, H, k))
+            del H
         del d
     # a commit (fix 1 item 1): hits over the whole object, so a custom header or the author's name counts too;
     # containment over its message only, as R3 measured it
     for i, _, _, d in ct_cat(m, ct_run(m, 'rev-list', *revs).decode().split()):
         PA, _ = ct_hits(d, S)
-        if len(PA - X) >= min(CT_MSG_HITS, CT_MSG_MIN * CT_MSG_FRAC):
+        if ct_left(PA, X) >= min(CT_MSG_HITS, CT_MSG_MIN * CT_MSG_FRAC):
             PD, k = ct_hits(d.split(b'\n\n', 1)[1] if b'\n\n' in d else b'', S)
             msgs.append((i, PA, PD, k))
         del d, PA
@@ -2574,23 +2647,35 @@ def ct_query(m, excl, S, X, B):
     if excl and exact:
         th = set(ct_objects(m, *excl))
     if excl and (near or msgs):
-        for r in excl:
-            for _, _, _, d in ct_cat(m, ct_tree(m, r)):
-                ts |= ct_hits(d, S)[0]    # only ts & S is ever used (P, PA, PD are in S)
-                del d
+        # each blob once; readings 0 and 1 only, as the public mains (W162 fix 3); only ts & S is ever used
+        for _, _, _, d in ct_cat(m, sorted({i for r in excl for i in ct_tree(m, r)})):
+            for x in ct_hits(d, S, 2)[0].values():
+                ts.update(x)
+            del d
+    # a file's name only for a blob a finding can name, rev-list's names read one line at a time (W162 fix round 1:
+    # held whole, every path's bytes three times, 200,000 objects under long nested folders passed MemoryMax)
+    names, want = {}, set(exact) | {i for i, _, _ in near}
+    if want:
+        p = ct_git(m, 'rev-list', '--objects', *revs)
+        for line in p.stdout:
+            i, _, nm = line.rstrip(b'\n').partition(b' ')
+            i = i.decode('ascii', 'replace')
+            if nm and i in want:
+                names.setdefault(i, nm.decode('utf-8', 'replace'))
+        if p.wait():
+            raise RuntimeError(f'git rev-list in {m} failed (exit {p.returncode})')
     label = lambda i: printable(names.get(i) or f'blob {i[:12]}')
     out = [f'{label(i)}: a copy of a file in a private repo' for i in exact if i not in th]
-    for i, P, n in near:
-        h = len(P - ts)
-        c = h / n
-        if h >= CT_FILE_HITS and c >= CT_FILE_FRAC:
+    for i, H, n in near:
+        h, c = ct_share(H, n, 1, CT_FILE_HITS, ts)
+        if c >= CT_FILE_FRAC:
             out.append(f'{label(i)}: {int(c * 100)}% of its text is in a private repo')
         elif h >= CT_FILE_H:
             out.append(f'{label(i)}: {h} runs of words from a private repo')
     for i, PA, PD, n in msgs:
-        h, hd = len(PA - X - ts), len(PD - X - ts)
-        c = hd / n if n else 0.0
-        if c >= CT_MSG_FRAC and n >= CT_MSG_MIN:
+        h = ct_left(PA, X, ts)
+        hd, c = ct_share(PD, n, CT_MSG_MIN, 0, X, ts)
+        if c >= CT_MSG_FRAC:
             out.append(f'commit {i[:12]} message: {int(c * 100)}% of its text is in a private repo')
         elif hd >= CT_MSG_HITS:
             out.append(f'commit {i[:12]} message: {hd} runs of words from a private repo')

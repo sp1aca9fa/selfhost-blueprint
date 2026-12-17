@@ -295,8 +295,18 @@ todo_only() {
 gate_id() { declare -f outside_run path_in seg_in trust_why each_why tip_why gate_why changes gate_commits todo_only gate_vm | sha256sum | cut -c1-16; }
 
 # W157 plan D5 1 (R9): the most new file text, uncompressed, the private-content step reads; over it the push is
-# refused too-much-text before any matching (64 MB: about 20 s of matching on the box, inside T_PREP).
-PUSH_TEXT_MB=64
+# refused too-much-text before any matching. W162 item 2: a commit counts twice (its message is read twice), and the
+# cap keeps the slowest text measured inside the 180 s timeout: 20 MB of camelCase with entities (three readings) took
+# at most 55 s on the PC (numeric entities without ';', also three readings, 71% of that); twice that on the box plus
+# one index rebuild (16 s on the PC, 32 s there) is 143 s, a 20.6% margin (W162 rehearsal, fix round 1). Text already
+# on refs/gh/target and refs/gh/main is read too but not counted: a check past the timeout is gate-error, never a pass.
+PUSH_TEXT_MB=20
+# W162 item 5: and the most new objects (files, folders and commits, each line of rev-list --objects): many tiny
+# files cost the matcher memory per object (200,000 objects and their path bytes stay under the unit's MemoryMax=1G,
+# 2,000,000 objects did not). This bounds memory only: path bytes are not counted: very long paths slow the sizing
+# read (no time limit of its own, only the runner's) and, when a finding must be named, the check, which then ends at
+# its 180 s as gate-error (W162 fix rounds 2 and 3; a follow-up in W172).
+PUSH_OBJECTS=200000
 # W157 fix 1 item 6, fix 2 item 1: and the largest single file or commit it reads; memory follows that one object
 # (8 MB of one-letter words: see r3/results-fix2.md for the peak with the index loaded, under the unit's MemoryMax=1G;
 # an OOM kill would show only as exit 137). Commits count toward both caps: the matcher reads them too.
@@ -336,17 +346,19 @@ pg_corpus() {
 # is clean; exit 1 with lines refuses private-content; anything else (a crash, a timeout, no private text) is
 # gate-error. A box whose repos.conf lists no private repo has nothing private to compare: the step says so.
 pg_content() {
-  local e sz mx rc=0 priv=0
+  local e sz mx no rc=0 priv=0
   for e in "${PG_CLIST[@]}"; do [[ "$e" != *" private "* ]] || priv=1; done
   [ "$priv" = 1 ] || { echo "$NAME: no private repo in the corpus list: no private-content check"; return 0; }
   sz="$(mg rev-list --objects refs/vm/incoming --not "${PG_EXCL[@]}" | cut -d' ' -f1 |
     mg cat-file --batch-check='%(objecttype) %(objectsize)' |
-    awk '$1 == "blob" || $1 == "commit" { s += $2; if ($2 > m) m = $2 } END { print s + 0, m + 0 }')" &&
-    [[ "$sz" =~ ^[0-9]{1,15}\ [0-9]{1,15}$ ]] || fail "cannot size the new files of $BR (git failed above): nothing pushed"
-  read -r sz mx <<<"$sz"
+    awk '$1 == "blob" || $1 == "commit" { s += ($1 == "commit" ? 2 : 1) * $2; if ($2 > m) m = $2 } { n++ }
+      END { print s + 0, m + 0, n + 0 }')" &&
+    [[ "$sz" =~ ^[0-9]{1,15}\ [0-9]{1,15}\ [0-9]{1,15}$ ]] || fail "cannot size the new files of $BR (git failed above): nothing pushed"
+  read -r sz mx no <<<"$sz"
   PG_STEP=too-much-text
-  [ "$sz" -le $((PUSH_TEXT_MB << 20)) ] || fail "$BR holds $(mb "$sz") of new files and commits, over the $PUSH_TEXT_MB MB the content check reads: push it from the PC"
+  [ "$no" -le "$PUSH_OBJECTS" ] || fail "$BR adds $no new files, folders and commits, over the $PUSH_OBJECTS the content check reads: push it from the PC"
   [ "$mx" -le $((PUSH_FILE_MB << 20)) ] || fail "$BR holds a file or commit of $(mb "$mx"), over the $PUSH_FILE_MB MB per file or commit the content check reads: push it from the PC"
+  [ "$sz" -le $((PUSH_TEXT_MB << 20)) ] || fail "$BR holds $(mb "$sz") of new files and commits (each commit counted twice), over the $PUSH_TEXT_MB MB the content check reads: push it from the PC"
   PG_STEP=gate-error
   mkdir -p "$CD" && chmod 700 "$CD" && exec 8>"$CD/.lock" || fail "cannot make the corpus folder $CD"
   flock -w 60 8 || fail "another push held the private-content corpus for 60 s: nothing pushed, try again"
