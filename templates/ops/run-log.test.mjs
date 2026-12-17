@@ -13,11 +13,11 @@ after(() => fs.rmSync(T, { recursive: true, force: true }));
 const NO_SCRIPT = spawnSync('sh', ['-c', 'command -v script']).status === 0 ? false : 'no script command (util-linux)';
 const stamp = (ms) => { const i = new Date(ms).toISOString(); return `${i.slice(0, 10)}-${i.slice(11, 19).replace(/:/g, '')}`; };
 const CMD = ['sh', '-c', 'echo out; echo ran > "$0"; exit 3']; // the logged command; its last argument is ran/
-function run(logs, plant = () => {}, cmd = CMD) { // run-logs/: a folder, a link to one (other/), a file or missing; then plant(t)
+function run(logs, plant = () => {}, cmd = CMD, env = {}) { // run-logs/: a folder, a link to one (other/), a file or missing; then plant(t)
   const bp = fs.mkdtempSync(join(T, 'bp')), sh = join(bp, 'templates/ops/run-log.sh'), t = { dir: join(bp, 'run-logs'), other: join(bp, 'other'), ran: join(bp, 'ran') };
   fs.mkdirSync(dirname(sh), { recursive: true }); fs.mkdirSync(t.other); fs.copyFileSync(join(import.meta.dirname, 'run-log.sh'), sh);
   if (logs === 'dir') fs.mkdirSync(t.dir); else if (logs === 'link') fs.symlinkSync(t.other, t.dir); else if (logs === 'file') fs.writeFileSync(t.dir, '');
-  plant(t); t.r = spawnSync('bash', [sh, 'm', ...cmd, t.ran, t.dir, join(t.other, 'target')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TZ: 'UTC' } });
+  plant(t); t.r = spawnSync('bash', [sh, 'm', ...cmd, t.ran, t.dir, join(t.other, 'target')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TZ: 'UTC', ...(typeof env === 'function' ? env(t) : env) } });
   return t;
 }
 
@@ -56,4 +56,16 @@ test('the logged command does not have Ctrl-C (SIGINT) ignored', { skip: NO_SCRI
   const t = run('dir', () => {}, ['sh', '-c', 'grep ^SigIgn: /proc/self/status > "$0"']);
   assert.equal(t.r.status, 0, t.r.stderr); const m = fs.readFileSync(t.ran, 'utf8').match(/^SigIgn:\s+([0-9a-f]+)/);
   assert.ok(m, 'no SigIgn line'); assert.equal(BigInt('0x' + m[1]) & 2n, 0n, `SIGINT ignored: ${m[1]}`);
+});
+test('run-logs/ swapped for a link after the check (by a date run between the check and the open) cannot move the log', { skip: NO_SCRIPT }, () => {
+  // run-log.sh's first date call comes after fd 4 pins run-logs/ and before the log is opened through it.
+  const t = run('dir', ({ dir, other }) => {
+    const bin = join(dirname(dir), 'bin'), real = spawnSync('sh', ['-c', 'command -v date'], { encoding: 'utf8' }).stdout.trim();
+    fs.mkdirSync(bin); fs.writeFileSync(join(bin, 'date'), `#!/bin/sh\n[ -e "${bin}/done" ] || { : > "${bin}/done"; mv "${dir}" "${dir}.x"; ln -s "${other}" "${dir}"; }\nexec ${real} "$@"\n`);
+    fs.chmodSync(join(bin, 'date'), 0o755);
+  }, CMD, ({ dir }) => ({ PATH: `${join(dirname(dir), 'bin')}:${process.env.PATH}` }));
+  assert.equal(t.r.status, 3, t.r.stderr); assert.ok(fs.lstatSync(t.dir).isSymbolicLink(), 'the shim did not swap');
+  assert.deepEqual(fs.readdirSync(t.other), [], 'the log went through the link');
+  const logs = fs.readdirSync(`${t.dir}.x`);
+  assert.equal(logs.length, 1); assert.match(fs.readFileSync(join(`${t.dir}.x`, logs[0]), 'utf8'), /\nexit: 3\nended: .+\n$/);
 });

@@ -19,7 +19,8 @@
       "Edit(./.claude/settings*.json)",
       "Edit(~/.local/bin/**)",
       "Edit(~/.zshenv)",
-      "Edit(~/code/*/*/.claude/settings*.json)"
+      "Edit(~/code/*/*/.claude/settings*.json)",
+      "Edit(~/code/*/*/.claude/hooks/**)"
     ]
   },
   "sandbox": {

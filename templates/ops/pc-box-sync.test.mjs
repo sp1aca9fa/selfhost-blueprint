@@ -130,6 +130,7 @@ exec "$@"`);
 });
 afterEach(() => {
   assert.equal(pwned(), '', 'something ran a planted hook, filter or command');
+  spawnSync('chmod', ['-R', 'u+w', T]); // installer() leaves its tree read-only
   fs.rmSync(T, { recursive: true, force: true });
 });
 
@@ -701,6 +702,10 @@ function installer() {
   fs.cpSync(PCSRC, join(src, 'pc'), { recursive: true });
   fs.copyFileSync(join(VM, 'claude-vm-git.sh'), join(src, 'claude-vm-git.sh'));
   w(join(src, 'guest/repos.conf'), '# test\nacme/app public\nacme/tool private app tool tool\nacme/gone public\n');
+  // read-only as in the base clone (W158 fix round 2: the install refuses a writable tree)
+  for (const f of ['claude-vm-git.sh', 'guest/repos.conf', 'pc/pc-box-sync.service', 'pc/pc-box-sync.timer']) fs.chmodSync(join(src, f), 0o444);
+  for (const f of ['pc/pc-box-sync.sh', 'pc/pc-box-sync-install.sh']) fs.chmodSync(join(src, f), 0o555);
+  for (const d of ['pc', 'guest', '.']) fs.chmodSync(join(src, d), 0o555);
   return join(src, 'pc/pc-box-sync-install.sh');
 }
 const inst = (s, args, env = {}) => {
@@ -708,6 +713,22 @@ const inst = (s, args, env = {}) => {
   return { code: p.status, out: p.stdout + p.stderr };
 };
 const KEYB64 = 'AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxB';
+
+test('W158 fix round 2: the install refuses a tree the owner (and so a session) can write, file or folder; --key and --uninstall do not check', () => {
+  const s = installer(), src = join(T, 'bp/templates/ops/claude-vm');
+  for (const [p, mode] of [['claude-vm-git.sh', 0o644], ['guest/repos.conf', 0o644], ['guest', 0o755], ['.', 0o755], ['pc', 0o755], ['pc/pc-box-sync.sh', 0o755]]) {
+    fs.chmodSync(join(src, p), mode);
+    const r = inst(s, ['box', 'owner', 'ssh-ed25519', KEYB64, HC]);
+    assert.equal(r.code, 1, `${p}: ${r.out}`);
+    assert.match(r.out, /run it from the base clone \(~\/code\/<group>\/selfhost-blueprint-base\), not a checkout sessions can write \(\S+ is writable\)/);
+    assert.ok(!fs.existsSync(join(PCR, 'usr/local/lib/pc-box-sync')), `${p}: installed anyway`);
+    fs.chmodSync(join(src, p), p.endsWith('.sh') || !p.includes('.') || p === '.' ? 0o555 : 0o444);
+  }
+  fs.chmodSync(join(src, 'claude-vm-git.sh'), 0o644);
+  fs.rmSync(join(PCH, '.ssh'), { recursive: true });
+  const k = inst(s, ['--key']);
+  assert.equal(k.code, 0, k.out);
+});
 
 test('install: the key, the conf from repos.conf (a submodule resolved, a missing repo skipped), the files, the settings entries; uninstall undoes exactly those', () => {
   const s = installer();

@@ -44,9 +44,13 @@ with the owner's rights. Check from a session: `test -w tools/land-all.sh` fails
 
 So are `templates/ops/run-log.sh` (each owner step runs through it) and `templates/ops/claude-vm/pc/` (its
 installer runs with sudo), and the Edit tool is denied `~/.local/bin/**`, `~/.zshenv` and each repo's
-`.claude/settings*.json` under `~/code/<group>/` (one that turned the sandbox off would undo every deny) (W158; a
-machine merged before it adds them with W158's paste). The installer also copies `../claude-vm-git.sh` and reads
-`../guest/repos.conf`, which stay writable: it is run only from the base clone (`docs/claude-vm.md` section 9).
+`.claude/settings*.json` and `.claude/hooks/**` under `~/code/<group>/` (a settings file that turned the sandbox off
+would undo every deny; a hook runs outside the sandbox) (W158; a machine merged before it adds them with W158's
+paste). Only repos at that depth: a nested repo's `.claude/` and a project's `.mcp.json` are not covered (global
+W164). The installer also copies `../claude-vm-git.sh` and reads `../guest/repos.conf`, which stay writable in the
+main checkout: it runs only from the base clone and refuses a tree the owner can write (`docs/claude-vm.md` section
+9). The base clone is not a reviewed copy: it holds whatever the owner pushed, session commits included, so the
+push is the gate (a guard on denied paths at push: global W163).
 Changes to them go as patches the owner applies, as for `tools/`; the land queue and a patch rewritten after
 review still reach them unreviewed (apply steps use `git apply --include=<reviewed paths>`; global W163). Moving one: the owner's W158 undo, the move (a deny makes each folder above it a mount
 point, so `git mv` fails part way), then a paste for the new path.

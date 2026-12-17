@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # pc-box-sync-install (W111 plan piece 5; docs/claude-vm.md section 9): the owner runs it in a WSL terminal
-# from the blueprint's main checkout, outside any Claude session.
+# from the blueprint's base clone (read-only; the install refuses a writable tree), outside any Claude session.
 #   pc-box-sync-install.sh --key     makes ~/.ssh/box-sync if missing, prints its .pub line (for claude-vm add-pc-key)
 #   pc-box-sync-install.sh <box> <box user> ssh-ed25519 <b64> <ping url>     the box's tailnet name, its owner
 #       user, the host key add-pc-key printed, the PC's healthchecks.io check: writes /etc/pc-box-sync.conf
@@ -96,6 +96,13 @@ case "${1:-}" in
 esac
 [ $# = 5 ] && [ "$3" = ssh-ed25519 ] || usage
 BOX="$1" BU="$2" HK="$4" HC="$5"
+# W158 fix round 2: what it installs as root comes only from a tree no one can write (the base clone's files are
+# 0444 in r-x folders); a checkout sessions can write is refused, files and folders both (a writable folder lets
+# a file be swapped between this check and the install).
+for p in "$HERE" "$HERE/.." "$HERE/../guest" "$HERE/pc-box-sync.sh" "$HERE/pc-box-sync.service" "$HERE/pc-box-sync.timer" \
+  "$HERE/../claude-vm-git.sh" "$HERE/../guest/repos.conf"; do
+  [ ! -w "$p" ] || die "run it from the base clone (~/code/<group>/selfhost-blueprint-base), not a checkout sessions can write ($p is writable)"
+done
 [[ "$BOX" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || die "'$BOX' is not a host name"
 [[ "$BU" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "'$BU' is not a user name"
 [[ "$HK" =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2}$ ]] || die "the host key is not an ed25519 key (copy add-pc-key's line)"
