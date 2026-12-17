@@ -73,11 +73,12 @@ export const testHooks = {};
 // No GIT_* variable passed on: an exported GIT_DIR or GIT_WORK_TREE would point git at another repo.
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args];
-function git(cwd, args, raw = false) {
-  const out = execFileSync('git', gitArgs(args), { cwd, env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 << 20 });
+function git(cwd, args, raw = false, input = undefined) {
+  testHooks.git?.(cwd, args);
+  const out = execFileSync('git', gitArgs(args), { cwd, env: gitEnv(), input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 16 << 20 });
   return raw ? out : out.toString('utf8');
 }
-const gitOk = (cwd, args) => spawnSync('git', gitArgs(args), { cwd, env: gitEnv(), stdio: 'ignore' }).status === 0;
+const gitOk = (cwd, args) => { testHooks.git?.(cwd, args); return spawnSync('git', gitArgs(args), { cwd, env: gitEnv(), stdio: 'ignore' }).status === 0; };
 
 /**
  * Lines that would read as the owner's, after NFKC and case folding (so a fullwidth ＞ｏｗｎｅｒ is one): a
@@ -149,9 +150,39 @@ export const subjectOf = (e) => `${e.for ? MARK : 'vm-todo: '}${e.note !== undef
 export function marked(cwd, commit) {
   if (git(cwd, ['cat-file', '-t', commit]).trim() !== 'commit') return false;
   if (Number(git(cwd, ['cat-file', '-s', commit])) > LIMITS.commit) return false;
-  const raw = git(cwd, ['cat-file', 'commit', commit], true);
-  const cut = raw.indexOf('\n\n');
-  return cut >= 0 && raw.subarray(cut + 2).toString('utf8').startsWith(MARK);
+  return markIn(git(cwd, ['cat-file', 'commit', commit], true));
+}
+const markIn = (raw) => { const cut = raw.indexOf('\n\n'); return cut >= 0 && raw.subarray(cut + 2).toString('utf8').startsWith(MARK); };
+
+/**
+ * W160 (W159 triage item 9): marked() for all of a repo's refs in two git calls whatever their number, the same bytes
+ * and predicate: each one's type and size (cat-file --batch-check), then the commits of at most LIMITS.commit bytes
+ * (cat-file --batch). Not one for-each-ref: its %(objecttype) stops the whole listing on one missing object, where each
+ * ref must stay alone. Map sha -> mark; a sha left out (missing, or the batch failed) the caller reads alone with
+ * marked(), so its error stays that ref's own, as before.
+ */
+export function markedAll(cwd, shas) {
+  const got = new Map();
+  const want = new Set(shas);
+  if (!want.size) return got;
+  try {
+    const small = [];
+    for (const l of git(cwd, ['cat-file', '--batch-check'], false, `${[...want].join('\n')}\n`).split('\n')) {
+      const [sha, type, size] = l.split(' ');
+      if (size === undefined || !want.has(sha)) continue; // "<sha> missing"
+      if (type === 'commit' && Number(size) <= LIMITS.commit) small.push([sha, Number(size)]);
+      else got.set(sha, false);
+    }
+    const raw = small.length ? git(cwd, ['cat-file', '--batch'], true, `${small.map(([sha]) => sha).join('\n')}\n`) : null;
+    let at = 0;
+    for (const [sha, size] of small) {
+      const eol = raw.indexOf(10, at);
+      if (raw.subarray(at, eol).toString() !== `${sha} commit ${size}`) throw new Error('unexpected batch output');
+      got.set(sha, markIn(raw.subarray(eol + 1, eol + 1 + size)));
+      at = eol + 2 + size;
+    }
+  } catch { return new Map(); }
+  return got;
 }
 
 // A path's real form, or the resolved one when it does not exist (then it matches nothing real).
@@ -168,16 +199,19 @@ const real = (p) => { try { return realpathSync(p); } catch { return resolve(p);
  */
 export function globalCheck(indexPath, given, { conf = '/etc/pc-box-sync.conf', todoConf = fileURLToPath(new URL('./claude-vm/guest/todo.conf', import.meta.url)) } = {}) {
   const lines = [];
+  const skipped = []; // W160: [{ r, why }], a repo not read and why, for its notice item
   const rowsOf = (path) => readFileSync(path, 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).filter((p) => p[0] && !p[0].startsWith('#'));
   let todo;
   try { todo = rowsOf(todoConf).filter((p) => p[1] !== GLOBAL_INDEX); } catch {
-    return { lines: [`global: cannot read ${todoConf}: no other repo read`], repos: [] };
+    return { lines: [`global: cannot read ${todoConf}: no other repo read`], repos: [], skipped: [] };
   }
   let map;
   try { map = new Map(rowsOf(conf).filter((p) => p.length === 3 && !p[0].includes('=')).map((p) => [p[0], p[1]])); } catch {
-    return { lines: [`global: cannot read ${conf}: no other repo read`], repos: [] };
+    return { lines: [`global: cannot read ${conf}: no other repo read`], repos: [], skipped: [] };
   }
-  for (const [r] of todo) if (!map.has(r)) lines.push(`global: cannot map ${r} through ${conf}: not read`);
+  for (const [r] of todo) {
+    if (!map.has(r)) { lines.push(`global: cannot map ${r} through ${conf}: not read`); skipped.push({ r, why: 'the pc-box-sync conf has no row for it' }); }
+  }
   const wanted = new Map(todo.filter(([r]) => map.has(r)).map(([r, index]) => [real(map.get(r)), { r, index }]));
   const repos = [];
   const seen = new Set();
@@ -186,8 +220,12 @@ export function globalCheck(indexPath, given, { conf = '/etc/pc-box-sync.conf', 
     if (!wanted.has(top)) lines.push(`global: ${p} is not a private list repo of todo.conf: not read`);
     else if (!seen.has(top)) { seen.add(top); repos.push({ p, top, ...wanted.get(top) }); }
   }
-  for (const [top, { r }] of wanted) if (!seen.has(top)) lines.push(`global: ${r} (${top}) has a list in todo.conf but is not in vmGlobalRepos: its marked entries are not read`);
-  return { lines, repos };
+  for (const [top, { r }] of wanted) {
+    if (seen.has(top)) continue;
+    lines.push(`global: ${r} (${top}) has a list in todo.conf but is not in vmGlobalRepos: its marked entries are not read`);
+    skipped.push({ r, why: 'it is not in the global list\'s vmGlobalRepos' });
+  }
+  return { lines, repos, skipped };
 }
 
 const listRefs = (at) => git(at, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes/box/vm', 'refs/remotes/origin/vm']);
@@ -204,7 +242,7 @@ function switchOff(top, index) {
   } catch { return 'its list\'s vmIngest is off'; } // no folder or no _config.json: the default, off
   if (!on(readFileSync(join(top, rel, '_config.json'), 'utf8'))) return 'its list\'s vmIngest is off';
   let main = '';
-  try { main = git(top, ['show', `refs/heads/main:${rel}/_config.json`]); } catch { /* not on main */ }
+  try { main = git(top, ['cat-file', 'blob', `refs/heads/main:${rel}/_config.json`]); } catch { /* not on main */ } // W160: no show (textconv, pager)
   return on(main) ? null : 'its list\'s vmIngest is off on main';
 }
 
@@ -212,19 +250,22 @@ function switchOff(top, index) {
  * W159: the repos of globalCheck the global list reads, each checked as the build reads it (fix round 2, cr-N2: the
  * build and global-check share it): its repository's top folder, its refs listable (triage 1 fix 3; first, since a
  * broken ref store hides main too; names only, no entry read), its own list's switch on (switchOff). Each skip a line
- * to `say`. [{ p, top, r, refs }], refs the for-each-ref output.
+ * to `say`, and (W160) to `skip` as { r, why } for its notice item. [{ p, top, r, refs }], refs the for-each-ref output.
  */
-function readable(repos, say) {
+function readable(repos, say, skip = () => {}) {
   const ok = [];
   for (const { p, top, r, index } of repos) {
     let shown = '';
     try { shown = real(git(top, ['rev-parse', '--show-toplevel']).trim()); } catch { /* not a repository */ }
-    if (shown !== top) { say(`global: ${p} is not a repository's top folder: its entries are not read`); continue; }
+    if (shown !== top) {
+      say(`global: ${p} is not a repository's top folder: its entries are not read`);
+      skip({ r, why: 'its folder is not its repository\'s top folder' });
+      continue;
+    }
     let refs;
-    try { refs = listRefs(top); } catch { say(`global: ${p}: cannot list its refs: not read`); continue; }
+    try { refs = listRefs(top); } catch { say(`global: ${p}: cannot list its refs: not read`); skip({ r, why: 'its refs cannot be listed' }); continue; }
     const off = switchOff(top, index);
-    if (off) say(`global: ${r}: ${off}: not read`);
-    else ok.push({ p, top, r, refs });
+    if (off) { say(`global: ${r}: ${off}: not read`); skip({ r, why: off }); } else ok.push({ p, top, r, refs });
   }
   return ok;
 }
@@ -332,46 +373,57 @@ function fileAll(indexPath, config, cwd, now, out, say, opts) {
   const dir = itemsDir(indexPath);
   const ledgerPath = join(dir, LEDGER);
   const date = localDate(now);
-  // key -> Map(commit sha -> { cwd, remote, repo }): keyed by the bare sha (R1), so the ledger skip and lines see shas;
-  // repo: todo.conf's name of another repo (triage 1 fix 7), undefined for the list's own.
-  const entries = new Map();
-  // Keys of another repo skipped whole this run (fix round 2): mixed, a commit of it unmarked (adv-N2: its own list
-  // refuses the key with its notice, so the marked half is never filed here; no line, no ledger line); held, a ref of it
-  // unreadable (adv-N3: never filed with a commit missing; one waiting, no ledger line, tried again next run).
-  const mixed = new Set();
-  const held = new Set();
-  const scan = (at, refs, only, repo) => {
-    for (const line of refs.split('\n').filter(Boolean)) {
-      const [name, sha] = line.split(' ');
-      const m = REF.exec(name);
-      if (!m) continue; // not a todo-file entry name
-      if (only) {
-        try {
-          if (!only(sha)) { mixed.add(m[2]); continue; } // another repo's unmarked entry: no line, no count (F5)
-        } catch (err) {
-          say(`waiting vm/todo-${m[2]}: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
-          held.add(m[2]);
-          if (!entries.has(m[2])) entries.set(m[2], new Map()); // counted even when no ref of it read
-          continue;
-        }
-      }
-      if (!entries.has(m[2])) entries.set(m[2], new Map());
-      if (!entries.get(m[2]).has(sha)) entries.get(m[2]).set(sha, { cwd: at, remote: m[1], repo });
-    }
-  };
-  scan(cwd, listRefs(cwd), null);
-  if (config.vmGlobal === true) { // the global list: then the marked entries of the repos vmGlobalRepos names
-    const gc = globalCheck(indexPath, config.vmGlobalRepos ?? [], opts);
-    for (const l of gc.lines) say(l);
-    for (const { top, r, refs } of readable(gc.repos, say)) scan(top, refs, (sha) => marked(top, sha), r);
-  }
-  const ledger = new Map(); // key -> commits recorded
+  const ledger = new Map(); // key -> commits recorded (read first, W160: a ref of a key it holds may be unreadable)
   if (existsSync(ledgerPath)) {
     for (const l of readFileSync(ledgerPath, 'utf8').split('\n').filter(Boolean)) {
       const [k, , c] = l.split(' ');
       if (!ledger.has(k)) ledger.set(k, new Set());
       ledger.get(k).add(c);
     }
+  }
+  // key -> Map(commit sha -> { cwd, remote, repo }): keyed by the bare sha (R1), so the ledger skip and lines see shas;
+  // repo: todo.conf's name of another repo (triage 1 fix 7), undefined for the list's own.
+  const entries = new Map();
+  // Another repo's key is skipped whole in that repo alone (W160 item 1, adv round 3; fix round 2 before it): mixed, a
+  // commit of it unmarked there (adv-N2: that repo's list refuses the key with its notice; no line, no ledger line), or held,
+  // a ref of it unreadable there (adv-N3: one waiting, no ledger line, tried again next run). A mixed key's commits from
+  // other repos are still read: one repo's state never silences another's entry, and a key from two repos is one key, two
+  // commits. A held key not in the ledger waits whole, in every repo, until it reads (W160 review 1: else its held entry,
+  // once readable, would be a silent key-reused refusal). `held`: the keys held in some repo.
+  const held = new Set();
+  const scan = (at, refs, repo) => {
+    const rows = refs.split('\n').map((l) => l.split(' ')).map(([name, sha]) => [REF.exec(name), sha]).filter(([m]) => m); // todo-file names
+    const marks = repo === undefined ? null : markedAll(at, rows.map(([, sha]) => sha)); // one batch per repo
+    const here = new Map(); // key -> [[sha, remote]], this repo's
+    const skip = new Set();
+    for (const [m, sha] of rows) {
+      if (marks) {
+        try {
+          if (!(marks.get(sha) ?? marked(at, sha))) { skip.add(m[2]); continue; } // an unmarked entry: no line, no count (F5)
+        } catch (err) {
+          skip.add(m[2]);
+          held.add(m[2]);
+          // A key the ledger holds: no line (W160); a new commit of it is never filed (key reused), so nothing waits.
+          if (!ledger.has(m[2])) say(`waiting vm/todo-${m[2]}: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
+          continue;
+        }
+      }
+      if (!here.has(m[2])) here.set(m[2], []);
+      here.get(m[2]).push([sha, m[1]]);
+    }
+    for (const [key, list] of here) {
+      if (skip.has(key)) continue;
+      if (!entries.has(key)) entries.set(key, new Map());
+      for (const [sha, remote] of list) if (!entries.get(key).has(sha)) entries.get(key).set(sha, { cwd: at, remote, repo });
+    }
+  };
+  scan(cwd, listRefs(cwd));
+  const unread = []; // W160: the repos not read, [{ r, why }], each with its notice item (after the entries)
+  if (config.vmGlobal === true) { // the global list: then the marked entries of the repos vmGlobalRepos names
+    const gc = globalCheck(indexPath, config.vmGlobalRepos ?? [], opts);
+    for (const l of gc.lines) say(l);
+    unread.push(...gc.skipped);
+    for (const { top, r, refs } of readable(gc.repos, say, (x) => unread.push(x))) scan(top, refs, r);
   }
   let wrote = false;
   const record = (key, blob, commit, what) => {
@@ -380,13 +432,16 @@ function fileAll(indexPath, config, cwd, now, out, say, opts) {
   };
   const notices = [];
   const project = config.vmGlobal !== true && basename(indexPath) !== GLOBAL_INDEX;
-  for (const key of [...entries.keys()].sort()) { // oldest key first (its first part is the time)
-    const commits = entries.get(key);
+  for (const key of [...new Set([...entries.keys(), ...held])].sort()) { // oldest key first (its first part is the time)
+    const commits = entries.get(key) ?? new Map();
     const branch = `vm/todo-${key}`;
-    if (held.has(key)) { out.waiting += 1; continue; }
-    if (mixed.has(key)) continue;
     const known = ledger.get(key);
+    // The ledger before the hold (W160): a key filed long ago with a ref now unreadable is done, no waiting each run.
     if (known && [...commits.keys()].every((c) => known.has(c))) continue;
+    if (held.has(key) && !known) out.waiting += 1;
+    // Held in any repo and never filed: the whole key waits (W160 review 1): filing it from another repo would turn the
+    // held repo's entry, once readable, into a silent key-reused refusal.
+    if (!commits.size || (held.has(key) && !known)) continue;
     const no = (why, blob = '-', plain = why) => {
       // The notice first (it is found again by its mark, so a stop before the ledger line makes no second one);
       // a key refused before (key reused) had its notice, or its item.
@@ -459,6 +514,17 @@ function fileAll(indexPath, config, cwd, now, out, say, opts) {
         say(`waiting ${branch}: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
         out.waiting += 1;
       }
+    }
+  }
+  // W160: each repo not read gets one notice item per cause, found again by its mark (closed ones in detail/ too).
+  for (const { r, why } of unread) {
+    try {
+      const n = repoNotice(indexPath, dir, config, r, why, date);
+      if (n.had) continue;
+      if (n.id) notices.push(n.id);
+      say(n.id ? `notice ${n.id} for ${r} not read` : `no notice for ${r} not read: ${n.why}`);
+    } catch (err) { // a passing error: tried again next run
+      say(`no notice for ${r} not read: error: ${String(err.message).split('\n')[0].slice(0, 200)}`);
     }
   }
   const fwd = out.forwarded ? `, ${out.forwarded} forwarded to the global list` : '';
@@ -596,16 +662,30 @@ function noticePrefix(indexPath, dir, config) {
  * { id } or { why } when it cannot be filed (no comment section, no id in the list to take a prefix from).
  */
 function notice(indexPath, dir, config, key, branch, plain, date, repos) {
-  const mark = `Claude's VM pushed the entry ${key} `;
-  const had = findMark(dir, new RegExp(`^${mark}`, 'm'));
-  if (had) return { id: had };
+  const day = localDate(new Date(Number(KEY.exec(key)[1]) * 1000));
+  return noticeItem(indexPath, dir, config, `Claude's VM pushed the entry ${key} `, `A VM entry from ${day} was refused`, [
+    `${repos ? `in ${repos} ` : ''}(branch ${branch}, made ${day}); this PC refused it: ${plain}.`, '',
+    'Nothing of it was filed and its text is not shown here; it stays on that branch, as data. Close this with done once seen.'], date);
+}
+
+// W160: the notice of a repo the global list does not read (globalCheck, readable): its todo.conf name and the cause in
+// the filer's words, once per repo and cause (the mark), so a forwarded entry cannot wait unseen.
+function repoNotice(indexPath, dir, config, r, why, date) {
+  return noticeItem(indexPath, dir, config, `The global list does not read ${r}: ${why}.`, 'A repo\'s VM entries are not read here', [
+    ' Its entries for the global list (todo-file --for global) wait on their branches, unread and not lost, until this is',
+    'fixed. Close this with done once seen; it is not filed again for the same repo and cause.'], date);
+}
+
+// A notice: the item whose text has `mark` at a line's start ({ id, had }), else a new comment item in VM_GROUP, its
+// body the mark followed by `rest` ({ id }), or { why } when it cannot be filed (no comment section, no id prefix).
+function noticeItem(indexPath, dir, config, mark, title, rest, date) {
+  const had = findMark(dir, new RegExp(`^${mark.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm'));
+  if (had) return { id: had, had: true };
   if (!config.sections.some((s) => s.kind === 'comment')) return { why: 'this list has no comment section' };
   const prefix = noticePrefix(indexPath, dir, config);
   if (!prefix) return { why: 'no id in this list to take an id prefix from' };
-  const day = localDate(new Date(Number(KEY.exec(key)[1]) * 1000));
-  const body = [`${mark}${repos ? `in ${repos} ` : ''}(branch ${branch}, made ${day}); this PC refused it: ${plain}.`, '',
-    'Nothing of it was filed and its text is not shown here; it stays on that branch, as data. Close this with done once seen.'].join('\n');
-  return { id: basename(newItem(indexPath, 'comment', prefix, `A VM entry from ${day} was refused`, date, { body, group: VM_GROUP }), '.md') };
+  const body = [`${mark}${rest[0]}`, ...rest.slice(1)].join('\n');
+  return { id: basename(newItem(indexPath, 'comment', prefix, title, date, { body, group: VM_GROUP }), '.md') };
 }
 
 // W159: `node actions-ingest.mjs global-check <global-actions.md> [--conf <path>]`, for the switch step: the

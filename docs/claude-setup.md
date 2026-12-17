@@ -431,9 +431,18 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   it on). An unreadable todo.conf or pc-box-sync conf reads no other repo (its own entries still
   file). A skipped repo's entries stay on their branches and file once it is fixed: so a project's
   global entries wait until that project has the new `actions-ingest.mjs` copied in and its own
-  `vmIngest` on. Within a read repo, a key with any unmarked commit is left whole (its own list
-  refuses it, with the notice), and a key with a ref that cannot be read waits whole that run (one
-  `waiting`, no ledger line). `node templates/ops/actions-ingest.mjs global-check
+  `vmIngest` on. Each repo skipped for one of these causes, or listed in todo.conf but missing from
+  `vmGlobalRepos`, also gets one comment item in the VM group (`The global list does not read <repo>:
+  <cause>.`, `ingest: notice <id> for <repo> not read`), found again by that line, so it is filed
+  once per repo and cause, even after it is closed (W160): a closed notice means seen, not raised
+  again; the cause's line still prints on every run. An unreadable conf gets no notice item, only
+  its line. Within a read repo, a key with any unmarked commit is left out for that repo alone (its
+  own list refuses it, with the notice): the same key's marked commits from another repo are still
+  filed. A key with a ref that cannot be read in any repo waits whole, in every repo, until it reads
+  (one `waiting`, no ledger line; none at all for a key the ledger already holds). A key with marked
+  commits in two repos is refused as one key, two commits, with its notice. The marks of a repo's
+  refs are read in two git calls whatever their number (`cat-file --batch-check`, then `--batch`;
+  if that fails, each ref alone). `node templates/ops/actions-ingest.mjs global-check
   private/global-actions.md [--conf <path>]` (in the blueprint) runs the same checks alone, every
   per-repo one included, after checking the list holds `"vmGlobal": true` (`global-check: ok, <n>
   repos`, exit 0, else the lines and exit 1): run it when turning `vmGlobal` on and after adding a
