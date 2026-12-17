@@ -6,6 +6,7 @@
 #   the VM's size of the branch over it (refused above PUSH_MAX_MB); free space (PUSH_FREE_FLOOR_GB plus
 #   twice the size); the branch fetched under ulimit -f with every object checked, its size checked again;
 #   a fast-forward of GitHub's <target>; no commit touches a trust path (no override: merge those at the
+#   PC); for a public repo, no new file or message holds a private repo's text (W157: push those from the
 #   PC); the commits shown; "yes" typed; pushed without --force.
 # BOX_PUSH_TEST_REMOTE (only `claude-vm verify`, plan section 12 step 5): a bare repo the verify driver made,
 # exactly <home>/.local/share/claude-vm/verify-push-<8 hex>/remote.git and yours, stands in for GitHub (no
@@ -60,10 +61,19 @@ if [ -n "$TR" ]; then
   [[ "${t%/remote.git}" =~ ^[0-9a-f]{8}$ ]] && [ "$TR" = "$H/.local/share/claude-vm/verify-push-${t%/remote.git}/remote.git" ] &&
     [ -d "$TR" ] && [ ! -L "$TR" ] && [ -O "$TR" ] || fail "BOX_PUSH_TEST_REMOTE is not a test remote verify made"
   GHURL="$TR" GHX=(-c protocol.file.allow=always) MD="${TR%/remote.git}/mirrors"
+  # W157 plan D4 (R3): the private-content step's corpus is two stand-ins verify made beside the remote, their
+  # kinds as their names say; never GitHub.
+  CS="${TR%/remote.git}/corpus-src"
+  for x in private public; do
+    [ -d "$CS/$x.git" ] && [ ! -L "$CS/$x.git" ] && [ -O "$CS/$x.git" ] || fail "BOX_PUSH_TEST_REMOTE has no corpus stand-in $CS/$x.git"
+  done
+  PG_CLIST=("private private $CS/private.git" "public public $CS/public.git")
   echo "$NAME: TEST: $TR stands in for GitHub; nothing goes to GitHub"
 else
   [ -r "$KEY" ] || fail "no push key at $KEY (see box-push --help)"
+  corpus_list git@github.com: .git
 fi
+CD="$MD/corpus"
 M="$MD/$REPO.git"
 mkdir -p "$MD"
 chmod 700 "$MD"
@@ -80,8 +90,10 @@ cleanup() {
 trap cleanup EXIT
 gh() { hgit "$GHSSH" "${GHX[@]}" "$@"; }
 mg() { hgit "$VMSSH" -C "$M" "$@"; }
+# step 7's corpus: every repo over the same key and connection (the owner's key reads them all)
+cg() { shift; gh "$@"; }
 
-# Steps 1-6 (the header's list, up to the trust paths): claude-vm-git.sh's push_gates, shared with the push
+# Steps 1-7 (the header's list, up to the private content): claude-vm-git.sh's push_gates, shared with the push
 # gate's runner; the trust paths it found are refused here. A plain statement only (R4: under if, ||, && or $( ) bash would turn set -e off inside it).
 push_gates
 [ "$PG_NEW" = 1 ] || exit 0
@@ -91,7 +103,7 @@ if [ -s "$T/bad" ]; then
   fail "trust paths in $BR: nothing pushed"
 fi
 
-# 7. Show, ask, push. Text from the VM is shown with control characters replaced.
+# 8. Show, ask, push. Text from the VM is shown with control characters replaced.
 n="$(mg rev-list --count refs/vm/incoming --not "${PG_EXCL[@]}")" || fail "cannot count the commits of $BR"
 echo "$NAME: $n commit(s) from the VM's $BR to $SLUG $TG$([ "$PG_HAS_TG" = 1 ] || echo " (a new branch)"):"
 mg log --stat --no-color --no-textconv --no-ext-diff --no-show-signature --format='%n%H%nAuthor: %an <%ae>%nDate:   %ad%n%n%w(0,4,4)%B' \

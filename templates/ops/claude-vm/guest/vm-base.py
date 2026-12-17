@@ -8,7 +8,8 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    <out root>/<repo>/<sha> with <repo>/current pointing there and <state>/todo-<repo>.sha naming it. Todo limits:
    names TODO_NAME (a leading _ allowed: _config.json), a dot name skipped (generated records), CLAUDE.md,
    AGENTS.md or .claude in any case refused, at most TODO_DEPTH parts, TODO_FILES files, TODO_TOTAL bytes. No chain
-   check: the sha is the box's, never a ref in the VM's clone (a session can plant one there).
+   check: the sha is the box's, never a ref in the VM's clone (a session can plant one there). Then the list's id
+   index (W157 D2b): <out root>/../todo-ids/<repo>.json, root's 644, holding no text (id_index says what).
 vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
    item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
    read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
@@ -32,6 +33,7 @@ before a file joined PATHS is rewritten at the same sha). Last line "<kind> <sha
 "vm-base: FAIL: <why>", exit 1, current untouched.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -51,6 +53,11 @@ TODO_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
 TODO_BAD = {"claude.md", "agents.md", ".claude"}
 TODO_DEPTH, TODO_FILES, TODO_TOTAL = 6, 2000, 16 << 20
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+# The to-do id index (W157 D2b, moved here from todo-file.py so there is one derivation): todo-file reads it, never a
+# list's copy, since each session reads only its own lists' copies.
+VM_KINDS = ["step", "decision", "comment", "idea"]  # _config.json "vmKinds" when it holds none
+INDEX_KINDS = ["step", "check", "decision", "comment", "idea"]  # actions-index.mjs DEFAULT_CONFIG's sections
+ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
 BATCH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vm-git-batch.sh")
 
 
@@ -284,7 +291,65 @@ def todo_main(gitdir, sha, repo, root, state, paths):
             files = take(objs, commit_fields(objs.get(sha, "commit"))[0], "todo", paths)
         finally:
             objs.close()
-    return finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}")
+    finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}")
+    put_index(os.path.join(os.path.dirname(root), "todo-ids"), repo, id_index(os.path.join(out, sha), paths, sha))
+    return 0
+
+
+def id_index(copy, paths, sha):
+    """What todo-file checks an entry against, from the copy just installed (W157 D2b, the derivation todo-file's
+    copy_of held before): the kinds an entry may have (vmKinds, minus waiting, that are sections; no _config.json:
+    actions-index.mjs's default sections), every section's kind, the id prefixes the items use (their head's id:
+    line) and the ids of <id>.md and detail/<id>.md. No title and no text. A copy it cannot read gives an index
+    holding only the error's class: todo-file then refuses every entry for that list, as before."""
+    if len(paths) < 2:
+        return {"sha": sha, "error": "no actions folder"}
+    d = os.path.join(copy, paths[1])
+    try:
+        try:
+            with open(f"{d}/_config.json", encoding="utf-8") as f:
+                config = json.load(f)
+            sections = {s["kind"] for s in config["sections"]}
+        except FileNotFoundError:
+            config, sections = {}, set(INDEX_KINDS)
+        vm = config.get("vmKinds")
+        if not (isinstance(vm, list) and all(isinstance(k, str) for k in vm)):
+            vm = VM_KINDS  # missing or not a list of kinds: the default; the PC refuses what its config does not allow
+        kinds = {k for k in vm if k != "waiting" and k in sections}
+        prefixes, ids = set(), set()
+        for sub in (d, f"{d}/detail"):
+            for n in sorted(os.listdir(sub)) if os.path.isdir(sub) else []:
+                if not (n.endswith(".md") and os.path.isfile(f"{sub}/{n}")):
+                    continue
+                if ID.match(n[:-3]):
+                    ids.add(n[:-3])
+                if sub == d:
+                    with open(f"{d}/{n}", encoding="utf-8", errors="replace") as f:
+                        head = f.read(4096).split("\n---", 1)[0]
+                    m = re.search(r"^id: *(\S+)$", head, re.M)
+                    if m and ID.match(m.group(1)):
+                        prefixes.add(ID.match(m.group(1)).group(1))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return {"sha": sha, "error": e.__class__.__name__}
+    return {"sha": sha, "kinds": sorted(kinds), "sections": sorted(sections), "prefixes": sorted(prefixes), "ids": sorted(ids)}
+
+
+def put_index(folder, repo, data):
+    """<folder>/<repo>.json, root's 644 in a 755 folder of root's (tmp, rename); a link there is refused."""
+    if os.path.islink(folder) or (os.path.lexists(folder) and not os.path.isdir(folder)):
+        raise Refused(f"{folder} is not a folder (a link?)")
+    if not os.path.lexists(folder):
+        os.mkdir(folder, 0o755)
+    os.chmod(folder, 0o755)
+    t, dest = os.path.join(folder, f".{repo}.json.new"), os.path.join(folder, f"{repo}.json")
+    if os.path.lexists(t):
+        os.unlink(t)
+    f = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(f, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+        fh.write("\n")
+    os.chmod(t, 0o644)
+    os.rename(t, dest)
 
 
 def read_state(state, statename):

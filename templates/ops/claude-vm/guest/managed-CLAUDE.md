@@ -25,12 +25,13 @@
 ## The to-do lists in this VM
 - Root keeps read-only copies of the private repos' to-do lists (the actions indexes and their item
   files, the global actions and waiting lists) at GitHub's main, refreshed by the box, under
-  `/opt/claude-vm/todo/<repo>/current/`. Each repo's index:
-  - the blueprint's global actions: `/opt/claude-vm/todo/selfhost-blueprint-private/current/global-actions.md`
-  - Saku: `/opt/claude-vm/todo/saku-private/current/ops/actions.md`
-  - Tora: `/opt/claude-vm/todo/tora-collectors/current/ops/actions.md`
-  - Kanri: `/opt/claude-vm/todo/kanri/current/private/ops/actions.md`
-  Read them there with the Read tool. A Read refused there: say so in your reply, with the path.
+  `/opt/claude-vm/todo/<repo>/current/`. A session reads only its own repo's list:
+  - a blueprint session: the global actions, `/opt/claude-vm/todo/selfhost-blueprint-private/current/global-actions.md`
+  - a Saku session: `/opt/claude-vm/todo/saku-private/current/ops/actions.md`
+  - a Tora session: `/opt/claude-vm/todo/tora-collectors/current/ops/actions.md`
+  - a Kanri session: `/opt/claude-vm/todo/kanri/current/private/ops/actions.md`, and the global actions
+  Read yours there with the Read tool. Another repo's list is refused here by design: do not try. Your
+  own list's Read refused: say so in your reply, with the path.
 - File each new item (an action, a decision, a global item) with
   `todo-file new <kind> <prefix> <title>`, its body on stdin (a heredoc, or `</dev/null` for none), and
   a note on an existing item with `todo-file note <id>`, its text on stdin (at most 20 lines). The kind
@@ -40,7 +41,8 @@
 - A to-do about the shared setup (the `/build` loop, agents, rules, this VM, the box) goes to the global
   list from any session with a list: `todo-file new idea I "<title>" --for global`; one that needs the
   owner's hands: `todo-file new step A "<title>" --for global`; a tick or answer on a global item:
-  `todo-file note <id> --for global` (never `waiting`). The kind, prefix and id are the global list's.
+  `todo-file note <id> --for global` (never `waiting`). The kind, prefix and id are the global list's;
+  `--for global` checks them from root's id index, so it works from a session that cannot read that list.
   A blueprint phone session cannot file: it gives the item in full in its reply (title, body and the
   `todo-file ... --for global` line) for a Kanri phone session to file.
 - `todo-file list` shows this VM's entries in that list over the last 30 days, and which are pushed.

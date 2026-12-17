@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """The managed and phone settings of Claude's VM (A75 plan section 4), with exact paths.
 
-vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--signin-proxy <ipv4>:<port>]
+vm-settings.py <managed-base.json> <phone-add.json> <claude's home on disk> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--repo-phones <folder> [--todo-share <list>:<repo>]...] [--signin-proxy <ipv4>:<port>]
 
 Why generated: on Linux the sandbox skips glob patterns in denyWrite ("Skipping glob write pattern on
 Linux", Claude Code 2.1.335), so `~/code/*/.git/hooks` would protect nothing. Every write deny is spelled
@@ -15,10 +15,15 @@ The sessions' network (G51, fix 1a): github.com and *.github.com only with --all
 conf's SANDBOX_ALLOW_GITHUB=yes gives (guest-common.sh, settings_args); by default sessions reach GitHub only
 through `claude-vm sync`, outside the sandbox. The base file may not list them itself.
 
-The to-do copies (part 2a, W135 gap 6): with --todo-dir (guest-common.sh write_settings: $OPT/todo, which is
-/opt/claude-vm/todo outside tests) the managed file gets permissions.additionalDirectories ["/opt/claude-vm/todo"],
-the one added folder, so sessions can Read the to-do lists root copies there. Generated here, never taken from
-a base file (both still refuse the key: W98). Before it is written, that folder and its two parents are each
+The to-do copies (part 2a, W135 gap 6; W157 D2): with --todo-dir (guest-common.sh write_settings: $OPT/todo,
+which is /opt/claude-vm/todo outside tests) the managed file denies /opt/claude-vm/todo to sandboxed reads
+(sandbox.filesystem.denyRead, never a Read() rule: allowManagedPermissionRulesOnly would make that one final and
+block every session's own list) and adds no folder. With --repo-phones each top-level repo S of repos.conf gets
+<folder>/phone-<S>.json: the phone file plus permissions.additionalDirectories and sandbox.filesystem.allowRead,
+both exactly /opt/claude-vm/todo/<L> for each list L of S. L is S's when L is a row of todo.conf (beside
+repos.conf) and L = S or L's parent in repos.conf is S, or --todo-share L:S names it. Lists merge across files
+(code.claude.com/docs/en/settings, read 2026-12-17), so only a per-repo file may name a list. Generated here,
+never taken from a base file (both still refuse the key: W98). Before it is written, that folder and its two parents are each
 checked with lstat: a real folder, not a link, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
 no group or other write; a session can then plant nothing there (no skill, no CLAUDE.md). The folder is also
 denied for writes (sandbox and Edit rules). The env key CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD (it would
@@ -228,12 +233,12 @@ def same_as_main(repo):
 
 
 def main(argv):
-    usage = "usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--signin-proxy <ipv4>:<port>]"
+    usage = "usage: vm-settings.py <managed-base> <phone-add> <home> <repos.conf> <out-managed> <out-phone> [--allow-github] [--todo-dir <folder>] [--repo-phones <folder> [--todo-share <list>:<repo>]...] [--signin-proxy <ipv4>:<port>]"
     if len(argv) < 7:
         die(usage)
     base, phone_add, home, conf, out_m, out_p = argv[1:7]
     opts, todo, i = argv[7:], None, 0
-    github, proxy = False, None
+    github, proxy, phones, shares = False, None, None, []
     while i < len(opts):
         if opts[i] == "--allow-github" and not github:
             github, i = True, i + 1
@@ -241,8 +246,14 @@ def main(argv):
             proxy, i = signin_proxy(opts[i + 1]), i + 2
         elif opts[i] == "--todo-dir" and todo is None and i + 1 < len(opts):
             todo, i = todo_dir(opts[i + 1]), i + 2
+        elif opts[i] == "--repo-phones" and phones is None and i + 1 < len(opts):
+            phones, i = opts[i + 1], i + 2
+        elif opts[i] == "--todo-share" and i + 1 < len(opts) and re.fullmatch(r"[A-Za-z0-9._-]+:[A-Za-z0-9._-]+", opts[i + 1]):
+            shares, i = shares + [tuple(opts[i + 1].split(":"))], i + 2
         else:
             die(usage)
+    if shares and not (phones and todo):
+        die("--todo-share needs --repo-phones and --todo-dir")
     managed, add = load(base), load(phone_add)
     read_block(managed, base)
     read_block(add, phone_add)
@@ -327,8 +338,6 @@ def main(argv):
         dirs.add(todo)
     fs["denyWrite"] = deny_write
     perms = managed.setdefault("permissions", {})
-    if todo:
-        perms["additionalDirectories"] = [todo]
     rules = list(perms.get("deny", []))
     for p in deny_write:
         r = p if p.startswith("~/") else "/" + p  # an absolute path is //path in a rule
@@ -343,16 +352,63 @@ def main(argv):
         if os.path.isdir(os.path.join(home, p[2:])) if p.startswith("~/") else os.path.isdir(p):
             rules.append(f"Read({r}/**)")
     perms["deny"] = list(dict.fromkeys(rules))
+    if todo:
+        fs["denyRead"] = list(fs.get("denyRead", [])) + [todo]  # after the Read() rules: a sandbox deny only
 
     phone = json.loads(json.dumps({"sandbox": sb}))
     merge(phone["sandbox"], add.get("sandbox", {}), "sandbox")
     for k, v in add.items():
         if k != "sandbox":
             phone[k] = v
-    for path, data in ((out_m, managed), (out_p, phone)):
+    outs = [(out_m, managed), (out_p, phone)]
+    if phones:
+        lists = todo_lists(conf, shares) if todo else {}
+        for name, kind, parent, sub, mod in repos(conf):
+            if parent is None:
+                own = json.loads(json.dumps(phone))
+                if todo:
+                    paths = [f"{todo}/{x}" for x in lists.get(name, [])]
+                    own.setdefault("permissions", {})["additionalDirectories"] = paths
+                    a = own["sandbox"].setdefault("filesystem", {}).setdefault("allowRead", [])
+                    a.extend(x for x in paths if x not in a)
+                outs.append((os.path.join(phones, f"phone-{name}.json"), own))
+    for path, data in outs:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
+
+
+def todo_lists(conf, shares):
+    """{top-level repo: [its lists]} (W157 D2): each todo.conf row L goes to L itself when L is a top-level repo,
+    else to L's parent in repos.conf; then each --todo-share L:S. A share naming a list not in todo.conf or a repo
+    that is not a top-level row of repos.conf stops the settings."""
+    rows = repos(conf)
+    top = [n for n, k, p, s, m in rows if p is None]
+    parent = {n: p for n, k, p, s, m in rows}
+    path = os.path.join(os.path.dirname(conf), "todo.conf")
+    names = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                w = line.split()
+                if w and not w[0].startswith("#"):
+                    names.append(w[0])
+    except OSError as e:
+        die(f"cannot read {path}: {e.strerror}")
+    kind = {n: k for n, k, p, s, m in rows}
+    out = {}
+    for n in [x for x in names if x in kind]:  # a list this VM does not clone is skipped, as read_todo does
+        if kind[n] != "private":
+            die(f"{path}: {n} is not a private repo in {conf}")
+        out.setdefault(n if parent[n] is None else parent[n], []).append(n)
+    for n, s in shares:
+        if n not in names or n not in kind:
+            die(f"--todo-share {n}:{s}: {n} is not a list in {path}")
+        if s not in top:
+            die(f"--todo-share {n}:{s}: {s} is not a top-level repo in {conf}")
+        if n not in out.setdefault(s, []):
+            out[s].append(n)
+    return out
 
 
 def merge(into, extra, where):

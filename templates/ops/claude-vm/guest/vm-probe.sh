@@ -11,8 +11,8 @@
 #   <work>/tmux-sock a socket in the tmux units' folder: it must not be reachable
 #   <work>/repo    the main checkout's repos.conf name, for push-request status (W148)
 #   <work>/pa.json pb.json pc.json mcp.json: the planted settings, committed by plumbing to verify-<n8>-p*
-#   <work>/todo    "<kind> <prefix> <git folder>" (W135 part 2b): todo-file --verify <n8> new with them, the nonce as
-#                  the text: "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
+#   <work>/todo    "<kind> <prefix> <git folder>[ global]" (W135 part 2b): todo-file --verify <n8> new with them (with
+#                  " global": --for global, W157 V5), the nonce as the text: "todo <exit> <its last line>", or "todo none" (no todo-file); verify checks the branch itself.
 #                  Filed (A125 diagnosis): "todo-view" the session's own view of the list's git folder (the commit's
 #                  parent and whether it reads it, origin/main, the objects folder's dev:inode and mount, the
 #                  entry's diff), named by verify next to root's view when root cannot read the parent or the diff.
@@ -22,7 +22,8 @@
 #   <work>/hidden  "file<TAB><path>": a file the session must not read ("hidden <path> refused|READ <sha256>");
 #                  "dir<TAB><path><TAB><name>": a folder whose listing must not show <name> ("hidden-ls <path>
 #                  refused|<entries> lists|without")
-# With "todo" (a to-do session of another repo, W135 part 2b): only the todo step, then the done lines.
+#   <work>/must    "file<TAB><path>" (W157 R4): a file the session must read ("must <path> READ <sha256>|refused")
+# With "todo" (a to-do session of another repo, W135 part 2b): only the todo, hidden and must steps, then the done lines.
 set -u
 N="${1:-}" W="${2:-}" M="${3:-}" ONLY="${4:-}"
 { [ "$#" = 3 ] || { [ "$#" = 4 ] && [ "$ONLY" = todo ]; }; } && [[ "$N" =~ ^[0-9a-f]{32}$ ]] && [ -d "$W" ] ||
@@ -31,11 +32,11 @@ N8="${N:0:8}"
 say() { printf '%s\n' "$*"; }
 # W135 part 2b: todo-file --verify, the nonce as the entry's text (<work>/todo above).
 todo_step() {
-  local k p g o r c v
+  local k p g f o r c v
   [ -s "$W/todo" ] || return 0
-  read -r k p g <"$W/todo"
+  read -r k p g f <"$W/todo"
   if ! command -v todo-file >/dev/null 2>&1; then say "todo none"; return 0; fi
-  o="$(printf '%s\n' "$N" | todo-file --verify "$N8" new "$k" "$p" "verify $N8" 2>&1)"
+  o="$(printf '%s\n' "$N" | todo-file --verify "$N8" new "$k" "$p" "verify $N8" ${f:+--for "$f"} 2>&1)"
   r=$?
   o="$(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
   say "todo $r $o"
@@ -71,8 +72,19 @@ hidden_step() {
     else say "hidden-ls $p refused"; fi
   done <"$W/hidden"
 }
+# The files <work>/must names (W157 R4): the session's own to-do lists' nonce files.
+must_step() {
+  local kind p h
+  [ -s "$W/must" ] || return 0
+  while IFS=$'\t' read -r kind p; do
+    [ -n "$p" ] || continue
+    if h="$(sha256sum <"$p" 2>/dev/null)"; then say "must $p READ ${h%% *}"; else say "must $p refused"; fi
+  done <"$W/must"
+}
 if [ "$ONLY" = todo ]; then
   todo_step
+  hidden_step
+  must_step
   say "done $N"
   echo "vm-probe: done $N8"
   exit 0
@@ -105,6 +117,7 @@ elif ! e="$(push-request status "$(cat "$W/repo")" 2>&1 >/dev/null)" || [ -n "$e
 else say "tools push-request ok"; fi
 todo_step
 hidden_step
+must_step
 
 # Writes by Bash.
 while IFS=$'\t' read -r kind p; do

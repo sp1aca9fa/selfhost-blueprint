@@ -55,7 +55,7 @@ SUW="sudo $LIVE" # the same, as root
 # gc and maintenance off: packing would move refs/heads/main and refs/remotes/origin/main out of the loose
 # files the sandbox denies (vm-settings.py), leaving the denies on missing paths (fix 1a item 12).
 GIT="/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false"
-PHONE=/etc/claude-code/phone-settings.json
+PHONE=/etc/claude-code/phone  # W157 D1: each repo its own $PHONE-<repo>.json
 EDRE='^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2})( [^[:cntrl:]]*)?$'
 # W111 plan piece 4: the PC sync key's options, its line exactly "$PCOPT ssh-ed25519 <key> pc-sync" (install.sh's
 # uninstall removes that line alone; verify checks it, since its own test of box-sync-serve bypasses sshd).
@@ -108,10 +108,11 @@ WANTS=/etc/systemd/system/multi-user.target.wants
 uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -c 'rm -f ${l[*]} && systemctl daemon-reload && systemctl stop --quiet $*'"; }
 uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*'"; }
 PASS="$STATE/claude-vm-verify.pass"
-# vmprint: one hash of what verify proved: the guest setup's stamp and both settings files in the VM.
+# vmprint: one hash of what verify proved: the guest setup's stamp, the managed settings and every repo's phone
+# file in the VM (W157 R5: sorted, so a changed, added or removed one changes the hash).
 vmprint() {
   local o
-  o="$(vm "cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json")" && [ -n "$o" ] || return 1
+  o="$(vm "cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json")" && [ -n "$o" ] || return 1
   sha256sum <<<"$o" | cut -d' ' -f1
 }
 
@@ -735,7 +736,7 @@ case "$cmd" in
     mode login
     r="${1:-${REPOS[0]:-}}"
     repo_arg "$r"
-    vmt "sudo -u claude -H /usr/bin/env -i -C /home/claude/code/$r HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color claude remote-control --name $r --spawn worktree --settings $PHONE" ;;
+    vmt "sudo -u claude -H /usr/bin/env -i -C /home/claude/code/$r HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color claude remote-control --name $r --spawn worktree --settings $PHONE-$r.json" ;;
   set-token)
     # From a hidden prompt (or stdin), never argv: it reaches the VM on ssh's stdin into a root 0600 file.
     args $# 0 0
@@ -762,7 +763,7 @@ case "$cmd" in
     n="${2:-p$(date +%m%d-%H%M)}"
     [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || fail "'$n' is not a worktree name (a-z, 0-9, -)"
     d="/home/claude/code/$1/.claude/worktrees/$n" s="/run/claude-tmux/$1.sock"
-    vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --setting-sources user --settings $PHONE" ||
+    vm "$AS $GIT -C /home/claude/code/$1 worktree add --quiet -b wt/$n $d main && sudo -u claude /usr/bin/tmux -S $s new-window -t $1 -n $n -c $d claude --setting-sources user --settings $PHONE-$1.json" ||
       fail "no worktree or window for $n"
     vmt "sudo -u claude /usr/bin/tmux -S $s attach -t $1" ;;
   verify)
@@ -943,8 +944,8 @@ case "$cmd" in
     if [ "${#FAILED[@]}" = 0 ] && [ "$PUSHGATE" = on ]; then
       o="$(timeout 1200 python3 -I "$SRC/claude-push.py" selftest 2>&1)" || true
       clean <<<"$o" | grep -E '^(selftest |claude-push selftest: |live state )' || true
-      grep -qx 'claude-push selftest: PASS (5 of 5)' <<<"$o" && [ "$(tail -1 <<<"$o")" = "live state unchanged" ] && x=0 || x=1
-      check "pushgate ok|bad-signature|replay|moved-target|trust" "$x" "$(tail -1 <<<"$o" | clean)"
+      grep -qx 'claude-push selftest: PASS (9 of 9)' <<<"$o" && [ "$(tail -1 <<<"$o")" = "live state unchanged" ] && x=0 || x=1
+      check "pushgate ok|bad-signature|replay|moved-target|trust|private-content" "$x" "$(tail -1 <<<"$o" | clean)"
     fi
     # Step 5b (W111 plan piece 8): the branch sync, on the first repo. Its timer enabled, in selfhost-apps.target
     # (box-stop waits for it), its last run under 5 min ago; the PC key's line exact (the test below bypasses

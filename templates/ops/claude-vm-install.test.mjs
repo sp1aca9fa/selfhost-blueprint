@@ -1899,7 +1899,7 @@ test('claude-vm: commands as claude run with an empty environment and no login s
   assert.match(sshLog()[0], / -t vmadmin@192\.168\.123\.10 sudo -u claude -H \/usr\/bin\/env -i .*TERM=xterm-256color \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ claude auth login$/);
   assert.ok(!sshLog().some((l) => /sudo -i|sudo -iu|bash -l/.test(l)));
   cli(['rc-first']);
-  assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --spawn worktree --settings \/etc\/claude-code\/phone-settings\.json$/);
+  assert.match(sshLog()[1], /env -i -C \/home\/claude\/code\/selfhost-blueprint .* claude remote-control --name selfhost-blueprint --spawn worktree --settings \/etc\/claude-code\/phone-selfhost-blueprint\.json$/);
   assert.match(cli(['set-token'], { input: 'sk-ant-oat01-' + 'a'.repeat(40) + '\n' }).out, /for SIGNIN_MODE=token; \S+ has login/);
   assert.equal(cli(['bogus']).code, 2);
   assert.equal(cli([]).code, 2);
@@ -1926,7 +1926,7 @@ test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, ne
   cli(['attach', 'saku']);
   assert.match(sshLog()[0], / -t vmadmin@\S+ sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock attach -t saku$/);
   cli(['new', 'saku', 'fix-1']);
-  assert.match(sshLog()[1], /git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku worktree add --quiet -b wt\/fix-1 \/home\/claude\/code\/saku\/\.claude\/worktrees\/fix-1 main && sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock new-window -t saku -n fix-1/);
+  assert.match(sshLog()[1], /git -c core\.hooksPath=\/dev\/null -c core\.fsmonitor=false -c gc\.auto=0 -c maintenance\.auto=false -C \/home\/claude\/code\/saku worktree add --quiet -b wt\/fix-1 \/home\/claude\/code\/saku\/\.claude\/worktrees\/fix-1 main && sudo -u claude \/usr\/bin\/tmux -S \/run\/claude-tmux\/saku\.sock new-window -t saku -n fix-1 .* --setting-sources user --settings \/etc\/claude-code\/phone-saku\.json$/);
   assert.equal(cli(['new', 'saku', 'Bad Name']).code, 1);
   assert.match(cli(['signin']).out, /for SIGNIN_MODE=login/);
   assert.match(cli(['clear-token']).out, /token removed from the VM/);
@@ -2364,7 +2364,7 @@ case "$c" in
       fi
       for d in "$FAKE"/dom/*; do echo "shut off" >"$d/state"; done
     fi ;;
-  *"cat /var/lib/claude-vm/setup.sha /etc/claude-code/managed-settings.json /etc/claude-code/phone-settings.json") cat "$FAKE/vm-print" ;;
+  *"cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json") cat "$FAKE/vm-print" ;;
   *vm-wall-check*)
     # $FAKE/kill-at-<n>: the n-th wall check kills verify (fix 1b item 9), as a Ctrl-C or a lost ssh would
     n=$(($(cat "$FAKE/wall-checks" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/wall-checks"

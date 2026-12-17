@@ -58,6 +58,10 @@ read_host_repos() {
   [ "${#ALLREPOS[@]}" -gt 0 ] || fail "$HREPOS lists no repo"
 }
 slug_of() { local i; for i in "${!ALLREPOS[@]}"; do [ "${ALLREPOS[$i]}" != "$1" ] || { echo "${ALLSLUGS[$i]}"; return 0; }; done; return 1; }
+kind_of() { local i; for i in "${!ALLREPOS[@]}"; do [ "${ALLREPOS[$i]}" != "$1" ] || { echo "${ALLKINDS[$i]}"; return 0; }; done; return 1; }
+# corpus_list <url head> <url tail>: PG_CLIST (push_gates step 7) from the box's repos.conf: '<repo> <kind> <url>'
+# for every repo, public and private (W157 plan D4: never the VM's word).
+corpus_list() { local i; PG_CLIST=(); for i in "${!ALLREPOS[@]}"; do PG_CLIST+=("${ALLREPOS[$i]} ${ALLKINDS[$i]} $1${ALLSLUGS[$i]}$2"); done; }
 
 # hgit <ssh command> <git args>: git as described at the top, with the given ssh for its one transport.
 # HGT (W98 fix 1 item 8, set only by claude-vm-bundle's hgd): seconds before git is killed (exit 124).
@@ -289,8 +293,79 @@ todo_only() {
 # gate_id: a hash of the gate's lists and rules; when it changes, the sync gates every tip again.
 gate_id() { declare -f outside_run path_in seg_in trust_why each_why tip_why gate_why changes gate_commits todo_only gate_vm | sha256sum | cut -c1-16; }
 
-# push_gates (W99 plan 1.9.4, R4): box-push's steps 1-6, shared by box-push and the push gate's runner. The
-# caller sets REPO BR TG SLUG GHURL M MD T, defines fail (prints, exits), gh (git to GitHub) and mg (git in M).
+# W157 plan D5 1 (R9): the most new file text, uncompressed, the private-content step reads; over it the push is
+# refused too-much-text before any matching (64 MB: about 20 s of matching on the box, inside T_PREP).
+PUSH_TEXT_MB=64
+# W157 fix 1 item 6, fix 2 item 1: and the largest single file or commit it reads; memory follows that one object
+# (8 MB of one-letter words: see r3/results-fix2.md for the peak with the index loaded, under the unit's MemoryMax=1G;
+# an OOM kill would show only as exit 137). Commits count toward both caps: the matcher reads them too.
+PUSH_FILE_MB=8
+# pg_corpus (W157 plan D4, R2): GitHub's main of every PG_CLIST repo into CD/<repo>.git as refs/gh/main, full
+# history; '<repo> <kind> <sha> <git dir>' lines in $T/corpus. Each copy's old refs go first, and the main
+# fetched must be the sha ls-remote gave in this run, so a failed fetch never leaves last run's text as the
+# corpus. A missing key, a repo with no main or any git error fails (gate-error); each repo is checked in the loop.
+# W157 fix 1 item 5: refs/have/main keeps last run's main as a negotiation hint only (the corpus is the sha in
+# $T/corpus), so a moved main fetches only what it added; past 8 packs the copy is packed into one.
+pg_corpus() {
+  local e n k u s p
+  : >"$T/corpus" || fail "cannot write in $T"
+  for e in "${PG_CLIST[@]}"; do
+    read -r n k u <<<"$e"
+    mirror_reset "$CD/$n.git" || fail "cannot reset the corpus copy of $n"
+    ! hgit "" -C "$CD/$n.git" rev-parse -q --verify 'refs/gh/main^{commit}' >/dev/null ||
+      hgit "" -C "$CD/$n.git" update-ref refs/have/main refs/gh/main || fail "cannot keep the corpus copy's last main of $n"
+    hgit "" -C "$CD/$n.git" for-each-ref --format='delete %(refname)' refs/gh | hgit "" -C "$CD/$n.git" update-ref --stdin ||
+      fail "cannot clear the corpus refs of $n"
+    s="$(cg "$n" ls-remote "$u" refs/heads/main | awk '$2 == "refs/heads/main" { print $1 }')" ||
+      fail "cannot read $n on GitHub for the private-content check (its key or the network): nothing pushed"
+    [[ "$s" =~ ^[0-9a-f]{40}$ ]] || fail "$n on GitHub has no main for the private-content check: nothing pushed"
+    cg "$n" -C "$CD/$n.git" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc "$u" "+refs/heads/main:refs/gh/main" ||
+      fail "cannot fetch $n's main for the private-content check: nothing pushed"
+    [ "$(hgit "" -C "$CD/$n.git" rev-parse -q --verify 'refs/gh/main^{commit}')" = "$s" ] ||
+      fail "$n's main in the corpus is not the $s GitHub gave (it moved): nothing pushed"
+    p="$(hgit "" -C "$CD/$n.git" count-objects -v | awk '$1 == "packs:" { print $2 }')" && [[ "$p" =~ ^[0-9]+$ ]] ||
+      fail "cannot count the packs of the corpus copy of $n"
+    [ "$p" -le 8 ] || hgit "" -C "$CD/$n.git" repack -adq || fail "cannot repack the corpus copy of $n"
+    printf '%s %s %s %s\n' "$n" "$k" "$s" "$CD/$n.git" >>"$T/corpus" || fail "cannot write in $T"
+  done
+}
+# pg_content: step 7 (W157 plan D5, D6), for a public target only. Every blob and commit message the push adds
+# (every new commit, so a file added then removed counts) against the private repos' text: claude-push.py
+# content does the matching (its rule is there) under a timeout, as this user. Only its exit 0 with no output
+# is clean; exit 1 with lines refuses private-content; anything else (a crash, a timeout, no private text) is
+# gate-error. A box whose repos.conf lists no private repo has nothing private to compare: the step says so.
+pg_content() {
+  local e sz mx rc=0 priv=0
+  for e in "${PG_CLIST[@]}"; do [[ "$e" != *" private "* ]] || priv=1; done
+  [ "$priv" = 1 ] || { echo "$NAME: no private repo in the corpus list: no private-content check"; return 0; }
+  sz="$(mg rev-list --objects refs/vm/incoming --not "${PG_EXCL[@]}" | cut -d' ' -f1 |
+    mg cat-file --batch-check='%(objecttype) %(objectsize)' |
+    awk '$1 == "blob" || $1 == "commit" { s += $2; if ($2 > m) m = $2 } END { print s + 0, m + 0 }')" &&
+    [[ "$sz" =~ ^[0-9]{1,15}\ [0-9]{1,15}$ ]] || fail "cannot size the new files of $BR (git failed above): nothing pushed"
+  read -r sz mx <<<"$sz"
+  PG_STEP=too-much-text
+  [ "$sz" -le $((PUSH_TEXT_MB << 20)) ] || fail "$BR holds $(mb "$sz") of new files and commits, over the $PUSH_TEXT_MB MB the content check reads: push it from the PC"
+  [ "$mx" -le $((PUSH_FILE_MB << 20)) ] || fail "$BR holds a file or commit of $(mb "$mx"), over the $PUSH_FILE_MB MB per file or commit the content check reads: push it from the PC"
+  PG_STEP=gate-error
+  mkdir -p "$CD" && chmod 700 "$CD" && exec 8>"$CD/.lock" || fail "cannot make the corpus folder $CD"
+  flock -w 60 8 || fail "another push held the private-content corpus for 60 s: nothing pushed, try again"
+  pg_corpus
+  echo "$NAME: checking $BR against the private repos' text"
+  timeout -k 10 180 python3 -I -B "$SRC/claude-push.py" content "$T/corpus" "$M" "$CD" "${PG_EXCL[@]}" >"$T/found" 2>"$T/content.err" || rc=$?
+  exec 8>&-
+  if [ "$rc" = 1 ] && [ -s "$T/found" ]; then
+    PG_STEP=private-content
+    echo "$NAME: $BR holds text from a private repo (no override on the box):"
+    head -50 "$T/found" | clean
+    fail "text from a private repo in $BR: nothing pushed (push it from the PC if that is wrong)"
+  fi
+  [ "$rc" = 0 ] && [ ! -s "$T/found" ] || { tail -5 "$T/content.err" | clean; fail "the private-content check failed (exit $rc, above): nothing pushed"; }
+}
+
+# push_gates (W99 plan 1.9.4, R4): box-push's steps 1-7, shared by box-push and the push gate's runner. The
+# caller sets REPO BR TG SLUG GHURL M MD T, defines fail (prints, exits), gh (git to GitHub) and mg (git in M);
+# for step 7 (W157) also CD (its corpus folder), PG_CLIST ('<repo> <kind> <url>' lines: corpus_list, or the test
+# stand-ins) and cg <repo> <git args> (git to that repo's GitHub, with its key).
 # CALL IT ONLY AS A PLAIN STATEMENT: under if, ||, &&, ! or $( ) bash turns set -e off inside it. No step relies
 # on set -e anyway: each failure goes to fail (a test greps the callers and puts a failing awk first on PATH).
 # Step 6 leaves its flags in $T/bad: THE CALLER REFUSES when it is not empty (that block stays in box-push.sh,
@@ -368,5 +443,10 @@ push_gates() {
     w="$(changes push "$REPO" "$PG_FORK" refs/vm/incoming)" || fail "cannot check the whole of $BR (git failed above): nothing pushed"
     printf '%s\n' "$w" | flagged "whole branch" >>"$T/bad" || fail "cannot check the whole of $BR (awk failed): nothing pushed"
   fi
+
+  # 7. Private content (W157), with no override, for a target the box's repos.conf names public; a target it
+  # names neither way is refused (gate-error), never skipped.
+  x="$(kind_of "$REPO")" || fail "$REPO has no kind in $HREPOS: nothing pushed"
+  if [ "$x" = public ]; then pg_content; else [ "$x" = private ] || fail "$REPO is neither public nor private in $HREPOS: nothing pushed"; fi
   PG_STEP=trust-path PG_NEW=1
 }

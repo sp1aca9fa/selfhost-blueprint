@@ -81,13 +81,24 @@ if [ "$OP" = push ]; then PG_STEP=bad-slug; [ "$SLUG" = "$7" ] || fail "the repo
 MD="$H/mirrors" M="$H/mirrors/$REPO.git" GHX=()
 if [ -n "$R" ]; then
   GHURL="$R/github/$SLUG.git" GHX=(-c protocol.file.allow=always) GHSSH=""
+  corpus_list "$R/github/" .git
 else
   PG_STEP=bad-setup
   [ -r "$H/keys/gh-$REPO" ] || fail "no write key $H/keys/gh-$REPO (sudo claude-push keys)"
   printf 'github.com %s\n' "$GH_HOSTKEY" >"$T/github_known_hosts"
   GHURL="git@github.com:$SLUG.git" GHSSH="$(ghssh "$H/keys/gh-$REPO" "$T/github_known_hosts") -o BatchMode=yes"
+  corpus_list git@github.com: .git
 fi
+CD="$H/mirrors/corpus"
 gh() { hgit "$GHSSH" "${GHX[@]}" "$@"; }
+# cg <repo> <git args> (push_gates step 7, W157 plan D4): git to that repo's GitHub with its own deploy key
+# (keys/gh-<repo> reads it; claude-push keys made one per repos.conf repo, private ones included).
+cg() {
+  local k="$H/keys/gh-$1"
+  shift
+  [ -n "$R" ] || [ -r "$k" ] || { echo "$NAME: no key $k for the private-content check (sudo claude-push keys)"; return 1; }
+  if [ -n "$R" ]; then hgit "" "${GHX[@]}" "$@"; else hgit "$(ghssh "$k" "$T/github_known_hosts") -o BatchMode=yes" "$@"; fi
+}
 mg() { hgit "$VMSSH" -C "$M" "$@"; }
 # ref_at <ls-remote output> <ref>: the sha of exactly that ref, or none.
 ref_at() { local s n; while read -r s n; do [ "$n" != "$2" ] || { echo "$s"; return; }; done <<<"$1"; echo none; }

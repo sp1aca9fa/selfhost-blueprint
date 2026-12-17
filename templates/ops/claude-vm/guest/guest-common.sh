@@ -579,17 +579,38 @@ settings_args() {
   esac
 }
 
-# The managed and phone settings, with the exact paths that exist now (vm-settings.py says why).
+# TODO_SHARE (W157 "Keep", the owner's triage 2026-12-17): the one list another repo's sessions also read. Kanri
+# files the global list's items, so its sessions read selfhost-blueprint-private's copy beside their own. Each
+# other list is read only by its own repo's sessions (vm-settings.py todo_lists).
+TODO_SHARE="selfhost-blueprint-private:kanri"
+# The managed settings and one phone file per top-level repo, $CC/phone-<repo>.json (W157 D1), with the exact
+# paths that exist now (vm-settings.py says why). A phone-*.json this run did not make (a repo gone from repos.conf,
+# the generic phone-settings.json of before W157) is removed, so no unit can start on a wider file.
 write_settings() {
-  local t SARGS
+  local t SARGS f
   settings_args
   t="$(mktemp -d)"
   todo_dirs
-  python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" ||
+  mkdir "$t/p" && python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" --repo-phones "$t/p" --todo-share "$TODO_SHARE" ||
     { rm -rf "$t"; fail "the settings were not generated (vm-settings.py): no session unit may start"; }
   put "$t/m.json" "$CC/managed-settings.json" 644
-  put "$t/p.json" "$CC/phone-settings.json" 644
+  for f in "$t"/p/phone-*.json; do put "$f" "$CC/${f##*/}" 644; done
+  for f in "$CC"/phone-*.json "$CC/phone-settings.json"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ -f "$t/p/${f##*/}" ] || { rm -f -- "$f" && CHANGED=1; } || { rm -rf "$t"; fail "cannot remove ${f#"$R"}"; }
+  done
   rm -rf "$t"
+}
+# own_lists <repo>: the to-do lists its sessions read (vm-settings.py todo_lists, the same rule): each todo.conf
+# row that is the repo or has it as parent, then TODO_SHARE's. Needs read_repos and read_todo.
+own_lists() {
+  local i j
+  for i in "${!TODOR[@]}"; do
+    for j in "${!REPO[@]}"; do
+      [ "${REPO[$j]}" = "${TODOR[$i]}" ] && { [ "${TODOR[$i]}" = "$1" ] || [ "${PARENT[$j]}" = "$1" ]; } && echo "${TODOR[$i]}"
+    done
+  done
+  [ "${TODO_SHARE#*:}" != "$1" ] || echo "${TODO_SHARE%%:*}"
 }
 
 # --- The base and rules copies (vm-parity part 1, W135 gaps 1 and 2; plan-fixes F-3, F-8, R-3, R-7) ---

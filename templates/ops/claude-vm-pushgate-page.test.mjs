@@ -344,7 +344,7 @@ test('J5 the box\'s codes have plain words; the full hash in groups of 10; every
   const PG = page();
   const W = PG.WHY;
   assert.equal(W['denied on the page'], 'You denied it');
-  for (const c of ['bad-slug', 'clock-back', 'enroll-port-taken', 'enroll-port-ours', 'enroll-port-ours-funnel', 'expired', 'not-ff', 'trust-path']) {
+  for (const c of ['bad-slug', 'clock-back', 'enroll-port-taken', 'enroll-port-ours', 'enroll-port-ours-funnel', 'expired', 'not-ff', 'private-content', 'too-much-text', 'trust-path']) {
     assert.ok(typeof W[c] === 'string' && W[c].length > 8 && !W[c].includes(c), c);
   }
   const h = 'a'.repeat(10) + 'b'.repeat(10) + 'c'.repeat(10) + 'd'.repeat(10);

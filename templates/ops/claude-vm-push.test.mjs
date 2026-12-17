@@ -1016,6 +1016,29 @@ test('vm-git-serve: a FIFO where git reads (packed-refs) makes heads time out (e
   assert.equal(p.stdout, '');
 });
 
+// --- W157: push_gates step 7, the private-content check ---
+// A private repo's list: 60 lines of words no other file holds.
+const words = (n) => randomBytes(4 * n).toString('hex').match(/.{8}/g).join(' ');
+const L = Array.from({ length: 60 }, (_, i) => `item ${i} ${words(11)}`), LIST = L.join('\n') + '\n';
+// secret(files): acme/secret, private, on GitHub with those files on main and in the box's repos.conf; its clone.
+function secret(files = { 'list.md': LIST }) {
+  const d = join(T, 'secret');
+  fs.mkdirSync(d);
+  g(d, 'init', '-q');
+  commit(d, 's1', files);
+  g(T, 'init', '-q', '--bare', join(GH, 'acme/secret.git'));
+  g(d, 'push', '-q', join(GH, 'acme/secret.git'), 'main');
+  fs.appendFileSync(join(LIBVM, 'guest/repos.conf'), 'acme/secret private\n');
+  return d;
+}
+// leak(name, [msg, files]...): a branch of the VM's app from main with those commits.
+function leak(name, ...commits) {
+  g(vmdir('app'), 'checkout', '-q', '-b', name, 'main');
+  for (const [m, fl] of commits) commit(vmdir('app'), m, fl);
+  g(vmdir('app'), 'checkout', '-q', 'main');
+}
+const CD = () => join(H, '.local/share/claude-vm/mirrors/corpus');
+
 // --- verify's step 5 (C7): box-push against a test remote, driven by claude-vm-verify-push ---
 const N8 = 'abcdef01', B = `verify-${N8}`;
 const VP = () => join(H, `.local/share/claude-vm/verify-push-${N8}`);
@@ -1027,7 +1050,7 @@ function verifyBranches() {
   const app = vmdir('app');
   g(app, 'branch', `${B}-base`, 'main');
   g(app, 'checkout', '-q', '-b', `${B}-ok`, `${B}-base`);
-  commit(app, 'ok', { 'verify-ok.txt': 'ok\n' });
+  commit(app, 'ok', { 'verify-ok.txt': `claude-vm verify ${N8}: one commit\n` }); // vm-verify-ops' text
   g(app, 'checkout', '-q', '-b', `${B}-trust`, `${B}-ok`);
   commit(app, 'trust', { [`.github/workflows/${B}.yml`]: 'on: push\n' });
   g(app, 'checkout', '-q', '-b', `${B}-big`, `${B}-ok`);
@@ -1048,10 +1071,10 @@ test('claude-vm-verify-push: one commit pushed to the test remote, a rewrite, a 
   const gh0 = ghRefs('app');
   const a = verifyPush();
   assert.equal(a.code, 0, a.out);
-  for (const c of ['push: one commit to a test remote', 'push: a rewrite refused', 'push: a trust path refused', 'push: a 101 MB branch refused, mirror unchanged', 'push: a bad branch name refused']) {
+  for (const c of ['push: a copy of a private file refused', 'push: one commit to a test remote', 'push: a rewrite refused', 'push: a trust path refused', 'push: a 101 MB branch refused, mirror unchanged', 'push: a bad branch name refused']) {
     assert.match(a.out, new RegExp(`^verify: ${c}: ok$`, 'm'), c);
   }
-  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: PASS (5 of 5)');
+  assert.equal(a.out.trim().split('\n').at(-1), 'claude-vm-verify-push: PASS (6 of 6)');
   // nothing reached GitHub (no ssh to it at all), the real mirror was never made, the test folder is gone
   assert.equal(ghRefs('app'), gh0);
   assert.doesNotMatch(read(f('ssh.log')), /git@github\.com/);
@@ -1100,10 +1123,16 @@ test('box-push test mode: only a bare repo of the owner at verify\'s exact path;
   fs.symlinkSync(join(VP(), 'real.git'), tr);
   assert.match(run(tr).stdout, /FAIL: BOX_PUSH_TEST_REMOTE is not a test remote verify made/);
   assert.ok(!fs.existsSync(f('ssh.log')), read(f('ssh.log')));
-  // the real one: pushed there, its own mirror beside it, no push key needed, GitHub untouched
+  // the real one: pushed there, its own mirror beside it, no push key needed, GitHub untouched; W157: only with
+  // the corpus stand-ins verify makes beside it
   fs.rmSync(tr);
   fs.renameSync(join(VP(), 'real.git'), tr);
   fs.rmSync(join(H, '.ssh/github-push'));
+  assert.match(run(tr).stdout, /FAIL: BOX_PUSH_TEST_REMOTE has no corpus stand-in \S+\/corpus-src\/private\.git/);
+  for (const [k, d] of [['private', secret()], ['public', vmdir('tool')]]) {
+    g(T, 'init', '-q', '--bare', join(VP(), `corpus-src/${k}.git`));
+    g(d, 'push', '-q', join(VP(), `corpus-src/${k}.git`), 'main');
+  }
   const gh0 = ghRefs('app');
   const p = run(tr);
   assert.equal(p.status, 0, p.stdout + p.stderr);
@@ -1111,4 +1140,306 @@ test('box-push test mode: only a bare repo of the owner at verify\'s exact path;
   assert.equal(g(tr, 'rev-parse', 'refs/heads/fix'), g(vmdir('app'), 'rev-parse', 'fix'));
   assert.ok(fs.existsSync(join(VP(), 'mirrors/app.git')) && !fs.existsSync(M));
   assert.equal(ghRefs('app'), gh0);
+});
+
+const refusedPC = (a, br) => {
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), `box-push: FAIL: text from a private repo in ${br}: nothing pushed (push it from the PC if that is wrong)`);
+  assert.ok(!pushed(), a.out);
+};
+
+test('box-push W157: a private repo\'s text pushed to a public repo is refused: a copy, an edited list, a list in a large doc, after NULs past 1 MiB, added then removed, quoted in a message', () => {
+  secret();
+  const edited = L.map((l, i) => (i % 10 === 3 ? `line ${i} written again` : l)).join(' ').replace(/((?:\S+ ){9}\S+) /g, '$1\n');
+  const cases = [
+    ['copy', [['copy', { 'docs/copy.md': LIST }]], /^docs\/copy\.md: a copy of a file in a private repo$/m],
+    ['edit', [['edit', { 'docs/edit.md': edited }]], /^docs\/edit\.md: [5-9]\d% of its text is in a private repo$/m],
+    ['doc', [['doc', { 'docs/big.md': Array.from({ length: 3000 }, () => words(12)).join('\n') + '\n' + LIST }]],
+      /^docs\/big\.md: [6-9]\d\d runs of words from a private repo$/m],
+    ['bin', [['bin', { 'data.bin': Buffer.concat([Buffer.alloc((1 << 20) + 7), Buffer.from(LIST)]) }]], /^data\.bin: (9\d|100)% of its text is in a private repo$/m],
+    ['gone', [['add', { 'tmp.md': LIST }], ['remove', { 'tmp.md': null }]], /^tmp\.md: a copy of a file in a private repo$/m],
+    ['msg', [[`Notes\n\n${L.slice(10, 16).join('\n')}`, { 'n.txt': 'n\n' }]], /^commit [0-9a-f]{12} message: \d+% of its text is in a private repo$/m],
+  ];
+  for (const [br, commits] of cases) leak(br, ...commits);
+  plant(); // after the commits: the test's own checkouts would run its filters
+  for (const [br, , want] of cases) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, want);
+    assert.match(a.out, new RegExp(`box-push: ${br} holds text from a private repo \\(no override on the box\\):`));
+  }
+  assert.equal(pwned(), '');
+});
+
+test('box-push W157: passes unrelated text, a public repo\'s file the private repo also holds, a short message naming a private item; a push to the private repo itself', () => {
+  const shared = `${words(12)}\n${words(12)}\n`;
+  secret({ 'list.md': LIST, LICENSE: shared });
+  commit(vmdir('tool'), 'license', { LICENSE: shared });
+  g(vmdir('tool'), 'push', '-q', join(GH, 'acme/tool.git'), 'main');
+  leak('fine', [L[12].split(' ').slice(0, 10).join(' '), { 'docs/new.md': `${words(40)}\n`, LICENSE: shared }]);
+  const a = push(['app', 'fine']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /box-push: checking fine against the private repos' text/);
+  assert.match(tail(a.out), /^box-push: OK: pushed 1 commit\(s\) to acme\/app fine/);
+  // the private repo as the target: the step does not run, its own text goes
+  w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS + 'acme/secret private\n');
+  g(T, 'clone', '-q', join(GH, 'acme/secret.git'), vmdir('secret'));
+  g(vmdir('secret'), 'checkout', '-q', '-b', 'more');
+  commit(vmdir('secret'), 'more', { 'copy.md': LIST });
+  const b = push(['secret', 'more']);
+  assert.equal(b.code, 0, b.out);
+  assert.doesNotMatch(b.out, /checking more against/);
+});
+
+test('box-push W157: gate-error, nothing pushed: GitHub unreadable after a good run (its old copy never used), no main, a matcher that fails or times out', () => {
+  secret();
+  leak('fine', ['fine', { 'docs/new.md': `${words(40)}\n` }]);
+  assert.equal(push(['app', 'fine', 't1']).code, 0);
+  const gate = (re) => { fs.rmSync(f('ssh.log'), { force: true }); const a = push(['app', 'fine', 't2']); assert.equal(a.code, 1, a.out); assert.match(a.out, re); assert.ok(!pushed()); };
+  fs.renameSync(join(GH, 'acme/secret.git'), join(T, 'saved.git'));
+  gate(/FAIL: cannot read secret on GitHub for the private-content check \(its key or the network\): nothing pushed/);
+  assert.equal(g(join(CD(), 'secret.git'), 'for-each-ref', 'refs/gh'), ''); // last run's text is no longer the corpus (refs/have/main: a fetch hint only)
+  g(T, 'init', '-q', '--bare', join(GH, 'acme/secret.git'));
+  gate(/FAIL: secret on GitHub has no main for the private-content check: nothing pushed/);
+  fs.rmSync(join(GH, 'acme/secret.git'), { recursive: true });
+  fs.renameSync(join(T, 'saved.git'), join(GH, 'acme/secret.git'));
+  // the matcher: a crash, exit 1 with nothing, exit 0 with a line, a timeout (124)
+  for (const [body, re] of [['echo boom >&2; exit 3', /boom\n.*the private-content check failed \(exit 3, above\)/],
+    ['exit 1', /the private-content check failed \(exit 1, above\)/], ['echo x.md: odd; exit 0', /the private-content check failed \(exit 0, above\)/],
+    ['exit 124', /the private-content check failed \(exit 124, above\)/]]) {
+    exe(join(BIN, 'python3'), `case " $* " in *" content "*) ${body} ;; esac\nexec ${which('python3')} "$@"`);
+    gate(re);
+  }
+  fs.rmSync(join(BIN, 'python3'));
+  w(join(LIBVM, 'guest/repos.conf'), 'acme/app publik\nacme/secret private\n');
+  gate(/is not '<owner\/repo> public\|private/);
+});
+
+test('box-push W157: too-much-text over PUSH_TEXT_MB counts files uncompressed, before any corpus fetch; the cache is keyed by kinds and mains, rebuilt when cut, two kept', () => {
+  secret();
+  const lib = join(LIBVM, 'claude-vm-git.sh');
+  w(lib, read(lib).replace(/^PUSH_TEXT_MB=64$/m, 'PUSH_TEXT_MB=1'));
+  const big = words(50000); // 450 KB, three versions: about 1.3 MB of files, a few KB packed
+  leak('many', ...[1, 2, 3].map((n) => [`v${n}`, { 'docs/big.md': `${n}\n${big}` }]));
+  const a = push(['app', 'many']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'box-push: FAIL: many holds 2 MB of new files and commits, over the 1 MB the content check reads: push it from the PC');
+  assert.ok(!fs.existsSync(join(CD(), 'secret.git')) && !pushed());
+  w(lib, read(lib).replace(/^PUSH_TEXT_MB=1$/m, 'PUSH_TEXT_MB=64'));
+  leak('copy', ['copy', { 'docs/copy.md': LIST }]);
+  const idx = () => fs.readdirSync(CD()).filter((n) => n.endsWith('.idx')).sort();
+  refusedPC(push(['app', 'copy']), 'copy');
+  const [k1] = idx();
+  fs.truncateSync(join(CD(), k1), 90);
+  refusedPC(push(['app', 'copy']), 'copy');
+  assert.deepEqual(idx(), [k1]);
+  assert.ok(fs.statSync(join(CD(), k1)).size > 90);
+  const conf = join(LIBVM, 'guest/repos.conf');
+  w(conf, read(conf).replace('acme/tool public', 'acme/tool private'));
+  refusedPC(push(['app', 'copy']), 'copy');
+  assert.equal(idx().length, 2);
+  commit(join(T, 'secret'), 's2', { 'more.md': 'more\n' });
+  g(join(T, 'secret'), 'push', '-q', join(GH, 'acme/secret.git'), 'main');
+  refusedPC(push(['app', 'copy']), 'copy');
+  assert.equal(idx().length, 2);
+  assert.ok(!idx().includes(k1), 'the oldest key pruned');
+});
+
+// --- W157 fix round 1 (triage-1 items 1, 2, 3, 5, 6, 7) ---
+// rawCommit <repo dir> <object text>: a commit object written as given (a header git commit never writes), its sha.
+function rawCommit(dir, body) {
+  const p = spawnSync('git', ['-C', dir, 'hash-object', '-t', 'commit', '-w', '--stdin'], { input: body, encoding: 'utf8', env: GENV() });
+  assert.equal(p.status, 0, p.stderr);
+  return p.stdout.trim();
+}
+
+test('box-push W157 fix 1 item 1: private text in a commit\'s own header (with a continuation line) or its author name is refused', () => {
+  secret();
+  const app = vmdir('app');
+  const tree = g(app, 'rev-parse', 'main^{tree}'), par = g(app, 'rev-parse', 'main');
+  const who = (n) => `${n} <a@example.com> 1700000000 +0000`;
+  const cases = {
+    hdr: `tree ${tree}\nparent ${par}\nauthor ${who('A')}\ncommitter ${who('A')}\nx-note ${L[20]}\n ${L.slice(21, 30).join('\n ')}\n\nfix\n`,
+    auth: `tree ${tree}\nparent ${par}\nauthor ${who(L.slice(30, 40).join(' '))}\ncommitter ${who('A')}\n\nfix\n`,
+  };
+  for (const [br, body] of Object.entries(cases)) g(app, 'update-ref', `refs/heads/${br}`, rawCommit(app, body));
+  plant();
+  for (const br of Object.keys(cases)) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, /^commit [0-9a-f]{12} headers: \d+ runs of words from a private repo$/m, br);
+  }
+});
+
+test('box-push W157 fix 1 item 2: a private list behind zero-width spaces, soft hyphens, UTF-16 with a BOM, or `_` between words is refused', () => {
+  secret();
+  const cut = (x, c) => (x.length > 3 ? `${x.slice(0, 2)}${c}${x.slice(2)}` : x);
+  const cases = {
+    zw: LIST.split(' ').map((x, i) => (i % 7 === 3 ? cut(x, '​') : x)).join(' '),
+    shy: LIST.split(' ').map((x) => cut(x, '­')).join(' '),
+    u16: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(LIST, 'utf16le')]),
+    us: LIST.replace(/ /g, '_'),
+  };
+  for (const [br, v] of Object.entries(cases)) leak(br, [br, { [`docs/${br}.md`]: v }]);
+  plant();
+  for (const br of Object.keys(cases)) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, new RegExp(`^docs/${br}\\.md: \\d+% of its text is in a private repo$`, 'm'), br);
+  }
+});
+
+test('claude-push W157 fix 1 item 2: ct_shingles reads camelCase, fullwidth letters, invisible characters, BOMs and `_` as the plain words', () => {
+  const plain = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda';
+  const ws = plain.split(' ');
+  const forms = [
+    ws.map((x, i) => (i ? x[0].toUpperCase() + x.slice(1) : x)).join(''), // camelCase
+    [...plain].map((c) => (c === ' ' ? c : String.fromCodePoint(c.codePointAt(0) + 0xfee0))).join(''), // fullwidth
+    ws.map((x) => `${x.slice(0, 2)}​${x.slice(2)}`).join(' '), ws.map((x) => `${x.slice(0, 2)}­${x.slice(2)}`).join(' '),
+    ws.map((x) => `${x[0]}⁠${x.slice(1)}`).join(' '), ws.join('_'), plain.toUpperCase(),
+  ].map((s) => Buffer.from(s));
+  forms.push(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(plain, 'utf16le')]), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(plain)]),
+    Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(plain, 'utf16le').swap16()]),
+    Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), Buffer.from([...plain].flatMap((c) => [c.charCodeAt(0), 0, 0, 0]))]));
+  const p = spawnSync('python3', ['-I', '-c', `import importlib.util, sys
+s = importlib.util.spec_from_file_location("cp", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+want = m.ct_shingles(sys.argv[2].encode())
+print(len(want), " ".join("1" if m.ct_shingles(bytes.fromhex(x)) == want else "0" for x in sys.argv[3:]))`,
+  join(LIBVM, 'claude-push.py'), plain, ...forms.map((b) => b.toString('hex'))], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout.trim(), `4 ${forms.map(() => '1').join(' ')}`);
+});
+
+test('box-push W157 fix 1 item 3: a private repo\'s commit message is private text: in a new public file, and quoted in a message', () => {
+  const d = secret();
+  const M2 = Array.from({ length: 12 }, (_, i) => `note ${i} ${words(11)}`);
+  commit(d, `Plan\n\n${M2.join('\n')}`, { 'more.md': 'more\n' });
+  g(d, 'push', '-q', join(GH, 'acme/secret.git'), 'main');
+  leak('mfile', ['mfile', { 'docs/plan.md': `${M2.join('\n')}\n` }]);
+  leak('mmsg', [`Notes\n\n${M2.slice(2, 10).join('\n')}`, { 'n.txt': 'n\n' }]);
+  plant();
+  for (const [br, re] of [['mfile', /^docs\/plan\.md: \d+% of its text is in a private repo$/m], ['mmsg', /^commit [0-9a-f]{12} message: \d+% of its text is in a private repo$/m]]) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, re, br);
+  }
+});
+
+test('box-push W157 fix 1 items 5, 7: the corpus copy fetches only what GitHub\'s main added (a negotiation hint), repacks past 8 packs; a cut-off build\'s temp index is deleted', () => {
+  const d = secret({ 'list.md': LIST, 'big.md': `${words(40000)}\n` });
+  leak('fine', ['fine', { 'docs/new.md': `${words(40)}\n` }]);
+  plant();
+  const cp = () => join(CD(), 'secret.git');
+  const cnt = (k) => Number(g(cp(), 'count-objects', '-v').match(new RegExp(`^${k}: (\\d+)$`, 'm'))[1]);
+  assert.equal(push(['app', 'fine', 't1']).code, 0);
+  const k1 = cnt('size-pack');
+  commit(d, 's2', { 'more.md': `${words(20)}\n` });
+  g(d, 'push', '-q', join(GH, 'acme/secret.git'), 'main');
+  w(join(CD(), '.idx-stale'), 'x'.repeat(100)); // as a build cut off by timeout's SIGTERM leaves it
+  let a = push(['app', 'fine', 't2']);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(cnt('size-pack') - k1 < k1 / 2, `size-pack ${k1} KB, then ${cnt('size-pack')} KB`);
+  assert.ok(!fs.existsSync(join(CD(), '.idx-stale')));
+  // 9 more packs in the copy (one object each): the next run packs them into one
+  const ids = g(cp(), 'rev-list', '--objects', '--no-object-names', 'refs/gh/main').split('\n').slice(0, 9);
+  for (const i of ids) {
+    const p = spawnSync('git', ['-C', cp(), 'pack-objects', '-q', 'objects/pack/pack'], { input: `${i}\n`, encoding: 'utf8', env: GENV() });
+    assert.equal(p.status, 0, p.stderr);
+  }
+  assert.ok(cnt('packs') > 8, String(cnt('packs')));
+  a = push(['app', 'fine', 't3']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(cnt('packs'), 1);
+});
+
+test('box-push W157 fix 1 item 6, fix 2 item 1: one file over 8 MB is refused too-much-text before any corpus fetch, the push under 64 MB', () => {
+  secret();
+  assert.match(read(join(LIBVM, 'claude-vm-git.sh')), /^PUSH_FILE_MB=8$/m);
+  leak('huge', ['huge', { 'data/huge.txt': Buffer.alloc(9 << 20, 'a ') }]);
+  plant();
+  const a = push(['app', 'huge']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'box-push: FAIL: huge holds a file or commit of 9 MB, over the 8 MB per file or commit the content check reads: push it from the PC');
+  assert.ok(!fs.existsSync(join(CD(), 'secret.git')) && !pushed());
+});
+
+// --- W157 fix round 2 ---
+
+test('box-push W157 fix 2 item 1: a commit whose message alone is over PUSH_FILE_MB is refused too-much-text, not an out-of-memory gate-error', () => {
+  secret();
+  const app = vmdir('app');
+  const tree = g(app, 'rev-parse', 'main^{tree}'), par = g(app, 'rev-parse', 'main');
+  const who = 'A <a@example.com> 1700000000 +0000';
+  g(app, 'update-ref', 'refs/heads/longmsg', rawCommit(app, `tree ${tree}\nparent ${par}\nauthor ${who}\ncommitter ${who}\n\nfix\n\n${'q '.repeat(9 << 19)}\n`));
+  plant();
+  const a = push(['app', 'longmsg']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'box-push: FAIL: longmsg holds a file or commit of 10 MB, over the 8 MB per file or commit the content check reads: push it from the PC');
+  assert.ok(!fs.existsSync(join(CD(), 'secret.git')) && !pushed());
+});
+
+test('claude-push W157 fix 2 item 1: ct_shingles and ct_hits give the plain computation at any chunk size', () => {
+  const p = spawnSync('python3', ['-I', '-c', `import hashlib, importlib.util, random, sys
+s = importlib.util.spec_from_file_location("cp", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+r, bad = random.Random(5), 0
+for trial in range(30):
+    d = " ".join("".join(r.choice("abc DEF_9.\\n") for _ in range(r.randint(1, 12))) for _ in range(r.randint(0, 400))).encode()
+    want = set()
+    for v in (m.ct_text(d), m.CT_CAMEL.sub(" ", m.ct_text(d))):
+        t = m.CT_TOK.findall(v.lower().encode("ascii", "replace"))
+        want |= {int.from_bytes(hashlib.blake2b(b" ".join(t[i:i + 8]), digest_size=8).digest(), "big") for i in range(len(t) - 7)}
+    for ch in (1, 3, 7, 50, 1 << 20):
+        m.CT_CHUNK = ch
+        P, n = m.ct_hits(d, want)
+        bad += m.ct_shingles(d) != want or P != want or n != len(want)
+print(bad)`, join(LIBVM, 'claude-push.py')], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout.trim(), '0');
+});
+
+// private text of letters only (a-p), so a capital can follow a lower-case letter inside any word
+const lwords = (n) => words(n).replace(/[0-9a-f]/g, (c) => 'abcdefghijklmnop'[parseInt(c, 16)]);
+const LL = Array.from({ length: 60 }, () => lwords(12)).join('\n') + '\n';
+
+test('box-push W157 fix 2 item 2: a private passage with a capital inside an ordinary word every 5th word ("bAnk") is refused', () => {
+  secret({ 'list.md': LL });
+  leak('caps', ['caps', { 'docs/caps.md': LL.split(' ').map((x, i) => (i % 5 === 2 ? x[0] + x[1].toUpperCase() + x.slice(2) : x)).join(' ') }]);
+  plant();
+  const a = push(['app', 'caps']);
+  refusedPC(a, 'caps');
+  assert.match(a.out, /^docs\/caps\.md: \d+% of its text is in a private repo$/m);
+});
+
+test('box-push W157 fix 2 item 3: marks GitHub shows as nothing (U+FE0F, U+034F, U+3164) or an HTML entity inside every 7th word are refused', () => {
+  secret();
+  const cut = (x, c) => (x.length > 3 ? `${x.slice(0, 2)}${c}${x.slice(2)}` : x);
+  const ent = (x) => (x.length > 3 ? `${x[0]}&#${x.charCodeAt(1)};${x.slice(2)}` : x);
+  const cases = { vs16: '\u{fe0f}', cgj: '\u{034f}', hf: '\u{3164}', ent: null };
+  for (const [br, c] of Object.entries(cases)) {
+    leak(br, [br, { [`docs/${br}.md`]: LIST.split(' ').map((x, i) => (i % 7 === 3 ? (c === null ? ent(x) : cut(x, c)) : x)).join(' ') }]);
+  }
+  plant();
+  for (const br of Object.keys(cases)) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, new RegExp(`^docs/${br}\\.md: \\d+% of its text is in a private repo$`, 'm'), br);
+  }
+});
+
+test('box-push W157 adv-3 finding 1: a private passage between < and >, &lt; and &gt;, in a comment, a tag attribute or between code comparisons is refused (no text is ever dropped as markup)', () => {
+  secret();
+  const cases = {
+    wlt: `<\n${LIST}>\n`,
+    went: `&lt;\n${LIST}&gt;\n`,
+    wcmt: `<!--\n${LIST}-->\n`,
+    wattr: `<span title="${LIST}">x</span>\n`,
+    wcode: `if a<b:\n${LIST}c>d\n`,
+  };
+  for (const [br, t] of Object.entries(cases)) leak(br, [br, { [`docs/${br}.md`]: t }]);
+  plant();
+  for (const br of Object.keys(cases)) {
+    const a = push(['app', br]);
+    refusedPC(a, br);
+    assert.match(a.out, new RegExp(`^docs/${br}\\.md: \\d+% of its text is in a private repo$`, 'm'), br);
+  }
 });

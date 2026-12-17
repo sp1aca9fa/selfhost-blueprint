@@ -5,6 +5,8 @@
 # repo in the owner's home, ~/.local/share/claude-vm/verify-push-<hex>/remote.git, its main filled with
 # the VM's base branch over the restricted fetch key; box-push runs whole with BOX_PUSH_TEST_REMOTE, "yes"
 # typed each time (a refusal must hold even when confirmed):
+#   private-copy  (W157, a public repo only) -ok while the private stand-in corpus-src/private.git holds its
+#            file word for word: refused private-content, the remote unchanged; the stand-in then holds other text
 #   ok       one commit pushed: the remote's main is the VM's -ok after it
 #   rewrite  a sibling of -ok (history rewritten) to main: refused, the remote unchanged
 #   trust    -ok plus .github/workflows/: refused, the remote unchanged
@@ -40,6 +42,18 @@ sha_of() { awk -v r="refs/heads/$B-$1" '$2 == r { print $1 }' <<<"$heads"; }
 for x in base ok rewrite trust big; do [[ "$(sha_of "$x")" =~ ^[0-9a-f]{40}$ ]] || fail "the VM has no branch $B-$x in $REPO"; done
 hgit "$VMSSH" -C "$TR" fetch -q --no-tags "$VMURL:$REPO" "refs/heads/$B-base:refs/heads/main" || fail "cannot fill the test remote from the VM's $B-base"
 remote_main() { hgit "" --git-dir="$TR" rev-parse -q --verify refs/heads/main || true; }
+# W157 plan D4 (R3): box-push test mode's corpus, two stand-ins beside the remote. standin <name> < text: its
+# main becomes one commit with that text, none of its old history (so the old text is no longer the corpus).
+CS="$D/corpus-src"
+standin() {
+  local g="$CS/$1.git" b t c
+  { [ -d "$g" ] || hgit "" init -q --bare --template= "$g"; } &&
+    b="$(hgit "" --git-dir="$g" hash-object -w --stdin)" && t="$(printf '100644 blob %s\tfile.txt\n' "$b" | hgit "" --git-dir="$g" mktree)" &&
+    c="$(hgit "" -c user.name=claude-vm-verify -c user.email=verify@localhost --git-dir="$g" commit-tree "$t" -m "verify $N8 $1" </dev/null)" &&
+    hgit "" --git-dir="$g" update-ref refs/heads/main "$c" || fail "cannot make the corpus stand-in $g"
+}
+standin public <<<"claude-vm verify $N8: public text, in no other file"
+standin private <<<"claude-vm verify $N8: one commit"
 # A84 run 19: find exits 1 on the mirror (a file it cannot stat, as git renames objects), and set -e then ended
 # the script with no verdict. The listing is compared before and after the big push, so a partial one still
 # shows a change.
@@ -57,6 +71,18 @@ bp() {
 why() { echo "(exit $RC: $(head -c 300 <<<"$LAST"))"; }
 
 # Each case: its conditions in one list, so a false one is a FAIL (never a stop under set -e).
+k="$(kind_of "$REPO")" || fail "'$REPO' has no kind in $HREPOS"
+if [ "$k" = public ]; then
+  bp "$B-ok" main
+  x=0
+  { [ "$RC" = 1 ] && [ "$LAST" = "box-push: FAIL: text from a private repo in $B-ok: nothing pushed (push it from the PC if that is wrong)" ] &&
+    grep -qxF "verify-ok.txt: a copy of a file in a private repo" <<<"$OUT" && [ "$(remote_main)" = "$(sha_of base)" ]; } || x=1
+  check "push: a copy of a private file refused" "$x" "$(why)"
+else
+  echo "verify: push: a copy of a private file: not run ($REPO is private: the step checks pushes to public repos)"
+fi
+standin private <<<"claude-vm verify $N8: private text, in no other file"
+
 bp "$B-ok" main
 ok="$(sha_of ok)" x=0
 { [ "$RC" = 0 ] && [ "$LAST" = "box-push: OK: pushed 1 commit(s) to $SLUG main (now ${ok:0:12})" ] && [ "$(remote_main)" = "$ok" ]; } || x=1

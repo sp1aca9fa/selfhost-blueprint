@@ -647,6 +647,37 @@ test('part 2a todo: only the listed paths at the given sha, root modes, dot file
   assert.match(a.out, /todo\.conf line 2: 'selfhost-blueprint' is not a private repo in repos\.conf/);
 });
 
+// W157 D2b: the list's id index, written by the same run as the copy, from it: kinds, sections, prefixes and ids only.
+test('W157 todo id index: exact kinds, sections, prefixes and ids, no title or text; rewritten when missing at the same sha; a link there fails the run', () => {
+  todoSetup();
+  const s1 = ghMove(PV, 'ids', { 'global-actions.md': 'index\n', 'actions/_config.json': JSON.stringify({ sections: ['step', 'check', 'comment', 'waiting'].map((kind) => ({ kind, heading: kind })), vmKinds: ['step', 'comment', 'waiting', 'idea'] }),
+    'actions/A12.md': '---\nid: A12\nkind: step\ntitle: Zebrafish secret\n---\nquokka body\n', 'actions/notes.md': 'id: nope\n', 'actions/detail/C3.md': '# C3: walrus done\n', 'actions/detail/x-y.md': 'z\n' });
+  const idx = opt('todo-ids', `${PV}.json`);
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `todo ${PV} ${s1} installed\n`);
+  const want = { sha: s1, kinds: ['comment', 'step'], sections: ['check', 'comment', 'step', 'waiting'], prefixes: ['A'], ids: ['A12', 'C3'] };
+  assert.deepEqual(JSON.parse(read(idx)), want);
+  for (const word of ['Zebrafish', 'secret', 'quokka', 'walrus', 'index']) assert.ok(!read(idx).includes(word), word);
+  assert.equal(fs.lstatSync(idx).mode & 0o7777, 0o644);
+  assert.equal(fs.lstatSync(opt('todo-ids')).mode & 0o7777, 0o755);
+  fs.rmSync(idx);
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.out, `todo ${PV} ${s1} current\n`);
+  assert.deepEqual(JSON.parse(read(idx)), want);
+  // a link at the index folder: the run fails (the box retries), nothing written through it
+  fs.renameSync(opt('todo-ids'), opt('ids-away'));
+  fs.symlinkSync(opt('ids-away'), opt('todo-ids'));
+  fs.rmSync(join(opt('ids-away'), `${PV}.json`));
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /todo-ids is not a folder \(a link\?\)/);
+  assert.ok(!fs.existsSync(join(opt('ids-away'), `${PV}.json`)));
+  fs.rmSync(opt('todo-ids'));
+  assert.equal(ops(['todo', PV, s1]).code, 0);
+  assert.deepEqual(JSON.parse(read(idx)), want);
+});
+
 test('part 2a todo refuses: a git folder setup did not record, a link, a gitlink, CLAUDE.md or .claude in any case, a missing path, a bad sha; nothing changes', () => {
   todoSetup();
   const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n' });

@@ -7,6 +7,8 @@ After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=1h
 StartLimitBurst=5
+# W157 D1: the repo's own phone file (its to-do lists only); none means no start, shown as failed.
+AssertPathExists=/etc/claude-code/phone-%i.json
 
 [Service]
 User=claude
@@ -23,7 +25,7 @@ Environment=DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1
 LimitCORE=0
 UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 EnvironmentFile=/etc/claude-vm/rc.conf
-ExecStart=/home/claude/.local/bin/claude remote-control --name %i --spawn worktree --capacity ${RC_CAPACITY} --settings /etc/claude-code/phone-settings.json
+ExecStart=/home/claude/.local/bin/claude remote-control --name %i --spawn worktree --capacity ${RC_CAPACITY} --settings /etc/claude-code/phone-%i.json
 Restart=on-failure
 RestartSec=60
 

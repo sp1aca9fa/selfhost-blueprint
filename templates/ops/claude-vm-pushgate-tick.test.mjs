@@ -298,7 +298,7 @@ test('P9 the inbox (R9): links, a hard link, too big, a fifo, bad names, another
   assert.equal(recOf(vk)[0].state, 'pushed');
 });
 
-test('P10 R4: an awk that fails stops box-push and the runner at the trust step, never read as "no trust path"; push_gates called plainly', () => {
+test('P10 R4: an awk that fails stops box-push and the runner at the trust step, never read as "no trust path"; push_gates called plainly; W157: so does a failing private-content check', () => {
   exe(join(T, 'badawk/awk'), 'exit 1');
   const vk = file();
   tick({ poll: true, pre: `${join(T, 'badawk')}:` });
@@ -309,14 +309,40 @@ test('P10 R4: an awk that fails stops box-push and the runner at the trust step,
   w(join(H, '.ssh/claude-vm-fetch'), 'not a real key\n');
   const tr = join(H, '.local/share/claude-vm/verify-push-0123abcd/remote.git');
   g(T, 'clone', '-q', '--bare', GH, tr);
+  // W157: test mode's corpus stand-ins beside it, the private one holding text no public file holds; the same
+  // text as the runner's private repo on its GitHub stand-in
+  const ps = join(T, 'ps');
+  g(T, 'init', '-q', ps);
+  commit(ps, 'p', { 'p.md': 'private words that no public file of this test holds anywhere\n' });
+  for (const [n, d] of [['private', ps], ['public', APP]]) {
+    g(T, 'init', '-q', '--bare', join(tr, `../corpus-src/${n}.git`));
+    g(d, 'push', '-q', join(tr, `../corpus-src/${n}.git`), 'main');
+  }
+  const py = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim();
+  exe(join(T, 'badpy/python3'), `case " $* " in *" content "*) echo content failed >&2; exit 3 ;; esac\nexec ${py} "$@"`);
   const run = (pre) => spawnSync('bash', [join(LIB, 'box-push.sh'), 'app', 'vm/fix-1'], { encoding: 'utf8', input: 'yes\n',
     env: { ...ENV(pre), BOX_ROOT: ROOT, HOME: H, LC_ALL: 'C', TMPDIR: join(T, 'tmp'), BOX_PUSH_TEST_REMOTE: tr } });
   const p = run(`${join(T, 'badawk')}:`);
   assert.equal(p.status, 1, p.stdout + p.stderr);
   assert.match(p.stdout, /box-push: FAIL: cannot check the (commits|whole) of vm\/fix-1 .*nothing pushed/);
+  const b = run(`${join(T, 'badpy')}:`);
+  assert.equal(b.status, 1, b.stdout + b.stderr);
+  assert.match(b.stdout, /content failed\nbox-push: FAIL: the private-content check failed \(exit 3, above\): nothing pushed/);
   const q = run('');
   assert.equal(q.status, 0, q.stdout + q.stderr);
+  assert.match(q.stdout, /box-push: checking vm\/fix-1 against the private repos' text/);
   assert.equal(spawnSync('git', ['-C', tr, 'rev-parse', 'refs/heads/vm/fix-1'], { encoding: 'utf8', env: GENV }).stdout.trim(), TIP());
+  // the runner, with a private repo in the box's repos.conf: refused gate-error, then open with the real check
+  fs.appendFileSync(join(LIB, 'guest/repos.conf'), 'acme/secret private\n');
+  g(T, 'init', '-q', '--bare', join(ROOT, 'github/acme/secret.git'));
+  g(ps, 'push', '-q', join(ROOT, 'github/acme/secret.git'), 'main');
+  w(join(FAKE, 'user'), 'claude-push');
+  const v2 = file();
+  tick({ poll: true, pre: `${join(T, 'badpy')}:` });
+  assert.deepEqual([recOf(v2)[0].state, recOf(v2)[0].reason], ['refused', 'gate-error']);
+  const v3 = file();
+  tick({ poll: true });
+  assert.equal(recOf(v3)[0].state, 'open', JSON.stringify(recOf(v3)[0]));
   // every caller: push_gates alone on its line
   for (const f of fs.readdirSync(VM).filter((n) => n.endsWith('.sh'))) {
     for (const l of read(join(VM, f)).split('\n').filter((x) => /push_gates/.test(x) && !/^\s*#/.test(x))) {

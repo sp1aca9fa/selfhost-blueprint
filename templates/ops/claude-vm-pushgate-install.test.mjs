@@ -439,11 +439,12 @@ except Exception as e: print(type(e).__name__, e)`, k.PUSH, root, on ? 'on' : 'o
   assert.deepEqual(JSON.parse(rd(join(root, 'ts/serve.json'))), mapping('9444', '3000'));
 });
 
-test('selftest on a test root: the five cases pass', () => {
+test('selftest on a test root: the nine cases pass', () => {
   const root = k.makeRoot(T);
   const p = spawnSync('python3', ['-I', '-B', k.PUSH, '--test-root', root, 'selftest'], { encoding: 'utf8', env: k.ENV, timeout: 300000 });
   assert.equal(p.status, 0, p.stdout + p.stderr);
-  assert.match(p.stdout, /^selftest ok: ok\nselftest bad-signature: ok\nselftest replay: ok\nselftest moved-target: ok\nselftest trust: ok\nclaude-push selftest: PASS \(5 of 5\)\n$/);
+  assert.match(p.stdout, new RegExp(`^selftest ok: ok\nselftest bad-signature: ok\nselftest replay: ok\nselftest moved-target: ok\nselftest trust: ok\nselftest private-copy: ok\nselftest private-edit: ok\n` +
+    `selftest private-message: ok\nselftest private-target: ok\nclaude-push selftest: PASS \\(9 of 9\\)\n$`));
 });
 
 test('conf: the PUSHGATE names checked; on adds the nft rule that keeps all but root off the two local ports', () => {

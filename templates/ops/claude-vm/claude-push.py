@@ -20,15 +20,19 @@ or claude-push).
                                  revoked; the entry stays (append-only, plan 1.5)
   [--test-root D] keys [--check] as root: the pusher's GitHub write deploy keys, made if missing and printed
                                  with the page that adds each; --check proves each can write (plan 1.9.5)
-  selftest                       as root (claude-vm verify): five cases in a fresh test root as claude-push, the
+  selftest                       as root (claude-vm verify): nine cases in a fresh test root as claude-push, the
                                  live credentials, counters and store unchanged (see selftest() below)
+  content LIST MIRROR CORPUS [REF..]
+                                 push_gates step 7 (W157), as its caller (box-push, the runner), no rights of its
+                                 own, so its paths come from argv: the mirror's new blobs and messages against the
+                                 private repos' text (see ct_query below); exit 0 clean, 1 with findings, 2 error
   serve-judge HTTPS LOCAL EHTTPS ELOCAL UNPRIV [OPERATOR]
                                  the Serve rules of plan 1.9.6 on {serve, prefs, status} (Tailscale's JSON) on
                                  stdin: `<page> <enroll> <rp> <host> <page port alone>` (install, claude-vm-check)
 verify_assertion() is the one check of an assertion: approve() (the tick) and enrollment's proof (1.9.1 d)
 both call it.
 """
-import base64, fcntl, hashlib, http.server, json, os, pwd, re, secrets, select, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time
+import array, base64, bisect, fcntl, hashlib, html, http.server, json, os, pwd, re, secrets, select, shutil, signal, socket, socketserver, stat, subprocess, sys, tempfile, threading, time, unicodedata
 
 OPENSSL = '/usr/bin/openssl'
 PUSHER = 'claude-push'
@@ -2010,7 +2014,8 @@ def key_check(box, k, slug, kh):
 
 ME = os.path.realpath(__file__)
 ST_LIMIT = 900
-ST_CASES = ('ok', 'bad-signature', 'replay', 'moved-target', 'trust')
+ST_CASES = ('ok', 'bad-signature', 'replay', 'moved-target', 'trust', 'private-copy', 'private-edit', 'private-message',
+            'private-target')
 ST_RP = 'selftest.example'
 ST_ORIGIN = f'https://box.{ST_RP}:9443'
 
@@ -2033,7 +2038,7 @@ def live_marks(home):
 
 
 def selftest_live():
-    """As root (claude-vm verify, R5): the five cases as claude-push in a fresh test root under its home, its
+    """As root (claude-vm verify, R5): the nine cases as claude-push in a fresh test root under its home, its
     live lock held meanwhile (never made here: a missing lock means no tick ever ran), then the live state
     compared and the test root removed. Exit 0 only when every case passed and the live state is unchanged."""
     pu = uid_of(PUSHER)
@@ -2082,11 +2087,14 @@ def selftest_live():
 def selftest(box):
     """Plan 3.17, 5.4, under a test root only (selftest_live makes it): a world like the tick tests' (a VM
     stand-in reached by a fake ssh running the real vm-git-serve in pusher mode, a bare repo for GitHub, a
-    software passkey from openssl), then the real tick and verifier on five cases: ok (approved, pushed, GitHub
+    software passkey from openssl), then the real tick and verifier on nine cases: ok (approved, pushed, GitHub
     shows the tip), bad-signature, replay (case ok's assertion again), moved-target (GitHub's target moved after
-    prepare: nothing pushed) and trust (a .github change refused at prepare). The first repo of the host's
-    repos.conf with no parent names the world's repo. A fake `id` says claude-push (pusher_ctx), so a test user
-    can run it too."""
+    prepare: nothing pushed), trust (a .github change refused at prepare), and W157's push_gates step 7:
+    private-copy, private-edit (10% of the lines changed, reflowed) and private-message (six lines quoted in a
+    commit message) refused private-content at prepare, private-target (the same text pushed to the private repo
+    itself) left open. The first repo of the host's repos.conf with no parent names the world's public repo, the
+    first private one with no parent its private repo; every repos.conf repo gets a stand-in (the step fetches
+    them all). A fake `id` says claude-push (pusher_ctx), so a test user can run it too."""
     os.umask(0o077)
     D, here = box.root, os.path.dirname(ME)
     gen = {'PATH': '/usr/bin:/bin', 'HOME': D + '/tmp', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
@@ -2109,13 +2117,17 @@ def selftest(box):
         write_bytes(p, data.encode() if isinstance(data, str) else data, mode=mode)
 
     try:
-        slug = next(m.group(1) for m in (REPOS_LINE.fullmatch(x.strip()) for x in open(here + '/guest/repos.conf'))
-                    if m and not (m.group(3) or '').strip())
-        repo = slug.split('/', 1)[1]
+        hr = [m for m in (REPOS_LINE.fullmatch(x.strip()) for x in open(here + '/guest/repos.conf')) if m]
+        top = [m for m in hr if not (m.group(3) or '').strip()]
+        if not any(m.group(2) == 'private' for m in top):
+            raise ValueError('repos.conf has no private repo with no parent (the private-text cases need one)')
+        slug = top[0].group(1)
+        pslug = next(m.group(1) for m in top if m.group(2) == 'private')
+        repo, prepo = slug.split('/', 1)[1], pslug.split('/', 1)[1]
         conf = open(here + '/claude-vm.conf.example').read()
         put('etc/selfhost-box/claude-vm.conf', re.sub(r'(?m)^PUSH_FREE_FLOOR_GB=.*$', 'PUSH_FREE_FLOOR_GB=0', conf))
         put('.box-test-root', '')
-        for n, v in (('rp', ST_RP), ('origins', ST_ORIGIN), ('targets', 'vm/*'), ('cap', '6')):
+        for n, v in (('rp', ST_RP), ('origins', ST_ORIGIN), ('targets', 'vm/*'), ('cap', '12')):
             put(f'etc/selfhost-box/claude-push/{n}', v + '\n')
         for d in (box.store, box.tmp, box.inbox, os.path.dirname(box.view), os.path.dirname(box.check), D + '/bin'):
             os.makedirs(d, 0o700, exist_ok=True)
@@ -2127,7 +2139,7 @@ def selftest(box):
         write_json(box.creds, {'v': 1, 'keys': [{'id': cid, 'label': 'selftest', 'spki': b64u(spki), 'aaguid': '0' * 32,
                                                  'be': False, 'bs': False, 'added': utc_now(), 'revoked': None}]}, mode=0o644)
         put('vm/.guest-test-root', '')
-        put('vm/etc/claude-vm/repos.conf', f'{slug} public\n')
+        put('vm/etc/claude-vm/repos.conf', f'{slug} public\n{pslug} private\n')
         os.makedirs(f'{D}/vm/var/lib/claude-vm-push/results', exist_ok=True)
         app, gh = f'{D}/vm/home/claude/code/{repo}', f'{D}/github/{slug}.git'
         os.makedirs(app)
@@ -2139,13 +2151,37 @@ def selftest(box):
         os.makedirs(gh)
         git(gh, 'init', '-q', '--bare')
         git(app, 'push', '-q', gh, 'main')
-        for c, f in (('ok', 'selftest/ok.txt'), ('bad', 'selftest/bad.txt'), ('move', 'selftest/move.txt'),
-                     ('trust', '.github/workflows/selftest.yml')):
-            git(app, 'checkout', '-q', '-b', f'vm/selftest-{c}', 'main')
-            put(f'vm/home/claude/code/{repo}/{f}', c + '\n')
-            git(app, 'add', f)
-            git(app, 'commit', '-q', '-m', f'selftest {c}')
-            git(app, 'checkout', '-q', 'main')
+        # W157: the private repo's text, words no other file holds; its VM clone and its stand-in share main
+        lines = [' '.join(secrets.token_hex(4) for _ in range(12)) for _ in range(60)]
+        priv = f'{D}/vm/home/claude/code/{prepo}'
+        os.makedirs(priv)
+        git(priv, 'init', '-q')
+        put(f'vm/home/claude/code/{prepo}/list.md', '\n'.join(lines) + '\n')
+        git(priv, 'add', 'list.md')
+        git(priv, 'commit', '-q', '-m', 'p1')
+        for m in hr:   # every repos.conf repo's stand-in, the step's corpus
+            g2 = f'{D}/github/{m.group(1)}.git'
+            if m.group(1) != slug:
+                os.makedirs(g2)
+                git(g2, 'init', '-q', '--bare')
+                git(priv if m.group(1) == pslug else app, 'push', '-q', g2, 'main')
+        edit = lines[:]
+        for k in range(3, 60, 10):
+            edit[k] = f'line {k} changed in the selftest'
+        edit = ' '.join(edit).split(' ')
+        edit = '\n'.join(' '.join(edit[k:k + 9]) for k in range(0, len(edit), 9)) + '\n'
+        for c, d, f, text, msg in (('ok', app, 'selftest/ok.txt', 'ok\n', ''), ('bad', app, 'selftest/bad.txt', 'bad\n', ''),
+                                   ('move', app, 'selftest/move.txt', 'move\n', ''),
+                                   ('trust', app, '.github/workflows/selftest.yml', 'trust\n', ''),
+                                   ('pcopy', app, 'selftest/copy.md', '\n'.join(lines) + '\n', ''),
+                                   ('pedit', app, 'selftest/edit.md', edit, ''),
+                                   ('pmsg', app, 'selftest/message.txt', 'message\n', '\n\n' + '\n'.join(lines[20:26])),
+                                   ('ptarget', priv, 'selftest/target.md', '\n'.join(lines) + '\n', '')):
+            git(d, 'checkout', '-q', '-b', f'vm/selftest-{c}', 'main')
+            put(os.path.relpath(f'{d}/{f}', D), text)
+            git(d, 'add', f)
+            git(d, 'commit', '-q', '-m', f'selftest {c}{msg}')
+            git(d, 'checkout', '-q', 'main')
         sh = '#!/bin/bash\n'
         put('bin/ssh', sh + 'key=""\nwhile [ $# -gt 0 ]; do case "$1" in -i) key="$2"; shift 2 ;; -[FopSlcEJLRDWwbBeIm]) shift 2 ;; '
             '-*) shift ;; *) break ;; esac; done\nshift\n'
@@ -2192,13 +2228,15 @@ def selftest(box):
     got = {c: 'not run' for c in ST_CASES}
     try:
         vk = {}
-        for c in ('ok', 'bad', 'move', 'trust'):
-            vk[c] = f'{int(time.time())}-{secrets.token_hex(8)}'
-            git(app, 'symbolic-ref', f'refs/box-push/{vk[c]}/vm/selftest-{c}', f'refs/heads/vm/selftest-{c}')
-            git(app, 'update-ref', f'refs/heads/box-push/{vk[c]}', f'refs/heads/vm/selftest-{c}')
+        for c in ('ok', 'bad', 'move', 'trust', 'pcopy', 'pedit', 'pmsg', 'ptarget'):
+            vk[c], d = f'{int(time.time())}-{secrets.token_hex(8)}', priv if c == 'ptarget' else app
+            git(d, 'symbolic-ref', f'refs/box-push/{vk[c]}/vm/selftest-{c}', f'refs/heads/vm/selftest-{c}')
+            git(d, 'update-ref', f'refs/heads/box-push/{vk[c]}', f'refs/heads/vm/selftest-{c}')
         tick(poll=True)
         r = {c: rec(vk[c]) for c in vk}
         got['trust'] = f"{r['trust']['state']} {r['trust']['reason']}"
+        for c, k in (('private-copy', 'pcopy'), ('private-edit', 'pedit'), ('private-message', 'pmsg'), ('private-target', 'ptarget')):
+            got[c] = 'open' if r[k]['state'] == 'open' else f"{r[k]['state']} {r[k]['reason']}"
         m1 = assertion(r['ok'], 1) if r['ok']['state'] == 'open' else None
         if m1:
             approve_by_page(m1, r['ok']['id'])
@@ -2217,13 +2255,361 @@ def selftest(box):
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         log(f'selftest: {e}')
     want = {'ok': 'pushed', 'bad-signature': 'refused bad-signature', 'replay': 'refused not-open',
-            'moved-target': 'failed moved-target', 'trust': 'refused trust-path'}
+            'moved-target': 'failed moved-target', 'trust': 'refused trust-path', 'private-copy': 'refused private-content',
+            'private-edit': 'refused private-content', 'private-message': 'refused private-content', 'private-target': 'open'}
     n = 0
     for c in ST_CASES:
         n += got[c] == want[c]
         print(f'selftest {c}: ' + ('ok' if got[c] == want[c] else f'FAIL (wanted {want[c]}, got {printable(got[c])})'))
     print(f'claude-push selftest: {"PASS" if n == len(ST_CASES) else "FAIL"} ({n} of {len(ST_CASES)})')
     sys.exit(0 if n == len(ST_CASES) else 1)
+
+
+# --- W157: the private-content check (claude-vm-git.sh push_gates step 7; plan D4, D5) ---
+# The rule (plan D5; thresholds re-measured 2026-12-17 on the PC's clones, R7 R8; R10 for H; fix rounds 1 and 2,
+# R3 re-run in r3/results-fix1.md, r3/results-fix2.md). Text (ct_text): a UTF-32 or UTF-16 BOM decodes as such,
+# anything else as UTF-8 (a bad byte a separator); HTML entities are read as their characters (GitHub renders
+# `t&#104;e` as "the"); no text is ever dropped as markup (adv-3 finding 1: a strip of `<...>` deleted whole passages
+# between a `<` and a `>`, so `th<b></b>e` is a miss, docs section 11); then NFKC, and every character of
+# categories Cf, Mn and Me and the other Default_Ignorable code points dropped (zero-width, soft hyphen, bidi marks,
+# BOM, variation selectors, combining marks, the Hangul fillers). Each text is read twice, as it is and with a
+# lower-to-upper case step split (camelCase), and the shingles of both are taken (so "bAnk" still reads as "bank").
+# Tokens are runs of [a-z0-9] after lowercasing (`_` and everything else
+# separate); a shingle is 8 tokens in a row, blake2b to 64 bits. Private-only shingles: the private mains' current
+# files and their whole history's commit messages, minus every public main's current files and messages (all cached),
+# minus the target's refs/gh/* trees (at query time). A new blob is refused as a copy when it has at least 32 bytes, is
+# reachable from a private main and from no public history (the public mains', the target's refs/gh/*); as a
+# near-copy when at least 10 of its distinct shingles are private-only and make at least 0.3 of them, or when 600 are
+# (H: a list appended to a large doc). A new commit is refused at 40 hits over its whole object (headers, author and
+# committer included), or when its message (the text after the headers) has 40 distinct shingles at containment 0.5;
+# hits also drop the public mains' message shingles found in the private files (X). Misses (docs section 11):
+# paraphrase, fragments under 10 runs, a passage under 30% of a file and 600 runs or split over files or commits,
+# words run together or split by markup, `&` before a word starting with an entity name (`&notify`), other
+# alphabets, encodings (base64, gzip, UTF-16 without a BOM), private branches other than main, file names.
+CT_RULE = 'w157-4'
+CT_K, CT_MIN_BLOB = 8, 32
+CT_FILE_HITS, CT_FILE_FRAC, CT_FILE_H = 10, 0.3, 600
+CT_MSG_HITS, CT_MSG_MIN, CT_MSG_FRAC = 40, 40, 0.5
+CT_TOK = re.compile(rb'[a-z0-9]+')
+CT_TOKEND = re.compile(rb'[a-z0-9]*')
+CT_CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
+# The Default_Ignorable code points outside Cf (Unicode DerivedCoreProperties), as fix 2 item 3 lists them.
+CT_IGN = [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x3164, *range(0xFE00, 0xFE10), 0xFFA0,
+          *range(0xE0100, 0xE01F0)]
+CT_DROP = None  # {code point: None} for each character dropped, made on the first non-ASCII text (str.translate)
+CT_CHUNK = 1 << 20  # bytes of text tokenized at a time: the token list stays small whatever the file's size
+CT_NB = 32          # buckets ct_hits splits a file's shingles into: one bucket's set at a time is in memory
+CT_MAGIC = b'claude-push corpus idx 1\n'
+
+
+def ct_git(gd, *args, stdin=None):
+    """git in gd as claude-vm-git.sh's hgit runs it: no system or global config, hook, fsmonitor, attributes, transport."""
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': os.environ.get('HOME', '/'), 'LANG': 'C', 'LC_ALL': 'C',
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+           'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_PROTOCOL_FROM_USER': '0'}
+    return subprocess.Popen(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null',
+                             '-c', 'protocol.allow=never', '-C', gd, *args], env=env, stdin=stdin, stdout=subprocess.PIPE)
+
+
+def ct_run(gd, *args):
+    p = ct_git(gd, *args)
+    out = p.stdout.read()
+    if p.wait():
+        raise RuntimeError(f'git {args[0]} in {gd} failed (exit {p.returncode})')
+    return out
+
+
+def ct_objects(gd, *revs):
+    """Every object id reachable from revs (rev-list's own list, never parsed from names)."""
+    return ct_run(gd, 'rev-list', '--objects', '--no-object-names', *revs).decode().split()
+
+
+def ct_cat(gd, ids, body=True):
+    """(id, type, size, bytes or None) per id through one cat-file; a missing object or a short read raises."""
+    with tempfile.TemporaryFile() as f:
+        f.write(''.join(i + '\n' for i in ids).encode())
+        f.seek(0)
+        p = ct_git(gd, 'cat-file', '--batch' if body else '--batch-check', stdin=f)
+        try:
+            for i in ids:
+                h = p.stdout.readline().split()
+                if len(h) != 3 or h[0] != i.encode() or not h[2].isdigit():
+                    raise RuntimeError(f'cat-file in {gd}: no object {i}')
+                n, d = int(h[2]), None
+                if body:
+                    d = p.stdout.read(n + 1)
+                    if len(d) != n + 1:
+                        raise RuntimeError(f'cat-file in {gd}: {i} cut short')
+                    d = d[:n]
+                yield i, h[1].decode(), n, d
+        finally:
+            p.stdout.close()
+            rc = p.wait()
+        if rc:
+            raise RuntimeError(f'cat-file in {gd} failed (exit {rc})')
+
+
+def ct_tree(gd, rev):
+    """The blob ids of rev's tree (submodule links and the rest left out)."""
+    out = set()
+    for e in ct_run(gd, 'ls-tree', '-r', '-z', '--full-tree', rev).split(b'\0'):
+        m = e.split(b'\t', 1)[0].split()
+        if len(m) == 3 and m[1] == b'blob':
+            out.add(m[2].decode())
+    return sorted(out)
+
+
+def ct_text(data):
+    """The text tokens are cut from (the rule above; W157 fix 1 item 2, fix 2 item 3, adv-3 finding 1): so that a word split
+    by an invisible character or mark or an entity, written in fullwidth letters, or in UTF-16 or UTF-32 with a BOM, is
+    read as its words. Markup is kept as text: dropping it could delete a whole passage. The camelCase split is ct_hashes'."""
+    global CT_DROP
+    if data[:4] in (b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff'):
+        s = data.decode('utf-32', 'replace')
+    elif data[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        s = data.decode('utf-16', 'replace')
+    else:
+        s = data.decode('utf-8', 'replace')
+    if '&' in s:
+        s = html.unescape(s)
+    if not s.isascii():
+        if CT_DROP is None:
+            CT_DROP = dict.fromkeys([*(c for c in range(sys.maxunicode + 1) if unicodedata.category(chr(c)) in ('Cf', 'Mn', 'Me')),
+                                     *CT_IGN])
+        s = unicodedata.normalize('NFKC', s).translate(CT_DROP)
+    return s
+
+
+def ct_hashes(data):
+    """The shingle hashes of data, one list per chunk of text, duplicates kept: the text as it is, then (when it has
+    a lower-to-upper step) camelCase split (fix 2 item 2: the union, so one capital inside a word never hides it)."""
+    s = ct_text(data)
+    vs = [s, CT_CAMEL.sub(' ', s)] if CT_CAMEL.search(s) else [s]
+    del s
+    b2 = hashlib.blake2b
+    while vs:
+        # non-ASCII left after NFKC becomes '?', a separator: it never joins the ASCII on either side
+        b = vs.pop(0).lower().encode('ascii', 'replace')
+        i, n, tail = 0, len(b), []
+        while i < n:
+            j = CT_TOKEND.match(b, min(n, i + CT_CHUNK)).end()    # a chunk ends where a token does
+            t = tail + CT_TOK.findall(b, i, j)
+            yield [int.from_bytes(b2(b' '.join(t[k:k + CT_K]), digest_size=8).digest(), 'big') for k in range(len(t) - CT_K + 1)]
+            tail = t[-(CT_K - 1):]                                  # the next chunk's shingles start with these
+            i = j
+
+
+def ct_shingles(data):
+    """The distinct shingles of data (the corpus side: the repos' mains)."""
+    D = set()
+    for h in ct_hashes(data):
+        D.update(h)
+    return D
+
+
+def ct_hits(data, S):
+    """(D & S, len(D)) for D = ct_shingles(data), without D's whole set in memory (fix 2 item 1: a VM-made file of
+    one-letter words has one shingle per 2 bytes): the hashes go into CT_NB buckets by their top bits as 8-byte
+    array items, then one bucket's set at a time."""
+    arr = [array.array('Q') for _ in range(CT_NB)]
+    sh = 64 - (CT_NB - 1).bit_length()
+    for h in ct_hashes(data):
+        h.sort()
+        lo = 0
+        for k in range(CT_NB):
+            hi = bisect.bisect_left(h, (k + 1) << sh, lo)
+            arr[k].extend(h[lo:hi])
+            lo = hi
+        del h
+    P, n = set(), 0
+    for k in range(CT_NB):
+        u = set(arr[k])
+        arr[k] = None
+        n += len(u)
+        P |= u & S
+        del u
+    return P, n
+
+
+def ct_corpus(path):
+    """The corpus list pg_corpus wrote: '<repo> <kind> <main sha> <git dir>' per repos.conf repo, one private at least."""
+    out = []
+    with open(path, encoding='ascii') as f:
+        for line in f:
+            v = line.split()
+            if len(v) != 4 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', v[0]) or v[1] not in ('public', 'private') \
+                    or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', v[2]) or not v[3].startswith('/') or not os.path.isdir(v[3]):
+                raise ValueError(f'a bad corpus line: {printable(line.strip())}')
+            out.append(v)
+    if not any(v[1] == 'private' for v in out):
+        raise ValueError('no private repo in the corpus list')
+    return out
+
+
+def ct_build(corpus):
+    """(S, X, B): private-only shingles, those of them in public messages, private-only blob ids (bytes). S also
+    holds the private mains' commit messages (W157 fix 1 item 3: Saku and Tora sessions read their submodule's
+    history), less every public main's files and messages."""
+    S, PM, X, B = set(), set(), set(), set()
+    for _, kind, sha, gd in corpus:
+        if kind == 'private':
+            for _, _, _, d in ct_cat(gd, ct_tree(gd, sha)):
+                S |= ct_shingles(d)
+            for m in ct_run(gd, 'log', '--format=%B%x00', sha).split(b'\0'):
+                PM |= ct_shingles(m)
+            B |= {bytes.fromhex(i) for i, t, n, _ in ct_cat(gd, ct_objects(gd, sha), False) if t == 'blob' and n >= CT_MIN_BLOB}
+    if not S and not B and not PM:
+        raise ValueError('the private repos hold no text')
+    pub = [c for c in corpus if c[1] == 'public']
+    for _, _, sha, gd in pub:
+        for _, _, _, d in ct_cat(gd, ct_tree(gd, sha)):
+            D = ct_shingles(d)
+            S -= D
+            PM -= D
+        B -= {bytes.fromhex(i) for i in ct_objects(gd, sha)}
+    for _, _, sha, gd in pub:
+        for m in ct_run(gd, 'log', '--format=%B%x00', sha).split(b'\0'):
+            D = ct_shingles(m)
+            X |= D & S
+            PM -= D
+    S |= PM
+    return S, X, B
+
+
+def ct_pack(S, X, B, idl):
+    def q(s):
+        a = array.array('Q', sorted(s))
+        if sys.byteorder == 'little':
+            a.byteswap()
+        return a.tobytes()
+    body = CT_MAGIC + b''.join(n.to_bytes(8, 'big') for n in (len(S), len(X), len(B), idl)) + q(S) + q(X) + b''.join(sorted(B))
+    return body + hashlib.sha256(body).digest()
+
+
+def ct_unpack(raw):
+    """(S, X, B) from an idx file's bytes, or None when it is cut short, changed or of another layout."""
+    h = len(CT_MAGIC) + 32
+    if len(raw) < h + 32 or not raw.startswith(CT_MAGIC) or hashlib.sha256(raw[:-32]).digest() != raw[-32:]:
+        return None
+    ns, nx, nb, idl = (int.from_bytes(raw[len(CT_MAGIC) + 8 * k:len(CT_MAGIC) + 8 * k + 8], 'big') for k in range(4))
+    if idl not in (20, 32) or len(raw) != h + 8 * (ns + nx) + idl * nb + 32:
+        return None
+    def q(o, n):
+        a = array.array('Q')
+        a.frombytes(raw[o:o + 8 * n])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        return set(a)
+    o = h + 8 * (ns + nx)
+    return q(h, ns), q(h + 8 * ns, nx), {raw[o + idl * k:o + idl * (k + 1)] for k in range(nb)}
+
+
+def ct_index(corpus, cd):
+    """The cached (S, X, B) for this corpus (plan D5 cache, R6): a missing, cut or unreadable idx is rebuilt; the
+    newest two idx files are kept. The key changes with the rule, this file, and any repo's kind or main. A temp
+    file a cut-off build left (timeout's SIGTERM skips the finally below) goes first: pg_content holds the lock."""
+    for p in os.listdir(cd):
+        if p.startswith('.idx-') and stat.S_ISREG(os.lstat(f'{cd}/{p}').st_mode):
+            os.unlink(f'{cd}/{p}')
+    with open(os.path.abspath(__file__), 'rb') as f:
+        me = hashlib.sha256(f.read()).hexdigest()
+    key = hashlib.sha256('\n'.join([CT_RULE, me] + sorted(f'{n} {k} {s}' for n, k, s, _ in corpus)).encode()).hexdigest()
+    path, got = f'{cd}/{key}.idx', None
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            with open(path, 'rb') as f:
+                got = ct_unpack(f.read())
+    except OSError:
+        got = None
+    if got is None:
+        got = ct_build(corpus)
+        fd, tmp = tempfile.mkstemp(dir=cd, prefix='.idx-')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(ct_pack(*got, len(bytes.fromhex(corpus[0][2]))))
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    os.utime(path)
+    old = sorted((p for p in os.listdir(cd) if re.fullmatch(r'[0-9a-f]{64}\.idx', p)), key=lambda p: os.lstat(f'{cd}/{p}').st_mtime, reverse=True)
+    for p in old[2:]:
+        if p != f'{key}.idx':
+            os.unlink(f'{cd}/{p}')
+    return got
+
+
+def ct_query(m, excl, S, X, B):
+    """The finding lines for what refs/vm/incoming adds over excl in the mirror m."""
+    revs = ['refs/vm/incoming', '--not', *excl]
+    blobs = [i for i, t, _, _ in ct_cat(m, ct_objects(m, *revs), False) if t == 'blob']
+    names = {}
+    for line in ct_run(m, 'rev-list', '--objects', *revs).decode('utf-8', 'replace').split('\n'):
+        i, _, nm = line.partition(' ')
+        if nm and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', i):
+            names.setdefault(i, nm)
+    exact, near, msgs = [], [], []
+    # only each candidate's private shingles and its size are kept (fix 1 item 6: memory follows one file, not all)
+    # (fix 2 item 1: nothing of a file outlives its pass, so two large files are never in memory together)
+    for i, _, n, d in ct_cat(m, blobs):
+        if n >= CT_MIN_BLOB and bytes.fromhex(i) in B:
+            exact.append(i)
+        else:
+            P, k = ct_hits(d, S)
+            if len(P) >= CT_FILE_HITS:
+                near.append((i, P, k))
+            del P
+        del d
+    # a commit (fix 1 item 1): hits over the whole object, so a custom header or the author's name counts too;
+    # containment over its message only, as R3 measured it
+    for i, _, _, d in ct_cat(m, ct_run(m, 'rev-list', *revs).decode().split()):
+        PA, _ = ct_hits(d, S)
+        if len(PA - X) >= min(CT_MSG_HITS, CT_MSG_MIN * CT_MSG_FRAC):
+            PD, k = ct_hits(d.split(b'\n\n', 1)[1] if b'\n\n' in d else b'', S)
+            msgs.append((i, PA, PD, k))
+        del d, PA
+    # the target's own refs/gh/* (public already), only when something is left to judge
+    th, ts = set(), set()
+    if excl and exact:
+        th = set(ct_objects(m, *excl))
+    if excl and (near or msgs):
+        for r in excl:
+            for _, _, _, d in ct_cat(m, ct_tree(m, r)):
+                ts |= ct_hits(d, S)[0]    # only ts & S is ever used (P, PA, PD are in S)
+                del d
+    label = lambda i: printable(names.get(i) or f'blob {i[:12]}')
+    out = [f'{label(i)}: a copy of a file in a private repo' for i in exact if i not in th]
+    for i, P, n in near:
+        h = len(P - ts)
+        c = h / n
+        if h >= CT_FILE_HITS and c >= CT_FILE_FRAC:
+            out.append(f'{label(i)}: {int(c * 100)}% of its text is in a private repo')
+        elif h >= CT_FILE_H:
+            out.append(f'{label(i)}: {h} runs of words from a private repo')
+    for i, PA, PD, n in msgs:
+        h, hd = len(PA - X - ts), len(PD - X - ts)
+        c = hd / n if n else 0.0
+        if c >= CT_MSG_FRAC and n >= CT_MSG_MIN:
+            out.append(f'commit {i[:12]} message: {int(c * 100)}% of its text is in a private repo')
+        elif hd >= CT_MSG_HITS:
+            out.append(f'commit {i[:12]} message: {hd} runs of words from a private repo')
+        elif h >= CT_MSG_HITS:
+            out.append(f'commit {i[:12]} headers: {h} runs of words from a private repo')
+    return out
+
+
+def content(clist, m, cd, excl):
+    """claude-push content (push_gates step 7, as the pusher or the owner): exit 0 with no output when clean, 1 with
+    one line per finding, 2 on anything else (pg_content reads exit 2, a crash or a timeout as gate-error)."""
+    try:
+        found = ct_query(m, excl, *ct_index(ct_corpus(clist), cd))
+    except Exception as e:    # any failure is a refusal, never a pass
+        print(f'claude-push content: {printable(str(e))}', file=sys.stderr)
+        return 2
+    for line in found:
+        print(line)
+    return 1 if found else 0
 
 
 # --- the command line ---
@@ -2299,6 +2685,8 @@ def main(argv):
                 fail(2, 'selftest runs as root only (sudo claude-push selftest)')
             selftest_live()
         selftest(box)
+    elif cmd == 'content' and box is None and len(args) >= 3 and all(re.fullmatch(r'refs/gh/(main|target)', a) for a in args[3:]):
+        sys.exit(content(args[0], args[1], args[2], args[3:]))
     elif cmd == 'serve-judge' and len(args) in (5, 6) and all(re.fullmatch(r'[1-9][0-9]{0,4}', a) for a in args[:4]) and re.fullmatch(r'0|[1-9][0-9]{0,4}', args[4]):
         try:
             j = jload(sys.stdin.buffer.read(CONF_MAX + 1))
@@ -2308,7 +2696,7 @@ def main(argv):
         print(pg, en, rp or '-', host or '-', raw)
     else:
         fail(2, 'usage: claude-push [--test-root D] challenge | verify ID FILE | tick | page | enroll LABEL | list | '
-                'revoke ID | keys [--check] | selftest | serve-judge HTTPS LOCAL EHTTPS ELOCAL UNPRIV [OPERATOR] '
+                'revoke ID | keys [--check] | selftest | content LIST MIRROR CORPUS [REF..] | serve-judge HTTPS LOCAL EHTTPS ELOCAL UNPRIV [OPERATOR] '
                 '(see the file head)')
 
 

@@ -395,6 +395,19 @@ function layout() {
     w(join(d, '_config.json'), JSON.stringify({ sections: ['step', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
     for (const id of ['A3', 'W7']) w(join(d, `${id}.md`), `---\nid: ${id}\nkind: step\ntitle: x\n---\nbody\n`);
   }
+  reindex();
+}
+// reindex(): each list's id index from its copy (W157 D2b), by vm-base.py's own id_index and put_index, as its todo
+// run writes it after a copy; run again after a test edits a copy.
+const VB = `import importlib.util, sys
+s = importlib.util.spec_from_file_location("vb", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+for l in open(sys.argv[3]):
+    w = l.split()
+    if w and not w[0].startswith("#"):
+        m.put_index(sys.argv[2] + "/opt/claude-vm/todo-ids", w[0], m.id_index(sys.argv[2] + "/opt/claude-vm/todo/" + w[0] + "/current", w[1:], "0" * 40))`;
+function reindex() {
+  const p = spawnSync('python3', ['-I', '-c', VB, join(GUEST, 'vm-base.py'), GROOT, join(GROOT, 'etc/claude-session/todo.conf')], { encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
 }
 // tf <folder> <args> [<stdin>] [<env>]: todo-file as a session runs it (python3 -I; push-request beside it).
 const tf = (cwd, args, input = '', env = {}) => spawnSync('python3', ['-I', join(GUEST, 'todo-file.py'), ...args],
@@ -603,6 +616,7 @@ test('todo-file fixes 3, 5, 6a, 8: kinds from vmKinds (never waiting), the index
     const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === list);
     const p = join(GROOT, `opt/claude-vm/todo/${list}/current/${dir}/_config.json`);
     if (o === null) fs.rmSync(p); else w(p, JSON.stringify(o));
+    reindex();
   };
   const all = ['step', 'check', 'decision', 'comment', 'idea', 'waiting'].map((kind) => ({ kind, heading: kind }));
   cfg('kanri', { sections: all, vmKinds: ['step', 'waiting'] });
@@ -632,6 +646,7 @@ test('todo-file triage 2 fixes 3 and 5: a split <kind>- prefix of any section re
   const d = join(GROOT, `opt/claude-vm/todo/kanri/current/${dir}`);
   w(join(d, '_config.json'), JSON.stringify({ sections: ['step', 'check', 'decision', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
   w(join(d, 'check-3.md'), '---\nid: check-3\nkind: check\ntitle: x\n---\nbody\n');
+  reindex();
   no(['new', 'step', 'check-', 'Check it'], '', /prefix 'check-' is not one kanri's list uses/);
   no(['note', 'check-3'], 'x', /prefix 'check-' is not one kanri's list uses/);
   for (const c of ['\u2800', '\u3164', '\u115f', '\u1160', '\uffa0']) {
@@ -803,6 +818,7 @@ test('todo-file --for global (W159): checked against the global copy before any 
   const item = (list, id) => w(join(copy(list), `${id}.md`), `---\nid: ${id}\nkind: step\ntitle: x\n---\nbody\n`);
   item('kanri', 'K1'); item('selfhost-blueprint-private', 'I2');
   w(join(copy('kanri'), '_config.json'), JSON.stringify({ sections: ['step', 'decision', 'comment', 'idea'].map((kind) => ({ kind, heading: kind })) }));
+  reindex();
   const no = (args, input, msg, cwd = WT('kanri')) => {
     const p = tf(cwd, args, input);
     assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], args.join(' '));
@@ -838,6 +854,7 @@ test('todo-file --for global (W159): checked against the global copy before any 
   assert.equal(rawMsg(GD['saku-private'], ok), `${ING.MARK}note on W7\n`);
   // a closed id, only in the global copy's detail/, no open C item (triage 1 fix 6): filed
   w(join(copy('selfhost-blueprint-private'), 'detail', 'C3.md'), '# C3: done\n');
+  reindex();
   const c3 = tf(WT('kanri'), ['note', 'C3', '--for', 'global'], 'Seen.\n');
   assert.equal(c3.status, 0, c3.stderr);
   assert.match(blob(GD.kanri, ENTRY.exec(c3.stdout)[1]), /\nprefix: C\nnote: C3\nfrom: kanri\nfor: global\n---\nSeen\.$/);
@@ -856,6 +873,51 @@ test('todo-file --for global (W159): checked against the global copy before any 
   w(tc, read(tc).split('\n').filter((l) => !l.startsWith('selfhost-blueprint-private ')).join('\n'));
   no(['new', 'idea', 'W', 'No row', '--for', 'global'], '', 'todo.conf names no global list (global-actions.md): put it in your reply');
   assert.equal(tf(WT('kanri'), ['new', 'idea', 'W', 'No row'], '').status, 0);
+});
+
+// W157 D2b: todo-file reads each list's id index, never its copy, so a saku session (which may read only saku-private's
+// copy) still checks --for global; the index must be root's plain file with no group or other write.
+test('todo-file W157: from saku, --for global passes from the index with the global copy unreadable; a missing, linked, writable or bad index refused', () => {
+  layout();
+  const gcopy = join(GROOT, 'opt/claude-vm/todo/selfhost-blueprint-private');
+  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}.json`);
+  const no = (args, input, msg) => {
+    const p = tf(WT('saku'), args, input);
+    assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], args.join(' '));
+  };
+  const x = JSON.parse(read(idx('selfhost-blueprint-private')));
+  assert.deepEqual(x, { sha: '0'.repeat(40), kinds: ['comment', 'idea', 'step'], sections: ['comment', 'idea', 'step'], prefixes: ['A', 'W'], ids: ['A3', 'W7'] });
+  fs.chmodSync(gcopy, 0o000);
+  try {
+    let p = tf(WT('saku'), ['new', 'idea', 'A', 'From saku', '--for', 'global'], '');
+    assert.equal(p.status, 0, p.stderr);
+    p = tf(WT('saku'), ['note', 'W7', '--for', 'global'], 'Seen.\n');
+    assert.equal(p.status, 0, p.stderr);
+    no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
+  } finally { fs.chmodSync(gcopy, 0o755); }
+  const keep = read(idx('selfhost-blueprint-private'));
+  const NO = 'no id index for selfhost-blueprint-private: put it in your reply';
+  fs.rmSync(idx('selfhost-blueprint-private'));
+  no(['new', 'idea', 'A', 'Missing', '--for', 'global'], '', NO);
+  w(join(T, 'planted.json'), keep);
+  fs.symlinkSync(join(T, 'planted.json'), idx('selfhost-blueprint-private'));
+  no(['new', 'idea', 'A', 'Linked', '--for', 'global'], '', NO);
+  fs.rmSync(idx('selfhost-blueprint-private'));
+  for (const [mode, body] of [[0o664, keep], [0o646, keep], [0o644, '{"sha": 1'], [0o644, '{"kinds": [1], "prefixes": [], "sections": [], "ids": []}']]) {
+    w(idx('selfhost-blueprint-private'), body); fs.chmodSync(idx('selfhost-blueprint-private'), mode);
+    no(['new', 'idea', 'A', 'Bad', '--for', 'global'], '', NO);
+  }
+  // another owner than root (here: the test uid stands for root)
+  w(idx('selfhost-blueprint-private'), keep); fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
+  const q = tf(WT('saku'), ['new', 'idea', 'A', 'Owner', '--for', 'global'], '', { GUEST_TEST_ROOT_UID: String(process.getuid() + 1) });
+  assert.deepEqual([q.status, q.stderr], [1, `todo-file: ${NO}\n`]);
+  // the own list's index too; a copy vm-base could not read gives the old message
+  const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((y) => y[0] === 'saku-private');
+  w(join(GROOT, `opt/claude-vm/todo/saku-private/current/${dir}/_config.json`), '{bad');
+  reindex();
+  no(['new', 'idea', 'A', 'Bad config'], '', `cannot read the list's copy in /opt/claude-vm/todo/saku-private/current/${dir} (JSONDecodeError): no list reachable from here: put it in your reply`);
+  fs.rmSync(idx('saku-private'));
+  no(['new', 'idea', 'A', 'No index'], '', 'no id index for saku-private: put it in your reply');
 });
 
 test('managed CLAUDE.md tells sessions how to file a push request and a to-do entry, and keeps the to-do nevers', () => {
@@ -877,4 +939,8 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   // W159: setup to-dos to the global list, with the flag
   assert.match(md, /`todo-file new idea I "<title>" --for global`/);
   assert.match(md, /`todo-file note <id> --for global`/);
+  // W157 D2b: each session told only what it reads
+  assert.match(md, /A session reads only its own repo's list/);
+  assert.match(md, /Another repo's list is refused here by design: do not try/);
+  assert.match(md, /a Kanri session: `\/opt\/claude-vm\/todo\/kanri\/current\/private\/ops\/actions\.md`, and the global actions/);
 });

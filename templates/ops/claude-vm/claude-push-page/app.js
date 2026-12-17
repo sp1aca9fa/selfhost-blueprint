@@ -78,6 +78,8 @@ const WHY = {
   "enroll-port-taken": "the enroll port is held by another handler", "enroll-port-ours": "a leftover enroll mapping is still there",
   "enroll-port-ours-funnel": "a leftover enroll mapping is open to the internet",
   "push-failed": "GitHub refused the push", "found pushing: a run stopped mid-push": "the box stopped mid-push",
+  "private-content": "it holds text from a private repo (push it from the PC if that is wrong)",
+  "too-much-text": "too many new files for the private-content check (push it from the PC)",
 };
 const ERR = { "not-open": "the request is no longer open", "not-expired": "the request cannot be prepared again",
   "inbox-full": "the box is busy; try again in a minute", "no-view": "the box's list is not ready" };

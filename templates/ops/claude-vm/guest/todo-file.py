@@ -20,20 +20,20 @@ worktree whose list is a nested clone (the blueprint's private/) gets "no list r
 outside its shared git folder (spec criterion 3; no session gains a read or write).
 
 Checks before anything is written, in this order (plan C2): the push gate on; the list reachable; kind and prefix
-in the list's read-only copy (/opt/claude-vm/todo/<repo>/current/<actions dir>); the grammar; the owner-line
-refusal; the cap. The PC checks all of it again (plan C4): these walls only spare the owner a tap on a bad entry.
+in the list's id index (W157 D2b: /opt/claude-vm/todo-ids/<repo>.json, root's, written by vm-base.py todo from the
+read-only copy, which a session may not be allowed to read); the grammar; the owner-line refusal; the cap. The PC checks all of it again (plan C4): these walls only spare the owner a tap on a bad entry.
 
 The kinds an entry may have (triage w135-2b fix 3): the list's _config.json "vmKinds" (default VM_KINDS), never
 "waiting" (Claude's build queue), and only kinds that are sections there. No _config.json in the copy: the index's
-default sections, as actions-index.mjs reads a list without one.
+default sections, as actions-index.mjs reads a list without one. vm-base.py id_index derives them.
 
 The commit message is the entry's one line and nothing else (fix 1), the line the owner approves on the phone:
 "vm-todo: <kind> <prefix>: <title>" or "vm-todo: note on <id>". The PC files an entry only when its message is that
 line, rebuilt from the entry, byte for byte.
 
 --for global (W159 plan C1): the entry still goes to the session's own list (every check above), but kind, prefix and
-a note's id (its prefix, and <id>.md or detail/<id>.md there) are checked against the global list's copy: todo.conf's
-row whose first path is global-actions.md. It is marked: a header line "for: global" after "from:", and the message
+a note's id (its prefix, and <id>.md or detail/<id>.md there) are checked against the global list's id index:
+todo.conf's row whose first path is global-actions.md. It is marked: a header line "for: global" after "from:", and the message
 "vm-todo for global: ..."; each project's PC filer forwards it, the global list's filer files it. A session whose own
 list is that row writes it unmarked, today's form byte for byte (R5): no marked entry ever sits in the global repo.
 
@@ -43,6 +43,7 @@ never carries it; no push gate check, no push-request.
 import json
 import os
 import re
+from stat import S_ISREG
 import subprocess
 import sys
 import time
@@ -53,7 +54,7 @@ for _k in [k for k in os.environ if k.startswith("GIT_")]:
 
 R = os.environ.get("GUEST_ROOT", "")
 CONF, TODO_CONF = R + "/etc/claude-session/repos.conf", R + "/etc/claude-session/todo.conf"
-CODE, RES, COPY = R + "/home/claude/code", R + "/var/lib/claude-vm-push/results", R + "/opt/claude-vm/todo"
+CODE, RES, IDS = R + "/home/claude/code", R + "/var/lib/claude-vm-push/results", R + "/opt/claude-vm/todo-ids"
 PUSH_REQUEST = os.path.join(os.path.dirname(os.path.realpath(__file__)), "push-request.sh")
 GITC = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=false"]
 NOLIST = "no list reachable from here: put it in your reply"
@@ -63,8 +64,6 @@ GLOBAL_INDEX = "global-actions.md"  # todo.conf's global row: its first path (W1
 # refusal are newUnlocked's. BODY_LINES 20 (fix 8): the longest entry quoted in an item is 32 lines, so a reply fits
 # under actions-index.mjs's 40-line cap.
 TITLE_MAX, BODY_LINES, LINE_MAX, BODY_BYTES, CAP, LIST_DAYS = 150, 20, 300, 4096, 20, 30
-VM_KINDS = ["step", "decision", "comment", "idea"]  # _config.json "vmKinds" when it holds none
-INDEX_KINDS = ["step", "check", "decision", "comment", "idea"]  # actions-index.mjs DEFAULT_CONFIG's sections
 TITLE_BAD = set("[]*<>|\\`")
 BLANKS = set("\u115f\u1160\u3164\uffa0\u2800")  # hidden() (fix 5)
 PREFIX = re.compile(r"^[A-Za-z][A-Za-z-]*$")
@@ -185,33 +184,27 @@ def the_list(gate):
 
 
 def copy_of(lst, paths):
-    """The kinds an entry may have (vmKinds, minus waiting, that are sections), the id prefixes in use and every
-    section's kind, from root's read-only copy of the list."""
+    """The kinds an entry may have, every section's kind, the id prefixes in use and the item ids, from the list's
+    id index (W157 D2b). It must be a plain file, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
+    not writable by group or others: a session can plant nothing there."""
     if len(paths) < 2:
         die(f"todo.conf names no actions folder for {lst}: {NOLIST}")
-    d = f"{COPY}/{lst}/current/{paths[1]}"
+    p, uid = f"{IDS}/{lst}.json", int(os.environ.get("GUEST_TEST_ROOT_UID", os.getuid())) if R else 0
     try:
-        try:
-            with open(f"{d}/_config.json", encoding="utf-8") as f:
-                config = json.load(f)
-            sections = {s["kind"] for s in config["sections"]}
-        except FileNotFoundError:
-            config, sections = {}, set(INDEX_KINDS)
-        vm = config.get("vmKinds")
-        if not (isinstance(vm, list) and all(isinstance(k, str) for k in vm)):
-            vm = VM_KINDS  # missing or not a list of kinds: the default; the PC refuses what its config does not allow
-        kinds = {k for k in vm if k != "waiting" and k in sections}
-        prefixes = set()
-        for n in os.listdir(d):
-            if n.endswith(".md") and os.path.isfile(f"{d}/{n}"):
-                with open(f"{d}/{n}", encoding="utf-8", errors="replace") as f:
-                    head = f.read(4096).split("\n---", 1)[0]
-                m = re.search(r"^id: *(\S+)$", head, re.M)
-                if m and ID.match(m.group(1)):
-                    prefixes.add(ID.match(m.group(1)).group(1))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({e.__class__.__name__}): {NOLIST}")
-    return kinds, prefixes, sections
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if not (S_ISREG(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022):
+                raise ValueError("not root's plain file")
+            x = json.loads(f.read(4 << 20).decode("utf-8"))
+        if "error" in x:
+            die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({x['error']}): {NOLIST}")
+        out = tuple(set(x[k]) for k in ("kinds", "prefixes", "sections", "ids"))
+        if not all(isinstance(v, str) for s in out for v in s):
+            raise ValueError("not lists of names")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        die(f"no id index for {lst}: put it in your reply")
+    return out
 
 
 def hidden(s):
@@ -300,7 +293,7 @@ def file_entry(args, verify):
             die(f"todo.conf names no global list ({GLOBAL_INDEX}): put it in your reply")
         clst, cpaths, where = glob[0], todo[glob[0]], "the global list"
     mark = bool(target) and clst != lst  # the global row's own sessions write unmarked (R5)
-    kinds, prefixes, sections = copy_of(clst, cpaths)
+    kinds, prefixes, sections, ids = copy_of(clst, cpaths)
     # Every section's <kind>- (triage 2 fix 3, re-review N2), not only the VM kinds': split's <kind>-<n> ids, which
     # actions-index.mjs's new refuses, so the PC could never file the entry.
     split = {f"{k}-" for k in sections}
@@ -323,8 +316,7 @@ def file_entry(args, verify):
         if target:  # the PC's note checks, made before the body is read (R6): no stdin needed, no write, no request
             # The id's item or detail/ file, as the PC's idsHere counts (triage 1 fix 6: no open-prefix check, the
             # global list's closed ids are all in detail/). The copy syncs when main moves or hourly (fix 11).
-            d = f"{COPY}/{clst}/current/{cpaths[1]}"
-            if not (os.path.isfile(f"{d}/{args[1]}.md") or os.path.isfile(f"{d}/detail/{args[1]}.md")):
+            if args[1] not in ids:
                 die(f"no item {args[1]} in the global list's copy, which can be up to an hour behind: "
                     "check the id; for an item filed since, put the note in your reply")
         head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"note on {args[1]}"
