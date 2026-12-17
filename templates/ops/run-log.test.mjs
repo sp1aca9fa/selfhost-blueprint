@@ -12,11 +12,12 @@ after(() => fs.rmSync(T, { recursive: true, force: true }));
 // run-log checks for `script` (util-linux) after run-logs/: without it only that refusal can be tested here.
 const NO_SCRIPT = spawnSync('sh', ['-c', 'command -v script']).status === 0 ? false : 'no script command (util-linux)';
 const stamp = (ms) => { const i = new Date(ms).toISOString(); return `${i.slice(0, 10)}-${i.slice(11, 19).replace(/:/g, '')}`; };
-function run(logs, plant = () => {}) { // run-logs/: a folder, a link to one (other/), a file or missing; then plant(t)
+const CMD = ['sh', '-c', 'echo out; echo ran > "$0"; exit 3']; // the logged command; its last argument is ran/
+function run(logs, plant = () => {}, cmd = CMD) { // run-logs/: a folder, a link to one (other/), a file or missing; then plant(t)
   const bp = fs.mkdtempSync(join(T, 'bp')), sh = join(bp, 'templates/ops/run-log.sh'), t = { dir: join(bp, 'run-logs'), other: join(bp, 'other'), ran: join(bp, 'ran') };
   fs.mkdirSync(dirname(sh), { recursive: true }); fs.mkdirSync(t.other); fs.copyFileSync(join(import.meta.dirname, 'run-log.sh'), sh);
   if (logs === 'dir') fs.mkdirSync(t.dir); else if (logs === 'link') fs.symlinkSync(t.other, t.dir); else if (logs === 'file') fs.writeFileSync(t.dir, '');
-  plant(t); t.r = spawnSync('bash', [sh, 'm', 'sh', '-c', 'echo out; echo ran > "$0"; exit 3', t.ran], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TZ: 'UTC' } });
+  plant(t); t.r = spawnSync('bash', [sh, 'm', ...cmd, t.ran, t.dir, join(t.other, 'target')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TZ: 'UTC' } });
   return t;
 }
 
@@ -43,4 +44,16 @@ test('a run-logs/ that is a link, a file or missing is refused (exit 2), nothing
     assert.equal(t.r.status, 2, `${logs}: ${t.r.stderr}`); assert.match(t.r.stderr, /run-logs is missing, a link or not a folder: nothing run/);
     assert.equal(fs.existsSync(t.ran), false, logs); assert.deepEqual(fs.readdirSync(t.other), [], logs);
   }
+});
+test('the log stays the file opened first when the command moves it and plants a link at its name', { skip: NO_SCRIPT }, () => {
+  const t = run('dir', ({ other }) => fs.writeFileSync(join(other, 'target'), 'keep\n'),
+    ['sh', '-c', 'f=$(ls "$1"/m-*.log); mv "$f" "$f.moved"; ln -s "$2" "$f"; echo ran > "$0"; exit 3']);
+  assert.equal(t.r.status, 3, t.r.stderr); assert.equal(fs.readFileSync(join(t.other, 'target'), 'utf8'), 'keep\n');
+  const moved = fs.readdirSync(t.dir).filter((f) => f.endsWith('.moved'));
+  assert.equal(moved.length, 1); assert.match(fs.readFileSync(join(t.dir, moved[0]), 'utf8'), /\nexit: 3\nended: .+\n$/);
+});
+test('the logged command does not have Ctrl-C (SIGINT) ignored', { skip: NO_SCRIPT }, () => {
+  const t = run('dir', () => {}, ['sh', '-c', 'grep ^SigIgn: /proc/self/status > "$0"']);
+  assert.equal(t.r.status, 0, t.r.stderr); const m = fs.readFileSync(t.ran, 'utf8').match(/^SigIgn:\s+([0-9a-f]+)/);
+  assert.ok(m, 'no SigIgn line'); assert.equal(BigInt('0x' + m[1]) & 2n, 0n, `SIGINT ignored: ${m[1]}`);
 });

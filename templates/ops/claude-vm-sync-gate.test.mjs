@@ -120,6 +120,8 @@ test('outside-run holds every in-repo path the blueprint wiring write-protects f
   const wired = [...block.matchAll(/if \(fs\.existsSync\('([^']+)'\)\) \{[^\n]*\n([^\n]*denyWrite[^\n]*)/g)];
   for (const x of ['tools', 'templates/ops/run-log.sh', 'templates/ops/claude-vm/pc']) assert.ok(wired.some((m) => m[1] === x), `${x} not wired`);
   assert.equal(block.split('\n').filter((l) => l.includes('denyWrite')).length, wired.length, 'a denyWrite line of another shape');
+  const deny = JSON.parse(read(join(DOCS, 'user-settings-sandbox.json'))).permissions.deny; // W158's home denies, pinned here
+  for (const x of ['Edit(~/.local/bin/**)', 'Edit(~/.zshenv)', 'Edit(~/code/*/*/.claude/settings*.json)']) assert.ok(deny.includes(x), `${x} not denied`);
   for (const [, x, line] of wired) { // a wired path that moved fails here until its wiring moves with it
     assert.match(line, fs.statSync(join(DOCS, '..', x)).isDirectory() ? /'Edit\(\/' \+ t \+ '\/\*\*\)'/ : /'Edit\(\/' \+ t \+ '\)'/, x);
     assert.equal(why('each', 'selfhost-blueprint', x), 'run outside the sandbox', x);

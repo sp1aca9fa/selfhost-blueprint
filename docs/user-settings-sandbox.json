@@ -18,7 +18,8 @@
       "Edit(~/.claude/settings*.json)",
       "Edit(./.claude/settings*.json)",
       "Edit(~/.local/bin/**)",
-      "Edit(~/.zshenv)"
+      "Edit(~/.zshenv)",
+      "Edit(~/code/*/*/.claude/settings*.json)"
     ]
   },
   "sandbox": {

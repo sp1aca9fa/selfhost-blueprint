@@ -572,14 +572,17 @@ Install, once stage 1 and `setup-repos` are done:
 1. On the box, as the owner: `claude-vm sync-keys` prints one key per private repo with its GitHub page
    (add it, titled `claude-vm-sync`, write access off); then `claude-vm sync-keys --check` prints
    `<repo>: ok, ... reads <owner>/<repo>` for each.
-2. On the PC, in a WSL terminal outside Claude, from the blueprint's checkout:
+2. On the PC, in a WSL terminal outside Claude, from the base clone (`~/code/<<GROUP>>/selfhost-blueprint-base`,
+   which sessions cannot write; never the main checkout, whose `claude-vm-git.sh` and `guest/repos.conf`
+   sessions can change and the installer copies with sudo):
    `templates/ops/claude-vm/pc/pc-box-sync-install.sh --key` prints `PC key (paste it ...)` and an
    `ssh-ed25519 ... box-sync` line.
 3. On the box, as the owner: `claude-vm add-pc-key`, paste that line. It prints `added PC key
    SHA256:... (Tailscale only, box-sync-serve only)` and `box host key (for pc-box-sync-install):
    ssh-ed25519 AAAA...`.
 4. On the PC, a healthchecks.io check of its own (period 365 days, so an off PC never alerts; the
-   script pings `/fail` after an hour of failing while awake, and OK on recovery), then:
+   script pings `/fail` after an hour of failing while awake, and OK on recovery), then, from the base clone
+   as in step 2 (a reinstall too):
    `templates/ops/claude-vm/pc/pc-box-sync-install.sh <box> <box user> ssh-ed25519 AAAA... <ping URL>`
    (the box's tailnet name; the host key as add-pc-key printed it). It asks sudo for its root files and
    ends with `<repo>: ok (box main <sha>)` per repo, then `pc-box-sync-install: OK: the timer runs each
