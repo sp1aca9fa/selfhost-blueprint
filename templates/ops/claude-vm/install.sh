@@ -77,6 +77,8 @@ W="$(mktemp -d)"
 RMMNT=0 SYNCOWN=0 SYNCSAID=0 TDHOLD="" LK=""
 on_exit() {
   rm -rf "$W"
+  # a123 D8: an sshd drop-in change cut off between its swap and its reload is undone (sshd-apply.sh)
+  ! declare -F sshd_recover >/dev/null || sshd_recover || true
   [ "$RMMNT" = 0 ] || rm -f "$RUN/claude-vm-guard.maint"
   [ -z "$LK" ] || exec {LK}>&-
   if [ "$SYNCOWN" = 1 ] && [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] &&
@@ -134,6 +136,8 @@ put() {
 has_virsh() { command -v virsh >/dev/null; }
 # W99: the passkey push gate's box side (its functions only; PUSHGATE in the conf turns it on)
 . "$SRC/claude-push-box.sh"
+# a123: Claude's terminal from the phone, the box half (its functions only; ph_route says whether it stands)
+. "$SRC/phone-box.sh"
 domstate() { "${V[@]}" domstate "$VM_NAME" 2>/dev/null || true; }
 
 # The conf: installed once from the example (OWNER_USER from sudo), never overwritten. A dry run, and an
@@ -241,6 +245,9 @@ if [ "$UN" = 1 ]; then
   [ ! -e "$GUESTS.orig" ] || change mv -f "$GUESTS.orig" "$GUESTS"
   for f in "$ACCT" "$CTMOD"; do [ ! -e "$f" ] || change rm -f "$f"; done
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
+  # a123: the phone route first (its drop-in names the hop in $VMLIB); its keys file kept aside, never deleted
+  ph_remove || fail "the phone route's sshd drop-in was not removed (above): nothing else uninstalled after it"
+  [ "$PH_CH" = 0 ] || CHANGED=1
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   # The PC key's line: only one with exactly add-pc-key's options and marker (the file's owner and mode kept).
   ak="${OSSH:-/nonexistent}/authorized_keys"
@@ -627,6 +634,13 @@ else
 fi
 # W99: the passkey push gate (docs/claude-vm.md, Passkey push approval); off: its units and mapping go, state stays
 if [ "$PUSHGATE" = on ]; then pg_install; else pg_remove; fi
+# a123 (plan D1, R1-5): Claude's terminal from the phone, the box half; off (no route, or the phone-off mark): removed
+PHPUB=""
+if ph_route; then ph_setup
+else
+  ph_remove || fail "the phone route's sshd drop-in was not removed (above): ssh kept as it was"
+  [ "$PH_CH" = 0 ] || CHANGED=1
+fi
 
 # The image, only to make a missing disk: the signed list, then the image's sum; any miss stops here.
 DL="$VD/download"
@@ -802,6 +816,8 @@ fi
 printf 'SIGNIN_MODE=%s\nRC_REPOS="%s"\nRC_CAPACITY=%s\nQRUN_SLOTS=%s\nFETCH_PUBKEY="%s"\nSANDBOX_ALLOW_GITHUB=%s\nSIGNIN_PROXY=%s\n' "$SIGNIN_MODE" "${RC_REPOS:-}" "$RC_CAPACITY" "$QRUN_SLOTS" "$fpub" "$SANDBOX_ALLOW_GITHUB" "$spx" >"$W/g/setup.env"
 # W99: the pusher's key, its line in the VM's vmfetch file (vm-git-serve pusher); off: no line
 [ "$PUSHGATE" != on ] || { pg_pubkey; printf 'PUSHER_PUBKEY="%s"\n' "$PGPUB" >>"$W/g/setup.env"; }
+# a123: the hop's key, vmterm's one key in the VM (login mode with the route; none: the VM's half is off)
+[ -z "$PHPUB" ] || printf 'PHONE_PUBKEY="%s"\n' "$PHPUB" >>"$W/g/setup.env"
 gtar() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w --exclude=__pycache__ -C "$W/g" -cf - .; }
 gsha="$(gtar | sha256sum)" gsha="${gsha%% *}"
 GRUN="sudo $GDIR/guest-setup.sh --stamp $gsha"
@@ -936,6 +952,12 @@ $GDIR.new/guest-setup.sh --stop-sessions && $GDIR.new/guest-update.sh $GDIR; s=\
     echo "$NAME: $VM_NAME rebooted under the guard's maintenance mark to load its audit rules"
   fi
   [ "$MNT" = 0 ] || { rm -f "$RUN/claude-vm-guard.maint"; MNT=0 RMMNT=0; }
+  # a123 R1-5: while the phone-off mark stands, every install turns the VM's half off too
+  if [ -e "$PH_OFF" ] && [ "$DRY" = 1 ]; then echo "would run: ${SSHVM[*]} sudo $GDIR/guest-setup.sh --phone-off (the phone-off mark stands)"
+  elif [ -e "$PH_OFF" ]; then
+    "${SSHVM[@]}" "sudo $GDIR/guest-setup.sh --phone-off" </dev/null >"$W/poff" 2>&1 && grep -qxF "$PH_VMOFF" "$W/poff" ||
+      { tail -n 3 "$W/poff" | tr -c '\11\12\40-\176' '?'; fail "the phone terminal in $VM_NAME was not turned off (above), though the phone-off mark stands: run install again"; }
+  fi
   # Fix 2 R1: the VM's guest setup is current (just run, or already): its first one is done.
   [ "$DRY" = 1 ] || [ ! -e "$FIRSTSETUP" ] || change rm -f "$FIRSTSETUP"
   # vm-bundle criterion 5: the box's record of the VM's last good guest setup (the box's own, like GUESTPROXY):

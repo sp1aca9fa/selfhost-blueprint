@@ -45,9 +45,24 @@ const TODOL = fs.readFileSync(join(VM, 'guest/todo.conf'), 'utf8').split('\n').m
 const TDONE = () => `claude-vm-install: to-do copies: ${TODOL.map((l) => `${l} ccccccc (2026-12-18 09:30 UTC)`).join(', ')}: copies and id indexes ok\n`;
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
-  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; }',
+  getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; } || { [ "$2" = claude-phone ] && [ -f "$FAKE/phone-user" ] && echo "claude-phone:x:991:991::/var/lib/claude-vm-phone:/bin/sh"; }',
   // W107: the sign-in proxy's user and its CA (made as that user)
-  useradd: 'echo "useradd $*" >>"$FAKE/log"; touch "$FAKE/signin-user"',
+  useradd: 'echo "useradd $*" >>"$FAKE/log"; case "$*" in *claude-phone) touch "$FAKE/phone-user" ;; *) touch "$FAKE/signin-user" ;; esac',
+  // a123: the phone route's user removed, its sessions ended
+  userdel: 'echo "userdel $*" >>"$FAKE/log"; rm -f "$FAKE/phone-user"',
+  pkill: 'echo "pkill $*" >>"$FAKE/log"; exit 1',
+  // a123: sshd -t (fails with $FAKE/sshd-t-fail) and -T [-f <conf>] -C user=<u>,...: the config with its includes (under
+  // BOX_ROOT) and its "Match User" blocks, each key's first value, lowercased as sshd prints them
+  sshd: `echo "sshd $*" >>"$FAKE/log"
+c="$BOX_ROOT/etc/ssh/sshd_config" u=""
+while [ $# -gt 0 ]; do case "$1" in -f) c="$2"; shift ;; -C) u="\${2#user=}"; u="\${u%%,*}"; shift ;; esac; shift; done
+emit() { local l p f; while IFS= read -r l; do case "$l" in "Include "*) p="\${l#Include }"; [[ "$p" != /etc/* ]] || p="$BOX_ROOT$p"
+  for f in $p; do [ ! -f "$f" ] || { emit "$f"; echo @@end; }; done ;; *) printf '%s\\n' "$l" ;; esac; done <"$1"; }
+[ ! -f "$FAKE/sshd-t-fail" ] || { echo "line 1: Bad configuration option: x"; exit 255; }
+[ -n "$u" ] || exit 0
+# a Match block ends with its included file (sshd restores the state after an Include)
+emit "$c" | awk -v u="$u" '/^@@end$/ { m = 0; next } /^[ \\t]*(#|$)/ { next } { k = tolower($1); $1 = ""; v = substr($0, 2) }
+  k == "match" { m = (v == "User " u) ? 1 : 2; next } m == 2 { next } !(k in s) { s[k] = 1; print k " " v }'`,
   // (review R5: the folders inside claude-signin's own are made and chmod-ed as that user)
   // (W107 S1: the CA is read for the VM as that user, with head; `proxy.py ca` leaves $FAKE/ca-cert.pem)
   runuser: 'echo "runuser $*" >>"$FAKE/log"; d="$BOX_ROOT\${@: -1}"; case "$4" in /bin/mkdir) mkdir -m 700 "$d" ;; /bin/chmod) chmod 700 "$d" ;; /usr/bin/openssl) [ ! -f "$FAKE/ca-old" ] ;; /usr/bin/head) exec head -c "$6" -- "$d" ;; /bin/sh) rm -f -- "$d"/*.pem ;; *) rm -f "$FAKE/ca-old"; mkdir -p "$d" && cp "$FAKE/ca-cert.pem" "$d/ca.pem" ;; esac',
@@ -248,6 +263,9 @@ case "$c" in
     [ ! -f "$FAKE/bid-down" ] || : >"$FAKE/bid-fail"
     [ -f "$FAKE/no-reboot" ] || { n=$(($(cat "$FAKE/boots" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/boots"; printf '00000000-0000-4000-8000-%012d\\n' "$n" >"$FAKE/boot-id"; } ;;
   *"systemctl is-active --quiet claude-guard-stream.service") [ ! -f "$FAKE/stream-down" ] ;;
+  # a123: the VM's half of phone-off ($FAKE/poff-fail: no OK line)
+  *"/usr/local/lib/claude-vm/guest-setup.sh --phone-off") [ ! -f "$FAKE/poff-fail" ] || exit 1
+    echo "guest-setup: OK: the phone terminal is off: claude-term@ units stopped and disabled, vmterm's key and AllowUsers token removed" ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....status: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
   # vm-bundle criterion 5: the VM's to-do copies and id indexes ($FAKE/todo-state: its answer instead)
   *"sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo-state") echo "todo-state" >>"$FAKE/todo-reads"
@@ -327,6 +345,9 @@ function fresh() {
   w(r('etc/resolv.conf'), '# This is /run/systemd/resolve/stub-resolv.conf\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n');
   w(r('etc/default/libvirt-guests'), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   w(r('home/owner/.keep'));
+  // a123: the box's sshd config, as Ubuntu has it, with the keys-only drop-in (home-server.md)
+  w(r('etc/ssh/sshd_config'), 'Include /etc/ssh/sshd_config.d/*.conf\nKbdInteractiveAuthentication no\nUsePAM yes\nX11Forwarding yes\n');
+  w(r('etc/ssh/sshd_config.d/10-keys-only.conf'), 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n');
   w(f('ip-addr'), ADDR);
   w(f('ip-route'), ROUTES);
   w(r('etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
@@ -2068,24 +2089,172 @@ test('claude-vm set-token: the token goes on ssh stdin into a root 0600 file, ne
   assert.match(sshLog().at(-1), / sudo systemctl stop 'claude-tmux@\*' && sudo \/bin\/sh -c '"\$@"; s=\$\?; sleep 1; exit \$s' _ rm -f \/etc\/claude-vm\/token\.env$/);
 });
 
-test('claude-vm add-phone-key: only a valid ed25519 line, added with the Tailscale-only options, once', () => {
+test('claude-vm add-phone-admin-key: only a valid ed25519 line, added with the Tailscale-only options, once; never a key of Claude\'s terminal', () => {
   installed();
   const kg = spawnSync(which('ssh-keygen'), ['-q', '-t', 'ed25519', '-N', '', '-C', 'phone', '-f', join(T, 'k')]);
   assert.equal(kg.status, 0);
   const pub = read(join(T, 'k.pub')).trim(), b = pub.split(' ')[1];
-  const a = cli(['add-phone-key'], { input: `${pub}\n` });
+  const a = cli(['add-phone-admin-key'], { input: `${pub}\n` });
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /^paste the key line: added phone key SHA256:\S+ \(Tailscale only, no tunnels\)\n$/);
+  assert.match(a.out, /^paste the key line: added phone admin key SHA256:\S+ \(opens owner's box account; Termius lock on: G62\)\n$/);
   const ak = r('home/owner/.ssh/authorized_keys');
-  assert.equal(read(ak), `from="100.64.0.0/10",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 ${b} phone\n`);
+  assert.equal(read(ak), `from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 ${b} phone\n`);
   assert.equal(fs.statSync(ak).mode & 0o777, 0o600);
-  assert.match(cli(['add-phone-key'], { input: `${pub}\n` }).out, /already there/);
+  assert.match(cli(['add-phone-admin-key'], { input: `${pub}\n` }).out, /already there/);
   for (const bad of [`command="sh" ${pub}`, pub.replace('ssh-ed25519', 'ssh-rsa'), `ssh-ed25519 ${b.slice(0, 30)}`, `ssh-ed25519 ${b}\tx`, `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'A'.repeat(20)}`, '']) {
-    const c = cli(['add-phone-key'], { input: `${bad}\n` });
+    const c = cli(['add-phone-admin-key'], { input: `${bad}\n` });
     assert.equal(c.code, 1, bad);
   }
   assert.equal(read(ak).split('\n').filter(Boolean).length, 1);
-  assert.match(cli(['add-phone-key'], { input: `${pub}\n`, env: { FAKE_USER: 'root' } }).out, /without sudo/);
+  assert.match(cli(['add-phone-admin-key'], { input: `${pub}\n`, env: { FAKE_USER: 'root' } }).out, /without sudo/);
+  // a123 D1: a key already in Claude's terminal's keys file is refused, nothing written
+  const k2 = edKey('k2').trim();
+  w(r('etc/ssh/claude-vm-phone.keys'), `${PHOPT} ssh-ed25519 ${k2.split(' ')[1]} phone-20261219\n`);
+  const c = cli(['add-phone-admin-key'], { input: `${k2}\n` });
+  assert.equal(c.code, 1, c.out);
+  assert.match(c.out, /this key already opens Claude's phone terminal: make a second key in Termius for the box admin account; nothing added/);
+  assert.equal(read(ak).split('\n').filter(Boolean).length, 1);
+});
+
+// a123 (plan D1, R1-4, R1-5): the box half of Claude's terminal from the phone.
+const PHHOP = '/usr/local/lib/selfhost-box/claude-vm/phone-hop.sh';
+const PHOPT = `restrict,pty,from="100.64.0.0/10,fd7a:115c:a1e0::/48",command="${PHHOP}"`;
+const PHDROP = 'etc/ssh/sshd_config.d/99-claude-vm-phone.conf', PHKEYS = 'etc/ssh/claude-vm-phone.keys', PHHOME = 'var/lib/claude-vm-phone';
+// the fake sshd's effective config for a user (the route's spec and the owner's)
+const sshdT = (u) => spawnSync(join(BIN, 'sshd'), ['-T', '-C', `user=${u},host=x,addr=100.100.100.100`], { encoding: 'utf8', env: ENV({}) }).stdout;
+const proxyOn = () => { const c = r('etc/selfhost-box/claude-vm.conf'); w(c, read(c).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on')); };
+test('a123 the phone route: login mode with SIGNIN_PROXY=on installs it (user, hop key, pinned VM key, empty keys file, drop-in last, PHONE_PUBKEY); the owner\'s sshd config never changes', () => {
+  const owner0 = sshdT('owner');
+  proxyOn();
+  installed();
+  const L = changes();
+  assert.ok(L.includes('useradd --system --user-group --home-dir /var/lib/claude-vm-phone --no-create-home --shell /bin/sh --password * claude-phone'), L.join('\n'));
+  assert.ok(L.includes(`chown claude-phone: ${r(`${PHHOME}/id_ed25519`)}`), L.join('\n'));
+  assert.equal(read(r(PHDROP)).split('\n').filter((l) => l && !l.startsWith('#')).join('\n'), ['Match User claude-phone', '  AuthorizedKeysFile /etc/ssh/claude-vm-phone.keys',
+    '  DisableForwarding yes', '  AllowTcpForwarding no', '  AllowStreamLocalForwarding no', '  AllowAgentForwarding no', '  X11Forwarding no',
+    '  PermitTunnel no', '  PermitUserRC no', '  PermitTTY yes', `  ForceCommand ${PHHOP}`].join('\n'));
+  assert.equal(read(r(PHKEYS)), '');
+  assert.equal(fs.statSync(r(PHKEYS)).mode & 0o777, 0o644);
+  assert.match(read(r(`${PHHOME}/known_hosts`)), /^192\.168\.123\.10 ssh-ed25519 AAAA\S+\n$/);
+  assert.equal(read(r(`${PHHOME}/known_hosts`)).split(' ').slice(1).join(' ').trim(), read(r(`${ST}/claude-vm-ssh-host-ed25519.pub`)).split(' ').slice(0, 2).join(' '));
+  assert.ok(log().includes('systemctl try-reload-or-restart ssh.service'), log().join('\n'));
+  assert.equal(sshdT('owner'), owner0);
+  assert.match(sshdT('claude-phone'), new RegExp(`^forcecommand ${reEsc(PHHOP)}$`, 'm'));
+  assert.match(sshdT('claude-phone'), /^authorizedkeysfile \/etc\/ssh\/claude-vm-phone\.keys$/m);
+  installed(); // the VM's setup gets the hop's public key
+  const pub = read(r(`${PHHOME}/id_ed25519.pub`)).split(' ').slice(0, 2).join(' ');
+  assert.match(read(join(guestTar(), 'setup.env')), new RegExp(`^PHONE_PUBKEY="${reEsc(pub)} claude-vm-phone"$`, 'm'));
+  // a re-run: no user, key or drop-in again
+  fs.writeFileSync(f('log'), '');
+  installed();
+  assert.ok(!log().some((l) => /claude-phone|try-reload-or-restart ssh/.test(l)), log().join('\n'));
+  // sshd -t refusing: nothing placed, ssh kept as it was, the install stops
+  fs.rmSync(r(PHDROP));
+  w(f('sshd-t-fail'));
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the phone route's sshd drop-in was not placed \(above\); ssh kept as it was/);
+  assert.ok(!fs.existsSync(r(PHDROP)));
+  // token mode, or the proxy off: the route goes, its keys kept aside
+  fs.rmSync(f('sshd-t-fail'));
+  installed();
+  w(r(PHKEYS), `${PHOPT} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'C'.repeat(43)} phone-20261219\n`);
+  const c = r('etc/selfhost-box/claude-vm.conf');
+  w(c, read(c).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  fs.writeFileSync(f('log'), '');
+  installed();
+  assert.ok(!fs.existsSync(r(PHDROP)) && !fs.existsSync(r(PHKEYS)) && !fs.existsSync(r(PHHOME)));
+  const aside = fs.readdirSync(r('etc/ssh')).filter((n) => /^claude-vm-phone\.keys\.off\.\d{8}-\d{6}$/.test(n));
+  assert.equal(aside.length, 1, fs.readdirSync(r('etc/ssh')).join(' '));
+  assert.match(read(r(`etc/ssh/${aside[0]}`)), /phone-20261219/);
+  assert.ok(log().includes('userdel claude-phone'), log().join('\n'));
+  assert.equal(sshdT('owner'), owner0);
+  assert.doesNotMatch(sshdT('claude-phone'), /forcecommand/);
+});
+
+test('a123 add-phone-key, phone-off and phone-on: Claude\'s terminal only, never the owner\'s key; a lost phone turns both halves off and keeps the route off', () => {
+  proxyOn();
+  installed();
+  const pub = edKey('ph').trim(), b = pub.split(' ')[1];
+  const root = { env: { FAKE_USER: 'root' } };
+  assert.match(cli(['add-phone-key'], { input: `${pub}\n` }).out, /run with sudo/);
+  let a = cli(['add-phone-key'], { input: `${pub}\n`, ...root });
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^paste the key line: added phone key SHA256:\S+ \(Claude's terminal only\)\n$/);
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  assert.equal(read(r(PHKEYS)), `${PHOPT} ssh-ed25519 ${b} phone-${day}\n`);
+  assert.match(cli(['add-phone-key'], { input: `${pub}\n`, ...root }).out, /phone key SHA256:\S+ is already there \(Claude's terminal only\)/);
+  // the owner's own key: refused, nothing written; the owner's phone admin keys listed by fingerprint
+  const own = edKey('own').trim();
+  w(r('home/owner/.ssh/authorized_keys'), `from="100.64.0.0/10" ${own.split(' ').slice(0, 2).join(' ')} phone\n`);
+  a = cli(['add-phone-key'], { input: `${own}\n`, ...root });
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /this key already opens owner's box admin account: make a second key in Termius for Claude's terminal; nothing added/);
+  assert.equal(read(r(PHKEYS)).split('\n').filter(Boolean).length, 1);
+  a = cli(['add-phone-key'], { input: `${edKey('ph2').trim()}\n`, ...root });
+  assert.match(a.out, /\nphone admin key SHA256:\S+ \(opens owner's box account; Termius lock on: G62\)\n$/);
+  // phone-off: the mark, the VM's half, then the box's
+  fs.writeFileSync(f('log'), '');
+  a = cli(['phone-off'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, "phone route: VM half off (claude-term@ units stopped, vmterm's key removed)\nphone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as /etc/ssh/claude-vm-phone.keys.off.<time>)\nphone route: off\n");
+  assert.ok(fs.existsSync(r('var/lib/claude-vm/phone-off')));
+  assert.ok(sshLog().some((l) => / sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --phone-off$/.test(l)));
+  assert.ok(!fs.existsSync(r(PHDROP)) && !fs.existsSync(r(PHKEYS)) && !fs.existsSync(r(PHHOME)));
+  assert.deepEqual(log().filter((l) => /^(pkill|userdel)/.test(l)), ['pkill -KILL -u claude-phone', 'userdel claude-phone']);
+  assert.equal(fs.readdirSync(r('etc/ssh')).filter((n) => n.startsWith('claude-vm-phone.keys.off.')).length, 1);
+  // again: safe; the VM not confirming: the box half still off, the run fails naming the retry
+  w(f('poff-fail'));
+  a = cli(['phone-off'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^phone route: VM half NOT confirmed off: /);
+  assert.match(a.out, /the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again once claude-vm answers/);
+  fs.rmSync(f('poff-fail'));
+  // the next install keeps the route off and turns the VM's half off again; add-phone-key refused
+  fs.writeFileSync(f('log'), '');
+  installed();
+  assert.ok(!fs.existsSync(r(PHDROP)));
+  assert.ok(!read(join(guestTar(), 'setup.env')).includes('PHONE_PUBKEY'));
+  assert.ok(sshLog().some((l) => /guest-setup\.sh --phone-off$/.test(l)), sshLog().join('\n'));
+  assert.match(cli(['add-phone-key'], { input: `${pub}\n`, ...root }).out, /the phone route is off \(sudo claude-vm phone-off\): sudo claude-vm phone-on, then sudo claude-vm-install/);
+  // the VM's half not confirmed at install: the install fails
+  w(f('poff-fail'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the phone terminal in claude-vm was not turned off \(above\), though the phone-off mark stands: run install again/);
+  fs.rmSync(f('poff-fail'));
+  // phone-on: the mark gone; the next install brings the route back, with an empty keys file
+  assert.equal(cli(['phone-on'], root).out, 'phone route: on at the next sudo claude-vm-install (then sudo claude-vm add-phone-key)\n');
+  installed();
+  assert.ok(fs.existsSync(r(PHDROP)));
+  assert.equal(read(r(PHKEYS)), '');
+});
+
+test('a123 phone-hop: refuses a non-repo name or no terminal before any ssh; else one ssh to vmterm, pinned, nothing forwarded', () => {
+  const hop = join(T, 'hop.sh'), D = join(T, 'ph');
+  w(hop, read(join(VM, 'phone-hop.sh')).replace('D=/var/lib/claude-vm-phone', `D=${D}`).replace('exec /usr/bin/ssh ', `exec ${join(BIN, 'ssh')} `));
+  w(join(D, 'known_hosts'), '192.168.123.10 ssh-ed25519 AAAAx\n');
+  const run = (cmd) => spawnSync(join(ALLOW, 'bash'), [hop], { encoding: 'utf8', env: ENV({ SSH_ORIGINAL_COMMAND: cmd }), input: '' });
+  for (const bad of ['a;sh', '../x', 'saku x', '-oProxyCommand=x', '.hidden', 'a..b']) {
+    const p = run(bad);
+    assert.equal(p.status, 2, bad);
+    assert.equal(p.stderr, 'phone-hop: refused: not a repo name (send nothing for the menu)\n', bad);
+  }
+  for (const ok of ['', 'saku']) {
+    const p = run(ok);
+    assert.equal(p.status, 2, ok);
+    assert.equal(p.stderr, "phone-hop: refused: Claude's terminal needs a terminal (ssh -t)\n");
+  }
+  assert.ok(!log().some((l) => l.startsWith('ssh ')), 'no ssh before the checks');
+  // with a terminal (the check stood in for): one ssh, its argv exact; a name passed as one argument after --
+  w(hop, read(hop).replace('[ -t 0 ] && [ -t 1 ] ||', 'true ||'));
+  exe(join(BIN, 'ssh'), 'printf "%s|" "$@" >>"$FAKE/hop-argv"; echo >>"$FAKE/hop-argv"');
+  for (const ok of ['', 'saku']) assert.equal(run(ok).status, 0, ok);
+  const o = `-F|/dev/null|-e|none|-tt|-i|${D}/id_ed25519|-o|IdentitiesOnly=yes|-o|StrictHostKeyChecking=yes|-o|UserKnownHostsFile=${D}/known_hosts|` +
+    '-o|GlobalKnownHostsFile=/dev/null|-o|ClearAllForwardings=yes|-o|ForwardAgent=no|-o|ForwardX11=no|-o|PermitLocalCommand=no|-o|ConnectTimeout=10|vmterm@192.168.123.10|--|';
+  assert.equal(read(f('hop-argv')), `${o}\n${o}saku|\n`);
+  w(join(D, 'known_hosts'), '');
+  assert.equal(run('saku').status, 1);
 });
 
 // W111 plan piece 4: the PC's sync key, the exact forced-command line, one PC key; the box's host key printed.
@@ -2503,7 +2672,7 @@ case "$c" in
       fi
       for d in "$FAKE"/dom/*; do echo "shut off" >"$d/state"; done
     fi ;;
-  *"cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json") cat "$FAKE/vm-print" ;;
+  *"cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json term-*.json") cat "$FAKE/vm-print" ;;
   *vm-wall-check*)
     # $FAKE/kill-at-<n>: the n-th wall check kills verify (fix 1b item 9), as a Ctrl-C or a lost ssh would
     n=$(($(cat "$FAKE/wall-checks" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/wall-checks"
@@ -2526,6 +2695,11 @@ case "$c" in
     echo "vm-verify-ops: OK: $n verify branches removed from $4; box/pc/verify-$5 at $({ [ ! -f "$FAKE/vm-pc-lost" ] && cat "$FAKE/vm-pc"; } 2>/dev/null || echo none)" ;;
   *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
+  # a123: the term route's op (its window this second; $FAKE/term-fail: its FAIL; $FAKE/term-act: the guard acts in it)
+  *"/usr/local/sbin/vm-verify-ops term-window "*) n="$(date +%s)"; echo "term-check: PASS attach refuses a bad name"
+    echo "term-window: guard-window $((n - 1)) $n"
+    [ ! -f "$FAKE/term-act" ] || { mkdir -p "$BOX_ROOT/var/log/claude-vm-guard"; echo '{"time":'"$n"',"act":["alert","mem","x"],"mode":"login"}' >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"; }
+    [ ! -f "$FAKE/term-fail" ] || { echo "vm-verify-ops: FAIL: term route: a window could run a shell"; exit 1; }; echo "vm-verify-ops: OK: term route (31 checks)" ;;
   # root's count of crash and core files (the escape drill)
   "sudo find /var/crash /var/lib/apport/coredump /var/lib/systemd/coredump -mindepth 1 2>/dev/null | wc -l") cat "$FAKE/cores" 2>/dev/null || echo 0 ;;
   "test -x /usr/bin/strace") [ ! -f "$FAKE/no-strace" ] ;;
@@ -2587,6 +2761,8 @@ const RUNUSER = `echo "runuser $*" >>"$FAKE/log"
 # W107 slice 7: the leak scan as the proxy's user (its own tests run the real one): a sign-in held, then the scan
 case "$*" in
   "-u claude-signin -- /usr/bin/env -i "*" test -s "*) [ -s "\${@: -1}" ]; exit ;;
+  # a123: verify's hop refusals, as claude-phone (here the test's user)
+  "-u claude-phone -- "*) shift 3; exec "$@" ;;
   "-u claude-signin -- /usr/bin/env -i "*" scan "*) cat >/dev/null
     [ ! -f "$FAKE/scan-hit" ] || { echo "HIT tar:./home/claude/x first16"; echo "scan: FAIL hits=1"; exit 1; }
     echo "scan: OK files=3 bytes=10"; exit 0 ;;
@@ -2606,6 +2782,7 @@ const TS = `case "$*" in "ip -4") echo 100.101.102.103 ;; "status --json") print
 const PASSF = () => r(`${ST}/claude-vm-verify.pass`);
 const RCU = 'claude-rc@selfhost-blueprint.service claude-rc@tora-v2.service claude-rc@saku.service';
 const TMU = 'claude-tmux@selfhost-blueprint.service claude-tmux@tora-v2.service claude-tmux@saku.service';
+const TERMU = 'claude-term@selfhost-blueprint.service claude-term@tora-v2.service claude-term@saku.service';
 // G52 fix 1 item 8: the session units' links made and removed by one root shell in vmadmin's session, never by
 // `systemctl enable` or `disable` (pid 1's write trips the guard); as a pattern ending the ssh line
 const WANTS = '/etc/systemd/system/multi-user.target.wants';
@@ -2613,7 +2790,7 @@ const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const UON = (us) => `sudo sh -c 'mkdir -p ${WANTS} && ${us.split(' ').map((u) => `ln -sfn /etc/systemd/system/${u.split('@')[0]}@.service ${WANTS}/${u} && `).join('')}systemctl daemon-reload && systemctl start --quiet ${us}'`;
 const UOFF = (us) => `sudo sh -c 'rm -f ${us.split(' ').map((u) => `${WANTS}/${u}`).join(' ')} && systemctl daemon-reload && systemctl stop --quiet ${us}'`;
 const ON = (us) => new RegExp(`^ssh .* ${reEsc(UON(us))}$`), OFF = (us) => new RegExp(`^ssh .* ${reEsc(UOFF(us))}$`);
-const OFFALL = OFF(`${RCU} ${TMU}`);
+const OFFALL = OFF(`${RCU} ${TMU} ${TERMU}`);
 function verifyReady() {
   installed();
   exe(join(BIN, 'ssh'), VMSSH);
@@ -2633,6 +2810,49 @@ echo "check reload" >>"$FAKE/log"
   fs.rmSync(f('log'));
 }
 const root = { env: { FAKE_USER: 'root' } };
+
+// a123 (decoupled, log.md): the term checks run with the route on, in the stamp as term=; the PASS never depends on them;
+// enable links claude-term@ only on term=pass, else says why the phone terminal stays off.
+test('a123 verify: the phone route\'s checks give term=pass or the first failing check; the PASS and its count never change; enable links claude-term@ only on pass', () => {
+  proxyOn();
+  verifyReady();
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
+  let a = cli(['verify'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'verify: PASS (65 of 65)');
+  for (const c of ['phone route: sshd for claude-phone', 'phone route: drop-in last', 'phone route: every key line restricted', 'phone route: hop refusals',
+    'VM: the term route on claude-term@selfhost-blueprint', 'guard: no act during the term window']) assert.match(a.out, new RegExp(`^verify: term: ${reEsc(c)}: ok$`, 'm'), a.out);
+  assert.match(a.out, /^verify:   term-window: guard-window \d+ \d+$/m);
+  assert.ok(sshLog().some((l) => / systemctl start --quiet claude-term@selfhost-blueprint\.service$/.test(l)));
+  assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify-ops term-window selfhost-blueprint [0-9a-f]{8}$/.test(l)));
+  assert.match(read(PASSF()), / term=pass\n$/);
+  let e = cli(['enable'], root);
+  assert.deepEqual(e, { code: 0, out: 'enabled 3 units\n' });
+  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(TMU)} && ${UON(`${RCU} ${TERMU}`)}`), sshLog().at(-1));
+  // each failing piece: verify still passes with the same count; term= names the first failing check
+  const cases = [
+    [() => w(f('term-act')), 'guard--no-act-during-the-term-window'],
+    [() => w(f('term-fail')), 'VM--the-term-route-on-claude-term-selfhost-blueprint'],
+    [() => fs.appendFileSync(r(PHKEYS), `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'D'.repeat(43)} bare\n`), 'phone-route--every-key-line-restricted'],
+    [() => w(r('etc/ssh/sshd_config.d/zz-later.conf'), 'X11Forwarding no\n'), 'phone-route--drop-in-last'],
+    [() => w(r(PHDROP), read(r(PHDROP)).replace('  DisableForwarding yes\n', '')), 'phone-route--sshd-for-claude-phone'],
+  ];
+  for (const [arrange, why] of cases) {
+    arrange();
+    fs.rmSync(f('boot_id'), { force: true }); // the fake's boot ids run out after a few reboots
+    a = cli(['verify'], root);
+    assert.equal(a.code, 0, a.out);
+    assert.equal(tail(a.out), 'verify: PASS (65 of 65)', why);
+    assert.match(read(PASSF()), new RegExp(` term=fail:${reEsc(why)}\\n$`), a.out);
+    e = cli(['enable'], root);
+    assert.equal(e.out, `the phone terminal stays off: verify's term checks did not pass (${why})\nenabled 3 units\n`);
+    assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${TMU} ${TERMU}`)} && ${UON(RCU)}`), sshLog().at(-1));
+  }
+  // a stamp from before a123 (no term=) is read; the phone terminal stays off
+  w(PASSF(), read(PASSF()).replace(/ term=\S+/, ''));
+  e = cli(['enable'], root);
+  assert.equal(e.out, "the phone terminal stays off: verify's term checks did not pass (no-term-checks-in-this-verify)\nenabled 3 units\n");
+});
 
 // G52 hole 9 fix 2 R6: with the proxy on, verify needs the VM's clock synced over NTP (its time only from ntp4),
 // asked right after the walls' first check and waited for up to a minute.
@@ -2895,16 +3115,17 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   assert.ok(L.some((l) => l.endsWith(`push-clean selfhost-blueprint ${n8}`)), n8);
   // after the units started nothing but the disable enables or starts them
   assert.ok(last === L.length - 1 || !L.slice(last + 1).some((l) => /systemctl .*(enable|start)/.test(l)));
-  assert.match(read(PASSF()), /^time=\d+ mode=login print=[0-9a-f]{64} repos=selfhost-blueprint,tora-v2,saku\n$/);
+  // a123: the term checks' own verdict in the stamp (here the route is off: SIGNIN_PROXY=off); the PASS does not depend on it
+  assert.match(read(PASSF()), /^time=\d+ mode=login print=[0-9a-f]{64} repos=selfhost-blueprint,tora-v2,saku term=fail:phone-route-off\n$/);
   assert.equal(fs.statSync(PASSF()).mode & 0o777, 0o600);
   fs.rmSync(f('log'));
   assert.ok(!fs.existsSync(r(`${ST}/claude-vm-enabled`)));
   assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-check.pause')));
   const e = cli(['enable'], root);
-  assert.deepEqual(e, { code: 0, out: 'enabled 3 units\n' });
+  assert.deepEqual(e, { code: 0, out: "the phone terminal stays off: verify's term checks did not pass (phone-route-off)\nenabled 3 units\n" });
   // claude-vm-check's hourly sign-in and unit checks start now; the next verify stops them
   assert.match(read(r(`${ST}/claude-vm-enabled`)), /^time=\d+ mode=login\n$/);
-  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(TMU)} && ${UON(RCU)}`), sshLog().at(-1));
+  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${TMU} ${TERMU}`)} && ${UON(RCU)}`), sshLog().at(-1));
   // token mode: its own verify, then the tmux units only
   setMode('token');
   assert.match(cli(['enable'], root).out, /verify passed in login mode; \S+ has SIGNIN_MODE=token/);
@@ -2913,7 +3134,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   assert.ok(sshLog().some((l) => / sudo \/usr\/local\/sbin\/vm-verify token [0-9a-f]{32}$/.test(l)));
   assert.match(read(PASSF()), / mode=token /);
   assert.equal(cli(['enable'], root).code, 0);
-  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(RCU)} && ${UON(TMU)}`), sshLog().at(-1));
+  assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${RCU} ${TERMU}`)} && ${UON(TMU)}`), sshLog().at(-1));
 });
 
 test('claude-vm verify: any failure ends staged, with no stamp and no unit enabled', () => {

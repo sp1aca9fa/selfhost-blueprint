@@ -4,7 +4,8 @@
 # with ~/.ssh/claude-vm and the host key pinned in ~/.ssh/claude-vm.known_hosts. As claude it runs
 # commands with an empty environment and no login shell: a session can write files in claude's home
 # that a login shell would run unsandboxed.
-#   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key
+#   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-admin-key
+#   Claude's terminal from the phone (a123): sudo add-phone-key | sudo phone-off | sudo phone-on | term [repo]
 #   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
 #   the push gate (W99): push-keys-check: each private repo's VM deploy key proven unable to write
 #   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
@@ -21,9 +22,11 @@ NAME=claude-vm
 SRC="$(dirname "$(readlink -f "$0")")"
 if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
 . "$SRC/claude-vm-common.sh"
+. "$SRC/phone-box.sh"
 
 usage() {
-  echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-key" >&2
+  echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-admin-key" >&2
+  echo "       Claude's phone terminal: term [repo]; with sudo: add-phone-key | phone-off | phone-on" >&2
   echo "       branch sync: sync-status | add-pc-key | sync-keys [--check] | drop-branch <repo> <vm/branch>; push gate: push-keys-check" >&2
   echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
@@ -98,7 +101,7 @@ wall_check() {
 
 # The session units of each mode, one per repo of RC_REPOS; the pass stamp of verify, root's, on the host.
 units() { local x o=(); for x in "${REPOS[@]}"; do o+=("$1@$x.service"); done; echo "${o[*]}"; }
-ALLUNITS="$(units claude-rc) $(units claude-tmux)"
+ALLUNITS="$(units claude-rc) $(units claude-tmux) $(units claude-term)"
 # G52 fix 1 item 8: a session unit is enabled or disabled by its link in multi-user.target.wants, made or removed
 # by vmadmin's own command; `systemctl enable` and `disable` have pid 1 write the link, which the guard takes as
 # the VM's own act. One root shell does it all: it lives on through the reload and the start or stop, so the guard
@@ -109,10 +112,11 @@ uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -
 uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*'"; }
 PASS="$STATE/claude-vm-verify.pass"
 # vmprint: one hash of what verify proved: the guest setup's stamp, the managed settings and every repo's phone
-# file in the VM (W157 R5: sorted, so a changed, added or removed one changes the hash).
+# file in the VM (W157 R5: sorted, so a changed, added or removed one changes the hash), and (a123) every repo's term
+# settings file (vm-settings.py writes one beside each phone file).
 vmprint() {
   local o
-  o="$(vm "cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json")" && [ -n "$o" ] || return 1
+  o="$(vm "cd /etc/claude-code && cat /var/lib/claude-vm/setup.sha managed-settings.json phone-*.json term-*.json")" && [ -n "$o" ] || return 1
   sha256sum <<<"$o" | cut -d' ' -f1
 }
 
@@ -479,6 +483,18 @@ case "$cmd" in
       echo "$unit@$x: ${s:-unknown}, restarts $n"
       [[ "$s" == active* ]] || ok=1
     done
+    # a123: Claude's phone terminal, information only (never a fail: it stays off until verify's term checks pass)
+    if [ "$SIGNIN_MODE" = login ]; then
+      for x in "${REPOS[@]}"; do
+        o="$(vm "systemctl show -p ActiveState -p NRestarts claude-term@$x" 2>/dev/null)" || o=""
+        s="$(sed -n 's/^ActiveState=//p' <<<"$o" | head -1)" n="$(sed -n 's/^NRestarts=//p' <<<"$o" | head -1)"
+        [[ "$n" =~ ^[0-9]{1,9}$ ]] || n=unknown
+        echo "claude-term@$x: ${s:-unknown}, restarts $n"
+      done
+    fi
+    n="$(grep -c . "$PH_KEYS" 2>/dev/null)" || n=0
+    if ph_route && [ -f "$PH_DROP" ]; then echo "phone route: on, $n key(s)"; else echo "phone route: off, $n key(s)"; fi
+    ph_admin
     # vm-parity: root's base and rules copies against their pins, and ~/.claude's links to them (R-3, R-7;
     # claude-vm-check alerts on a non-zero exit). No lines or no OK verdict is a fail, never a pass.
     brc=0
@@ -569,19 +585,67 @@ case "$cmd" in
     [ "$rc" = 0 ] && [ -n "$s" ] || fail "sync $1: $(tail -1 <<<"${out:-no answer from the VM}")"
     if [ "${s#* }" = fetched ]; then echo "fetched $1: origin/main at ${s:0:7} (a submodule: its parent's checkout moves it)"
     else echo "synced $1 to ${s:0:7}"; fi ;;
-  add-phone-key)
+  add-phone-admin-key)
+    # The owner's own phone key for the box admin account (Termius lock on: G62); never a key of Claude's terminal.
     args $# 0 0
     [ "$me" = "$OWNER_USER" ] || fail "run as $OWNER_USER without sudo: the key goes in $OWNER_USER's authorized_keys"
     printf 'paste the key line: '
     IFS= read -r line || line=""
     [[ "$line" =~ $EDRE ]] || fail "not an ssh-ed25519 public key line (Termius: Keys, the key, Export or Copy public key)"
     b="${BASH_REMATCH[1]}"
-    fp="$(ssh-keygen -lf - <<<"ssh-ed25519 $b" 2>/dev/null | cut -d' ' -f2)" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
+    fp="$(ph_fp "$b")" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
+    ! ph_has "$PH_KEYS" "$b" || fail "this key already opens Claude's phone terminal: make a second key in Termius for the box admin account; nothing added"
     ak="$H/.ssh/authorized_keys"
-    if grep -qF " $b " "$ak" 2>/dev/null; then echo "phone key $fp is already there"; exit 0; fi
-    (umask 077 && mkdir -p "$H/.ssh" && printf '%s\n' "from=\"100.64.0.0/10\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 $b phone" >>"$ak") ||
+    if grep -qF " $b " "$ak" 2>/dev/null; then echo "phone admin key $fp is already there"; exit 0; fi
+    (umask 077 && mkdir -p "$H/.ssh" && printf '%s\n' "from=\"100.64.0.0/10,fd7a:115c:a1e0::/48\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 $b phone" >>"$ak") ||
       fail "cannot write $ak"
-    echo "added phone key $fp (Tailscale only, no tunnels)" ;;
+    echo "added phone admin key $fp (opens $OWNER_USER's box account; Termius lock on: G62)" ;;
+  add-phone-key)
+    # a123 (plan D1): the phone's key for Claude's terminal only, in the route's own keys file (the user claude-phone,
+    # its one command the hop); never a key that already opens the owner's account.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo: the key goes in ${PH_KEYS#"$R"} (root's)"
+    mode login
+    [ "$SIGNIN_PROXY" = on ] || fail "Claude's phone terminal needs SIGNIN_PROXY=on in $VMCONF, then sudo claude-vm-install"
+    [ ! -e "$PH_OFF" ] || fail "the phone route is off (sudo claude-vm phone-off): sudo claude-vm phone-on, then sudo claude-vm-install"
+    [ -f "$PH_KEYS" ] && [ ! -L "$PH_KEYS" ] && [ -f "$PH_DROP" ] || fail "the phone route is not installed: sudo claude-vm-install"
+    printf 'paste the key line: '
+    IFS= read -r line || line=""
+    [[ "$line" =~ $EDRE ]] || fail "not an ssh-ed25519 public key line (Termius: Keys, the key, Export or Copy public key)"
+    b="${BASH_REMATCH[1]}"
+    fp="$(ph_fp "$b")" && [ -n "$fp" ] || fail "ssh-keygen does not read that key"
+    ! ph_has "$H/.ssh/authorized_keys" "$b" || fail "this key already opens $OWNER_USER's box admin account: make a second key in Termius for Claude's terminal; nothing added"
+    if ph_has "$PH_KEYS" "$b"; then echo "phone key $fp is already there (Claude's terminal only)"
+    else
+      printf '%s ssh-ed25519 %s phone-%s\n' "$PH_OPT" "$b" "$(date +%Y%m%d)" >>"$PH_KEYS" || fail "cannot write $PH_KEYS"
+      echo "added phone key $fp (Claude's terminal only)"
+    fi
+    ph_admin ;;
+  phone-off)
+    # a123 R1-5 (a lost phone): the mark first (every install keeps the route off while it stands), the VM's half,
+    # then the box's (no login, the keys file kept aside, the user and its sessions gone). Safe to run again.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    mkdir -p "${PH_OFF%/*}" && : >"$PH_OFF" || fail "cannot write $PH_OFF"
+    vok=0
+    o="$(vm "sudo /usr/local/lib/claude-vm/guest-setup.sh --phone-off" 2>&1)" && grep -qxF "$PH_VMOFF" <<<"$o" || vok=1
+    if [ "$vok" = 0 ]; then echo "phone route: VM half off (claude-term@ units stopped, vmterm's key removed)"
+    else printf 'phone route: VM half NOT confirmed off: %s\n' "$(tail -1 <<<"${o:-no answer}")" | clean; fi
+    ph_remove || fail "the box half: the sshd drop-in ${PH_DROP#"$R"} could not be removed (above); emergency: sudo rm ${PH_DROP#"$R"} && sudo systemctl reload ssh"
+    echo "phone route: box half off (no sshd drop-in, no user $PH_USER; keys kept aside as ${PH_KEYS#"$R"}.off.<time>)"
+    [ "$vok" = 0 ] || fail "the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again once $VM_NAME answers"
+    echo "phone route: off" ;;
+  phone-on)
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    rm -f "$PH_OFF" || fail "cannot remove $PH_OFF"
+    echo "phone route: on at the next sudo claude-vm-install (then sudo claude-vm add-phone-key)" ;;
+  term)
+    # a123: Claude's terminal from the PC (ssh -t box claude-vm term <repo>), the same attach as the phone's.
+    args $# 0 1
+    mode login
+    [ $# = 0 ] || repo_arg "$1"
+    vmt "sudo -u vmterm /usr/local/sbin/claude-term-attach ${1:-}" ;;
   add-pc-key)
     # W111 plan piece 4: the PC's sync key, good only for box-sync-serve (the mirrors) from the tailnet; one PC key.
     # The box's host key is printed for pc-box-sync-install, which pins it on the PC.
@@ -1263,6 +1327,56 @@ PY
       check "units: after a guest reboot, active from the same files, folders trusted" "$x" "$why"
       if [ "$x" = 0 ]; then if wall_check; then check "walls, after a guest reboot" 0; else check "walls, after a guest reboot" 1; fi; fi
     fi
+    # a123 (decoupled, log.md): Claude's phone terminal checked on its own, while the units run. Its lines never count
+    # in the PASS and never fail verify; the stamp's term= says whether enable may link claude-term@ (pass), else why
+    # not. The box half (R1-4), then claude-term@<first repo> started (stopped below with every unit) and the VM's
+    # term-window op, then the guard's record: no act of the guard (trip, alert or log) within the op's window.
+    TV=""
+    tcheck() {
+      if [ "$2" = 0 ]; then echo "verify: term: $1: ok"
+      else printf 'verify: term: %s: FAIL %s\n' "$1" "${3:-}" | clean; [ -n "$TV" ] || TV="fail:$(printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | head -c 120)"; fi
+    }
+    if [ "${#FAILED[@]}" != 0 ]; then :
+    elif [ "$SIGNIN_MODE" != login ]; then TV=fail:token-mode
+    elif ! ph_route; then TV=fail:phone-route-off; echo "verify: term: not checked: the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)"
+    else
+      o="$(sshd -T -C "$PH_SPEC" 2>/dev/null)" || o=""
+      x=0 why=""
+      for l in "${PH_MUST[@]}"; do grep -qxF -- "$l" <<<"$o" || { x=1 why+=", lacks '$l'"; }; done
+      tcheck "phone route: sshd for $PH_USER" "$x" "${why#, }"
+      l=""
+      for f in "$R"/etc/ssh/sshd_config.d/*.conf; do [ ! -e "$f" ] || l="$f"; done
+      [ "$l" = "$PH_DROP" ] && x=0 || x=1
+      tcheck "phone route: drop-in last" "$x" "the last is ${l#"$R"}"
+      x=0 why=""
+      if [ ! -f "$PH_KEYS" ] || [ -L "$PH_KEYS" ] || [ "$(stat -c %a "$PH_KEYS")" != 644 ]; then x=1 why="${PH_KEYS#"$R"} is missing, a link or not 0644"
+      else while IFS= read -r l || [ -n "$l" ]; do [ -z "$l" ] || ph_lineok "$l" || x=1 why="a line not exactly in the restricted form"; done <"$PH_KEYS"; fi
+      tcheck "phone route: every key line restricted" "$x" "$why"
+      x=0 why=""
+      for q in 'a;sh' '../x' ''; do
+        o="$(runuser -u "$PH_USER" -- /usr/bin/env -i "SSH_ORIGINAL_COMMAND=$q" "$R$PH_HOP" </dev/null 2>&1)" && rc=0 || rc=$?
+        if [ -n "$q" ]; then l="phone-hop: refused: not a repo name (send nothing for the menu)"; else l="phone-hop: refused: Claude's terminal needs a terminal (ssh -t)"; fi
+        [ "$rc" = 2 ] && [ "$o" = "$l" ] || x=1 why="'$q' gave exit $rc: $(head -1 <<<"$o")"
+      done
+      tcheck "phone route: hop refusals" "$x" "$why"
+      tr0="${REPOS[0]}"
+      if vm "$SUW systemctl start --quiet claude-term@$tr0.service" >/dev/null 2>&1; then
+        o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window $tr0 ${nonce:8:8}" 2>&1 | clean)" || true
+        { grep -E '^(term-check|term-window): ' <<<"$o" || true; } | sed 's/^/verify:   /'
+        grep -qE '^vm-verify-ops: OK: term route \([0-9]+ checks\)$' <<<"$o" && x=0 || x=1
+        tcheck "VM: the term route on claude-term@$tr0" "$x" "$(tail -1 <<<"${o:-no answer}")"
+        if [[ "$(grep -m1 '^term-window: guard-window ' <<<"$o")" =~ ^term-window:\ guard-window\ ([0-9]{1,12})\ ([0-9]{1,12})$ ]]; then
+          t0="${BASH_REMATCH[1]}" t1="${BASH_REMATCH[2]}"
+          sleep 2 # the stream's last lines of the window reach the guard
+          # (one awk: a grep finding no act line would fail the pipe)
+          c="$({ cat "$GREC.1" "$GREC" 2>/dev/null || true; } | awk -v a="$t0" -v b="$((t1 + 2))" '/"act":\["(trip|alert|log)"/ &&
+            match($0, /^\{"time":[0-9]+/) { t = substr($0, 9, RLENGTH - 8) + 0; if (t >= a && t <= b) n++ } END { print n + 0 }')" || c=unknown
+          [ "$c" = 0 ] && x=0 || x=1
+          tcheck "guard: no act during the term window" "$x" "$c act(s) in the guard's record from $t0 to $((t1 + 2))"
+        else tcheck "guard: no act during the term window" 1 "the term-window op printed no guard window"; fi
+      else tcheck "VM: claude-term@$tr0 started" 1 "systemctl start in the VM failed"; fi
+    fi
+    [ -n "$TV" ] || TV=pass
     if [ "$STARTED" = 1 ]; then
       if vm "$(uoff $ALLUNITS)"; then STARTED=0 x=0; else x=1; fi
       check "units: stopped and disabled again" "$x" "systemctl in the VM failed"
@@ -1474,7 +1588,7 @@ EOF
       exit 1
     fi
     n=$((PASSED + gn + pn))
-    mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" >"$PASS.new") &&
+    mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s term=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" "${TV:-fail:not-checked}" >"$PASS.new") &&
       mv -f "$PASS.new" "$PASS" || fail "cannot write $PASS"
     echo "verify: PASS ($n of $n)" ;;
   enable)
@@ -1485,17 +1599,22 @@ EOF
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
     [ -f "$PASS" ] || fail "no verify pass: run sudo claude-vm verify first"
     st="$(head -c 400 "$PASS")"
-    re='^time=([0-9]{1,12}) mode=(login|token) print=([0-9a-f]{64}) repos=([A-Za-z0-9._,-]*)$'
+    # a123: term= (a stamp of an older verify has none: not passed) says whether the phone terminal's checks passed
+    re='^time=([0-9]{1,12}) mode=(login|token) print=([0-9a-f]{64}) repos=([A-Za-z0-9._,-]*)( term=(pass|fail:[A-Za-z0-9._-]{1,200}))?$'
     [[ "$st" =~ $re ]] || fail "$PASS is not a verify stamp: run sudo claude-vm verify again"
     age=$(($(date +%s) - 10#${BASH_REMATCH[1]}))
     [ "$age" -ge 0 ] && [ "$age" -le 3600 ] || fail "the last verify pass is ${age} s old, not from the last hour: run sudo claude-vm verify again"
     [ "${BASH_REMATCH[2]}" = "$SIGNIN_MODE" ] || fail "verify passed in ${BASH_REMATCH[2]} mode; $VMCONF has SIGNIN_MODE=$SIGNIN_MODE: run verify again"
     [ "${BASH_REMATCH[4]}" = "$(IFS=,; echo "${REPOS[*]}")" ] || fail "RC_REPOS changed since verify: run it again"
-    want="${BASH_REMATCH[3]}"
+    want="${BASH_REMATCH[3]}" tv="${BASH_REMATCH[6]:-fail:no-term-checks-in-this-verify}"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
-    if [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux)"; else on="$(units claude-tmux)" off="$(units claude-rc)"; fi
+    # a123: claude-term@ linked only in login mode after its own checks passed in this verify; else kept off, saying why
+    if [ "$SIGNIN_MODE" = login ] && [ "$tv" = pass ]; then on="$(units claude-rc) $(units claude-term)" off="$(units claude-tmux)"
+    elif [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux) $(units claude-term)"
+    else on="$(units claude-tmux)" off="$(units claude-rc) $(units claude-term)"; fi
     vm "$(uoff $off) && $(uon $on)" || fail "systemctl in the VM failed (above)"
+    [ "$SIGNIN_MODE" != login ] || [ "$tv" = pass ] || echo "the phone terminal stays off: verify's term checks did not pass (${tv#fail:})"
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
