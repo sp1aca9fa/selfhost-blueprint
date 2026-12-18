@@ -101,6 +101,7 @@ beforeEach(() => {
   [GROOT, FAKE, GH] = ['guest', 'fake', 'gh'].map((d) => join(T, d));
   fs.mkdirSync(join(T, 'tmp'));
   w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'var/lib/claude-vm/setup.sha'), `${'5'.repeat(40)}\n`); // vm-bundle fix round 1 item 3: guest setup done
   w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
   fs.mkdirSync(join(GROOT, 'home/claude/.claude'), { recursive: true });
   exe(join(FAKE, 'bin/sudo'), `echo "sudo $*" >>"$FAKE/log"
@@ -705,6 +706,30 @@ test('vm-bundle todo-state: each list\'s copy and index sha, the index error and
   assert.equal(ops(['todo-state', 'x']).code, 2);
 });
 
+// vm-bundle fix round 1 item 3: while the guest setup stamp is missing (an install updating the guest, a setup that
+// did not finish, verify's fail_install) every vm-sync-ops op refuses in one line and writes nothing.
+test('vm-bundle fix 1 item 3: no setup.sha: todo-state, todo, main and base each refuse in one line, exit 1, nothing written, no git run', () => {
+  todoSetup();
+  const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n' });
+  const snap = () => spawnSync('find', [GROOT, '-printf', '%P %y %s %T@\n'], { encoding: 'utf8' }).stdout.split('\n').sort().join('\n');
+  fs.rmSync(join(GROOT, 'var/lib/claude-vm/setup.sha'));
+  fs.rmSync(join(FAKE, 'log'), { force: true });
+  const before = snap();
+  const WHY = 'vm-sync-ops: FAIL: no guest setup stamp (/var/lib/claude-vm/setup.sha): the guest is being updated or its setup did not finish; nothing done (sudo claude-vm-install on the box ends it)\n';
+  for (const args of [['todo-state'], ['todo', PV, s1], ['main', BP], ['base', 'status'], ['base', 'install'], ['recv', BP, '1', 'none']]) {
+    assert.deepEqual(ops(args), { code: 1, out: WHY }, args.join(' '));
+  }
+  assert.equal(snap(), before);
+  assert.equal(read(join(FAKE, 'log')), '');
+  // a link at the stamp is not one
+  fs.symlinkSync(join(T, 'seed'), join(GROOT, 'var/lib/claude-vm/setup.sha'));
+  assert.deepEqual(ops(['todo-state']), { code: 1, out: WHY });
+  fs.rmSync(join(GROOT, 'var/lib/claude-vm/setup.sha'));
+  // the stamp back: the same ops run
+  w(join(GROOT, 'var/lib/claude-vm/setup.sha'), `${'5'.repeat(40)}\n`);
+  assert.equal(ops(['todo', PV, s1]).out, `todo ${PV} ${s1} installed\n`);
+});
+
 test('part 2a todo refuses: a git folder setup did not record, a link, a gitlink, CLAUDE.md or .claude in any case, a missing path, a bad sha; nothing changes', () => {
   todoSetup();
   const s1 = ghMove(PV, 'lists', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n' });
@@ -800,27 +825,72 @@ test('W171 todo: done files copied, VM-COPY.txt exact; a missing or over-1-MiB ?
   a = ops(['todo', PV, s3]);
   assert.equal(a.out, `todo ${PV} ${s3} installed\n`);
   assert.equal(fs.statSync(opt('todo', PV, 'current/done.md')).size, MB);
-  // an optional path that is a folder: refused, nothing changes
+  // an optional path that is a folder (vm-bundle fix round 1 item 6): left out and named, the copy installs
   ghMove(PV, 'done gone', {}, ['done.md']);
   const s4 = ghMove(PV, 'done folder', { 'done.md/x.md': 'x\n' });
   a = ops(['todo', PV, s4]);
-  assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /done\.md.*an optional \?path must be a plain file/);
-  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s3);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `todo ${PV} ${s4} installed (without done.md)\n`);
+  assert.match(note(), /^not copied: done\.md \(a folder, not a plain file\)$/m);
+  assert.ok(!fs.existsSync(opt('todo', PV, 'current/done.md')));
+  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s4);
   // a required path missing still fails; ? on the list or its folder, and VM-COPY.txt as a path, refused
   todoSetup(`${PV} global-actions.md actions ?done.md`);
   const s5 = ghMove(PV, 'no index', {}, ['global-actions.md', 'done.md']);
   a = ops(['todo', PV, s5]);
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /global-actions\.md is missing/);
+  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s4);
   for (const [line, why] of [[`${PV} ?global-actions.md actions`, /required: no \?|\(no \?\)/], [`${PV} global-actions.md ?actions`, /required: no \?|\(no \?\)/],
     [`${PV} global-actions.md actions ?VM-COPY.txt`, /VM-COPY\.txt/]]) {
     todoSetup(line);
     a = ops(['todo', PV, s3]);
     assert.equal(a.code, 1, `${line}: ${a.out}`);
     assert.match(a.out, why, line);
-    assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s3, line);
+    assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s4, line);
   }
+});
+
+// vm-bundle fix round 1 item 6: an optional ?path that is a link at the sha, or under a part that is a file, is left
+// out with its reason in VM-COPY.txt; the required paths still install. Item 5: a same-sha rebuild whose path list
+// drops a path removes that path's files and emptied folders; VM-COPY.txt and the index are rebuilt.
+test('vm-bundle fix 1 items 5 and 6: an optional link or a path under a file left out and named; a same-sha rebuild removes what the list no longer names', () => {
+  todoSetup(`${PV} global-actions.md actions ?done.md ?notes/old.md`);
+  fs.symlinkSync('/etc/passwd', join(work(PV), 'done.md'));
+  g(work(PV), 'add', 'done.md');
+  const s1 = ghMove(PV, 'link done', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n', notes: 'a file\n' });
+  const note = () => read(opt('todo', PV, 'current/VM-COPY.txt'));
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `todo ${PV} ${s1} installed (without done.md, notes/old.md)\n`);
+  assert.match(note(), /^not copied: done\.md \(git mode 120000 \(a link, a gitlink or other\), not a plain file\)$/m);
+  assert.match(note(), /^not copied: notes\/old\.md \(notes is not a folder\)$/m);
+  assert.ok(!fs.existsSync(opt('todo', PV, s1, 'done.md')) && !fs.existsSync(opt('todo', PV, s1, 'notes')));
+  assert.equal(read(opt('todo', PV, 'current/actions/A1.md')), 'a1\n');
+  // item 5: the list holds A (the list and its folder) and B (extra/, a third path with a sub-folder) at S
+  todoSetup(`${PV} global-actions.md actions extra`);
+  const s2 = ghMove(PV, 'extra', { 'extra/sub/B.md': 'b\n', 'extra/B0.md': 'b0\n' });
+  assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} installed\n`);
+  assert.equal(read(opt('todo', PV, s2, 'extra/sub/B.md')), 'b\n');
+  const idx = opt('todo-ids', `${PV}.json`);
+  fs.rmSync(idx);
+  // the same S with only A: extra/ gone (files and folders), the note names only A, the index made again
+  todoSetup(`${PV} global-actions.md actions`);
+  a = ops(['todo', PV, s2]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `todo ${PV} ${s2} installed\n`);
+  assert.deepEqual(tree(opt('todo', PV, s2)), ['VM-COPY.txt f 644', 'actions d 755', 'actions/A1.md f 644', 'global-actions.md f 644']);
+  assert.equal(note(), `VM-COPY 1\ncommit: ${s2}\ndate: ${utc(s2)}\ncopied: global-actions.md\ncopied: actions\n`
+    + "This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed on the PC since are not in it.\n");
+  assert.deepEqual(JSON.parse(read(idx)), { sha: s2, kinds: ['comment', 'decision', 'idea', 'step'], sections: ['check', 'comment', 'decision', 'idea', 'step'], prefixes: [], ids: ['A1'], date: utc(s2) });
+  assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} current\n`);
+  // a link planted in the copy that the list does not name: unlinked, its target untouched
+  w(join(T, 'outside.md'), 'keep\n');
+  fs.symlinkSync(join(T, 'outside.md'), opt('todo', PV, s2, 'actions/planted.md'));
+  fs.rmSync(opt('todo', PV, s2, 'VM-COPY.txt'));
+  assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} installed\n`);
+  assert.ok(!fs.existsSync(opt('todo', PV, s2, 'actions/planted.md')) && !fs.lstatSync(opt('todo', PV, s2, 'actions')).isSymbolicLink());
+  assert.equal(read(join(T, 'outside.md')), 'keep\n');
 });
 
 // Part 2a review item 7: the to-do copy's own limits (6 parts, 2000 files, 16 MiB) and the rehash of every object

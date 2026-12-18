@@ -601,7 +601,10 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   const gs = read(f('setup-sha')).trim();
   assert.equal(read(r(`${ST}/claude-vm-guest-sha`)), `${gs}\n`);
   assert.equal(fs.statSync(r(`${ST}/claude-vm-guest-sha`)).mode & 0o777, 0o644);
-  assert.ok(a.out.includes(`guest-setup: OK\n${TDONE()}`), a.out); // after the guest setup, before the appliance
+  assert.ok(a.out.includes(`guest-setup: OK\n`) && a.out.endsWith(`${TDONE()}claude-vm-install: stage 1 done, run verify\n`), a.out);
+  // vm-bundle fix round 1 item 4: after the guest setup and after the appliance's self-test
+  const cage = () => log().findIndex((l) => l.startsWith('systemd-run') && l.includes('.gf-selftest-'));
+  assert.ok(cage() >= 0 && cage() < log().indexOf('systemctl start claude-vm-sync.service'), log().join('\n'));
   const starts = () => log().filter((l) => l === 'systemctl start claude-vm-sync.service').length;
   assert.equal(starts(), 1);
   assert.ok(log().indexOf('systemctl start claude-vm-sync.service') > log().indexOf('systemctl enable --now claude-vm-sync.timer'));
@@ -613,19 +616,31 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
   assert.equal(starts(), 0);
   assert.equal(read(f('todo-reads')), 'todo-state\n');
-  // enabled but kanri's index names another commit: 3 starts, 10 s apart, then a FAIL naming it
+  // enabled, nothing changed, but kanri's index names another commit: 3 starts, 10 s apart, then a warning naming it,
+  // not a FAIL (vm-bundle fix round 1 item 4: its sessions already run on the copies they have)
   w(f('sleeps'));
   w(f('todo-state'), TODOL.map((l) => `todo-state ${l} ${TM} ${l === 'kanri' ? 'd'.repeat(40) : TM} - 2026-12-18 09:30 UTC\n`).join(''));
   fs.rmSync(f('log'));
   let b = install();
-  assert.equal(b.code, 1, b.out);
-  assert.match(b.out, /^claude-vm-install: FAIL: to-do copies not ready after 3 sync runs: kanri \(its id index names ddddddd, its copy ccccccc\) \(sudo claude-vm sync-status\)$/m);
+  assert.equal(b.code, 0, b.out);
+  assert.equal(b.out, 'claude-vm-install: warning: to-do copies not current: kanri (its id index names ddddddd, its copy ccccccc) (sudo claude-vm sync-status)\n'
+    + `claude-vm-install: to-do copies: ${TODOL.filter((l) => l !== 'kanri').map((l) => `${l} ccccccc (2026-12-18 09:30 UTC)`).join(', ')}: copies and id indexes ok\nclaude-vm-install: nothing to change\n`);
   assert.equal(starts(), 3);
   assert.deepEqual(read(f('sleeps')).split('\n').filter((l) => /^10 /.test(l)).length, 2);
+  assert.ok(cage() >= 0 && cage() < log().indexOf('systemctl start claude-vm-sync.service'), log().join('\n'));
   // an error in the index, and a copy behind the box's main: each named
   w(f('todo-state'), TODOL.map((l) => `todo-state ${l} ${l === 'saku-private' ? 'e'.repeat(40) : TM} ${TM} ${l === 'kanri' ? 'OSError' : '-'} 2026-12-18 09:30 UTC\n`).join(''));
   b = install();
-  assert.match(b.out, /to-do copies not ready after 3 sync runs: saku-private \(its copy is at eeeeeee, the box's main at ccccccc\); kanri \(its id index names ccccccc with error OSError, its copy ccccccc\) /);
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /^claude-vm-install: warning: to-do copies not current: saku-private \(its copy is at eeeeeee, the box's main at ccccccc\); kanri \(its id index names ccccccc with error OSError, its copy ccccccc\) /m);
+  // the same on a VM not enabled (a failed verify): a FAIL, after the appliance
+  fs.rmSync(r(`${ST}/claude-vm-enabled`));
+  fs.rmSync(f('log'));
+  b = install();
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, /^claude-vm-install: FAIL: to-do copies not ready after 3 sync runs: saku-private \(its copy is at eeeeeee, the box's main at ccccccc\); kanri /m);
+  assert.ok(cage() >= 0 && cage() < log().indexOf('systemctl start claude-vm-sync.service'), log().join('\n'));
+  enable();
   fs.rmSync(f('todo-state'));
   // not enabled (a failed verify), the setup current: the sync runs again
   fs.rmSync(r(`${ST}/claude-vm-enabled`), { force: true });
@@ -3786,4 +3801,49 @@ exit "\${PIPESTATUS[0]}"`);
   assert.match(a.out, /^claude-vm-install: guest files put in \/usr\/local\/lib\/claude-vm \(a first setup\)$/m);
   assert.deepEqual(tree(G), tree(guestTar()));
   assert.ok(!fs.existsSync(`${G}.new`));
+});
+
+// vm-bundle fix round 1 item 3: before a changed guest setup's copy, the sync's timer goes off and a sync run under way
+// is waited for (a run on half-updated files would write with mixed code); the timer comes back on after. A run that
+// never ends: a FAIL before anything changes in the VM.
+test('vm-bundle fix 1 item 3: a guest update turns the sync timer off and waits for its run before the copy, then on again; a run that never ends: a FAIL, no copy', () => {
+  installed();
+  const SY = 'systemctl show -p ActiveState --value claude-vm-sync.service';
+  fs.rmSync(f('setup-sha'));
+  fs.rmSync(f('log'));
+  w(f('runs-claude-vm-sync.service'), '2\n'); // a run under way: activating twice, then inactive
+  let a = install();
+  assert.equal(a.code, 0, a.out);
+  let L = log();
+  const off = L.indexOf('systemctl disable --now claude-vm-sync.timer'), copy = L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l));
+  const on = L.lastIndexOf('systemctl enable --now claude-vm-sync.timer');
+  assert.ok(off >= 0 && off < copy && copy < on, L.join('\n'));
+  assert.equal(L.slice(off, copy).filter((l) => l === SY).length, 4, 'waited through 2 activating (3 reads, then the last check)');
+  // the timer already off (an install cut off after it): no disable, the wait still runs
+  fs.rmSync(f('setup-sha'));
+  fs.rmSync(f('log'));
+  fs.writeFileSync(f('enabled'), read(f('enabled')).split('\n').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
+  fs.writeFileSync(f('active'), read(f('active')).split('\n').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
+  a = install();
+  assert.equal(a.code, 0, a.out);
+  L = log();
+  assert.ok(!L.includes('systemctl disable --now claude-vm-sync.timer'), L.join('\n'));
+  assert.ok(L.indexOf(SY) < L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l)), L.join('\n'));
+  assert.ok(L.includes('systemctl enable --now claude-vm-sync.timer'), L.join('\n'));
+  // a run that never ends: a FAIL after 2 minutes, no copy, nothing changed in the VM
+  fs.rmSync(f('setup-sha'));
+  fs.rmSync(f('log'));
+  w(f('sync-state'), 'activating\n');
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: FAIL: claude-vm-sync.service still runs after 2 minutes: nothing changed in claude-vm (the sync\'s timer stays off until install runs again); run install again');
+  L = log();
+  assert.ok(L.includes('systemctl disable --now claude-vm-sync.timer'), L.join('\n'));
+  assert.ok(!L.some((l) => /^ssh .*(claude-vm\.new|guest-setup\.sh)/.test(l)), L.join('\n'));
+  assert.equal(L.filter((l) => l === SY).length, 61);
+  fs.rmSync(f('sync-state'));
+  // the next install puts the timer back
+  a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('systemctl enable --now claude-vm-sync.timer'));
 });

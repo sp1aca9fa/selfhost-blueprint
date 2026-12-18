@@ -11,12 +11,14 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    check: the sha is the box's, never a ref in the VM's clone (a session can plant one there). Then the list's id
    index (W157 D2b): <out root>/../todo-ids/<repo>.json, root's 644, holding no text (id_index says what).
    W171 (vm-bundle plan criterion 6, F9): a path written ?<path> is optional, a plain file of at most 1 MiB (its
-   object size read before its data): missing at the sha or over the cap, the copy is made without it and the last
-   line gains " (without <path>, ...)". The first two paths of a row stay required (no ?). Each copy holds
+   object size read before its data): missing at the sha, over the cap, or not a plain file there (a folder, a link,
+   a gitlink, or under a part that is not a folder: vm-bundle fix round 1 item 6), the copy is made without it, the
+   reason named in VM-COPY.txt, and the last line gains " (without <path>, ...)". The first two paths of a row stay required (no ?). Each copy holds
    VM-COPY.txt: the commit, its committer date in UTC (from the commit object), each path copied or not and why,
    and that the copy is the owner's last push to GitHub main. A copy at the same sha is rebuilt (VM-COPY.txt
-   replaced, missing files added) when VM-COPY.txt is missing or names other paths, so a new path never waits for
-   main to move. The index gains that date.
+   replaced, missing files added, and every file or folder the new path list no longer names removed: vm-bundle fix
+   round 1 item 5) when VM-COPY.txt is missing or names other paths, so a new path never waits for main to move.
+   The index gains that date.
 vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
    item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
    read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
@@ -169,19 +171,25 @@ def commit_date(data):
 
 
 def take(objs, root_tree, kind, todo=None, skipped=None):
-    """skipped (todo): {path: why} for each optional ?path left out (W171 F9: missing, or over 1 MiB)."""
+    """skipped (todo): {path: why} for each optional ?path left out (W171 F9: missing, or over 1 MiB; vm-bundle fix
+    round 1 item 6: not a plain file at the sha, or under a part that is not a folder)."""
     files, total = {}, [0]
     spec = PATHS[kind] if todo is None else None
     name_re, depth, nfiles, ntotal = (NAME, DEPTH, FILES, TOTAL) if todo is None else (TODO_NAME, TODO_DEPTH, TODO_FILES, TODO_TOTAL)
 
     def lookup(path, optional=False):
+        """(mode, sha); optional: (None, why) when the path cannot be a file at the sha (missing, or a part above it
+        is not a folder)."""
         sha, mode = root_tree, "40000"
-        for part in path.split("/"):
+        parts = path.split("/")
+        for i, part in enumerate(parts):
             if mode != "40000":
+                if optional:
+                    return None, f"{'/'.join(parts[:i])} is not a folder"
                 raise Refused(f"{path}: {part}'s folder is not a folder")
             hit = [e for e in entries(objs.get(sha, "tree")) if e[1] == part]
             if not hit and optional:
-                return None, None
+                return None, "missing"
             if not hit:
                 raise Refused(f"{path} is missing at the pin")
             mode, _, sha = hit[0]
@@ -189,8 +197,7 @@ def take(objs, root_tree, kind, todo=None, skipped=None):
 
     def blob(path, mode, sha, optional=False):
         if mode not in ("100644", "100755"):
-            what = "a folder" if mode == "40000" and optional else f"git mode {mode} (a link, a gitlink or other)"
-            raise Refused(f"{path}: {what}: refused" + (" (an optional ?path must be a plain file)" if optional else ""))
+            raise Refused(f"{path}: git mode {mode} (a link, a gitlink or other): refused")
         if todo is not None and path.split("/")[-1].lower() in TODO_BAD:
             raise Refused(f"{path}: a {path.split('/')[-1]} file is not copied from a to-do list: refused")
         if len(path.split("/")) > depth:
@@ -228,7 +235,11 @@ def take(objs, root_tree, kind, todo=None, skipped=None):
             if t.startswith("?"):
                 mode, sha = lookup(t[1:], optional=True)
                 if mode is None:
-                    skipped[t[1:]] = "missing"
+                    skipped[t[1:]] = sha  # "missing" or why it cannot be a file
+                elif mode not in ("100644", "100755"):
+                    # vm-bundle fix round 1 item 6: an optional path that is not a plain file is left out and named,
+                    # never copied and never a reason to refuse the required paths
+                    skipped[t[1:]] = "a folder, not a plain file" if mode == "40000" else f"git mode {mode} (a link, a gitlink or other), not a plain file"
                 else:
                     blob(t[1:], mode, sha, optional=True)
                 continue
@@ -292,6 +303,30 @@ def fill_copy(dest, files, replace=()):
             fh.write(data)
         os.chmod(tmp, 0o644)
         os.rename(tmp, target)
+    prune(dest, files)
+
+
+def prune(dest, files):
+    """vm-bundle fix round 1 item 5: after a same-sha fill, every entry under dest that files does not name is removed
+    (a file or a link unlinked, never followed; a folder left empty removed, deepest first), so a path the list no
+    longer names leaves the copy. COPY_NOTE is always kept (the todo copy's own note)."""
+    keep, dirs = set(files) | {COPY_NOTE}, set()
+    for path in files:
+        parts = path.split("/")
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+
+    def walk(d, rel):
+        with os.scandir(d) as it:
+            items = list(it)
+        for e in items:
+            p = f"{rel}/{e.name}" if rel else e.name
+            if e.is_dir(follow_symlinks=False):
+                walk(e.path, p)
+                if p not in dirs and not os.listdir(e.path):
+                    os.rmdir(e.path)
+            elif p not in keep:
+                os.unlink(e.path)
+    walk(dest, "")
 
 
 def changed(kind, gitdir, pin, origin):

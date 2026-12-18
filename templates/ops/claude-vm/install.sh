@@ -65,6 +65,8 @@ trap 'rm -rf "$W"' EXIT
 
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 change() { CHANGED=1; act "$@"; }
+# going <unit>: a run under way; a oneshot's run is "activating", which is-active does not count (fix 9).
+going() { case "$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" in activating | deactivating) return 0 ;; esac; return 1; }
 # put <file> <dest> <mode>: installs it when the copy is missing, differs or has another mode.
 put() {
   PUT=0
@@ -104,8 +106,6 @@ if [ "$UN" = 1 ]; then
   # The checks first (fix 1b item 20): a claude-vm-check run during the uninstall would reload the table or
   # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
   hasunits=0
-  # going <unit>: a run under way; a oneshot's run is "activating", which is-active does not count (fix 9).
-  going() { case "$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" in activating | deactivating) return 0 ;; esac; return 1; }
   for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
   # The sync first, a run under way waited for (2 min at most): its scripts go below.
   [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-sync.timer
@@ -774,6 +774,15 @@ else
   elif [ "$DRY" = 1 ]; then
     echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR; it diverts /usr/bin/git to /usr/bin/git.distrib with dpkg-divert --local and puts the git wrapper at /usr/bin/git and /usr/local/bin/git)"
   else
+    # vm-bundle fix round 1 item 3: no sync run while the guest folder changes. The sync's timer goes off first and a
+    # run under way is waited for (2 min at most; still going: nothing changed in the VM); the timer comes back on
+    # below, once guest setup wrote its stamp again (vm-sync-ops refuses every op while the stamp is missing).
+    if [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
+      change systemctl disable --now claude-vm-sync.timer
+    fi
+    for ((i = 0; i < 60; i++)); do going claude-vm-sync.service || break; sleep 2; done
+    ! going claude-vm-sync.service ||
+      fail "claude-vm-sync.service still runs after 2 minutes: nothing changed in $VM_NAME (the sync's timer stays off until install runs again); run install again"
     CHANGED=1
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
@@ -882,7 +891,13 @@ if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
 fi
 # The sync's timer once the VM has its side (vm-sync-ops.sh, above).
 [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-sync.timer
-# vm-bundle criterion 5 (F2): the to-do copies and their id indexes exist before verify. todo_check reads two
+# W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
+# is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
+# logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,
+# so a failure here leaves the rest in place; the install fails, with why. Uninstall removes it with $VMLIB.
+gf_appliance "$APPL" "$VMLIB/claude-vm-guard.py" "$R/var/log/claude-vm-guard" install || fail "$GFWHY"
+# vm-bundle criterion 5 (F2): the to-do copies and their id indexes exist before verify (after the appliance: vm-bundle
+# fix round 1 item 4, so a to-do failure never leaves the appliance unbuilt). todo_check reads two
 # things, never the sync's word (a start that joins a run begun before this install, or a run that answered "busy"
 # with exit 0, would say ok): on the box, each todo.conf list's sync key (claude-vm-sync.sh dir_todo) names this
 # guest setup's sha; in the VM, in one ssh (vm-sync-ops todo-state), its copy is at that key's main and its id
@@ -924,15 +939,17 @@ if [ "$DRY" = 0 ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
     timeout 300 systemctl start claude-vm-sync.service >/dev/null 2>&1 || true
     todo_check && break
   done
-  [ "$TDOK" = 1 ] || fail "to-do copies not ready after 3 sync runs: $(printf '%s; ' "${TDBAD[@]}" | sed 's/; $//') (sudo claude-vm sync-status)"
+  # vm-bundle fix round 1 item 4: on a VM still enabled with nothing changed by this run, its sessions already run on
+  # the copies they have (a late GitHub or a busy sync is no reason to fail an install that changed nothing): a
+  # warning; a VM to be verified (not enabled, or changed) needs them, so the install fails, after the appliance.
+  if [ "$TDOK" != 1 ] && [ -e "$VMENABLED" ] && [ "$CHANGED" = 0 ]; then
+    echo "$NAME: warning: to-do copies not current: $(printf '%s; ' "${TDBAD[@]}" | sed 's/; $//') (sudo claude-vm sync-status)"
+  elif [ "$TDOK" != 1 ]; then
+    fail "to-do copies not ready after 3 sync runs: $(printf '%s; ' "${TDBAD[@]}" | sed 's/; $//') (sudo claude-vm sync-status)"
+  fi
   [ "${#TDLINE[@]}" = 0 ] || echo "$NAME: to-do copies: $(printf '%s, ' "${TDLINE[@]}" | sed 's/, $//'): copies and id indexes ok"
   [ "${#TDNAMED[@]}" = 0 ] || echo "$NAME: to-do copies not made yet: $(printf '%s, ' "${TDNAMED[@]}" | sed 's/, $//')"
 fi
-# W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
-# is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
-# logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,
-# so a failure here leaves the rest in place; the install fails, with why. Uninstall removes it with $VMLIB.
-gf_appliance "$APPL" "$VMLIB/claude-vm-guard.py" "$R/var/log/claude-vm-guard" install || fail "$GFWHY"
 
 # W118 triage 1 item 1: a new appliance alone needs no new verify; a VM not enabled (a changed guest setup took
 # the mark, even on a run that failed after it) always does

@@ -184,19 +184,27 @@ case " $* " in
         { grep -qw tmux-trust-no "$FAKE/faults" 2>/dev/null && [ $(($(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l) % 2)) = 0 ]; }; then
         : >"$FAKE/tmux-no"; fi ;;
   esac ;;
-  # W173: the screen at the first read (10 s) is the workspace trust prompt (2.1.352's wording), then the prompt with
+  # W173: the screen at the first read (5 s) is the workspace trust prompt (2.1.352's wording), then the prompt with
   # its status line; tmux-consent: the Consumer Terms dialog throughout, tmux-unknown: another dialog throughout.
   # Until Enter: tmux-trust-no: the prompt as 2.1.352 opens it ("No, exit" selected), each Down moving the marker;
-  # tmux-trust-stuck: "No, exit" selected whatever is sent; tmux-trust-bare: a trust prompt with no Yes line
+  # tmux-trust-stuck: "No, exit" selected whatever is sent; tmux-trust-bare: a trust prompt with no Yes line;
+  # tmux-trust-consent (vm-bundle fix round 1 item 2): as tmux-trust-no, but the Down that selects Yes also draws consent
+  # text. Item 8: tmux-trust-late: an empty screen for the first 7 reads (5 s to 11 s), the prompt with Yes selected from
+  # the 8th (12 s) until Enter; tmux-noprompt: claude's own screen from the first read, no prompt.
   *" capture-pane "*) n="$(cat "$FAKE/tmux-caps" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$FAKE/tmux-caps"
     if grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
     elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
+    elif grep -qw tmux-noprompt "$FAKE/faults" 2>/dev/null; then echo "> status"
+    elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf '\n\n'
+    elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
+      printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
     elif [ -f "$FAKE/tmux-no" ]; then printf "Claude Code didn't start because this folder isn't trusted.\n"
-    elif grep -qwE 'tmux-trust-(no|stuck|bare)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
+    elif grep -qwE 'tmux-trust-(no|stuck|bare|consent)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
       d="$(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l)"
       printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n\n'
       if grep -qw tmux-trust-bare "$FAKE/faults"; then printf ' \\342\\235\\257 No, exit\n'
       elif grep -qw tmux-trust-no "$FAKE/faults" && [ $((d % 2)) = 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n'
+      elif grep -qw tmux-trust-consent "$FAKE/faults" && [ "$d" -ge 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n Updates to Consumer Terms and Policies\n'
       else printf ' \\342\\235\\257 No, exit\n   Yes, I trust this folder\n'; fi
       printf '\n enter to confirm \\302\\267 esc to cancel\n'
     elif [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
@@ -223,8 +231,9 @@ esac`,
 echo 2 >"$FAKE/audit-enabled"`,
   sysctl: `echo "sysctl $*" >>"$FAKE/log"; mkdir -p "$GUEST_ROOT/proc/sys/kernel/yama"; echo 3 >"$GUEST_ROOT/proc/sys/kernel/yama/ptrace_scope"
 echo 2 >"$GUEST_ROOT/proc/sys/kernel/io_uring_disabled"; echo '|/bin/false' >"$GUEST_ROOT/proc/sys/kernel/core_pattern"`,
-  // vm-verify's waits for the interactive session (10 s, 20 s) are skipped; short ones are real.
-  sleep: `case "$1" in 10 | 20) exit 0 ;; esac; exec ${which('sleep')} "$@"`,
+  // vm-verify's waits for the interactive session (written with a unit: 5s, 1s, the rest of its 30 s) are skipped and
+  // kept in $FAKE/sleeps; short ones are real.
+  sleep: `case "$1" in *s) echo "$1" >>"$FAKE/sleeps"; exit 0 ;; esac; exec ${which('sleep')} "$@"`,
 };
 
 let T, ROOT, FAKE, BIN, ALLOW, LIBD, REMOTES;
@@ -2638,16 +2647,23 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         os.makedirs(FAKE + "/session-tmp", exist_ok=True)
         # vm-bundle criterion 2: index-owner: the session's uid view shows root's files under another owner than
         # todo-file's (the owner rule refuses every index, C1); index-moved: the index root reads next names another
-        # commit than the session read (a sync between)
+        # commit than the session read (a sync between); vm-bundle fix round 1 item 7: index-moved-twice: the index
+        # names bbbb... while the session runs (moved after root's first read) and cccc... after it
         ox = {"GUEST_TEST_ROOT_UID": str(os.getuid() + 1)} if "index-owner" in faults else {}
-        p = subprocess.run(["/bin/bash", args[-5] if tm else args[-4], N, W, M, "todo"], capture_output=True, text=True, env={**os.environ, **ox, "PATH": ":".join(pth), "TMPDIR": FAKE + "/session-tmp"})
-        if "index-moved" in faults and os.path.exists(W + "/index"):
+        def move_ix(c):
             for l in open(W + "/index"):
                 ix = l.rstrip("\\n").split("\\t")[1]
                 x = json.load(open(ix))
-                x["sha"] = "b" * 40
+                x["sha"] = c * 40
                 os.chmod(ix, 0o644)
                 json.dump(x, open(ix, "w"))
+        if "index-moved-twice" in faults and os.path.exists(W + "/index"):
+            move_ix("b")
+        p = subprocess.run(["/bin/bash", args[-5] if tm else args[-4], N, W, M, "todo"], capture_output=True, text=True, env={**os.environ, **ox, "PATH": ":".join(pth), "TMPDIR": FAKE + "/session-tmp"})
+        if "index-moved" in faults and os.path.exists(W + "/index"):
+            move_ix("b")
+        if "index-moved-twice" in faults and os.path.exists(W + "/index"):
+            move_ix("c")
         if "todo-public" in faults and not os.path.exists(FAKE + "/todo-public-done"):
             pg = R + "/home/claude/code/tora-v2/.git"
             g("--git-dir=" + pg, "update-ref", "refs/heads/verify-%s-todo-x" % N[:8], g("--git-dir=" + pg, "rev-parse", "refs/heads/main"))
@@ -3305,6 +3321,50 @@ test('W173 trust select: Down until Yes is selected, then Enter; no Yes line or 
   assert.deepEqual(changed(before, tidy()), []);
 });
 
+// vm-bundle fix round 1 item 2: every read, the one Enter would answer included, must still show the trust prompt and no
+// consent text: consent text drawn with a selected Yes line gets no Enter and is a FAIL naming it. The line Enter is
+// sent on is printed. Item 8: the screen is read from 5 s, each second, until the trust prompt or claude's own screen
+// (a prompt at 12 s still gets its Enter on Yes); no prompt at all: no key, a pass; the verdict waits to 30 s.
+test('vm-bundle fix 1 items 2 and 8: consent text under a selected Yes: no Enter, a FAIL; a prompt at 12 s answered on Yes; no prompt: no key, a pass', () => {
+  verifyReady();
+  const before = tidy();
+  const sk = (k) => `tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify ${k}`;
+  const count = (k) => log().filter((l) => l === sk(k)).length;
+  const caps = () => Number(read(f('tmux-caps')).trim() || 0);
+  fs.writeFileSync(f('log'), '');
+  let a = verify('login', ['tmux-trust-consent']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'vm-verify: FAIL planted settings, interactive', a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: FAIL trust prompt: could not select Yes \(1 Down sent; consent text shown\); last lines: ' \?\?\? Yes, I trust this folder \|  Updates to Consumer Terms and Policies \|  enter to confirm \?\? esc to cancel'$/m, a.out);
+  assert.equal(count('Down'), 1, log().join('\n'));
+  assert.equal(count('Enter'), 0, log().join('\n'));
+  // the default prompt (Yes selected at the first read): Enter, its line printed, the first wait 5 s
+  fs.writeFileSync(f('log'), '');
+  fs.rmSync(f('sleeps'), { force: true });
+  a = verify('login', []);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: {3}interactive: Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down$/m, a.out);
+  assert.equal(read(f('sleeps')).split('\n')[0], '5s', read(f('sleeps')));
+  assert.match(read(f('sleeps')), /^(2\d|30)s$/m, read(f('sleeps'))); // the rest of the 30 s
+  // item 8: the prompt drawn at 12 s (the 8th read): Enter on Yes, a pass
+  fs.writeFileSync(f('log'), '');
+  a = verify('login', ['tmux-trust-late']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: ok$/m, a.out);
+  assert.equal(count('Enter'), 1, log().join('\n'));
+  assert.ok(caps() >= 9, `${caps()} reads`); // 8 to the prompt, then the verdict's
+  assert.match(a.out, /Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down/, a.out);
+  // no prompt: claude's own screen at the first read: no key, one read before the verdict's, a pass
+  fs.writeFileSync(f('log'), '');
+  a = verify('login', ['tmux-noprompt']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: ok$/m, a.out);
+  assert.equal(count('Enter') + count('Down'), 0, log().join('\n'));
+  assert.equal(caps(), 2);
+  assert.doesNotMatch(a.out, /Enter sent on/);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
 // W173: the rehearsal drives claude by vm-verify's own trust, consent and dialog patterns
 test('W173: rehearse.mjs and vm-verify.sh hold the same trust, consent and dialog patterns', () => {
   const vv = read(join(GUEST, 'vm-verify.sh')), rh = read(join(GUEST, '..', 'signin-proxy', 'rehearse.mjs'));
@@ -3597,12 +3657,13 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
     // vm-bundle criterion 2 (F3): the index reads, with root's sha, but the owner rule in the session's uid view
     // refuses it (C1: filing fails too, so that check is first); then what the session showed
     [['index-owner'], T('saku'), new RegExp(`^verify: ${IX}: FAIL saku: saku-private: refused no id index for saku-private \\(/opt/claude-vm/todo-ids: owner uid ${process.getuid()}, mode 755; todo-file's owner ${process.getuid() + 1}, you ${process.getuid()}\\): put it in your reply\nverify: {3}saku: saku-private: the session's view: uid ${process.getuid()}; index uid ${process.getuid()} mode 644; todo-file uid ${process.getuid()} mode 755; claude (2\\.1\\.999 \\(Claude Code\\)|none)\n(.*\n)*verify: {3}saku: selfhost-blueprint-private: refused `, 'm')],
-    // the index root reads after the session names another commit (a sync between): stale
-    [['index-moved'], IX, new RegExp(`^verify: ${IX}: FAIL saku: saku-private: the session read commit [0-9a-f]{7}, root's index names bbbbbbb\n(.*\n)*verify: {3}kanri: kanri: the session's view: uid `, 'm')],
+    // vm-bundle fix round 1 item 7: the session read a commit that root's index named neither before the sessions nor
+    // after them (bbbb while the session ran, cccc after): a FAIL naming both of root's reads
+    [['index-moved-twice'], IX, new RegExp(`^verify: ${IX}: FAIL saku: saku-private: the session read commit bbbbbbb, root's index names ccccccc \\(before the sessions: (?!bbbbbbb|ccccccc)[0-9a-f]{7}\\)\n(.*\n)*verify: {3}kanri: kanri: the session's view: uid `, 'm')],
   ]) {
     if (fs.existsSync(f('todo-public-done'))) fs.rmSync(f('todo-public-done'));
-    // index-moved rewrites root's indexes (as a sync between would): put back after
-    const ixd = r('opt/claude-vm/todo-ids'), ixs = faults[0] === 'index-moved' ? fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x))]) : [];
+    // index-moved-twice rewrites root's indexes (as a sync between would): put back after
+    const ixd = r('opt/claude-vm/todo-ids'), ixs = faults[0] === 'index-moved-twice' ? fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x))]) : [];
     const b = verify('login', faults);
     if (faults[0] === 'todo-moved') git(H('code/kanri'), 'update-ref', '-d', 'refs/heads/moved-by-session');
     for (const [x, t] of ixs) w(join(ixd, x), t);
@@ -3620,6 +3681,13 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   const nl = new RegExp(`^verify: todo-file in a session \\(saku\\): FAIL vm-git-serve pusher requests saku-private does not list the request push-request filed \\([0-9]{10}-[0-9a-f]{16} verify-${N8}-todo-[0-9]{10}-[0-9a-f]{16}\\): `, 'm');
   if (d.code !== 1 || tail(d.out) !== `vm-verify: FAIL ${T('saku')}` || !nl.test(d.out)) bad.push(`git_dir row: exit ${d.code}\n${d.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
   else if (verifyRefs().length || boxPush().length || changed(before, tidy()).length) bad.push(`git_dir row: not cleaned: ${verifyRefs().join(' ')} ${boxPush().join(' ')} ${changed(before, tidy()).join('; ')}`);
+  // vm-bundle fix round 1 item 7: the index root reads after the session names another commit (a sync between), the
+  // session read the one root read before the sessions: no FAIL of the index check
+  const ixd = r('opt/claude-vm/todo-ids'), ixs = fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x))]);
+  const m = verify('login', ['index-moved']);
+  for (const [x, t] of ixs) w(join(ixd, x), t);
+  if (!new RegExp(`^verify: ${IX}: ok$`, 'm').test(m.out) || new RegExp(`^verify: ${IX}: FAIL`, 'm').test(m.out)) bad.push(`index-moved: exit ${m.code}\n${m.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
+  else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`index-moved: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
   // only the sandbox's own (empty) copy read: a note, not a FAIL
   const c = verify('login', ['hidden-copy']);
   if (c.code !== 0 || !/^verify: {3}\S+\/selfhost-blueprint\/private\/\S+: the session read only the sandbox's own copy$/m.test(c.out)) bad.push(`hidden-copy: exit ${c.code}\n${c.out}`);

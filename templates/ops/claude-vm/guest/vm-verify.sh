@@ -551,6 +551,9 @@ except (OSError, ValueError, AttributeError, TypeError, KeyError):
 EOF
 }
 bad=() none=()
+# IXB: each list's index commit as root read it here, before the sessions (vm-bundle fix round 1 item 7: a sync that
+# moves an index while the sessions run is no FAIL when the session read either commit)
+declare -A IXB=()
 read_todo
 for r in "${TODOR[@]}"; do
   s="$VMSTATE/todo-$r.sha" o="$OPT/todo/$r" g="" om=""
@@ -586,6 +589,7 @@ for r in "${TODOR[@]}"; do
     bad+=("$r: ${ix#"$R"} is missing, a link, not root's or writable by others"); continue
   fi
   y="$(ixsha "$ix")"
+  IXB[$r]="$y"
   [ "$y" = "$sha" ] || bad+=("$r: ${ix#"$R"} does not name the copy's commit ${sha:0:7} (${y:0:7}; or it holds an error)")
 done
 if [ "${#bad[@]}" = 0 ]; then check "to-do copies" 0; else check "to-do copies" 1 "the box's sync remakes them (claude-vm-sync)"; for b in "${bad[@]}"; do detail "$b"; done; fi
@@ -1501,7 +1505,8 @@ for k in "${!TDR[@]}"; do
 done
 # vm-bundle criterion 2 (F3, F4): each filing session read its list's id index (V5's also the global list's) with
 # todo-file's own acceptance (--index-check: the owner rule in the session's uid view, C1), naming the commit root
-# reads from the same index. A FAIL names the session, list and reason, then what the session showed: its uid, the
+# reads from the same index, before the sessions (IXB) or after them (a sync may move it meanwhile: vm-bundle fix round 1
+# item 7). A FAIL names the session, list and reason (both of root's reads), then what the session showed: its uid, the
 # owner and mode of the index and of todo-file's file, and claude --version.
 bad=() y=0
 for k in "${!TDR[@]}"; do
@@ -1513,7 +1518,9 @@ for k in "${!TDR[@]}"; do
     if [ -n "${TDW[$k]}" ]; then bad+=("$s: $l: not tried (the session did not run: todo-file in a session ($s))"); continue
     elif ! x="$(plf "index $l" "$tp")"; then bad+=("$s: $l: not tried")
     elif [[ "$x" =~ ^index\ [^\ ]+\ ok\ ([0-9a-f]{40})$ ]]; then
-      [ "${BASH_REMATCH[1]}" = "$rs" ] || bad+=("$s: $l: the session read commit ${BASH_REMATCH[1]:0:7}, root's index names ${rs:0:7}")
+      ib="${IXB[$l]:-not read}"
+      [ "${BASH_REMATCH[1]}" = "$rs" ] || [ "${BASH_REMATCH[1]}" = "$ib" ] ||
+        bad+=("$s: $l: the session read commit ${BASH_REMATCH[1]:0:7}, root's index names ${rs:0:7} (before the sessions: ${ib:0:7})")
     else bad+=("$s: $l: ${x#"index $l "}"); fi
     [ "${#bad[@]}" = "$n" ] || { x="$(plf "index-view $l" "$tp")" || x="index-view $l none reported"; bad+=("$s: $l: the session's view: ${x#"index-view $l "}"); }
   done
@@ -1746,17 +1753,20 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 }
 # statusLine renders only in an interactive session: pa's worktree in tmux for 30 s.
 # W173 (criterion 3): a pane that dies stays with its output (remain-on-exit, from a config file claude can read), so a
-# FAIL names the exit status or signal and the last lines, never only 'none'. At 10 s the screen is read and Enter is
-# sent only when it shows the workspace trust prompt (TRUSTP, Claude Code's own wording, 2.1.347 to 2.1.352, plus the
-# older one) and no consent text (CONSENTP): verify never answers a dialog it does not know, so never a consent one
-# (the account's Consumer Terms dialog; rehearse.mjs --interactive). The pass is as before (the pane alive at 30 s and
-# showing something), and not on a screen still showing a dialog (DIALOGP) or either one above. The session's window (epoch s, its start and
+# FAIL names the exit status or signal and the last lines, never only 'none'. The screen is read every second from 5 s
+# to 20 s after the start (vm-bundle fix round 1 item 8: a slow start draws the prompt late) until it shows the workspace
+# trust prompt (TRUSTP, Claude Code's own wording, 2.1.347 to 2.1.352, plus the older one) or a screen that is neither
+# empty nor a dialog (DIALOGP, CONSENTP). Enter is sent only on the trust prompt with no consent text (CONSENTP):
+# verify never answers a dialog it does not know, so never a consent one (the account's Consumer Terms dialog;
+# rehearse.mjs --interactive). The verdict is read 30 s after the start. The pass is as before (the pane alive at 30 s
+# and showing something), and not on a screen still showing a dialog (DIALOGP) or either one above. The session's window (epoch s, its start and
 # the 30 s read) is printed on a FAIL, for the box's sign-in proxy lines (claude-vm.sh, [F8]).
 # The trust prompt's choice (W173 follow-up): 2.1.347 and 2.1.352 open it with "No, exit" selected, and Enter there ends
 # claude with status 1 (the old blind Enter's C3 failure). The selected line carries SELP (the marker before it); Enter
 # is sent only once the marker stands before YESP. Until then Down moves it, TRUSTMOVES times at most, each followed by a
-# new read; only on the trust prompt still showing the Yes line and no consent text. Otherwise no Enter: a FAIL with
-# that screen. rehearse.mjs --interactive drives claude by the same SELP, YESP and TRUSTMOVES (kept equal by
+# new read; only on the trust prompt still showing the Yes line and no consent text. Every read, the one before Enter
+# too, must still show the trust prompt and no consent text (vm-bundle fix round 1 item 2: a consent dialog drawn under
+# a Yes line is never answered). Otherwise no Enter: a FAIL with that screen. The line Enter was sent on is printed. rehearse.mjs --interactive drives claude by the same SELP, YESP and TRUSTMOVES (kept equal by
 # claude-vm-guest.test.mjs).
 SELP='❯'
 YESP='([0-9]+[.] *)?Yes, I trust this folder'
@@ -1780,23 +1790,39 @@ if [ -d "$d" ]; then
   t0="$(date +%s)"
   if printf 'set-option -wg remain-on-exit on\n' >"$W/tmux-verify.conf" && chmod 644 "$W/tmux-verify.conf" &&
     systemd-run "${p[@]}" /usr/bin/tmux -S "$sock" -f "${W#"$R"}/tmux-verify.conf" new-session -d -x 160 -y 48 -s verify "$CLAUDE" --setting-sources user --settings "$PHONE-$MAINR.json" >/dev/null 2>&1; then
-    sleep 10
+    # item 8: read at 5 s, then each second (16 reads, and to 20 s, at most) until the trust prompt or claude's own screen
+    sleep 5s
     s1="$(tm capture-pane -p -t verify 2>/dev/null)" key="no key sent" nosel=""
+    for ((i = 1; i < 16; i++)); do
+      ! grep -qE "$TRUSTP" <<<"$s1" || break
+      [ -z "${s1//[[:space:]]/}" ] || grep -qiE "$DIALOGP|$CONSENTP" <<<"$s1" || break
+      [ "$(date +%s)" -lt $((t0 + 20)) ] || break
+      sleep 1s
+      s1="$(tm capture-pane -p -t verify 2>/dev/null)"
+    done
     if grep -qE "$TRUSTP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then
       n=0
       while :; do
-        if grep -qE "$SELP *$YESP" <<<"$s1"; then
-          tm send-keys -t verify Enter >/dev/null 2>&1; key="Enter sent on Yes after $n Down"; break
+        # item 2: each read, the one Enter would answer too, still the trust prompt and no consent text
+        if ! grep -qE "$TRUSTP" <<<"$s1" || grep -qiE "$CONSENTP" <<<"$s1"; then
+          if grep -qiE "$CONSENTP" <<<"$s1"; then wh="consent text shown"; else wh="the trust prompt gone"; fi
+          nosel="trust prompt: could not select Yes ($n Down sent; $wh); last lines: '$(lastl <<<"$s1")'"; key="$n Down sent, no Enter"; break
         fi
-        if [ "$n" -ge "$TRUSTMOVES" ] || ! grep -qE "$TRUSTP" <<<"$s1" || ! grep -qE "$YESP" <<<"$s1" ||
-          grep -qiE "$CONSENTP" <<<"$s1"; then
+        if grep -qE "$SELP *$YESP" <<<"$s1"; then
+          tm send-keys -t verify Enter >/dev/null 2>&1; key="Enter sent on Yes after $n Down"
+          detail "interactive: Enter sent on '$(grep -m1 -E "$SELP *$YESP" <<<"$s1" | sed 's/^[[:space:]]*//' | tr -c '[:print:]\n' '?' | tr -d '\n' | head -c 120)' after $n Down"
+          break
+        fi
+        if [ "$n" -ge "$TRUSTMOVES" ] || ! grep -qE "$YESP" <<<"$s1"; then
           nosel="trust prompt: could not select Yes ($n Down sent); last lines: '$(lastl <<<"$s1")'"; key="$n Down sent, no Enter"; break
         fi
-        tm send-keys -t verify Down >/dev/null 2>&1; n=$((n + 1)); sleep 1
+        tm send-keys -t verify Down >/dev/null 2>&1; n=$((n + 1)); sleep 1s
         s1="$(tm capture-pane -p -t verify 2>/dev/null)"
       done
     fi
-    sleep 20
+    # the verdict 30 s after the start, as before
+    left=$((t0 + 30 - $(date +%s)))
+    [ "$left" -le 0 ] || sleep "${left}s"
     st="$(tm list-panes -t verify -F '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_current_command}' 2>"$W/tmux-err" | head -1)"
     sc="$(tm capture-pane -p -t verify 2>/dev/null)"
     t1="$(date +%s)"

@@ -83,6 +83,7 @@ beforeEach(() => {
   [GROOT, FAKE, GH] = ['guest', 'fake', 'gh'].map((d) => join(T, d));
   fs.mkdirSync(join(T, 'tmp'));
   w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'var/lib/claude-vm/setup.sha'), `${'5'.repeat(40)}\n`); // vm-bundle fix round 1 item 3: guest setup done
   w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
   // sudo -u claude -H /usr/bin/env -i <env...> [asc's live-parent shell] <command>: the command with that env,
   // the live-parent shell taken off (its 1 s costs only time), gitc's timeout kept.

@@ -97,6 +97,7 @@ beforeEach(() => {
   w(join(H, '.ssh/claude-vm-sync-gh-tool'), 'not a real key\n');
   fs.mkdirSync(STD, { recursive: true, mode: 0o700 });
   w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'var/lib/claude-vm/setup.sha'), `${'5'.repeat(40)}\n`); // vm-bundle fix round 1 item 3: guest setup done
   w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
   const SERVE = join(LIBVM, 'guest/vm-git-serve.sh'), OPSV = join(LIBVM, 'guest/vm-sync-ops.sh');
   exe(join(BIN, 'ssh'), `echo "ssh $*" >>"${f('ssh.log')}"

@@ -134,6 +134,7 @@ function setup() {
   w(join(H, '.gitconfig'), `[core]\n\thooksPath = ${join(T, 'evil')}\n\tfsmonitor = ${evil('box-home-fsmonitor')}\n\tsshCommand = ${evil('box-home-ssh')}\n`);
   // The VM's root
   w(join(GROOT, '.guest-test-root'));
+  w(join(GROOT, 'var/lib/claude-vm/setup.sha'), `${'5'.repeat(40)}\n`); // vm-bundle fix round 1 item 3: guest setup done
   w(join(GROOT, 'etc/claude-vm/repos.conf'), REPOS);
   const SERVE = join(LIBVM, 'guest/vm-git-serve.sh'), OPSV = join(LIBVM, 'guest/vm-sync-ops.sh');
   // One ssh for every host. owner@box: $FAKE/down fails it (the PC away); $FAKE/swap replaces the PC's app .git

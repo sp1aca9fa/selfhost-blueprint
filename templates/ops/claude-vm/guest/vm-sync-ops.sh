@@ -22,6 +22,8 @@
 #                            <list> notcloned", or "todo-state <list> <copy sha|none> <index sha|none> <index
 #                            error|-> <index date>" (<state>/todo-<list>.sha and /opt/claude-vm/todo-ids/<list>.json,
 #                            root's); then "vm-sync-ops: OK: todo-state".
+# Every op is refused (one FAIL line, exit 1, nothing written) while /var/lib/claude-vm/setup.sha is missing (vm-bundle
+# fix round 1 item 3).
 # Exits: 3 main adds a settings file the VM holds as an untracked {} stand-in ("standin <path> <full path>"
 # lines; fix 1b item 28); 4 vm-settings-gate refuses main's project settings ("unsafe ..." lines; A84); 5 above;
 # 6 "main waits: <why>" (main ahead of or apart from origin/main, local changes, checked out in a linked
@@ -39,6 +41,11 @@ NAME=vm-sync-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
 usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> | todo-state | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
 H40='^[0-9a-f]{40}$'
+# vm-bundle fix round 1 item 3: no op while the guest setup stamp is missing. guest-setup --stop-sessions removes it
+# before an install updates the guest folder (and writes it again at its end), as do a changed setup and verify's
+# fail_install, so a sync started meanwhile writes nothing with half-updated code; install then runs the sync itself.
+[ -f "$STAMP" ] && [ ! -L "$STAMP" ] ||
+  fail "no guest setup stamp (${STAMP#"$R"}): the guest is being updated or its setup did not finish; nothing done (sudo claude-vm-install on the box ends it)"
 case "${1:-}" in
   todo-state)
     [ $# = 1 ] || usage

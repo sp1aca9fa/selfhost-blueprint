@@ -150,10 +150,12 @@ if blind:
 elif trust.search(first) and not consent.search(first):
     n = 0
     while True:
+        now = text(out)
+        if not trust.search(now) or consent.search(now):  # vm-verify's fix round 1 item 2: checked before any Enter
+            key = '%d Down sent, no Enter' % n; break
         if selected(out):
             os.write(fd, b'\r'); key = 'Enter sent on Yes after %d Down' % n; break
-        now = text(out)
-        if n >= moves or not trust.search(now) or not yes.search(now) or consent.search(now):
+        if n >= moves or not yes.search(now):
             key = '%d Down sent, no Enter' % n; break
         os.write(fd, b'\x1b[B'); n += 1; read_for(1)
 read_for(20)
