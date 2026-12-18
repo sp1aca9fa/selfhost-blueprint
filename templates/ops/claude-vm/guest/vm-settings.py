@@ -27,7 +27,10 @@ never taken from a base file (both still refuse the key: W98). Before it is writ
 checked with lstat: a real folder, not a link, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
 no group or other write; a session can then plant nothing there (no skill, no CLAUDE.md). The folder is also
 denied for writes (sandbox and Edit rules). The env key CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD (it would
-load CLAUDE.md files from added folders) is refused in both files.
+load CLAUDE.md files from added folders) is refused in both files. Each phone-<S>.json's allowRead also gets
+<todo dir>-ids (/opt/claude-vm/todo-ids: the id indexes todo-file reads, root's, no item text; vm-bundle plan F5), so
+the read works whatever Claude Code's deny matching makes of the /opt/claude-vm/todo deny; the managed file and the
+generic phone file do not.
 
 The phone file repeats the managed file's whole `sandbox` block (a second wall if the managed file is ever
 missing) and adds the phone keys; an added key may not change a managed value.
@@ -370,7 +373,7 @@ def main(argv):
                     paths = [f"{todo}/{x}" for x in lists.get(name, [])]
                     own.setdefault("permissions", {})["additionalDirectories"] = paths
                     a = own["sandbox"].setdefault("filesystem", {}).setdefault("allowRead", [])
-                    a.extend(x for x in paths if x not in a)
+                    a.extend(x for x in paths + [todo + "-ids"] if x not in a)
                 outs.append((os.path.join(phones, f"phone-{name}.json"), own))
     for path, data in outs:
         with open(path, "w", encoding="utf-8") as f:

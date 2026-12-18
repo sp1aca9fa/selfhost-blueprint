@@ -39,11 +39,15 @@ list is that row writes it unmarked, today's form byte for byte (R5): no marked 
 
 --verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
 never carries it; no push gate check, no push-request.
+
+--index-check <list> (vm-verify only, hidden; vm-bundle criterion 2): reads a todo.conf list's id index as an entry
+would, in the caller's own view (a session's sandbox maps root to another uid, C1), and prints "index <list> ok <sha>"
+or "index <list> refused <reason>" (exit 1). Writes nothing.
 """
 import json
 import os
 import re
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 import subprocess
 import sys
 import time
@@ -141,14 +145,14 @@ def real(p):
 
 
 def todo_rows():
-    """todo.conf: {repo: [paths]}."""
+    """todo.conf: {repo: [paths]}, a ?path's ? stripped (W171: an optional done file; vm-base.py alone reads it)."""
     todo = {}
     try:
         with open(TODO_CONF, encoding="utf-8") as f:
             for line in f:
                 p = line.split()
                 if p and not p[0].startswith("#"):
-                    todo[p[0]] = p[1:]
+                    todo[p[0]] = [x[1:] if x.startswith("?") else x for x in p[1:]]
     except OSError:
         die("cannot read /etc/claude-session/todo.conf: " + NOLIST)
     return todo
@@ -183,28 +187,75 @@ def the_list(gate):
     return lst, todo[lst], me, g
 
 
-def copy_of(lst, paths):
-    """The kinds an entry may have, every section's kind, the id prefixes in use and the item ids, from the list's
-    id index (W157 D2b). It must be a plain file, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
-    not writable by group or others: a session can plant nothing there."""
-    if len(paths) < 2:
-        die(f"todo.conf names no actions folder for {lst}: {NOLIST}")
-    p, uid = f"{IDS}/{lst}.json", int(os.environ.get("GUEST_TEST_ROOT_UID", os.getuid())) if R else 0
+def owner_rule():
+    """(anchor, me) for root_owned (vm-bundle plan criterion 1, F4): the anchor is the owner todo-file's own file shows
+    (root's /usr/local/lib/claude-vm/todo-file.py, through the link), me the caller's uid. Claude Code's sandbox
+    (bubblewrap, --unshare-user) shows root's files as uid 65534, so a fixed uid 0 refused every index in a session
+    (cause C1). Whatever mapping the session is in, root's files all show one owner and the session's own files its
+    own uid: an index the session could plant never matches. Root itself running todo-file is refused (it is the
+    session's tool). No /proc read (the managed settings deny Read(//proc/**)). Under a test root:
+    GUEST_TEST_ROOT_UID, when set, stands for the anchor; GUEST_TEST_SELF_UID for me (unset: no self check there,
+    as the tests own every file)."""
+    if R and "GUEST_TEST_ROOT_UID" in os.environ:
+        anchor = int(os.environ["GUEST_TEST_ROOT_UID"])
+    else:
+        anchor = os.stat(os.path.realpath(__file__)).st_uid
+    me = os.getuid() if not R else (int(os.environ["GUEST_TEST_SELF_UID"]) if "GUEST_TEST_SELF_UID" in os.environ else None)
+    return anchor, me
+
+
+def root_owned(st, anchor, me):
+    """The owner rule (F4): the anchor's owner, never the caller's own uid, no group or other write. The caller checks
+    the type (a plain file, a real folder)."""
+    return st.st_uid == anchor and (me is None or st.st_uid != me) and not st.st_mode & 0o022
+
+
+def read_index(lst, fail=die):
+    """The list's id index (W157 D2b), as root wrote it, or fail (die) naming the reason: the folder a real folder and
+    the file a plain one, both under root_owned."""
+    anchor, me = owner_rule()
+    p, shown = f"{IDS}/{lst}.json", f"{IDS[len(R):]}/{lst}.json"
+    why = lambda path, st, what="": (f"{path}: {what}owner uid {st.st_uid}, mode {st.st_mode & 0o7777:o}; "
+                                     f"todo-file's owner {anchor}, you {os.getuid() if me is None else me}")
     try:
+        st = os.lstat(IDS)
+        if not S_ISDIR(st.st_mode) or not root_owned(st, anchor, me):
+            raise LookupError(why(IDS[len(R):], st, "" if S_ISDIR(st.st_mode) else "not a folder, "))
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(fd)
-            if not (S_ISREG(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022):
-                raise ValueError("not root's plain file")
+            if not S_ISREG(st.st_mode) or not root_owned(st, anchor, me):
+                raise LookupError(why(shown, st, "" if S_ISREG(st.st_mode) else "not a plain file, "))
             x = json.loads(f.read(4 << 20).decode("utf-8"))
-        if "error" in x:
-            die(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({x['error']}): {NOLIST}")
+        if not isinstance(x, dict):
+            raise ValueError("not an object")
+        return x
+    except LookupError as e:
+        reason = str(e)
+    except OSError as e:
+        reason = f"{shown}: {e.strerror or type(e).__name__}"
+    except ValueError as e:
+        reason = f"{shown}: not an index ({type(e).__name__})"
+    fail(f"no id index for {lst} ({reason}): put it in your reply")
+
+
+def copy_of(lst, paths, fail=die):
+    """The kinds an entry may have, every section's kind, the id prefixes in use, the item ids, and what the copy is
+    ("commit <sha7> of <date>", W171), from the list's id index (W157 D2b; read_index: root's, a session can plant
+    nothing there)."""
+    if len(paths) < 2:
+        fail(f"todo.conf names no actions folder for {lst}: {NOLIST}")
+    x = read_index(lst, fail)
+    if "error" in x:
+        fail(f"cannot read the list's copy in /opt/claude-vm/todo/{lst}/current/{paths[1]} ({x['error']}): {NOLIST}")
+    try:
         out = tuple(set(x[k]) for k in ("kinds", "prefixes", "sections", "ids"))
         if not all(isinstance(v, str) for s in out for v in s):
             raise ValueError("not lists of names")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        die(f"no id index for {lst}: put it in your reply")
-    return out
+    except (ValueError, KeyError, TypeError):
+        fail(f"no id index for {lst} ({IDS[len(R):]}/{lst}.json: not an index (kinds, prefixes, sections, ids)): put it in your reply")
+    sha, date = str(x.get("sha", ""))[:7] or "unknown", x.get("date")
+    return out + (f"commit {sha} of {date if isinstance(date, str) and date.isprintable() else 'an unknown date'}",)
 
 
 def hidden(s):
@@ -293,7 +344,7 @@ def file_entry(args, verify):
             die(f"todo.conf names no global list ({GLOBAL_INDEX}): put it in your reply")
         clst, cpaths, where = glob[0], todo[glob[0]], "the global list"
     mark = bool(target) and clst != lst  # the global row's own sessions write unmarked (R5)
-    kinds, prefixes, sections, ids = copy_of(clst, cpaths)
+    kinds, prefixes, sections, ids, what = copy_of(clst, cpaths)
     # Every section's <kind>- (triage 2 fix 3, re-review N2), not only the VM kinds': split's <kind>-<n> ids, which
     # actions-index.mjs's new refuses, so the PC could never file the entry.
     split = {f"{k}-" for k in sections}
@@ -317,8 +368,8 @@ def file_entry(args, verify):
             # The id's item or detail/ file, as the PC's idsHere counts (triage 1 fix 6: no open-prefix check, the
             # global list's closed ids are all in detail/). The copy syncs when main moves or hourly (fix 11).
             if args[1] not in ids:
-                die(f"no item {args[1]} in the global list's copy, which can be up to an hour behind: "
-                    "check the id; for an item filed since, put the note in your reply")
+                die(f"no item {args[1]} in the global list's copy ({what}, the owner's last push to GitHub main; up to an "
+                    "hour behind it): check the id; for an item filed since, put the note in your reply")
         head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"note on {args[1]}"
     msg = ("vm-todo for global: " if mark else "vm-todo: ") + msg
     head += f"\nfrom: {me}" + ("\nfor: global" if mark else "")
@@ -373,9 +424,37 @@ def list_entries():
         print(line)
 
 
+class IndexRefused(Exception):
+    pass
+
+
+def index_check(lst):
+    """--index-check (the docstring above): the same reads as an entry's (copy_of, then read_index for the full sha),
+    each refusal's text as the reason. A name todo.conf does not list is refused, never looked up."""
+    def stop(msg, code=1):
+        raise IndexRefused(msg)
+    try:
+        todo = todo_rows()
+        if lst not in todo:
+            raise IndexRefused("not a todo.conf list")
+        copy_of(lst, todo[lst], stop)
+        sha = read_index(lst, stop).get("sha")
+        if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)):
+            raise IndexRefused("its index names no commit")
+    except IndexRefused as e:
+        print(f"index {lst} refused {' '.join(str(e).split())[:300]}")
+        sys.exit(1)
+    print(f"index {lst} ok {sha}")
+
+
 def main(argv):
     if R and not os.path.exists(R + "/.guest-test-root"):
         die(f"GUEST_ROOT is set but {R}/.guest-test-root is missing")
+    if argv[:1] == ["--index-check"]:
+        if len(argv) != 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", argv[1]):
+            usage(2)
+        index_check(argv[1])
+        return
     verify = ""
     if argv[:1] == ["--verify"]:
         if len(argv) < 2 or not re.fullmatch(r"[0-9a-f]{8}", argv[1]):

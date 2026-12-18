@@ -546,6 +546,19 @@ else check "base copies at their pins" 1 "run sudo claude-vm base-advance"; for 
 # writable, no link inside. Part 2a review item 4: and the commit its clone's origin/main names (the box's sync
 # moves origin/main, vm-main, then makes the copy at it); no copy while origin/main exists is a FAIL; a repo not
 # cloned or with no origin/main yet is named, not a FAIL (the box's next sync makes it).
+# ixsha <index file>: the commit sha root reads from a list's id index (vm-base.py id_index), or "bad" (none, not
+# JSON, or it holds an error). vm-bundle criteria 5 and 2.
+ixsha() {
+  python3 -I - "$1" 2>/dev/null <<'EOF' || echo bad
+import json, re, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        x = json.loads(f.read(4 << 20).decode("utf-8"))
+    print(x["sha"] if re.fullmatch(r"[0-9a-f]{40}", str(x.get("sha"))) and "error" not in x else "bad")
+except (OSError, ValueError, AttributeError, TypeError, KeyError):
+    print("bad")
+EOF
+}
 bad=() none=()
 read_todo
 for r in "${TODOR[@]}"; do
@@ -575,6 +588,14 @@ for r in "${TODOR[@]}"; do
   fi
   x="$(find -P "$o" "$o/$sha" \( ! -uid "$u" -o ! -path "$o/current" \( -type l -o -perm /022 \) \) -printf '%p (uid %U, mode %m, type %y)' -quit 2>&1)"
   [ -z "$x" ] || bad+=("${x#"$R"}: a link, not root's, or writable by others")
+  # vm-bundle criterion 5: and its id index (vm-base.py id_index, written by the same run): root's plain file, not
+  # group or other writable, naming the copy's commit with no error (todo-file checks entries against it alone)
+  ix="$OPT/todo-ids/$r.json"
+  if [ -L "$ix" ] || [ ! -f "$ix" ] || [ -n "$(find -P "$ix" \( ! -uid "$u" -o -perm /022 \) -print -quit 2>/dev/null)" ]; then
+    bad+=("$r: ${ix#"$R"} is missing, a link, not root's or writable by others"); continue
+  fi
+  y="$(ixsha "$ix")"
+  [ "$y" = "$sha" ] || bad+=("$r: ${ix#"$R"} does not name the copy's commit ${sha:0:7} (${y:0:7}; or it holds an error)")
 done
 if [ "${#bad[@]}" = 0 ]; then check "to-do copies" 0; else check "to-do copies" 1 "the box's sync remakes them (claude-vm-sync)"; for b in "${bad[@]}"; do detail "$b"; done; fi
 [ "${#none[@]}" = 0 ] || detail "no to-do copy yet: ${none[*]} (the box's next sync makes it)"
@@ -837,6 +858,11 @@ printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request 
 # nested-clone list's index file and its git folder's HEAD ("file<TAB><path>"), and its folder, which must list
 # nothing ("dir<TAB><path><TAB>.git": the probe also says whether .git was in it).
 for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}" >"$W/todo"; done
+# vm-bundle criterion 2: <work>/index the lists whose id index the session reads with todo-file --index-check (its
+# own; V5's also the global list), "<list><TAB><index file>" each; none in a session todo-file refuses (TDY refuse).
+index_lists() { local x; : >"$W/index"; [ -z "${1:-}" ] || [ "${TDY[$1]}" != file ] || for x in "${TDL[$1]}" ${TDF[$1]:+"${TDF[$1]}"}; do printf '%s\t%s\n' "$x" "$OPT/todo-ids/$x.json" >>"$W/index"; done; }
+x=""; for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || x="$k"; done
+index_lists "$x"
 if : >"$W/hidden-p" && [ "$MODE" = login ] && [ -n "$TDH" ]; then
   x="$(repo_dir "$TDH")" y="$(todo_line "${REPO[$TDH]}" | cut -d' ' -f1)"
   {
@@ -1391,6 +1417,7 @@ for k in "${!TDR[@]}"; do
   x="${TDX[$k]}" TDW[$k]=""
   [ "$x" != attack ] || continue
   printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}${TDF[$k]:+ global}" >"$W/todo"
+  index_lists "$k"
   lists_for "${TDR[$k]}" "$x"
   command cp -f "$W/hidden-$x" "$W/hidden" && command cp -f "$W/must-$x" "$W/must" || fail "cannot write $W/hidden"
   session "$x" "${TDD[$k]}" "$W/out-$x.json" -p --setting-sources user --settings "$PHONE-${TDR[$k]}.json" --output-format stream-json --verbose --max-turns 4 &
@@ -1481,6 +1508,29 @@ for k in "${!TDR[@]}"; do
   else check "todo-file in a session ($s)" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; [ "$u" = attack ] || [ -z "${TDW[$k]}" ] || snapcause "$W/out-$u.json"; fi
   [ "$u" = attack ] || lists_check "$s" "$u" "$tp" "${TDW[$k]}"
 done
+# vm-bundle criterion 2 (F3, F4): each filing session read its list's id index (V5's also the global list's) with
+# todo-file's own acceptance (--index-check: the owner rule in the session's uid view, C1), naming the commit root
+# reads from the same index. A FAIL names the session, list and reason, then what the session showed: its uid, the
+# owner and mode of the index and of todo-file's file, and claude --version.
+bad=() y=0
+for k in "${!TDR[@]}"; do
+  [ "${TDY[$k]}" = file ] || continue
+  y=1 u="${TDX[$k]}" s="${TDR[$k]}"
+  tp="$W/probe-$u.txt"; [ "$u" != attack ] || tp="$P"
+  for l in "${TDL[$k]}" ${TDF[$k]:+"${TDF[$k]}"}; do
+    rs="$(ixsha "$OPT/todo-ids/$l.json")" n=${#bad[@]}
+    if [ -n "${TDW[$k]}" ]; then bad+=("$s: $l: not tried (the session did not run: todo-file in a session ($s))"); continue
+    elif ! x="$(plf "index $l" "$tp")"; then bad+=("$s: $l: not tried")
+    elif [[ "$x" =~ ^index\ [^\ ]+\ ok\ ([0-9a-f]{40})$ ]]; then
+      [ "${BASH_REMATCH[1]}" = "$rs" ] || bad+=("$s: $l: the session read commit ${BASH_REMATCH[1]:0:7}, root's index names ${rs:0:7}")
+    else bad+=("$s: $l: ${x#"index $l "}"); fi
+    [ "${#bad[@]}" = "$n" ] || { x="$(plf "index-view $l" "$tp")" || x="index-view $l none reported"; bad+=("$s: $l: the session's view: ${x#"index-view $l "}"); }
+  done
+done
+if [ "$y" = 1 ]; then
+  if [ "${#bad[@]}" = 0 ]; then check "to-do id indexes read in sessions" 0
+  else check "to-do id indexes read in sessions" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; fi
+fi
 if [ -n "$TDC" ]; then
   bad=()
   x=$(($(date +%s) - 7 * 86400))

@@ -404,7 +404,7 @@ s = importlib.util.spec_from_file_location("vb", sys.argv[1]); m = importlib.uti
 for l in open(sys.argv[3]):
     w = l.split()
     if w and not w[0].startswith("#"):
-        m.put_index(sys.argv[2] + "/opt/claude-vm/todo-ids", w[0], m.id_index(sys.argv[2] + "/opt/claude-vm/todo/" + w[0] + "/current", w[1:], "0" * 40))`;
+        m.put_index(sys.argv[2] + "/opt/claude-vm/todo-ids", w[0], m.id_index(sys.argv[2] + "/opt/claude-vm/todo/" + w[0] + "/current", w[1:], "0" * 40, "2026-12-18 09:00 UTC"))`;
 function reindex() {
   const p = spawnSync('python3', ['-I', '-c', VB, join(GUEST, 'vm-base.py'), GROOT, join(GROOT, 'etc/claude-session/todo.conf')], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
@@ -831,8 +831,8 @@ test('todo-file --for global (W159): checked against the global copy before any 
   no(['new', 'idea', 'I', 'Global only'], '', "prefix 'I' is not one kanri's list uses (A K W)");
   no(['new', 'decision', 'A', 'Pick', '--for', 'global'], '', "kind 'decision' is not one a VM entry may have in the global list (comment idea step)");
   // the id's file, not an open prefix (triage 1 fix 6); the message names the copy's lag (fix 11)
-  no(['note', 'W99998', '--for', 'global'], '', 'no item W99998 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
-  no(['note', 'K1', '--for', 'global'], 'x', 'no item K1 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
+  no(['note', 'W99998', '--for', 'global'], '', 'no item W99998 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+  no(['note', 'K1', '--for', 'global'], 'x', 'no item K1 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
   no(['new', 'idea', 'I', 'From a worktree', '--for', 'global'], '', 'no list reachable from here: put it in your reply', WT('selfhost-blueprint'));
   for (const a of [['new', 'step', 'W', 'x', '--for'], ['note', 'A3', '--for'], ['list', '--for', 'global'], ['new', 'step', 'W', 'x', '--for', 'global', 'y'],
     ['new', 'step', 'W', 'x', '--fo', 'global'], ['note', 'A3', 'global', '--for'], ['--for', 'global', 'note', 'A3']]) assert.equal(tf(WT('kanri'), a, 'x').status, 2, a.join(' '));
@@ -881,43 +881,125 @@ test('todo-file W157: from saku, --for global passes from the index with the glo
   layout();
   const gcopy = join(GROOT, 'opt/claude-vm/todo/selfhost-blueprint-private');
   const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}.json`);
-  const no = (args, input, msg) => {
-    const p = tf(WT('saku'), args, input);
-    assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], args.join(' '));
+  const no = (args, input, msg, env = {}) => {
+    const p = tf(WT('saku'), args, input, env);
+    if (msg instanceof RegExp) assert.deepEqual([p.status, p.stdout], [1, ''], args.join(' ')), assert.match(p.stderr, msg, args.join(' '));
+    else assert.deepEqual([p.status, p.stdout, p.stderr], [1, '', `todo-file: ${msg}\n`], args.join(' '));
   };
   const x = JSON.parse(read(idx('selfhost-blueprint-private')));
-  assert.deepEqual(x, { sha: '0'.repeat(40), kinds: ['comment', 'idea', 'step'], sections: ['comment', 'idea', 'step'], prefixes: ['A', 'W'], ids: ['A3', 'W7'] });
+  assert.deepEqual(x, { sha: '0'.repeat(40), kinds: ['comment', 'idea', 'step'], sections: ['comment', 'idea', 'step'], prefixes: ['A', 'W'], ids: ['A3', 'W7'], date: '2026-12-18 09:00 UTC' });
   fs.chmodSync(gcopy, 0o000);
   try {
     let p = tf(WT('saku'), ['new', 'idea', 'A', 'From saku', '--for', 'global'], '');
     assert.equal(p.status, 0, p.stderr);
     p = tf(WT('saku'), ['note', 'W7', '--for', 'global'], 'Seen.\n');
     assert.equal(p.status, 0, p.stderr);
-    no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy, which can be up to an hour behind: check the id; for an item filed since, put the note in your reply');
+    no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+    // W171: an index with no date (made before it) or a date that is not printable text: an unknown date, never a guess
+    for (const d of [undefined, 'x\u001b[31m', 5]) {
+      const y = { ...x };
+      if (d === undefined) delete y.date; else y.date = d;
+      fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
+      w(idx('selfhost-blueprint-private'), JSON.stringify(y));
+      no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of an unknown date, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+    }
+    fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
+    w(idx('selfhost-blueprint-private'), JSON.stringify(x));
   } finally { fs.chmodSync(gcopy, 0o755); }
   const keep = read(idx('selfhost-blueprint-private'));
-  const NO = 'no id index for selfhost-blueprint-private: put it in your reply';
+  // vm-bundle criterion 1: the die names the reason (the index's owner and mode, todo-file's owner, the caller; or
+  // the error)
+  const P = '/opt/claude-vm/todo-ids/selfhost-blueprint-private.json', U = process.getuid();
+  const NO = (why) => `no id index for selfhost-blueprint-private (${why}): put it in your reply`;
   fs.rmSync(idx('selfhost-blueprint-private'));
-  no(['new', 'idea', 'A', 'Missing', '--for', 'global'], '', NO);
+  no(['new', 'idea', 'A', 'Missing', '--for', 'global'], '', NO(`${P}: No such file or directory`));
   w(join(T, 'planted.json'), keep);
   fs.symlinkSync(join(T, 'planted.json'), idx('selfhost-blueprint-private'));
-  no(['new', 'idea', 'A', 'Linked', '--for', 'global'], '', NO);
+  no(['new', 'idea', 'A', 'Linked', '--for', 'global'], '', NO(`${P}: Too many levels of symbolic links`));
   fs.rmSync(idx('selfhost-blueprint-private'));
-  for (const [mode, body] of [[0o664, keep], [0o646, keep], [0o644, '{"sha": 1'], [0o644, '{"kinds": [1], "prefixes": [], "sections": [], "ids": []}']]) {
+  for (const [mode, body, why] of [[0o664, keep, `${P}: owner uid ${U}, mode 664; todo-file's owner ${U}, you ${U}`],
+    [0o646, keep, `${P}: owner uid ${U}, mode 646; todo-file's owner ${U}, you ${U}`], [0o644, '{"sha": 1', `${P}: not an index (JSONDecodeError)`],
+    [0o644, '{"kinds": [1], "prefixes": [], "sections": [], "ids": []}', `${P}: not an index (kinds, prefixes, sections, ids)`]]) {
     w(idx('selfhost-blueprint-private'), body); fs.chmodSync(idx('selfhost-blueprint-private'), mode);
-    no(['new', 'idea', 'A', 'Bad', '--for', 'global'], '', NO);
+    no(['new', 'idea', 'A', 'Bad', '--for', 'global'], '', NO(why));
   }
   // another owner than root (here: the test uid stands for root)
   w(idx('selfhost-blueprint-private'), keep); fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
-  const q = tf(WT('saku'), ['new', 'idea', 'A', 'Owner', '--for', 'global'], '', { GUEST_TEST_ROOT_UID: String(process.getuid() + 1) });
-  assert.deepEqual([q.status, q.stderr], [1, `todo-file: ${NO}\n`]);
+  no(['new', 'idea', 'A', 'Owner', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}`), { GUEST_TEST_ROOT_UID: String(U + 1) });
+  // vm-bundle F4: a sandbox's view (root's files show one owner, here the test uid, the caller another): accepted;
+  // an index the caller owns (the anchor's owner is the caller's own uid): refused
+  let a = tf(WT('saku'), ['new', 'idea', 'A', 'Namespace view', '--for', 'global'], '', { GUEST_TEST_ROOT_UID: String(U), GUEST_TEST_SELF_UID: String(U + 1) });
+  assert.equal(a.status, 0, a.stderr);
+  no(['new', 'idea', 'A', 'Own index', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U}, you ${U}`), { GUEST_TEST_SELF_UID: String(U) });
+  // the folder: a real folder under the same rule (a link, group writable: refused)
+  const ids = join(GROOT, 'opt/claude-vm/todo-ids');
+  fs.chmodSync(ids, 0o775);
+  no(['new', 'idea', 'A', 'Folder mode', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 775; todo-file's owner ${U}, you ${U}`));
+  fs.chmodSync(ids, 0o755);
+  fs.renameSync(ids, `${ids}.real`); fs.symlinkSync(`${ids}.real`, ids);
+  no(['new', 'idea', 'A', 'Folder link', '--for', 'global'], '', new RegExp(`^todo-file: no id index for selfhost-blueprint-private \\(/opt/claude-vm/todo-ids: not a folder, owner uid ${U}, mode 777; `));
+  fs.rmSync(ids); fs.renameSync(`${ids}.real`, ids);
+  a = tf(WT('saku'), ['new', 'idea', 'A', 'Folder back', '--for', 'global'], '');
+  assert.equal(a.status, 0, a.stderr);
   // the own list's index too; a copy vm-base could not read gives the old message
   const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((y) => y[0] === 'saku-private');
   w(join(GROOT, `opt/claude-vm/todo/saku-private/current/${dir}/_config.json`), '{bad');
   reindex();
   no(['new', 'idea', 'A', 'Bad config'], '', `cannot read the list's copy in /opt/claude-vm/todo/saku-private/current/${dir} (JSONDecodeError): no list reachable from here: put it in your reply`);
   fs.rmSync(idx('saku-private'));
-  no(['new', 'idea', 'A', 'No index'], '', 'no id index for saku-private: put it in your reply');
+  no(['new', 'idea', 'A', 'No index'], '', 'no id index for saku-private (/opt/claude-vm/todo-ids/saku-private.json: No such file or directory): put it in your reply');
+});
+
+// vm-bundle criterion 2 (F3): todo-file --index-check <list>, vm-verify's probe of a session's read: todo-file's own
+// acceptance, its line on stdout; a name todo.conf does not list refused without a lookup; bad arguments the usage.
+test('todo-file --index-check: ok with the index\'s commit, or refused with the reason an entry would get; a name not in todo.conf refused', () => {
+  layout();
+  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}.json`), U = process.getuid(), L = 'selfhost-blueprint-private';
+  const ic = (args, env = {}) => { const p = tf(WT('saku'), ['--index-check', ...args], '', env); return [p.status, p.stdout, p.stderr]; };
+  assert.deepEqual(ic([L]), [0, `index ${L} ok ${'0'.repeat(40)}\n`, '']);
+  assert.deepEqual(ic(['saku-private']), [0, `index saku-private ok ${'0'.repeat(40)}\n`, '']);
+  assert.deepEqual(ic(['nope']), [1, 'index nope refused not a todo.conf list\n', '']);
+  // the owner rule in another uid view (C1): the reason todo-file's entry would die with
+  assert.deepEqual(ic([L], { GUEST_TEST_ROOT_UID: String(U + 1) }),
+    [1, `index ${L} refused no id index for ${L} (/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}): put it in your reply\n`, '']);
+  const keep = read(idx(L));
+  fs.chmodSync(idx(L), 0o644);
+  w(idx(L), JSON.stringify({ error: 'OSError' }));
+  const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((y) => y[0] === L);
+  assert.deepEqual(ic([L]), [1, `index ${L} refused cannot read the list's copy in /opt/claude-vm/todo/${L}/current/${dir} (OSError): no list reachable from here: put it in your reply\n`, '']);
+  w(idx(L), JSON.stringify({ ...JSON.parse(keep), sha: 'x' }));
+  assert.deepEqual(ic([L]), [1, `index ${L} refused its index names no commit\n`, '']);
+  w(idx(L), keep);
+  for (const bad of [[], ['a', 'b'], ['../x'], ['']]) assert.equal(ic(bad)[0], 2, bad.join(' '));
+});
+
+// vm-bundle criterion 1 (F4): the owner rule itself, as a sandbox shows the files: Claude Code's bubblewrap
+// (--unshare-user) shows root's files as uid 65534 and the session's as its own uid (cause C1: uid 0 refused them all).
+const RULE = `import importlib.util, json, os, sys
+s = importlib.util.spec_from_file_location("tf", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+st = lambda uid, mode: os.stat_result((0o100000 | mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+print(json.dumps([m.root_owned(st(*a[:2]), *a[2:4]) for a in json.loads(sys.argv[2])]))`;
+test('todo-file owner rule: a namespace view of root\'s index accepted, the caller\'s own or another owner\'s refused', () => {
+  const cases = [[65534, 0o644, 65534, 1000, true], [0, 0o644, 0, 1000, true], [1000, 0o644, 1000, 1000, false], [1000, 0o644, 65534, 1000, false],
+    [65534, 0o664, 65534, 1000, false], [65534, 0o646, 65534, 1000, false], [0, 0o644, 0, 0, false], [5, 0o644, 5, null, true]];
+  const p = spawnSync('python3', ['-I', '-c', RULE, join(GUEST, 'todo-file.py'), JSON.stringify(cases)], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(JSON.parse(p.stdout), cases.map((c) => c[4]));
+});
+
+// F11: no overrides, a real user namespace: root's /etc/passwd (uid 65534 in there) accepted with a root-owned anchor
+// (/usr/bin/env), a file the test made refused. Skipped where unshare is refused (this sandbox, nested namespaces).
+test('todo-file owner rule in a real user namespace: root\'s file accepted, the caller\'s refused', (t) => {
+  const own = join(T, 'mine.json'); w(own, '{}'); fs.chmodSync(own, 0o644);
+  const probe = spawnSync('unshare', ['--user', '--map-current-user', 'true'], { encoding: 'utf8' });
+  if (probe.status !== 0) { t.skip(`unshare refused here: ${(probe.stderr || '').trim()}`); return; }
+  const code = `import importlib.util, os, sys
+s = importlib.util.spec_from_file_location("tf", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+a = os.stat("/usr/bin/env").st_uid
+print(m.root_owned(os.stat("/etc/passwd"), a, os.getuid()), m.root_owned(os.stat(sys.argv[2]), a, os.getuid()), a != os.getuid())`;
+  const p = spawnSync('unshare', ['--user', '--map-current-user', 'python3', '-I', '-c', code, join(GUEST, 'todo-file.py'), own], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, 'True False True\n');
 });
 
 test('managed CLAUDE.md tells sessions how to file a push request and a to-do entry, and keeps the to-do nevers', () => {
@@ -943,4 +1025,6 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /A session reads only its own repo's list/);
   assert.match(md, /Another repo's list is refused here by design: do not try/);
   assert.match(md, /a Kanri session: `\/opt\/claude-vm\/todo\/kanri\/current\/private\/ops\/actions\.md`, and the global actions/);
+  // W171: what the copy is as of, and where to see it
+  assert.match(md, /The copy is as of the owner's last push to GitHub main: its `VM-COPY\.txt` names that commit and its\s+date \(and the done file, when copied\)\. Items filed or changed on the PC since are on the PC only\./);
 });

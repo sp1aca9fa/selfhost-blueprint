@@ -10,6 +10,13 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    AGENTS.md or .claude in any case refused, at most TODO_DEPTH parts, TODO_FILES files, TODO_TOTAL bytes. No chain
    check: the sha is the box's, never a ref in the VM's clone (a session can plant one there). Then the list's id
    index (W157 D2b): <out root>/../todo-ids/<repo>.json, root's 644, holding no text (id_index says what).
+   W171 (vm-bundle plan criterion 6, F9): a path written ?<path> is optional, a plain file of at most 1 MiB (its
+   object size read before its data): missing at the sha or over the cap, the copy is made without it and the last
+   line gains " (without <path>, ...)". The first two paths of a row stay required (no ?). Each copy holds
+   VM-COPY.txt: the commit, its committer date in UTC (from the commit object), each path copied or not and why,
+   and that the copy is the owner's last push to GitHub main. A copy at the same sha is rebuilt (VM-COPY.txt
+   replaced, missing files added) when VM-COPY.txt is missing or names other paths, so a new path never waits for
+   main to move. The index gains that date.
 vm-base.py changed base|rules <git folder> <pin sha> <origin/main sha>   base_status's STALE check (fix round 2
    item 1): exit 0 when the files the copy takes are the same at both commits, 1 when they differ or cannot be
    read or would be refused (a forged object counts as a change: every object read is rehashed, as for a copy).
@@ -39,6 +46,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 PATHS = {
     "base": {"dirs": ["claude/agents", "claude/commands"],
@@ -58,6 +66,7 @@ REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 VM_KINDS = ["step", "decision", "comment", "idea"]  # _config.json "vmKinds" when it holds none
 INDEX_KINDS = ["step", "check", "decision", "comment", "idea"]  # actions-index.mjs DEFAULT_CONFIG's sections
 ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
+COPY_NOTE = "VM-COPY.txt"  # W171: what the copy is (todo_note); never a todo.conf path
 BATCH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vm-git-batch.sh")
 
 
@@ -71,7 +80,9 @@ class Objects:
     def __init__(self, gitdir):
         self.p = subprocess.Popen(["/bin/bash", BATCH, gitdir], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def get(self, sha, want):
+    def get(self, sha, want, capped=False):
+        """The object's data. capped (W171 F9, an optional path): over 1 MiB gives (None, size), its data read
+        through and dropped unkept so the batch stays in step; else (data, size)."""
         if not HEX.match(sha):
             raise Refused(f"'{sha[:80]}' is not a sha1 object name (a sha256 repo is not taken)")
         self.p.stdin.write(sha.encode() + b"\n")
@@ -80,6 +91,14 @@ class Objects:
         if len(head) != 3 or head[0] != sha or not head[2].isdigit():
             raise Refused(f"object {sha} is missing or unreadable ({' '.join(head)[:80] or 'no answer'})")
         typ, size = head[1], int(head[2])
+        if size > OBJ_MAX and capped and typ == want:
+            left = size + 1
+            while left:
+                n = len(self.p.stdout.read(min(left, 1 << 16)))
+                if not n:
+                    raise Refused(f"object {sha}: short answer from git")
+                left -= n
+            return None, size
         if size > OBJ_MAX:
             raise Refused(f"object {sha} is over 1 MiB ({size} bytes)")
         data = self.p.stdout.read(size + 1)
@@ -90,7 +109,7 @@ class Objects:
             raise Refused(f"object {sha} does not hash to its name (replaced in the clone's objects?)")
         if typ != want:
             raise Refused(f"object {sha} is a {typ}, not a {want}")
-        return data
+        return (data, size) if capped else data
 
     def close(self):
         # Our end of its output closed first: a git still writing an answer we refused (over 1 MiB) gets
@@ -140,30 +159,49 @@ def on_chain(objs, origin, pin):
     raise Refused(f"the pin {pin[:7]} is not on origin/main's first-parent chain (within {CHAIN} commits of {origin[:7]})")
 
 
-def take(objs, root_tree, kind, todo=None):
+def commit_date(data):
+    """W171: the commit's committer date in UTC, from its own header (never the local zone); "unknown" if none."""
+    for line in data.split(b"\n\n", 1)[0].split(b"\n"):
+        if line.startswith(b"committer "):
+            m = re.search(rb" (\d{1,12}) [+-]\d{4}$", line)
+            return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(m.group(1)))) if m else "unknown"
+    return "unknown"
+
+
+def take(objs, root_tree, kind, todo=None, skipped=None):
+    """skipped (todo): {path: why} for each optional ?path left out (W171 F9: missing, or over 1 MiB)."""
     files, total = {}, [0]
     spec = PATHS[kind] if todo is None else None
     name_re, depth, nfiles, ntotal = (NAME, DEPTH, FILES, TOTAL) if todo is None else (TODO_NAME, TODO_DEPTH, TODO_FILES, TODO_TOTAL)
 
-    def lookup(path):
+    def lookup(path, optional=False):
         sha, mode = root_tree, "40000"
         for part in path.split("/"):
             if mode != "40000":
                 raise Refused(f"{path}: {part}'s folder is not a folder")
             hit = [e for e in entries(objs.get(sha, "tree")) if e[1] == part]
+            if not hit and optional:
+                return None, None
             if not hit:
                 raise Refused(f"{path} is missing at the pin")
             mode, _, sha = hit[0]
         return mode, sha
 
-    def blob(path, mode, sha):
+    def blob(path, mode, sha, optional=False):
         if mode not in ("100644", "100755"):
-            raise Refused(f"{path}: git mode {mode} (a link, a gitlink or other): refused")
+            what = "a folder" if mode == "40000" and optional else f"git mode {mode} (a link, a gitlink or other)"
+            raise Refused(f"{path}: {what}: refused" + (" (an optional ?path must be a plain file)" if optional else ""))
         if todo is not None and path.split("/")[-1].lower() in TODO_BAD:
             raise Refused(f"{path}: a {path.split('/')[-1]} file is not copied from a to-do list: refused")
         if len(path.split("/")) > depth:
             raise Refused(f"{path} is deeper than {depth} parts")
-        data = objs.get(sha, "blob")
+        if optional:
+            data, size = objs.get(sha, "blob", capped=True)
+            if data is None:
+                skipped[path] = f"{size} bytes, over 1 MiB"
+                return
+        else:
+            data = objs.get(sha, "blob")
         total[0] += len(data)
         files[path] = data
         if len(files) > nfiles or total[0] > ntotal:
@@ -187,6 +225,13 @@ def take(objs, root_tree, kind, todo=None):
 
     if todo is not None:
         for t in todo:
+            if t.startswith("?"):
+                mode, sha = lookup(t[1:], optional=True)
+                if mode is None:
+                    skipped[t[1:]] = "missing"
+                else:
+                    blob(t[1:], mode, sha, optional=True)
+                continue
             mode, sha = lookup(t)
             walk(t, sha) if mode == "40000" else blob(t, mode, sha)
         return files
@@ -223,12 +268,13 @@ def write_copy(out, sha, files):
     os.rename(new, dest)
 
 
-def fill_copy(dest, files):
+def fill_copy(dest, files, replace=()):
     """W140 review finding 3: the copy current already points at gets each listed file it lacks, written under
-    a temp name and renamed in, so no moment leaves the live copy gone or partial."""
+    a temp name and renamed in, so no moment leaves the live copy gone or partial. replace: paths written even when
+    there (W171: VM-COPY.txt)."""
     for path, data in sorted(files.items()):
         target = os.path.join(dest, path)
-        if os.path.isfile(target) and not os.path.islink(target):
+        if os.path.isfile(target) and not os.path.islink(target) and path not in replace:
             continue
         d = dest
         for part in path.split("/")[:-1]:
@@ -263,16 +309,58 @@ def changed(kind, gitdir, pin, origin):
     return 0 if a == b else 1
 
 
+def todo_note(sha, date, names, skipped):
+    """VM-COPY.txt (W171): the commit, its date, each path copied or not and why, what the copy is."""
+    lines = ["VM-COPY 1", f"commit: {sha}", f"date: {date}"]
+    for n in names:
+        if n in skipped:
+            why = f"missing at {sha[:7]}" if skipped[n] == "missing" else skipped[n]
+            lines.append(f"not copied: {n} ({why})")
+        else:
+            lines.append(f"copied: {n}")
+    lines.append("This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed "
+                 "on the PC since are not in it.")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def read_note(dest):
+    """(paths named, paths not copied, date) from <dest>/VM-COPY.txt, or None (missing, a link, unreadable)."""
+    p = os.path.join(dest, COPY_NOTE)
+    try:
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read(65536)
+    except (OSError, UnicodeDecodeError):
+        return None
+    named, without, date = [], [], None
+    for line in text.split("\n"):
+        if line.startswith("copied: "):
+            named.append(line[8:])
+        elif line.startswith("not copied: ") and " (" in line:
+            n = line[12:].split(" (", 1)[0]
+            named.append(n)
+            without.append(n)
+        elif line.startswith("date: "):
+            date = line[6:]
+    return (named, without, date) if date else None
+
+
 def todo_main(gitdir, sha, repo, root, state, paths):
     """The to-do copy of one private repo (P-8: <root>/<repo> made 755, a link refused)."""
     if not HEX.match(sha):
         raise Refused(f"'{sha[:80]}' is not a 40-hex commit name")
     if not REPO.match(repo) or ".." in repo:
         raise Refused(f"'{repo[:80]}' is not a repo name")
-    for t in paths:
+    names = [t[1:] if t.startswith("?") else t for t in paths]
+    for t in names:
         parts = t.split("/")
         if not t or t.startswith("/") or any(not TODO_NAME.match(x) or x in (".", "..") for x in parts) or len(parts) > TODO_DEPTH:
             raise Refused(f"'{t[:80]}' is not a plain relative path")
+        if t == COPY_NOTE:
+            raise Refused(f"'{t}' is the copy's own note, not a list path")
+    if any(t.startswith("?") for t in paths[:2]):
+        raise Refused("the first two paths of a todo.conf row (the list and its actions folder) are required: no ?")
     if not os.path.isdir(root) or os.path.islink(root):
         raise Refused(f"{root} is not a folder")
     out = os.path.join(root, repo)
@@ -283,27 +371,33 @@ def todo_main(gitdir, sha, repo, root, state, paths):
     os.chmod(out, 0o755)
     cur = os.path.join(out, "current")
     old = os.readlink(cur) if os.path.islink(cur) else None
-    if old == sha and os.path.isdir(os.path.join(out, sha)):
-        files = None
+    here = os.path.join(out, sha)
+    note = read_note(here) if old == sha and os.path.isdir(here) and not os.path.islink(here) else None
+    if note and sorted(note[0]) == sorted(names):
+        files, without, date = None, note[1], note[2]
     else:
-        objs = Objects(gitdir)
+        objs, skipped = Objects(gitdir), {}
         try:
-            files = take(objs, commit_fields(objs.get(sha, "commit"))[0], "todo", paths)
+            data = objs.get(sha, "commit")
+            files = take(objs, commit_fields(data)[0], "todo", paths, skipped)
         finally:
             objs.close()
-    finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}")
-    put_index(os.path.join(os.path.dirname(root), "todo-ids"), repo, id_index(os.path.join(out, sha), paths, sha))
+        date, without = commit_date(data), [n for n in names if n in skipped]
+        files[COPY_NOTE] = todo_note(sha, date, names, skipped)
+    tail = f" (without {', '.join(without)})" if without else ""
+    finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}", tail, replace={COPY_NOTE})
+    put_index(os.path.join(os.path.dirname(root), "todo-ids"), repo, id_index(here, names, sha, date))
     return 0
 
 
-def id_index(copy, paths, sha):
+def id_index(copy, paths, sha, date):
     """What todo-file checks an entry against, from the copy just installed (W157 D2b, the derivation todo-file's
     copy_of held before): the kinds an entry may have (vmKinds, minus waiting, that are sections; no _config.json:
     actions-index.mjs's default sections), every section's kind, the id prefixes the items use (their head's id:
     line) and the ids of <id>.md and detail/<id>.md. No title and no text. A copy it cannot read gives an index
     holding only the error's class: todo-file then refuses every entry for that list, as before."""
     if len(paths) < 2:
-        return {"sha": sha, "error": "no actions folder"}
+        return {"sha": sha, "date": date, "error": "no actions folder"}
     d = os.path.join(copy, paths[1])
     try:
         try:
@@ -330,8 +424,8 @@ def id_index(copy, paths, sha):
                     if m and ID.match(m.group(1)):
                         prefixes.add(ID.match(m.group(1)).group(1))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        return {"sha": sha, "error": e.__class__.__name__}
-    return {"sha": sha, "kinds": sorted(kinds), "sections": sorted(sections), "prefixes": sorted(prefixes), "ids": sorted(ids)}
+        return {"sha": sha, "date": date, "error": e.__class__.__name__}
+    return {"sha": sha, "date": date, "kinds": sorted(kinds), "sections": sorted(sections), "prefixes": sorted(prefixes), "ids": sorted(ids)}
 
 
 def put_index(folder, repo, data):
@@ -376,20 +470,20 @@ def put_state(state, statename, sha):
     os.rename(t, os.path.join(state, f"{statename}.sha"))
 
 
-def finish(out, state, statename, sha, old, files, label):
+def finish(out, state, statename, sha, old, files, label, tail="", replace=()):
     """Writes the copy (files None: already there), swaps current, names it in <state>/<statename>.sha, keeps
-    the previous copy."""
+    the previous copy. tail: after the last line's word (W171: " (without <path>)")."""
     cur = os.path.join(out, "current")
     if files is None:
         # part 2a review item 3: a run cut off between the swap of current and the state write left the state
         # naming the old copy; the shortcut repairs it
         if read_state(state, statename) != sha:
             put_state(state, statename, sha)
-        print(f"{label} {sha} current")
+        print(f"{label} {sha} current{tail}")
         return 0
     dest = os.path.join(out, sha)
     if old == sha and os.path.isdir(dest) and not os.path.islink(dest):
-        fill_copy(dest, files)
+        fill_copy(dest, files, replace)
     else:
         write_copy(out, sha, files)
     tmp = os.path.join(out, ".current.new")
@@ -403,7 +497,7 @@ def finish(out, state, statename, sha, old, files, label):
         if n in (sha, old, "current") or not (HEX.match(n) or n.startswith(".new-")):
             continue
         shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
-    print(f"{label} {sha} installed")
+    print(f"{label} {sha} installed{tail}")
     return 0
 
 

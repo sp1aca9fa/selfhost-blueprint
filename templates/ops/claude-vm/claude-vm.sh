@@ -642,6 +642,7 @@ case "$cmd" in
         elif [[ "$x" =~ ^waits\ ([1-9][0-9]{0,5})$ ]]; then
           if [ "${BASH_REMATCH[1]}" = 1 ]; then echo "  1 to-do entry waits for the owner's approval"; else echo "  ${BASH_REMATCH[1]} to-do entries wait for the owner's approval"; fi
         elif [[ "$x" =~ ^pc-contact\ ([0-9]+)$ ]]; then echo "  PC contact: $(ago "${BASH_REMATCH[1]}")"
+        elif [[ "$x" =~ ^todo-without\ (.+)$ ]]; then echo "  to-do copy made without ${BASH_REMATCH[1]} (missing at GitHub main, or over 1 MiB: VM-COPY.txt in the copy says which)"
         elif [[ "$x" != last-ok\ * ]]; then echo "  unreadable status line: $x"; rc=1; fi
       done < <(tr -c '\n\40-\176' '?' <"$f")
     done

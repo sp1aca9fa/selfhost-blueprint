@@ -119,6 +119,7 @@ case "$host" in
     if [ -f "${f('rc5always')}" ] && [[ "$a" == recv* ]]; then cat >/dev/null; exit 5; fi
     if [ -f "${f('mainrc')}" ] && [[ "$a" == main* ]]; then exit "$(cat "${f('mainrc')}")"; fi
     if [ -f "${f('todorc')}" ] && [[ "$a" == todo* ]]; then echo "vm-sync-ops: FAIL: todo tool: planted"; exit "$(cat "${f('todorc')}")"; fi
+    if [ -f "${f('todoout')}" ] && [[ "$a" == "todo "* ]]; then cat "${f('todoout')}"; exit 0; fi
     exec env -i "PATH=${join(FAKE, 'vmbin')}:/usr/bin:/bin" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" FAKE="${join(FAKE, 'vm')}" bash "${OPSV}" $a ;;
   git@github.com)
     [[ "$cmd" =~ ^git-upload-pack\\ \\'([a-z0-9/.-]+)\\'$ ]] || { echo "fake github: refused $cmd" >&2; exit 1; }
@@ -587,7 +588,7 @@ test('part 2a: the to-do copy is asked for the private repo only, once per main 
   const pm = rev(pub('tool'), 'refs/heads/main');
   assert.equal(todo().length, 1, a.out + calls());
   assert.deepEqual(todo(), [`vmadmin@${VMIP} sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo tool ${pm}`]);
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10}\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\n$`));
   assert.ok(!fs.existsSync(join(SD, 'app.todo')));
   clearCalls();
   a = sync();
@@ -624,6 +625,69 @@ test('part 2a: the to-do copy is asked for the private repo only, once per main 
   assert.match(status('tool'), /^dir vm-main fail /m);
   assert.equal(read(join(SD, 'tool.todo')), `${pm} 2000010100\n`);
   fs.rmSync(f('mainrc'));
+});
+
+// vm-bundle criterion 5 (F2): the key holds the VM's guest setup sha (install.sh's record): a new guest setup asks
+// for the copy again within the hour; a record that is not one sha256 reads as none. A repo with no main on the box
+// yet is recorded "nomain <guest sha>" (the install names it, never waits on it).
+test('vm-bundle criterion 5: the to-do key holds the guest sha; a new guest sha asks again; no main on the box: nomain', () => {
+  const GS = r('var/lib/selfhost-box/claude-vm-guest-sha');
+  const [g1, g2] = ['a'.repeat(64), 'b'.repeat(64)];
+  w(GS, `${g1}\n`);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  const todo = () => calls().split('\n').filter((l) => /\/vm-sync-ops\.sh todo /.test(l));
+  const pm = rev(pub('tool'), 'refs/heads/main');
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g1}\n$`));
+  clearCalls();
+  assert.equal(sync().code, 0);
+  assert.deepEqual(todo(), []);
+  // the install put a new guest setup: asked again in the same hour
+  w(GS, `${g2}\n`);
+  clearCalls();
+  assert.equal(sync().code, 0);
+  assert.equal(todo().length, 1);
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g2}\n$`));
+  // a record that is not one sha256: none, so the key changes and the copy is asked for again
+  w(GS, 'not a sha\n');
+  clearCalls();
+  assert.equal(sync().code, 0);
+  assert.equal(todo().length, 1);
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\n$`));
+  // no main on the box: nomain with the guest sha, no to-do call
+  w(GS, `${g1}\n`);
+  g(pub('tool'), 'update-ref', '-d', 'refs/heads/main');
+  fs.renameSync(join(GH, 'acme/tool.git'), join(GH, 'acme/tool.moved'));
+  clearCalls();
+  sync();
+  assert.deepEqual(todo(), []);
+  assert.equal(read(join(SD, 'tool.todo')), `nomain ${g1}\n`);
+});
+
+// W171: the VM's answer may name optional done files it left out; the key file keeps "without ..." as its second
+// line and the status shows it as a note (claude-vm sync-status reads it, claude-vm-install.test.mjs; not a fail).
+test('W171: a to-do copy made without a done file: kept in the key file and shown in the status, not a fail', () => {
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  const pm = rev(pub('tool'), 'refs/heads/main');
+  w(f('todoout'), `todo tool ${pm} installed (without ops/actions-done.md)\n`);
+  fs.rmSync(join(SD, 'tool.todo'));
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\nwithout ops/actions-done.md\n$`));
+  assert.match(status('tool'), /^todo-without ops\/actions-done.md$/m);
+  assert.match(status('tool'), /^dir vm-main ok \d+$/m);
+  // an answer with an unexpected tail: a failure, no key kept
+  w(f('todoout'), `todo tool ${pm} installed (planted\n`);
+  fs.rmSync(join(SD, 'tool.todo'));
+  a = sync();
+  assert.equal(a.code, 1);
+  assert.ok(!fs.existsSync(join(SD, 'tool.todo')));
+  // the copy made with every file again: the note goes
+  w(f('todoout'), `todo tool ${pm} current\n`);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(status('tool'), /^todo-without/m);
 });
 
 // Part 2b (W135, plan C3; F8-F10, reviewer 2): a private repo's vm/todo-<key> (an owner to-do entry) reaches pub,

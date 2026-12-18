@@ -844,6 +844,11 @@ else
   [ "$MNT" = 0 ] || { rm -f "$RUN/claude-vm-guard.maint"; MNT=0; trap 'rm -rf "$W"' EXIT; }
   # Fix 2 R1: the VM's guest setup is current (just run, or already): its first one is done.
   [ "$DRY" = 1 ] || [ ! -e "$FIRSTSETUP" ] || change rm -f "$FIRSTSETUP"
+  # vm-bundle criterion 5: the box's record of the VM's last good guest setup (the box's own, like GUESTPROXY):
+  # part of the sync's to-do key (claude-vm-sync.sh dir_todo), so a new guest setup gets its copies and id indexes
+  # made again at once, not at the next hour.
+  # Not a change that needs a verify (CHANGED kept): it records what is already in the VM.
+  if [ "$DRY" = 0 ]; then printf '%s\n' "$gsha" >"$W/gsha"; c0=$CHANGED; put "$W/gsha" "$STATE/claude-vm-guest-sha" 644; CHANGED=$c0; fi
 fi
 # G52 hole 9 fix C1: the VM's last good guest setup ran with this proxy (current, or just run; a failed one stopped
 # above): the box records it (GUESTPROXY, the box's own record, never the VM's word). With the proxy running and
@@ -861,6 +866,52 @@ if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
 fi
 # The sync's timer once the VM has its side (vm-sync-ops.sh, above).
 [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-sync.timer
+# vm-bundle criterion 5 (F2): the to-do copies and their id indexes exist before verify. todo_check reads two
+# things, never the sync's word (a start that joins a run begun before this install, or a run that answered "busy"
+# with exit 0, would say ok): on the box, each todo.conf list's sync key (claude-vm-sync.sh dir_todo) names this
+# guest setup's sha; in the VM, in one ssh (vm-sync-ops todo-state), its copy is at that key's main and its id
+# index, root's, names the same commit with no error. A list whose repo is not cloned in the VM, or has no main on
+# the box yet, is named, not failed (verify's own rule for its to-do copies). Sets TDOK, TDLINE, TDBAD, TDNAMED.
+TDSYNC="$R${OHOME:-/nonexistent}/.local/share/claude-vm/sync"
+todo_check() {
+  local o l k f1 f2 f3 line c x e d wo
+  TDOK=0 TDLINE=() TDBAD=() TDNAMED=()
+  o="$("${SSHVM[@]}" "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo-state" </dev/null 2>/dev/null)" || o=""
+  grep -qx "vm-sync-ops: OK: todo-state" <<<"$o" || { TDBAD=("the VM's to-do copies cannot be read (vm-sync-ops todo-state)"); return 1; }
+  for l in $(sed 's/#.*//' "$SRC/guest/todo.conf" | awk 'NF { print $1 }'); do
+    line="$(awk -v l="$l" '$1 == "todo-state" && $2 == l { print; exit }' <<<"$o" | head -c 300)" || line=""
+    if [ "$line" = "todo-state $l notcloned" ]; then TDNAMED+=("$l (not cloned in the VM)"); continue; fi
+    k="$(head -c 300 "$TDSYNC/$l.todo" 2>/dev/null | head -1)" || k=""
+    read -r f1 f2 f3 _ <<<"$k" || true
+    if [ "$f1" = nomain ] && [ "$f2" = "$gsha" ]; then TDNAMED+=("$l (no main on the box yet)"); continue; fi
+    if ! [[ "$f1" =~ ^[0-9a-f]{40}$ ]] || [ "$f3" != "$gsha" ]; then TDBAD+=("$l (no sync run has made it for this guest setup yet)"); continue; fi
+    [ -n "$line" ] || { TDBAD+=("$l (the VM named no copy)"); continue; }
+    read -r _ _ c x e d <<<"$line" || true
+    if [ "$c" != "$f1" ]; then TDBAD+=("$l (its copy is at ${c:0:7}, the box's main at ${f1:0:7})")
+    elif [ "$x" != "$f1" ] || [ "$e" != - ]; then
+      [ "$e" != - ] || e=""
+      TDBAD+=("$l (its id index names ${x:0:7}${e:+ with error $e}, its copy ${c:0:7})")
+    else
+      wo="$(head -c 600 "$TDSYNC/$l.todo" 2>/dev/null | sed -n '2s/^without //p')" || wo=""
+      TDLINE+=("$l ${c:0:7} (${d:-unknown date})${wo:+ without $wo}")
+    fi
+  done
+  [ "${#TDBAD[@]}" = 0 ] && TDOK=1
+}
+# Run when the VM is not enabled (a changed guest setup, or a rerun after a failed verify) or its read fails: up to
+# 3 sync starts, each capped at 5 min (the sync's own TimeoutStartSec is 10 min; a start cut off leaves its run going,
+# and the next start joins it), 10 s apart.
+if [ "$DRY" = 0 ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
+  TDOK=0
+  for t in 1 2 3; do
+    [ "$t" = 1 ] || sleep 10
+    timeout 300 systemctl start claude-vm-sync.service >/dev/null 2>&1 || true
+    todo_check && break
+  done
+  [ "$TDOK" = 1 ] || fail "to-do copies not ready after 3 sync runs: $(printf '%s; ' "${TDBAD[@]}" | sed 's/; $//') (sudo claude-vm sync-status)"
+  [ "${#TDLINE[@]}" = 0 ] || echo "$NAME: to-do copies: $(printf '%s, ' "${TDLINE[@]}" | sed 's/, $//'): copies and id indexes ok"
+  [ "${#TDNAMED[@]}" = 0 ] || echo "$NAME: to-do copies not made yet: $(printf '%s, ' "${TDNAMED[@]}" | sed 's/, $//')"
+fi
 # W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
 # is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
 # logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,

@@ -15,7 +15,13 @@
 #   todo <repo> <sha>        root's read-only copy of the repo's to-do lists (part 2a, W135 gap 6): the paths
 #                            todo.conf names, at <sha> (the box's GitHub main, never a ref of the VM's clone),
 #                            into /opt/claude-vm/todo/<repo>/current (vm-base.py todo). Ends "todo <repo> <sha>
-#                            installed|current", "todo <repo> none" (no todo.conf line) or "vm-sync-ops: FAIL: ...".
+#                            installed|current", with " (without <path>, ...)" when an optional ?path was left out
+#                            (W171: missing, or over 1 MiB; VM-COPY.txt in the copy says which), "todo <repo> none"
+#                            (no todo.conf line) or "vm-sync-ops: FAIL: ...".
+#   todo-state               (vm-bundle criterion 5, the install's read) one line per todo.conf list: "todo-state
+#                            <list> notcloned", or "todo-state <list> <copy sha|none> <index sha|none> <index
+#                            error|-> <index date>" (<state>/todo-<list>.sha and /opt/claude-vm/todo-ids/<list>.json,
+#                            root's); then "vm-sync-ops: OK: todo-state".
 # Exits: 3 main adds a settings file the VM holds as an untracked {} stand-in ("standin <path> <full path>"
 # lines; fix 1b item 28); 4 vm-settings-gate refuses main's project settings ("unsafe ..." lines; A84); 5 above;
 # 6 "main waits: <why>" (main ahead of or apart from origin/main, local changes, checked out in a linked
@@ -31,9 +37,38 @@ set -euo pipefail
 export LC_ALL=C
 NAME=vm-sync-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
+usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> | todo-state | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
 H40='^[0-9a-f]{40}$'
 case "${1:-}" in
+  todo-state)
+    [ $# = 1 ] || usage
+    [ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
+    read_repos
+    read_todo
+    for l in ${TODOR[@]+"${TODOR[@]}"}; do
+      k=""; for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$l" ] || { k="$i"; break; }; done
+      [ -n "$k" ] || { echo "todo-state $l notcloned"; continue; } # not in repos.conf: no clone
+      i="$k" g="$(repo_dir "$k")/.git"
+      [ -z "${MOD[$i]}" ] || g="$CODE/${PARENT[$i]}/.git/modules/${MOD[$i]}"
+      if [ ! -d "$g" ] || [ -L "$g" ]; then echo "todo-state $l notcloned"; continue; fi
+      c="$(head -c 100 "$VMSTATE/todo-$l.sha" 2>/dev/null | head -1)" || c=""
+      [[ "$c" =~ $H40 ]] && [ ! -L "$VMSTATE/todo-$l.sha" ] || c=none
+      x="$(python3 -I - "$OPT/todo-ids/$l.json" 2>/dev/null <<'EOF'
+import json, os, re, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        x = json.loads(f.read(4 << 20).decode("utf-8"))
+    s = x["sha"] if re.fullmatch(r"[0-9a-f]{40}", str(x.get("sha"))) else "none"
+    e = re.sub(r"[^A-Za-z0-9_.-]", "?", str(x["error"]))[:80] if "error" in x else "-"
+    print(s, e or "?", re.sub(r"[^ -~]", "?", str(x.get("date", "unknown")))[:40])
+except (OSError, ValueError, AttributeError, TypeError, KeyError):
+    print("none unreadable unknown")
+EOF
+)" || x="none unreadable unknown"
+      echo "todo-state $l $c $x"
+    done
+    echo "$NAME: OK: todo-state"; exit 0 ;;
   base)
     case "${2:-}" in
       install | status) [ $# = 2 ] ;;
@@ -90,10 +125,11 @@ if [ "$OP" = todo ]; then
     fail "todo $RP: ${g#"$R"} is not a git folder recorded at setup (claude-vm setup-repos)"
   todo_dirs
   install -d -m 755 "$VMSTATE" || fail "cannot make ${VMSTATE#"$R"}"
-  s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" $p 2>&1)" || s=$?
+  read -ra pa <<<"$p" # W171: no glob (a ?path)
+  s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" "${pa[@]}" 2>&1)" || s=$?
   o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
-  [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
-  echo "todo $RP $3 ${BASH_REMATCH[1]}"
+  [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)(\ \(without\ [^()]+\))?$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
+  echo "todo $RP $3 ${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
   exit 0
 fi
 # No link where git writes the box's or origin's refs: git, as claude, would write through it wherever it

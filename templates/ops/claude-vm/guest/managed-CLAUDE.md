@@ -32,6 +32,8 @@
   - a Kanri session: `/opt/claude-vm/todo/kanri/current/private/ops/actions.md`, and the global actions
   Read yours there with the Read tool. Another repo's list is refused here by design: do not try. Your
   own list's Read refused: say so in your reply, with the path.
+- The copy is as of the owner's last push to GitHub main: its `VM-COPY.txt` names that commit and its
+  date (and the done file, when copied). Items filed or changed on the PC since are on the PC only.
 - File each new item (an action, a decision, a global item) with
   `todo-file new <kind> <prefix> <title>`, its body on stdin (a heredoc, or `</dev/null` for none), and
   a note on an existing item with `todo-file note <id>`, its text on stdin (at most 20 lines). The kind

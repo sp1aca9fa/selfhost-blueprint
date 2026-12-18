@@ -38,6 +38,11 @@ const MUTATING = /^(useradd|runuser|apt-get|libguestfs-make-fixed-appliance|modp
 // (exactly this line, asserted in its own test); every other qemu-img call works on the VM's disk.
 const vmDiskImg = (l) => /^qemu-img /.test(l) && !/^qemu-img create -q -f qcow2 \S+\/var\/log\/claude-vm-guard\/\.gf-selftest-\w+\/scratch\.qcow2 1M$/.test(l);
 
+// vm-bundle criterion 5: the main the fake sync's to-do keys and the VM's copies name; the lists, from todo.conf
+const TM = 'c'.repeat(40);
+const TODOL = fs.readFileSync(join(VM, 'guest/todo.conf'), 'utf8').split('\n').map((l) => l.replace(/#.*/, '').trim()).filter(Boolean).map((l) => l.split(/\s+/)[0]);
+// the install's line when every list's copy and index name TM (the ssh fake's default todo-state answer)
+const TDONE = () => `claude-vm-install: to-do copies: ${TODOL.map((l) => `${l} ccccccc (2026-12-18 09:30 UTC)`).join(', ')}: copies and id indexes ok\n`;
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; }',
@@ -81,7 +86,13 @@ case "$1" in
   start) case "$2" in
     claude-vm-guard.service) [ ! -f "$FAKE/guard-no-start" ] && rm -f "$FAKE/guard-down" ;;
     claude-vm-sync.service) [ -f "$FAKE/sync-no-run" ] || { n=$(($(cat "$FAKE/sync-runs" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/sync-runs"
-      echo "last-run $(date +%s) $n" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-sync/.last-run"; }
+      echo "last-run $(date +%s) $n" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-sync/.last-run"
+      # vm-bundle criterion 5: as dir_todo, each todo.conf list's key with the box's guest-sha record ($FAKE/sync-no-todo: none;
+      # $FAKE/sync-busy: none this once, as a run that answered busy; $FAKE/todo-main: the main it names)
+      if [ -f "$FAKE/sync-busy" ]; then rm -f "$FAKE/sync-busy"
+      elif [ ! -f "$FAKE/sync-no-todo" ]; then d="$BOX_ROOT/home/owner/.local/share/claude-vm/sync"; mkdir -p "$d"
+        gs="$(head -1 "$BOX_ROOT/var/lib/selfhost-box/claude-vm-guest-sha" 2>/dev/null || echo none)"
+        while read -r l; do printf '%s %s %s\n' "$(cat "$FAKE/todo-main" 2>/dev/null || echo ${TM})" "$(date -u +%Y%m%d%H)" "$gs" >"$d/$l.todo"; done <"$FAKE/todo-lists"; fi; }
       [ ! -f "$FAKE/sync-start-fail" ] ;;
   esac ;;
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
@@ -228,6 +239,10 @@ case "$c" in
     [ -f "$FAKE/no-reboot" ] || { n=$(($(cat "$FAKE/boots" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/boots"; printf '00000000-0000-4000-8000-%012d\\n' "$n" >"$FAKE/boot-id"; } ;;
   *"systemctl is-active --quiet claude-guard-stream.service") [ ! -f "$FAKE/stream-down" ] ;;
   *"cloud-init status --wait") cat "$FAKE/ci-out" 2>/dev/null || printf '....status: done\\n'; exit "$(cat "$FAKE/ci-rc" 2>/dev/null || echo 0)" ;;
+  # vm-bundle criterion 5: the VM's to-do copies and id indexes ($FAKE/todo-state: its answer instead)
+  *"sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo-state") echo "todo-state" >>"$FAKE/todo-reads"
+    if [ -f "$FAKE/todo-state" ]; then cat "$FAKE/todo-state"; else while read -r l; do echo "todo-state $l ${TM} ${TM} - 2026-12-18 09:30 UTC"; done <"$FAKE/todo-lists"; fi
+    echo "vm-sync-ops: OK: todo-state" ;;
   *"vm-sync-ops.sh base status") cat "$FAKE/base-out" 2>/dev/null || printf 'base: 1111111 installed (the pin)\\nrules: 2222222 installed (the pin)\\nlinks: ok\\nvm-sync-ops: OK: base status\\n'; exit "$(cat "$FAKE/base-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
@@ -315,6 +330,7 @@ function fresh() {
   w(f(`www/${IMG}`), IMGDATA);
   w(f('www/SHA256SUMS'), `${sha('other')} *noble-server-cloudimg-amd64-disk-kvm.img\n${sha(IMGDATA)} *${IMG}\n`);
   w(f('www/SHA256SUMS.gpg'), 'sig');
+  w(f('todo-lists'), TODOL.map((l) => `${l}\n`).join(''));
 }
 beforeEach(fresh);
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
@@ -499,9 +515,13 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   // a re-run before verify and enable says to run verify (W118 triage 1 item 1), changing nothing; once enabled, nothing
   fs.rmSync(f('log'));
   const s0v = snap();
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: stage 1 done, run verify\n' });
+  // vm-bundle F2: not enabled, so the to-do step runs again (the sync, then the reads)
+  assert.deepEqual(install(), { code: 0, out: `${TDONE()}claude-vm-install: stage 1 done, run verify\n` });
   assert.deepEqual(changes(), []);
-  assert.deepEqual(snap(), s0v);
+  // all as it was but the sync's own run: its run record and the to-do keys (their UTC hour) written again
+  const ran = (x) => Object.fromEntries(Object.entries(x).filter(([k]) => k !== `/${ST}/claude-vm-sync/.last-run` && !/^\/home\/owner\/\.local\/share\/claude-vm\/sync\/[^/]+\.todo$/.test(k)));
+  assert.deepEqual(ran(snap()), ran(s0v));
+  assert.deepEqual(Object.keys(snap()).length, Object.keys(s0v).length);
   enable();
   const s1 = snap();
   const b = install();
@@ -565,6 +585,84 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   fs.writeFileSync(conf, `${read(conf)}SANDBOX_ALLOW_GITHUB=yes\n`);
   assert.equal(tail(install().out), 'claude-vm-install: stage 1 done, run verify');
   assert.match(read(join(guestTar(), 'setup.env')), /^SANDBOX_ALLOW_GITHUB=yes$/m);
+});
+
+// vm-bundle criterion 5 (F2): the to-do copies and their id indexes exist before verify. Install records the guest
+// setup's sha for the sync's key, then runs the sync whenever the VM is not enabled (or its read fails): up to 3
+// starts, 10 s apart, each read back on the box (the key names this guest setup) and in the VM (copy and index at the
+// key's main, no error). A list not cloned, or with no main on the box yet, is named, not failed; a dry run runs nothing.
+test('vm-bundle criterion 5: install runs the sync until each to-do copy and id index is made for this guest setup, else fails naming the list', () => {
+  const a = installed();
+  const gs = read(f('setup-sha')).trim();
+  assert.equal(read(r(`${ST}/claude-vm-guest-sha`)), `${gs}\n`);
+  assert.equal(fs.statSync(r(`${ST}/claude-vm-guest-sha`)).mode & 0o777, 0o644);
+  assert.ok(a.out.includes(`guest-setup: OK\n${TDONE()}`), a.out); // after the guest setup, before the appliance
+  const starts = () => log().filter((l) => l === 'systemctl start claude-vm-sync.service').length;
+  assert.equal(starts(), 1);
+  assert.ok(log().indexOf('systemctl start claude-vm-sync.service') > log().indexOf('systemctl enable --now claude-vm-sync.timer'));
+  for (const l of TODOL) assert.match(read(r(`home/owner/.local/share/claude-vm/sync/${l}.todo`)), new RegExp(`^${TM} \\d{10} ${gs}\\n$`));
+  // enabled and read good: no sync run, one read
+  enable();
+  fs.rmSync(f('log'));
+  fs.rmSync(f('todo-reads'));
+  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.equal(starts(), 0);
+  assert.equal(read(f('todo-reads')), 'todo-state\n');
+  // enabled but kanri's index names another commit: 3 starts, 10 s apart, then a FAIL naming it
+  w(f('sleeps'));
+  w(f('todo-state'), TODOL.map((l) => `todo-state ${l} ${TM} ${l === 'kanri' ? 'd'.repeat(40) : TM} - 2026-12-18 09:30 UTC\n`).join(''));
+  fs.rmSync(f('log'));
+  let b = install();
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, /^claude-vm-install: FAIL: to-do copies not ready after 3 sync runs: kanri \(its id index names ddddddd, its copy ccccccc\) \(sudo claude-vm sync-status\)$/m);
+  assert.equal(starts(), 3);
+  assert.deepEqual(read(f('sleeps')).split('\n').filter((l) => /^10 /.test(l)).length, 2);
+  // an error in the index, and a copy behind the box's main: each named
+  w(f('todo-state'), TODOL.map((l) => `todo-state ${l} ${l === 'saku-private' ? 'e'.repeat(40) : TM} ${TM} ${l === 'kanri' ? 'OSError' : '-'} 2026-12-18 09:30 UTC\n`).join(''));
+  b = install();
+  assert.match(b.out, /to-do copies not ready after 3 sync runs: saku-private \(its copy is at eeeeeee, the box's main at ccccccc\); kanri \(its id index names ccccccc with error OSError, its copy ccccccc\) /);
+  fs.rmSync(f('todo-state'));
+  // not enabled (a failed verify), the setup current: the sync runs again
+  fs.rmSync(r(`${ST}/claude-vm-enabled`), { force: true });
+  fs.rmSync(f('log'));
+  b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(starts(), 1);
+  assert.equal(b.out, `${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
+  // a new guest setup; the first start answers busy (no key for it): the next one makes them
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
+  w(f('sync-busy'));
+  fs.rmSync(f('log'));
+  b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.equal(starts(), 2);
+  assert.notEqual(read(r(`${ST}/claude-vm-guest-sha`)).trim(), gs);
+  assert.ok(b.out.endsWith(`${TDONE()}claude-vm-install: stage 1 done, run verify\n`), b.out);
+  // no sync key for the new guest setup after 3 starts: a FAIL naming each list
+  fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=3$/m, 'RC_CAPACITY=2'));
+  w(f('sync-no-todo'));
+  b = install();
+  assert.equal(b.code, 1, b.out);
+  assert.match(b.out, new RegExp(`to-do copies not ready after 3 sync runs: ${TODOL.map((l) => `${l} \\(no sync run has made it for this guest setup yet\\)`).join('; ')} `));
+  // a list not cloned in the VM, and one with no main on the box: named, not failed
+  const g2 = read(r(`${ST}/claude-vm-guest-sha`)).trim(), hr = new Date().toISOString().replace(/\D/g, '').slice(0, 10);
+  for (const l of TODOL) w(r(`home/owner/.local/share/claude-vm/sync/${l}.todo`), l === 'tora-collectors' ? `nomain ${g2}\n` : `${TM} ${hr} ${g2}\n`);
+  w(f('todo-state'), TODOL.map((l) => (l === 'kanri' ? 'todo-state kanri notcloned\n' : `todo-state ${l} ${TM} ${TM} - 2026-12-18 09:30 UTC\n`)).join(''));
+  b = install();
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /^claude-vm-install: to-do copies: selfhost-blueprint-private ccccccc \(2026-12-18 09:30 UTC\), saku-private ccccccc \(2026-12-18 09:30 UTC\): copies and id indexes ok\nclaude-vm-install: to-do copies not made yet: tora-collectors \(no main on the box yet\), kanri \(not cloned in the VM\)\n/m);
+  // a done file left out (W171): its copy line says so
+  w(r('home/owner/.local/share/claude-vm/sync/saku-private.todo'), `${TM} ${hr} ${g2}\nwithout ops/actions-done.md\n`);
+  b = install();
+  assert.match(b.out, /saku-private ccccccc \(2026-12-18 09:30 UTC\) without ops\/actions-done\.md: copies and id indexes ok/);
+  // a dry run, not enabled: no sync, no read
+  fs.rmSync(f('log'));
+  fs.rmSync(f('todo-reads'));
+  b = install(['--dry-run']);
+  assert.equal(starts(), 0);
+  assert.ok(!fs.existsSync(f('todo-reads')));
+  assert.doesNotMatch(b.out, /to-do copies/);
 });
 
 test('G52: audit rules changed while locked: install reboots the VM under the guard mark and waits for its stream', () => {
@@ -2014,6 +2112,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
   installed();
   // W112: the clock is fixed (a fake date for +%s), so ages are exact, never a second late on a slow run
   const SY = `${ST}/claude-vm-sync`, now = 1800000000, M = 'f'.repeat(40);
+  fs.rmSync(r(`${SY}/.last-run`), { force: true }); // the install's own sync run (vm-bundle criterion 5)
   exe(join(BIN, 'date'), `[ "$*" = +%s ] && echo ${now} || exec "${join(ALLOW, 'date')}" "$@"`);
   const none = cli(['sync-status']);
   assert.equal(none.code, 1, none.out);
@@ -2027,7 +2126,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
   w(r(`${SY}/saku`), [`dir gh fail ${now - 600} ${now - 30} cannot reach GitHub`, `dir vm-main skip ${now} the VM is not running`,
     `dir vm-in fail ${now - 9000} ${now - 30} vm/x is over PUSH_MAX_MB`, `last-ok vm-in ${now - 9100}`, `dir vm-out ok ${now}`,
     `held vm/fix ${M} each .claude/settings.json`, `held vm/t ${M} tip CLAUDE.md`, 'diverged fix', 'main-wait the VM has uncommitted work',
-    'other-branches 2', 'waits 1', 'waits 3', 'waits 0', `pc-contact ${now - 300}`, 'pc-contact x', 'weird line \x1b[31m', ''].join('\n'));
+    'other-branches 2', 'todo-without ops/actions-done.md', 'waits 1', 'waits 3', 'waits 0', `pc-contact ${now - 300}`, 'pc-contact x', 'weird line \x1b[31m', ''].join('\n'));
   const b = cli(['sync-status']);
   assert.equal(b.code, 1, b.out);
   const s = b.out.split('saku:\n')[1].split(/\n(?=\S)/)[0];
@@ -2037,9 +2136,13 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
     `  held: vm/t at ${M.slice(0, 12)}, its tip differs from main on a trust path: rebase it on main (CLAUDE.md)`,
     '  diverged: pc/fix and vm/fix both moved on (continue on one)', '  main waits in the VM: the VM has uncommitted work',
     '  2 other branch(es) in the VM, not synced (only vm/<name>; box-push/* request snapshots not counted)',
+    '  to-do copy made without ops/actions-done.md (missing at GitHub main, or over 1 MiB: VM-COPY.txt in the copy says which)',
     "  1 to-do entry waits for the owner's approval", "  3 to-do entries wait for the owner's approval", '  unreadable status line: waits 0',
     '  PC contact: 5 min ago', '  unreadable status line: pc-contact x',
     '  unreadable status line: weird line ?[31m'].join('\n'));
+  // W171: a to-do copy made without a done file is a note, not a failure
+  w(r(`${SY}/saku`), `dir gh ok ${now - 40}\ndir vm-main ok ${now - 40}\ndir vm-in ok ${now - 40}\ndir vm-out ok ${now - 40}\ntodo-without x.md\n`);
+  assert.equal(cli(['sync-status']).code, 0);
   // a failing direction alone exits 1
   w(r(`${SY}/saku`), `dir gh fail ${now - 600} ${now - 30} cannot reach GitHub\ndir vm-in ok ${now}\n`);
   assert.equal(cli(['sync-status']).code, 1);
@@ -3439,7 +3542,7 @@ test('W118.2: the appliance and its self-test come last: a failed self-test on a
   fs.rmSync(f('log'));
   const b = install();
   assert.equal(b.code, 0, b.out);
-  assert.equal(b.out, 'claude-vm-install: stage 1 done, run verify\n');
+  assert.equal(b.out, `${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
   assert.deepEqual(changes(), []);
 });
 

@@ -42,6 +42,10 @@ SYNC_DAY_MB="${SYNC_DAY_MB:-$((4 * PUSH_MAX_MB))}"
 DAYB=$((SYNC_DAY_MB << 20)) LW=30 HGT=300 TGH=""
 if [ -n "$R" ] && [ -n "${CLAUDE_VM_SYNC_TEST:-}" ]; then read -r LW HGT TGH <<<"$CLAUDE_VM_SYNC_TEST"; fi
 SD="$H/.local/share/claude-vm/sync" STD="$STATE/claude-vm-sync"
+# vm-bundle criterion 5: the box's record of the VM's last good guest setup (install.sh writes it, root's 644): part
+# of each to-do key. Unreadable or not one sha256: none (the hour rule still rebuilds).
+GS="$(head -c 200 "$STATE/claude-vm-guest-sha" 2>/dev/null | head -1 || true)"
+[[ "$GS" =~ ^[0-9a-f]{64}$ ]] || GS=none
 [ -d "$STD" ] && [ ! -L "$STD" ] && [ -w "$STD" ] || fail "$STD is missing or not yours (run sudo claude-vm-install)"
 [ ! -L "$SD" ] || fail "$SD is a link"
 mkdir -p "$SD/pub" "$SD/in" "$SD/tmp" && chmod 700 "$SD"
@@ -154,18 +158,23 @@ dir_vmmain() {
 }
 
 # dir_todo: the VM's read-only copy of a private repo's to-do lists at pub's main (part 2a). Skipped while the
-# key (main and the hour) is the last good one; no key is kept after a failure, so the next run tries again.
+# key (main, the UTC hour and the VM's guest setup, vm-bundle criterion 5: a new guest setup makes the copy and its
+# index again at once) is the last good one; no key is kept after a failure, so the next run tries again. No main on
+# the box yet: "nomain <guest sha>" (the install names the list, not a fail). W171: the VM's answer may end
+# " (without <path>, ...)" (an optional done file left out): kept as the key file's second line "without ...", which
+# write_status shows as a note.
 dir_todo() {
-  local pm k out rc=0 f="$SD/$r.todo"
+  local pm k out rc=0 f="$SD/$r.todo" wo
   [ "$KIND" = private ] || return 0
-  [[ "${RES[vm-main]:-}" != fail* ]] || return 0
   pm="$(ref refs/heads/main)"
-  [ -n "$pm" ] || return 0
-  k="$pm $(date -u +%Y%m%d%H)"
-  [ "$(head -c 100 "$f" 2>/dev/null || true)" != "$k" ] || return 0
+  [ -n "$pm" ] || { printf 'nomain %s\n' "$GS" >"$f.new" && mv -f "$f.new" "$f"; return 0; }
+  [[ "${RES[vm-main]:-}" != fail* ]] || return 0
+  k="$pm $(date -u +%Y%m%d%H) $GS"
+  [ "$(head -c 300 "$f" 2>/dev/null | head -1 || true)" != "$k" ] || return 0
   out="$(adm "$OPS todo $r $pm" </dev/null 2>&1)" || rc=$?
-  if [ "$rc" = 0 ] && grep -qxE "todo $r ($pm (installed|current)|none)" <<<"$out"; then
-    printf '%s\n' "$k" >"$f.new" && mv -f "$f.new" "$f"
+  if [ "$rc" = 0 ] && grep -qxE "todo $r ($pm (installed|current)( \(without [^()]+\))?|none)" <<<"$out"; then
+    wo="$(sed -nE "s/^todo $r $pm (installed|current) \(without ([^()]+)\)\$/\2/p" <<<"$out" | tail -1)"
+    { printf '%s\n' "$k"; [ -z "$wo" ] || printf 'without %s\n' "$(one "$wo")"; } >"$f.new" && mv -f "$f.new" "$f"
   else
     rm -f "$f"
     res vm-main fail "todo: $(lastl "${out:-no answer (exit $rc)}")"
@@ -393,6 +402,8 @@ write_status() {
     for x in ${DIV[@]+"${DIV[@]}"}; do echo "diverged $x"; done
     [ -z "$MAINWAIT" ] || echo "main-wait ${MAINWAIT#main waits: }"
     [ "${OTHER:-0}" = 0 ] || echo "other-branches $OTHER"
+    t="$(head -c 600 "$SD/$r.todo" 2>/dev/null | sed -n '2s/^without //p' || true)"
+    [ -z "$t" ] || echo "todo-without $t"
     t="$(head -c 20 "$STD/.pc-$r" 2>/dev/null || true)"
     [[ ! "$t" =~ ^[0-9]{1,12}$ ]] || echo "pc-contact $t"
   } >"$f.new" && mv -f "$f.new" "$f"

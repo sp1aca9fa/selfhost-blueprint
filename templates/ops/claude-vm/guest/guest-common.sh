@@ -171,9 +171,11 @@ read_repos() {
 }
 # read_todo (part 2a, W135 gap 6): todo.conf's lines into TODOR (repo) and TODOP (its paths, space-separated).
 # Each repo a private repo of repos.conf (P-7), listed once; each path plain and relative (vm-base.py todo
-# checks again). Needs read_repos. A missing todo.conf: no lines.
+# checks again). Needs read_repos. A missing todo.conf: no lines. W171 (F9): a path may be optional, ?<path> (kept
+# so in TODOP for vm-base.py; every other reader strips it), but never one of the first two (the list and its
+# actions folder). Paths are split with no glob (a ? would be one).
 read_todo() {
-  local r paths n=0 i ok p
+  local r paths n=0 i ok p pa
   TODOR=() TODOP=()
   [ -e "$TODO_CONF" ] || return 0
   [ -f "$TODO_CONF" ] && [ ! -L "$TODO_CONF" ] || fail "$TODO_CONF is not a plain file"
@@ -187,8 +189,11 @@ read_todo() {
     [ "$ok" = 1 ] || continue
     for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$r" ] || fail "$TODO_CONF line $n: $r is listed twice"; done
     [ -n "$paths" ] || fail "$TODO_CONF line $n: no path for $r"
-    for p in $paths; do
-      [[ "$p" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,5}$ ]] && [[ "/$p/" != */../* ]] ||
+    read -ra pa <<<"$paths"
+    for i in "${!pa[@]}"; do
+      p="${pa[$i]}"
+      [ "${p:0:1}" != "?" ] || [ "$i" -ge 2 ] || fail "$TODO_CONF line $n: '$p': the list and its actions folder are required (no ?)"
+      [[ "$p" =~ ^\??[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,5}$ ]] && [[ "/$p/" != */../* ]] ||
         fail "$TODO_CONF line $n: '$p' is not a plain relative path"
     done
     TODOR+=("$r") TODOP+=("$paths")
