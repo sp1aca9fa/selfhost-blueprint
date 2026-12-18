@@ -100,7 +100,22 @@ reboot, the VM keeps a reboot-pending mark (`/var/lib/claude-vm/reboot-pending`,
 later install reboots it under the guard's mark until the mark is gone; verify fails while it stands, or
 while `auditctl -l` lacks a watch of the rules (it then sets the mark). On an enabled VM no install or verify
 leaves that mark, so the install fails there instead of rebooting and names `sudo claude-vm verify` (which stops
-the sessions) first. An install or `apply-loadtest`
+the sessions) first.
+
+How an install changes the guest files (vm-bundle, criterion 4): it unpacks them into
+`/usr/local/lib/claude-vm.new`, and from there `guest-setup.sh --stop-sessions` first disables and stops every
+session unit, removes the session links into the folder (`qrun`, `push-request`, `todo-file`) and the setup's
+stamp; if that fails, nothing in `/usr/local/lib/claude-vm` has changed and the install stops. Then
+`guest-update.sh` updates `/usr/local/lib/claude-vm` in place: entries the new files lack are removed, the new
+ones renamed in, and the folder itself never moves (on a first setup, with no folder yet, the new one is moved
+there whole). This matters because the guard's watch on that folder is tied to the folder itself: the old way
+(move the folder aside, move the new one in) dropped the watch until the next boot. An update cut off halfway
+leaves the sessions stopped and no stamp, so the next install sets the VM up again. At its end the guest setup
+checks that every watch of the audit rules is loaded, as verify does: one missing is loaded again with
+`augenrules` while the rules are not locked; when they are locked, the setup sets the reboot-pending mark and the
+install reboots the VM; a listing that cannot be read fails the setup.
+
+An install or `apply-loadtest`
 that changes the guest setup stops and disables the session units and says to run verify, then
 enable; one that changes nothing leaves them running. To take changed scripts, run
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns

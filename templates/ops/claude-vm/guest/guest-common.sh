@@ -644,6 +644,32 @@ reboot_pending() {
   [[ "$m" =~ $UUIDRE ]] && n="$(boot_now)" && [ "$m" != "$n" ] && return 1
   return 0
 }
+# W149 (spec criterion 3), moved here from vm-verify.sh (vm-bundle criterion 4, so guest-setup checks the same way):
+# watches_missing <rules file>: every (path, key) pair of the file's -w lines must be in `auditctl -l`, read as
+# audit_guarded reads it. auditctl prints each watch as `-w <path> -p <perms> -k <key>` (audit-userspace
+# auditctl-listing.c), its fields in the kernel's order: tokens are taken by name, one pair per -k, paths verbatim;
+# -a lines never count (an `-a ... dir=` rule is narrower than the watch). Returns 0 all loaded, 1 some missing
+# (WM_MISS: "<path>\t<key>" lines), 2 the rules file unreadable or without a -w line, 3 no listing (WM_WHY: its exit
+# and first line); WM_N the number of pairs. Unknown stays unknown: an unreadable listing is never "all loaded".
+watch_pairs() { awk '$1 == "-w" { n = 0; for (i = 3; i < NF; i++) if ($i == "-k") { print $2 "\t" $(i + 1); n++ } if (!n) print $2 "\t" }' "$@"; }
+watches_missing() {
+  local aw al lrc=0 l1
+  WM_MISS="" WM_WHY="" WM_N=0
+  aw="$(watch_pairs "$1" 2>/dev/null | sort -u)" && [ -n "$aw" ] || return 2
+  WM_N="$(grep -c . <<<"$aw")"
+  al="$(auditctl -l 2>/dev/null)" || { lrc=$?; al="$(auditctl -l 2>&1)" || true; }
+  if [ "$al" = "No rules" ]; then WM_MISS="$aw"; return 1; fi # none loaded, whatever the exit code
+  if [ "$lrc" != 0 ] || [ -z "$al" ]; then
+    l1="$(head -1 <<<"$al" | tr -c '\40-\176\n' '?')"
+    WM_WHY="exit $lrc: ${l1:-no output}"
+    return 3
+  fi
+  WM_MISS="$(grep -vxF -f <(watch_pairs <<<"$al") <<<"$aw")" || true
+  [ -z "$WM_MISS" ] || return 1
+  return 0
+}
+# watches_named: WM_MISS as one line, "-w <path> -k <key>, ..."
+watches_named() { awk -F'\t' '{ printf "%s-w %s -k %s", (NR > 1 ? ", " : ""), $1, $2 }' <<<"$WM_MISS"; }
 LINKS=("agents /opt/claude-vm/base/current/claude/agents" "commands /opt/claude-vm/base/current/claude/commands"
   "CLAUDE.md /opt/claude-vm/rules/current/claude-global/global-rules.md")
 # base_git <kind>: KG, the git folder of that kind's repo (repos.conf; a submodule's under its parent's

@@ -214,7 +214,12 @@ case "$c" in *claude-vm.new*) cat >"$FAKE/guest.tar" ;; *) [ -t 0 ] || cat >>"$F
 case "$c" in
   *" true") [ ! -f "$FAKE/ssh-fail" ] ;;
   *"cat /var/lib/claude-vm/setup.sha") cat "$FAKE/setup-sha" 2>/dev/null ;;
-  *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] ;;
+  # vm-bundle criterion 4: $FAKE/vm-sh, if there, runs the copy's shell itself (on a temp VM tree, the tar on stdin);
+  # else the two OK lines of the session stop and the in-place update
+  *claude-vm.new*) [ ! -f "$FAKE/copy-fail" ] || exit 1
+    [ ! -x "$FAKE/vm-sh" ] || exec "$FAKE/vm-sh" "\${@: -1}" <"$FAKE/guest.tar"
+    echo "guest-setup: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)"
+    echo "guest-update: OK: /usr/local/lib/claude-vm updated in place (its audit watch kept)" ;;
   *"/usr/local/lib/claude-vm/guest-setup.sh --stamp "*)
     [ ! -f "$FAKE/gs-fail" ] || { echo "guest-setup: FAIL: bwrap still cannot make a user namespace as claude"; exit 1; }
     # W149: $FAKE/gs-mark: the guest setup leaves the reboot-pending mark of this boot ($FAKE/reboot-pending)
@@ -3707,4 +3712,78 @@ test('claude-vm script pointers: home-server.md section 10 only on the kept line
   assert.ok(named.length >= 7, JSON.stringify(named));
   assert.ok(named.some(([k, n]) => k === 'guest/qrun.sh' && n === '5'), 'a wrapped pointer is read');
   for (const [k, n] of named) assert.ok(heads.has(n), `${k} names docs/claude-vm.md section ${n}, not a heading`);
+});
+
+// vm-bundle criterion 4 (plan F7): the copy's own shell runs here ($FAKE/vm-sh) on a VM tree under $FAKE/vmroot (the
+// guest scripts with GUEST_ROOT, a stub systemctl and id): the sessions are stopped from the new tree before any file
+// of /usr/local/lib/claude-vm changes, and the folder is updated in place, so its inode (the G52 watch's) stays.
+test('vm-bundle criterion 4: install stops the sessions from the new tree, then updates the guest folder in place (same inode, old files gone); a failed stop or update changes nothing after it; no folder yet: a plain mv', () => {
+  installed();
+  const V = f('vmroot'), G = join(V, 'usr/local/lib/claude-vm'), WANTS = join(V, 'etc/systemd/system/multi-user.target.wants');
+  w(join(V, '.guest-test-root'));
+  exe(f('vmbin/systemctl'), 'echo "systemctl $*" >>"$FAKE/vmlog"; [ "$1" != stop ] || [ ! -f "$FAKE/vm-stop-fail" ]');
+  exe(f('vmbin/id'), 'echo 0');
+  exe(f('vm-sh'), `V="$FAKE/vmroot" c="$1"
+c="\${c//\\/usr\\/local\\/lib\\/claude-vm/$V/usr/local/lib/claude-vm}" c="\${c#sudo }" c="\${c//sleep 2/sleep 0}"
+printf '%s\\n' "$1" >"$FAKE/vm-sh-cmd"
+# the VM sees its own paths: the tree prefix taken off its output
+env -i PATH="$FAKE/vmbin:/usr/bin:/bin" GUEST_ROOT="$V" FAKE="$FAKE" TMPDIR="\${TMPDIR:-$FAKE}" bash -c "$c" 2>&1 | sed "s|$V||g"
+exit "\${PIPESTATUS[0]}"`);
+  const tree = (d) => fs.readdirSync(d, { recursive: true }).map(String).sort();
+  // the VM as an older install left it: a stale file and hook, a session's link into the folder, an enabled session
+  w(join(G, 'guest-setup.sh'), 'old\n');
+  w(join(G, 'stale.sh'), 's\n');
+  w(join(G, 'hooks/all/gone.py'), 'g\n');
+  fs.mkdirSync(join(V, 'usr/local/bin'), { recursive: true });
+  fs.symlinkSync(join(G, 'qrun.sh'), join(V, 'usr/local/bin/qrun'));
+  fs.mkdirSync(WANTS, { recursive: true });
+  fs.symlinkSync('/etc/systemd/system/claude-rc@.service', join(WANTS, 'claude-rc@saku.service'));
+  const ino = fs.statSync(G).ino;
+  fs.rmSync(f('setup-sha'));
+  let a = install();
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify', a.out);
+  assert.match(a.out, /^claude-vm-install: session units stopped and their links removed for the guest update\nclaude-vm-install: guest files updated in place in \/usr\/local\/lib\/claude-vm \(its audit watch kept\)$/m);
+  const cmd = read(f('vm-sh-cmd'));
+  assert.ok(cmd.indexOf('/usr/local/lib/claude-vm.new/guest-setup.sh --stop-sessions && /usr/local/lib/claude-vm.new/guest-update.sh /usr/local/lib/claude-vm;') > 0, cmd);
+  assert.doesNotMatch(cmd, /mv \/usr\/local\/lib\/claude-vm /);
+  assert.equal(fs.statSync(G).ino, ino, 'the guest folder itself never moved');
+  assert.deepEqual(tree(G), tree(guestTar()));
+  assert.equal(read(join(G, 'guest-setup.sh')), read(join(VM, 'guest', 'guest-setup.sh')));
+  assert.ok(!fs.existsSync(`${G}.new`));
+  assert.deepEqual(fs.readdirSync(WANTS), []);
+  assert.ok(!fs.readdirSync(join(V, 'usr/local/bin')).includes('qrun'));
+  assert.deepEqual(read(f('vmlog')).split('\n').filter(Boolean), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service']);
+  assert.ok(log().some((l) => /guest-setup\.sh --stamp/.test(l)));
+  // the stop fails: the folder is left as it was, the guest setup never runs
+  w(join(G, 'stale.sh'), 's\n');
+  const before = tree(G);
+  w(f('vm-stop-fail'));
+  fs.rmSync(f('setup-sha'));
+  fs.rmSync(f('log'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^guest-setup: FAIL: could not stop the session units: the guest files stay as they are$/m);
+  assert.equal(tail(a.out), 'claude-vm-install: FAIL: the session units in claude-vm could not be stopped (above), so its guest files in /usr/local/lib/claude-vm were not changed: fix it and run install again');
+  assert.deepEqual(tree(G), before);
+  assert.ok(!log().some((l) => /guest-setup\.sh --stamp/.test(l)));
+  fs.rmSync(f('vm-stop-fail'));
+  // the update fails (the folder is a link): named, the guest setup never runs
+  const Gx = `${G}-x`;
+  fs.renameSync(G, Gx);
+  fs.symlinkSync(Gx, G);
+  fs.rmSync(f('log'));
+  a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^guest-update: FAIL: \/usr\/local\/lib\/claude-vm is not a folder \(nothing changed\)$/m);
+  assert.equal(tail(a.out), 'claude-vm-install: FAIL: the guest files in /usr/local/lib/claude-vm in claude-vm could not be updated (above); its sessions stay stopped: fix it and run install again');
+  assert.deepEqual(tree(Gx), before);
+  assert.ok(!log().some((l) => /guest-setup\.sh --stamp/.test(l)));
+  // no folder yet (a first setup): a plain mv
+  fs.rmSync(G);
+  fs.rmSync(Gx, { recursive: true });
+  a = install();
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify', a.out);
+  assert.match(a.out, /^claude-vm-install: guest files put in \/usr\/local\/lib\/claude-vm \(a first setup\)$/m);
+  assert.deepEqual(tree(G), tree(guestTar()));
+  assert.ok(!fs.existsSync(`${G}.new`));
 });

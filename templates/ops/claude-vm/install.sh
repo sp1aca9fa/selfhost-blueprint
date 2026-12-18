@@ -780,9 +780,25 @@ else
     maint_on
     # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it, so each rm, tar and
     # mv in the guard's folder has a live parent in vmadmin's session when the stream walks it.
+    # vm-bundle criterion 4 (plan F7): the new tree goes to $GDIR.new; from it, before any file of $GDIR changes,
+    # guest-setup.sh --stop-sessions stops and disables the session units and removes their links into $GDIR (a
+    # failed stop ends here, $GDIR untouched); then guest-update.sh updates $GDIR in place (a plain mv when it is
+    # missing), so the G52 watch on $GDIR (a tree rule on its inode) stays loaded. ($GDIR.old: an older install's.)
     gtar | "${SSHVM[@]}" "sudo /bin/sh -c 'rm -rf $GDIR.new $GDIR.old && install -d -m 755 $GDIR.new && tar -xf - -C $GDIR.new && chmod 755 $GDIR.new && \
-{ [ ! -e $GDIR ] || mv $GDIR $GDIR.old; } && mv $GDIR.new $GDIR && rm -rf $GDIR.old; s=\$?; sleep 2; exit \$s'" ||
-      fail "cannot copy the guest files to $GDIR in $VM_NAME"
+$GDIR.new/guest-setup.sh --stop-sessions && $GDIR.new/guest-update.sh $GDIR; s=\$?; sleep 2; exit \$s'" >"$W/gcopy" 2>&1 || {
+      head -c 4000 "$W/gcopy" | tr -c '\11\12\40-\176' '?'
+      if grep -q '^guest-setup: FAIL: ' "$W/gcopy"; then fail "the session units in $VM_NAME could not be stopped (above), so its guest files in $GDIR were not changed: fix it and run install again"
+      elif grep -q '^guest-update: FAIL: ' "$W/gcopy"; then fail "the guest files in $GDIR in $VM_NAME could not be updated (above); its sessions stay stopped: fix it and run install again"
+      else fail "cannot copy the guest files to $GDIR in $VM_NAME"; fi
+    }
+    grep -qx 'guest-setup: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)' "$W/gcopy" ||
+      fail "the guest copy in $VM_NAME did not say its session units were stopped: run install again"
+    echo "$NAME: session units stopped and their links removed for the guest update"
+    if grep -qx "guest-update: OK: $GDIR updated in place (its audit watch kept)" "$W/gcopy"; then
+      echo "$NAME: guest files updated in place in $GDIR (its audit watch kept)"
+    elif grep -qx "guest-update: OK: $GDIR put in place (it did not exist)" "$W/gcopy"; then
+      echo "$NAME: guest files put in $GDIR (a first setup)"
+    else fail "the guest copy in $VM_NAME did not say $GDIR was updated: run install again"; fi
     "${SSHVM[@]}" "$GRUN" </dev/null | tee "$W/gout" || fail "the guest setup in $VM_NAME failed (above): fix it and run install again"
     ! grep -qF "take effect at the VM's next boot" "$W/gout" || RBW="its guest setup changed the locked audit rules"
   fi
