@@ -50,7 +50,30 @@ if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
   echo "$NAME: OK: the git wrapper and its diversion removed; /usr/bin/git is the package's"
   exit 0
 fi
-[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256> | --remove-git-wrapper" >&2; exit 2; }
+# vm-bundle criterion 4 (plan F7): `guest-setup.sh --stop-sessions`, run by install.sh from the new tree
+# (/usr/local/lib/claude-vm.new) before guest-update.sh changes any file of /usr/local/lib/claude-vm: every session
+# unit disabled (its links removed, as above) and stopped, then the session-facing links into that folder (qrun,
+# push-request, todo-file) removed, and the stamp, so no session runs on a tree being updated and a cut-off update
+# is set up again by the next install. The links and units come back from this script's --stamp run, then verify
+# and enable. A stop that fails leaves the links and the folder as they were (the install stops before its update).
+if [ $# = 1 ] && [ "$1" = --stop-sessions ]; then
+  [ "$(id -u)" = 0 ] || fail "run as root"
+  units=()
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+    [ -e "$x" ] || [ -L "$x" ] || continue
+    printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
+  done
+  [ "${#units[@]}" = 0 ] || unlink_units "${units[@]}" || fail "could not disable ${units[*]}: the guest files stay as they are"
+  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the guest files stay as they are"
+  rm -f "$STAMP"
+  # the links point at the installed folder, never at this script's .new copy
+  for l in qrun.sh:qrun push-request.sh:push-request todo-file.py:todo-file; do
+    [ "$(readlink "$R/usr/local/bin/${l#*:}" 2>/dev/null)" != "${GLIB%.new}/${l%%:*}" ] || rm -f "$R/usr/local/bin/${l#*:}" || fail "could not remove /usr/local/bin/${l#*:}"
+  done
+  echo "$NAME: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)"
+  exit 0
+fi
+[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256> | --remove-git-wrapper | --stop-sessions" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
@@ -631,6 +654,34 @@ record_gitdirs
 write_binds
 # a git timeout anywhere this run (a check read as "absent") leaves no stamp and no OK (W98 fix 1 item 3)
 gt_ok
+
+# vm-bundle criterion 4 (plan F10): every G52 watch loaded, checked as verify checks it (guest-common.sh
+# watches_missing), so a path swapped under a watch (its rule dropped with the inode) is found by the install, not
+# by the verify after it. Audit not locked (exactly `enabled 0` or `1`): the rules are loaded again and checked
+# again; still missing fails. Locked, or the lock unreadable (fail closed, as above): the reboot-pending mark of this
+# boot and the line install.sh turns into its reboot under the guard's mark. No listing, or no rules file: FAIL.
+wrc=0; watches_missing "$R/etc/audit/rules.d/99-claude-guard.rules" || wrc=$?
+if [ "$wrc" = 1 ]; then
+  wl="$(watches_named)"
+  lk="$(auditctl -s 2>/dev/null)" || lk=""
+  if grep -qx 'enabled [01]' <<<"$lk"; then
+    CHANGED=1
+    augenrules --load >/dev/null || fail "augenrules could not load the audit rules ($wl not loaded)"
+    wrc=0; watches_missing "$R/etc/audit/rules.d/99-claude-guard.rules" || wrc=$?
+    [ "$wrc" != 1 ] || fail "G52 audit watches not loaded after augenrules --load: $(watches_named) (journalctl -u auditd)"
+  elif reboot_pending; then
+    # a mark of this boot (or an unknown one) already there: the install reboots for it (install.sh mark_read)
+    echo "$NAME: $(grep -c . <<<"$WM_MISS") G52 audit watches not loaded ($wl); the reboot already pending loads them"
+  else
+    mark_reboot || fail "cannot write ${RBMARK#"$R"} (the install would not reboot to load the watches: $wl)"
+    echo "$NAME: $(grep -c . <<<"$WM_MISS") G52 audit watches not loaded ($wl); the loaded rules are locked, so they take effect at the VM's next boot (the install reboots it now)"
+  fi
+fi
+case "$wrc" in
+  0) echo "$NAME: G52 audit watches loaded: all $WM_N (the -w lines of claude-guard.rules)" ;;
+  2) fail "/etc/audit/rules.d/99-claude-guard.rules is unreadable or has no -w line" ;;
+  3) fail "auditctl -l gave no listing ($WM_WHY), so the G52 audit watches cannot be checked: journalctl -u auditd" ;;
+esac
 
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = private ] || continue

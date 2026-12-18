@@ -405,6 +405,9 @@ test('guest-setup: snapd purged where it is installed (its own updates read as t
   refused('rules loaded, not locked', () => { fs.rmSync(f('audit-status')); w(f('audit-enabled'), '1'); w(f('audit-rules'), '-w /etc/claude-vm -p wa -k g52-guard\n'); });
   refused('a syscall rule loaded', () => w(f('audit-rules'), '-a always,exit -F arch=b64 -S init_module -F key=g52-mod\n'));
   // not locked and no guard rule loaded: purged
+  // vm-bundle criterion 4: the setup ends by checking the G52 watches in auditctl -l; the fixed listing these cases
+  // set is the VM's before its rules load, so here the load replaces it (as the kernel's listing then shows them)
+  exe(join(BIN, 'augenrules'), `${FAKES.augenrules}\nrm -f "$FAKE/audit-rules" "$FAKE/audit-l-err" "$FAKE/audit-l-rc"`);
   const purged = (why, arrange) => {
     exe(join(BIN, 'snap'), 'exit 0');
     w(f('audit-enabled'), '1');
@@ -4925,3 +4928,185 @@ test('C2 vm-wall-check --proxy: the direct web way refused, the proxy reached an
     assert.match(o.out, /bad tailnet name, ports or option|usage:/, opts.join(' '));
   }
 });
+
+// vm-bundle criterion 4 (plan F7): guest-update.sh updates the guest folder in place, so its inode (and the G52 tree
+// rule `-w /usr/local/lib/claude-vm` on it) stays; a missing folder (a first setup) is a plain mv.
+const gupdate = (dir) => {
+  const p = spawnSync(...capped(60, join(ALLOW, 'bash'), [join(GUEST, 'guest-update.sh'), dir]), { cwd: T, encoding: 'utf8', env: ENV() });
+  return { code: p.status, out: p.stdout + p.stderr };
+};
+const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+const treeOf = (d) => {
+  const out = {};
+  const walk = (p) => {
+    for (const n of fs.readdirSync(p).sort()) {
+      const x = join(p, n), s = fs.lstatSync(x), k = x.slice(d.length);
+      if (s.isSymbolicLink()) out[k] = `link ${fs.readlinkSync(x)}`;
+      else if (s.isDirectory()) { out[k] = `dir ${s.mode & 0o7777}`; walk(x); }
+      else out[k] = `file ${s.mode & 0o7777} ${read(x)}`;
+    }
+  };
+  walk(d);
+  return out;
+};
+
+test('vm-bundle criterion 4: guest-update.sh updates the folder in place (same inode, exactly the new tree: extras, dotfiles, file<->folder swaps), .new gone; missing: a plain mv', () => {
+  const D = join(T, 'upd', 'claude-vm'), N = `${D}.new`;
+  // installed: a file kept, a stale file and dotfile, a folder with a stale file, a folder that becomes a file, a
+  // file that becomes a folder, a link that becomes a file, a leftover .old- folder of a cut-off run
+  w(join(D, 'guest-setup.sh'), 'old\n');
+  w(join(D, 'stale.sh'), 's\n');
+  w(join(D, '.stale-dot'), 'd\n');
+  w(join(D, 'hooks/all/a.py'), 'old a\n');
+  w(join(D, 'hooks/all/gone.py'), 'g\n');
+  w(join(D, 'was-dir/x'), 'x\n');
+  w(join(D, 'was-file'), 'f\n');
+  fs.symlinkSync('guest-setup.sh', join(D, 'was-link'));
+  w(join(D, '.old-hooks/junk'), 'j\n');
+  fs.chmodSync(D, 0o700);
+  // the new tree as install unpacks it
+  w(join(N, 'guest-setup.sh'), 'new\n');
+  fs.chmodSync(join(N, 'guest-setup.sh'), 0o755);
+  w(join(N, 'hooks/all/a.py'), 'new a\n');
+  w(join(N, 'hooks/tora-v2/b.py'), 'b\n');
+  w(join(N, 'was-dir'), 'now a file\n');
+  w(join(N, 'was-file/y'), 'y\n');
+  w(join(N, 'was-link'), 'now a file\n');
+  w(join(N, '.keep-dot'), 'k\n');
+  fs.symlinkSync('guest-setup.sh', join(N, 'a-link'));
+  fs.chmodSync(N, 0o755);
+  const want = treeOf(N), ino = fs.statSync(D).ino;
+  let a = gupdate(D);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `guest-update: OK: ${D} updated in place (its audit watch kept)\n`);
+  assert.equal(fs.statSync(D).ino, ino, 'the folder itself never moved');
+  assert.deepEqual(treeOf(D), want);
+  assert.equal(fs.statSync(D).mode & 0o7777, 0o755);
+  assert.ok(!fs.existsSync(N));
+  // no folder yet (a first setup): .new moved as a whole
+  fs.rmSync(D, { recursive: true });
+  w(join(N, 'guest-setup.sh'), 'first\n');
+  const ino2 = fs.statSync(N).ino, want2 = treeOf(N);
+  a = gupdate(D);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, `guest-update: OK: ${D} put in place (it did not exist)\n`);
+  assert.equal(fs.statSync(D).ino, ino2);
+  assert.deepEqual(treeOf(D), want2);
+  assert.ok(!fs.existsSync(N));
+  // refused, nothing changed: no .new; the folder a link; a path not to a folder named claude-vm, relative, or with ..
+  const before = treeOf(D);
+  a = gupdate(D);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(a.out, `guest-update: FAIL: ${N} is not a folder (nothing changed)\n`);
+  const L = join(T, 'upd2', 'claude-vm'), other = join(T, 'elsewhere');
+  w(join(other, 'keep'), 'k\n');
+  w(join(`${L}.new`, 'x'), 'x\n');
+  fs.symlinkSync(other, L);
+  a = gupdate(L);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(a.out, `guest-update: FAIL: ${L} is not a folder (nothing changed)\n`);
+  assert.deepEqual(fs.readdirSync(other), ['keep']);
+  for (const bad of ['/', join(T, 'upd', 'other'), 'upd/claude-vm', `${T}/upd/../upd/claude-vm`, `${D}/`]) {
+    a = gupdate(bad);
+    assert.equal(a.code, 1, `${bad}: ${a.out}`);
+    assert.match(a.out, /^guest-update: FAIL: '.*' is not an absolute path to a folder named claude-vm\n$/, bad);
+  }
+  assert.deepEqual(treeOf(D), before);
+});
+
+test('vm-bundle criterion 4: guest-setup --stop-sessions disables and stops every session unit, then removes their links into the guest folder and the stamp; a failed stop leaves them', () => {
+  const wants = r('etc/systemd/system/multi-user.target.wants');
+  fs.mkdirSync(wants, { recursive: true });
+  for (const u of ['claude-rc@saku.service', 'claude-tmux@saku.service', 'claude-rc@gone-repo.service']) fs.symlinkSync(`/etc/systemd/system/${u.replace(/@.*\./, '@.')}`, join(wants, u));
+  fs.symlinkSync('/etc/systemd/system/claude-guard-stream.service', join(wants, 'claude-guard-stream.service'));
+  fs.mkdirSync(r('usr/local/bin'), { recursive: true });
+  fs.symlinkSync(join(LIBD, 'qrun.sh'), r('usr/local/bin/qrun'));
+  fs.symlinkSync(join(LIBD, 'todo-file.py'), r('usr/local/bin/todo-file'));
+  fs.symlinkSync('/opt/other/push-request.sh', r('usr/local/bin/push-request')); // not the guest folder's: kept
+  fs.symlinkSync(join(LIBD, 'vm-verify.sh'), r('usr/local/bin/vm-verify')); // not a session link: kept
+  w(r('var/lib/claude-vm/setup.sha'), `${STAMP}\n`);
+  const stop = () => run('guest-setup.sh', ['--stop-sessions']);
+  // the stop fails: the links and the stamp stay (install stops before its update)
+  w(f('stop-fail'));
+  let a = stop();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(a.out, 'guest-setup: FAIL: could not stop the session units: the guest files stay as they are\n');
+  assert.ok(fs.lstatSync(r('usr/local/bin/qrun')).isSymbolicLink());
+  assert.ok(fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  fs.rmSync(f('stop-fail'));
+  for (const u of ['claude-rc@saku.service', 'claude-tmux@saku.service', 'claude-rc@gone-repo.service']) if (!fs.existsSync(join(wants, u))) fs.symlinkSync('/x', join(wants, u));
+  fs.rmSync(f('log'));
+  a = stop();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(a.out, 'guest-setup: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)\n');
+  assert.deepEqual(fs.readdirSync(wants), ['claude-guard-stream.service']);
+  // disabled (links removed, then pid 1 reloaded), every loaded session unit stopped; nothing else
+  assert.deepEqual(log(), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service']);
+  for (const l of ['qrun', 'todo-file']) assert.ok(!fs.existsSync(r(`usr/local/bin/${l}`)) && !isLink(r(`usr/local/bin/${l}`)), l);
+  assert.equal(fs.readlinkSync(r('usr/local/bin/push-request')), '/opt/other/push-request.sh');
+  assert.equal(fs.readlinkSync(r('usr/local/bin/vm-verify')), join(LIBD, 'vm-verify.sh'));
+  assert.ok(!fs.existsSync(r('var/lib/claude-vm/setup.sha')));
+  // nothing to stop (a first setup): the same OK
+  fs.rmSync(f('log'));
+  a = stop();
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(log(), ['systemctl stop claude-rc@*.service claude-tmux@*.service']);
+});
+
+// vm-bundle criterion 4 (plan F10): guest-setup ends by checking every G52 watch as verify does (watches_missing).
+test('vm-bundle criterion 4: guest-setup checks the G52 watches at its end: locked and one missing, the mark and the reboot line; unlocked, reloaded; still missing or no listing, FAIL', () => {
+  bootId(BOOT);
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  const n = read(join(GUEST, 'claude-guard.rules')).split('\n').filter((l) => l.startsWith('-w ')).length;
+  assert.match(a.out, new RegExp(`^guest-setup: G52 audit watches loaded: all ${n} \\(the -w lines of claude-guard\\.rules\\)$`, 'm'));
+  assert.equal(read(f('audit-enabled')), '2\n');
+  const loaded = read(f('audit-loaded'));
+  const gone = loaded.split('\n').find((l) => l.startsWith('-w /usr/local/lib/claude-vm '));
+  assert.ok(gone);
+  // locked, the guard folder's watch dropped (its inode freed by a swap): the mark of this boot and the reboot line
+  w(f('audit-rules'), loaded.split('\n').filter((l) => l !== gone).join('\n'));
+  fs.rmSync(GSTAMP());
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^guest-setup: 1 G52 audit watches not loaded \(-w \/usr\/local\/lib\/claude-vm -k g52-guard\); the loaded rules are locked, so they take effect at the VM's next boot \(the install reboots it now\)$/m);
+  assert.doesNotMatch(a.out, /G52 audit watches loaded: all/);
+  assert.equal(read(RBM()), `${BOOT}\n`);
+  assert.ok(fs.existsSync(GSTAMP()));
+  // the mark already there: no second reboot line
+  fs.rmSync(GSTAMP());
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^guest-setup: 1 G52 audit watches not loaded \(-w \/usr\/local\/lib\/claude-vm -k g52-guard\); the reboot already pending loads them$/m);
+  assert.doesNotMatch(a.out, LOCKED_LINE);
+  fs.rmSync(RBM());
+  // not locked: augenrules loads them again, then all are there
+  fs.rmSync(f('audit-rules'));
+  w(f('audit-loaded'), loaded.split('\n').filter((l) => l !== gone).join('\n'));
+  w(f('audit-enabled'), '1\n');
+  fs.rmSync(GSTAMP());
+  fs.rmSync(f('log'));
+  a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(log().includes('augenrules --load'), log().join('\n'));
+  assert.match(a.out, new RegExp(`^guest-setup: G52 audit watches loaded: all ${n} `, 'm'));
+  assert.ok(!fs.existsSync(RBM()));
+  // not locked, and still missing after the load: FAIL naming it, no stamp
+  w(f('audit-rules'), loaded.split('\n').filter((l) => l !== gone).join('\n'));
+  w(f('audit-enabled'), '1\n');
+  fs.rmSync(GSTAMP());
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'guest-setup: FAIL: G52 audit watches not loaded after augenrules --load: -w /usr/local/lib/claude-vm -k g52-guard (journalctl -u auditd)');
+  assert.ok(!fs.existsSync(GSTAMP()));
+  assert.ok(!fs.existsSync(RBM()));
+  // no listing: FAIL, never taken as loaded
+  w(f('audit-rules'), '');
+  w(f('audit-l-err'), 'Error sending rule list data request\n');
+  w(f('audit-l-rc'), '1');
+  a = setup();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'guest-setup: FAIL: auditctl -l gave no listing (exit 1: Error sending rule list data request), so the G52 audit watches cannot be checked: journalctl -u auditd');
+  assert.ok(!fs.existsSync(GSTAMP()));
+});
+
