@@ -3445,9 +3445,14 @@ test('W173: rehearse.mjs and vm-verify.sh hold the same trust, consent and dialo
 
 // vm-bundle fix round 2 item 5: rehearse.mjs's pty driver, run on a fake claude (a pty program drawing scripted screens,
 // its waits scaled by DRIVE_SCALE): it polls to 20 s (a prompt drawn at 12 s after a warning gets its Enter on Yes,
-// where the old single read at 10 s sent nothing), and it reads only the latest screen (a prompt cleared after a Down
-// is gone: 1 Down and no Enter, where the old reading of all output saw it still and sent a second Down).
-test('vm-bundle fix 2 item 5: rehearse.mjs polls to 20 s and reads only the latest screen', async () => {
+// where the old single read at 10 s sent nothing), and a prompt cleared after a Down is gone (1 Down and no Enter).
+// vm-bundle approach 2 (rereview 2 finding 4): the driver keeps a terminal grid, so the screen is what a terminal shows:
+// `lost` (an Enter ignored leaves the prompt shown: trust prompt still shown, where the latest-output model read an
+// empty screen), `rows` (a Down that redraws only the option rows, as Ink does: Enter after 1 Down, where the old model
+// read the prompt gone), `erase` (Ink's erase after Enter: the prompt gone), plan-2 review finding 3 `wrap` (a border
+// of 160 columns, xterm's pending wrap: Ink's erase leaves no row), finding 4 `esc` (the kitty keyboard, query and
+// synchronized-output sequences Claude Code writes, decoded by prefix: none moves the text, none is unhandled).
+test('vm-bundle fix 2 item 5, approach 2 finding 4: rehearse.mjs polls to 20 s and reads a terminal grid', async () => {
   const rh = read(join(GUEST, '..', 'signin-proxy', 'rehearse.mjs'));
   const src = rh.match(/function drive\(\) \{ return String\.raw`([\s\S]*?)`; \}/)[1];
   const c = (n) => rh.match(new RegExp(`const ${n} = '([^']+)';`))[1];
@@ -3460,6 +3465,10 @@ CLR = '\\x1b[2J\\x1b[H'
 HEAD = ' Accessing workspace:\\r\\n Quick safety check: Is this a project you created or one you trust?\\r\\n'
 NO = HEAD + ' \\u276f No, exit\\r\\n   Yes, I trust this folder\\r\\n enter to confirm \\u00b7 esc to cancel\\r\\n'
 YES = HEAD + ' \\u276f 1. Yes, I trust this folder\\r\\n   2. No, exit\\r\\n enter to confirm \\u00b7 esc to cancel\\r\\n'
+WRAP = '\\u2500' * 160 + '\\r\\n' + YES
+ESCF = '\\x1b[?u\\x1b[c\\x1b[6n\\x1b[>4;2m\\x1b[?2026h' + HEAD + '\\x1b[>1u \\u276f 1. Yes, I trust this folder\\r\\n   2. No, exit\\r\\n enter to confirm \\u00b7 esc to cancel\\r\\n\\x1b[?2026l\\x1b(B\\x1b[<u'
+ROWS = '\\x1b[3A\\r\\x1b[2K   No, exit\\r\\n\\x1b[2K \\u276f Yes, I trust this folder\\r\\n\\x1b[2B'
+def erase(n): return ''.join('\\x1b[2K' + ('\\x1b[1A' if i < n - 1 else '') + '\\x1b[G' for i in range(n))
 def w(s): os.write(1, s.encode())
 def keys(sec):
     end = time.time() + sec * K
@@ -3467,13 +3476,18 @@ def keys(sec):
         r, _, _ = select.select([0], [], [], 0.05)
         if r: return os.read(0, 64)
     return b''
-if sc == 'gone': w(NO)
+if sc in ('gone', 'rows'): w(NO)
+elif sc in ('lost', 'erase'): w(YES)
+elif sc == 'wrap': w(WRAP)
+elif sc == 'esc': w(ESCF)
 elif sc == 'late': w('Warning: a setting is unknown\\r\\n'); keys(12)
 elif sc == 'partial': w(' Accessing workspace:\\r\\n'); keys(7.5)
 if sc in ('late', 'partial'): w(CLR + YES)
 while True:
     k = keys(100)
-    if b'\\x1b[B' in k: w(CLR + 'Something else\\r\\n')
+    if b'\\x1b[B' in k: w(ROWS if sc == 'rows' else CLR + 'Something else\\r\\n')
+    elif b'\\r' in k and sc == 'lost': pass
+    elif b'\\r' in k and sc in ('erase', 'wrap'): w(erase(7 if sc == 'wrap' else 6) + '> status\\r\\n')
     elif b'\\r' in k: w(CLR + '> status\\r\\n')
 `);
   const run = (sc) => new Promise((res) => {
@@ -3484,7 +3498,8 @@ while True:
     p.on('close', () => { try { res(JSON.parse(o)); } catch { res({ error: e || o }); } });
   });
   try {
-    const [late, gone, partial] = await Promise.all(['late', 'gone', 'partial'].map(run));
+    const SC = ['late', 'gone', 'partial', 'lost', 'rows', 'erase', 'wrap', 'esc'];
+    const all = await Promise.all(SC.map(run)), [late, gone, partial, lost, rows, erase, wrap, esc] = all;
     assert.equal(late.key, 'Enter sent on Yes after 0 Down', JSON.stringify(late));
     assert.equal(late.trust_after, false, JSON.stringify(late));
     assert.equal(late.after, '> status', JSON.stringify(late));
@@ -3493,6 +3508,21 @@ while True:
     // item 4's rule: the title alone at 5 s and 6 s, the whole prompt from 7.5 s: Enter on Yes once two reads agree
     assert.equal(partial.key, 'Enter sent on Yes after 0 Down', JSON.stringify(partial));
     for (const x of [late, gone, partial]) assert.equal(x.dead, false, JSON.stringify(x));
+    // approach 2, finding 4: an Enter the prompt ignored leaves it shown
+    assert.equal(lost.key, 'Enter sent on Yes after 0 Down', JSON.stringify(lost));
+    assert.equal(lost.trust_after, true, JSON.stringify(lost));
+    // a Down that redraws only the option rows: the prompt is still whole, Yes now selected
+    assert.equal(rows.key, 'Enter sent on Yes after 1 Down', JSON.stringify(rows));
+    assert.equal(rows.after, '> status', JSON.stringify(rows));
+    // Ink's erase after Enter (guard), and with a 160-column border (finding 3: pending wrap, no row left)
+    for (const x of [erase, wrap]) {
+      assert.equal(x.key, 'Enter sent on Yes after 0 Down', JSON.stringify(x));
+      assert.equal(x.trust_after, false, JSON.stringify(x));
+      assert.equal(x.after, '> status', JSON.stringify(x));
+    }
+    // finding 4: kitty keyboard, queries and synchronized output move no text
+    assert.equal(esc.key, 'Enter sent on Yes after 0 Down', JSON.stringify(esc));
+    for (const [i, x] of all.entries()) assert.deepEqual([SC[i], x.dead, x.unhandled], [SC[i], false, []], JSON.stringify(x));
   } finally { fs.rmSync(D, { recursive: true, force: true }); }
 });
 

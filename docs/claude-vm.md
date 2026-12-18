@@ -123,16 +123,29 @@ the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf
 
 Before it changes the guest folder, the install stops the sync's timer (it stays enabled and in
 `selfhost-apps.target`, so box-stop's check holds) and waits for a sync run under way (11 minutes at most, the
-service's 10-minute timeout plus a margin; still running is a FAIL that changed nothing in the VM). The timer
-starts again after the guest setup, or on the install's way out when it stops early (a FAIL, or a hangup,
-Ctrl-C or TERM; a start that fails there prints a warning after the FAIL); while it is stopped the install
-keeps a mark, `/run/selfhost-box/claude-vm-install.sync-stopped` (vm-bundle fix round 2 items 1 and 2). An
-install killed outright, or a failed start, leaves the timer stopped: `claude-vm-check`
-alerts hourly, once a day, `sync-timer-off` ("the sync's timer is off (an install stopped after turning it
-off?): sudo claude-vm-install") whenever the timer is installed but not both enabled and active, except under
-an install's mark less than an hour old. In the VM, `vm-sync-ops` refuses every op while the guest setup stamp
-(`/var/lib/claude-vm/setup.sha`) is missing, so no sync runs on half-updated files (vm-bundle fix round 1
-item 3).
+service's 10-minute timeout plus a margin; still running is a FAIL that changed nothing in the VM). In the VM,
+`vm-sync-ops` refuses every op while the guest setup stamp (`/var/lib/claude-vm/setup.sha`) is missing, so no
+sync runs on half-updated files (vm-bundle fix round 1 item 3).
+
+From its stage 1 (past its refusals) to its exit, an install holds a lock, `/run/selfhost-box/claude-vm-install.lock`
+(root's 600, shared, so a second install shows too; the file's time is the first install's start); an uninstall
+holds it from its start. The kernel drops it however the install ends (vm-bundle approach 2). The install never
+leaves an enabled sync timer stopped: it starts it after the guest setup, or on its way out when it stops early (a
+FAIL, a hangup, Ctrl-C or TERM; a start that fails there prints a warning after the FAIL). It leaves the timer
+alone while box-stop runs (box-stop's lock held), while another install holds the lock (that one starts it at its
+end), on a refusal, and in an uninstall. After `box-stop --stop-only`, an install that passes its refusals starts
+the sync with the other apps still stopped. An uninstall removes the sync's unit files right after it turns the
+timer off, so one stopped part way leaves no timer to start again.
+
+`claude-vm-check` reads the lock hourly (a short try of the lock; a try that fails is read as no install, with a
+line naming the lock). While an install under 2 h holds it, the sync's last run is not judged and a timer off
+gets a line only. Otherwise a timer installed and set up but not both enabled and active alerts once a day,
+`sync-timer-off`: with an install over 2 h ("the sync's timer is off and an install has run for over 2 h
+(stuck?)"), with an unreadable or future lock time, or with no install under way ("the sync's timer is off with
+no install under way (an install cut off, a stop by hand, or box-stop --stop-only, whose apps stay off until a
+boot or their start): sudo claude-vm-install starts it again"); while box-stop runs, a line instead. A timer never
+enabled with no guest setup recorded (`claude-vm-guest-sha` missing: a first install not yet at the sync) and a
+sync not installed (no unit file) are not alerted.
 
 After a good guest setup the install records its hash in the box's state (`claude-vm-guest-sha`, root's 644;
 part of the sync's to-do key, section 5) and then reads each to-do list's copy and id index in the VM
@@ -605,8 +618,14 @@ and FAILs with `trust prompt: could not select Yes (n Down sent)` and the screen
 Enter too, must still show the trust prompt and no consent text; else no Enter and the FAIL says
 `consent text shown` or `the trust prompt gone` (vm-bundle fix round 1 item 2). The line Enter was sent on
 is printed: `interactive: Enter sent on '<line>' after n Down`. The verdict is read 30 s after the start.
-`rehearse.mjs --interactive` drives the same way, judging each step only on the screen drawn since its
-last key (or its last clear-screen), so a prompt that went away counts as gone (fix round 2 item 5).
+`rehearse.mjs --interactive` drives the same way on a pty of verify's size, reading it into a terminal grid
+as tmux does (cursor moves, erases, scrolling, pending wrap at the last column, the alternate screen), so a
+prompt Ink redraws in part after a Down still reads whole, and one erased reads as gone (vm-bundle approach 2;
+on 2.1.352 the old reading of the latest output saw the prompt gone after the Down). Sequences with no effect on
+the text (colors, modes, queries, the kitty keyboard) are ignored by name; any other is named in the arm's line
+(`unhandled: ...`). The pty answers no query and sets no `TMUX`, so the rehearsal shows how Claude Code draws on a
+plain xterm-256color terminal, judged as verify judges a screen. On 2.1.352 no consent dialog shows (auto mode is
+its default), so the "never answered" arm reads `alive, no key sent`.
 
 It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`. A verify stopped
 part way puts both walls back on its way out. A FAIL with "tell Claude" and `cause:` lines comes from

@@ -61,18 +61,25 @@ IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-a
 V=(virsh -c qemu:///system)
 CHANGED=0
 W="$(mktemp -d)"
-# One exit trap: the work folder; the guard's maintenance mark while RMMNT=1 (maint_on); the sync's timer, started
-# again while SYNCSTOP=1 (install stopped it for a guest update, vm-bundle fix round 2 item 1), with its mark. A
-# hangup, Ctrl-C or kill (TERM) exits through it too.
-RMMNT=0 SYNCSTOP=0
+# One exit trap: the work folder; the guard's maintenance mark while RMMNT=1 (maint_on); the install lock (inst_lock)
+# closed; the sync's timer. A hangup, Ctrl-C or kill (TERM) exits through it too.
+# vm-bundle approach 2 (rereview 2 finding 2): from stage 1 on (SYNCOWN=1, a real install; plan-2 review finding 1: never
+# on a refusal, which changes nothing, and never in an uninstall) an install never exits leaving an enabled sync timer
+# stopped, whatever stopped it (its own guest update, an earlier install killed past this trap): it starts it, quiet, so
+# a FAIL stays the last line; a start that fails prints a warning (claude-vm-check alerts at its next hourly run). Not
+# while another install holds the install lock (review finding 6: that one owns the timer and starts it at its own end)
+# or while box-stop runs (its lock held): a line after the FAIL says so. The end below decides once (SYNCOWN=0 when it
+# left the timer stopped, so the trap does not say it twice).
+RMMNT=0 SYNCOWN=0 LK=""
 on_exit() {
   rm -rf "$W"
   [ "$RMMNT" = 0 ] || rm -f "$RUN/claude-vm-guard.maint"
-  # quiet when it starts, so a FAIL stays the last line; a start that fails keeps the mark, and claude-vm-check
-  # alerts (sync-timer-off) once it is an hour old
-  if [ "$SYNCSTOP" = 1 ]; then
-    if systemctl start claude-vm-sync.timer >/dev/null 2>&1; then rm -f "$SYNCSTOPPED"
-    else echo "$NAME: warning: cannot start the sync's timer again (sudo systemctl start claude-vm-sync.timer)"; fi
+  [ -z "$LK" ] || exec {LK}>&-
+  if [ "$SYNCOWN" = 1 ] && [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] &&
+    ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
+    if lock_held "$INSTLOCK" -x 2; then echo "$NAME: the sync's timer is left stopped for the other install under way, which starts it at its end"
+    elif lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is left stopped while box-stop runs"
+    else systemctl start claude-vm-sync.timer >/dev/null 2>&1 || echo "$NAME: warning: cannot start the sync's timer again (sudo systemctl start claude-vm-sync.timer)"; fi
   fi
 }
 trap on_exit EXIT
@@ -82,6 +89,35 @@ trap 'exit 143' TERM
 
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 change() { CHANGED=1; act "$@"; }
+# vm-bundle approach 2: the install lock (claude-vm-common.sh INSTLOCK), held from here to the exit (the trap closes it);
+# real runs only. Plan-2 review finding 6: tried exclusive first (2 s: claude-vm-check's probe holds it a moment), so the
+# first install stamps its start as the file's time, then kept shared (two installs both show); one that finds another
+# install holding it keeps it shared without the stamp. Cannot open or take it: a warning (claude-vm-check may then
+# alert on the sync's timer during this install), never a FAIL.
+inst_lock() {
+  local um
+  [ "$DRY" = 0 ] || return 0
+  um="$(umask)"
+  umask 077
+  if ! mkdir -p "$RUN" 2>/dev/null || ! { exec {LK}>>"$INSTLOCK"; } 2>/dev/null; then
+    umask "$um"; LK=""
+    echo "$NAME: warning: cannot open ${INSTLOCK#"$R"}: claude-vm-check may alert on the sync's timer during this install"; return 0
+  fi
+  umask "$um"
+  chmod 600 "$INSTLOCK" 2>/dev/null || true
+  if flock -w 2 -x "$LK" 2>/dev/null; then touch -c "$INSTLOCK" 2>/dev/null || true; fi
+  flock -w 10 -s "$LK" 2>/dev/null ||
+    echo "$NAME: warning: cannot take ${INSTLOCK#"$R"}: claude-vm-check may alert on the sync's timer during this install"
+}
+# another_install: 0 when another install holds the install lock too (this one's own hold tried exclusive for 2 s, then
+# taken shared again: flock(2) converts a lock by dropping it first, so it is taken again whatever the try gave).
+another_install() {
+  local rc=1
+  [ -n "$LK" ] || return 1
+  flock -w 2 -x "$LK" 2>/dev/null || rc=0
+  flock -w 10 -s "$LK" 2>/dev/null || echo "$NAME: warning: the install lock ${INSTLOCK#"$R"} was lost"
+  return "$rc"
+}
 # going <unit>: a run under way; a oneshot's run is "activating", which is-active does not count (fix 9).
 going() { case "$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" in activating | deactivating) return 0 ;; esac; return 1; }
 # put <file> <dest> <mode>: installs it when the copy is missing, differs or has another mode.
@@ -120,12 +156,18 @@ SSHVM=()
 
 # --- uninstall: the reverse of stage 1. The table goes only once the VM is down. ---
 if [ "$UN" = 1 ]; then
+  inst_lock
   # The checks first (fix 1b item 20): a claude-vm-check run during the uninstall would reload the table or
   # alert on a VM being removed. A run under way is waited for (2 min at most), else nothing more goes.
   hasunits=0
   for u in "${UNITS[@]}" "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || hasunits=1; done
   # The sync first, a run under way waited for (2 min at most): its scripts go below.
   [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || change systemctl disable --now claude-vm-sync.timer
+  # vm-bundle approach 2 (plan-2 review finding 9): its unit files go right after, so an uninstall that stops below
+  # leaves no sync unit: claude-vm-check then reads the sync as not installed, never as a timer to start by an install.
+  x=0
+  for u in "${SYNCUNITS[@]}"; do [ ! -e "$SD/$u" ] || { change rm -f "$SD/$u"; x=1; }; done
+  [ "$x" = 0 ] || change systemctl daemon-reload
   if [ "$DRY" = 0 ]; then
     for ((i = 0; i < 60; i++)); do going claude-vm-sync.service || break; sleep 2; done
     ! going claude-vm-sync.service || fail "claude-vm-sync.service still runs after 2 minutes: nothing more removed; run this again"
@@ -369,6 +411,9 @@ if has_virsh; then
 fi
 
 # --- stage 1 ---
+# vm-bundle approach 2: the install lock and the sync's timer owned from here (on_exit), never on a refusal above.
+inst_lock
+[ "$DRY" = 1 ] || SYNCOWN=1
 [ "$NEWCONF" = 0 ] || { change install -D -m 644 "$VMCONF" "$VMCONF_REAL"; VMCONF="$VMCONF_REAL"; [ "$DRY" = 1 ] || VMCONF_REAL=""; }
 [ -n "${GUARD_HC_URL:-}" ] || { [ "$DRY$NEWCONF" != 11 ] || GHC="$GHC (a dry run writes no conf: run once without --dry-run, it writes the conf and stops here)"; fail "$GHC"; }
 
@@ -793,14 +838,10 @@ else
     # vm-bundle fix round 1 item 3: no sync run while the guest folder changes. The sync's timer is stopped first and a
     # run under way is waited for; the timer starts again below, once guest setup wrote its stamp again (vm-sync-ops
     # refuses every op while the stamp is missing). Fix round 2 item 1: stopped, never disabled (it keeps its enabled
-    # and selfhost-apps.target links, so box-stop's target check holds and a reboot starts it), and the exit trap
-    # starts it again on any exit before that (with $SYNCSTOPPED, which holds claude-vm-check's sync-timer-off alert
-    # for an hour). Item 2: the wait is 11 min, the service's TimeoutStartSec (10 min) and a margin.
-    if systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
-      mkdir -p "$RUN" && date +%s >"$SYNCSTOPPED" || fail "cannot write $SYNCSTOPPED: nothing changed in $VM_NAME"
-      SYNCSTOP=1
-      change systemctl stop claude-vm-sync.timer
-    fi
+    # and selfhost-apps.target links, so box-stop's target check holds and a reboot starts it); the exit trap starts
+    # it again on any exit before that, and claude-vm-check holds its alerts while the install lock is held (approach
+    # 2). Item 2: the wait is 11 min, the service's TimeoutStartSec (10 min) and a margin.
+    ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null || change systemctl stop claude-vm-sync.timer
     for ((i = 0; i < 330; i++)); do going claude-vm-sync.service || break; sleep 2; done
     ! going claude-vm-sync.service ||
       fail "claude-vm-sync.service still runs after 11 minutes: nothing changed in $VM_NAME (the sync's timer is started again); run install again"
@@ -910,16 +951,18 @@ if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
     echo "$NAME: the VM's direct web way is closed: the box's proxy (running, signed in) is its only way out"
   fi
 fi
-# The sync's timer once the VM has its side (vm-sync-ops.sh, above): enabled and started, or started again when the
-# guest update above stopped it or it is enabled but stopped (an install killed past its trap; what
-# claude-vm-check's sync-timer-off alert sends here). A start is no change to verify (CHANGED kept).
+# The sync's timer once the VM has its side (vm-sync-ops.sh, above): enabled and started, or started again when it is
+# enabled but stopped (the guest update above, or an install killed past its trap; what claude-vm-check's
+# sync-timer-off alert sends here). Not while box-stop runs (plan-2 review finding 1), nor while another install holds
+# the install lock (finding 6: that one starts it at its end). A start is no change to verify (CHANGED kept).
 if [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-sync.timer
-elif [ "$SYNCSTOP" = 1 ] || ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
+elif systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then :
+elif [ "$DRY" = 0 ] && lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is left stopped while box-stop runs"; SYNCOWN=0
+elif [ "$DRY" = 0 ] && another_install; then echo "$NAME: the sync's timer is left stopped for the other install under way, which starts it at its end"; SYNCOWN=0
+else
   act systemctl start claude-vm-sync.timer
   [ "$DRY" = 1 ] || echo "$NAME: the sync's timer started again"
 fi
-SYNCSTOP=0
-[ "$DRY" = 1 ] || rm -f "$SYNCSTOPPED"
 # W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
 # is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
 # logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,
