@@ -254,11 +254,22 @@ with an alert.
 Remote Control server per repo (`claude-rc@<repo>`), which the Claude app on the phone lists by the
 repo's name to start a session in. Token mode instead keeps a long-lived token and sessions in tmux (a
 terminal that stays open) reached over ssh. For ssh from the phone: Tailscale and Termius on the
-phone, a key made in Termius, its public line pasted into `claude-vm add-phone-key` on the box.
+phone, a key made in Termius, its public line pasted into `claude-vm add-phone-admin-key` on the box
+(it opens the owner's box account; keeping one is G62).
 With `SIGNIN_PROXY=on` (built, off until reviewed) the sign-in stays on the box in a proxy and the VM
 holds only fakes: `sudo claude-vm signin` and `signout` then run on the box ([claude-vm.md](claude-vm.md)
 section 11). It needs login mode; the box wall then opens the proxy's port to the VM alone. Switching
 off: the install stops the proxy, and `sudo claude-vm signout` ends the sign-in it still holds.
+
+**Claude's terminal (A123).** In login mode with `SIGNIN_PROXY=on`, the same Claude Code as on the PC (every
+slash command, the status line) in a terminal that stays open, one per repo (`claude-term@<repo>` in the
+VM), on the phone and the PC at once. The phone logs in to the box as `claude-phone`, whose one command
+hops on to the VM's attach; its key, pasted into `sudo claude-vm add-phone-key`, opens only that: no
+shell on the box or in the VM, no forwarding, Tailscale only. A key is in one route only: one already
+admin is refused (`make a second key in Termius for Claude's terminal; nothing added`). In the terminal,
+`!` and an editor are refused outside Claude's sandbox. Verify checks it on its own `verify: term:` lines,
+which never fail verify; `enable` starts it only when they passed, else says `the phone terminal stays
+off: verify's term checks did not pass (<reason>)`. Detail: [claude-vm.md](claude-vm.md) section 5.
 
 **The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
 reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
@@ -299,6 +310,9 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 |---|---|
 | First install, or after a new VM (about an hour, in order) | Copy `templates/ops/claude-vm/` to the box (scp); `sudo <copy>/install.sh --dry-run`, then `sudo <copy>/install.sh` (it prints one deploy key per private repo: add each on its GitHub page, write access off); `claude-vm setup-repos`; `claude-vm signin`, then once `claude-vm rc-first` (answer y, wait for the address, Ctrl-C; token mode: `claude-vm set-token`); `sudo claude-vm verify`; `sudo claude-vm enable` |
 | Look at it | `claude-vm status`; `claude-vm sync-status`; `sudo claude-vm-guard status` |
+| Claude's terminal: add the phone's key (once per phone) | a second key in Termius (not the admin one); `sudo claude-vm add-phone-key`, paste its public line: `added phone key SHA256:... (Claude's terminal only)` |
+| Claude's terminal from the phone | Termius host: the box's Tailscale name, port 22, user `claude-phone`, that key, no jump host, no agent forwarding; on the first connect compare the host key with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the box. A repo menu (`repo number: `) or, with one repo, Claude Code. `Ctrl-b d` detaches, `Ctrl-b c` starts another session |
+| Claude's terminal from the PC | `ssh -t box claude-vm term <repo>`: the same screen as the phone |
 | Hand a task to the VM | on the PC, a branch `pc/<task>`, committed: within a minute it is `box/pc/<task>` in the VM |
 | Take a task back from the VM | it arrives on the PC by itself as `box/vm/<task>`: a session on the PC merges it as usual. A held one (it changes Claude's settings, `CLAUDE.md` or the like) comes only as a text in `~/.local/state/pc-box-sync/review/<repo>/<task>.txt`: tell Claude |
 | Push a VM branch straight to GitHub | `box-push <repo> vm/<task>` (`<repo>` as in `repos.conf`), read the commits, type `yes`; a refused one goes through the PC instead |
@@ -316,6 +330,8 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status` and `sudo claude-vm-guard incident` (what happened, oldest first). |
 | "evidence copy failed", "nothing was copied" or "box journal was not copied" | Nothing stops; the trip itself is in the guard's record. "Nothing was copied": the box is short of room (under 2 GB free, or the incident folders past `INCIDENTS_MAX_GB`); free some before the reset, which then copies the VM's logs. Tell Claude. |
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
+| Phone lost or stolen | `sudo claude-vm phone-off` (ends `phone route: off`; a `FAIL` saying the box half is off: run it again once the VM answers). If it kept an admin key: remove its `phone` line from `~/.ssh/authorized_keys` (`claude-vm status` lists it as `phone admin key SHA256:...`). A new phone: `sudo claude-vm phone-on`, `sudo claude-vm-install`, `sudo claude-vm verify`, `sudo claude-vm enable`, then `sudo claude-vm add-phone-key` with its key |
+| `the phone terminal stays off: verify's term checks did not pass (...)` (from `enable`) | Remote Control runs as usual; tell Claude with the `verify: term:` lines. |
 | "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
 | "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |
 | "the sign-in proxy's certificate authority ends in N days" | `sudo claude-vm-install` (it makes a new one and gives it to the VM). |
