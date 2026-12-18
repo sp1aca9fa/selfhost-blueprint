@@ -61,7 +61,24 @@ IMGURL=https://cloud-images.ubuntu.com/noble/current IMG=noble-server-cloudimg-a
 V=(virsh -c qemu:///system)
 CHANGED=0
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+# One exit trap: the work folder; the guard's maintenance mark while RMMNT=1 (maint_on); the sync's timer, started
+# again while SYNCSTOP=1 (install stopped it for a guest update, vm-bundle fix round 2 item 1), with its mark. A
+# hangup, Ctrl-C or kill (TERM) exits through it too.
+RMMNT=0 SYNCSTOP=0
+on_exit() {
+  rm -rf "$W"
+  [ "$RMMNT" = 0 ] || rm -f "$RUN/claude-vm-guard.maint"
+  # quiet when it starts, so a FAIL stays the last line; a start that fails keeps the mark, and claude-vm-check
+  # alerts (sync-timer-off) once it is an hour old
+  if [ "$SYNCSTOP" = 1 ]; then
+    if systemctl start claude-vm-sync.timer >/dev/null 2>&1; then rm -f "$SYNCSTOPPED"
+    else echo "$NAME: warning: cannot start the sync's timer again (sudo systemctl start claude-vm-sync.timer)"; fi
+  fi
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 change() { CHANGED=1; act "$@"; }
@@ -753,8 +770,7 @@ else
   # reboots (30 min at most from its last write; removed at the end, or by the exit trap on a failure before a reboot).
   maint_on() {
     mkdir -p "$RUN" && : >"$RUN/claude-vm-guard.maint" || fail "cannot write the guard's maintenance mark in $RUN"
-    trap 'rm -rf "$W"; rm -f "$RUN/claude-vm-guard.maint"' EXIT
-    MNT=1
+    RMMNT=1 MNT=1
   }
   # mark_read: MB the boot id now, MS none, stale (a boot id of another boot) or pending (any other mark), in one ssh.
   # A read that fails is the install's FAIL: never taken as none, and no reboot on it (it would end the sessions).
@@ -774,15 +790,20 @@ else
   elif [ "$DRY" = 1 ]; then
     echo "would run: ${SSHVM[*]} $GRUN (after copying $SRC/guest and setup.env to $GDIR; it diverts /usr/bin/git to /usr/bin/git.distrib with dpkg-divert --local and puts the git wrapper at /usr/bin/git and /usr/local/bin/git)"
   else
-    # vm-bundle fix round 1 item 3: no sync run while the guest folder changes. The sync's timer goes off first and a
-    # run under way is waited for (2 min at most; still going: nothing changed in the VM); the timer comes back on
-    # below, once guest setup wrote its stamp again (vm-sync-ops refuses every op while the stamp is missing).
-    if [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
-      change systemctl disable --now claude-vm-sync.timer
+    # vm-bundle fix round 1 item 3: no sync run while the guest folder changes. The sync's timer is stopped first and a
+    # run under way is waited for; the timer starts again below, once guest setup wrote its stamp again (vm-sync-ops
+    # refuses every op while the stamp is missing). Fix round 2 item 1: stopped, never disabled (it keeps its enabled
+    # and selfhost-apps.target links, so box-stop's target check holds and a reboot starts it), and the exit trap
+    # starts it again on any exit before that (with $SYNCSTOPPED, which holds claude-vm-check's sync-timer-off alert
+    # for an hour). Item 2: the wait is 11 min, the service's TimeoutStartSec (10 min) and a margin.
+    if systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
+      mkdir -p "$RUN" && date +%s >"$SYNCSTOPPED" || fail "cannot write $SYNCSTOPPED: nothing changed in $VM_NAME"
+      SYNCSTOP=1
+      change systemctl stop claude-vm-sync.timer
     fi
-    for ((i = 0; i < 60; i++)); do going claude-vm-sync.service || break; sleep 2; done
+    for ((i = 0; i < 330; i++)); do going claude-vm-sync.service || break; sleep 2; done
     ! going claude-vm-sync.service ||
-      fail "claude-vm-sync.service still runs after 2 minutes: nothing changed in $VM_NAME (the sync's timer stays off until install runs again); run install again"
+      fail "claude-vm-sync.service still runs after 11 minutes: nothing changed in $VM_NAME (the sync's timer is started again); run install again"
     CHANGED=1
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
@@ -838,7 +859,7 @@ $GDIR.new/guest-setup.sh --stop-sessions && $GDIR.new/guest-update.sh $GDIR; s=\
     maint_on # renewed: its 30 min start now
     # From the reboot on the mark stays until the VM is back: a kill leaves it to expire, and so does a failed wait
     # while the VM does not answer (it may still be rebooting).
-    trap 'rm -rf "$W"' EXIT
+    RMMNT=0
     "${SSHVM[@]}" "sudo systemctl reboot" </dev/null >/dev/null 2>&1 || true
     ok=0
     for _ in {1..60}; do
@@ -866,7 +887,7 @@ $GDIR.new/guest-setup.sh --stop-sessions && $GDIR.new/guest-update.sh $GDIR; s=\
     [ "$MS" != stale ] || echo "$NAME: warning: cannot remove $VM_NAME's stale reboot-pending mark $RBMARK (harmless; the next install tries again)"
     echo "$NAME: $VM_NAME rebooted under the guard's maintenance mark to load its audit rules"
   fi
-  [ "$MNT" = 0 ] || { rm -f "$RUN/claude-vm-guard.maint"; MNT=0; trap 'rm -rf "$W"' EXIT; }
+  [ "$MNT" = 0 ] || { rm -f "$RUN/claude-vm-guard.maint"; MNT=0 RMMNT=0; }
   # Fix 2 R1: the VM's guest setup is current (just run, or already): its first one is done.
   [ "$DRY" = 1 ] || [ ! -e "$FIRSTSETUP" ] || change rm -f "$FIRSTSETUP"
   # vm-bundle criterion 5: the box's record of the VM's last good guest setup (the box's own, like GUESTPROXY):
@@ -889,8 +910,16 @@ if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
     echo "$NAME: the VM's direct web way is closed: the box's proxy (running, signed in) is its only way out"
   fi
 fi
-# The sync's timer once the VM has its side (vm-sync-ops.sh, above).
-[ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-vm-sync.timer
+# The sync's timer once the VM has its side (vm-sync-ops.sh, above): enabled and started, or started again when the
+# guest update above stopped it or it is enabled but stopped (an install killed past its trap; what
+# claude-vm-check's sync-timer-off alert sends here). A start is no change to verify (CHANGED kept).
+if [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-sync.timer
+elif [ "$SYNCSTOP" = 1 ] || ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
+  act systemctl start claude-vm-sync.timer
+  [ "$DRY" = 1 ] || echo "$NAME: the sync's timer started again"
+fi
+SYNCSTOP=0
+[ "$DRY" = 1 ] || rm -f "$SYNCSTOPPED"
 # W118.1-2: libguestfs's fixed appliance (claude-vm-common.sh gf_appliance), built outside reset's cage when a part
 # is missing or a package changed, then one launch in the cage on a blank disk proves reset's copy of the VM's
 # logs can work on this box (claude-vm-guard.py gf-selftest). Last, after the hook, units, guard and guest setup,

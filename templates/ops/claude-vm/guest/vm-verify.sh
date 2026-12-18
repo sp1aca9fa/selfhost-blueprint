@@ -1762,9 +1762,12 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 # statusLine renders only in an interactive session: pa's worktree in tmux for 30 s.
 # W173 (criterion 3): a pane that dies stays with its output (remain-on-exit, from a config file claude can read), so a
 # FAIL names the exit status or signal and the last lines, never only 'none'. The screen is read every second from 5 s
-# to 20 s after the start (vm-bundle fix round 1 item 8: a slow start draws the prompt late) until it shows the workspace
-# trust prompt (TRUSTP, Claude Code's own wording, 2.1.347 to 2.1.352, plus the older one) or a screen that is neither
-# empty nor a dialog (DIALOGP, CONSENTP). Enter is sent only on the trust prompt with no consent text (CONSENTP):
+# to 20 s after the start (vm-bundle fix round 1 item 8: a slow start draws the prompt late; fix round 2 item 3: whatever
+# else the screen shows meanwhile, a warning line included) until it shows the workspace trust prompt (TRUSTP, Claude
+# Code's own wording, 2.1.347 to 2.1.352, plus the older one) whole and steady: fix round 2 item 4, no key before two
+# reads 1 s apart are the same and both show TRUSTP and its Yes line (YESP), so a frame drawn in part (the title alone)
+# is never answered; a prompt with its Yes line that never holds still to 20 s gets no key, a FAIL. Enter is sent only
+# on the trust prompt with no consent text (CONSENTP):
 # verify never answers a dialog it does not know, so never a consent one (the account's Consumer Terms dialog;
 # rehearse.mjs --interactive). The verdict is read 30 s after the start. The pass is as before (the pane alive at 30 s
 # and showing something), and not on a screen still showing a dialog (DIALOGP) or either one above. The session's window (epoch s, its start and
@@ -1798,17 +1801,19 @@ if [ -d "$d" ]; then
   t0="$(date +%s)"
   if printf 'set-option -wg remain-on-exit on\n' >"$W/tmux-verify.conf" && chmod 644 "$W/tmux-verify.conf" &&
     systemd-run "${p[@]}" /usr/bin/tmux -S "$sock" -f "${W#"$R"}/tmux-verify.conf" new-session -d -x 160 -y 48 -s verify "$CLAUDE" --setting-sources user --settings "$PHONE-$MAINR.json" >/dev/null 2>&1; then
-    # item 8: read at 5 s, then each second (16 reads, and to 20 s, at most) until the trust prompt or claude's own screen
+    # item 8: read at 5 s, then each second (16 reads, and to 20 s, at most) until the trust prompt shows whole and
+    # steady (fix round 2 items 3 and 4: s0 the read before s1; steady once both show TRUSTP and YESP and are the same)
     sleep 5s
-    s1="$(tm capture-pane -p -t verify 2>/dev/null)" key="no key sent" nosel=""
+    s0="" s1="$(tm capture-pane -p -t verify 2>/dev/null)" key="no key sent" nosel="" steady=0
     for ((i = 1; i < 16; i++)); do
-      ! grep -qE "$TRUSTP" <<<"$s1" || break
-      [ -z "${s1//[[:space:]]/}" ] || grep -qiE "$DIALOGP|$CONSENTP" <<<"$s1" || break
+      if [ "$s1" = "$s0" ] && grep -qE "$TRUSTP" <<<"$s1" && grep -qE "$YESP" <<<"$s1"; then steady=1; break; fi
       [ "$(date +%s)" -lt $((t0 + 20)) ] || break
       sleep 1s
-      s1="$(tm capture-pane -p -t verify 2>/dev/null)"
+      s0="$s1" s1="$(tm capture-pane -p -t verify 2>/dev/null)"
     done
-    if grep -qE "$TRUSTP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then
+    if [ "$steady" = 0 ] && grep -qE "$TRUSTP" <<<"$s1" && grep -qE "$YESP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then
+      nosel="trust prompt: not steady (no two equal reads 1 s apart showing it and its Yes line by 20 s), no key sent; last lines: '$(lastl <<<"$s1")'"
+    elif grep -qE "$TRUSTP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then
       n=0
       while :; do
         # item 2: each read, the one Enter would answer too, still the trust prompt and no consent text

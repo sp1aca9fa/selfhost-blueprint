@@ -4,7 +4,7 @@
 // FAILs unless proxy.py logged a request in its window. Refused as root. Usage: node rehearse.mjs [claude-path]
 // W173 (criterion 3): node rehearse.mjs [claude-path] --interactive [--before <proxy.py>] [--after <proxy.py>] [--screens <dir>] runs instead
 // an interactive claude on a terminal (a pty, 160x48: a sandboxed run cannot reach a tmux socket) through the proxy, driven
-// as vm-verify drives its interactive check (the screen read at 10 s, Enter only on the trust prompt, the session read at
+// as vm-verify drives its interactive check (the screen read from 5 s to 20 s, Enter only on the trust prompt, the session read at
 // 30 s), in arms: the proxy before the
 // fix (--before; its arms skipped without it), then the proxy after (--after, default this folder's proxy.py) with the
 // account's Consumer Terms answer given or never given. Ends with one verdict line on H1 (plan section 3).
@@ -113,27 +113,40 @@ fs.rmSync(T, { recursive: true, force: true });
 // (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog,
 // and only once the prompt's marker (SEL) stands before its Yes line (YES), moved there by Down (TRUSTMOVES at most):
 // vm-verify's own select, with the same patterns and count. The terminal is a pty read by drive() (no screen emulator
-// here): "screen" is the output so far with escapes made spaces; the selected line is what follows the last marker drawn
-// (Claude Code redraws the marker on each move).
+// here): "the screen" is the latest output only, from the last key sent or the last clear-screen (whichever is later;
+// vm-bundle fix round 2 item 5, so a prompt gone after a key reads as gone), escapes made spaces; the selected line is
+// what follows the last marker drawn in it (Claude Code redraws the marker on each move). The poll is vm-verify's
+// (items 3 and 4): read at 5 s, then each second to 20 s (16 reads at most) until two reads in a row are the same and
+// show TRUST and YES (no new output for 1 s: steady); a prompt with its Yes line never steady gets no key. The verdict
+// is read 30 s after the start. Blind (the old verify's rule): Enter at 10 s whatever the screen. DRIVE_SCALE (tests
+// only; the arms' environment never has it) scales every wait.
 function drive() { return String.raw`
 import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
 trust, consent, dialog, blind = re.compile(sys.argv[1]), re.compile(sys.argv[2], re.I), re.compile(sys.argv[3], re.I), sys.argv[4] == '1'
 sel, yes, moves = sys.argv[5], re.compile(sys.argv[6]), int(sys.argv[7])
 selyes = re.compile(re.escape(sel) + ' *' + sys.argv[6])
+K = float(os.environ.get('DRIVE_SCALE', '1'))
+t0 = time.time()
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(sys.argv[8], sys.argv[8:])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 48, 160, 0, 0))
 out = bytearray()
+lastkey = 0
 def read_for(sec):
-    end = time.time() + sec
+    end = time.time() + sec * K
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.2)
+        r, _, _ = select.select([fd], [], [], 0.2 * K)
         if r:
             try: d = os.read(fd, 65536)
             except OSError: d = b''
-            if not d: time.sleep(0.2); continue
+            if not d: time.sleep(0.2 * K); continue
             out.extend(d)
+def latest():
+    # the output since the last key sent, or after the last clear-screen (ESC [2J or ESC c) when that came later
+    b = bytes(out[lastkey:])
+    c = max(b.rfind(b'\x1b[2J') + 4 if b.rfind(b'\x1b[2J') >= 0 else 0, b.rfind(b'\x1bc') + 2 if b.rfind(b'\x1bc') >= 0 else 0)
+    return b[c:]
 def text(b):
     t = b.decode('utf-8', 'replace')
     t = re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t)
@@ -143,28 +156,39 @@ def selected(b):
     t = re.sub(r'\s+', ' ', re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t))
     i = t.rfind(sel)
     return i >= 0 and bool(selyes.match(t, i))
-read_for(10)
-first = text(out); key = 'no key sent'; mark = len(out)
+def key_(k):
+    global lastkey
+    os.write(fd, k); lastkey = len(out)
+key = 'no key sent'; steady = False
 if blind:
-    os.write(fd, b'\r'); key = 'Enter sent blind'
-elif trust.search(first) and not consent.search(first):
-    n = 0
+    read_for(10); first = text(latest()); key_(b'\r'); key = 'Enter sent blind'
+else:
+    read_for(5); s0, s1, i = None, text(latest()), 1
     while True:
-        now = text(out)
-        if not trust.search(now) or consent.search(now):  # vm-verify's fix round 1 item 2: checked before any Enter
-            key = '%d Down sent, no Enter' % n; break
-        if selected(out):
-            os.write(fd, b'\r'); key = 'Enter sent on Yes after %d Down' % n; break
-        if n >= moves or not yes.search(now):
-            key = '%d Down sent, no Enter' % n; break
-        os.write(fd, b'\x1b[B'); n += 1; read_for(1)
-read_for(20)
+        if s1 == s0 and trust.search(s1) and yes.search(s1): steady = True; break
+        if i >= 16 or time.time() >= t0 + 20 * K: break
+        read_for(1); s0, s1, i = s1, text(latest()), i + 1
+    first = s1
+    if not steady and trust.search(first) and yes.search(first) and not consent.search(first):
+        key = 'not steady, no key sent'
+    elif trust.search(first) and not consent.search(first):
+        n = 0
+        while True:
+            now = text(latest())
+            if not trust.search(now) or consent.search(now):  # vm-verify's fix round 1 item 2: checked before any Enter
+                key = '%d Down sent, no Enter (%s)' % (n, 'consent text shown' if consent.search(now) else 'the trust prompt gone'); break
+            if selected(latest()):
+                key_(b'\r'); key = 'Enter sent on Yes after %d Down' % n; break
+            if n >= moves or not yes.search(now):
+                key = '%d Down sent, no Enter' % n; break
+            key_(b'\x1b[B'); n += 1; read_for(1)
+read_for(max(0, (t0 + 30 * K - time.time()) / K))
 w, st = os.waitpid(pid, os.WNOHANG)
 dead = w != 0
 if not dead:
     os.kill(pid, signal.SIGTERM); time.sleep(1)
     if os.waitpid(pid, os.WNOHANG)[0] == 0: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-after = text(out[mark:]) if key != 'no key sent' else text(out)
+after = text(latest())
 print(json.dumps({'dead': dead, 'status': os.WEXITSTATUS(st) if dead and os.WIFEXITED(st) else None,
   'signal': os.WTERMSIG(st) if dead and os.WIFSIGNALED(st) else None, 'key': key, 'first': first[-300:], 'after': after[-300:], 'first_full': first, 'after_full': after,
   'consent_after': bool(consent.search(after)), 'trust_after': bool(trust.search(after)), 'dialog_after': bool(dialog.search(after))}))
@@ -200,7 +224,7 @@ async function interactive() {
       c.on('close', () => { try { res(JSON.parse(o)); } catch { res({ error: `driver: ${(e || o).slice(-300)}` }); } });
     });
     if (r.error) return { label, out: r.error };
-    if (SCREENS) fs.writeFileSync(join(SCREENS, `${ver}-${label.replace(/[^a-z]+/g, '-')}.txt`), `at 10 s:\n${r.first_full}\n\nafter:\n${r.after_full}\n`);
+    if (SCREENS) fs.writeFileSync(join(SCREENS, `${ver}-${label.replace(/[^a-z]+/g, '-')}.txt`), `before the key:\n${r.first_full}\n\nafter:\n${r.after_full}\n`);
     let out;
     if (r.dead) out = `dead status ${r.status ?? '-'} signal ${r.signal ?? '-'}, ${r.key}`;
     else if (r.consent_after) out = `consent dialog, ${r.key}`;
@@ -210,7 +234,7 @@ async function interactive() {
     const reads = lines().slice(n0).filter((l) => (l.path || '').startsWith('/api/oauth/account/'))
       .map((l) => `${l.method} ${l.path} ${l.status ?? '-'}${l.local ? ' (proxy)' : ''} ${(l.events || []).join('|')}`.trim());
     const up = stub.st.seen.slice(s0).filter((x) => x.path.startsWith('/api/oauth/account/')).map((x) => `${x.method} ${x.path}`);
-    return { label, out, detail: `settings: ${reads.join('; ') || 'not asked'}; stub saw: ${up.join('; ') || 'nothing'}; at 10 s: '...${r.first.slice(-160)}'; at 30 s: '...${r.after.slice(-200)}'` };
+    return { label, out, detail: `settings: ${reads.join('; ') || 'not asked'}; stub saw: ${up.join('; ') || 'nothing'}; before the key: '...${r.first.slice(-160)}'; at 30 s: '...${r.after.slice(-200)}'` };
   }
   const arms = [];
   if (BEFORE) {

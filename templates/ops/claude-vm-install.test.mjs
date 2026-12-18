@@ -82,8 +82,11 @@ case "$1" in
     grep -vx "$3" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null || true; mv "$FAKE/active.new" "$FAKE/active" ;;
   # as libvirtd: its restart runs the hook's "reconnect begin" for a running guest ($FAKE/restart-no-hook: not)
   # the guard stopped by verify's drill (fix 1 item 7): $FAKE/guard-down while it is
-  stop) [ "$2" != claude-vm-guard.service ] || : >"$FAKE/guard-down" ;;
+  # vm-bundle fix round 2 item 1: the sync's timer stopped and started ($FAKE/active), its enabled links kept
+  stop) [ "$2" != claude-vm-guard.service ] || : >"$FAKE/guard-down"
+    if [ "$2" = claude-vm-sync.timer ]; then grep -vx "$2" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null || true; mv "$FAKE/active.new" "$FAKE/active"; fi ;;
   start) case "$2" in
+    claude-vm-sync.timer) [ ! -f "$FAKE/timer-no-start" ] || exit 1; grep -qx "$2" "$FAKE/active" 2>/dev/null || echo "$2" >>"$FAKE/active" ;;
     claude-vm-guard.service) [ ! -f "$FAKE/guard-no-start" ] && rm -f "$FAKE/guard-down" ;;
     claude-vm-sync.service) [ -f "$FAKE/sync-no-run" ] || { n=$(($(cat "$FAKE/sync-runs" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/sync-runs"
       echo "last-run $(date +%s) $n" >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-sync/.last-run"
@@ -2717,6 +2720,38 @@ test('W173 F8: verify names the sign-in proxy\'s refusals inside the interactive
   assert.ok(!a.out.includes('sign-in proxy refused'), a.out);
 });
 
+// vm-bundle fix round 2 item 6: a vm-verify FAIL whose fix is the install removed the guest setup stamp, so the
+// sync's step says once why it is not checked; any other FAIL: no such line.
+test('vm-bundle fix 2 item 6: verify after a FAIL that removed the guest setup stamp says the sync is not checked', () => {
+  verifyReady();
+  const LINE = 'verify: sync: the guest setup stamp was removed by a FAIL above: sync not checked';
+  w(f('vm-verify-out'), 'verify: settings current: FAIL root\'s settings differ: run sudo claude-vm-install (the setup stamp is removed, so its guest setup runs again)\nvm-verify: FAIL settings current\n');
+  w(f('vm-verify-rc'), '1');
+  let a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(a.out.split('\n').filter((l) => l.startsWith('verify: sync')).join('\n'), LINE, a.out);
+  w(f('vm-verify-out'), 'verify: writes by Bash: FAIL 1 not refused\nvm-verify: FAIL writes by Bash\n');
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!a.out.includes(LINE), a.out);
+});
+
+// vm-bundle fix round 2 item 6: sync-status under a direction failing on the missing stamp names the install.
+test('vm-bundle fix 2 item 6: sync-status names sudo claude-vm-install under a direction failing on the guest setup stamp', () => {
+  installed();
+  const SY = `${ST}/claude-vm-sync`, now = 1800000000;
+  exe(join(BIN, 'date'), `[ "$*" = +%s ] && echo ${now} || exec "${join(ALLOW, 'date')}" "$@"`);
+  w(r(`${SY}/.last-run`), `last-run ${now - 30} 12\n`);
+  const WHY = 'vm-sync-ops main: vm-sync-ops: FAIL: no guest setup stamp (/var/lib/claude-vm/setup.sha): the guest is being updated or its setup did not finish; nothing done (sudo claude-vm-install on the box ends it)';
+  w(r(`${SY}/saku`), [`dir gh fail ${now - 600} ${now - 30} cannot reach GitHub`, `dir vm-main fail ${now - 600} ${now - 30} ${WHY}`, `dir vm-in ok ${now}`, ''].join('\n'));
+  const b = cli(['sync-status']);
+  assert.equal(b.code, 1, b.out);
+  const s = b.out.split('saku:\n')[1].split(/\n(?=\S)/)[0];
+  assert.equal(s, ['  gh: FAILING since 10 min ago: cannot reach GitHub (last ok: never)',
+    `  vm-main: FAILING since 10 min ago: ${WHY} (last ok: never)`,
+    '  vm-main: the guest setup is not finished or a verify failed: sudo claude-vm-install', '  vm-in: ok, 0 s ago'].join('\n'));
+});
+
 test('claude-vm verify: staged first, the walls each way, the attack checks in the VM, then a stamp; enable within the hour', () => {
   verifyReady();
   const a = cli(['verify'], root);
@@ -3805,21 +3840,28 @@ exit "\${PIPESTATUS[0]}"`);
 
 // vm-bundle fix round 1 item 3: before a changed guest setup's copy, the sync's timer goes off and a sync run under way
 // is waited for (a run on half-updated files would write with mixed code); the timer comes back on after. A run that
-// never ends: a FAIL before anything changes in the VM.
-test('vm-bundle fix 1 item 3: a guest update turns the sync timer off and waits for its run before the copy, then on again; a run that never ends: a FAIL, no copy', () => {
+// never ends: a FAIL before anything changes in the VM. Fix round 2 items 1 and 2: stopped, never disabled (its enabled
+// and selfhost-apps.target links stay), started again after, or by the exit trap on a FAIL; the wait 11 min.
+test('vm-bundle fix 1 item 3: a guest update stops the sync timer and waits for its run before the copy, then starts it again; a run that never ends: a FAIL, no copy', () => {
   installed();
   const SY = 'systemctl show -p ActiveState --value claude-vm-sync.service';
+  const MARK = r('run/selfhost-box/claude-vm-install.sync-stopped');
+  const lines = (p) => read(f(p)).split('\n');
   fs.rmSync(f('setup-sha'));
   fs.rmSync(f('log'));
   w(f('runs-claude-vm-sync.service'), '2\n'); // a run under way: activating twice, then inactive
   let a = install();
   assert.equal(a.code, 0, a.out);
   let L = log();
-  const off = L.indexOf('systemctl disable --now claude-vm-sync.timer'), copy = L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l));
-  const on = L.lastIndexOf('systemctl enable --now claude-vm-sync.timer');
+  const off = L.indexOf('systemctl stop claude-vm-sync.timer'), copy = L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l));
+  const on = L.lastIndexOf('systemctl start claude-vm-sync.timer');
   assert.ok(off >= 0 && off < copy && copy < on, L.join('\n'));
+  assert.ok(!L.some((l) => /^systemctl (disable|enable) .*claude-vm-sync\.timer/.test(l)), L.join('\n'));
   assert.equal(L.slice(off, copy).filter((l) => l === SY).length, 4, 'waited through 2 activating (3 reads, then the last check)');
-  // the timer already off (an install cut off after it): no disable, the wait still runs
+  assert.ok(lines('enabled').includes('claude-vm-sync.timer') && lines('active').includes('claude-vm-sync.timer'));
+  assert.match(a.out, /^claude-vm-install: the sync's timer started again$/m);
+  assert.ok(!fs.existsSync(MARK));
+  // the timer already off (an install cut off after it): no stop, the wait still runs
   fs.rmSync(f('setup-sha'));
   fs.rmSync(f('log'));
   fs.writeFileSync(f('enabled'), read(f('enabled')).split('\n').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
@@ -3827,23 +3869,94 @@ test('vm-bundle fix 1 item 3: a guest update turns the sync timer off and waits 
   a = install();
   assert.equal(a.code, 0, a.out);
   L = log();
-  assert.ok(!L.includes('systemctl disable --now claude-vm-sync.timer'), L.join('\n'));
+  assert.ok(!L.includes('systemctl stop claude-vm-sync.timer'), L.join('\n'));
   assert.ok(L.indexOf(SY) < L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l)), L.join('\n'));
   assert.ok(L.includes('systemctl enable --now claude-vm-sync.timer'), L.join('\n'));
-  // a run that never ends: a FAIL after 2 minutes, no copy, nothing changed in the VM
+  // a run that never ends: a FAIL after 11 minutes, no copy, nothing changed in the VM; the trap starts the timer again
   fs.rmSync(f('setup-sha'));
   fs.rmSync(f('log'));
   w(f('sync-state'), 'activating\n');
   a = install();
   assert.equal(a.code, 1, a.out);
-  assert.equal(tail(a.out), 'claude-vm-install: FAIL: claude-vm-sync.service still runs after 2 minutes: nothing changed in claude-vm (the sync\'s timer stays off until install runs again); run install again');
+  assert.equal(tail(a.out), "claude-vm-install: FAIL: claude-vm-sync.service still runs after 11 minutes: nothing changed in claude-vm (the sync's timer is started again); run install again");
   L = log();
-  assert.ok(L.includes('systemctl disable --now claude-vm-sync.timer'), L.join('\n'));
+  assert.ok(L.includes('systemctl stop claude-vm-sync.timer'), L.join('\n'));
   assert.ok(!L.some((l) => /^ssh .*(claude-vm\.new|guest-setup\.sh)/.test(l)), L.join('\n'));
-  assert.equal(L.filter((l) => l === SY).length, 61);
+  assert.equal(L.filter((l) => l === SY).length, 331);
+  assert.equal(L.at(-1), 'systemctl start claude-vm-sync.timer');
+  assert.ok(lines('enabled').includes('claude-vm-sync.timer') && lines('active').includes('claude-vm-sync.timer'));
+  assert.ok(!fs.existsSync(MARK));
   fs.rmSync(f('sync-state'));
-  // the next install puts the timer back
+  // the next install updates the guest; the timer stays enabled and runs
   a = install();
   assert.equal(a.code, 0, a.out);
-  assert.ok(log().includes('systemctl enable --now claude-vm-sync.timer'));
+  assert.ok(log().includes('systemctl start claude-vm-sync.timer'));
+  assert.ok(lines('enabled').includes('claude-vm-sync.timer') && lines('active').includes('claude-vm-sync.timer'));
+});
+
+// vm-bundle fix round 2 item 1: a FAIL after the timer was stopped (the guest copy fails), or a kill (TERM) while the run
+// is waited for: the exit trap starts the timer again and removes the install's mark; the timer never leaves enabled,
+// so selfhost-apps.target keeps it (box-stop's target check). The mark stands while it is stopped. Item 2: a run going
+// 3 min (the service's TimeoutStartSec is 10 min) is waited for, and the install passes.
+test('vm-bundle fix 2 items 1 and 2: a copy FAIL or a TERM after the timer stop: the trap starts it again, enabled kept; a 3 min run is waited for', () => {
+  installed();
+  const MARK = r('run/selfhost-box/claude-vm-install.sync-stopped');
+  const WANTS = 'systemctl show -p Wants --value selfhost-apps.target';
+  const lines = (p) => read(f(p)).split('\n');
+  const wants = () => spawnSync(join(BIN, 'systemctl'), WANTS.split(' ').slice(1), { encoding: 'utf8', env: ENV() }).stdout;
+  // the copy fails after the stop
+  fs.rmSync(f('setup-sha'));
+  fs.rmSync(f('log'));
+  w(f('copy-fail'));
+  exe(f('on-sleep'), `[ -f "$BOX_ROOT/run/selfhost-box/claude-vm-install.sync-stopped" ] && echo mark >>"$FAKE/marks"; true`);
+  w(f('runs-claude-vm-sync.service'), '1\n');
+  w(f('sleeps'));
+  let a = install();
+  fs.rmSync(f('copy-fail'));
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: FAIL: cannot copy the guest files to /usr/local/lib/claude-vm in claude-vm'); // the trap quiet
+  let L = log();
+  const off = L.indexOf('systemctl stop claude-vm-sync.timer'), copy = L.findIndex((l) => /^ssh .*claude-vm\.new/.test(l));
+  assert.ok(off >= 0 && off < copy && copy < L.lastIndexOf('systemctl start claude-vm-sync.timer'), L.join('\n'));
+  assert.ok(!L.some((l) => /^systemctl disable/.test(l)), L.join('\n'));
+  assert.ok(lines('enabled').includes('claude-vm-sync.timer') && lines('active').includes('claude-vm-sync.timer'));
+  assert.match(wants(), / claude-vm-sync\.timer /);
+  assert.equal(read(f('marks')), 'mark\n'); // the mark stood while the run was waited for
+  assert.ok(!fs.existsSync(MARK));
+  // a TERM while the run is waited for: the same
+  fs.rmSync(f('log'));
+  fs.rmSync(f('marks'));
+  w(f('runs-claude-vm-sync.service'), '5\n');
+  exe(f('on-sleep'), 'kill -TERM "$(cut -d" " -f4 /proc/$PPID/stat)"');
+  a = install();
+  assert.equal(a.code, 143, a.out);
+  assert.ok(!a.out.includes('warning'), a.out);
+  L = log();
+  assert.ok(L.includes('systemctl stop claude-vm-sync.timer') && L.at(-1) === 'systemctl start claude-vm-sync.timer', L.join('\n'));
+  assert.ok(!L.some((l) => /^ssh .*(claude-vm\.new|guest-setup\.sh)/.test(l)), L.join('\n'));
+  assert.ok(lines('active').includes('claude-vm-sync.timer'));
+  assert.ok(!fs.existsSync(MARK));
+  fs.rmSync(f('on-sleep'));
+  fs.rmSync(f('runs-claude-vm-sync.service'), { force: true });
+  // the trap's start fails: a warning after the FAIL, the mark kept (claude-vm-check alerts once it is an hour old)
+  fs.rmSync(f('log'));
+  w(f('copy-fail'));
+  w(f('timer-no-start'));
+  a = install();
+  fs.rmSync(f('copy-fail'));
+  fs.rmSync(f('timer-no-start'));
+  assert.equal(a.code, 1, a.out);
+  assert.deepEqual(a.out.trim().split('\n').slice(-2), ['claude-vm-install: FAIL: cannot copy the guest files to /usr/local/lib/claude-vm in claude-vm',
+    "claude-vm-install: warning: cannot start the sync's timer again (sudo systemctl start claude-vm-sync.timer)"]);
+  assert.ok(fs.existsSync(MARK) && !lines('active').includes('claude-vm-sync.timer') && lines('enabled').includes('claude-vm-sync.timer'));
+  // item 2: a run going 3 min (90 waits of 2 s): waited for, the install passes
+  fs.rmSync(f('log'));
+  w(f('sleeps'));
+  w(f('runs-claude-vm-sync.service'), '90\n');
+  a = install();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'claude-vm-install: stage 1 done, run verify');
+  assert.equal(read(f('sleeps')).split('\n').filter((l) => l.startsWith('2 ')).length, 90);
+  assert.ok(log().some((l) => /^ssh .*claude-vm\.new/.test(l)));
+  assert.ok(lines('active').includes('claude-vm-sync.timer'));
 });
