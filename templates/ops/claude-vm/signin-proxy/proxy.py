@@ -1178,6 +1178,34 @@ def status(a):
     for b in bad: print(f'problem: {b}')
     sys.exit(1 if bad else 0)
 
+# W173 [F8] (vm-bundle plan, criterion 3): the refusals logged inside one window (epoch s, both ends kept), for
+# claude-vm verify's one detail line after a FAILed interactive check: '<method path> (<n>)' per kind, most first.
+# Only the refusal events count (an oauth path or an upgrade refused, a CONNECT to a host not allowed); paths as the
+# log has them (ids masked by elide). Nothing in the window: no output. Reads the current log and its rolled files.
+REFUSALS = ('oauth-path-refused', 'upgrade-refused')
+
+def refusals(a):
+    seen = {}
+    for path in [a.log] + [f'{a.log}.{k}' for k in range(1, LOG_KEEP + 1)]:
+        try:
+            with open(path, 'rb') as f:
+                for line in f:
+                    try: r = json.loads(line)
+                    except ValueError: continue
+                    if not isinstance(r, dict) or not isinstance(r.get('events'), list): continue
+                    t = r.get('t')
+                    if not isinstance(t, (int, float)) or isinstance(t, bool) or not a.start <= t <= a.end: continue
+                    for e in (e for e in r['events'] if isinstance(e, str)):
+                        if e.startswith(REFUSALS): k = f'{str(r.get("method", "?"))[:16]} {str(r.get("path", "?"))[:120]}'
+                        elif e.endswith(':443 refused (not allowed)') and e.startswith('unswapped '): k = f'CONNECT {e.split(" ")[1][:120]}'
+                        else: continue
+                        k = re.sub(r'[^\x20-\x7e]', '?', k)
+                        seen[k] = seen.get(k, 0) + 1
+        except FileNotFoundError: pass
+        except OSError: print(f'log unreadable: {os.path.basename(path)}'); sys.exit(1)
+    top = sorted(seen.items(), key=lambda kv: -kv[1])
+    if top: print(', '.join(f'{k} ({n})' for k, n in top[:5]) + (f', {len(top) - 5} more' if len(top) > 5 else ''))
+
 def main():
     ap = argparse.ArgumentParser(description='sign-in proxy (see the file header)')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -1201,6 +1229,8 @@ def main():
     p = sub.add_parser('status')
     p.add_argument('--state-dir', required=True); p.add_argument('--log', required=True); p.add_argument('--window', type=int, default=86400)
     p.add_argument('--ca-dir')    # default: ca beside the state dir (the box: /var/lib/claude-signin/ca)
+    p = sub.add_parser('refusals')    # W173 [F8]
+    p.add_argument('--log', required=True); p.add_argument('--start', type=int, required=True); p.add_argument('--end', type=int, required=True)
     p = sub.add_parser('scan')
     p.add_argument('--state-dir', required=True); p.add_argument('--uid', type=int, required=True)
     for o in ('--root', '--extra', '--secret-file'): p.add_argument(o, action='append')
@@ -1219,6 +1249,7 @@ def main():
     elif a.cmd == 'serve': serve(a)
     elif a.cmd == 'revoke': revoke(a)
     elif a.cmd == 'status': status(a)
+    elif a.cmd == 'refusals': refusals(a)
     else: scan(a)
 
 if __name__ == '__main__':
