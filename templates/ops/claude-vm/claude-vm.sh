@@ -631,6 +631,9 @@ case "$cmd" in
           d="${BASH_REMATCH[1]}" lo=never
           [ -z "${LO[$d]:-}" ] || lo="$(ago "${LO[$d]}")"
           echo "  $d: FAILING since $(ago "${BASH_REMATCH[2]}"): ${BASH_REMATCH[3]} (last ok: $lo)"
+          # vm-bundle fix round 2 item 6: vm-sync-ops refuses while the VM's guest setup stamp is missing
+          [[ "${BASH_REMATCH[3]}" != *"no guest setup stamp"* ]] ||
+            echo "  $d: the guest setup is not finished or a verify failed: sudo claude-vm-install"
           rc=1
         elif [[ "$x" =~ ^dir\ ([a-z-]+)\ skip\ [0-9]+\ (.*)$ ]]; then echo "  ${BASH_REMATCH[1]}: skipped: ${BASH_REMATCH[2]}"
         elif [[ "$x" =~ ^held\ (vm/[^ ]+)\ ([0-9a-f]{40})\ (each|tip)\ (.*)$ ]]; then
@@ -894,7 +897,7 @@ case "$cmd" in
       rm -f "$CHECKDRILL"
       check "walls, restored by claude-vm-check" 1 "not run (an earlier check failed, or nft did not delete the host table)"
     fi
-    gn=0
+    gn=0 VSTAMP=0
     if [ "${#FAILED[@]}" = 0 ]; then
       # Shown as it comes (a run takes minutes) and kept for the verdict.
       # Every control byte of the VM's text replaced (clean), so it cannot drive the terminal (fix 1b item 13).
@@ -906,6 +909,9 @@ case "$cmd" in
         FAILED+=("${last#vm-verify: FAIL }")
         [[ "$last" == "vm-verify: FAIL "* ]] || FAILED[-1]="the VM's attack checks gave no verdict (${last:-nothing})"
       fi
+      # vm-bundle fix round 2 item 6: a FAIL of vm-verify's fail_install removed the VM's guest setup stamp (its text,
+      # vm-verify.sh INSTALL); vm-sync-ops then refuses every op, so step 5b says why it is not run.
+      ! grep -qF "(the setup stamp is removed, so its guest setup runs again)" <<<"$out" || VSTAMP=1
       # W173 [F8]: a FAILed interactive check with the sign-in proxy on gets one line naming what the proxy refused
       # inside that session's own window (the epoch s vm-verify printed: before its start, after its 30 s read; the
       # VM's clock is synced, checked above), read as the proxy's user (X5); other sessions' refusals are left out.
@@ -1003,6 +1009,8 @@ case "$cmd" in
         [[ "${PC_TS_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] && x=0 || x=1
         check "sync: PC_TS_NAME names the PC (its dead-unit alert)" "$x" "set PC_TS_NAME=<the PC's Tailscale machine name> in $VMCONF"
       fi
+    elif [ "$VSTAMP" = 1 ]; then
+      echo "verify: sync: the guest setup stamp was removed by a FAIL above: sync not checked"
     fi
     if [ "${#FAILED[@]}" = 0 ]; then
       # each part needs the one before it; any failure ends the step (vclean removes what is left)

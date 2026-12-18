@@ -16,6 +16,9 @@ CHECKDRILL="$RUN/claude-vm-check.drill"
 # last start, written by the qemu hook as it loads the wall (the check waits 5 min after it: the guest wall
 # loads as the VM boots). Both in /run, so a host reboot clears them.
 CHECKVERIFY="$RUN/claude-vm-check.verify" VMSTARTED="$RUN/claude-vm.started"
+# vm-bundle fix round 2 item 1: the mark install keeps while it holds the sync's timer stopped (a guest update;
+# its exit removes it, and starts the timer again), so claude-vm-check's sync-timer-off alert waits an hour.
+SYNCSTOPPED="$RUN/claude-vm-install.sync-stopped"
 # G52 hole 9 fix C1: the VM's direct web way closes only once the switch to the proxy is complete. GUESTPROXY
 # holds the proxy address (HOST_IP:PORT) of the last guest setup that ran with SIGNIN_PROXY on (install writes
 # it after that setup, from its own record, never the VM's word); WEBCLOSED is written at the end of a

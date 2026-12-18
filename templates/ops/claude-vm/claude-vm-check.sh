@@ -398,7 +398,15 @@ if [ -d "$STD" ] && [ ! -L "$STD" ]; then
       { grep -v "^$r " "$TIPS" 2>/dev/null || true; echo "$r $m"; } >"$TIPS.new" && mv -f "$TIPS.new" "$TIPS"
     fi
   done
-  for d in "${!SF[@]}"; do alert_once "sync-$d" "the sync's $d direction has failed for over an hour in${SF[$d]} (${SW[$d]}): claude-vm sync-status"; done
+  # vm-bundle fix round 2 item 6: vm-sync-ops refuses every op while the VM's guest setup stamp is missing (a guest
+  # update under way, a setup not finished, or removed by a verify FAIL): what fixes that is an install, not the sync.
+  for d in "${!SF[@]}"; do
+    if [[ "${SW[$d]}" == *"no guest setup stamp"* ]]; then
+      alert_once "sync-$d" "the sync's $d direction has failed for over an hour in${SF[$d]}: the guest setup is not finished or a verify failed: sudo claude-vm-install"
+    else
+      alert_once "sync-$d" "the sync's $d direction has failed for over an hour in${SF[$d]} (${SW[$d]}): claude-vm sync-status"
+    fi
+  done
   if [ "$HOURLY" = 1 ]; then
     l="$(head -c 100 "$STD/.last-run" 2>/dev/null)" || l=""
     if [[ "$l" =~ ^last-run\ ([0-9]{1,12})\ [0-9]{1,12}$ ]]; then put "$P.sync-last" "${BASH_REMATCH[1]}"; else rm -f "$P.sync-last"; fi
@@ -425,6 +433,20 @@ print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
         *) ;;
       esac
     fi
+  fi
+fi
+
+# vm-bundle fix round 2 item 1 (hourly): the sync's timer, once installed, enabled and active. install stops it for a
+# guest update and starts it again (its exit trap too); a timer off with no install's mark under an hour old (an
+# install killed past its trap, or a stop by hand; box-stop --stop-only too, until the next boot) alerts. Clears
+# (no alert) once it runs again.
+if [ "$HOURLY" = 1 ] && [ -f "$R/etc/systemd/system/claude-vm-sync.timer" ] &&
+  { [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; }; then
+  sm="$(val "$SYNCSTOPPED")" || sm=""
+  if num "$sm" && [ "$NOW" -ge "$sm" ] && [ $((NOW - sm)) -lt 3600 ]; then
+    echo "$NAME: the sync's timer is stopped by an install under way ($(ago $((NOW - sm))))"
+  else
+    alert_once sync-timer-off "the sync's timer is off (an install stopped after turning it off?): sudo claude-vm-install"
   fi
 fi
 

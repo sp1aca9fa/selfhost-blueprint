@@ -44,7 +44,7 @@ case "$1" in
     [ "$*" = 'list-units --state=active,activating --plain --no-legend claude-vm-incident-*' ] || exit 0
     cat "$FAKE/incident-units" 2>/dev/null || true ;;
   show) if [ -f "$sd/$5.$3" ]; then cat "$sd/$5.$3"; elif [ "$3" = LoadState ]; then echo not-found; else echo; fi ;;
-  is-active) s="$(cat "$sd/$2.state" 2>/dev/null || echo inactive)"; echo "$s"; [ "$s" = active ] ;;
+  is-active) u="\${@: -1}"; s="$(cat "$sd/$u.state" 2>/dev/null || echo inactive)"; [ "$2" = --quiet ] || echo "$s"; [ "$s" = active ] ;;
   is-enabled) s="$(cat "$sd/$2.enabled" 2>/dev/null || echo disabled)"; echo "$s"; [ "$s" = enabled ] ;;
   *) echo "systemctl $*" >>"$FAKE/log"; [ ! -f "$FAKE/systemctl-fail" ] ;;
 esac`,
@@ -1459,6 +1459,60 @@ test('W111 claude-vm-check: a sync direction failing over an hour alerts once a 
   tick(DAY);
   check();
   assert.equal(sends()[1], "claude-vm-check: the sync's gh direction has failed for over an hour in kanri saku (other): claude-vm sync-status");
+});
+
+// vm-bundle fix round 2 item 6: a direction failing because vm-sync-ops found no guest setup stamp names the fix (an
+// install), not sync-status; any other failure as before.
+test('vm-bundle fix 2 item 6: a sync direction failing on the missing guest setup stamp alerts with sudo claude-vm-install', () => {
+  const t = now();
+  const WHY = 'vm-sync-ops main: vm-sync-ops: FAIL: no guest setup stamp (/var/lib/claude-vm/setup.sha): the guest is being updated or its setup did not finish; nothing done (sudo claude-vm-install on the box ends it)';
+  sstat('saku', [`dir vm-main fail ${t - 3700} ${t} ${WHY}`, `dir gh fail ${t - 3700} ${t} ssh: timed out`]);
+  check();
+  assert.deepEqual(sends().sort(), [
+    "claude-vm-check: the sync's gh direction has failed for over an hour in saku (ssh: timed out): claude-vm sync-status",
+    "claude-vm-check: the sync's vm-main direction has failed for over an hour in saku: the guest setup is not finished or a verify failed: sudo claude-vm-install",
+  ]);
+});
+
+// vm-bundle fix round 2 item 1 (hourly): the sync's timer installed but not both enabled and active alerts once a day,
+// unless an install's mark under an hour old says it holds it stopped; enabled and active again: no alert.
+test('vm-bundle fix 2 item 1: the sync timer installed but off alerts hourly once a day; an install\'s mark under an hour holds it; running again, none', () => {
+  const MSG = "claude-vm-check: the sync's timer is off (an install stopped after turning it off?): sudo claude-vm-install";
+  const MARK = r('run/selfhost-box/claude-vm-install.sync-stopped');
+  const mine = () => sends().filter((l) => l === MSG); // other alerts (the bundles) come as the days pass
+  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'inactive' });
+  check();
+  assert.equal(sent(), ''); // no unit file: the sync not installed, nothing said
+  w(r('etc/systemd/system/claude-vm-sync.timer'), '[Timer]\n');
+  tick(3600);
+  // an install holding it stopped (its mark 10 min old): a line, no alert
+  w(MARK, `${now() - 600}\n`);
+  let a = check();
+  assert.equal(sent(), '');
+  assert.match(a.out, /^claude-vm-check: the sync's timer is stopped by an install under way \(10 min\)$/m);
+  // the mark an hour old (an install killed past its trap): the alert, once a day
+  tick(3600);
+  w(MARK, `${now() - 3600}\n`);
+  check();
+  assert.deepEqual(mine(), [MSG]);
+  fs.rmSync(MARK);
+  tick(3600);
+  check();
+  assert.equal(mine().length, 1); // told today
+  // running again: nothing the next day; active but disabled: the alert
+  unit('claude-vm-sync.timer', { state: 'active' });
+  tick(DAY);
+  check();
+  assert.equal(mine().length, 1);
+  unit('claude-vm-sync.timer', { enabled: 'disabled' });
+  tick(DAY);
+  check();
+  assert.deepEqual(mine(), [MSG, MSG]);
+  // enabled, stopped (box-stop --stop-only, or by hand): the alert the next day
+  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'inactive' });
+  tick(DAY);
+  check();
+  assert.deepEqual(mine(), [MSG, MSG, MSG]);
 });
 
 test('W111 claude-vm-check: held for a trust path, one alert a day per branch, 3 a repo then one naming the rest; held for the tip, one per main; verify\'s own skipped under its mark', () => {

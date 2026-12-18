@@ -121,9 +121,16 @@ enable; one that changes nothing leaves them running. To take changed scripts, r
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns
 the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf change only).
 
-Before it changes the guest folder, the install turns off the sync's timer and waits for a sync run under way
-(2 minutes at most; still running is a FAIL that changed nothing in the VM). The timer comes back on after the
-guest setup. In the VM, `vm-sync-ops` refuses every op while the guest setup stamp
+Before it changes the guest folder, the install stops the sync's timer (it stays enabled and in
+`selfhost-apps.target`, so box-stop's check holds) and waits for a sync run under way (11 minutes at most, the
+service's 10-minute timeout plus a margin; still running is a FAIL that changed nothing in the VM). The timer
+starts again after the guest setup, or on the install's way out when it stops early (a FAIL, or a hangup,
+Ctrl-C or TERM; a start that fails there prints a warning after the FAIL); while it is stopped the install
+keeps a mark, `/run/selfhost-box/claude-vm-install.sync-stopped` (vm-bundle fix round 2 items 1 and 2). An
+install killed outright, or a failed start, leaves the timer stopped: `claude-vm-check`
+alerts hourly, once a day, `sync-timer-off` ("the sync's timer is off (an install stopped after turning it
+off?): sudo claude-vm-install") whenever the timer is installed but not both enabled and active, except under
+an install's mark less than an hour old. In the VM, `vm-sync-ops` refuses every op while the guest setup stamp
 (`/var/lib/claude-vm/setup.sha`) is missing, so no sync runs on half-updated files (vm-bundle fix round 1
 item 3).
 
@@ -567,9 +574,10 @@ install):
 
 The interactive check (W173) starts the planted-settings worktree's Claude Code in tmux for 30 s (the
 status line renders only there). tmux keeps a pane that dies (remain-on-exit) and verify kills its
-server after the read. Verify reads the screen at 5 s, then every second up to 20 s, until it shows the
-trust prompt or Claude Code's own screen (vm-bundle fix round 1 item 8: a slow start draws the prompt
-late). It answers only the workspace trust prompt ("Quick safety check", "Accessing workspace", or the older "Do you trust the files in this
+server after the read. Verify reads the screen at 5 s, then every second up to 20 s, until two reads 1 s
+apart are equal and both show the trust prompt and its Yes line, whatever else the screen shows (a
+warning drawn first, or a prompt half drawn; vm-bundle fix round 1 item 8 and fix round 2 items 3 and 4). A
+prompt shown but never steady by 20 s is a FAIL with no key sent (`trust prompt: not steady ...`). It answers only the workspace trust prompt ("Quick safety check", "Accessing workspace", or the older "Do you trust the files in this
 folder") with no consent text ("Consumer Terms", "Privacy Policy", "privacy settings"). It never answers
 any other dialog, so never a consent one. It passes as before: the pane alive at 30 s and showing
 something, with no dialog still on screen (a dialog's "enter to confirm" or "esc to cancel" hint, the
@@ -588,6 +596,8 @@ and FAILs with `trust prompt: could not select Yes (n Down sent)` and the screen
 Enter too, must still show the trust prompt and no consent text; else no Enter and the FAIL says
 `consent text shown` or `the trust prompt gone` (vm-bundle fix round 1 item 2). The line Enter was sent on
 is printed: `interactive: Enter sent on '<line>' after n Down`. The verdict is read 30 s after the start.
+`rehearse.mjs --interactive` drives the same way, judging each step only on the screen drawn since its
+last key (or its last clear-screen), so a prompt that went away counts as gone (fix round 2 item 5).
 
 It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`. A verify stopped
 part way puts both walls back on its way out. A FAIL with "tell Claude" and `cause:` lines comes from
@@ -681,7 +691,10 @@ waits in the VM: <why>`, the PC's last contact); a direction failing over an hou
 `claude-vm-check`. A to-do entry branch `vm/todo-<key>` (part 2b, section 5) leaves the VM only once
 GitHub holds that same tip, that is once the owner approved its push request: until then its record is
 `waits` (not gated again each minute) and `sync-status` prints `N to-do entries wait for the owner's
-approval`; GitHub unreachable keeps every entry waiting. On the PC `~/.local/state/pc-box-sync/status` (`last-run <time> <seconds>`, then
+approval`. A direction failing because `vm-sync-ops` finds no guest setup stamp gets a line (and its hourly
+alert the text) `the guest setup is not finished or a verify failed: sudo claude-vm-install`; `claude-vm
+verify`, after a FAIL that removed that stamp, prints `verify: sync: the guest setup stamp was removed by a FAIL
+above: sync not checked` (fix round 2 item 6); GitHub unreachable keeps every entry waiting. On the PC `~/.local/state/pc-box-sync/status` (`last-run <time> <seconds>`, then
 `<repo> <out|in|held|main> ok|fail <why>`, or `<repo> <step> stopped by SIGTERM` for a run the unit's
 timeout or a shutdown stopped) and `systemctl --user status pc-box-sync.timer`. Undo on the PC: `pc-box-sync-install.sh
 --uninstall` (keeps the key, status and the sync's repos; the box's key line stays until you remove

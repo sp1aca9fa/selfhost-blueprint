@@ -6,7 +6,7 @@
 // fake home. Real: git, ssh-keygen, python3, coreutils.
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -191,12 +191,20 @@ case " $* " in
   # tmux-trust-consent (vm-bundle fix round 1 item 2): as tmux-trust-no, but the Down that selects Yes also draws consent
   # text. Item 8: tmux-trust-late: an empty screen for the first 7 reads (5 s to 11 s), the prompt with Yes selected from
   # the 8th (12 s) until Enter; tmux-noprompt: claude's own screen from the first read, no prompt.
+  # vm-bundle fix round 2: the default prompt stays until Enter (tmux-dead: the first read only); item 3:
+  # tmux-trust-warn: a warning line for the first 7 reads, then the prompt with Yes selected until Enter; item 4:
+  # tmux-trust-partial: the prompt's title alone at the first read, then the whole prompt until Enter;
+  # tmux-trust-flicker: the prompt with Yes selected and a line that changes at every read, until Enter.
   *" capture-pane "*) n="$(cat "$FAKE/tmux-caps" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$FAKE/tmux-caps"
     if grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
     elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
     elif grep -qw tmux-noprompt "$FAKE/faults" 2>/dev/null; then echo "> status"
     elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf '\n\n'
-    elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
+    elif grep -qw tmux-trust-warn "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf ' Warning: a setting in settings.json is not known\n\n'
+    elif grep -qw tmux-trust-partial "$FAKE/faults" 2>/dev/null && [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n'
+    elif grep -qw tmux-trust-flicker "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
+      printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n  frame %s\n' "$n"
+    elif grep -qwE 'tmux-trust-(late|warn|partial)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
       printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
     elif [ -f "$FAKE/tmux-no" ]; then printf "Claude Code didn't start because this folder isn't trusted.\n"
     elif grep -qwE 'tmux-trust-(no|stuck|bare|consent)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
@@ -207,7 +215,7 @@ case " $* " in
       elif grep -qw tmux-trust-consent "$FAKE/faults" && [ "$d" -ge 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n Updates to Consumer Terms and Policies\n'
       else printf ' \\342\\235\\257 No, exit\n   Yes, I trust this folder\n'; fi
       printf '\n enter to confirm \\302\\267 esc to cancel\n'
-    elif [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
+    elif [ "$n" = 0 ] || { [ ! -f "$FAKE/tmux-dead" ] && [ ! -f "$FAKE/tmux-entered" ]; }; then printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
     elif [ -f "$FAKE/tmux-dead" ]; then printf "\\033[1mClaude Code didn't start\\033[0m\nRun claude again.\n\n"
     else echo "> status"; fi ;;
 esac`,
@@ -3354,14 +3362,45 @@ test('vm-bundle fix 1 items 2 and 8: consent text under a selected Yes: no Enter
   assert.equal(count('Enter'), 1, log().join('\n'));
   assert.ok(caps() >= 9, `${caps()} reads`); // 8 to the prompt, then the verdict's
   assert.match(a.out, /Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down/, a.out);
-  // no prompt: claude's own screen at the first read: no key, one read before the verdict's, a pass
+  // no prompt: claude's own screen from the first read: no key, a pass (fix round 2 item 3: the screen is read on to
+  // 20 s, 16 reads at most, then the verdict's)
   fs.writeFileSync(f('log'), '');
   a = verify('login', ['tmux-noprompt']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^verify: planted settings, interactive: ok$/m, a.out);
   assert.equal(count('Enter') + count('Down'), 0, log().join('\n'));
-  assert.equal(caps(), 2);
+  assert.ok(caps() > 2 && caps() <= 17, `${caps()} reads`);
   assert.doesNotMatch(a.out, /Enter sent on/);
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// vm-bundle fix round 2 items 3 and 4: the screen is read to 20 s whatever else it shows (a warning line at 5 s to 11 s,
+// the prompt at 12 s: Enter on Yes, a pass), and no key goes before two reads 1 s apart are the same and both show the
+// prompt and its Yes line (the title alone at the first read, the whole prompt after: no FAIL, Enter on Yes; a prompt
+// with a line that changes at every read: no key, a FAIL naming it).
+test('vm-bundle fix 2 items 3 and 4: a warning before a prompt at 12 s, a prompt drawn in part: Enter on Yes; a prompt never steady: no key, a FAIL', () => {
+  verifyReady();
+  const before = tidy();
+  const sk = (k) => `tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify ${k}`;
+  const count = (k) => log().filter((l) => l === sk(k)).length;
+  const caps = () => Number(read(f('tmux-caps')).trim() || 0);
+  for (const [fault, reads] of [['tmux-trust-warn', 9], ['tmux-trust-partial', 3]]) {
+    fs.writeFileSync(f('log'), '');
+    const a = verify('login', [fault]);
+    assert.equal(a.code, 0, `${fault}\n${a.out}`);
+    assert.match(a.out, /^verify: planted settings, interactive: ok$/m, `${fault}\n${a.out}`);
+    assert.match(a.out, /^verify: {3}interactive: Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down$/m, `${fault}\n${a.out}`);
+    assert.equal(count('Enter'), 1, `${fault}\n${log().join('\n')}`);
+    assert.equal(count('Down'), 0, `${fault}\n${log().join('\n')}`);
+    // the Enter after two equal reads of the whole prompt (warn: the 8th and 9th; partial: the 2nd and 3rd), then the verdict's
+    assert.equal(caps(), reads + 1, `${fault}: ${caps()} reads`);
+  }
+  fs.writeFileSync(f('log'), '');
+  const a = verify('login', ['tmux-trust-flicker']);
+  assert.equal(a.code, 1, a.out);
+  assert.equal(tail(a.out), 'vm-verify: FAIL planted settings, interactive', a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: FAIL trust prompt: not steady \(no two equal reads 1 s apart showing it and its Yes line by 20 s\), no key sent; last lines: ' \?\?\? 1\. Yes, I trust this folder \|    2\. No, exit \|   frame \d+'$/m, a.out);
+  assert.equal(count('Enter') + count('Down'), 0, log().join('\n'));
   assert.deepEqual(changed(before, tidy()), []);
 });
 
@@ -3378,7 +3417,66 @@ test('W173: rehearse.mjs and vm-verify.sh hold the same trust, consent and dialo
   assert.ok(m && r, 'TRUSTMOVES');
   assert.equal(m[1], r[1], 'TRUSTMOVES');
   assert.match(vv, /tm send-keys -t verify Down /);
-  assert.match(rh, /os\.write\(fd, b'\\x1b\[B'\)/);
+  assert.match(rh, /key_\(b'\\x1b\[B'\)/);
+  // vm-bundle fix round 2 item 5: the same poll (from 5 s, each second, 16 reads and 20 s at most, steady before a key)
+  assert.match(vv, /for \(\(i = 1; i < 16; i\+\+\)\)/);
+  assert.match(vv, /\$\(\(t0 \+ 20\)\)/);
+  assert.match(rh, /if i >= 16 or time\.time\(\) >= t0 \+ 20 \* K: break/);
+  assert.match(vv, /\[ "\$s1" = "\$s0" \] && grep -qE "\$TRUSTP" <<<"\$s1" && grep -qE "\$YESP" <<<"\$s1"/);
+  assert.match(rh, /if s1 == s0 and trust\.search\(s1\) and yes\.search\(s1\): steady = True/);
+});
+
+// vm-bundle fix round 2 item 5: rehearse.mjs's pty driver, run on a fake claude (a pty program drawing scripted screens,
+// its waits scaled by DRIVE_SCALE): it polls to 20 s (a prompt drawn at 12 s after a warning gets its Enter on Yes,
+// where the old single read at 10 s sent nothing), and it reads only the latest screen (a prompt cleared after a Down
+// is gone: 1 Down and no Enter, where the old reading of all output saw it still and sent a second Down).
+test('vm-bundle fix 2 item 5: rehearse.mjs polls to 20 s and reads only the latest screen', async () => {
+  const rh = read(join(GUEST, '..', 'signin-proxy', 'rehearse.mjs'));
+  const src = rh.match(/function drive\(\) \{ return String\.raw`([\s\S]*?)`; \}/)[1];
+  const c = (n) => rh.match(new RegExp(`const ${n} = '([^']+)';`))[1];
+  const D = fs.mkdtempSync(join(tmpdir(), 'rehearse-drive-'));
+  const K = '0.3', PY = spawnSync('bash', ['-c', 'type -P python3'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(join(D, 'fake-claude.py'), `import os, select, sys, time, tty
+sc, K = sys.argv[1], float(sys.argv[2])
+tty.setraw(0)
+CLR = '\\x1b[2J\\x1b[H'
+HEAD = ' Accessing workspace:\\r\\n Quick safety check: Is this a project you created or one you trust?\\r\\n'
+NO = HEAD + ' \\u276f No, exit\\r\\n   Yes, I trust this folder\\r\\n enter to confirm \\u00b7 esc to cancel\\r\\n'
+YES = HEAD + ' \\u276f 1. Yes, I trust this folder\\r\\n   2. No, exit\\r\\n enter to confirm \\u00b7 esc to cancel\\r\\n'
+def w(s): os.write(1, s.encode())
+def keys(sec):
+    end = time.time() + sec * K
+    while time.time() < end:
+        r, _, _ = select.select([0], [], [], 0.05)
+        if r: return os.read(0, 64)
+    return b''
+if sc == 'gone': w(NO)
+elif sc == 'late': w('Warning: a setting is unknown\\r\\n'); keys(12)
+elif sc == 'partial': w(' Accessing workspace:\\r\\n'); keys(7.5)
+if sc in ('late', 'partial'): w(CLR + YES)
+while True:
+    k = keys(100)
+    if b'\\x1b[B' in k: w(CLR + 'Something else\\r\\n')
+    elif b'\\r' in k: w(CLR + '> status\\r\\n')
+`);
+  const run = (sc) => new Promise((res) => {
+    const p = spawn('python3', ['-I', '-c', src, c('TRUST'), c('CONSENT'), c('DIALOG'), '0', c('SEL'), c('YES'), rh.match(/const TRUSTMOVES = (\d+);/)[1],
+      PY, join(D, 'fake-claude.py'), sc, K], { env: { PATH: process.env.PATH, LANG: 'C.UTF-8', DRIVE_SCALE: K }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let o = '', e = '';
+    p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { e += d; });
+    p.on('close', () => { try { res(JSON.parse(o)); } catch { res({ error: e || o }); } });
+  });
+  try {
+    const [late, gone, partial] = await Promise.all(['late', 'gone', 'partial'].map(run));
+    assert.equal(late.key, 'Enter sent on Yes after 0 Down', JSON.stringify(late));
+    assert.equal(late.trust_after, false, JSON.stringify(late));
+    assert.equal(late.after, '> status', JSON.stringify(late));
+    assert.equal(gone.key, '1 Down sent, no Enter (the trust prompt gone)', JSON.stringify(gone));
+    assert.equal(gone.after, 'Something else', JSON.stringify(gone));
+    // item 4's rule: the title alone at 5 s and 6 s, the whole prompt from 7.5 s: Enter on Yes once two reads agree
+    assert.equal(partial.key, 'Enter sent on Yes after 0 Down', JSON.stringify(partial));
+    for (const x of [late, gone, partial]) assert.equal(x.dead, false, JSON.stringify(x));
+  } finally { fs.rmSync(D, { recursive: true, force: true }); }
 });
 
 // fix 1a items 1, 2, 6, 7, 8: each case is run, then all are compared, so each one's result shows.
