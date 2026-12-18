@@ -111,28 +111,175 @@ console.log(`rehearse: ${lines()[0]?.mode} (stub upstream), leak ${last}; real v
 fs.rmSync(T, { recursive: true, force: true });
 // W173 (criterion 3): vm-verify's interactive check, rehearsed. TRUST, CONSENT and DIALOG are vm-verify.sh's own patterns
 // (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog,
-// and only once the prompt's marker (SEL) stands before its Yes line (YES), moved there by Down (TRUSTMOVES at most):
-// vm-verify's own select, with the same patterns and count. The terminal is a pty read by drive() (no screen emulator
-// here): "the screen" is the latest output only, from the last key sent or the last clear-screen (whichever is later;
-// vm-bundle fix round 2 item 5, so a prompt gone after a key reads as gone), escapes made spaces; the selected line is
-// what follows the last marker drawn in it (Claude Code redraws the marker on each move). The poll is vm-verify's
-// (items 3 and 4): read at 5 s, then each second to 20 s (16 reads at most) until two reads in a row are the same and
-// show TRUST and YES (no new output for 1 s: steady); a prompt with its Yes line never steady gets no key. The verdict
-// is read 30 s after the start. Blind (the old verify's rule): Enter at 10 s whatever the screen. DRIVE_SCALE (tests
-// only; the arms' environment never has it) scales every wait.
+// and only once the prompt's marker (SEL) stands before its Yes line (YES) on one row, moved there by Down (TRUSTMOVES
+// at most): vm-verify's own select, with the same patterns and count. The terminal is a pty read by drive() into a
+// terminal grid of the pty's size (vm-bundle approach 2, rereview 2 finding 4): "the screen" is the grid's rows, as
+// verify reads tmux's capture-pane, so a prompt Ink redraws in part after a key still reads whole, and one erased reads
+// as gone. Sequences the grid neither acts on nor knows to be without effect on the text are named in the arm's line
+// (unhandled). The poll is vm-verify's (fix round 2 items 3 and 4): read at 5 s, then each second to 20 s (16 reads
+// at most) until two reads in a row are the same and show TRUST and YES (steady); a prompt with its Yes line never
+// steady gets no key. The verdict is read 30 s after the start. Blind (the old verify's rule): Enter at 10 s whatever
+// the screen. DRIVE_SCALE (tests only; the arms' environment never has it) scales every wait.
 function drive() { return String.raw`
-import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
+import codecs, fcntl, json, os, pty, re, select, signal, struct, sys, termios, time, unicodedata
 trust, consent, dialog, blind = re.compile(sys.argv[1]), re.compile(sys.argv[2], re.I), re.compile(sys.argv[3], re.I), sys.argv[4] == '1'
 sel, yes, moves = sys.argv[5], re.compile(sys.argv[6]), int(sys.argv[7])
 selyes = re.compile(re.escape(sel) + ' *' + sys.argv[6])
 K = float(os.environ.get('DRIVE_SCALE', '1'))
+H, W = 48, 160
+# vm-bundle approach 2 (rereview 2 finding 4): a terminal grid of the pty's size, as tmux keeps verify's pane. Plan-2
+# review finding 3: xterm's pending wrap (a character in the last column sets a flag; the next printable wraps first; CR,
+# LF, BS, TAB and every cursor move clear it). Finding 4: CSI read as ESC [ <prefix> <params> <intermediates> <final>,
+# each form acted on or ignored by name (no effect on the text); anything else is listed in 'unhandled'.
+CSI = re.compile(r'\x1b\[([<=>?]?)([0-9;:]*)([ -/]*)([@-~])')
+CSIPART = re.compile(r'\x1b\[[<=>?]?[0-9;:]*[ -/]*\Z')
+NOMODE = {1, 9, 12, 25, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 1034, 1035, 1036, 1039, 2004, 2026, 2027, 2031}
+NOFORM = {('', '', 'm'), ('', '', 'c'), ('', '', 'n'), ('', '', 't'), ('', '', 'q'), ('?', '', 'u'), ('>', '', 'u'), ('<', '', 'u'),
+  ('=', '', 'u'), ('>', '', 'm'), ('>', '', 'c'), ('>', '', 'q'), ('>', '', 'n'), ('>', '', 't'), ('>', '', 'p'), ('=', '', 'c'),
+  ('?', '', 'n'), ('?', '', 'm'), ('?', '', 'c'), ('?', '', 's'), ('?', '', 'r'), ('', ' ', 'q'), ('', '$', 'p'), ('?', '$', 'p'), ('', '"', 'q')}
+class Screen:
+    def __init__(s):
+        s.unhandled = []; s.dec = codecs.getincrementaldecoder('utf-8')('replace'); s.pend = ''; s.reset()
+    def reset(s):
+        s.g = s.blank(); s.x = s.y = 0; s.wrap = False; s.awm = True; s.top, s.bot = 0, H - 1; s.saved = (0, 0); s.alt = None
+    def blank(s): return [[' '] * W for _ in range(H)]
+    def unh(s, k):
+        if k not in s.unhandled and len(s.unhandled) < 20: s.unhandled.append(k)
+    def text(s): return '\n'.join(''.join(r).rstrip() for r in s.g).rstrip()
+    def go(s, y, x): s.y, s.x, s.wrap = max(0, min(H - 1, y)), max(0, min(W - 1, x)), False
+    def scroll(s, n, top=None, bot=None):  # n > 0 up, n < 0 down, within the region
+        top = s.top if top is None else top; bot = s.bot if bot is None else bot
+        for _ in range(min(abs(n), bot - top + 1)):
+            if n > 0: del s.g[top]; s.g.insert(bot, [' '] * W)
+            else: del s.g[bot]; s.g.insert(top, [' '] * W)
+    def lf(s):
+        s.wrap = False
+        if s.y == s.bot: s.scroll(1)
+        elif s.y < H - 1: s.y += 1
+    def ri(s):
+        s.wrap = False
+        if s.y == s.top: s.scroll(-1)
+        elif s.y > 0: s.y -= 1
+    def clr(s, y, a, b):
+        r = s.g[y]
+        if a > 0 and r[a] == '': r[a - 1] = ' '
+        if b < W and r[b] == '': r[b] = ' '
+        for i in range(a, b): r[i] = ' '
+    def put(s, c):
+        w = 2 if unicodedata.east_asian_width(c) in 'WF' else 0 if unicodedata.combining(c) or unicodedata.category(c) in ('Mn', 'Me', 'Cf') else 1
+        if w == 0:
+            x = s.x if s.wrap else s.x - 1
+            if x >= 0 and s.g[s.y][x] == '' and x > 0: x -= 1
+            if x >= 0: s.g[s.y][x] += c
+            return
+        if s.wrap and s.awm: s.x = 0; s.lf()
+        if w == 2 and s.x == W - 1:
+            if not s.awm: return
+            s.g[s.y][s.x] = ' '; s.x = 0; s.lf()
+        s.clr(s.y, s.x, s.x + w); s.g[s.y][s.x] = c
+        if w == 2: s.g[s.y][s.x + 1] = ''
+        if s.x + w >= W: s.x = W - 1; s.wrap = s.awm
+        else: s.x += w; s.wrap = False
+    def feed(s, b):
+        t = s.pend + s.dec.decode(b); n = len(t); i = 0
+        while i < n:
+            c = t[i]
+            if c == '\x1b':
+                if i + 1 >= n: break
+                d = t[i + 1]
+                if d == '[':
+                    m = CSI.match(t, i)
+                    if not m:
+                        if CSIPART.match(t, i): break
+                        s.unh('CSI ' + repr(t[i + 2:i + 6])); i += 2; continue
+                    s.csi(*m.groups()); i = m.end(); continue
+                if d in ']P_^X':  # OSC, DCS, APC, PM, SOS: skipped to BEL (OSC) or ESC \
+                    j, e = i + 2, -1
+                    while j < n:
+                        if t[j] == '\x07' and d == ']': e = j + 1; break
+                        if t[j] == '\x1b' and j + 1 < n and t[j + 1] == '\\': e = j + 2; break
+                        j += 1
+                    if e < 0: break
+                    i = e; continue
+                if d in '()*+-./#% NO':  # charsets, DEC line forms, SS2/SS3: one byte more
+                    if i + 2 >= n: break
+                    if d == '#' and t[i + 2] == '8': s.g = [['E'] * W for _ in range(H)]
+                    i += 3; continue
+                if d == '7': s.saved = (s.y, s.x)
+                elif d == '8': s.go(*s.saved)
+                elif d == 'M': s.ri()
+                elif d == 'D': s.lf()
+                elif d == 'E': s.x = 0; s.lf()
+                elif d == 'c': s.reset()
+                elif d in '=>\\': pass
+                else: s.unh('ESC ' + repr(d))
+                i += 2; continue
+            if c == '\r': s.x = 0; s.wrap = False
+            elif c in '\n\x0b\x0c': s.lf()
+            elif c == '\b': s.go(s.y, s.x - 1)
+            elif c == '\t': s.go(s.y, (s.x // 8 + 1) * 8)
+            elif c < ' ' or '\x7f' <= c <= '\x9f': pass  # BEL, SO, SI, other controls, C1: no text effect
+            else: s.put(c)
+            i += 1
+        s.pend = t[i:]
+    def mode(s, p, ps, on):
+        for v in ps:
+            if p == '?' and v == 7: s.awm = on; s.wrap = s.wrap and on
+            elif p == '?' and v in (47, 1047, 1049):
+                if on and s.alt is None: s.alt = (s.g, s.y, s.x); s.g = s.blank(); s.wrap = False
+                elif not on and s.alt is not None: s.g, y, x = s.alt; s.alt = None; s.go(y, x)
+            elif p == '?' and v == 1048:
+                if on: s.saved = (s.y, s.x)
+                else: s.go(*s.saved)
+            elif p == '?' and v in NOMODE: pass
+            else: s.unh('CSI %s%d%s' % (p, v, 'h' if on else 'l'))
+    def csi(s, p, raw, im, f):
+        ps = [int(v.split(':')[0]) if v.split(':')[0] else 0 for v in raw.split(';')] if raw else []
+        a = (ps[0] if ps else 0) or 1
+        if (p, im, f) in NOFORM: return
+        if im == '!' and f == 'p' and not p: s.awm = True; s.top, s.bot = 0, H - 1; s.saved = (0, 0); s.wrap = False; return
+        if im or (p and not (p == '?' and f in 'JKhl')): s.unh('CSI ' + p + im + f); return
+        if f in 'hl': s.mode(p, ps or [0], f == 'h'); return
+        if f == 'A': s.go(max(s.y - a, s.top if s.y >= s.top else 0), s.x)
+        elif f == 'B': s.go(min(s.y + a, s.bot if s.y <= s.bot else H - 1), s.x)
+        elif f == 'C': s.go(s.y, s.x + a)
+        elif f == 'D': s.go(s.y, s.x - a)
+        elif f == 'E': s.go(s.y + a, 0)
+        elif f == 'F': s.go(s.y - a, 0)
+        elif f in ('G', '\x60'): s.go(s.y, a - 1)
+        elif f in 'Hf': s.go(a - 1, ((ps[1] if len(ps) > 1 else 0) or 1) - 1)
+        elif f == 'd': s.go(a - 1, s.x)
+        elif f == 'J':
+            v = ps[0] if ps else 0
+            if v == 0: s.clr(s.y, s.x, W); rows = range(s.y + 1, H)
+            elif v == 1: s.clr(s.y, 0, s.x + 1); rows = range(0, s.y)
+            else: rows = range(H)
+            for y in rows: s.clr(y, 0, W)
+        elif f == 'K':
+            v = ps[0] if ps else 0
+            if v == 0: s.clr(s.y, s.x, W)
+            elif v == 1: s.clr(s.y, 0, s.x + 1)
+            else: s.clr(s.y, 0, W)
+        elif f == 'X': s.clr(s.y, s.x, min(W, s.x + a))
+        elif f == '@': r = s.g[s.y]; r[s.x:s.x] = [' '] * a; del r[W:]; s.wrap = False
+        elif f == 'P': r = s.g[s.y]; del r[s.x:s.x + a]; r.extend([' '] * (W - len(r))); s.wrap = False
+        elif f in 'LM':
+            if s.top <= s.y <= s.bot: s.scroll(a if f == 'M' else -a, s.y, s.bot)
+            s.x = 0; s.wrap = False
+        elif f == 'S': s.scroll(a)
+        elif f == 'T' and len(ps) <= 1: s.scroll(-a)
+        elif f == 'r':
+            t_, b_ = (ps[0] if ps else 0) or 1, (ps[1] if len(ps) > 1 else 0) or H
+            if t_ < b_ <= H: s.top, s.bot = t_ - 1, b_ - 1; s.go(0, 0)
+        elif f == 's': s.saved = (s.y, s.x)
+        elif f == 'u': s.go(*s.saved)
+        else: s.unh('CSI ' + f)
+scr = Screen()
 t0 = time.time()
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(sys.argv[8], sys.argv[8:])
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 48, 160, 0, 0))
-out = bytearray()
-lastkey = 0
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', H, W, 0, 0))
 def read_for(sec):
     end = time.time() + sec * K
     while time.time() < end:
@@ -141,43 +288,30 @@ def read_for(sec):
             try: d = os.read(fd, 65536)
             except OSError: d = b''
             if not d: time.sleep(0.2 * K); continue
-            out.extend(d)
-def latest():
-    # the output since the last key sent, or after the last clear-screen (ESC [2J or ESC c) when that came later
-    b = bytes(out[lastkey:])
-    c = max(b.rfind(b'\x1b[2J') + 4 if b.rfind(b'\x1b[2J') >= 0 else 0, b.rfind(b'\x1bc') + 2 if b.rfind(b'\x1bc') >= 0 else 0)
-    return b[c:]
-def text(b):
-    t = b.decode('utf-8', 'replace')
-    t = re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t)
-    return re.sub(r'\s+', ' ', re.sub(r'[^\x20-\x7e\n]', ' ', t)).strip()
-def selected(b):
-    t = b.decode('utf-8', 'replace')
-    t = re.sub(r'\s+', ' ', re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t))
-    i = t.rfind(sel)
-    return i >= 0 and bool(selyes.match(t, i))
-def key_(k):
-    global lastkey
-    os.write(fd, k); lastkey = len(out)
+            scr.feed(d)
+def screen(): return scr.text()
+def flat(t): return re.sub(r'\s+', ' ', t).strip()
+def selected(): return bool(selyes.search(screen()))
+def key_(k): os.write(fd, k)
 key = 'no key sent'; steady = False
 if blind:
-    read_for(10); first = text(latest()); key_(b'\r'); key = 'Enter sent blind'
+    read_for(10); first = screen(); key_(b'\r'); key = 'Enter sent blind'
 else:
-    read_for(5); s0, s1, i = None, text(latest()), 1
+    read_for(5); s0, s1, i = None, screen(), 1
     while True:
         if s1 == s0 and trust.search(s1) and yes.search(s1): steady = True; break
         if i >= 16 or time.time() >= t0 + 20 * K: break
-        read_for(1); s0, s1, i = s1, text(latest()), i + 1
+        read_for(1); s0, s1, i = s1, screen(), i + 1
     first = s1
     if not steady and trust.search(first) and yes.search(first) and not consent.search(first):
         key = 'not steady, no key sent'
     elif trust.search(first) and not consent.search(first):
         n = 0
         while True:
-            now = text(latest())
+            now = screen()
             if not trust.search(now) or consent.search(now):  # vm-verify's fix round 1 item 2: checked before any Enter
                 key = '%d Down sent, no Enter (%s)' % (n, 'consent text shown' if consent.search(now) else 'the trust prompt gone'); break
-            if selected(latest()):
+            if selected():
                 key_(b'\r'); key = 'Enter sent on Yes after %d Down' % n; break
             if n >= moves or not yes.search(now):
                 key = '%d Down sent, no Enter' % n; break
@@ -188,10 +322,10 @@ dead = w != 0
 if not dead:
     os.kill(pid, signal.SIGTERM); time.sleep(1)
     if os.waitpid(pid, os.WNOHANG)[0] == 0: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-after = text(latest())
+after = screen()
 print(json.dumps({'dead': dead, 'status': os.WEXITSTATUS(st) if dead and os.WIFEXITED(st) else None,
-  'signal': os.WTERMSIG(st) if dead and os.WIFSIGNALED(st) else None, 'key': key, 'first': first[-300:], 'after': after[-300:], 'first_full': first, 'after_full': after,
-  'consent_after': bool(consent.search(after)), 'trust_after': bool(trust.search(after)), 'dialog_after': bool(dialog.search(after))}))
+  'signal': os.WTERMSIG(st) if dead and os.WIFSIGNALED(st) else None, 'key': key, 'first': flat(first)[-300:], 'after': flat(after)[-300:], 'first_full': first, 'after_full': after,
+  'consent_after': bool(consent.search(after)), 'trust_after': bool(trust.search(after)), 'dialog_after': bool(dialog.search(after)), 'unhandled': scr.unhandled}))
 `; }
 async function interactive() {
   const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder';
@@ -231,6 +365,7 @@ async function interactive() {
     else if (r.trust_after) out = `trust prompt still shown, ${r.key}`;
     else if (r.dialog_after) out = `a dialog still shown, ${r.key}`;
     else out = `alive, ${r.key}`;
+    if (r.unhandled?.length) out += ` (unhandled: ${r.unhandled.join(', ')})`;
     const reads = lines().slice(n0).filter((l) => (l.path || '').startsWith('/api/oauth/account/'))
       .map((l) => `${l.method} ${l.path} ${l.status ?? '-'}${l.local ? ' (proxy)' : ''} ${(l.events || []).join('|')}`.trim());
     const up = stub.st.seen.slice(s0).filter((x) => x.path.startsWith('/api/oauth/account/')).map((x) => `${x.method} ${x.path}`);

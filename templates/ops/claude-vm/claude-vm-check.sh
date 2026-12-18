@@ -350,6 +350,36 @@ if [ -n "$b" ] && [ "$UP" -ge 600 ] && [ "$ST" = running ] && [ "$(cat "$P.boot"
   fi
 fi
 
+# vm-bundle approach 2 (rereview 2 findings 1 and 3; plan-2 review findings 2, 5, 7, 8): hourly, read once before
+# section 6 for the sync's stale call there and its timer alert below. The install lock first (review finding 2): INST
+# is held (an install holds claude-vm-install.lock, started under 2 h ago by its mtime, read against a time taken after
+# the probe), long (2 h or more: stuck?), odd (held, its time unreadable or ahead of the clock) or free; a probe that
+# fails is taken as free with a line (finding 5: an alert, never a silent hold). Then the timer, SYT: on (enabled and
+# active), none (no unit file: the sync not installed), unset (not enabled and no guest setup recorded in
+# claude-vm-guest-sha: a first install that has not reached the sync, or failed before it; its own FAIL tells the
+# owner; finding 7: tested before any install's age), off.
+INST="" SYT="" IAGE=0
+if [ "$HOURLY" = 1 ]; then
+  rc=0
+  lock_held "$INSTLOCK" -x || rc=$?
+  case "$rc" in
+    0)
+      lm="$(stat -c %Y "$INSTLOCK" 2>/dev/null)" || lm=""
+      tn="$(date +%s)"
+      if ! num "$lm" || ! num "$tn" || [ "$lm" -gt "$tn" ]; then INST=odd
+      elif [ $((tn - lm)) -lt 7200 ]; then INST=held IAGE=$((tn - lm))
+      else INST=long; fi ;;
+    1) INST=free ;;
+    *) INST=free; echo "$NAME: cannot read whether an install runs (${INSTLOCK#"$R"}): taken as none" ;;
+  esac
+  se=0
+  [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || se=1
+  if [ "$se" = 1 ] && systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then SYT=on
+  elif [ ! -f "$R/etc/systemd/system/claude-vm-sync.timer" ]; then SYT=none
+  elif [ "$se" = 0 ] && [ ! -e "$STATE/claude-vm-guest-sha" ]; then SYT=unset
+  else SYT=off; fi
+fi
+
 # 6. The branch sync (W111 piece 6), its status files ($STD/<repo>) read as data. Each minute: a direction failing
 # over an hour, one alert a day naming the repos; a branch held for a trust path, one a day per branch, 3 a repo
 # a day, then one naming how many more; held for its tip, one per repo and pub main (unknown: one a day); verify's
@@ -411,7 +441,10 @@ if [ -d "$STD" ] && [ ! -L "$STD" ]; then
     l="$(head -c 100 "$STD/.last-run" 2>/dev/null)" || l=""
     if [[ "$l" =~ ^last-run\ ([0-9]{1,12})\ [0-9]{1,12}$ ]]; then put "$P.sync-last" "${BASH_REMATCH[1]}"; else rm -f "$P.sync-last"; fi
     sf="$(val "$STATE/claude-vm-check.sync-first")" || { sf="$NOW"; put "$STATE/claude-vm-check.sync-first" "$NOW"; }
-    stale claude-vm-sync.timer "$P.sync-last" 600 $((NOW - sf))
+    # approach 2: judged only while the timer runs (a timer off has its own alert below), and never while an install
+    # under 2 h holds the lock (its guest update stops the timer; its sync runs after can take minutes)
+    if [ "$SYT" = on ] && [ "$INST" = held ]; then echo "$NAME: the sync's last run is not judged while an install runs ($(ago "$IAGE"))"
+    elif [ "$SYT" = on ]; then stale claude-vm-sync.timer "$P.sync-last" 600 $((NOW - sf)); fi
     if [ -n "${PC_TS_NAME:-}" ] && [[ ! "$PC_TS_NAME" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
       alert_once sync-pc-name "PC_TS_NAME in $VMCONF is not a Tailscale machine name (a-z, 0-9, -): the PC's sync is unchecked"
     elif [ -n "${PC_TS_NAME:-}" ]; then
@@ -436,17 +469,20 @@ print(s)' "$PC_TS_NAME" 2>/dev/null)" || s=unknown
   fi
 fi
 
-# vm-bundle fix round 2 item 1 (hourly): the sync's timer, once installed, enabled and active. install stops it for a
-# guest update and starts it again (its exit trap too); a timer off with no install's mark under an hour old (an
-# install killed past its trap, or a stop by hand; box-stop --stop-only too, until the next boot) alerts. Clears
-# (no alert) once it runs again.
-if [ "$HOURLY" = 1 ] && [ -f "$R/etc/systemd/system/claude-vm-sync.timer" ] &&
-  { [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ] || ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; }; then
-  sm="$(val "$SYNCSTOPPED")" || sm=""
-  if num "$sm" && [ "$NOW" -ge "$sm" ] && [ $((NOW - sm)) -lt 3600 ]; then
-    echo "$NAME: the sync's timer is stopped by an install under way ($(ago $((NOW - sm))))"
+# vm-bundle fix round 2 item 1 (hourly): the sync's timer, once set up (SYT above), enabled and active. install stops it
+# for a guest update and starts it again (its exit trap too), holding the install lock all along. Off: with an install
+# under 2 h, a line; over 2 h (stuck?) or with an odd lock time, an alert; while box-stop runs (its lock held: plan-2
+# review finding 8), a line; else an alert naming the causes (an install cut off, a stop by hand, box-stop
+# --stop-only). Once a day each (sync-timer-off); none once it runs again.
+if [ "$SYT" = off ]; then
+  if [ "$INST" = held ]; then echo "$NAME: the sync's timer is off while an install runs ($(ago "$IAGE"))"
+  elif [ "$INST" = long ]; then
+    alert_once sync-timer-off "the sync's timer is off and an install has run for over 2 h (stuck?): see its terminal; once it ends, sudo claude-vm-install"
+  elif [ "$INST" = odd ]; then
+    alert_once sync-timer-off "the sync's timer is off and an install holds its lock with an unreadable or future start time (the clock moved?): see its terminal; once it ends, sudo claude-vm-install"
+  elif lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is off while box-stop runs"
   else
-    alert_once sync-timer-off "the sync's timer is off (an install stopped after turning it off?): sudo claude-vm-install"
+    alert_once sync-timer-off "the sync's timer is off with no install under way (an install cut off, a stop by hand, or box-stop --stop-only, whose apps stay off until a boot or their start): sudo claude-vm-install starts it again"
   fi
 fi
 

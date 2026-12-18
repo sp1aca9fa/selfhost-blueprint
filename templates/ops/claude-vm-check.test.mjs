@@ -1474,45 +1474,127 @@ test('vm-bundle fix 2 item 6: a sync direction failing on the missing guest setu
   ]);
 });
 
-// vm-bundle fix round 2 item 1 (hourly): the sync's timer installed but not both enabled and active alerts once a day,
-// unless an install's mark under an hour old says it holds it stopped; enabled and active again: no alert.
-test('vm-bundle fix 2 item 1: the sync timer installed but off alerts hourly once a day; an install\'s mark under an hour holds it; running again, none', () => {
-  const MSG = "claude-vm-check: the sync's timer is off (an install stopped after turning it off?): sudo claude-vm-install";
-  const MARK = r('run/selfhost-box/claude-vm-install.sync-stopped');
-  const mine = () => sends().filter((l) => l === MSG); // other alerts (the bundles) come as the days pass
-  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'inactive' });
-  check();
-  assert.equal(sent(), ''); // no unit file: the sync not installed, nothing said
+// vm-bundle approach 2 (rereview 2 findings 1-3; plan-2 review findings 2, 5, 7, 8): the sync's timer, read hourly with
+// the install lock (held by every install from its stage 1, shared, its mtime the first install's start; a real flock
+// holder here). Timer off: an install under 2 h, a line; over 2 h, or an odd start time, an alert; box-stop's lock
+// held, a line; none of these, the alert naming the causes. A first install not yet at the sync (no guest setup
+// recorded, timer never enabled): nothing. While an install under 2 h runs, the sync's last run is not judged.
+const IL = () => r(`${RN}/claude-vm-install.lock`), BSL = () => r(`${RN}/box-stop.lock`);
+const T_OFF = "claude-vm-check: the sync's timer is off with no install under way (an install cut off, a stop by hand, or box-stop --stop-only, whose apps stay off until a boot or their start): sudo claude-vm-install starts it again";
+const T_LONG = "claude-vm-check: the sync's timer is off and an install has run for over 2 h (stuck?): see its terminal; once it ends, sudo claude-vm-install";
+const T_ODD = "claude-vm-check: the sync's timer is off and an install holds its lock with an unreadable or future start time (the clock moved?): see its terminal; once it ends, sudo claude-vm-install";
+const STALE = /claude-vm-sync (last finished|has not finished)/;
+const timerOff = () => sends().filter((l) => /the sync's timer is off/.test(l));
+function syncSet({ sha = true, enabled = 'enabled', state = 'inactive', last = 1800 } = {}) {
+  fs.mkdirSync(r(SY), { recursive: true });
   w(r('etc/systemd/system/claude-vm-sync.timer'), '[Timer]\n');
-  tick(3600);
-  // an install holding it stopped (its mark 10 min old): a line, no alert
-  w(MARK, `${now() - 600}\n`);
+  if (sha) w(r(`${ST}/claude-vm-guest-sha`), 'x\n');
+  unit('claude-vm-sync.timer', { enabled, state });
+  w(r(`${SY}/.last-run`), `last-run ${now() - last} 12\n`);
+}
+
+test('vm-bundle approach 2 findings 1-2: the install lock under 2 h holds the timer alert with a line; over 2 h, one alert; gone, the no-install alert; never a stale alert meanwhile', () => {
+  syncSet();
+  const undo = holdLock(IL());
+  fileTime(IL(), now() - 1200);
   let a = check();
-  assert.equal(sent(), '');
-  assert.match(a.out, /^claude-vm-check: the sync's timer is stopped by an install under way \(10 min\)$/m);
-  // the mark an hour old (an install killed past its trap): the alert, once a day
-  tick(3600);
-  w(MARK, `${now() - 3600}\n`);
-  check();
-  assert.deepEqual(mine(), [MSG]);
-  fs.rmSync(MARK);
+  assert.equal(sent(), '', a.out);
+  assert.match(a.out, /^claude-vm-check: the sync's timer is off while an install runs \(20 min\)$/m);
+  // 2 h 1 min since the install started: one alert, once a day; the sync's last run not judged (the timer off)
+  tick(7260 - 1200);
+  a = check();
+  assert.deepEqual(timerOff(), [T_LONG], a.out);
   tick(3600);
   check();
-  assert.equal(mine().length, 1); // told today
-  // running again: nothing the next day; active but disabled: the alert
+  assert.deepEqual(timerOff(), [T_LONG]);
+  // the install gone (its lock released), the timer still off: the next day, the no-install alert
+  undo();
+  tick(DAY);
+  a = check();
+  assert.deepEqual(timerOff(), [T_LONG, T_OFF], a.out);
+  assert.ok(!sends().some((l) => STALE.test(l)), sent());
+  // running again: no timer alert; its last run 11 min old: the stale alert
   unit('claude-vm-sync.timer', { state: 'active' });
   tick(DAY);
+  w(r(`${SY}/.last-run`), `last-run ${now() - 30} 12\n`);
   check();
-  assert.equal(mine().length, 1);
+  assert.equal(timerOff().length, 2);
+  tick(3600);
+  w(r(`${SY}/.last-run`), `last-run ${now() - 660} 12\n`);
+  check();
+  assert.ok(sends().some((l) => /claude-vm-sync last finished a run 11 min ago/.test(l)), sent());
+  // active but disabled (a reboot would not start it): the alert
   unit('claude-vm-sync.timer', { enabled: 'disabled' });
   tick(DAY);
   check();
-  assert.deepEqual(mine(), [MSG, MSG]);
-  // enabled, stopped (box-stop --stop-only, or by hand): the alert the next day
-  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'inactive' });
-  tick(DAY);
-  check();
-  assert.deepEqual(mine(), [MSG, MSG, MSG]);
+  assert.deepEqual(timerOff(), [T_LONG, T_OFF, T_OFF]);
+});
+
+test('vm-bundle approach 2, plan-2 review finding 2: an install under 2 h with the timer running: its last run is not judged, a line', () => {
+  syncSet({ state: 'active', last: 1800 });
+  w(r(`${ST}/claude-vm-check.sync-first`), `${now() - 3600}\n`);
+  const undo = holdLock(IL());
+  try {
+    fileTime(IL(), now() - 1800);
+    const a = check();
+    assert.equal(sent(), '', a.out);
+    assert.match(a.out, /^claude-vm-check: the sync's last run is not judged while an install runs \(30 min\)$/m);
+  } finally { undo(); }
+});
+
+test('vm-bundle approach 2 finding 3: a first install not yet at the sync (no guest setup recorded, the timer never enabled) is not alerted; once recorded, it is', () => {
+  syncSet({ sha: false, enabled: 'disabled' });
+  let a = check();
+  assert.equal(sent(), '', a.out);
+  w(r(`${ST}/claude-vm-guest-sha`), 'x\n');
+  tick(3600);
+  a = check();
+  assert.deepEqual(timerOff(), [T_OFF], a.out);
+});
+
+test('vm-bundle approach 2, plan-2 review finding 7: an old install lock with no guest setup recorded: nothing; a lock time in the future with the timer off: the odd alert', () => {
+  syncSet({ sha: false, enabled: 'disabled' });
+  const undo = holdLock(IL());
+  try {
+    fileTime(IL(), now() - 3 * 3600);
+    let a = check();
+    assert.equal(sent(), '', a.out);
+    w(r(`${ST}/claude-vm-guest-sha`), 'x\n');
+    unit('claude-vm-sync.timer', { enabled: 'enabled' });
+    tick(3600);
+    fileTime(IL(), now() + 600);
+    a = check();
+    assert.deepEqual(timerOff(), [T_ODD], a.out);
+  } finally { undo(); }
+});
+
+test('vm-bundle approach 2, plan-2 review finding 5: a probe of the install lock that fails is read as no install: the alert, and a line naming the lock', () => {
+  syncSet();
+  // flock fails (66) on the install lock only, as an unreadable lock or a missing flock would
+  exe(join(BIN, 'flock'), `p="$(readlink "/proc/$$/fd/\${@: -1}" 2>/dev/null)" || p=""
+case "$p" in *claude-vm-install.lock) exit 66 ;; esac
+exec "${join(ALLOW, 'flock')}" "$@"`);
+  const undo = holdLock(IL());
+  try {
+    fileTime(IL(), now() - 600);
+    const a = check();
+    assert.deepEqual(timerOff(), [T_OFF], a.out);
+    assert.doesNotMatch(a.out, /while an install runs/);
+    assert.match(a.out, /^claude-vm-check: cannot read whether an install runs \(\/run\/selfhost-box\/claude-vm-install\.lock\): taken as none$/m);
+  } finally { undo(); }
+});
+
+test('vm-bundle approach 2, plan-2 review finding 8: the timer off while box-stop runs (its lock held): a line, no alert; box-stop gone: the alert naming --stop-only', () => {
+  syncSet();
+  const undo = holdLock(BSL(), undefined, '-x');
+  let a = check();
+  undo();
+  assert.equal(sent(), '', a.out);
+  assert.match(a.out, /^claude-vm-check: the sync's timer is off while box-stop runs$/m);
+  tick(3600);
+  a = check();
+  assert.deepEqual(timerOff(), [T_OFF], a.out);
+  assert.match(T_OFF, /box-stop --stop-only/);
 });
 
 test('W111 claude-vm-check: held for a trust path, one alert a day per branch, 3 a repo then one naming the rest; held for the tip, one per main; verify\'s own skipped under its mark', () => {
@@ -1578,7 +1660,7 @@ test('W111 claude-vm-check: held for a trust path, one alert a day per branch, 3
 
 test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; the PC online an hour with no contact for a day, once a day', () => {
   fs.mkdirSync(r(SY), { recursive: true });
-  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'active' });
   check(); // its first look: the wait starts
   assert.equal(sent(), '');
   tick(3600);
@@ -1586,7 +1668,7 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
   assert.match(sent(), /claude-vm-sync has not finished a run \(over 10 min waited\)/);
   fresh();
   fs.mkdirSync(r(SY), { recursive: true });
-  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'active' });
   w(r(`${SY}/.last-run`), `last-run ${now() - 30} 12\n`);
   check();
   assert.equal(sent(), '');
@@ -1597,7 +1679,7 @@ test('W111 claude-vm-check hourly: the sync timer\'s last run over 10 min old; t
   // a garbled file reads as no run
   fresh();
   fs.mkdirSync(r(SY), { recursive: true });
-  unit('claude-vm-sync.timer', { enabled: 'enabled' });
+  unit('claude-vm-sync.timer', { enabled: 'enabled', state: 'active' });
   w(r(`${ST}/claude-vm-check.sync-first`), `${now() - 3600}\n`);
   w(r(`${SY}/.last-run`), `last-run ${now()} x\n`);
   check();
@@ -1980,14 +2062,20 @@ test('W118.5: the VM copy leaves room for each trip journal export still running
 
 // W118 triage 1: what $FAKE/locks noted; a shared lock held by another process until the returned undo
 const locks = () => (fs.existsSync(f('locks')) ? read(f('locks')).split('\n').filter(Boolean) : []);
-const holdShared = (lock, text) => {
-  const flock = join(ALLOW, 'flock');
+// vm-bundle approach 2: the holder runs in its own process group, and the undo kills the group and waits for the lock
+// to be free: killing flock alone leaves its sleep holding the lock (the fd is inherited).
+function holdLock(lock, text, mode = '-s') {
+  const flock = join(ALLOW, 'flock'), free = () => spawnSync(flock, ['-n', lock, 'true']).status === 0;
   fs.mkdirSync(dirname(lock), { recursive: true });
   if (text !== undefined) w(lock, text);
-  const h = spawn(flock, ['-s', lock, which('sleep'), '30'], { stdio: 'ignore' });
-  for (let i = 0; i < 100 && spawnSync(flock, ['-n', lock, 'true']).status === 0; i++) spawnSync(which('sleep'), ['0.05']);
-  return () => h.kill();
-};
+  const h = spawn(flock, [mode, lock, which('sleep'), '30'], { stdio: 'ignore', detached: true });
+  for (let i = 0; i < 100 && free(); i++) spawnSync(which('sleep'), ['0.05']);
+  return () => {
+    try { process.kill(-h.pid, 'SIGKILL'); } catch { /* gone */ }
+    for (let i = 0; i < 100 && !free(); i++) spawnSync(which('sleep'), ['0.05']);
+  };
+}
+const holdShared = (lock, text) => holdLock(lock, text, '-s');
 const XU = (n) => `claude-vm-incident-2026121${n}T000000Z`;
 
 test('W118 triage 1 items 2-4: the copy holds its lock before it asks systemd and launches with it held, asks only for the export units, counts a unit once by its name, takes an export\'s records too, and its lock shows what it may still write', () => {

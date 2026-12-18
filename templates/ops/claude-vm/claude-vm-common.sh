@@ -16,9 +16,24 @@ CHECKDRILL="$RUN/claude-vm-check.drill"
 # last start, written by the qemu hook as it loads the wall (the check waits 5 min after it: the guest wall
 # loads as the VM boots). Both in /run, so a host reboot clears them.
 CHECKVERIFY="$RUN/claude-vm-check.verify" VMSTARTED="$RUN/claude-vm.started"
-# vm-bundle fix round 2 item 1: the mark install keeps while it holds the sync's timer stopped (a guest update;
-# its exit removes it, and starts the timer again), so claude-vm-check's sync-timer-off alert waits an hour.
-SYNCSTOPPED="$RUN/claude-vm-install.sync-stopped"
+# vm-bundle approach 2 (rereview 2 findings 1-3): the lock every real install holds from its first change (stage 1)
+# to its exit, and an uninstall from its start: shared, so two installs both show; its mtime is the first one's start
+# (install.sh inst_lock). The kernel drops it with the process, however it ends. claude-vm-check reads it hourly: an
+# install under 2 h holds the sync's stale and timer-off alerts. Replaces the sync-stopped mark of fix round 2.
+INSTLOCK="$RUN/claude-vm-install.lock"
+# lock_held <file> <-s|-x> [<wait s>]: 0 when another process holds a lock on <file> that a shared (-s) or exclusive
+# (-x) lock of ours would meet, 1 when it is free or missing, 2 when the probe fails. A taking probe, held a moment:
+# /proc/locks cannot be read instead, since it hides a lock taken by `flock <fd>` once that flock process has ended (as
+# install and box-stop take theirs). The file is opened read-only: never made, never truncated.
+lock_held() {
+  local fd rc=0
+  [ -e "$1" ] || return 1
+  { exec {fd}<"$1"; } 2>/dev/null || return 2
+  if [ -n "${3:-}" ]; then flock -w "$3" -E 75 "$2" "$fd" 2>/dev/null || rc=$?
+  else flock -n -E 75 "$2" "$fd" 2>/dev/null || rc=$?; fi
+  exec {fd}<&-
+  case "$rc" in 0) return 1 ;; 75) return 0 ;; *) return 2 ;; esac
+}
 # G52 hole 9 fix C1: the VM's direct web way closes only once the switch to the proxy is complete. GUESTPROXY
 # holds the proxy address (HOST_IP:PORT) of the last guest setup that ran with SIGNIN_PROXY on (install writes
 # it after that setup, from its own record, never the VM's word); WEBCLOSED is written at the end of a
