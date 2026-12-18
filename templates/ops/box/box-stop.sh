@@ -57,7 +57,7 @@ fi
 
 mkdir -p "$RUN"
 exec 9>"$RUN/box-stop.lock"
-flock -n 9 || die 75 "another box-stop is running" # one run at a time (review finding 11)
+flock -w 2 9 || die 75 "another box-stop is running" # one run at a time (review finding 11); waits 2 s past a probe's shared hold
 STOPPED=()
 restore() {
   set +e; trap '' INT TERM HUP

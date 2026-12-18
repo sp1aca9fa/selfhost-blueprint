@@ -211,8 +211,10 @@ case "$1" in
 esac`,
   // The guest step: its files arrive as a tar on the copy's stdin (kept apart from ssh-stdin); the stamp
   // is what the last good guest-setup.sh run wrote.
+  // ($FAKE/on-ssh, if there, runs first with the command line: a test's hook)
   ssh: `echo "ssh $*" >>"$FAKE/log"
 c="$*"
+[ ! -x "$FAKE/on-ssh" ] || "$FAKE/on-ssh" "$c"
 case "$c" in *claude-vm.new*) cat >"$FAKE/guest.tar" ;; *) [ -t 0 ] || cat >>"$FAKE/ssh-stdin" ;; esac
 case "$c" in
   *" true") [ ! -f "$FAKE/ssh-fail" ] ;;
@@ -3841,7 +3843,8 @@ exit "\${PIPESTATUS[0]}"`);
 // vm-bundle approach 2: the install lock (claude-vm-common.sh INSTLOCK). Free: the file exists and an exclusive try gets it
 // at once (a 49d0d41 install makes no such file). HELDPROBE, as $FAKE/on-sleep: "held" added to $FAKE/marks while an
 // install holds it. holdLock: a process holding <file> (flock <mode>), as another install (-s) or box-stop (-x); the undo
-// kills its whole group (killing flock alone leaves its sleep holding the lock) and waits until the lock is free.
+// kills its whole group (killing flock alone leaves its sleep holding the lock) and waits until the lock is free; its
+// pid (the group's) is undo.pid.
 const lockFree = (p) => fs.existsSync(p) && spawnSync('flock', ['-n', '-x', p, 'true']).status === 0;
 // (only flock's own busy code, 75, counts: `true` is not on the install's PATH, and a probe failing for that read as held)
 const HELDPROBE = `L="$BOX_ROOT/run/selfhost-box/claude-vm-install.lock"
@@ -3851,8 +3854,14 @@ function holdLock(file, mode) {
   const h = spawn('flock', [mode, file, 'sleep', '600'], { detached: true, stdio: 'ignore' });
   const wait = (ok) => { const end = Date.now() + 10000; while (!ok()) { if (Date.now() > end) throw new Error(`lock ${file}`); spawnSync('sleep', ['0.05']); } };
   wait(() => fs.existsSync(file) && !lockFree(file));
-  return () => { try { process.kill(-h.pid, 'SIGKILL'); } catch { /* gone */ } wait(() => lockFree(file)); };
+  const undo = () => { try { process.kill(-h.pid, 'SIGKILL'); } catch { /* gone */ } wait(() => lockFree(file)); };
+  undo.pid = h.pid;
+  return undo;
 }
+// KILLAT(<pattern>, <pid>, <file>): an $FAKE/on-ssh hook that, at the first ssh whose command line matches <pattern>,
+// kills the group <pid> (a holdLock holder) and waits (5 s at most) until <file>'s lock is free.
+const KILLAT = (pat, pid, file) => `case "$1" in ${pat}) if [ ! -e "$FAKE/killed" ]; then : >"$FAKE/killed"; kill -KILL -- -${pid} 2>/dev/null
+  for ((i = 0; i < 100; i++)); do flock -n -x "${file}" sh -c : 2>/dev/null && break; ${which('sleep')} 0.05; done; fi ;; esac; true`;
 
 // vm-bundle fix round 1 item 3: before a changed guest setup's copy, the sync's timer goes off and a sync run under way
 // is waited for (a run on half-updated files would write with mixed code); the timer comes back on after. A run that
@@ -4029,8 +4038,9 @@ test('vm-bundle approach 2 finding 1: the install lock is held through the run, 
 });
 
 // vm-bundle approach 2, plan-2 review finding 1: a refusal changes nothing, so it starts no timer; while box-stop runs
-// (its lock held), neither the trap of a FAIL nor a good run's end starts it (box-stop stops the apps; a start would undo
-// that), each saying so once.
+// (its lock held), neither the trap of a FAIL nor the run's end starts it (box-stop stops the apps; a start would undo
+// that), each saying so once. Approach 2 fix round 1 item 1 (a): nor does the to-do loop start a sync run; a VM that
+// needs its to-do copies (not enabled here) gets a FAIL after the line, and the trap says nothing more.
 test('vm-bundle approach 2, plan-2 review finding 1: a busy refusal starts nothing; while box-stop runs the timer is left stopped', () => {
   installed();
   const lines = (p) => read(f(p)).split('\n');
@@ -4058,12 +4068,15 @@ test('vm-bundle approach 2, plan-2 review finding 1: a busy refusal starts nothi
     assert.deepEqual(a.out.trim().split('\n').slice(-2), ['claude-vm-install: FAIL: cannot copy the guest files to /usr/local/lib/claude-vm in claude-vm', LEFT]);
     assert.ok(log().includes('systemctl stop claude-vm-sync.timer') && !log().includes('systemctl start claude-vm-sync.timer'), log().join('\n'));
     assert.ok(lines('enabled').includes('claude-vm-sync.timer') && !lines('active').includes('claude-vm-sync.timer'));
-    // a good run's end: left stopped, said once
+    // (a) the guest update passes, the VM not enabled: left stopped, said once, no sync run, then the FAIL, the trap quiet
     fs.rmSync(f('log'));
     a = install();
-    assert.equal(a.code, 0, a.out);
+    assert.equal(a.code, 1, a.out);
+    assert.deepEqual(a.out.trim().split('\n').slice(-2), [LEFT,
+      "claude-vm-install: FAIL: the VM's to-do copies are not built: box-stop runs (no sync started for it); run install again once it ends"]);
     assert.equal(a.out.split('\n').filter((l) => l === LEFT).length, 1, a.out);
-    assert.ok(!log().includes('systemctl start claude-vm-sync.timer'), log().join('\n'));
+    assert.ok(log().some((l) => /^ssh .*claude-vm\.new/.test(l)), log().join('\n'));
+    assert.ok(!log().some((l) => /^systemctl (start|enable --now) claude-vm-sync\.(timer|service)$/.test(l)), log().join('\n'));
     assert.ok(!lines('active').includes('claude-vm-sync.timer'));
   } finally { undo(); }
   // box-stop done: the next install starts it
@@ -4074,12 +4087,15 @@ test('vm-bundle approach 2, plan-2 review finding 1: a busy refusal starts nothi
 });
 
 // vm-bundle approach 2, plan-2 review finding 6: a second install while another holds the install lock leaves the timer
-// to the first (which starts it at its end), the trap and the end each saying so; the lock's time stays the first's.
+// stopped while that one holds it (whichever ends last starts it), the trap or the end saying so once; the lock's time
+// stays the first's (approach 2 fix round 1 item 2, guard: not stamped again while another install holds it).
+// Approach 2 fix round 1 item 1 (b): the to-do loop starts no sync run; a VM that needs its to-do copies gets a FAIL.
+const LEFTI = "claude-vm-install: the sync's timer is left stopped for the other install under way; whichever install ends last starts it";
 test('vm-bundle approach 2, plan-2 review finding 6: another install under way: the timer is left to it, the lock time kept', () => {
   installed();
   const lines = (p) => read(f(p)).split('\n');
   const LOCK = r('run/selfhost-box/claude-vm-install.lock');
-  const LEFT = "claude-vm-install: the sync's timer is left stopped for the other install under way, which starts it at its end";
+  const LEFT = LEFTI;
   const undo = holdLock(LOCK, '-s');
   fs.utimesSync(LOCK, 1e9, 1e9);
   try {
@@ -4092,17 +4108,99 @@ test('vm-bundle approach 2, plan-2 review finding 6: another install under way: 
     assert.deepEqual(a.out.trim().split('\n').slice(-2), ['claude-vm-install: FAIL: cannot copy the guest files to /usr/local/lib/claude-vm in claude-vm', LEFT]);
     assert.ok(log().includes('systemctl stop claude-vm-sync.timer') && !log().includes('systemctl start claude-vm-sync.timer'), log().join('\n'));
     assert.ok(!lines('active').includes('claude-vm-sync.timer'));
+    // (b) the guest update passes, the VM not enabled: the line once (the trap does not repeat it), no sync run, a FAIL
     fs.rmSync(f('log'));
     a = install();
-    assert.equal(a.code, 0, a.out);
+    assert.equal(a.code, 1, a.out);
+    assert.equal(tail(a.out), "claude-vm-install: FAIL: the VM's to-do copies are not built: another install is under way (no sync started for it); run install again once it ends");
     assert.equal(a.out.split('\n').filter((l) => l === LEFT).length, 1, a.out);
-    assert.ok(!log().includes('systemctl start claude-vm-sync.timer'), log().join('\n'));
+    assert.ok(log().some((l) => /^ssh .*claude-vm\.new/.test(l)), log().join('\n'));
+    assert.ok(!log().some((l) => /^systemctl (start|enable --now) claude-vm-sync\.(timer|service)$/.test(l)), log().join('\n'));
     assert.equal(fs.statSync(LOCK).mtimeMs, 1e12);
   } finally { undo(); }
   fs.rmSync(f('log'));
   const a = install();
   assert.equal(a.code, 0, a.out);
   assert.ok(log().includes('systemctl start claude-vm-sync.timer') && lines('active').includes('claude-vm-sync.timer'), log().join('\n'));
+});
+
+// vm-bundle approach 2 fix round 1 item 1 (c): two installs overlap, the other ends first (its holder gone at this one's
+// to-do read): this install keeps the timer, so its trap, deciding again at the exit, starts it; the line said once.
+test('vm-bundle approach 2 fix 1 item 1 (c): another install that ends before this one: this one starts the timer at its exit', () => {
+  installed();
+  enable();
+  const lines = (p) => read(f(p)).split('\n');
+  const LOCK = r('run/selfhost-box/claude-vm-install.lock');
+  fs.writeFileSync(f('active'), lines('active').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
+  const undo = holdLock(LOCK, '-s');
+  try {
+    exe(f('on-ssh'), KILLAT('*"vm-sync-ops.sh todo-state"', undo.pid, LOCK));
+    fs.rmSync(f('log'));
+    const a = install();
+    assert.equal(a.code, 0, a.out);
+    assert.ok(fs.existsSync(f('killed')), 'the holder was killed at the to-do read');
+    assert.equal(a.out.split('\n').filter((l) => l === LEFTI).length, 1, a.out);
+    assert.equal(tail(a.out), 'claude-vm-install: nothing to change');
+    const L = log();
+    assert.ok(!L.includes('systemctl start claude-vm-sync.service'), L.join('\n'));
+    assert.equal(L.at(-1), 'systemctl start claude-vm-sync.timer', L.join('\n'));
+    assert.ok(lines('active').includes('claude-vm-sync.timer'));
+    assert.ok(lockFree(LOCK));
+  } finally { undo(); }
+});
+
+// vm-bundle approach 2 fix round 1 item 1 (d): an enabled VM, nothing changed by this run, its to-do read failing, while
+// another install holds the lock throughout: no sync started, a warning (its sessions run on the copies they have), exit 0.
+test('vm-bundle approach 2 fix 1 item 1 (d): enabled, nothing changed, to-do read failing, another install under way: a warning, no sync run', () => {
+  installed();
+  enable();
+  const lines = (p) => read(f(p)).split('\n');
+  const LOCK = r('run/selfhost-box/claude-vm-install.lock');
+  fs.writeFileSync(f('active'), lines('active').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
+  w(f('todo-state'), TODOL.map((l) => `todo-state ${l} ${TM} ${l === 'kanri' ? 'd'.repeat(40) : TM} - 2026-12-18 09:30 UTC\n`).join(''));
+  const undo = holdLock(LOCK, '-s');
+  try {
+    fs.rmSync(f('log'));
+    const a = install();
+    assert.equal(a.code, 0, a.out);
+    assert.equal(a.out, `${LEFTI}\nclaude-vm-install: warning: to-do copies not brought up to date: another install is under way (no sync started for it); run install again once it ends\nclaude-vm-install: nothing to change\n`);
+    assert.ok(!log().some((l) => /^systemctl (start|enable --now) claude-vm-sync\.(timer|service)$/.test(l)), log().join('\n'));
+    assert.ok(!lines('active').includes('claude-vm-sync.timer'));
+  } finally { undo(); }
+});
+
+// vm-bundle approach 2 fix round 1 item 2: the guest update stamps the install lock's time again when no other install
+// holds it, so claude-vm-check's 2 h age counts from this install: an earlier holder (its time 1 h 59 min old) gone
+// before the guest update: the time moves into this run. Guard (passes on 4251287 too): a holder kept, the time kept.
+test('vm-bundle approach 2 fix 1 item 2: the guest update stamps the lock time again once the other install has ended; kept while it holds', () => {
+  installed();
+  const LOCK = r('run/selfhost-box/claude-vm-install.lock');
+  const old = Math.floor(Date.now() / 1000) - (2 * 3600 - 60);
+  let undo = holdLock(LOCK, '-s');
+  try {
+    fs.utimesSync(LOCK, old, old);
+    exe(f('on-ssh'), KILLAT('*"cat /var/lib/claude-vm/setup.sha"', undo.pid, LOCK));
+    fs.rmSync(f('setup-sha'));
+    const t0 = Math.floor(Date.now() / 1000);
+    const a = install();
+    const t1 = Math.ceil(Date.now() / 1000);
+    assert.equal(a.code, 0, a.out);
+    assert.ok(fs.existsSync(f('killed')), 'the holder was killed at the setup.sha read');
+    assert.ok(log().some((l) => /^ssh .*claude-vm\.new/.test(l)), log().join('\n'));
+    const m = fs.statSync(LOCK).mtimeMs / 1000;
+    assert.ok(m >= t0 - 1 && m <= t1, `${m} not in ${t0}..${t1}`);
+  } finally { undo(); }
+  // guard: the other install holds throughout: the time is kept (the run FAILs on its to-do copies, item 1)
+  fs.rmSync(f('on-ssh'));
+  fs.rmSync(f('setup-sha'));
+  undo = holdLock(LOCK, '-s');
+  try {
+    fs.utimesSync(LOCK, old, old);
+    const a = install();
+    assert.equal(a.code, 1, a.out);
+    assert.ok(log().some((l) => /^ssh .*claude-vm\.new/.test(l)), log().join('\n'));
+    assert.equal(fs.statSync(LOCK).mtimeMs, old * 1000);
+  } finally { undo(); }
 });
 
 // vm-bundle approach 2, plan-2 review finding 9: an uninstall removes the sync's unit files right after its disable, so

@@ -230,6 +230,30 @@ test('a second box-stop exits 75 while one runs', async () => {
   } finally { kill(h); }
 });
 
+// vm-bundle approach 2 fix round 1 item 4: claude-vm-install and claude-vm-check probe box-stop's lock with a shared
+// hold a moment long; box-stop waits 2 s for its own, so such a probe never makes it refuse (reboot-window runs it
+// unattended), while a real second box-stop still gets 75, after the 2 s.
+test('box-stop waits 2 s for its lock: a 1 s shared hold (a probe) passes; an exclusive hold gives 75 after about 2 s', async () => {
+  const lock = r('run/selfhost-box/box-stop.lock');
+  const p = await hold('flock', ['-s', lock, 'sh', '-c', 'echo ok; exec sleep 1']);
+  try {
+    const a = run('box-stop', ['--reboot']);
+    assert.equal(a.code, 0, a.out);
+    assert.equal(acts().at(-1), 'systemctl reboot');
+  } finally { kill(p); }
+  fresh();
+  const h = await hold('flock', ['-x', r('run/selfhost-box/box-stop.lock'), 'sh', '-c', 'echo ok; exec sleep 30']);
+  try {
+    const t0 = Date.now();
+    const a = run('box-stop', ['--reboot']);
+    const dt = Date.now() - t0;
+    assert.equal(a.code, 75, a.out);
+    assert.match(a.out, /another box-stop is running/);
+    assert.ok(dt >= 1900 && dt < 10000, `${dt} ms`);
+    assert.deepEqual(acts(), []);
+  } finally { kill(h); }
+});
+
 test('box-stop runs the hook after the apps stop and before sync; a shutdown TERM and HUP restore nothing', () => {
   const a = run('box-stop', ['--reboot', '--before-reboot', 'hook a b']);
   assert.equal(a.code, 0, a.out);

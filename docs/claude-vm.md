@@ -129,11 +129,13 @@ sync runs on half-updated files (vm-bundle fix round 1 item 3).
 
 From its stage 1 (past its refusals) to its exit, an install holds a lock, `/run/selfhost-box/claude-vm-install.lock`
 (root's 600, shared, so a second install shows too; the file's time is the first install's start); an uninstall
-holds it from its start. The kernel drops it however the install ends (vm-bundle approach 2). The install never
-leaves an enabled sync timer stopped: it starts it after the guest setup, or on its way out when it stops early (a
-FAIL, a hangup, Ctrl-C or TERM; a start that fails there prints a warning after the FAIL). It leaves the timer
-alone while box-stop runs (box-stop's lock held), while another install holds the lock (that one starts it at its
-end), on a refusal, and in an uninstall. After `box-stop --stop-only`, an install that passes its refusals starts
+holds it from its start. The kernel drops it once the install and any command it still runs have ended. An
+install starts an enabled sync timer it finds stopped after the guest setup, or on its way out (a FAIL, a hangup,
+Ctrl-C or TERM; a start that fails prints a warning after the FAIL). It leaves the timer stopped while box-stop runs
+(box-stop's lock held) and while another install holds the lock (whichever install ends last starts it); in either
+case it runs no to-do sync, and when the VM needs its to-do copies (a changed guest setup, or one not enabled) it
+fails, to be run again once the other ends. It also leaves the timer alone on a refusal and in an uninstall. Killed
+outright (SIGKILL, a crash), it leaves the timer as it was; the hourly check then alerts. After `box-stop --stop-only`, an install that passes its refusals starts
 the sync with the other apps still stopped. An uninstall removes the sync's unit files right after it turns the
 timer off, so one stopped part way leaves no timer to start again.
 
