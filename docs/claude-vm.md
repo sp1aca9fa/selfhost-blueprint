@@ -128,7 +128,7 @@ service's 10-minute timeout plus a margin; still running is a FAIL that changed 
 sync runs on half-updated files (vm-bundle fix round 1 item 3).
 
 From its stage 1 (past its refusals) to its exit, an install holds a lock, `/run/selfhost-box/claude-vm-install.lock`
-(root's 600, shared, so a second install shows too; the file's time is the first install's start); an uninstall
+(root's 600, shared, so a second install shows too; the file's time is set at the first install's start, and again at the guest update by an install that holds it alone); an uninstall
 holds it from its start. The kernel drops it once the install and any command it still runs have ended. An
 install starts an enabled sync timer it finds stopped after the guest setup, or on its way out (a FAIL, a hangup,
 Ctrl-C or TERM; a start that fails prints a warning after the FAIL). It leaves the timer stopped while box-stop runs
