@@ -1335,3 +1335,37 @@ print(r)`, file], { env: ENV, encoding: 'utf8' });
   assert.equal(w.stdout.trim(), "[None, None, ('2001:4860:4860::8888', 443)]", w.stderr);
 }
 test('R50 G52 hole 9 fix C6/S1: the plain relay refuses a listed name that resolves to a non-global address; lookups are IPv4 only; NAT64 and 6to4 addresses are never taken', () => r50());
+
+// W173 [F8]: `refusals` lists the refusals logged inside a window (both ends kept), most first, at most 5 kinds; lines
+// without a number for t, not JSON or not an object, and other events are skipped; the rolled files are read too.
+test('W173 F8: refusals lists only the refusals inside the window, from the log and its rolled files', () => {
+  const d = fs.mkdtempSync(join(T, 'refusals-')), lg = join(d, 'proxy.jsonl');
+  const ev = (t, method, path, e) => JSON.stringify({ t, method, path, events: [e] });
+  fs.writeFileSync(lg, [
+    ev(99, 'GET', '/api/oauth/a', 'oauth-path-refused GET /api/oauth/a'),
+    ev(100, 'GET', '/api/oauth/a', 'oauth-path-refused GET /api/oauth/a'),
+    ev(150, 'GET', '/api/oauth/a', 'oauth-path-refused GET /api/oauth/a'),
+    ev(151, 'POST', '/v1/messages', 'swapped'),
+    'not json', '[1, 2]', JSON.stringify({ t: true, method: 'GET', path: '/api/oauth/b', events: ['oauth-path-refused GET /api/oauth/b'] }),
+    JSON.stringify({ method: 'GET', path: '/api/oauth/c', events: ['oauth-path-refused GET /api/oauth/c'] }),
+    ev(160, 'GET', '/api/oauth/\u0007x', 'oauth-path-refused GET /api/oauth/?x'),
+    ev(201, 'GET', '/api/oauth/late', 'oauth-path-refused GET /api/oauth/late'),
+  ].join('\n') + '\n');
+  fs.writeFileSync(`${lg}.1`, [ev(120, 'GET', '/v1/sessions/ws', 'upgrade-refused /v1/sessions/ws'),
+    JSON.stringify({ t: 130, host: 'example.com', events: ['unswapped example.com:443 refused (not allowed)'] })].join('\n') + '\n');
+  let p = py(['refusals', '--log', lg, '--start', '100', '--end', '200']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, 'GET /api/oauth/a (2), GET /api/oauth/?x (1), GET /v1/sessions/ws (1), CONNECT example.com:443 (1)\n');
+  // nothing in the window, or no log: no output
+  p = py(['refusals', '--log', lg, '--start', '300', '--end', '400']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, '');
+  p = py(['refusals', '--log', join(d, 'none.jsonl'), '--start', '0', '--end', '400']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, '');
+  // more than 5 kinds: the 5 most, then how many more
+  fs.writeFileSync(lg, [...Array(7)].map((_, i) => ev(110, 'GET', `/api/oauth/k${i}`, `oauth-path-refused GET /api/oauth/k${i}`)).join('\n') + '\n');
+  fs.rmSync(`${lg}.1`);
+  p = py(['refusals', '--log', lg, '--start', '100', '--end', '200']);
+  assert.match(p.stdout, /^GET \/api\/oauth\/k0 \(1\), .*GET \/api\/oauth\/k4 \(1\), 2 more\n$/);
+});

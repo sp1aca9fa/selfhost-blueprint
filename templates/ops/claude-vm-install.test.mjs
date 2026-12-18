@@ -2550,6 +2550,50 @@ test('fix 2 R6 and W107 slice 7: verify with SIGNIN_PROXY=on checks the VM\'s cl
   assert.ok(!a.out.includes('leak scan'), a.out);
 });
 
+// W173 [F8]: a FAILed interactive check with the proxy on names what the proxy refused inside that session's own
+// window, read by proxy.py (the real one) as the proxy's user; refusals before or after it, and other events, left out.
+test('W173 F8: verify names the sign-in proxy\'s refusals inside the interactive session\'s window only', () => {
+  const conf = r('etc/selfhost-box/claude-vm.conf');
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=off$/m, 'SIGNIN_PROXY=on'));
+  verifyReady();
+  w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
+  exe(join(BIN, 'runuser'), RUNUSER.replace('esac\n[ "$1 $2 $3 $4 $5"', `  "-u claude-signin -- /usr/bin/env -i "*" refusals "*) shift 2; exec "$@" ;;\nesac\n[ "$1 $2 $3 $4 $5"`));
+  const t0 = 1765000000, t1 = t0 + 31;
+  const ln = (t, method, path, ev) => JSON.stringify({ t, host: 'api.anthropic.com', method, path, events: [ev] });
+  w(r('var/log/claude-signin/proxy.jsonl'), [
+    ln(t0 - 1, 'GET', '/api/oauth/account/before', 'oauth-path-refused GET /api/oauth/account/before'),
+    ln(t0, 'GET', '/api/oauth/account/settings?opt_in_only_if_unset=grove_enabled', 'oauth-path-refused GET /api/oauth/account/settings?opt_in_only_if_unset=grove_enabled'),
+    ln(t0 + 10, 'GET', '/api/oauth/account/settings?opt_in_only_if_unset=grove_enabled', 'oauth-path-refused GET /api/oauth/account/settings?opt_in_only_if_unset=grove_enabled'),
+    ln(t0 + 12, 'GET', '/v1/sessions/ws', 'upgrade-refused /v1/sessions/ws'),
+    ln(t0 + 13, 'POST', '/v1/messages', 'swapped'),
+    JSON.stringify({ t: t0 + 14, host: 'example.com', events: ['unswapped example.com:443 refused (not allowed)'] }),
+    ln(t1, 'POST', '/api/oauth/account/grove_notice_viewed', 'oauth-path-refused POST /api/oauth/account/grove_notice_viewed'),
+    ln(t1 + 1, 'GET', '/api/oauth/account/after', 'oauth-path-refused GET /api/oauth/account/after'),
+  ].join('\n') + '\n');
+  const fail = `verify: planted settings, interactive: FAIL exited after <30 s (status 1, signal -); last lines: 'x'\nverify:   interactive session window ${t0} ${t1}\n`;
+  w(f('vm-verify-out'), `${fail}vm-verify: FAIL planted settings, interactive\n`);
+  w(f('vm-verify-rc'), '1');
+  let a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  const pl = a.out.split('\n').filter((l) => l.includes('sign-in proxy refused'));
+  assert.deepEqual(pl, ['verify:   sign-in proxy refused during the interactive session: GET /api/oauth/account/settings?opt_in_only_if_unset=grove_enabled (2), '
+    + 'GET /v1/sessions/ws (1), CONNECT example.com:443 (1), POST /api/oauth/account/grove_notice_viewed (1)'], a.out);
+  // another check's FAIL, or the window line missing: no line
+  w(f('vm-verify-out'), `verify: writes by Bash: FAIL 1 not refused\nverify:   interactive session window ${t0} ${t1}\nvm-verify: FAIL writes by Bash\n`);
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!a.out.includes('sign-in proxy refused'), a.out);
+  w(f('vm-verify-out'), `${fail.split('\n')[0]}\nvm-verify: FAIL planted settings, interactive\n`);
+  a = cli(['verify'], root);
+  assert.ok(!a.out.includes('sign-in proxy refused'), a.out);
+  // the proxy off: no line, though the log holds refusals in the window
+  w(conf, read(conf).replace(/^SIGNIN_PROXY=on$/m, 'SIGNIN_PROXY=off'));
+  w(f('vm-verify-out'), `${fail}vm-verify: FAIL planted settings, interactive\n`);
+  a = cli(['verify'], root);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!a.out.includes('sign-in proxy refused'), a.out);
+});
+
 test('claude-vm verify: staged first, the walls each way, the attack checks in the VM, then a stamp; enable within the hour', () => {
   verifyReady();
   const a = cli(['verify'], root);

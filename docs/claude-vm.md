@@ -508,6 +508,25 @@ install):
   the VM stops, its start is refused, the reset brings it back (a log line to healthchecks only, never
   the sign-out alert).
 
+The interactive check (W173) starts the planted-settings worktree's Claude Code in tmux for 30 s (the
+status line renders only there). tmux keeps a pane that dies (remain-on-exit) and verify kills its
+server after the read. At 10 s verify reads the screen and sends Enter only when it shows the workspace
+trust prompt ("Quick safety check", "Accessing workspace", or the older "Do you trust the files in this
+folder") with no consent text ("Consumer Terms", "Privacy Policy", "privacy settings"). It never answers
+any other dialog, so never a consent one. It passes as before: the pane alive at 30 s and showing
+something, with no dialog still on screen (a dialog's "enter to confirm" or "esc to cancel" hint, the
+consent text or the trust prompt). A FAIL says why: `exited after <30 s (status S, signal G)`,
+`no tmux session (tmux: <error>)`, `consent dialog shown, not answered by verify`, `trust prompt still
+shown at 30 s`, `a dialog still shown at 30 s` or `alive but no proof`. It names whether a key was sent
+and gives the screen's last 3 lines, then `interactive session window <start> <end>` (epoch seconds).
+With `SIGNIN_PROXY=on`, the box adds one line, `sign-in proxy refused during the interactive session:
+<method path> (<n>), ...`. That line is read from the proxy's log as `claude-signin` (`proxy.py
+refusals`) and holds only refusals inside that window: an OAuth path or an upgrade refused, or a
+CONNECT to a name not allowed. Other sessions' refusals are left out. Claude Code 2.1.347 and 2.1.352
+focus "No, exit" on the trust prompt, so Enter there ends the session with status 1 and "Claude Code
+didn't start because this folder isn't trusted" (`signin-proxy/rehearse.mjs --interactive`, run on
+2026-12-18). The FAIL then names it.
+
 It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`. A verify stopped
 part way puts both walls back on its way out. A FAIL with "tell Claude" and `cause:` lines comes from
 Claude Code's own behavior: a retry gives the same.

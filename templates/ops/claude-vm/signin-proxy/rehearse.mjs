@@ -2,6 +2,12 @@
 // the stub Anthropic through proxy.py. Not in CHECKS (CI has no claude). Each claude gets an explicit environment,
 // the kit's allowlist (finding 6, F19): the session's proxy variables and CLAUDE_CODE_* never reach it, and a case
 // FAILs unless proxy.py logged a request in its window. Refused as root. Usage: node rehearse.mjs [claude-path]
+// W173 (criterion 3): node rehearse.mjs [claude-path] --interactive [--before <proxy.py>] [--after <proxy.py>] [--screens <dir>] runs instead
+// an interactive claude on a terminal (a pty, 160x48: a sandboxed run cannot reach a tmux socket) through the proxy, driven
+// as vm-verify drives its interactive check (the screen read at 10 s, Enter only on the trust prompt, the session read at
+// 30 s), in arms: the proxy before the
+// fix (--before; its arms skipped without it), then the proxy after (--after, default this folder's proxy.py) with the
+// account's Consumer Terms answer given or never given. Ends with one verdict line on H1 (plan section 3).
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,7 +18,11 @@ import { startStub } from './stub-anthropic.mjs';
 
 if (process.getuid() === 0) { console.log('rehearse: FAIL refused as root'); process.exit(2); }
 const PROXY = join(dirname(fileURLToPath(import.meta.url)), 'proxy.py');
-const CLAUDE = process.argv[2] || spawnSync('bash', ['-c', 'command -v claude'], { encoding: 'utf8' }).stdout.trim();
+const ARGV = process.argv.slice(2);
+const opt = (n) => { const i = ARGV.indexOf(n); return i >= 0 ? ARGV.splice(i, 2)[1] : null; };
+const BEFORE = opt('--before'), AFTER = opt('--after') || PROXY, SCREENS = opt('--screens');
+const INTER = ARGV.includes('--interactive');
+const CLAUDE = ARGV.find((x) => x !== '--interactive') || spawnSync('bash', ['-c', 'command -v claude'], { encoding: 'utf8' }).stdout.trim();
 const T = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'spkit-rehearse-')));
 const SYS = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
 const PROMPT = 'Reply with the single word pong';
@@ -35,15 +45,22 @@ ok(['init', '--state-dir', S, '--fake-prefix', prefix, '--login', join(T, 'real-
   '--client-id', '9d1c250a-e61b-44d9-88ed-5944d1962f5e', '--scope', 'user:inference user:profile user:sessions:claude_code']);
 fs.rmSync(join(T, 'real-login.json')); fs.rmSync(join(T, 'real-token'));
 const map = (h) => ['--upstream-map', `${h}=127.0.0.1:${stub.port}`];
-const proxy = spawn('python3', ['-I', '-B', PROXY, 'serve', '--state-dir', S, '--ca-dir', KIT, '--log', LOG, '--rehearsal', '--offline',
-  '--expect-uid', String(process.getuid()), '--fake-lifetime', '3600', '--pass-revoke', '--upstream-ca', join(SCA, 'ca.pem'),
-  ...map('api.anthropic.com'), ...map('platform.claude.com')], { env: SYS, stdio: ['ignore', 'pipe', 'inherit'] });
-const port = await new Promise((res, rej) => {
-  let out = '';
-  proxy.stdout.on('data', (d) => { out += d; const m = /listening 127\.0\.0\.1:(\d+) REHEARSAL/.exec(out); if (m) res(Number(m[1])); });
-  proxy.on('exit', (c) => rej(new Error(`proxy.py exited ${c}`)));
-});
-const P = `http://127.0.0.1:${port}`, NP = '127.0.0.1,localhost';
+let proxy = null, P = '';
+// (Re)starts proxy.py from file on the same state and log; P is its address.
+async function startProxy(file) {
+  if (proxy && proxy.exitCode === null && proxy.signalCode === null) { const gone = new Promise((r) => proxy.once('exit', r)); proxy.kill('SIGTERM'); await gone; }
+  proxy = spawn('python3', ['-I', '-B', file, 'serve', '--state-dir', S, '--ca-dir', KIT, '--log', LOG, '--rehearsal', '--offline',
+    '--expect-uid', String(process.getuid()), '--fake-lifetime', '3600', '--pass-revoke', '--upstream-ca', join(SCA, 'ca.pem'),
+    ...map('api.anthropic.com'), ...map('platform.claude.com')], { env: SYS, stdio: ['ignore', 'pipe', 'inherit'] });
+  const port = await new Promise((res, rej) => {
+    let out = '';
+    proxy.stdout.on('data', (d) => { out += d; const m = /listening 127\.0\.0\.1:(\d+) REHEARSAL/.exec(out); if (m) res(Number(m[1])); });
+    proxy.on('exit', (c) => rej(new Error(`proxy.py exited ${c}`)));
+  });
+  P = `http://127.0.0.1:${port}`;
+}
+await startProxy(INTER ? (BEFORE || AFTER) : PROXY);
+const NP = '127.0.0.1,localhost';
 const env = (home, extra = {}) => ({ HOME: home, PATH: `${dirname(CLAUDE)}:/usr/bin:/bin`, LANG: 'C.UTF-8', TERM: 'dumb', TMPDIR: TMP,
   HTTPS_PROXY: P, https_proxy: P, HTTP_PROXY: P, http_proxy: P, NO_PROXY: NP, no_proxy: NP, NODE_EXTRA_CA_CERTS: join(KIT, 'ca.pem'),
   DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', ...extra });
@@ -66,6 +83,9 @@ async function step(args, e) {
 }
 const expire = () => { const j = JSON.parse(fs.readFileSync(CREDS, 'utf8')); j.claudeAiOauth.expiresAt = Date.now() - 60e3; fs.writeFileSync(CREDS, JSON.stringify(j)); };
 const tok = fs.readFileSync(join(T, 'fake-token'), 'utf8').trim();
+if (INTER) await interactive();
+else await cases();
+async function cases() {
 const a = await step(['-p', PROMPT], env(HT, { CLAUDE_CODE_OAUTH_TOKEN: tok }));
 console.log(`rehearse token/intercept: ${a.pass ? 'PASS pong' : 'FAIL ' + a.why}; proxy saw ${a.w.length} requests; hosts: ${a.hosts.join('; ') || 'none'}; fake format: ${prefix === 'fake-' ? 'plain' : 'sk-ant-shaped'}`);
 let seq0 = JSON.parse(fs.readFileSync(join(S, 'state.json'), 'utf8')).seq, stored = 0, b, shape = 'none';
@@ -81,6 +101,7 @@ const c = await step(['auth', 'logout'], env(HL));
 const rv = c.w.find((l) => l.host === 'platform.claude.com' && l.method === 'POST');
 const got = stub.st.revoked.at(-1) === stub.st.refresh ? 'the current real refresh token' : `${stub.st.revoked.length} other`;
 console.log(`rehearse login/intercept logout: ${rv ? `${rv.method} ${rv.host}${rv.path} ${rv.ctype || '-'} keys [${rv.body_keys || ''}] upstream ${rv.status}; stub got ${got}` : 'no revoke request (U8)'}; exit ${c.r.code}`);
+}
 proxy.kill('SIGTERM'); await stub.close();
 const sc = py(['scan', '--state-dir', S, '--uid', String(process.getuid()), '--root', HT, '--root', HL, '--root', TMP, '--extra', LOG]);
 const last = sc.stdout.trim().split('\n').at(-1);
@@ -88,3 +109,102 @@ const all = fs.readFileSync(LOG, 'utf8') + sc.stdout + sc.stderr;
 const realOut = stub.st.issued.some((v) => all.includes(v)) ? 'FAIL a real value in the log or scan output' : 'none in the log';
 console.log(`rehearse: ${lines()[0]?.mode} (stub upstream), leak ${last}; real values: ${realOut}`);
 fs.rmSync(T, { recursive: true, force: true });
+// W173 (criterion 3): vm-verify's interactive check, rehearsed. TRUST, CONSENT and DIALOG are vm-verify.sh's own patterns
+// (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog.
+// The terminal is a pty read by drive() (no screen emulator here): "screen" is the output so far with escapes made spaces.
+function drive() { return String.raw`
+import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
+trust, consent, dialog, blind = re.compile(sys.argv[1]), re.compile(sys.argv[2], re.I), re.compile(sys.argv[3], re.I), sys.argv[4] == '1'
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[5], sys.argv[5:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 48, 160, 0, 0))
+out = bytearray()
+def read_for(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try: d = os.read(fd, 65536)
+            except OSError: d = b''
+            if not d: time.sleep(0.2); continue
+            out.extend(d)
+def text(b):
+    t = b.decode('utf-8', 'replace')
+    t = re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t)
+    return re.sub(r'\s+', ' ', re.sub(r'[^\x20-\x7e\n]', ' ', t)).strip()
+read_for(10)
+first = text(out); key = 'no key sent'; mark = len(out)
+if blind or (trust.search(first) and not consent.search(first)):
+    os.write(fd, b'\r'); key = 'Enter sent blind' if blind else 'Enter sent on the trust prompt'
+read_for(20)
+w, st = os.waitpid(pid, os.WNOHANG)
+dead = w != 0
+if not dead:
+    os.kill(pid, signal.SIGTERM); time.sleep(1)
+    if os.waitpid(pid, os.WNOHANG)[0] == 0: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+after = text(out[mark:]) if key != 'no key sent' else text(out)
+print(json.dumps({'dead': dead, 'status': os.WEXITSTATUS(st) if dead and os.WIFEXITED(st) else None,
+  'signal': os.WTERMSIG(st) if dead and os.WIFSIGNALED(st) else None, 'key': key, 'first': first[-300:], 'after': after[-300:], 'first_full': first, 'after_full': after,
+  'consent_after': bool(consent.search(after)), 'trust_after': bool(trust.search(after)), 'dialog_after': bool(dialog.search(after))}))
+`; }
+async function interactive() {
+  const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder';
+  const CONSENT = 'Consumer Terms|Privacy Policy|privacy settings';
+  const DIALOG = 'enter to confirm|esc to cancel';
+  const ver = spawnSync(CLAUDE, ['--version'], { encoding: 'utf8', env: { ...SYS, HOME: HT } }).stdout.trim().split(' ')[0] || 'unknown';
+  // One arm: a fresh trusted (or not) folder, claude.json as a used VM home (onboarding done, and the account's
+  // oauthAccount entry, which `claude-vm signin` copies into the VM; made-up values), claude on the pty; blind: Enter
+  // at 10 s whatever the screen (the old verify's rule). --screens <dir>: each arm's screens kept there, whole.
+  async function arm(label, file, grove, { blind = false, untrusted = false } = {}) {
+    await startProxy(file);
+    stub.st.grove = grove;
+    const wd = join(T, `work-${label.replace(/[^a-z]+/g, '-')}`);
+    fs.mkdirSync(wd, { recursive: true });
+    spawnSync('git', ['init', '-q', wd], { env: SYS });
+    fs.writeFileSync(join(HL, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, lastOnboardingVersion: ver, theme: 'dark',
+      numStartups: 5, lastReleaseNotesSeen: ver, oauthAccount: { accountUuid: '00000000-0000-4000-8000-000000000001',
+        emailAddress: 'owner@example.com', organizationUuid: '00000000-0000-4000-8000-000000000002', organizationRole: 'admin',
+        workspaceRole: null, organizationName: 'owner@example.com\'s Organization', displayName: 'Owner', billingType: 'stripe_subscription' },
+      projects: untrusted ? {} : { [wd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }));
+    const n0 = lines().length, s0 = stub.st.seen.length;
+    const r = await new Promise((res) => {
+      const c = spawn('python3', ['-I', '-c', drive(), TRUST, CONSENT, DIALOG, blind ? '1' : '0', CLAUDE],
+        { env: { ...env(HL), TERM: 'xterm-256color' }, cwd: wd, stdio: ['ignore', 'pipe', 'pipe'] });
+      let o = '', e = '';
+      c.stdout.on('data', (d) => { o += d; }); c.stderr.on('data', (d) => { e += d; });
+      c.on('close', () => { try { res(JSON.parse(o)); } catch { res({ error: `driver: ${(e || o).slice(-300)}` }); } });
+    });
+    if (r.error) return { label, out: r.error };
+    if (SCREENS) fs.writeFileSync(join(SCREENS, `${ver}-${label.replace(/[^a-z]+/g, '-')}.txt`), `at 10 s:\n${r.first_full}\n\nafter:\n${r.after_full}\n`);
+    let out;
+    if (r.dead) out = `dead status ${r.status ?? '-'} signal ${r.signal ?? '-'}, ${r.key}`;
+    else if (r.consent_after) out = `consent dialog, ${r.key}`;
+    else if (r.trust_after) out = `trust prompt still shown, ${r.key}`;
+    else if (r.dialog_after) out = `a dialog still shown, ${r.key}`;
+    else out = `alive, ${r.key}`;
+    const reads = lines().slice(n0).filter((l) => (l.path || '').startsWith('/api/oauth/account/'))
+      .map((l) => `${l.method} ${l.path} ${l.status ?? '-'}${l.local ? ' (proxy)' : ''} ${(l.events || []).join('|')}`.trim());
+    const up = stub.st.seen.slice(s0).filter((x) => x.path.startsWith('/api/oauth/account/')).map((x) => `${x.method} ${x.path}`);
+    return { label, out, detail: `settings: ${reads.join('; ') || 'not asked'}; stub saw: ${up.join('; ') || 'nothing'}; at 10 s: '...${r.first.slice(-160)}'; at 30 s: '...${r.after.slice(-200)}'` };
+  }
+  const arms = [];
+  if (BEFORE) {
+    arms.push(await arm('proxy as now', BEFORE, 'answered'));
+    arms.push(await arm('proxy as now, blind Enter as the old verify', BEFORE, 'answered', { blind: true }));
+  }
+  arms.push(await arm('settings read, bare path', AFTER, 'answered'));
+  arms.push(await arm('settings read, never answered', AFTER, 'never'));
+  arms.push(await arm('settings read, folder not trusted', AFTER, 'answered', { untrusted: true }));
+  for (const x of arms) console.log(`rehearse: interactive ${ver} (${x.label}): ${x.out}\nrehearse:   ${x.detail || ''}`);
+  const o = Object.fromEntries(arms.map((x) => [x.label, x.out]));
+  const h1 = [
+    !BEFORE ? 'no --before arms' : null,
+    BEFORE && !/^(dead|consent dialog)/.test(o['proxy as now']) ? 'proxy as now not dead or dialog' : null,
+    BEFORE && !/^dead/.test(o['proxy as now, blind Enter as the old verify']) ? 'blind Enter did not end the session' : null,
+    !/^alive/.test(o['settings read, bare path']) ? 'bare path read not alive' : null,
+    o['settings read, never answered'] !== 'consent dialog, no key sent' ? 'never answered: no unanswered consent dialog' : null,
+    o['settings read, folder not trusted'] !== 'alive, Enter sent on the trust prompt' ? 'trust prompt not answered to alive' : null,
+  ].filter(Boolean);
+  console.log(`rehearse: interactive ${ver} verdict: ${h1.length ? `H1 NOT shown (${h1.join('; ')})` : 'H1 holds'}`);
+}

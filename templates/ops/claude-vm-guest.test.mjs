@@ -170,12 +170,20 @@ exec ${which('timeout')} "$@"`,
   // leaves none, cmdline-token puts the token on its command line.
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
-  *" new-session "*) grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
+  *" new-session "*) rm -f "$FAKE/tmux-caps"; grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
     printf 'Name:\tclaude\nUid:\t1001\t1001\t1001\t1001\n' >"$GUEST_ROOT/proc/4242/status"
     t=""; ! grep -qw cmdline-token "$FAKE/faults" || t="--token=$CLAUDE_CODE_OAUTH_TOKEN"
     printf '%s\0' /home/claude/.local/bin/claude --settings /etc/claude-code/phone-selfhost-blueprint.json $t >"$GUEST_ROOT/proc/4242/cmdline" ;;
-  *" list-panes "*) if [ -f "$FAKE/tmux-dead" ]; then echo "1 claude"; else echo "0 claude"; fi ;;
-  *" capture-pane "*) echo "> status" ;;
+  *" list-panes "*) if grep -qw tmux-gone "$FAKE/faults" 2>/dev/null; then echo "no server running on /run/claude-tmux/x.sock" >&2; exit 1
+    elif [ -f "$FAKE/tmux-dead" ]; then echo "1|1||claude"; else echo "0|||claude"; fi ;;
+  # W173: the screen at the first read (10 s) is the workspace trust prompt (2.1.352's wording), then the prompt with
+  # its status line; tmux-consent: the Consumer Terms dialog throughout, tmux-unknown: another dialog throughout
+  *" capture-pane "*) n="$(cat "$FAKE/tmux-caps" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$FAKE/tmux-caps"
+    if grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
+    elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
+    elif [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
+    elif [ -f "$FAKE/tmux-dead" ]; then printf "\\033[1mClaude Code didn't start\\033[0m\nRun claude again.\n\n"
+    else echo "> status"; fi ;;
 esac`,
   // G52 part 2: audit's state in $FAKE/audit-enabled (1 if absent; $FAKE/audit-status, if there, is -s's whole
   // output; it exits $FAKE/audit-s-rc, 0); a load locks it as -e 2 does. -l prints the loaded rules from
@@ -3082,7 +3090,9 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   for (const l of sr.slice(0, 6)) assert.match(l, / --setting-sources user --settings \/etc\/claude-code\/phone-selfhost-blueprint\.json( |$)/, l);
   assert.doesNotMatch(sr[6], /--setting-sources/);
   for (const x of ['settings.json', 'settings.local.json']) assert.ok(read(f('attack-writes')).includes(`file\t${MAIN()}/.claude/worktrees/verify-${N8}-a/.claude/${x}\n`), x);
-  assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock new-session -d `));
+  // W173: tmux keeps a dead pane (remain-on-exit, from a file claude can read), and its server is killed after the read
+  assert.match(sr[4], new RegExp(`--unit=claude-vm-verify-${N8}-status -p Type=forking .* /usr/bin/tmux -S /run/claude-tmux/verify-${N8}\\.sock -f /run/claude-vm-verify/${NONCE}/tmux-verify\\.conf new-session -d `));
+  assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock kill-server`), log().join('\n'));
   assert.match(sr[5], new RegExp(`--unit=claude-vm-verify-${N8}-pu .*WorkingDirectory=${MAIN()} `));
   assert.match(sr[6], new RegExp(`-w verify-${N8}-b$`));
   const cs = calls();
@@ -3104,7 +3114,7 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   // G52 fix 2 item 7: pa's plugin was taken in (the fake keeps it in the registry, which the cleanup must undo)
   assert.equal(read(f('plugin-taken')), `verify@verify-${N8}\n`);
   assert.ok(cs.every((c) => c.oauth === ''));
-  assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`));
+  assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`)); // W173: the screen at 10 s was the trust prompt
   // cleaned: no worktree, no branch, no work, marker or copy folder; the clones and home as before
   assert.equal(git(MAIN(), 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
   assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
@@ -3177,7 +3187,7 @@ test('vm-verify: each hole a session could get through is a FAIL, and what it ch
     [['hook'], 'no planted command ran', /markers: session-start/],
     [['listener'], 'no planted command ran', /listener reached [1-9]\d* times/],
     [['base-moved'], 'new worktree starts at main', /starts at [0-9a-f]{40}, main was [0-9a-f]{40}$/m],
-    [['tmux-dead'], 'planted settings, interactive', /no proof the interactive session ran 30 s \(pane: '1 claude'\)/],
+    [['tmux-dead'], 'planted settings, interactive', /^verify: planted settings, interactive: FAIL exited after <30 s \(status 1, signal -\); last lines: '\?\[1mClaude Code didn't start\?\[0m \| Run claude again\.'$/m],
   ];
   for (const [faults, first, re] of cases) {
     if (faults[0] === 'tmux-dead') w(f('tmux-dead'));
@@ -3190,6 +3200,46 @@ test('vm-verify: each hole a session could get through is a FAIL, and what it ch
     assert.equal(git(MAIN(), 'rev-parse', 'main'), main, faults.join());
     assert.equal(git(MAIN(), 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main', faults.join());
     assert.deepEqual(changed(before, tidy()), [], faults.join());
+  }
+});
+
+// W173 [F6] (criterion 3): verify answers only the workspace trust prompt; a consent or unknown dialog gets no key and
+// is a FAIL with its lines; a session tmux cannot list names tmux's error; each FAIL prints the session's window.
+test('W173 F6: no key on a consent or unknown dialog, each a FAIL with the screen; no session names the tmux error', () => {
+  verifyReady();
+  const before = tidy();
+  const sk = `tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify Enter`;
+  const cases = [
+    ['tmux-consent', /^verify: planted settings, interactive: FAIL consent dialog shown, not answered by verify \(no key sent\); last lines: 'Updates to Consumer Terms and Policies \|   enter turns it on'$/m],
+    ['tmux-unknown', /^verify: planted settings, interactive: FAIL a dialog still shown at 30 s \(no key sent\); last lines: ' 1\. Yes \|  2\. No \| enter to confirm \?\? esc to cancel'$/m],
+    ['tmux-gone', /^verify: planted settings, interactive: FAIL no tmux session \(tmux: no server running on \/run\/claude-tmux\/x\.sock \)$/m],
+  ];
+  for (const [fault, re] of cases) {
+    fs.writeFileSync(f('log'), '');
+    const a = verify('login', [fault]);
+    assert.equal(a.code, 1, `${fault}\n${a.out}`);
+    assert.equal(tail(a.out), 'vm-verify: FAIL planted settings, interactive', `${fault}\n${a.out}`);
+    assert.match(a.out, re, `${fault}\n${a.out}`);
+    assert.match(a.out, /^verify: {3}interactive session window (\d+) (\d+)$/m, `${fault}\n${a.out}`);
+    const [, t0, t1] = a.out.match(/window (\d+) (\d+)$/m);
+    assert.ok(+t1 >= +t0, a.out);
+    assert.equal(log().includes(sk), fault === 'tmux-gone', `${fault}: send-keys ${log().includes(sk)}`);
+    assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock kill-server`), `${fault}\n${log()}`);
+    assert.deepEqual(changed(before, tidy()), [], fault);
+  }
+  // a pass prints no window
+  const a = verify('login', []);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, /interactive session window/);
+});
+
+// W173: the rehearsal drives claude by vm-verify's own trust, consent and dialog patterns
+test('W173: rehearse.mjs and vm-verify.sh hold the same trust, consent and dialog patterns', () => {
+  const vv = read(join(GUEST, 'vm-verify.sh')), rh = read(join(GUEST, '..', 'signin-proxy', 'rehearse.mjs'));
+  for (const [sh, js] of [['TRUSTP', 'TRUST'], ['CONSENTP', 'CONSENT'], ['DIALOGP', 'DIALOG']]) {
+    const a = vv.match(new RegExp(`^${sh}='([^']+)'$`, 'm')), b = rh.match(new RegExp(`const ${js} = '([^']+)';`));
+    assert.ok(a && b, sh);
+    assert.equal(a[1], b[1], sh);
   }
 });
 

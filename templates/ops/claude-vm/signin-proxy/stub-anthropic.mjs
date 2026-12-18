@@ -19,6 +19,7 @@
 //   GET  /v1/other-cred       a credential under a key outside the proxy's RC keys (api_key; W107 X1)
 //   GET  /v1/echo-cred        a session_token whose value is the request's x-echo header (an echo, never recorded, W107)
 //   GET  /v1/surprise-101     a raw 101 on a plain request, then the stream ends (W107 X7/R8)
+//   GET  /api/oauth/account/settings  the Consumer Terms answer (st.grove 'answered' | 'never'; W173)
 //   GET  /api/oauth/profile, /api/oauth/claude_cli/roles   200 JSON; POST /api/oauth/claude_cli/create_api_key
 //                             a raw_key (the proxy refuses it before it gets here, W107 X1)
 //   POST /v1/oauth/token      platform: a refresh that rotates the real pair (a refresh token works once, D14);
@@ -52,7 +53,7 @@ export async function startStub({ caDir, real }) {
   const st = {
     access: new Set([real.access]), refresh: real.refresh, token: real.token, sessions: new Set(),
     issued: [real.access, real.refresh, real.token].filter(Boolean), // every real value, for leak checks
-    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null, stored: '', revokeReply: null,
+    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null, stored: '', revokeReply: null, grove: 'answered',
   };
   const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer /, '');
   const realOk = (req) => st.access.has(bearer(req)) || (st.token && bearer(req) === st.token);
@@ -154,6 +155,13 @@ export async function startStub({ caDir, real }) {
         return undefined;
       }
       if (path === '/api/oauth/profile' || path === '/api/oauth/claude_cli/roles') return send(res, 200, { account: { uuid: 'u-1' }, ok: true });
+      // W173: the account's Consumer Terms (Grove) answer, read at an interactive start; st.grove 'answered' (default) or
+      // 'never' (an account that never answered); any query is answered the same (the proxy forwards the bare path)
+      if (path.split('?')[0] === '/api/oauth/account/settings' && req.method === 'GET') {
+        if (!realOk(req)) return send(res, 401, { error: 'auth' });
+        return send(res, 200, st.grove === 'never' ? { grove_enabled: null, grove_notice_viewed_at: null }
+          : { grove_enabled: true, grove_notice_viewed_at: '2025-10-01T00:00:00.000Z' });
+      }
       if (path === '/api/oauth/claude_cli/create_api_key') return send(res, 200, { raw_key: rand('sk-ant-api03-') });
       if (path === '/v1/sessions/poll') return send(res, st.sessions.has(bearer(req)) ? 200 : 401, { ok: st.sessions.has(bearer(req)) });
       return send(res, 404, { error: 'not found' });

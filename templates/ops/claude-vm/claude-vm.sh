@@ -905,6 +905,14 @@ case "$cmd" in
         FAILED+=("${last#vm-verify: FAIL }")
         [[ "$last" == "vm-verify: FAIL "* ]] || FAILED[-1]="the VM's attack checks gave no verdict (${last:-nothing})"
       fi
+      # W173 [F8]: a FAILed interactive check with the sign-in proxy on gets one line naming what the proxy refused
+      # inside that session's own window (the epoch s vm-verify printed: before its start, after its 30 s read; the
+      # VM's clock is synced, checked above), read as the proxy's user (X5); other sessions' refusals are left out.
+      if [ "$SIGNIN_PROXY" = on ] && grep -q '^verify: planted settings, interactive: FAIL' <<<"$out" &&
+        [[ "$out" =~ (^|$'\n')verify:\ {3}interactive\ session\ window\ ([0-9]{1,12})\ ([0-9]{1,12})($'\n'|$) ]]; then
+        pr="$(spy refusals --log "$R/var/log/claude-signin/proxy.jsonl" --start "${BASH_REMATCH[2]}" --end "${BASH_REMATCH[3]}" 2>&1 | head -1)" || true
+        [ -z "$pr" ] || printf 'verify:   sign-in proxy refused during the interactive session: %s\n' "$pr" | clean
+      fi
     fi
     # Step 5: box-push run whole as the owner (claude-vm-verify-push.sh) against a test remote in the owner's
     # home, on branches vm-verify-ops makes in the VM's clone of the first RC_REPOS repo, the big one 100 MB
