@@ -880,7 +880,7 @@ test('todo-file --for global (W159): checked against the global copy before any 
 test('todo-file W157: from saku, --for global passes from the index with the global copy unreadable; a missing, linked, writable or bad index refused', () => {
   layout();
   const gcopy = join(GROOT, 'opt/claude-vm/todo/selfhost-blueprint-private');
-  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}.json`);
+  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}/index.json`);
   const no = (args, input, msg, env = {}) => {
     const p = tf(WT('saku'), args, input, env);
     if (msg instanceof RegExp) assert.deepEqual([p.status, p.stdout], [1, ''], args.join(' ')), assert.match(p.stderr, msg, args.join(' '));
@@ -909,7 +909,8 @@ test('todo-file W157: from saku, --for global passes from the index with the glo
   const keep = read(idx('selfhost-blueprint-private'));
   // vm-bundle criterion 1: the die names the reason (the index's owner and mode, todo-file's owner, the caller; or
   // the error)
-  const P = '/opt/claude-vm/todo-ids/selfhost-blueprint-private.json', U = process.getuid();
+  const P = '/opt/claude-vm/todo-ids/selfhost-blueprint-private/index.json', U = process.getuid();
+  const PD = '/opt/claude-vm/todo-ids/selfhost-blueprint-private';
   const NO = (why) => `no id index for selfhost-blueprint-private (${why}): put it in your reply`;
   fs.rmSync(idx('selfhost-blueprint-private'));
   no(['new', 'idea', 'A', 'Missing', '--for', 'global'], '', NO(`${P}: No such file or directory`));
@@ -925,43 +926,58 @@ test('todo-file W157: from saku, --for global passes from the index with the glo
   }
   // another owner than root (here: the test uid stands for root)
   w(idx('selfhost-blueprint-private'), keep); fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
-  no(['new', 'idea', 'A', 'Owner', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}`), { GUEST_TEST_ROOT_UID: String(U + 1) });
+  no(['new', 'idea', 'A', 'Owner', '--for', 'global'], '', NO(`${PD}: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}`), { GUEST_TEST_ROOT_UID: String(U + 1) });
   // vm-bundle F4: a sandbox's view (root's files show one owner, here the test uid, the caller another): accepted;
   // an index the caller owns (the anchor's owner is the caller's own uid): refused
   let a = tf(WT('saku'), ['new', 'idea', 'A', 'Namespace view', '--for', 'global'], '', { GUEST_TEST_ROOT_UID: String(U), GUEST_TEST_SELF_UID: String(U + 1) });
   assert.equal(a.status, 0, a.stderr);
-  no(['new', 'idea', 'A', 'Own index', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U}, you ${U}`), { GUEST_TEST_SELF_UID: String(U) });
-  // the folder: a real folder under the same rule (a link, group writable: refused)
-  const ids = join(GROOT, 'opt/claude-vm/todo-ids');
-  fs.chmodSync(ids, 0o775);
-  no(['new', 'idea', 'A', 'Folder mode', '--for', 'global'], '', NO(`/opt/claude-vm/todo-ids: owner uid ${U}, mode 775; todo-file's owner ${U}, you ${U}`));
+  // vm-bundle fix round 2: the owner rule is on the list's own folder, which the caller owns here: refused, naming it
+  no(['new', 'idea', 'A', 'Own index', '--for', 'global'], '', NO(`${PD}: owner uid ${U}, mode 755; todo-file's owner ${U}, you ${U}`), { GUEST_TEST_SELF_UID: String(U) });
+  // the list's folder: a real folder under the same rule (group writable, a link, a file: refused)
+  const ids = join(GROOT, 'opt/claude-vm/todo-ids'), ld = join(ids, 'selfhost-blueprint-private');
+  fs.chmodSync(ld, 0o775);
+  no(['new', 'idea', 'A', 'Folder mode', '--for', 'global'], '', NO(`${PD}: owner uid ${U}, mode 775; todo-file's owner ${U}, you ${U}`));
+  fs.chmodSync(ld, 0o755);
+  fs.renameSync(ld, `${ld}.real`); fs.symlinkSync(`${ld}.real`, ld);
+  no(['new', 'idea', 'A', 'Folder link', '--for', 'global'], '', new RegExp(`^todo-file: no id index for selfhost-blueprint-private \\(${PD}: not a folder, owner uid ${U}, mode 777; `));
+  fs.rmSync(ld); fs.renameSync(`${ld}.real`, ld);
+  // the parent todo-ids as a session sees it (the managed denyRead: the sandbox's own folder, the session's, here
+  // open to all): not held to the owner rule, the list's folder and file root's: read (round 1's refusal of every index)
+  fs.chmodSync(ids, 0o1777);
+  a = tf(WT('saku'), ['new', 'idea', 'A', 'Parent open', '--for', 'global'], '', { GUEST_TEST_ROOT_UID: String(U), GUEST_TEST_SELF_UID: String(U + 1) });
+  assert.equal(a.status, 0, a.stderr);
   fs.chmodSync(ids, 0o755);
+  // the parent must still be a real folder (a link: refused)
   fs.renameSync(ids, `${ids}.real`); fs.symlinkSync(`${ids}.real`, ids);
-  no(['new', 'idea', 'A', 'Folder link', '--for', 'global'], '', new RegExp(`^todo-file: no id index for selfhost-blueprint-private \\(/opt/claude-vm/todo-ids: not a folder, owner uid ${U}, mode 777; `));
+  no(['new', 'idea', 'A', 'Parent link', '--for', 'global'], '', NO('/opt/claude-vm/todo-ids: not a folder'));
   fs.rmSync(ids); fs.renameSync(`${ids}.real`, ids);
   a = tf(WT('saku'), ['new', 'idea', 'A', 'Folder back', '--for', 'global'], '');
   assert.equal(a.status, 0, a.stderr);
+  // the list's folder missing: named
+  fs.renameSync(ld, `${ld}.away`);
+  no(['new', 'idea', 'A', 'No folder', '--for', 'global'], '', NO(`${PD}: No such file or directory`));
+  fs.renameSync(`${ld}.away`, ld);
   // the own list's index too; a copy vm-base could not read gives the old message
   const [, , dir] = read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((y) => y[0] === 'saku-private');
   w(join(GROOT, `opt/claude-vm/todo/saku-private/current/${dir}/_config.json`), '{bad');
   reindex();
   no(['new', 'idea', 'A', 'Bad config'], '', `cannot read the list's copy in /opt/claude-vm/todo/saku-private/current/${dir} (JSONDecodeError): no list reachable from here: put it in your reply`);
   fs.rmSync(idx('saku-private'));
-  no(['new', 'idea', 'A', 'No index'], '', 'no id index for saku-private (/opt/claude-vm/todo-ids/saku-private.json: No such file or directory): put it in your reply');
+  no(['new', 'idea', 'A', 'No index'], '', 'no id index for saku-private (/opt/claude-vm/todo-ids/saku-private/index.json: No such file or directory): put it in your reply');
 });
 
 // vm-bundle criterion 2 (F3): todo-file --index-check <list>, vm-verify's probe of a session's read: todo-file's own
 // acceptance, its line on stdout; a name todo.conf does not list refused without a lookup; bad arguments the usage.
 test('todo-file --index-check: ok with the index\'s commit, or refused with the reason an entry would get; a name not in todo.conf refused', () => {
   layout();
-  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}.json`), U = process.getuid(), L = 'selfhost-blueprint-private';
+  const idx = (l) => join(GROOT, `opt/claude-vm/todo-ids/${l}/index.json`), U = process.getuid(), L = 'selfhost-blueprint-private';
   const ic = (args, env = {}) => { const p = tf(WT('saku'), ['--index-check', ...args], '', env); return [p.status, p.stdout, p.stderr]; };
   assert.deepEqual(ic([L]), [0, `index ${L} ok ${'0'.repeat(40)}\n`, '']);
   assert.deepEqual(ic(['saku-private']), [0, `index saku-private ok ${'0'.repeat(40)}\n`, '']);
   assert.deepEqual(ic(['nope']), [1, 'index nope refused not a todo.conf list\n', '']);
   // the owner rule in another uid view (C1): the reason todo-file's entry would die with
   assert.deepEqual(ic([L], { GUEST_TEST_ROOT_UID: String(U + 1) }),
-    [1, `index ${L} refused no id index for ${L} (/opt/claude-vm/todo-ids: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}): put it in your reply\n`, '']);
+    [1, `index ${L} refused no id index for ${L} (/opt/claude-vm/todo-ids/${L}: owner uid ${U}, mode 755; todo-file's owner ${U + 1}, you ${U}): put it in your reply\n`, '']);
   const keep = read(idx(L));
   fs.chmodSync(idx(L), 0o644);
   w(idx(L), JSON.stringify({ error: 'OSError' }));

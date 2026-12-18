@@ -20,7 +20,7 @@ worktree whose list is a nested clone (the blueprint's private/) gets "no list r
 outside its shared git folder (spec criterion 3; no session gains a read or write).
 
 Checks before anything is written, in this order (plan C2): the push gate on; the list reachable; kind and prefix
-in the list's id index (W157 D2b: /opt/claude-vm/todo-ids/<repo>.json, root's, written by vm-base.py todo from the
+in the list's id index (W157 D2b: /opt/claude-vm/todo-ids/<repo>/index.json, root's, written by vm-base.py todo from the
 read-only copy, which a session may not be allowed to read); the grammar; the owner-line refusal; the cap. The PC checks all of it again (plan C4): these walls only spare the owner a tap on a bad entry.
 
 The kinds an entry may have (triage w135-2b fix 3): the list's _config.json "vmKinds" (default VM_KINDS), never
@@ -211,17 +211,38 @@ def root_owned(st, anchor, me):
 
 
 def read_index(lst, fail=die):
-    """The list's id index (W157 D2b), as root wrote it, or fail (die) naming the reason: the folder a real folder and
-    the file a plain one, both under root_owned."""
+    """The list's id index (W157 D2b), as root wrote it, or fail (die) naming the reason. vm-bundle fix round 2: the
+    index is <IDS>/<list>/index.json, the <list> folder a real folder and the file a plain one, both under root_owned;
+    the folder is opened without following a link and the file opened in it (no swap between check and read). The
+    parent IDS must be a real folder but is not held to the owner rule: the managed settings deny it to sandboxed
+    reads and each phone file allows back only <IDS>/<list> for its own lists and the global list, so inside a
+    session IDS shows as the sandbox's own empty folder, owned by the session's uid (round 1's finding)."""
     anchor, me = owner_rule()
-    p, shown = f"{IDS}/{lst}.json", f"{IDS[len(R):]}/{lst}.json"
+    d, shown_d = f"{IDS}/{lst}", f"{IDS[len(R):]}/{lst}"
+    shown = f"{shown_d}/index.json"
     why = lambda path, st, what="": (f"{path}: {what}owner uid {st.st_uid}, mode {st.st_mode & 0o7777:o}; "
                                      f"todo-file's owner {anchor}, you {os.getuid() if me is None else me}")
+    dfd = None
     try:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", lst):
+            raise LookupError(f"{shown_d}: not a list name")
         st = os.lstat(IDS)
+        if not S_ISDIR(st.st_mode):
+            raise LookupError(f"{IDS[len(R):]}: not a folder")
+        try:
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as e:
+            if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+                st = os.lstat(d)
+                raise LookupError(why(shown_d, st, "not a folder, "))
+            raise
+        st = os.fstat(dfd)
         if not S_ISDIR(st.st_mode) or not root_owned(st, anchor, me):
-            raise LookupError(why(IDS[len(R):], st, "" if S_ISDIR(st.st_mode) else "not a folder, "))
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            raise LookupError(why(shown_d, st))
+        try:
+            fd = os.open("index.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError as e:
+            raise FileError(e) from e
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(fd)
             if not S_ISREG(st.st_mode) or not root_owned(st, anchor, me):
@@ -232,11 +253,20 @@ def read_index(lst, fail=die):
         return x
     except LookupError as e:
         reason = str(e)
+    except FileError as e:
+        reason = f"{shown}: {e.args[0].strerror or type(e.args[0]).__name__}"
     except OSError as e:
-        reason = f"{shown}: {e.strerror or type(e).__name__}"
+        reason = f"{shown_d}: {e.strerror or type(e).__name__}"
     except ValueError as e:
         reason = f"{shown}: not an index ({type(e).__name__})"
+    finally:
+        if dfd is not None:
+            os.close(dfd)
     fail(f"no id index for {lst} ({reason}): put it in your reply")
+
+
+class FileError(Exception):
+    """An OSError opening the index file itself (named by the file's path, not its folder's)."""
 
 
 def copy_of(lst, paths, fail=die):
@@ -253,7 +283,7 @@ def copy_of(lst, paths, fail=die):
         if not all(isinstance(v, str) for s in out for v in s):
             raise ValueError("not lists of names")
     except (ValueError, KeyError, TypeError):
-        fail(f"no id index for {lst} ({IDS[len(R):]}/{lst}.json: not an index (kinds, prefixes, sections, ids)): put it in your reply")
+        fail(f"no id index for {lst} ({IDS[len(R):]}/{lst}/index.json: not an index (kinds, prefixes, sections, ids)): put it in your reply")
     sha, date = str(x.get("sha", ""))[:7] or "unknown", x.get("date")
     return out + (f"commit {sha} of {date if isinstance(date, str) and date.isprintable() else 'an unknown date'}",)
 

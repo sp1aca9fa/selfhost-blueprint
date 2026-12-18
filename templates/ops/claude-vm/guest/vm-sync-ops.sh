@@ -20,8 +20,8 @@
 #                            (no todo.conf line) or "vm-sync-ops: FAIL: ...".
 #   todo-state               (vm-bundle criterion 5, the install's read) one line per todo.conf list: "todo-state
 #                            <list> notcloned", or "todo-state <list> <copy sha|none> <index sha|none> <index
-#                            error|-> <index date>" (<state>/todo-<list>.sha and /opt/claude-vm/todo-ids/<list>.json,
-#                            root's); then "vm-sync-ops: OK: todo-state".
+#                            error|-> <index date>" (<state>/todo-<list>.sha and /opt/claude-vm/todo-ids/<list>/index.json,
+#                            root's; a link at the list's folder or the file is not read); then "vm-sync-ops: OK: todo-state".
 # Every op is refused (one FAIL line, exit 1, nothing written) while /var/lib/claude-vm/setup.sha is missing (vm-bundle
 # fix round 1 item 3).
 # Exits: 3 main adds a settings file the VM holds as an untracked {} stand-in ("standin <path> <full path>"
@@ -60,10 +60,12 @@ case "${1:-}" in
       if [ ! -d "$g" ] || [ -L "$g" ]; then echo "todo-state $l notcloned"; continue; fi
       c="$(head -c 100 "$VMSTATE/todo-$l.sha" 2>/dev/null | head -1)" || c=""
       [[ "$c" =~ $H40 ]] && [ ! -L "$VMSTATE/todo-$l.sha" ] || c=none
-      x="$(python3 -I - "$OPT/todo-ids/$l.json" 2>/dev/null <<'EOF'
+      x="$(python3 -I - "$OPT/todo-ids/$l" 2>/dev/null <<'EOF'
 import json, os, re, sys
 try:
-    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    d = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open("index.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+    os.close(d)
     with os.fdopen(fd, "rb") as f:
         x = json.loads(f.read(4 << 20).decode("utf-8"))
     s = x["sha"] if re.fullmatch(r"[0-9a-f]{40}", str(x.get("sha"))) else "none"

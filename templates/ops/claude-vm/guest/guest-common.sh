@@ -204,12 +204,19 @@ todo_line() { local i; for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$1" ] ||
 # todo_dirs: root's /opt/claude-vm/todo, 755, no link (vm-settings.py --todo-dir checks it before the settings name
 # the folder). Part 2b (plan C5): the name pending is no longer reserved (to-do entries are branches, todo-file),
 # so 2a's empty todo/pending folder goes; one holding anything is left as it is (stored data is never removed).
+# vm-bundle fix round 2: also root's /opt/claude-vm/todo-ids, 755, no link (vm-settings.py names it in the managed
+# denyRead, so it exists first), each list's id index in its own folder <list>/index.json (vm-base.py put_index).
+# The flat index files of before, <list>.json and their .<list>.json.new temporaries, are removed: root's derived
+# files, rebuilt by the next todo run from the copy (no stored data); a link is removed, never followed (find -P).
 todo_dirs() {
-  local x="$OPT/todo"
+  local x="$OPT/todo" y="$OPT/todo-ids"
   install -d -m 755 "$OPT" || fail "cannot make ${OPT#"$R"}"
   [ ! -L "$x" ] || fail "${x#"$R"} is a link"
   install -d -m 755 "$x" && chmod 755 "$x" || fail "cannot make ${x#"$R"}"
   [ -L "$x/pending" ] || [ ! -d "$x/pending" ] || rmdir "$x/pending" 2>/dev/null || true
+  [ ! -L "$y" ] || fail "${y#"$R"} is a link"
+  install -d -m 755 "$y" && chmod 755 "$y" || fail "cannot make ${y#"$R"}"
+  find -P "$y" -mindepth 1 -maxdepth 1 ! -type d \( -name '*.json' -o -name '.*.json.new' \) -delete || fail "cannot remove the old flat id indexes in ${y#"$R"}"
 }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).

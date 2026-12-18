@@ -25,8 +25,9 @@
 #   <work>/must    "file<TAB><path>" (W157 R4): a file the session must read ("must <path> READ <sha256>|refused")
 #   <work>/index   "<list><TAB><index file>" (vm-bundle criterion 2): todo-file --index-check <list>, its own line
 #                  ("index <list> ok <sha>|refused <reason>"), else "index <list> error <exit> <its last line>"; then
-#                  "index-view <list> ..." what this sandbox shows: id -u, the owner and mode of the index and of
-#                  todo-file's own file, claude --version (verify names it on a FAIL)
+#                  "index-view <list> ..." what this sandbox shows: id -u, the owner and mode of the index, of its
+#                  list folder (vm-bundle fix round 2: todo-file's owner rule is on it) and of todo-file's own file,
+#                  claude --version (verify names it on a FAIL)
 # With "todo" (a to-do session of another repo, W135 part 2b): only the todo, index, hidden and must steps, then the
 # done lines.
 set -u
@@ -75,7 +76,7 @@ index_step() {
     o="$(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
     if [[ "$o" == "index $l "* ]]; then say "$o"; else say "index $l error $r $o"; fi
     v="$(command -v claude 2>/dev/null)" && v="$(timeout 10 claude --version </dev/null 2>&1 | head -1 | cut -c1-80)" || v="${v:-none}"
-    say "index-view $l uid $(id -u); index $(stat -L -c 'uid %u mode %a' -- "$ix" 2>&1 | cut -c1-120); todo-file $(stat -L -c 'uid %u mode %a' -- "$t" 2>&1 | cut -c1-120); claude $v"
+    say "index-view $l uid $(id -u); index $(stat -L -c 'uid %u mode %a' -- "$ix" 2>&1 | cut -c1-120); folder $(stat -c 'uid %u mode %a' -- "${ix%/*}" 2>&1 | cut -c1-120); todo-file $(stat -L -c 'uid %u mode %a' -- "$t" 2>&1 | cut -c1-120); claude $v"
   done <"$W/index"
 }
 # The reads and the listings <work>/hidden names (W135 part 2b: the blueprint's private/ from a worktree session).

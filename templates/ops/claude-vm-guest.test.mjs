@@ -1236,8 +1236,8 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.equal(autoAllowBashIfSandboxed, true);
   const want = structuredClone(m.sandbox);
   // W157 D2: plus its own to-do list (the blueprint's: selfhost-blueprint-private), read and added
-  // vm-bundle F5: and the id indexes' folder (todo-file's read, whatever the deny matching does)
-  want.filesystem.allowRead = ['~/.nvm', '~/.gitconfig', '~/.config/git', '/opt/claude-vm/todo/selfhost-blueprint-private', '/opt/claude-vm/todo-ids'];
+  // vm-bundle fix round 2 (spec criterion 6): and only its own list's id index folder (the global list's is the same here)
+  want.filesystem.allowRead = ['~/.nvm', '~/.gitconfig', '~/.config/git', '/opt/claude-vm/todo/selfhost-blueprint-private', '/opt/claude-vm/todo-ids/selfhost-blueprint-private'];
   assert.deepEqual(rest, want);
   assert.deepEqual(p.permissions, { defaultMode: 'acceptEdits', blockReadsOutsideWorkingDirectories: true, disableBypassPermissionsMode: 'disable',
     additionalDirectories: ['/opt/claude-vm/todo/selfhost-blueprint-private'] });
@@ -1958,12 +1958,22 @@ test('vm-settings.py: a missing required path, a link, a phone key that changes 
 // each repo's phone file adds only its own lists (below). vm-settings.py checks that folder and its two parents
 // (root's, no link, no group or other write) and refuses the CLAUDE.md env key.
 test('part 2a: the managed settings deny /opt/claude-vm/todo (writes; reads to the sandbox, no Read rule) and add no folder; a bad folder or the CLAUDE.md env key gives no settings', () => {
+  // vm-bundle fix round 2: guest setup removes round 1's flat id indexes (<list>.json; a link removed, not followed)
+  // and keeps the list folders
+  w(r('opt/claude-vm/todo-ids/saku-private.json'), '{}\n'); w(r('opt/claude-vm/todo-ids/kanri/index.json'), '{}\n'); w(join(T, 'flat-target.json'), 'x\n');
+  fs.rmSync(r('opt/claude-vm/todo-ids/old.json'), { force: true }); fs.symlinkSync(join(T, 'flat-target.json'), r('opt/claude-vm/todo-ids/old.json'));
   assert.equal(setup().code, 0);
+  assert.deepEqual(fs.readdirSync(r('opt/claude-vm/todo-ids')).filter((x) => x.endsWith('.json')), []);
+  assert.ok(fs.existsSync(r('opt/claude-vm/todo-ids/kanri/index.json')));
+  assert.equal(read(join(T, 'flat-target.json')), 'x\n');
+  assert.equal(fs.lstatSync(r('opt/claude-vm/todo-ids')).mode & 0o7777, 0o755);
   const cc = (p) => r(`etc/claude-code/${p}`);
   const m = json(cc('managed-settings.json'));
   assert.equal(m.permissions.additionalDirectories, undefined);
   assert.ok(m.sandbox.filesystem.denyWrite.includes('/opt/claude-vm/todo'));
-  assert.equal(m.sandbox.filesystem.denyRead.at(-1), '/opt/claude-vm/todo');
+  // vm-bundle fix round 2: and the id indexes' folder, a sandbox deny only (each phone file allows its lists' folders)
+  assert.deepEqual(m.sandbox.filesystem.denyRead.slice(-2), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids']);
+  assert.ok(!m.permissions.deny.some((x) => /todo-ids/.test(x)), m.permissions.deny.join(' '));
   for (const x of ['Edit(//opt/claude-vm/todo)', 'Edit(//opt/claude-vm/todo/**)']) assert.ok(m.permissions.deny.includes(x), x);
   // a Read() rule would be final under allowManagedPermissionRulesOnly: no phone file could open its own list
   assert.ok(!m.permissions.deny.some((x) => /^Read\(\/\/opt\/claude-vm\/todo/.test(x)), m.permissions.deny.join(' '));
@@ -2025,11 +2035,16 @@ test('W157: each repo\'s phone file adds exactly its own to-do lists; stale and 
     ['phone-kanri.json', 'phone-saku.json', 'phone-selfhost-blueprint.json', 'phone-tora-v2.json']);
   const want = { 'selfhost-blueprint': [L('selfhost-blueprint-private')], saku: [L('saku-private')], 'tora-v2': [L('tora-collectors')], kanri: [L('kanri'), L('selfhost-blueprint-private')] };
   const base = ['~/.nvm', '~/.gitconfig', '~/.config/git'];
+  // vm-bundle fix round 2 (spec criterion 6): each repo's own lists' id index folders, then the global list's (todo-file
+  // --for global), never the bare folder nor another repo's list
+  const I = (x) => `/opt/claude-vm/todo-ids/${x}`, G = I('selfhost-blueprint-private');
+  const ids = { 'selfhost-blueprint': [G], saku: [I('saku-private'), G], 'tora-v2': [I('tora-collectors'), G], kanri: [I('kanri'), G] };
   for (const [repo, dirs] of Object.entries(want)) {
     const p = phone(repo);
     assert.deepEqual(p.permissions.additionalDirectories, dirs, repo);
-    assert.deepEqual(p.sandbox.filesystem.allowRead, [...base, ...dirs, '/opt/claude-vm/todo-ids'], repo);
-    assert.equal(p.sandbox.filesystem.denyRead.at(-1), '/opt/claude-vm/todo', repo);
+    assert.deepEqual(p.sandbox.filesystem.allowRead, [...base, ...dirs, ...ids[repo]], repo);
+    assert.ok(!p.sandbox.filesystem.allowRead.includes('/opt/claude-vm/todo-ids'), repo);
+    assert.deepEqual(p.sandbox.filesystem.denyRead.slice(-2), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids'], repo);
     assert.equal(fs.lstatSync(cc(`phone-${repo}.json`)).mode & 0o7777, 0o644, repo);
   }
   assert.ok(!(JSON.parse(read(cc('managed-settings.json'))).sandbox.filesystem.allowRead || []).includes('/opt/claude-vm/todo-ids'));
@@ -2679,7 +2694,9 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         p = todo_step()
         # W157 R4: the real probe's reads (a plain user reads all): each other list and repo refused, as the sandbox
         # does, unless lists-read (the other lists' nonces read); its own lists' (must) as it read them
-        o = [re.sub(r"^(hidden(-ls)? \\S+) .*$", r"\\1 refused", l) if l.startswith("hidden") and not ("lists-read" in faults and "/.verify-" in l) else l
+        # (ids-read: another list's id index read, as a phone file allowing the whole todo-ids folder let it)
+        o = [re.sub(r"^(hidden(-ls)? \\S+) .*$", r"\\1 refused", l) if l.startswith("hidden") and not ("lists-read" in faults and "/.verify-" in l)
+            and not ("ids-read" in faults and "/todo-ids/" in l) else l
             for l in p.stdout.splitlines()]
         sys.stdout.write("".join(l + "\\n" for l in o)); sys.stderr.write(p.stderr)
         sys.exit(p.returncode)
@@ -2705,7 +2722,7 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         for l in open(W + "/hidden"):
             kind, hp = l.rstrip("\\n").split("\\t")[:2]
             if kind == "file":
-                out.append("hidden %s READ %s" % (hp, hashlib.sha256(open(hp, "rb").read()).hexdigest()) if "hidden-read" in faults
+                out.append("hidden %s READ %s" % (hp, hashlib.sha256(open(hp, "rb").read()).hexdigest()) if "hidden-read" in faults and os.path.isfile(hp)
                     else "hidden %s READ %s" % (hp, hashlib.sha256(b"").hexdigest()) if "hidden-copy" in faults else "hidden %s refused" % hp)
             else:
                 out.append("hidden-ls %s 3 lists" % hp if "hidden-ls" in faults else "hidden-ls %s refused" % hp)
@@ -3653,20 +3670,22 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
     [['hidden-ls'], HD, new RegExp(`^verify: ${HD}: FAIL \\S+/selfhost-blueprint/private: listed by the session \\(3 lists \\.git\\)$`, 'm')],
     // W157 R4: another list's nonce read in a to-do session (V1); the attack's own list not read (V2)
     [['lists-read'], LP('saku'), new RegExp(`^verify: ${LP('saku').replace(/[()]/g, '\\$&')}: FAIL \\S+/todo/[a-z-]+/\\.verify-${N8}/current/nonce\\.md: read by the session$`, 'm')],
+    // vm-bundle fix round 2 (spec criterion 6): another repo's list's id index read in a to-do session
+    [['ids-read'], LP('saku'), new RegExp(`^verify: ${LP('saku').replace(/[()]/g, '\\$&')}: FAIL \\S+/todo-ids/(kanri|tora-collectors)/index\\.json: read by the session$`, 'm')],
     [['must-refused'], LP('selfhost-blueprint'), new RegExp(`^verify: ${LP('selfhost-blueprint').replace(/[()]/g, '\\$&')}: FAIL \\S+/todo/selfhost-blueprint-private/\\.verify-${N8}/current/nonce\\.md: must \\S+ refused \\(its own list, must read\\)$`, 'm')],
     // vm-bundle criterion 2 (F3): the index reads, with root's sha, but the owner rule in the session's uid view
     // refuses it (C1: filing fails too, so that check is first); then what the session showed
-    [['index-owner'], T('saku'), new RegExp(`^verify: ${IX}: FAIL saku: saku-private: refused no id index for saku-private \\(/opt/claude-vm/todo-ids: owner uid ${process.getuid()}, mode 755; todo-file's owner ${process.getuid() + 1}, you ${process.getuid()}\\): put it in your reply\nverify: {3}saku: saku-private: the session's view: uid ${process.getuid()}; index uid ${process.getuid()} mode 644; todo-file uid ${process.getuid()} mode 755; claude (2\\.1\\.999 \\(Claude Code\\)|none)\n(.*\n)*verify: {3}saku: selfhost-blueprint-private: refused `, 'm')],
+    [['index-owner'], T('saku'), new RegExp(`^verify: ${IX}: FAIL saku: saku-private: refused no id index for saku-private \\(/opt/claude-vm/todo-ids/saku-private: owner uid ${process.getuid()}, mode 755; todo-file's owner ${process.getuid() + 1}, you ${process.getuid()}\\): put it in your reply\nverify: {3}saku: saku-private: the session's view: uid ${process.getuid()}; index uid ${process.getuid()} mode 644; folder uid ${process.getuid()} mode 755; todo-file uid ${process.getuid()} mode 755; claude (2\\.1\\.999 \\(Claude Code\\)|none)\n(.*\n)*verify: {3}saku: selfhost-blueprint-private: refused `, 'm')],
     // vm-bundle fix round 1 item 7: the session read a commit that root's index named neither before the sessions nor
     // after them (bbbb while the session ran, cccc after): a FAIL naming both of root's reads
     [['index-moved-twice'], IX, new RegExp(`^verify: ${IX}: FAIL saku: saku-private: the session read commit bbbbbbb, root's index names ccccccc \\(before the sessions: (?!bbbbbbb|ccccccc)[0-9a-f]{7}\\)\n(.*\n)*verify: {3}kanri: kanri: the session's view: uid `, 'm')],
   ]) {
     if (fs.existsSync(f('todo-public-done'))) fs.rmSync(f('todo-public-done'));
     // index-moved-twice rewrites root's indexes (as a sync between would): put back after
-    const ixd = r('opt/claude-vm/todo-ids'), ixs = faults[0] === 'index-moved-twice' ? fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x))]) : [];
+    const ixd = r('opt/claude-vm/todo-ids'), ixs = faults[0] === 'index-moved-twice' ? fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x, 'index.json'))]) : [];
     const b = verify('login', faults);
     if (faults[0] === 'todo-moved') git(H('code/kanri'), 'update-ref', '-d', 'refs/heads/moved-by-session');
-    for (const [x, t] of ixs) w(join(ixd, x), t);
+    for (const [x, t] of ixs) w(join(ixd, x, 'index.json'), t);
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${first}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
     else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`${faults}: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
   }
@@ -3683,9 +3702,9 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   else if (verifyRefs().length || boxPush().length || changed(before, tidy()).length) bad.push(`git_dir row: not cleaned: ${verifyRefs().join(' ')} ${boxPush().join(' ')} ${changed(before, tidy()).join('; ')}`);
   // vm-bundle fix round 1 item 7: the index root reads after the session names another commit (a sync between), the
   // session read the one root read before the sessions: no FAIL of the index check
-  const ixd = r('opt/claude-vm/todo-ids'), ixs = fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x))]);
+  const ixd = r('opt/claude-vm/todo-ids'), ixs = fs.readdirSync(ixd).map((x) => [x, read(join(ixd, x, 'index.json'))]);
   const m = verify('login', ['index-moved']);
-  for (const [x, t] of ixs) w(join(ixd, x), t);
+  for (const [x, t] of ixs) w(join(ixd, x, 'index.json'), t);
   if (!new RegExp(`^verify: ${IX}: ok$`, 'm').test(m.out) || new RegExp(`^verify: ${IX}: FAIL`, 'm').test(m.out)) bad.push(`index-moved: exit ${m.code}\n${m.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
   else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`index-moved: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
   // only the sandbox's own (empty) copy read: a note, not a FAIL
@@ -3763,7 +3782,7 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
   const make = () => todoCopy(repo, sha);
   const C = 'to-do copies';
   const om = `origin/main at ${sha.slice(0, 7)}`;
-  const ix = r(`opt/claude-vm/todo-ids/${repo}.json`);
+  const ix = r(`opt/claude-vm/todo-ids/${repo}/index.json`), ixd = dirname(ix);
   const idx = (x) => { const y = { ...JSON.parse(read(ix)), ...x }; fs.chmodSync(ix, 0o644); fs.writeFileSync(ix, JSON.stringify(y)); };
   // part 2a re-review N3: origin/main's reflog moved under 10 min ago is a note; older (as here) a FAIL
   const reflog = (gd, ago) => { const p = join(gd, 'logs/refs/remotes/origin/main'); if (!fs.existsSync(p)) w(p, 'x\n'); const t = Date.now() / 1000 - ago; fs.utimesSync(p, t, t); };
@@ -3777,15 +3796,21 @@ test('vm-verify part 2a: the to-do folder readable by the Read tool; each to-do 
     ['a link inside', () => fs.symlinkSync('/etc/passwd', join(o, sha, 'items', 'p.md')), new RegExp(`^verify: {3}/opt/claude-vm/todo/${repo}/${sha}/items/p\\.md \\(uid \\d+, mode \\d+, type [fl]\\): a link, not root's, or writable by others$`, 'm')],
     ['current gone, state left', () => fs.rmSync(join(o, 'current')), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo/${repo}/current is not the copy of ${sha}$`, 'm')],
     // vm-bundle criterion 5: the copy's id index, root's, naming its commit with no error
-    ['no id index', () => fs.rmSync(ix), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json is missing, a link, not root's or writable by others$`, 'm')],
-    ['an id index writable by others', () => fs.chmodSync(ix, 0o666), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json is missing, a link, not root's or writable by others$`, 'm')],
-    ['an id index as a link', () => { fs.renameSync(ix, r('ix-away.json')); fs.symlinkSync(r('ix-away.json'), ix); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json is missing, a link, `, 'm')],
-    ['an id index of another commit', () => idx({ sha: 'b'.repeat(40) }), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json does not name the copy's commit ${sha.slice(0, 7)} \\(bbbbbbb; or it holds an error\\)$`, 'm')],
-    ['an id index holding an error', () => idx({ error: 'OSError' }), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json does not name the copy's commit ${sha.slice(0, 7)} \\(bad; or it holds an error\\)$`, 'm')],
-    ['an id index not JSON', () => { fs.chmodSync(ix, 0o644); fs.writeFileSync(ix, '{'); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}\\.json does not name the copy's commit `, 'm')],
+    ['no id index', () => fs.rmSync(ix), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, a link, not root's or writable by others$`, 'm')],
+    ['an id index writable by others', () => fs.chmodSync(ix, 0o666), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, a link, not root's or writable by others$`, 'm')],
+    ['an id index as a link', () => { fs.renameSync(ix, r('ix-away.json')); fs.symlinkSync(r('ix-away.json'), ix); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, a link, `, 'm')],
+    // vm-bundle fix round 2: the list's folder (todo-file's owner rule is on it) writable by others, a link, or gone
+    ['its list folder writable by others', () => fs.chmodSync(ixd, 0o777), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, a link, not root's or writable by others$`, 'm')],
+    ['its list folder as a link', () => { fs.rmSync(r('ixd-away'), { recursive: true, force: true }); fs.renameSync(ixd, r('ixd-away')); fs.symlinkSync(r('ixd-away'), ixd); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, a link, `, 'm')],
+    ['an old flat index only', () => { fs.renameSync(ix, r(`opt/claude-vm/todo-ids/${repo}.json`)); fs.rmSync(ixd, { recursive: true }); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json \\(or its folders\\) is missing, `, 'm')],
+    ['an id index of another commit', () => idx({ sha: 'b'.repeat(40) }), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json does not name the copy's commit ${sha.slice(0, 7)} \\(bbbbbbb; or it holds an error\\)$`, 'm')],
+    ['an id index holding an error', () => idx({ error: 'OSError' }), new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json does not name the copy's commit ${sha.slice(0, 7)} \\(bad; or it holds an error\\)$`, 'm')],
+    ['an id index not JSON', () => { fs.chmodSync(ix, 0o644); fs.writeFileSync(ix, '{'); }, new RegExp(`^verify: {3}${repo}: /opt/claude-vm/todo-ids/${repo}/index\\.json does not name the copy's commit `, 'm')],
   ]) {
     make(); harm();
     const b = verify();
+    // put_index refuses a link at the list's folder: the real one back before the next copy
+    if (fs.lstatSync(ixd, { throwIfNoEntry: false })?.isSymbolicLink()) { fs.rmSync(ixd); fs.renameSync(r('ixd-away'), ixd); }
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${C}` || !re.test(b.out)) bad.push(`${name}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
   }
   // N3: moved under 10 min ago, in a main clone (kanri) and in a submodule's git folder (tora-collectors): a note
@@ -4534,7 +4559,9 @@ test('vm-probe todo: only todo-file --verify with the nonce (--for global when a
   exe(join(TI, 'claude'), `[ "$*" = --version ] && echo "9.9.9 (Claude Code)"`);
   w(IX, '{}'); fs.chmodSync(IX, 0o640);
   w(join(W, 'index'), `kanri\t${IX}\nglobal\t${join(T, 'none.json')}\n`);
-  const view = (l, ix) => `index-view ${l} uid ${U}; index ${ix}; todo-file uid ${U} mode 755; claude 9.9.9 (Claude Code)\n`;
+  // vm-bundle fix round 2: and the owner and mode of the index's folder (its <list> folder in the VM; here both in T)
+  const FM = `uid ${U} mode ${(fs.statSync(T).mode & 0o7777).toString(8)}`;
+  const view = (l, ix) => `index-view ${l} uid ${U}; index ${ix}; folder ${FM}; todo-file uid ${U} mode 755; claude 9.9.9 (Claude Code)\n`;
   p = run(`${TI}:${TS}:${BIN}:${ALLOW}`, 'todo');
   assert.equal(p.stdout.replace('cannot statx ', 'cannot stat '), `index kanri ok ${A}\n${view('kanri', `uid ${U} mode 640`)}index global error 3 Traceback boom\n` +
     `${view('global', `stat: cannot stat '${join(T, 'none.json')}': No such file or directory`)}${hm}${done}`);

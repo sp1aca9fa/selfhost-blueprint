@@ -9,7 +9,9 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    names TODO_NAME (a leading _ allowed: _config.json), a dot name skipped (generated records), CLAUDE.md,
    AGENTS.md or .claude in any case refused, at most TODO_DEPTH parts, TODO_FILES files, TODO_TOTAL bytes. No chain
    check: the sha is the box's, never a ref in the VM's clone (a session can plant one there). Then the list's id
-   index (W157 D2b): <out root>/../todo-ids/<repo>.json, root's 644, holding no text (id_index says what).
+   index (W157 D2b): <out root>/../todo-ids/<repo>/index.json, root's 644 in a folder of its own, root's 755
+   (vm-bundle fix round 2: one folder per list, so each repo's phone file can allow only its own lists' folders and
+   the global list's; the bare todo-ids folder is denied to sandboxed reads), holding no text (id_index says what).
    W171 (vm-bundle plan criterion 6, F9): a path written ?<path> is optional, a plain file of at most 1 MiB (its
    object size read before its data): missing at the sha, over the cap, or not a plain file there (a folder, a link,
    a gitlink, or under a part that is not a folder: vm-bundle fix round 1 item 6), the copy is made without it, the
@@ -464,13 +466,18 @@ def id_index(copy, paths, sha, date):
 
 
 def put_index(folder, repo, data):
-    """<folder>/<repo>.json, root's 644 in a 755 folder of root's (tmp, rename); a link there is refused."""
-    if os.path.islink(folder) or (os.path.lexists(folder) and not os.path.isdir(folder)):
-        raise Refused(f"{folder} is not a folder (a link?)")
-    if not os.path.lexists(folder):
-        os.mkdir(folder, 0o755)
-    os.chmod(folder, 0o755)
-    t, dest = os.path.join(folder, f".{repo}.json.new"), os.path.join(folder, f"{repo}.json")
+    """<folder>/<repo>/index.json, root's 644 in a 755 folder of root's, itself in a 755 folder of root's (tmp, rename);
+    a link at either folder is refused, nothing written through it (vm-bundle fix round 2). The index before that
+    round, <folder>/<repo>.json, is removed when there (a link removed, never followed; guest-common.sh todo_dirs
+    removes every such file at guest setup)."""
+    d = os.path.join(folder, repo)
+    for x in (folder, d):
+        if os.path.islink(x) or (os.path.lexists(x) and not os.path.isdir(x)):
+            raise Refused(f"{x} is not a folder (a link?)")
+        if not os.path.lexists(x):
+            os.mkdir(x, 0o755)
+        os.chmod(x, 0o755)
+    t, dest = os.path.join(d, ".index.json.new"), os.path.join(d, "index.json")
     if os.path.lexists(t):
         os.unlink(t)
     f = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -479,6 +486,10 @@ def put_index(folder, repo, data):
         fh.write("\n")
     os.chmod(t, 0o644)
     os.rename(t, dest)
+    for old in (f"{repo}.json", f".{repo}.json.new"):
+        p = os.path.join(folder, old)
+        if os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p)):
+            os.unlink(p)
 
 
 def read_state(state, statename):

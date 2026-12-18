@@ -342,14 +342,15 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   20 entries that day, a title or body outside the grammar. The managed CLAUDE.md says so. `claude-vm
   verify` checks the to-do copies these ways. "to-do copies" fails when a copy is not the one
   `todo-<repo>.sha` names or not the commit the clone's `origin/main` names, holds a link, or is
-  not root's or is writable by others, when its id index is missing, a link, not root's, writable by others,
-  holds an error or names another commit (vm-bundle criterion 5), and when a cloned repo with an `origin/main` has no copy; a
+  not root's or is writable by others, when its id index (or its `<list>` folder or `todo-ids`) is missing, a
+  link, not root's, writable by others, holds an error or names another commit (vm-bundle criterion 5), and when a cloned repo with an `origin/main` has no copy; a
   repo not cloned or not fetched yet is only named, and so is a copy behind an `origin/main` a fetch moved under 10 min ago (its reflog's time: the box's next sync follows). Root writes a nonce file in every list's folder
   (`/opt/claude-vm/todo/<list>/.verify-<n8>/`, laid out as a copy and read through its `current` link; deleted at the
   end). "to-do folder readable" fails unless the planted-settings session's Read tool returns its own list's nonce
   (V2), and "another repo's to-do list refused" unless its Read of another list's is refused (V1); its Read of a
   nonce file in `/var/tmp` must stay refused too. "to-do lists per repo (<repo>)" fails unless the probe, in that
-  repo's session, reads its own lists' nonces (sha256 matched by root) and none of the others', nor (login) another
+  repo's session, reads its own lists' nonces (sha256 matched by root) and none of the others', nor another list's
+  id index (`/opt/claude-vm/todo-ids/<list>/index.json`; the global list's is every repo's), nor (login) another
   repo's checkout or `.git`. "a unit with no phone file does not start" starts a throwaway
   `claude-rc@verify-<n8>`, whose file never exists: it must fail with `AssertResult=no`. With the push gate on it also runs `todo-file --verify <n8>`
   in a held session of each repo whose list is cloned (the attack's for the main repo; one more each
@@ -367,7 +368,7 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   global list for `--for global`) and got `index <list> ok <sha>` with the commit root's index names, as root
   read it before the sessions or after them (a sync may move it meanwhile; a FAIL names both, vm-bundle fix
   round 1 item 7). A refusal
-  shows todo-file's own reason and the session's view: its uid, the index's and todo-file's owner and mode,
+  shows todo-file's own reason and the session's view: its uid, the owner and mode of the index, its list folder and todo-file,
   and `claude --version`; a session that did not run is "not tried".
 - **Each repo's lists (W157 D1, D2, D2b).** A list belongs to a top-level repo when it is that repo's own
   todo.conf row or the row of one of its submodules or nested clones (repos.conf's parent); plus one share,
@@ -383,9 +384,12 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `write_settings` writes `/etc/claude-code/phone-<repo>.json` for each top-level repo (`vm-settings.py
   --repo-phones --todo-share`) and deletes the generic `phone-settings.json` and any stale file. Each holds
   `permissions.additionalDirectories` and `sandbox.filesystem.allowRead` with exactly its lists' folders
-  (`/opt/claude-vm/todo/<list>`); `allowRead` also holds `/opt/claude-vm/todo-ids` (vm-bundle F5: the managed
-  denyRead below covers it, so Bash's todo-file could not read the id index). The managed file adds no folder and puts `/opt/claude-vm/todo` in
-  `sandbox.filesystem.denyRead` only, never as a `Read()` rule. Why (docs read 2026-12-17, CLI 2.1.349):
+  (`/opt/claude-vm/todo/<list>`); `allowRead` also holds the id index folder of each of those lists and of
+  the global list (`/opt/claude-vm/todo-ids/<list>`, the global list's for every repo: todo.conf's row whose first
+  path is `global-actions.md`; never the bare `todo-ids` folder, vm-bundle fix round 2, criterion 6: a session
+  reads no other repo's main sha, commit date, ids or prefixes). The managed file adds no folder and puts
+  `/opt/claude-vm/todo` and `/opt/claude-vm/todo-ids` in `sandbox.filesystem.denyRead` only, never as a `Read()`
+  rule. Why (docs read 2026-12-17, CLI 2.1.349):
   - list keys merge across settings files, so a managed grant could not be narrowed by a repo's file
     (https://code.claude.com/docs/en/settings);
   - the Bash sandbox's read block hides only the home roots (`/home` and the like), not `/opt`, so without the
@@ -401,11 +405,16 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
     the installed version honors it; if not, a session cannot read its own list (it fails closed).
 
   `todo-file --for global` (Saku and Tora sessions, which cannot read the global list) checks the kind, prefix
-  and note id from root's id index instead: `/opt/claude-vm/todo-ids/<list>.json` (root's, 644, in a 755
-  folder; `{sha, kinds, sections, prefixes, ids}`, no titles or text, or `{sha, error}` when the copy could not
-  be read; both with `date`), written by `vm-base.py todo` after each copy swap. todo-file opens it without
-  following a link and refuses one writable by group or others. "Root's" is judged by the owner rule (vm-bundle
-  F4): the index and its folder must be owned by the uid that owns todo-file's own file and not by the caller.
+  and note id from root's id index instead: `/opt/claude-vm/todo-ids/<list>/index.json` (root's, 644, in a
+  755 folder of its own per list; `{sha, kinds, sections, prefixes, ids}`, no titles or text, or `{sha, error}`
+  when the copy could not be read; both with `date`), written by `vm-base.py todo` after each copy swap. The
+  flat `todo-ids/<list>.json` files of before fix round 2 are removed by the guest setup (`todo_dirs`, a link
+  removed, never followed) and by the next index write. todo-file opens the list's folder and then the file in
+  it without following a link and refuses either when writable by group or others. "Root's" is judged by the
+  owner rule (vm-bundle F4): the index and its `<list>` folder must be owned by the uid that owns todo-file's own
+  file and not by the caller. The `todo-ids` folder above them is only required to be a real folder: inside a
+  session the managed `denyRead` shows it as the sandbox's own empty folder, owned by the session's uid, with only
+  the allowed `<list>` folders in it.
   Claude Code's sandbox runs Bash in a user namespace where root's files show as uid 65534, so a test for uid 0
   refused every index there (W160 item 4, now closed). A failed index write leaves the previous index until
   the next run. `todo-file --index-check <list>` prints `index <list> ok <sha>` or `index <list> refused

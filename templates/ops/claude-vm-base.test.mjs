@@ -655,7 +655,7 @@ test('W157 todo id index: exact kinds, sections, prefixes and ids, no title or t
   todoSetup();
   const s1 = ghMove(PV, 'ids', { 'global-actions.md': 'index\n', 'actions/_config.json': JSON.stringify({ sections: ['step', 'check', 'comment', 'waiting'].map((kind) => ({ kind, heading: kind })), vmKinds: ['step', 'comment', 'waiting', 'idea'] }),
     'actions/A12.md': '---\nid: A12\nkind: step\ntitle: Zebrafish secret\n---\nquokka body\n', 'actions/notes.md': 'id: nope\n', 'actions/detail/C3.md': '# C3: walrus done\n', 'actions/detail/x-y.md': 'z\n' });
-  const idx = opt('todo-ids', `${PV}.json`);
+  const idx = opt('todo-ids', PV, 'index.json');
   let a = ops(['todo', PV, s1]);
   assert.equal(a.code, 0, a.out);
   assert.equal(a.out, `todo ${PV} ${s1} installed\n`);
@@ -663,7 +663,10 @@ test('W157 todo id index: exact kinds, sections, prefixes and ids, no title or t
   assert.deepEqual(JSON.parse(read(idx)), want);
   for (const word of ['Zebrafish', 'secret', 'quokka', 'walrus', 'index']) assert.ok(!read(idx).includes(word), word);
   assert.equal(fs.lstatSync(idx).mode & 0o7777, 0o644);
+  // vm-bundle fix round 2: one root folder per list (each phone file allows its own lists' folders alone)
+  assert.equal(fs.lstatSync(opt('todo-ids', PV)).mode & 0o7777, 0o755);
   assert.equal(fs.lstatSync(opt('todo-ids')).mode & 0o7777, 0o755);
+  assert.deepEqual(tree(opt('todo-ids')), [`${PV} d 755`, `${PV}/index.json f 644`]);
   fs.rmSync(idx);
   a = ops(['todo', PV, s1]);
   assert.equal(a.out, `todo ${PV} ${s1} current\n`);
@@ -671,21 +674,50 @@ test('W157 todo id index: exact kinds, sections, prefixes and ids, no title or t
   // a link at the index folder: the run fails (the box retries), nothing written through it
   fs.renameSync(opt('todo-ids'), opt('ids-away'));
   fs.symlinkSync(opt('ids-away'), opt('todo-ids'));
-  fs.rmSync(join(opt('ids-away'), `${PV}.json`));
+  fs.rmSync(join(opt('ids-away'), PV, 'index.json'));
   a = ops(['todo', PV, s1]);
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /todo-ids is not a folder \(a link\?\)/);
-  assert.ok(!fs.existsSync(join(opt('ids-away'), `${PV}.json`)));
+  assert.match(a.out, /todo-ids is a link/);
+  assert.ok(!fs.existsSync(join(opt('ids-away'), PV, 'index.json')));
   fs.rmSync(opt('todo-ids'));
+  fs.renameSync(opt('ids-away'), opt('todo-ids'));
+  // a link at the list's own folder: refused the same way, its target untouched
+  fs.rmSync(opt('todo-ids', PV), { recursive: true });
+  fs.mkdirSync(join(T, 'list-away'));
+  fs.symlinkSync(join(T, 'list-away'), opt('todo-ids', PV));
+  a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, new RegExp(`todo-ids/${PV} is not a folder \\(a link\\?\\)`));
+  assert.deepEqual(fs.readdirSync(join(T, 'list-away')), []);
+  fs.rmSync(opt('todo-ids', PV));
   assert.equal(ops(['todo', PV, s1]).code, 0);
   assert.deepEqual(JSON.parse(read(idx)), want);
+});
+
+// vm-bundle fix round 2 (migration): the flat <list>.json indexes of before (and their temporaries) are removed by the
+// next todo run (todo_dirs, as the guest setup runs it), a link among them unlinked with its target untouched; a
+// folder of another list is left as it is.
+test('vm-bundle fix 2: the old flat id indexes are removed on the next todo run, a link removed not followed, the index in its list folder', () => {
+  todoSetup();
+  const s1 = ghMove(PV, 'flat', { 'global-actions.md': 'index\n', 'actions/A1.md': '---\nid: A1\n---\n' });
+  w(opt('todo-ids', `${PV}.json`), '{"sha": "old"}\n');
+  w(opt('todo-ids', '.other-list.json.new'), '{}\n');
+  w(join(T, 'outside.json'), 'keep\n');
+  fs.symlinkSync(join(T, 'outside.json'), opt('todo-ids', 'gone-list.json'));
+  w(opt('todo-ids', 'other-list', 'index.json'), '{"sha": "kept"}\n');
+  const a = ops(['todo', PV, s1]);
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(fs.readdirSync(opt('todo-ids')).sort(), [PV, 'other-list'].sort());
+  assert.equal(read(join(T, 'outside.json')), 'keep\n');
+  assert.equal(read(opt('todo-ids', 'other-list', 'index.json')), '{"sha": "kept"}\n');
+  assert.equal(JSON.parse(read(opt('todo-ids', PV, 'index.json'))).sha, s1);
 });
 
 // vm-bundle criterion 5: `vm-sync-ops todo-state`, the install's read of each list's copy and id index (its sha, its
 // error, its date), or notcloned; unknown stays unknown (none, unreadable), never a guess.
 test('vm-bundle todo-state: each list\'s copy and index sha, the index error and date; none before a copy; notcloned without the git folder', () => {
   todoSetup();
-  const OK = 'vm-sync-ops: OK: todo-state\n', idx = opt('todo-ids', `${PV}.json`);
+  const OK = 'vm-sync-ops: OK: todo-state\n', idx = opt('todo-ids', PV, 'index.json');
   assert.deepEqual(ops(['todo-state']), { code: 0, out: `todo-state ${PV} none none unreadable unknown\n${OK}` });
   const s1 = ghMove(PV, 'state', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n' });
   assert.equal(ops(['todo', PV, s1]).code, 0);
@@ -698,6 +730,11 @@ test('vm-bundle todo-state: each list\'s copy and index sha, the index error and
   fs.rmSync(idx); w(join(GROOT, 'x.json'), JSON.stringify({ sha: s1 })); fs.symlinkSync(join(GROOT, 'x.json'), idx);
   assert.deepEqual(ops(['todo-state']), { code: 0, out: `todo-state ${PV} ${s1} none unreadable unknown\n${OK}` });
   fs.rmSync(idx);
+  // vm-bundle fix round 2: the list's folder as a link (to a folder holding a good index): not read
+  const ld = opt('todo-ids', PV);
+  fs.rmSync(ld, { recursive: true }); w(join(GROOT, 'ld', 'index.json'), JSON.stringify({ sha: s1 })); fs.symlinkSync(join(GROOT, 'ld'), ld);
+  assert.deepEqual(ops(['todo-state']), { code: 0, out: `todo-state ${PV} ${s1} none unreadable unknown\n${OK}` });
+  fs.rmSync(ld);
   // the list's git folder gone: notcloned
   const gd = vm(BP, 'private/.git');
   fs.renameSync(gd, `${gd}.away`);
@@ -797,7 +834,7 @@ test('W171 todo: done files copied, VM-COPY.txt exact; a missing or over-1-MiB ?
   assert.equal(read(opt('todo', PV, 'current/done.md')), 'done\n');
   const note = () => read(opt('todo', PV, 'current/VM-COPY.txt'));
   assert.equal(note(), `VM-COPY 1\ncommit: ${s1}\ndate: 2026-12-18 09:30 UTC\ncopied: global-actions.md\ncopied: actions\ncopied: done.md\n${END}`);
-  assert.equal(JSON.parse(read(opt('todo-ids', `${PV}.json`))).date, '2026-12-18 09:30 UTC');
+  assert.equal(JSON.parse(read(opt('todo-ids', PV, 'index.json'))).date, '2026-12-18 09:30 UTC');
   assert.equal(ops(['todo', PV, s1]).out, `todo ${PV} ${s1} current\n`);
   // a new ?path at the same sha (todo.conf changed by a guest update): made again, the missing one named
   todoSetup(`${PV} global-actions.md actions ?done.md ?gone.md`);
@@ -872,7 +909,7 @@ test('vm-bundle fix 1 items 5 and 6: an optional link or a path under a file lef
   const s2 = ghMove(PV, 'extra', { 'extra/sub/B.md': 'b\n', 'extra/B0.md': 'b0\n' });
   assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} installed\n`);
   assert.equal(read(opt('todo', PV, s2, 'extra/sub/B.md')), 'b\n');
-  const idx = opt('todo-ids', `${PV}.json`);
+  const idx = opt('todo-ids', PV, 'index.json');
   fs.rmSync(idx);
   // the same S with only A: extra/ gone (files and folders), the note names only A, the index made again
   todoSetup(`${PV} global-actions.md actions`);

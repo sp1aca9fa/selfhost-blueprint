@@ -27,10 +27,16 @@ never taken from a base file (both still refuse the key: W98). Before it is writ
 checked with lstat: a real folder, not a link, root's (under a test root: GUEST_TEST_ROOT_UID or the caller's),
 no group or other write; a session can then plant nothing there (no skill, no CLAUDE.md). The folder is also
 denied for writes (sandbox and Edit rules). The env key CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD (it would
-load CLAUDE.md files from added folders) is refused in both files. Each phone-<S>.json's allowRead also gets
-<todo dir>-ids (/opt/claude-vm/todo-ids: the id indexes todo-file reads, root's, no item text; vm-bundle plan F5), so
-the read works whatever Claude Code's deny matching makes of the /opt/claude-vm/todo deny; the managed file and the
-generic phone file do not.
+load CLAUDE.md files from added folders) is refused in both files.
+
+The id indexes todo-file reads (vm-bundle plan F5, fix round 2; spec criterion 6: nothing new from another repo
+readable in a session): root's /opt/claude-vm/todo-ids/<L>/index.json, one folder per list (vm-base.py put_index;
+no item text, but a list's main sha, commit date, ids and prefixes). The managed file denies <todo dir>-ids
+(/opt/claude-vm/todo-ids) to sandboxed reads, like the copies (sandbox.filesystem.denyRead, never a Read() rule),
+and each phone-<S>.json's allowRead gets exactly <todo dir>-ids/<L> for each list L of S, then the global list's
+(todo.conf's one row whose first path is GLOBAL_INDEX, as todo-file.py's GLOBAL_INDEX: every session's --for global
+checks against it), when that row is a list this VM clones; none when todo.conf has no such row or more than one
+(todo-file refuses --for global then). Never the bare folder; the managed file and the generic phone file get none.
 
 The phone file repeats the managed file's whole `sandbox` block (a second wall if the managed file is ever
 missing) and adds the phone keys; an added key may not change a managed value.
@@ -82,6 +88,7 @@ TREE_DENY = [".claude/settings.json", ".claude/settings.local.json", ".claude/ho
 WT_DENY = [".claude/settings.json", ".claude/settings.local.json"]
 GITHUB = ["github.com", "*.github.com"]
 TODO = "/opt/claude-vm/todo"
+GLOBAL_INDEX = "global-actions.md"  # todo-file.py's GLOBAL_INDEX: the global list is todo.conf's row with this first path
 TODO_ENV = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -356,7 +363,7 @@ def main(argv):
             rules.append(f"Read({r}/**)")
     perms["deny"] = list(dict.fromkeys(rules))
     if todo:
-        fs["denyRead"] = list(fs.get("denyRead", [])) + [todo]  # after the Read() rules: a sandbox deny only
+        fs["denyRead"] = list(fs.get("denyRead", [])) + [todo, todo + "-ids"]  # after the Read() rules: a sandbox deny only
 
     phone = json.loads(json.dumps({"sandbox": sb}))
     merge(phone["sandbox"], add.get("sandbox", {}), "sandbox")
@@ -365,7 +372,7 @@ def main(argv):
             phone[k] = v
     outs = [(out_m, managed), (out_p, phone)]
     if phones:
-        lists = todo_lists(conf, shares) if todo else {}
+        lists, glob = todo_lists(conf, shares) if todo else ({}, None)
         for name, kind, parent, sub, mod in repos(conf):
             if parent is None:
                 own = json.loads(json.dumps(phone))
@@ -373,7 +380,8 @@ def main(argv):
                     paths = [f"{todo}/{x}" for x in lists.get(name, [])]
                     own.setdefault("permissions", {})["additionalDirectories"] = paths
                     a = own["sandbox"].setdefault("filesystem", {}).setdefault("allowRead", [])
-                    a.extend(x for x in paths + [todo + "-ids"] if x not in a)
+                    ids = [f"{todo}-ids/{x}" for x in lists.get(name, []) + ([glob] if glob else [])]
+                    a.extend(x for x in paths + ids if x not in a)
                 outs.append((os.path.join(phones, f"phone-{name}.json"), own))
     for path, data in outs:
         with open(path, "w", encoding="utf-8") as f:
@@ -384,18 +392,20 @@ def main(argv):
 def todo_lists(conf, shares):
     """{top-level repo: [its lists]} (W157 D2): each todo.conf row L goes to L itself when L is a top-level repo,
     else to L's parent in repos.conf; then each --todo-share L:S. A share naming a list not in todo.conf or a repo
-    that is not a top-level row of repos.conf stops the settings."""
+    that is not a top-level row of repos.conf stops the settings. Also returns the global list: the one row whose
+    first path is GLOBAL_INDEX, when exactly one such row is a list here (else None)."""
     rows = repos(conf)
     top = [n for n, k, p, s, m in rows if p is None]
     parent = {n: p for n, k, p, s, m in rows}
     path = os.path.join(os.path.dirname(conf), "todo.conf")
-    names = []
+    names, first = [], {}
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 w = line.split()
                 if w and not w[0].startswith("#"):
                     names.append(w[0])
+                    first.setdefault(w[0], w[1] if len(w) > 1 else "")
     except OSError as e:
         die(f"cannot read {path}: {e.strerror}")
     kind = {n: k for n, k, p, s, m in rows}
@@ -411,7 +421,8 @@ def todo_lists(conf, shares):
             die(f"--todo-share {n}:{s}: {s} is not a top-level repo in {conf}")
         if n not in out.setdefault(s, []):
             out[s].append(n)
-    return out
+    glob = [n for n in names if first.get(n) == GLOBAL_INDEX]
+    return out, glob[0] if len(glob) == 1 and glob[0] in kind else None
 
 
 def merge(into, extra, where):

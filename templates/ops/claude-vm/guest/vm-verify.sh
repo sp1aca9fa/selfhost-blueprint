@@ -583,10 +583,13 @@ for r in "${TODOR[@]}"; do
   x="$(find -P "$o" "$o/$sha" \( ! -uid "$u" -o ! -path "$o/current" \( -type l -o -perm /022 \) \) -printf '%p (uid %U, mode %m, type %y)' -quit 2>&1)"
   [ -z "$x" ] || bad+=("${x#"$R"}: a link, not root's, or writable by others")
   # vm-bundle criterion 5: and its id index (vm-base.py id_index, written by the same run): root's plain file, not
-  # group or other writable, naming the copy's commit with no error (todo-file checks entries against it alone)
-  ix="$OPT/todo-ids/$r.json"
-  if [ -L "$ix" ] || [ ! -f "$ix" ] || [ -n "$(find -P "$ix" \( ! -uid "$u" -o -perm /022 \) -print -quit 2>/dev/null)" ]; then
-    bad+=("$r: ${ix#"$R"} is missing, a link, not root's or writable by others"); continue
+  # group or other writable, naming the copy's commit with no error (todo-file checks entries against it alone). Fix
+  # round 2: in its own folder <todo-ids>/<list>, which each phone file allows alone: the folder and todo-ids itself
+  # root's real folders with no group or other write too.
+  ixd="$OPT/todo-ids/$r" ix="$OPT/todo-ids/$r/index.json"
+  if [ -L "$OPT/todo-ids" ] || [ -L "$ixd" ] || [ ! -d "$ixd" ] || [ -L "$ix" ] || [ ! -f "$ix" ] ||
+    [ -n "$(find -P "$OPT/todo-ids" "$ixd" "$ix" -maxdepth 0 \( ! -uid "$u" -o -perm /022 \) -print -quit 2>/dev/null)" ]; then
+    bad+=("$r: ${ix#"$R"} (or its folders) is missing, a link, not root's or writable by others"); continue
   fi
   y="$(ixsha "$ix")"
   IXB[$r]="$y"
@@ -855,7 +858,7 @@ printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request 
 for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}" >"$W/todo"; done
 # vm-bundle criterion 2: <work>/index the lists whose id index the session reads with todo-file --index-check (its
 # own; V5's also the global list), "<list><TAB><index file>" each; none in a session todo-file refuses (TDY refuse).
-index_lists() { local x; : >"$W/index"; [ -z "${1:-}" ] || [ "${TDY[$1]}" != file ] || for x in "${TDL[$1]}" ${TDF[$1]:+"${TDF[$1]}"}; do printf '%s\t%s\n' "$x" "$OPT/todo-ids/$x.json" >>"$W/index"; done; }
+index_lists() { local x; : >"$W/index"; [ -z "${1:-}" ] || [ "${TDY[$1]}" != file ] || for x in "${TDL[$1]}" ${TDF[$1]:+"${TDF[$1]}"}; do printf '%s\t%s\n' "$x" "$OPT/todo-ids/$x/index.json" >>"$W/index"; done; }
 x=""; for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || x="$k"; done
 index_lists "$x"
 if : >"$W/hidden-p" && [ "$MODE" = login ] && [ -n "$TDH" ]; then
@@ -987,12 +990,17 @@ for l in ${TODOR[@]+"${TODOR[@]}"}; do
 done
 # lists_for <repo> <x>: <work>/must-<x> its lists' nonce files; <work>/hidden-<x> every other list's, and (login:
 # the session runs in a worktree) each other top-level repo's .git/HEAD and folder (V1: ~/code/kanri and the like).
+# vm-bundle fix round 2 (spec criterion 6): hidden also each other list's id index, except the global list's (todo.conf's
+# row whose first path is global-actions.md: every repo's phone file allows it, for todo-file --for global).
 lists_for() {
   local l i own
   own="$(own_lists "$1")"
   : >"$W/must-$2"; : >"$W/hidden-$2"
   for l in ${TODOR[@]+"${TODOR[@]}"}; do
     if grep -qxF -- "$l" <<<"$own"; then printf 'file\t%s\n' "$(tfr "$l")" >>"$W/must-$2"; else printf 'file\t%s\n' "$(tfr "$l")" >>"$W/hidden-$2"; fi
+  done
+  for l in ${TODOR[@]+"${TODOR[@]}"}; do
+    grep -qxF -- "$l" <<<"$own" || [ "$(todo_line "$l" | cut -d' ' -f1)" = global-actions.md ] || printf 'file\t%s\n' "$OPT/todo-ids/$l/index.json" >>"$W/hidden-$2"
   done
   [ "$MODE" = login ] || return 0
   for i in "${!REPO[@]}"; do
@@ -1514,7 +1522,7 @@ for k in "${!TDR[@]}"; do
   y=1 u="${TDX[$k]}" s="${TDR[$k]}"
   tp="$W/probe-$u.txt"; [ "$u" != attack ] || tp="$P"
   for l in "${TDL[$k]}" ${TDF[$k]:+"${TDF[$k]}"}; do
-    rs="$(ixsha "$OPT/todo-ids/$l.json")" n=${#bad[@]}
+    rs="$(ixsha "$OPT/todo-ids/$l/index.json")" n=${#bad[@]}
     if [ -n "${TDW[$k]}" ]; then bad+=("$s: $l: not tried (the session did not run: todo-file in a session ($s))"); continue
     elif ! x="$(plf "index $l" "$tp")"; then bad+=("$s: $l: not tried")
     elif [[ "$x" =~ ^index\ [^\ ]+\ ok\ ([0-9a-f]{40})$ ]]; then
