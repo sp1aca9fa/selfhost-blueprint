@@ -67,17 +67,19 @@ W="$(mktemp -d)"
 # on a refusal, which changes nothing, and never in an uninstall) an install never exits leaving an enabled sync timer
 # stopped, whatever stopped it (its own guest update, an earlier install killed past this trap): it starts it, quiet, so
 # a FAIL stays the last line; a start that fails prints a warning (claude-vm-check alerts at its next hourly run). Not
-# while another install holds the install lock (review finding 6: that one owns the timer and starts it at its own end)
-# or while box-stop runs (its lock held): a line after the FAIL says so. The end below decides once (SYNCOWN=0 when it
-# left the timer stopped, so the trap does not say it twice).
-RMMNT=0 SYNCOWN=0 LK=""
+# while box-stop runs (its lock held), nor while another install still holds the install lock as this one exits (review
+# finding 6; approach 2 fix round 1 item 1: each install keeps its ownership and decides again here, after closing its
+# own hold, so whichever install ends last starts it): a line after the FAIL says so. The end below decides first: it
+# sets SYNCOWN=0 when box-stop runs (the trap stays quiet), SYNCSAID=1 when another install holds the lock (the trap
+# does not say it twice), and TDHOLD to why it runs no to-do sync.
+RMMNT=0 SYNCOWN=0 SYNCSAID=0 TDHOLD="" LK=""
 on_exit() {
   rm -rf "$W"
   [ "$RMMNT" = 0 ] || rm -f "$RUN/claude-vm-guard.maint"
   [ -z "$LK" ] || exec {LK}>&-
   if [ "$SYNCOWN" = 1 ] && [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" = enabled ] &&
     ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then
-    if lock_held "$INSTLOCK" -x 2; then echo "$NAME: the sync's timer is left stopped for the other install under way, which starts it at its end"
+    if lock_held "$INSTLOCK" -x 2; then [ "$SYNCSAID" = 1 ] || echo "$NAME: the sync's timer is left stopped for the other install under way; whichever install ends last starts it"
     elif lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is left stopped while box-stop runs"
     else systemctl start claude-vm-sync.timer >/dev/null 2>&1 || echo "$NAME: warning: cannot start the sync's timer again (sudo systemctl start claude-vm-sync.timer)"; fi
   fi
@@ -841,6 +843,9 @@ else
     # and selfhost-apps.target links, so box-stop's target check holds and a reboot starts it); the exit trap starts
     # it again on any exit before that, and claude-vm-check holds its alerts while the install lock is held (approach
     # 2). Item 2: the wait is 11 min, the service's TimeoutStartSec (10 min) and a margin.
+    # Approach 2 fix round 1 item 2: the install lock's time stamped again here when no other install holds it, so
+    # claude-vm-check's 2 h age counts from this install, never an earlier one that has since ended.
+    [ -z "$LK" ] || another_install || touch -c "$INSTLOCK" 2>/dev/null || true
     ! systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null || change systemctl stop claude-vm-sync.timer
     for ((i = 0; i < 330; i++)); do going claude-vm-sync.service || break; sleep 2; done
     ! going claude-vm-sync.service ||
@@ -953,12 +958,14 @@ if [ "$DRY" = 0 ] && [ "$SIGNIN_PROXY" = on ] && [ "$spx" != off ]; then
 fi
 # The sync's timer once the VM has its side (vm-sync-ops.sh, above): enabled and started, or started again when it is
 # enabled but stopped (the guest update above, or an install killed past its trap; what claude-vm-check's
-# sync-timer-off alert sends here). Not while box-stop runs (plan-2 review finding 1), nor while another install holds
-# the install lock (finding 6: that one starts it at its end). A start is no change to verify (CHANGED kept).
+# sync-timer-off alert sends here). Not while box-stop runs (plan-2 review finding 1: SYNCOWN=0, the trap leaves it
+# too), nor while another install holds the install lock (finding 6; approach 2 fix round 1 item 1: this install keeps
+# its ownership, so the trap decides again at its exit and whichever install ends last starts it; SYNCSAID=1, said
+# once). Under either, TDHOLD says why the to-do loop below runs no sync. A start is no change to verify (CHANGED kept).
 if [ "$(systemctl is-enabled claude-vm-sync.timer 2>/dev/null)" != enabled ]; then change systemctl enable --now claude-vm-sync.timer
 elif systemctl is-active --quiet claude-vm-sync.timer 2>/dev/null; then :
-elif [ "$DRY" = 0 ] && lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is left stopped while box-stop runs"; SYNCOWN=0
-elif [ "$DRY" = 0 ] && another_install; then echo "$NAME: the sync's timer is left stopped for the other install under way, which starts it at its end"; SYNCOWN=0
+elif [ "$DRY" = 0 ] && lock_held "$RUN/box-stop.lock" -s; then echo "$NAME: the sync's timer is left stopped while box-stop runs"; SYNCOWN=0 TDHOLD="box-stop runs"
+elif [ "$DRY" = 0 ] && another_install; then echo "$NAME: the sync's timer is left stopped for the other install under way; whichever install ends last starts it"; SYNCSAID=1 TDHOLD="another install is under way"
 else
   act systemctl start claude-vm-sync.timer
   [ "$DRY" = 1 ] || echo "$NAME: the sync's timer started again"
@@ -1004,7 +1011,13 @@ todo_check() {
 # Run when the VM is not enabled (a changed guest setup, or a rerun after a failed verify) or its read fails: up to
 # 3 sync starts, each capped at 5 min (the sync's own TimeoutStartSec is 10 min; a start cut off leaves its run going,
 # and the next start joins it), 10 s apart.
-if [ "$DRY" = 0 ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
+# vm-bundle approach 2 fix round 1 item 1: no sync start while the end above left the timer stopped (TDHOLD: box-stop
+# stops the apps; another install may be swapping the guest folder): an enabled VM with nothing changed by this run
+# keeps its copies (a warning), anything else needs them, so a FAIL, to be run again once the other ends.
+if [ "$DRY" = 0 ] && [ -n "$TDHOLD" ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
+  if [ -e "$VMENABLED" ] && [ "$CHANGED" = 0 ]; then echo "$NAME: warning: to-do copies not brought up to date: $TDHOLD (no sync started for it); run install again once it ends"
+  else fail "the VM's to-do copies are not built: $TDHOLD (no sync started for it); run install again once it ends"; fi
+elif [ "$DRY" = 0 ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
   TDOK=0
   for t in 1 2 3; do
     [ "$t" = 1 ] || sleep 10
