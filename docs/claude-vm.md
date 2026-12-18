@@ -483,7 +483,8 @@ files). Remote Control (`claude-rc@`) runs beside it, unchanged.
   box's own key (`/var/lib/claude-vm-phone/id_ed25519`, the VM's host key pinned beside it), whose one
   command is the attach. The phone's key never reaches the VM; nothing is forwarded on either hop. The hop
   refuses, before any ssh: `phone-hop: refused: not a repo name (send nothing for the menu)` and
-  `phone-hop: refused: Claude's terminal needs a terminal (ssh -t)`.
+  `phone-hop: refused: Claude's terminal needs a terminal (ssh -t)`. It runs as `bash -p` (no `BASH_ENV`,
+  no function from the environment).
 - The PC: `ssh -t box claude-vm term <repo>` (the owner, no sudo; without a repo as below) runs the same
   attach as `vmterm`, through `vmadmin`.
 - `vmterm` (made in both modes): groups `vmterm claude-term` only, password locked, no sudo. It reaches
@@ -541,17 +542,26 @@ as `ForceCommand`. An admin key (below) on the phone opens the owner's box accou
 **Install, phone-off and phone-on.** While the route stands (login mode, `SIGNIN_PROXY=on`, no mark
 `/var/lib/claude-vm/phone-off`), `claude-vm-install` makes `claude-phone`, the hop's key, the keys file
 (empty, 0644, made once and never emptied) and, last, `/etc/ssh/sshd_config.d/99-claude-vm-phone.conf`;
-otherwise it removes them, the keys file kept aside. Every sshd change, on the box and in the VM, goes
+otherwise it removes them: the keys file aside first, then the user (its sessions ended), then the drop-in, and
+says `claude-vm-install: phone route turned off by this install (keys kept aside as <file>.off.<time>): after
+turning it back on, run sudo claude-vm add-phone-key again` (`(it had no keys file)` when there was none). A
+step that fails stops the install: `claude-vm: FAIL: the phone route was not fully removed (<what>): run sudo
+claude-vm-install again`. Every sshd change, on the box and in the VM, goes
 through `guest/sshd-apply.sh`: the new config is proven with `sshd -t` and `sshd -T` (the owner's
 effective config unchanged, in the VM `vmadmin`'s and `vmfetch`'s but for `AllowUsers`; the route's lines
 present) before one atomic move and one reload; a change cut off between the two is put back by the exit
-trap or the next run.
-- `sudo claude-vm phone-off` (a lost phone) writes the mark first, then prints
-  `phone route: VM half off (claude-term@ units stopped, vmterm's key removed)`,
+trap or the next run (an install puts it back before it touches the route, and stops if it cannot).
+- `sudo claude-vm phone-off` (a lost phone) writes the mark first, then takes the box half down (the keys
+  file aside, so no key opens the route from that moment; the user's sessions ended and the user removed;
+  then the drop-in), then the VM half (capped at 120 s; a link that stops answering ends in 15 s). It prints
   `phone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as
-  /etc/ssh/claude-vm-phone.keys.off.<time>)` and `phone route: off`. The user's sessions are ended. A VM
-  that does not answer: `phone route: VM half NOT confirmed off: ...`, the box half still off, then
-  `claude-vm: FAIL: the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again
+  /etc/ssh/claude-vm-phone.keys.off.<time>)`, `phone route: VM half off (claude-term@ units stopped, vmterm's
+  key removed)` and `phone route: off`. Each half is tried whatever the other gave. A box step that fails:
+  `phone route: box half NOT off: <what>`, then `claude-vm: FAIL: the box half is not off (<what>), though no
+  phone key opens it any more: run sudo claude-vm phone-off again` (if the keys file itself could not be
+  moved: `...: run sudo claude-vm phone-off again; until it works, sudo mv /etc/ssh/claude-vm-phone.keys
+  /root/ stops every phone login`). A VM that does not answer: `phone route: VM half NOT confirmed off: ...`,
+  then `claude-vm: FAIL: the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again
   once <VM_NAME> answers`. Safe to run again. While the mark stands every install keeps the route off and
   runs the VM's `guest-setup.sh --phone-off`. If the drop-in itself misbehaves:
   `sudo rm /etc/ssh/sshd_config.d/99-claude-vm-phone.conf && sudo systemctl reload ssh`.
@@ -566,16 +576,22 @@ checks the route on its own lines, which never count in `PASS (n of n)` and neve
 restricted: ok`, `... hop refusals: ok`; then the VM's `term-window` op on `claude-term@<first repo>`,
 its lines indented (`verify:   term-check: PASS <name>`, `verify:   term-window: guard-window <t0> <t1>`),
 summed up as `verify: term: VM: the term route on claude-term@<repo>: ok`; then `verify: term: guard: no
-act during the term window: ok`. A miss reads `verify: term: <check>: FAIL <why>`. With the route off:
+act during the term window: ok`: no trip, alert or log in the guard's record from just before the op to
+5 s after it, on the box's clock (a miss: `<n> act(s) in the guard's record from <t0> to <t1> (the box's
+clock)`). A miss reads `verify: term: <check>: FAIL <why>`. With the route off:
 `verify: term: not checked: the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)`. The
-VM's checks: term files as setup installed them, vmterm account, vmterm no sudo, term conf parses clean,
+VM's checks: term files as setup installed them (each repo's conf and `term-<repo>.json`), vmterm account, vmterm no sudo, term conf parses clean,
 term conf keys exact, term no hooks, term options as configured, term vmterm access rw, term non-member
 refused, term attach refusals, term window runs claude directly with the pinned environment, term input
-screen shown, term editor refused, term ! commands refused outside the sandbox, term Bash and hooks work
-under the gate, term socket unreachable from a session. The pass stamp records `term=pass` or
+screen shown, term editor refused, term ! commands refused outside the sandbox (the probe's file looked for
+again for 5 s after the refusal), term Bash and hooks work under the gate (the gate refused nothing during
+that session), term socket unreachable from a session. Every repo's conf is also loaded once on the live
+server (`tmux source-file -n`). The pass stamp records `term=pass` or
 `term=fail:<first failing check>` (its name, `-` for spaces and signs; or `phone-route-off`, `token-mode`). `sudo claude-vm enable` links
 `claude-term@` only on `term=pass`; otherwise it starts the others and says `the phone terminal stays off:
-verify's term checks did not pass (<reason>)` (a stamp from before A123: `no-term-checks-in-this-verify`).
+verify's term checks did not pass (<reason>)` (a stamp from before A123: `no-term-checks-in-this-verify`),
+or, after a phone-off since verify or with `SIGNIN_PROXY` turned off, `the phone terminal stays off: the
+phone route is off`.
 
 **Status.** `claude-vm status` adds, as information (never a fail): in login mode
 `claude-term@<repo>: <state>, restarts N` per repo; `phone route: on, N key(s)` or `phone route: off, N

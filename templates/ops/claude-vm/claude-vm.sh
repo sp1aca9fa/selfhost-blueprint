@@ -622,17 +622,25 @@ case "$cmd" in
     fi
     ph_admin ;;
   phone-off)
-    # a123 R1-5 (a lost phone): the mark first (every install keeps the route off while it stands), the VM's half,
-    # then the box's (no login, the keys file kept aside, the user and its sessions gone). Safe to run again.
+    # a123 R1-5 (a lost phone): the mark first (no install brings the route back), then the box's half (what cuts a
+    # login: the keys file aside, the user gone, then the drop-in; ph_remove), then the VM's (triage 1 fix 2: the box's
+    # never waits on the VM; the VM's call is capped at 120 s, and a link that stops answering ends in 15 s). Every
+    # half is tried whatever the other gave. Safe to run again.
     args $# 0 0
     [ "$me" = root ] || fail "run with sudo"
     mkdir -p "${PH_OFF%/*}" && : >"$PH_OFF" || fail "cannot write $PH_OFF"
+    bok=0
+    if ph_remove; then echo "phone route: box half off (no sshd drop-in, no user $PH_USER; keys kept aside as ${PH_KEYS#"$R"}.off.<time>)"
+    else bok=1; echo "phone route: box half NOT off: $PH_WHY"; fi
     vok=0
-    o="$(vm "sudo /usr/local/lib/claude-vm/guest-setup.sh --phone-off" 2>&1)" && grep -qxF "$PH_VMOFF" <<<"$o" || vok=1
+    o="$(timeout 120 ssh "${SSHO[@]}" -o BatchMode=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "vmadmin@$VM_IP" \
+      "sudo /usr/local/lib/claude-vm/guest-setup.sh --phone-off" 2>&1)" && grep -qxF "$PH_VMOFF" <<<"$o" || vok=1
     if [ "$vok" = 0 ]; then echo "phone route: VM half off (claude-term@ units stopped, vmterm's key removed)"
     else printf 'phone route: VM half NOT confirmed off: %s\n' "$(tail -1 <<<"${o:-no answer}")" | clean; fi
-    ph_remove || fail "the box half: the sshd drop-in ${PH_DROP#"$R"} could not be removed (above); emergency: sudo rm ${PH_DROP#"$R"} && sudo systemctl reload ssh"
-    echo "phone route: box half off (no sshd drop-in, no user $PH_USER; keys kept aside as ${PH_KEYS#"$R"}.off.<time>)"
+    if [ "$bok" = 1 ]; then
+      [ ! -e "$PH_KEYS" ] || fail "the box half is not off ($PH_WHY): run sudo claude-vm phone-off again; until it works, sudo mv ${PH_KEYS#"$R"} /root/ stops every phone login"
+      fail "the box half is not off ($PH_WHY), though no phone key opens it any more: run sudo claude-vm phone-off again"
+    fi
     [ "$vok" = 0 ] || fail "the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again once $VM_NAME answers"
     echo "phone route: off" ;;
   phone-on)
@@ -1330,7 +1338,7 @@ PY
     # a123 (decoupled, log.md): Claude's phone terminal checked on its own, while the units run. Its lines never count
     # in the PASS and never fail verify; the stamp's term= says whether enable may link claude-term@ (pass), else why
     # not. The box half (R1-4), then claude-term@<first repo> started (stopped below with every unit) and the VM's
-    # term-window op, then the guard's record: no act of the guard (trip, alert or log) within the op's window.
+    # term-window op, then the guard's record: no act of the guard (trip, alert or log) within the op's window (box clock).
     TV=""
     tcheck() {
       if [ "$2" = 0 ]; then echo "verify: term: $1: ok"
@@ -1361,19 +1369,20 @@ PY
       tcheck "phone route: hop refusals" "$x" "$why"
       tr0="${REPOS[0]}"
       if vm "$SUW systemctl start --quiet claude-term@$tr0.service" >/dev/null 2>&1; then
+        # (triage 1 fix 6) the window on the box's clock, around the whole op: the guard's record has the box's times,
+        # and the VM's clock may differ; the VM's own guard-window line is shown only
+        t0="$(date +%s)"
         o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window $tr0 ${nonce:8:8}" 2>&1 | clean)" || true
+        t1="$(date +%s)"
         { grep -E '^(term-check|term-window): ' <<<"$o" || true; } | sed 's/^/verify:   /'
         grep -qE '^vm-verify-ops: OK: term route \([0-9]+ checks\)$' <<<"$o" && x=0 || x=1
         tcheck "VM: the term route on claude-term@$tr0" "$x" "$(tail -1 <<<"${o:-no answer}")"
-        if [[ "$(grep -m1 '^term-window: guard-window ' <<<"$o")" =~ ^term-window:\ guard-window\ ([0-9]{1,12})\ ([0-9]{1,12})$ ]]; then
-          t0="${BASH_REMATCH[1]}" t1="${BASH_REMATCH[2]}"
-          sleep 2 # the stream's last lines of the window reach the guard
-          # (one awk: a grep finding no act line would fail the pipe)
-          c="$({ cat "$GREC.1" "$GREC" 2>/dev/null || true; } | awk -v a="$t0" -v b="$((t1 + 2))" '/"act":\["(trip|alert|log)"/ &&
-            match($0, /^\{"time":[0-9]+/) { t = substr($0, 9, RLENGTH - 8) + 0; if (t >= a && t <= b) n++ } END { print n + 0 }')" || c=unknown
-          [ "$c" = 0 ] && x=0 || x=1
-          tcheck "guard: no act during the term window" "$x" "$c act(s) in the guard's record from $t0 to $((t1 + 2))"
-        else tcheck "guard: no act during the term window" 1 "the term-window op printed no guard window"; fi
+        sleep 5 # the stream's last lines of the window reach the guard
+        # (one awk: a grep finding no act line would fail the pipe)
+        c="$({ cat "$GREC.1" "$GREC" 2>/dev/null || true; } | awk -v a="$t0" -v b="$((t1 + 5))" '/"act":\["(trip|alert|log)"/ &&
+          match($0, /^\{"time":[0-9]+/) { t = substr($0, 9, RLENGTH - 8) + 0; if (t >= a && t <= b) n++ } END { print n + 0 }')" || c=unknown
+        [ "$c" = 0 ] && x=0 || x=1
+        tcheck "guard: no act during the term window" "$x" "$c act(s) in the guard's record from $t0 to $((t1 + 5)) (the box's clock)"
       else tcheck "VM: claude-term@$tr0 started" 1 "systemctl start in the VM failed"; fi
     fi
     [ -n "$TV" ] || TV=pass
@@ -1609,12 +1618,14 @@ EOF
     want="${BASH_REMATCH[3]}" tv="${BASH_REMATCH[6]:-fail:no-term-checks-in-this-verify}"
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
-    # a123: claude-term@ linked only in login mode after its own checks passed in this verify; else kept off, saying why
-    if [ "$SIGNIN_MODE" = login ] && [ "$tv" = pass ]; then on="$(units claude-rc) $(units claude-term)" off="$(units claude-tmux)"
+    # a123: claude-term@ linked only in login mode after its own checks passed in this verify, and while the phone route
+    # stands (triage 1 fix 3: a phone-off since verify, or SIGNIN_PROXY turned off, keeps it off); else off, saying why
+    if [ "$SIGNIN_MODE" = login ] && [ "$tv" = pass ] && ph_route; then on="$(units claude-rc) $(units claude-term)" off="$(units claude-tmux)"
     elif [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux) $(units claude-term)"
     else on="$(units claude-tmux)" off="$(units claude-rc) $(units claude-term)"; fi
     vm "$(uoff $off) && $(uon $on)" || fail "systemctl in the VM failed (above)"
-    [ "$SIGNIN_MODE" != login ] || [ "$tv" = pass ] || echo "the phone terminal stays off: verify's term checks did not pass (${tv#fail:})"
+    if [ "$SIGNIN_MODE" = login ] && [ "$tv" != pass ]; then echo "the phone terminal stays off: verify's term checks did not pass (${tv#fail:})"
+    elif [ "$SIGNIN_MODE" = login ] && ! ph_route; then echo "the phone terminal stays off: the phone route is off"; fi
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;

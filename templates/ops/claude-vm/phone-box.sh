@@ -45,6 +45,9 @@ ph_admin() {
 # (made empty once, never emptied), then the drop-in last. PHPUB: the hop's public key for the VM (setup.env).
 ph_setup() {
   local c0
+  # (a123 triage 1 fix 7) a marker left by a cut-off apply (a power cut) is undone first: the cmp below would find the
+  # drop-in equal and skip sshd_apply, and the exit trap's undo would then remove a drop-in this install said was placed
+  [ "$DRY" = 1 ] || sshd_recover || fail "an interrupted sshd change could not be undone (above): left for a person"
   getent passwd "$PH_USER" >/dev/null ||
     change useradd --system --user-group --home-dir "${PH_HOME#"$R"}" --no-create-home --shell /bin/sh --password '*' "$PH_USER"
   [ ! -L "$PH_HOME" ] && [ ! -L "$PH_HOME/id_ed25519" ] || fail "${PH_HOME#"$R"} or its key is a link"
@@ -64,15 +67,31 @@ ph_setup() {
   PHPUB=""
   [ ! -f "$PH_HOME/id_ed25519.pub" ] || PHPUB="$(cut -d' ' -f1,2 "$PH_HOME/id_ed25519.pub") claude-vm-phone"
 }
-# ph_remove: the drop-in first (no new login), the keys file kept aside (never deleted), the user's sessions ended and
-# the user removed, then the hop's folder and key. PH_CH=1 when anything was there; 1 when sshd_apply refused.
+# ph_remove (a123 triage 1 fix 1): what cuts a login first, whatever sshd's state: the keys file kept aside (never
+# deleted; sshd reads it at every login, so no key opens the route from then on, with no reload), the user's sessions
+# ended and the user removed (waited for: a killed session not yet reaped keeps userdel from working), the hop's folder
+# and key; only then the drop-in, through sshd_apply (a config sshd -t refuses for another reason stops that step
+# alone). Called in a || list (set -e off): each step checks its own result. PH_CH=1 when anything was there;
+# PH_ASIDE the keys file's new name; returns 1 with PH_WHY (one phrase) at the first step that did not work.
 ph_remove() {
-  PH_CH=0
+  local i
+  PH_CH=0 PH_ASIDE="" PH_WHY=""
+  if [ -f "$PH_KEYS" ] || [ -L "$PH_KEYS" ]; then
+    PH_CH=1 PH_ASIDE="$PH_KEYS.off.$(date +%Y%m%d-%H%M%S)"
+    act mv --backup=numbered -T "$PH_KEYS" "$PH_ASIDE" || { PH_WHY="the keys file ${PH_KEYS#"$R"} could not be moved aside"; return 1; }
+  fi
+  if getent passwd "$PH_USER" >/dev/null; then
+    PH_CH=1
+    act pkill -KILL -u "$PH_USER" || true
+    if [ "$DRY" != 1 ]; then for ((i = 0; i < 10; i++)); do pgrep -u "$PH_USER" >/dev/null 2>&1 || break; sleep 0.5; done; fi
+    act userdel "$PH_USER" || { PH_WHY="the user $PH_USER could not be removed (userdel above)"; return 1; }
+  fi
+  if [ -d "$PH_HOME" ]; then PH_CH=1; act rm -rf "$PH_HOME" || { PH_WHY="${PH_HOME#"$R"} could not be removed"; return 1; }; fi
+  # (fix 7) a marker left by a cut-off apply is undone here too, even when there is no drop-in to remove
+  [ "$DRY" = 1 ] || sshd_recover || true
   if [ -e "$PH_DROP" ]; then
     PH_CH=1
-    if [ "$DRY" = 1 ]; then echo "would remove ${PH_DROP#"$R"} (proven with sshd -T first, then ssh reloaded)"; else ph_sa "" || return 1; fi
+    if [ "$DRY" = 1 ]; then echo "would remove ${PH_DROP#"$R"} (proven with sshd -T first, then ssh reloaded)"
+    else ph_sa "" || { PH_WHY="the sshd drop-in ${PH_DROP#"$R"} could not be removed (above)"; return 1; }; fi
   fi
-  if [ -f "$PH_KEYS" ]; then PH_CH=1; act mv --backup=numbered -T "$PH_KEYS" "$PH_KEYS.off.$(date +%Y%m%d-%H%M%S)"; fi
-  if getent passwd "$PH_USER" >/dev/null; then PH_CH=1; act pkill -KILL -u "$PH_USER" || true; act userdel "$PH_USER"; fi
-  if [ -d "$PH_HOME" ]; then PH_CH=1; act rm -rf "$PH_HOME"; fi
 }

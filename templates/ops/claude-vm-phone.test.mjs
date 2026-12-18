@@ -547,6 +547,79 @@ test('a123 term-window: usage refused before anything runs; every check named; e
   assert.ok(!vv.split('\n').some((l) => !/^\s*#/.test(l) && /term-verify|term-window|term-check/.test(l)), 'no term check in the main verify\'s code');
 });
 
+// --- term-verify.sh's own code (triage 1 fixes 4, 5, 9): the whole op up to its live part on a stub tree, or one
+// step's text run with stubs for tmux, the journal and the session ---
+const TV = read(join(GUEST, 'term-verify.sh'));
+const part = (from, to) => { const a = TV.indexOf(from), b = TV.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return TV.slice(a, b); };
+const TCS = 'tc() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; fi; }\n';
+const step = (body) => {
+  const p = spawnSync('/bin/bash', ['-c', body], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', T }, timeout: 60000 });
+  return p.stdout + p.stderr;
+};
+test('a123 term-window static checks (triage 1 fix 9): every repo in /etc/claude-vm/term/repos has its conf and its term settings checked', () => {
+  const R = join(T, 'root'), L = join(T, 'lib'), B = join(T, 'bin');
+  fs.cpSync(GUEST, L, { recursive: true });
+  w(join(R, '.guest-test-root'));
+  exe(join(B, 'systemctl'), 'exit 1');
+  exe(join(B, 'sudo'), 'exit 1');
+  w(join(R, 'etc/claude-vm/term/repos'), 'saku\nkanri\n');
+  for (const r of ['saku', 'kanri']) {
+    w(join(R, `etc/claude-vm/term/${r}.conf`), CONF.replaceAll('@REPO@', r).replaceAll('@PATH@', UPATH));
+    w(join(R, `etc/claude-code/phone-${r}.json`), '{"a": 1}');
+    w(join(R, `etc/claude-code/term-${r}.json`), '{"a": 1, "disableSkillShellExecution": true}');
+  }
+  // the static line (its other parts fail on a stub tree: no units or accounts here); the live part stops at once
+  const files = () => {
+    const p = spawnSync('/bin/bash', [join(L, 'term-verify.sh'), 'saku', '0a1b2c3d'], { encoding: 'utf8', env: { PATH: `${B}:/usr/bin:/bin`, GUEST_ROOT: R, TMPDIR: T }, timeout: 30000 });
+    assert.equal(p.status, 1, p.stdout + p.stderr);
+    assert.match(p.stdout, /^vm-verify-ops: FAIL: term route: /m);
+    return p.stdout.match(/^term-check: (?:PASS|FAIL) term files as setup installed them.*$/m)?.[0] ?? p.stdout + p.stderr;
+  };
+  let l = files();
+  assert.doesNotMatch(l, /kanri|\.json|saku\.conf/, l);
+  w(join(R, 'etc/claude-code/term-kanri.json'), '{"a": 1}');
+  l = files();
+  assert.match(l, /, term-kanri\.json not phone-kanri\.json plus disableSkillShellExecution/, l);
+  assert.doesNotMatch(l, /saku/, l);
+  w(join(R, 'etc/claude-code/term-kanri.json'), '{"a": 1, "disableSkillShellExecution": true}');
+  w(join(R, 'etc/claude-vm/term/kanri.conf'), 'bind x run-shell sh\n');
+  assert.match(files(), /, \/etc\/claude-vm\/term\/kanri\.conf/);
+  w(join(R, 'etc/claude-vm/term/repos'), 'saku\n../x\n');
+  assert.match(files(), /'\.\.\/x' in \/etc\/claude-vm\/term\/repos is not a repo name/);
+  // the live parse: every repo's conf, through the unit's own server
+  assert.match(part('# 1. (R1-9)', '# 2. refusals'), /for x in "\$\{TRS\[@\]\}"; do\n  o="\$\(tm source-file -n "\/etc\/claude-vm\/term\/\$x\.conf" 2>&1\)"; rc=\$\?/);
+});
+
+test('a123 term-window step 8 (triage 1 fix 4): a refusal logged, then the `!` probe\'s file made a second later, is a FAIL', () => {
+  const s8 = part('# 8. (D7)', 'T1="$(date +%s)"');
+  const pre = `${TCS}INPUT=1 BANG="$T/bang" CH=/home/claude N8=0a1b2c3d\njr() { echo 1; }\n`;
+  let o = step(`${pre}tm() { case "$*" in *" Enter") ( sleep 1; : >"$BANG" ) & ;; esac; }\n${s8}`);
+  assert.match(o, /^FAIL term ! commands refused outside the sandbox: a `!` command ran outside Claude's sandbox/m, o);
+  fs.rmSync(join(T, 'bang')); // (the op's exit trap removes it)
+  o = step(`${pre}tm() { :; }\n${s8}`);
+  assert.match(o, /^PASS term ! commands refused outside the sandbox$/m, o);
+});
+
+test('a123 term-window step 9 (triage 1 fix 5): a gate refusal during the session is a FAIL naming the count; an unreadable journal is never a pass', () => {
+  const s9 = part('# 9. (D7)', 'if [ -z "$FIRST" ]; then echo "$NAME: OK');
+  const pre = `${TCS}R="" CH=/home/claude H="$T/h" TR=saku N8=0a1b2c3d W="$T/w" LH="$T/lh" PSOCK="$T/ps" GATE=/g NOED=/n UPATH=/usr/bin CLAUDE=/c\n` +
+    'mkdir -p "$W"; : >"$LH.ready"\nAS=(true)\nbind_paths() { :; }\ntimeout() { shift; "$@"; }\n' +
+    `systemd-run() { echo '{"message": {"content": [{"type": "tool_result", "content": "term-gate-ok-0a1b2c3d term-sock-closed-0a1b2c3d"}]}}'; }\n` +
+    'journalctl() { [ ! -f "$T/jfail" ] || return 1; [ ! -f "$T/refused" ] || echo refused; }\n';
+  const ok = /^PASS term Bash and hooks work under the gate$/m;
+  let o = step(pre + s9);
+  assert.match(o, ok, o);
+  assert.match(o, /^PASS term socket unreachable from a session$/m, o);
+  w(join(T, 'refused'));
+  o = step(pre + s9);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused 1 command\(s\) during the session/m, o);
+  fs.rmSync(join(T, 'refused'));
+  w(join(T, 'jfail'));
+  o = step(pre + s9);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused unknown command\(s\) during the session/m, o);
+  assert.match(s9, /sleep 1\n  t9="\$\(date \+%s\)"\n  timeout 330 systemd-run/);
+});
+
 test('a123 rehearsal: one line for the owner, its own socket, TMUX unset, one verdict line', () => {
   const r = read(join(VM, 'term-rehearse/rehearse-tmux.sh'));
   assert.match(r, /^unset TMUX TMUX_PANE$/m);

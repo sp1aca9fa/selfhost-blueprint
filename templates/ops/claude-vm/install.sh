@@ -246,7 +246,7 @@ if [ "$UN" = 1 ]; then
   for f in "$ACCT" "$CTMOD"; do [ ! -e "$f" ] || change rm -f "$f"; done
   for l in "${LINKS[@]}"; do [ ! -L "${l#*:}" ] || change rm -f "${l#*:}"; done
   # a123: the phone route first (its drop-in names the hop in $VMLIB); its keys file kept aside, never deleted
-  ph_remove || fail "the phone route's sshd drop-in was not removed (above): nothing else uninstalled after it"
+  ph_remove || fail "the phone route was not fully removed ($PH_WHY): nothing else uninstalled after it"
   [ "$PH_CH" = 0 ] || CHANGED=1
   [ ! -d "$VMLIB" ] || change rm -rf "${VMLIB:?}"
   # The PC key's line: only one with exactly add-pc-key's options and marker (the file's owner and mode kept).
@@ -638,8 +638,14 @@ if [ "$PUSHGATE" = on ]; then pg_install; else pg_remove; fi
 PHPUB=""
 if ph_route; then ph_setup
 else
-  ph_remove || fail "the phone route's sshd drop-in was not removed (above): ssh kept as it was"
+  ph_remove || fail "the phone route was not fully removed ($PH_WHY): run sudo claude-vm-install again"
   [ "$PH_CH" = 0 ] || CHANGED=1
+  # (a123 triage 1 fix 8) a route this install took down: its keys were moved aside, so turning it back on takes the key
+  # again. Only real runs (a dry run printed what it would do).
+  if [ "$PH_CH" = 1 ] && [ "$DRY" = 0 ]; then
+    if [ -n "$PH_ASIDE" ]; then echo "$NAME: phone route turned off by this install (keys kept aside as ${PH_ASIDE#"$R"}): after turning it back on, run sudo claude-vm add-phone-key again"
+    else echo "$NAME: phone route turned off by this install (it had no keys file): after turning it back on, run sudo claude-vm add-phone-key"; fi
+  fi
 fi
 
 # The image, only to make a missing disk: the signed list, then the image's sum; any miss stops here.

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # phone-hop (a123 plan D1, chunk 2): the forced command of the box user claude-phone (its sshd drop-in and every
 # key line's command=). It only hops on to vmterm@<VM> with the box's own hop key, whose one forced command in the VM
 # is claude-term-attach; the phone key never reaches the VM. Fixed paths, no environment read but the repo asked

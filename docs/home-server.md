@@ -268,8 +268,9 @@ hops on to the VM's attach; its key, pasted into `sudo claude-vm add-phone-key`,
 shell on the box or in the VM, no forwarding, Tailscale only. A key is in one route only: one already
 admin is refused (`make a second key in Termius for Claude's terminal; nothing added`). In the terminal,
 `!` and an editor are refused outside Claude's sandbox. Verify checks it on its own `verify: term:` lines,
-which never fail verify; `enable` starts it only when they passed, else says `the phone terminal stays
-off: verify's term checks did not pass (<reason>)`. Detail: [claude-vm.md](claude-vm.md) section 5.
+which never fail verify; `enable` starts it only when they passed and the route is on, else says `the phone
+terminal stays off: verify's term checks did not pass (<reason>)` or `the phone terminal stays off: the phone
+route is off`. Detail: [claude-vm.md](claude-vm.md) section 5.
 
 **The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
 reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
@@ -330,8 +331,10 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | VM down | `sudo virsh start <VM_NAME>`; it refuses while the guard is down or a trip stands: tell Claude with `sudo claude-vm-guard status` and `sudo claude-vm-guard incident` (what happened, oldest first). |
 | "evidence copy failed", "nothing was copied" or "box journal was not copied" | Nothing stops; the trip itself is in the guard's record. "Nothing was copied": the box is short of room (under 2 GB free, or the incident folders past `INCIDENTS_MAX_GB`); free some before the reset, which then copies the VM's logs. Tell Claude. |
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
-| Phone lost or stolen | `sudo claude-vm phone-off` (ends `phone route: off`; a `FAIL` saying the box half is off: run it again once the VM answers). If it kept an admin key: remove its `phone` line from `~/.ssh/authorized_keys` (`claude-vm status` lists it as `phone admin key SHA256:...`). A new phone: `sudo claude-vm phone-on`, `sudo claude-vm-install`, `sudo claude-vm verify`, `sudo claude-vm enable`, then `sudo claude-vm add-phone-key` with its key |
+| Phone lost or stolen | `sudo claude-vm phone-off` (ends `phone route: off`; the box half goes first, so the phone's key stops working even while the VM does not answer). A `FAIL` saying the box half is off: run it again once the VM answers. A `FAIL` saying the box half is not off: run it again; if it names `sudo mv ... /root/`, run that first, then tell Claude. If it kept an admin key: remove its `phone` line from `~/.ssh/authorized_keys` (`claude-vm status` lists it as `phone admin key SHA256:...`). A new phone: `sudo claude-vm phone-on`, `sudo claude-vm-install`, `sudo claude-vm verify`, `sudo claude-vm enable`, then `sudo claude-vm add-phone-key` with its key |
 | `the phone terminal stays off: verify's term checks did not pass (...)` (from `enable`) | Remote Control runs as usual; tell Claude with the `verify: term:` lines. |
+| `the phone terminal stays off: the phone route is off` (from `enable`) | Expected after `phone-off` or with `SIGNIN_PROXY=off`. To bring it back: the new-phone steps in the row above. |
+| `phone route turned off by this install (...)` (from `claude-vm-install`) | Expected when you ran `phone-off` or turned `SIGNIN_PROXY` off. After turning it back on, add the phone's key again with `sudo claude-vm add-phone-key`. |
 | "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
 | "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |
 | "the sign-in proxy's certificate authority ends in N days" | `sudo claude-vm-install` (it makes a new one and gives it to the VM). |

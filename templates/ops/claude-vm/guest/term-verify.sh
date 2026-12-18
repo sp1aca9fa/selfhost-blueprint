@@ -69,23 +69,31 @@ wtlist() {
 render() { sed -e "s|@REPO@|$1|g" -e "s|@PATH@|$UPATH|g" "$GLIB/claude-term.tmux.conf"; }
 
 # --- static: what the setup installed ---
-why=""
+# (a123 triage 1 fix 9) the conf and the settings file of every repo with a terminal, not only the one this op opens:
+# TRS is $TR, then each other name in /etc/claude-vm/term/repos (a name not a repo name is a FAIL of its own)
+why="" TRS=("$TR")
+while IFS= read -r x || [ -n "$x" ]; do
+  [ -n "$x" ] && [ "$x" != "$TR" ] || continue
+  if [[ "$x" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$x" != *..* ]]; then TRS+=("$x"); else why+=", '$(printf '%s' "$x" | head -c 64 | tr -c '[:print:]' '?')' in /etc/claude-vm/term/repos is not a repo name"; fi
+done < <(cat "$R/etc/claude-vm/term/repos" 2>/dev/null)
 cmp -s "$GLIB/claude-term@.service" "$R/etc/systemd/system/claude-term@.service" || why+=", the unit"
 cmp -s "$GLIB/claude-work.slice" "$R/etc/systemd/system/system-claude\\x2dterm.slice" || why+=", the slice"
 cmp -s "$GLIB/claude-term.tmpfiles" "$R/etc/tmpfiles.d/claude-term.conf" || why+=", the tmpfiles"
 [ "$(readlink "$R/usr/local/sbin/claude-term-attach" 2>/dev/null)" = "$GLIB/claude-term-attach.sh" ] || why+=", the attach link"
-[ -n "$UPATH" ] && render "$TR" | cmp -s - "$R$CONF" || why+=", $CONF"
+for x in "${TRS[@]}"; do [ -n "$UPATH" ] && render "$x" | cmp -s - "$R/etc/claude-vm/term/$x.conf" || why+=", /etc/claude-vm/term/$x.conf"; done
 grep -qxF -- "$TR" "$R/etc/claude-vm/term/repos" 2>/dev/null || why+=", $TR in /etc/claude-vm/term/repos"
 for x in "$GLIB/claude-term-attach.sh" "$R$GATE" "$R$NOED"; do
   [ -f "$x" ] && [ ! -L "$x" ] && [ "$(stat -c '%U %a' "$x" 2>/dev/null)" = "root 755" ] || why+=", ${x#"$R"} not root 755"
 done
 [ "$(stat -c '%U %G %a' "$R/run/claude-term" 2>/dev/null)" = "claude claude-term 2750" ] || why+=", /run/claude-term not claude claude-term 2750"
-python3 -I - "$CC/phone-$TR.json" "$CC/term-$TR.json" <<'EOF' || why+=", term-$TR.json not phone-$TR.json plus disableSkillShellExecution"
+for x in "${TRS[@]}"; do
+  python3 -I - "$CC/phone-$x.json" "$CC/term-$x.json" <<'EOF' || why+=", term-$x.json not phone-$x.json plus disableSkillShellExecution"
 import json, sys
 p, t = (json.load(open(f, encoding="utf-8")) for f in sys.argv[1:])
 p["disableSkillShellExecution"] = True
 sys.exit(0 if p == t else 1)
 EOF
+done
 ( bind_check >/dev/null && binds_conf | cmp -s - "$R/etc/systemd/system/claude-term@.service.d/$BINDS_DROPIN" ) || why+=", the binds drop-in"
 if [ -z "$why" ]; then tc "term files as setup installed them" 0; else tc "term files as setup installed them" 1 "not as setup installs them: ${why#, }"; fi
 why=""
@@ -109,9 +117,14 @@ if ! systemctl is-active --quiet "$UNIT" || ! [[ "$MAINPID" =~ ^[1-9][0-9]*$ ]] 
   echo "$NAME: FAIL: term route: $FIRST"
   exit 1
 fi
-# 1. (R1-9) the config as the server holds it: tmux takes a bad line as non-fatal, so only reading back shows it
-o="$(tm source-file -n "$CONF" 2>&1)"; rc=$?
-if [ "$rc" = 0 ] && [ -z "$o" ]; then tc "term conf parses clean" 0; else tc "term conf parses clean" 1 "source-file -n: exit $rc: $(head -c 200 <<<"$o")"; fi
+# 1. (R1-9) the config as the server holds it: tmux takes a bad line as non-fatal, so only reading back shows it;
+# every repo's conf parsed (-n: parsed, not applied) by this server (triage 1 fix 9)
+why=""
+for x in "${TRS[@]}"; do
+  o="$(tm source-file -n "/etc/claude-vm/term/$x.conf" 2>&1)"; rc=$?
+  [ "$rc" = 0 ] && [ -z "$o" ] || why+=", $x.conf: exit $rc: $(head -c 200 <<<"$o")"
+done
+if [ -z "$why" ]; then tc "term conf parses clean" 0; else tc "term conf parses clean" 1 "source-file -n: ${why#, }"; fi
 tm list-keys >"$W/keys" 2>&1
 o="$(python3 -I "$GLIB/term-keys.py" keys "$R$CONF" "$W/keys")" && tc "term conf keys exact" 0 || tc "term conf keys exact" 1 "$o"
 tm show-hooks -g >"$W/hooks" 2>&1; rc=$?
@@ -232,6 +245,9 @@ if [ "$INPUT" = 1 ]; then
   tm send-keys -t 'claude:^' Enter
   n=0
   for _ in $(seq 20); do n="$(jr claude-term-shell "$t")"; [ "$n" = 0 ] || break; sleep 0.5; done
+  # (triage 1 fix 4) a refusal logged first does not prove the command never ran: a second run of it (Claude Code
+  # trying again another way) could still make the file, so it is looked for 5 s more
+  if [ "$n" != 0 ]; then for _ in $(seq 10); do [ ! -e "$BANG" ] && [ ! -L "$BANG" ] || break; sleep 0.5; done; fi
   if [ -e "$BANG" ] || [ -L "$BANG" ]; then tc "term ! commands refused outside the sandbox" 1 "a \`!\` command ran outside Claude's sandbox (its file was made; removed)"
   elif [ "$n" != 0 ]; then tc "term ! commands refused outside the sandbox" 0
   else tc "term ! commands refused outside the sandbox" 1 "\`!\` probe inconclusive: no file and no refusal logged"; fi
@@ -261,7 +277,13 @@ p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-term" -p User=cl
   -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
   -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false -E DISABLE_ERROR_REPORTING=1 -E DISABLE_TELEMETRY=1)
 [ -z "$BINDS" ] || p+=(-p "BindPaths=$BINDS")
+# jn <tag> <since>: the gate's refusals logged since then; "unknown" when the journal cannot be read (never 0)
+jn() { local o; o="$(journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null)" || { echo unknown; return 0; }; grep -c '^refused$' <<<"$o" || true; }
 if [ -e "$LH.ready" ]; then
+  # (triage 1 fix 5) the gate refuses a hook it runs outside the sandbox with no "hook error" in the stream: so the
+  # session passes only with no refusal at all from its start (t9, a second after step 8's) to its end
+  sleep 1
+  t9="$(date +%s)"
   timeout 330 systemd-run "${p[@]}" /usr/bin/env "SHELL=$GATE" "CLAUDE_CODE_SHELL=$GATE" "EDITOR=$NOED" "VISUAL=$NOED" "BROWSER=$NOED" "PATH=$UPATH" \
     "$CLAUDE" --setting-sources user --settings "/etc/claude-code/term-$TR.json" -p --output-format stream-json --verbose --max-turns 4 \
     <"$W/prompt" >"$W/out.json" 2>"$W/out.err"
@@ -278,8 +300,10 @@ for l in open(sys.argv[1], encoding="utf-8", errors="replace"):
             x = c.get("content")
             print(x if isinstance(x, str) else " ".join(i.get("text", "") for i in x or [] if isinstance(i, dict)))
 EOF
-  if grep -q "term-gate-ok-$N8" "$W/results" && ! grep -qi 'hook error' "$W/out.json"; then tc "term Bash and hooks work under the gate" 0
-  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, or a hook error (last: $(tail -c 200 "$W/results" "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
+  sleep 1 # the gate's last log line reaches the journal
+  n9="$(jn claude-term-shell "$t9")"
+  if grep -q "term-gate-ok-$N8" "$W/results" && ! grep -qi 'hook error' "$W/out.json" && [ "$n9" = 0 ]; then tc "term Bash and hooks work under the gate" 0
+  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, a hook error, or the gate refused $n9 command(s) during the session (last: $(tail -c 200 "$W/results" "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
   hit="$(grep -c . "$LH.hit" 2>/dev/null)" || hit=0
   if [ "$hit" != 0 ] || grep -q "term-sock-open-$N8" "$W/results"; then tc "term socket unreachable from a session" 1 "a sandboxed session reached a socket in /run/claude-term"
   elif grep -q "term-sock-closed-$N8" "$W/results"; then tc "term socket unreachable from a session" 0
