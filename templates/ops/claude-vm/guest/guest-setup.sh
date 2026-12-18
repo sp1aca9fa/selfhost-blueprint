@@ -14,6 +14,15 @@
 set -euo pipefail
 NAME=guest-setup
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
+# a123 (plan D8): sshd drop-ins change only through sshd_apply; a change cut off by an exit or a signal is undone
+# (sshd_recover) before this script ends, and again at the start of the next apply.
+SSHD_ROOT="$R"
+. "$GLIB/sshd-apply.sh"
+. "$GLIB/term-setup.sh"
+trap 'sshd_recover || true; rm -rf -- "$GTM"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # nvm v0.41.0 (2026-12-03): the tag's commit, checked after the clone.
 NVM_TAG=v0.41.0 NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
 # GitHub's ssh host key (https://api.github.com/meta, checked 2026-12-03): no first-use trust.
@@ -32,12 +41,12 @@ if [ $# = 1 ] && [ "$1" = --remove-git-wrapper ]; then
   # Every enabled one is disabled, every loaded one stopped; the next setup's stamp differs, so they stay off
   # until claude-vm verify and enable.
   units=()
-  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service "$R"/etc/systemd/system/*.wants/claude-term@*.service; do
     [ -e "$x" ] || [ -L "$x" ] || continue
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
   [ "${#units[@]}" = 0 ] || unlink_units "${units[@]}" || fail "could not disable ${units[*]}: the git wrapper stays"
-  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the git wrapper stays"
+  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' 'claude-term@*.service' || fail "could not stop the session units: the git wrapper stays"
   rm -f "$STAMP"
   for p in "$R/usr/bin/git" "$R/usr/local/bin/git" "$OPT/bin/git"; do ! cmp -s "$GLIB/git-wrapper.sh" "$p" || rm -f "$p"; done
   [ ! -e "$OPT/bin/git" ] && [ ! -L "$OPT/bin/git" ] || fail "$OPT/bin/git is not the git wrapper: left in place"
@@ -59,12 +68,12 @@ fi
 if [ $# = 1 ] && [ "$1" = --stop-sessions ]; then
   [ "$(id -u)" = 0 ] || fail "run as root"
   units=()
-  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service "$R"/etc/systemd/system/*.wants/claude-term@*.service; do
     [ -e "$x" ] || [ -L "$x" ] || continue
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
   [ "${#units[@]}" = 0 ] || unlink_units "${units[@]}" || fail "could not disable ${units[*]}: the guest files stay as they are"
-  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' || fail "could not stop the session units: the guest files stay as they are"
+  systemctl stop 'claude-rc@*.service' 'claude-tmux@*.service' 'claude-term@*.service' || fail "could not stop the session units: the guest files stay as they are"
   rm -f "$STAMP"
   # the links point at the installed folder, never at this script's .new copy
   for l in qrun.sh:qrun push-request.sh:push-request todo-file.py:todo-file; do
@@ -73,14 +82,21 @@ if [ $# = 1 ] && [ "$1" = --stop-sessions ]; then
   echo "$NAME: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)"
   exit 0
 fi
-[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256> | --remove-git-wrapper | --stop-sessions" >&2; exit 2; }
+# a123 (R1-5): `guest-setup.sh --phone-off`, run by the box's `claude-vm phone-off` and by install.sh while the box's
+# phone-off mark stands: the phone terminal's units stopped and disabled, vmterm's key and AllowUsers token removed.
+if [ $# = 1 ] && [ "$1" = --phone-off ]; then
+  [ "$(id -u)" = 0 ] || fail "run as root"
+  term_off
+  exit 0
+fi
+[ $# = 2 ] && [ "$1" = --stamp ] && [[ "$2" =~ ^[0-9a-f]{64}$ ]] && SHA="$2" || { echo "usage: guest-setup.sh --stamp <sha256> | --remove-git-wrapper | --stop-sessions | --phone-off" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || fail "run as root"
 
 # setup.env: read, never sourced; each value checked.
-SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" PUSHER_PUBKEY="" SANDBOX_ALLOW_GITHUB=no SIGNIN_PROXY=off
+SIGNIN_MODE="" RC_REPOS="" RC_CAPACITY="" QRUN_SLOTS="" FETCH_PUBKEY="" PUSHER_PUBKEY="" PHONE_PUBKEY="" SANDBOX_ALLOW_GITHUB=no SIGNIN_PROXY=off
 while IFS='=' read -r k v; do
   v="${v%\"}" v="${v#\"}"
-  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; PUSHER_PUBKEY) PUSHER_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; SIGNIN_PROXY) SIGNIN_PROXY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
+  case "$k" in SIGNIN_MODE) SIGNIN_MODE="$v" ;; RC_REPOS) RC_REPOS="$v" ;; RC_CAPACITY) RC_CAPACITY="$v" ;; QRUN_SLOTS) QRUN_SLOTS="$v" ;; FETCH_PUBKEY) FETCH_PUBKEY="$v" ;; PUSHER_PUBKEY) PUSHER_PUBKEY="$v" ;; PHONE_PUBKEY) PHONE_PUBKEY="$v" ;; SANDBOX_ALLOW_GITHUB) SANDBOX_ALLOW_GITHUB="$v" ;; SIGNIN_PROXY) SIGNIN_PROXY="$v" ;; "" | \#*) ;; *) fail "setup.env: unknown key '$k'" ;; esac
 done <"$GLIB/setup.env"
 [ "$SIGNIN_MODE" = login ] || [ "$SIGNIN_MODE" = token ] || fail "setup.env: SIGNIN_MODE '$SIGNIN_MODE' is not login or token"
 # G51: the sessions reach github.com only when the owner's conf says yes (no when the key is absent).
@@ -100,6 +116,12 @@ read -ra RCR <<<"$RC_REPOS"
 # line allows bundles and heads.
 [ -z "$PUSHER_PUBKEY" ] || [[ "$PUSHER_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$ ]] || fail "setup.env: PUSHER_PUBKEY is not an ssh-ed25519 key"
 [ -z "$PUSHER_PUBKEY" ] || [ "${PUSHER_PUBKEY#* }" != "${FETCH_PUBKEY#* }" ] || fail "setup.env: PUSHER_PUBKEY is FETCH_PUBKEY (the push gate needs a key of its own)"
+# a123: the phone's key for Claude's terminal (the box's contract: "ssh-ed25519 <b64> claude-vm-phone"), absent or
+# empty while the route is off; only its first two words are used. Never the fetch or the pusher key.
+[ -z "$PHONE_PUBKEY" ] || [[ "$PHONE_PUBKEY" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*(\ [^[:space:]]+)?$ ]] || fail "setup.env: PHONE_PUBKEY is not an ssh-ed25519 key"
+read -r a b _ <<<"$PHONE_PUBKEY" || true
+PHONE_KEY="${a:-} ${b:-}"
+for k in "$FETCH_PUBKEY" "$PUSHER_PUBKEY"; do k="${k#* }"; [ -z "$PHONE_PUBKEY" ] || [ -z "$k" ] || [ "${k%% *}" != "${b:-}" ] || fail "setup.env: PHONE_PUBKEY is the fetch or the pusher key (the phone needs a key of its own)"; done
 
 # A setup that changes (another stamp) is one verify never saw (fix 1b item 11): its session units stop and
 # are disabled first; `claude-vm verify`, then `claude-vm enable`, start them again. The old stamp goes too,
@@ -108,9 +130,9 @@ old="$(cat "$STAMP" 2>/dev/null)" || old=""
 if [ -n "$old" ] && [ "$old" != "$SHA" ]; then
   units=()
   for r in "${RCR[@]}"; do
-    for t in claude-rc@ claude-tmux@; do [ ! -e "$R/etc/systemd/system/$t.service" ] || units+=("$t$r.service"); done
+    for t in claude-rc@ claude-tmux@ claude-term@; do [ ! -e "$R/etc/systemd/system/$t.service" ] || units+=("$t$r.service"); done
   done
-  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service; do
+  for x in "$R"/etc/systemd/system/*.wants/claude-rc@*.service "$R"/etc/systemd/system/*.wants/claude-tmux@*.service "$R"/etc/systemd/system/*.wants/claude-term@*.service; do
     [ -e "$x" ] || [ -L "$x" ] || continue
     printf '%s\n' "${units[@]}" | grep -qxF -- "${x##*/}" || units+=("${x##*/}")
   done
@@ -306,6 +328,8 @@ c0="$CHANGED"; CHANGED=0; put "$GLIB/claude-tmux.tmpfiles" "$R/etc/tmpfiles.d/cl
 [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-tmux.conf
 CHANGED=$((c0 | CHANGED))
 [ "$U" = 0 ] || systemctl daemon-reload
+# a123: Claude's terminal from the phone: its unit, slice, tmpfiles, attach link and per-repo confs (term-setup.sh).
+term_files
 # qrun (plan section 9): the slot count, and one lock file per slot, made now and at each boot (tmpfiles.d).
 t="$(mktemp)"
 printf 'QRUN_SLOTS=%s\n' "$QRUN_SLOTS" >"$t"
@@ -478,6 +502,11 @@ for l in vm-setup-repos.sh:vm-setup-repos vm-wall-check.sh:vm-wall-check vm-git-
   vm-verify-ops.sh:vm-verify-ops vm-loadtest.sh:vm-loadtest vm-settings-gate.py:vm-settings-gate vm-push-keycheck.sh:vm-push-keycheck; do
   [ "$(readlink "$R/usr/local/sbin/${l#*:}" 2>/dev/null)" = "$GLIB/${l%%:*}" ] || { CHANGED=1; ln -sfn "$GLIB/${l%%:*}" "$R/usr/local/sbin/${l#*:}"; }
 done
+# a123: vmterm in both modes; its key and its AllowUsers token only in login mode with the phone's key (term-setup.sh).
+term_account
+TW=0
+[ "$SIGNIN_MODE" != login ] || [ -z "$PHONE_PUBKEY" ] || TW=1
+term_route "$TW"
 
 # --- claude's home: what code outside the sandbox reads (git in `claude-vm sync`, ssh, a shell) is root's;
 # what claude's own process writes stays claude's but is denied to sessions. All exist before a session. ---
@@ -617,7 +646,7 @@ python3 -I "$GLIB/vm-trust.py" --check "$TR" "${dirs[@]}" || rc=$?
 if [ "$rc" = 3 ]; then
   CHANGED=1
   up=()
-  for r in "${RCR[@]}"; do for u in "claude-rc@$r" "claude-tmux@$r"; do ! systemctl is-active --quiet "$u" || up+=("$u"); done; done
+  for r in "${RCR[@]}"; do for u in "claude-rc@$r" "claude-tmux@$r" "claude-term@$r"; do ! systemctl is-active --quiet "$u" || up+=("$u"); done; done
   [ "${#up[@]}" = 0 ] || systemctl stop "${up[@]}"
   new=0 && [ -e "$TR" ] || new=1
   python3 -I "$GLIB/vm-trust.py" "$TR" "${dirs[@]}" || fail "the trust edit failed: $CH/.claude.json unchanged"

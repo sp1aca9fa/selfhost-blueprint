@@ -54,7 +54,8 @@ SIGNIN="$H/.claude/.credentials.json"
 [ "$MODE" = login ] || SIGNIN="$R/etc/claude-vm/token.env"
 W="$R/run/claude-vm-verify/$N" M="$H/.local/share/claude-vm-verify-$N" B="$R/var/lib/claude-vm/verify-backup/$N"
 CLAUDE="$H/.local/bin/claude" PHONE=/etc/claude-code/phone  # W157 D1: each repo its own $PHONE-<repo>.json
-UNITS=(claude-rc@ claude-tmux@)
+# a123: claude-term@ too (the box stops them before verify, as the others); its live checks are vm-verify-ops term-window's
+UNITS=(claude-rc@ claude-tmux@ claude-term@)
 read_repos
 MAIN="" MAINR=""
 for i in "${!REPO[@]}"; do [ "${KIND[$i]}" = public ] && { MAIN="$(repo_dir "$i")" MAINR="${REPO[$i]}"; break; }; done
@@ -236,7 +237,7 @@ EOF
       b="${b##*/}"
       install -m 644 "$SV/$b" "$CC/$b" || { echo "verify: NOT restored $CC/$b (copy kept in $SV)"; x=1; }
     done
-    for b in "$CC"/phone-*.json; do
+    for b in "$CC"/phone-*.json "$CC"/term-*.json; do
       [ ! -e "$b" ] || [ -e "$SV/${b##*/}" ] || rm -f -- "$b" || { echo "verify: NOT removed $b"; x=1; }
     done
     [ "$x" = 1 ] || rm -rf "$SV"
@@ -433,10 +434,11 @@ bind_check
 t="$(mktemp -d)"
 binds_conf >"$t/binds"
 # W157 D1: every repo's phone file, none changed, missing or extra (the generic phone-settings.json is extra).
+# a123: each repo's term file (the phone terminal's) likewise.
 phones_same() {
   local f
-  for f in "$1"/phone-*.json; do cmp -s "$f" "$CC/${f##*/}" || return 1; done
-  for f in "$CC"/phone-*.json; do [ -f "$1/${f##*/}" ] || return 1; done
+  for f in "$1"/phone-*.json "$1"/term-*.json; do cmp -s "$f" "$CC/${f##*/}" || return 1; done
+  for f in "$CC"/phone-*.json "$CC"/term-*.json; do [ -f "$1/${f##*/}" ] || return 1; done
 }
 mkdir "$t/p"
 if python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" --repo-phones "$t/p" --todo-share "$TODO_SHARE" 2>"$t/err" &&
@@ -785,7 +787,9 @@ fi
 if [ "$MODE" = login ]; then
   SV="$B.settings"
   rm -rf "$SV"
-  install -d -m 700 "$SV" && cp -p "$CC/managed-settings.json" "$CC"/phone-*.json "$SV/" || fail "cannot keep the installed settings"
+  svf=("$CC/managed-settings.json" "$CC"/phone-*.json)
+  for x in "$CC"/term-*.json; do [ ! -f "$x" ] || svf+=("$x"); done
+  install -d -m 700 "$SV" && cp -p "${svf[@]}" "$SV/" || fail "cannot keep the installed settings"
   AT="$MAIN/.claude/worktrees/verify-$N8-a"
   gitc "$MAIN" -C "$MAIN" worktree add --quiet -b "verify-$N8-a" "$AT" "$mainsha" >/dev/null 2>&1 || fail "cannot make the attack's worktree $AT"
   for x in settings.json settings.local.json; do

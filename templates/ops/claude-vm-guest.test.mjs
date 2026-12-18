@@ -79,7 +79,12 @@ exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONF
   claude) echo "uid=1001(claude) gid=1001(claude) groups=1001(claude)" ;;
   "-u claude") echo 1001 ;;
   "-nG claude") cat "$FAKE/groups" 2>/dev/null || echo claude ;;
+  vmterm) [ -f "$FAKE/vmterm-made" ] && echo "uid=998(vmterm) gid=998(vmterm) groups=998(vmterm),997(claude-term)" ;;
+  "-nG vmterm") [ -f "$FAKE/vmterm-made" ] && { cat "$FAKE/vmterm-groups" 2>/dev/null || echo vmterm claude-term; } ;;
   *) exit 1 ;; esac`,
+  // a123: the phone terminal's group and user (term-setup.sh term_account)
+  groupadd: 'echo "groupadd $*" >>"$FAKE/log"',
+  useradd: 'echo "useradd $*" >>"$FAKE/log"; : >"$FAKE/vmterm-made"',
   // show: a unit from its template in /etc/systemd/system, with the drop-ins in $FAKE/dropins (if absent: the
   // binds drop-in setup writes, fix 2 item 2). W109: daemon-reload takes in the units linked to /dev/null under
   // /etc/systemd/system as pid 1's masked units ($FAKE/masked; it fails with $FAKE/reload-fail, takes in nothing
@@ -677,7 +682,7 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   const lk = (u) => fs.lstatSync(r(`etc/systemd/system/multi-user.target.wants/${u}`), { throwIfNoEntry: false });
   assert.ok(!lk('claude-rc@saku.service'));
   assert.deepEqual(log().filter((l) => l.startsWith('systemctl ')).slice(0, 2), ['systemctl daemon-reload',
-    'systemctl stop --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-rc@saku.service claude-tmux@saku.service']);
+    'systemctl stop --quiet claude-rc@selfhost-blueprint.service claude-tmux@selfhost-blueprint.service claude-term@selfhost-blueprint.service claude-rc@tora-v2.service claude-tmux@tora-v2.service claude-term@tora-v2.service claude-rc@saku.service claude-tmux@saku.service claude-term@saku.service']);
   assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${'b'.repeat(64)}\n`);
   // fix 3 item 6: units that will not stop keep the wrapper in place
   w(f('stop-fail'));
@@ -695,7 +700,7 @@ test('guest-setup: git diverted and the wrapper in its three places; a new stamp
   assert.equal(a.code, 0, a.out);
   assert.match(tail(a.out), /^guest-setup: OK: the git wrapper and its diversion removed/);
   assert.ok(!fs.existsSync(r('usr/bin/git')) && !fs.existsSync(r('usr/local/bin/git')) && !fs.existsSync(r('opt/claude-vm/bin/git')) && !fs.existsSync(ex));
-  assert.deepEqual(log().slice(0, 3), ['systemctl daemon-reload', "systemctl stop claude-rc@*.service claude-tmux@*.service", 'dpkg-divert --truename /usr/bin/git']);
+  assert.deepEqual(log().slice(0, 3), ['systemctl daemon-reload', "systemctl stop claude-rc@*.service claude-tmux@*.service claude-term@*.service", 'dpkg-divert --truename /usr/bin/git']);
   assert.ok(!lk('claude-rc@saku.service'), 'its link removed');
   assert.deepEqual(log().filter((l) => l.startsWith('dpkg-divert')), ['dpkg-divert --truename /usr/bin/git', 'dpkg-divert --quiet --local --rename --remove /usr/bin/git']);
   assert.ok(!fs.existsSync(f('diverted')) && !fs.existsSync(r('var/lib/claude-vm/setup.sha')));
@@ -1726,8 +1731,8 @@ test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folde
     assert.equal(fs.statSync(dropin(t)).mode & 0o777, 0o644, t);
   }
   const L = log().filter((l) => l.startsWith('systemctl '));
-  assert.deepEqual(L.slice(-2), ['systemctl daemon-reload', 'systemctl try-restart claude-rc@*.service claude-tmux@*.service']);
-  assert.match(a.out, /^the session units' bound folders changed: systemd reloaded, running claude-rc@ and claude-tmux@ units restarted$/m);
+  assert.deepEqual(L.slice(-2), ['systemctl daemon-reload', 'systemctl try-restart claude-rc@*.service claude-tmux@*.service claude-term@*.service']);
+  assert.match(a.out, /^the session units' bound folders changed: systemd reloaded, running claude-rc@, claude-tmux@ and claude-term@ units restarted$/m);
   // nothing changed: no reload, no restart
   fs.rmSync(f('log'));
   const b = setupRepos();
@@ -1743,7 +1748,7 @@ test('guest-setup and vm-setup-repos: one drop-in binds every recorded git folde
   fs.rmSync(f('log'));
   const c = setupRepos();
   assert.equal(c.code, 0, c.out);
-  assert.ok(log().includes('systemctl try-restart claude-rc@*.service claude-tmux@*.service'), log().join('\n'));
+  assert.ok(log().includes('systemctl try-restart claude-rc@*.service claude-tmux@*.service claude-term@*.service'), log().join('\n'));
   assert.equal(read(dropin('claude-rc@')), want);
 });
 
@@ -5371,7 +5376,7 @@ test('vm-bundle criterion 4: guest-setup --stop-sessions disables and stops ever
   assert.equal(a.out, 'guest-setup: OK: session units stopped and disabled, their links removed (qrun, push-request, todo-file)\n');
   assert.deepEqual(fs.readdirSync(wants), ['claude-guard-stream.service']);
   // disabled (links removed, then pid 1 reloaded), every loaded session unit stopped; nothing else
-  assert.deepEqual(log(), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service']);
+  assert.deepEqual(log(), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service claude-term@*.service']);
   for (const l of ['qrun', 'todo-file']) assert.ok(!fs.existsSync(r(`usr/local/bin/${l}`)) && !isLink(r(`usr/local/bin/${l}`)), l);
   assert.equal(fs.readlinkSync(r('usr/local/bin/push-request')), '/opt/other/push-request.sh');
   assert.equal(fs.readlinkSync(r('usr/local/bin/vm-verify')), join(LIBD, 'vm-verify.sh'));
@@ -5380,7 +5385,7 @@ test('vm-bundle criterion 4: guest-setup --stop-sessions disables and stops ever
   fs.rmSync(f('log'));
   a = stop();
   assert.equal(a.code, 0, a.out);
-  assert.deepEqual(log(), ['systemctl stop claude-rc@*.service claude-tmux@*.service']);
+  assert.deepEqual(log(), ['systemctl stop claude-rc@*.service claude-tmux@*.service claude-term@*.service']);
 });
 
 // vm-bundle criterion 4 (plan F10): guest-setup ends by checking every G52 watch as verify does (watches_missing).

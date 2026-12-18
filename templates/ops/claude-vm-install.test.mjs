@@ -559,6 +559,17 @@ function guestTar() {
   return d;
 }
 
+// a123: the phone terminal's gate sits in a folder of the guest tree (/usr/local/lib/claude-vm/term-bash/bash), so the
+// tar carries folders; it and the other programs the term route runs arrive executable, the conf and unit as they are
+test('a123 the guest step: the phone terminal\'s files reach the VM, its programs executable', () => {
+  installed();
+  const d = guestTar();
+  for (const n of ['term-bash/bash', 'no-editor', 'claude-term-attach.sh', 'term-verify.sh', 'claude-term@.service', 'claude-term.tmux.conf', 'claude-term.tmpfiles', 'term-keys.py', 'term-setup.sh', 'sshd-apply.sh']) {
+    assert.equal(read(join(d, n)), read(join(VM, 'guest', n)), n);
+  }
+  for (const n of ['term-bash/bash', 'no-editor', 'claude-term-attach.sh', 'term-verify.sh']) assert.equal(fs.statSync(join(d, n)).mode & 0o777, 0o755, n);
+});
+
 test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs with their sha; a conf change runs it again', () => {
   installed();
   const d = guestTar();
@@ -3804,7 +3815,7 @@ exit "\${PIPESTATUS[0]}"`);
   assert.ok(!fs.existsSync(`${G}.new`));
   assert.deepEqual(fs.readdirSync(WANTS), []);
   assert.ok(!fs.readdirSync(join(V, 'usr/local/bin')).includes('qrun'));
-  assert.deepEqual(read(f('vmlog')).split('\n').filter(Boolean), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service']);
+  assert.deepEqual(read(f('vmlog')).split('\n').filter(Boolean), ['systemctl daemon-reload', 'systemctl stop claude-rc@*.service claude-tmux@*.service claude-term@*.service']);
   assert.ok(log().some((l) => /guest-setup\.sh --stamp/.test(l)));
   // the stop fails: the folder is left as it was, the guest setup never runs
   w(join(G, 'stale.sh'), 's\n');

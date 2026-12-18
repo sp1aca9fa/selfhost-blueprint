@@ -541,7 +541,7 @@ write_binds() {
   bind_check
   t="$(mktemp)"
   binds_conf >"$t"
-  for u in claude-rc@ claude-tmux@; do
+  for u in claude-rc@ claude-tmux@ claude-term@; do
     c0="$CHANGED"; CHANGED=0
     put "$t" "$R/etc/systemd/system/$u.service.d/$BINDS_DROPIN" 644
     [ "$CHANGED" = 0 ] || ch=1
@@ -550,8 +550,8 @@ write_binds() {
   rm -f "$t"
   [ "$ch" = 1 ] || [ "${GD_CHANGED:-0}" = 1 ] || return 0
   systemctl daemon-reload
-  systemctl try-restart 'claude-rc@*.service' 'claude-tmux@*.service'
-  echo "the session units' bound folders changed: systemd reloaded, running claude-rc@ and claude-tmux@ units restarted"
+  systemctl try-restart 'claude-rc@*.service' 'claude-tmux@*.service' 'claude-term@*.service'
+  echo "the session units' bound folders changed: systemd reloaded, running claude-rc@, claude-tmux@ and claude-term@ units restarted"
 }
 
 # audit_guarded (W109 review 2): true when a dpkg purge could trip the guard: the G52 rules loaded (a g52- key in
@@ -606,8 +606,9 @@ write_settings() {
   mkdir "$t/p" && python3 -I "$GLIB/vm-settings.py" "$GLIB/managed-settings.json" "$GLIB/phone-settings.json" "$H" "$REPOS_CONF" "$t/m.json" "$t/p.json" "${SARGS[@]}" --todo-dir "$OPT/todo" --repo-phones "$t/p" --todo-share "$TODO_SHARE" ||
     { rm -rf "$t"; fail "the settings were not generated (vm-settings.py): no session unit may start"; }
   put "$t/m.json" "$CC/managed-settings.json" 644
-  for f in "$t"/p/phone-*.json; do put "$f" "$CC/${f##*/}" 644; done
-  for f in "$CC"/phone-*.json "$CC/phone-settings.json"; do
+  for f in "$t"/p/phone-*.json "$t"/p/term-*.json; do [ ! -e "$f" ] || put "$f" "$CC/${f##*/}" 644; done
+  # a123: term-<repo>.json, the phone terminal's file (its repo's phone file plus disableSkillShellExecution)
+  for f in "$CC"/phone-*.json "$CC/phone-settings.json" "$CC"/term-*.json; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ -f "$t/p/${f##*/}" ] || { rm -f -- "$f" && CHANGED=1; } || { rm -rf "$t"; fail "cannot remove ${f#"$R"}"; }
   done

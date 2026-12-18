@@ -29,7 +29,8 @@
         "~/code/**/.env",
         "~/code/**/.env.*",
         "/etc/claude-vm/token.env",
-        "/run/claude-tmux"
+        "/run/claude-tmux",
+        "/run/claude-term"
       ],
       "allowWrite": ["~/.cache", "~/.local/share/pnpm", "~/.npm"],
       "allowRead": ["~/.nvm", "~/.gitconfig", "~/.config/git"]
