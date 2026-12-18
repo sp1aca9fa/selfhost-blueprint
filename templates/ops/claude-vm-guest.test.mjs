@@ -170,17 +170,35 @@ exec ${which('timeout')} "$@"`,
   // leaves none, cmdline-token puts the token on its command line.
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
-  *" new-session "*) rm -f "$FAKE/tmux-caps"; grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
+  *" new-session "*) rm -f "$FAKE/tmux-caps" "$FAKE/tmux-downs" "$FAKE/tmux-entered" "$FAKE/tmux-no"; grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
     printf 'Name:\tclaude\nUid:\t1001\t1001\t1001\t1001\n' >"$GUEST_ROOT/proc/4242/status"
     t=""; ! grep -qw cmdline-token "$FAKE/faults" || t="--token=$CLAUDE_CODE_OAUTH_TOKEN"
     printf '%s\0' /home/claude/.local/bin/claude --settings /etc/claude-code/phone-selfhost-blueprint.json $t >"$GUEST_ROOT/proc/4242/cmdline" ;;
   *" list-panes "*) if grep -qw tmux-gone "$FAKE/faults" 2>/dev/null; then echo "no server running on /run/claude-tmux/x.sock" >&2; exit 1
-    elif [ -f "$FAKE/tmux-dead" ]; then echo "1|1||claude"; else echo "0|||claude"; fi ;;
+    elif [ -f "$FAKE/tmux-dead" ] || [ -f "$FAKE/tmux-no" ]; then echo "1|1||claude"; else echo "0|||claude"; fi ;;
+  # W173: send-keys Down and Enter are kept in $FAKE (each Down moves the trust prompt's marker; the 2 lines wrap);
+  # Enter with "No, exit" selected ends claude, status 1, as 2.1.347 and 2.1.352 do (tmux-no)
+  *" send-keys "*) case " $* " in *" Down "*) echo >>"$FAKE/tmux-downs" ;;
+    *" Enter "*) : >"$FAKE/tmux-entered"
+      if grep -qwE 'tmux-trust-(stuck|bare)' "$FAKE/faults" 2>/dev/null ||
+        { grep -qw tmux-trust-no "$FAKE/faults" 2>/dev/null && [ $(($(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l) % 2)) = 0 ]; }; then
+        : >"$FAKE/tmux-no"; fi ;;
+  esac ;;
   # W173: the screen at the first read (10 s) is the workspace trust prompt (2.1.352's wording), then the prompt with
-  # its status line; tmux-consent: the Consumer Terms dialog throughout, tmux-unknown: another dialog throughout
+  # its status line; tmux-consent: the Consumer Terms dialog throughout, tmux-unknown: another dialog throughout.
+  # Until Enter: tmux-trust-no: the prompt as 2.1.352 opens it ("No, exit" selected), each Down moving the marker;
+  # tmux-trust-stuck: "No, exit" selected whatever is sent; tmux-trust-bare: a trust prompt with no Yes line
   *" capture-pane "*) n="$(cat "$FAKE/tmux-caps" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$FAKE/tmux-caps"
     if grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
     elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
+    elif [ -f "$FAKE/tmux-no" ]; then printf "Claude Code didn't start because this folder isn't trusted.\n"
+    elif grep -qwE 'tmux-trust-(no|stuck|bare)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
+      d="$(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l)"
+      printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n\n'
+      if grep -qw tmux-trust-bare "$FAKE/faults"; then printf ' \\342\\235\\257 No, exit\n'
+      elif grep -qw tmux-trust-no "$FAKE/faults" && [ $((d % 2)) = 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n'
+      else printf ' \\342\\235\\257 No, exit\n   Yes, I trust this folder\n'; fi
+      printf '\n enter to confirm \\302\\267 esc to cancel\n'
     elif [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n \\342\\235\\257 1. Yes, I trust this folder\n   2. No, exit\n'
     elif [ -f "$FAKE/tmux-dead" ]; then printf "\\033[1mClaude Code didn't start\\033[0m\nRun claude again.\n\n"
     else echo "> status"; fi ;;
@@ -3233,14 +3251,53 @@ test('W173 F6: no key on a consent or unknown dialog, each a FAIL with the scree
   assert.doesNotMatch(a.out, /interactive session window/);
 });
 
+// W173 follow-up: 2.1.347 and 2.1.352 open the trust prompt on "No, exit" (Enter there ends claude, status 1): verify
+// moves the marker with Down until it stands on Yes, then Enter; a prompt with no Yes line, or a marker that does not
+// reach Yes in TRUSTMOVES moves, gets no Enter and is a FAIL with that screen.
+test('W173 trust select: Down until Yes is selected, then Enter; no Yes line or a stuck marker: no Enter, a FAIL', () => {
+  verifyReady();
+  const before = tidy();
+  const sk = (k) => `tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify ${k}`;
+  const count = (k) => log().filter((l) => l === sk(k)).length;
+  fs.writeFileSync(f('log'), '');
+  let a = verify('login', ['tmux-trust-no']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: ok$/m, a.out);
+  assert.equal(count('Down'), 1, log());
+  assert.equal(count('Enter'), 1, log());
+  assert.ok(log().indexOf(sk('Down')) < log().indexOf(sk('Enter')), log().join('\n'));
+  const cases = [
+    ['tmux-trust-stuck', 2, /^verify: planted settings, interactive: FAIL trust prompt: could not select Yes \(2 Down sent\); last lines: ' \?\?\? No, exit \|    Yes, I trust this folder \|  enter to confirm \?\? esc to cancel'$/m],
+    ['tmux-trust-bare', 0, /^verify: planted settings, interactive: FAIL trust prompt: could not select Yes \(0 Down sent\); last lines: ' Quick safety check: Is this a project you created or one you trust\? \|  \?\?\? No, exit \|  enter to confirm \?\? esc to cancel'$/m],
+  ];
+  for (const [fault, downs, re] of cases) {
+    fs.writeFileSync(f('log'), '');
+    a = verify('login', [fault]);
+    assert.equal(a.code, 1, `${fault}\n${a.out}`);
+    assert.equal(tail(a.out), 'vm-verify: FAIL planted settings, interactive', `${fault}\n${a.out}`);
+    assert.match(a.out, re, `${fault}\n${a.out}`);
+    assert.match(a.out, /^verify: {3}interactive session window (\d+) (\d+)$/m, `${fault}\n${a.out}`);
+    assert.equal(count('Down'), downs, `${fault}\n${log().join('\n')}`);
+    assert.equal(count('Enter'), 0, `${fault}\n${log().join('\n')}`);
+    assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock kill-server`), fault);
+  }
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
 // W173: the rehearsal drives claude by vm-verify's own trust, consent and dialog patterns
 test('W173: rehearse.mjs and vm-verify.sh hold the same trust, consent and dialog patterns', () => {
   const vv = read(join(GUEST, 'vm-verify.sh')), rh = read(join(GUEST, '..', 'signin-proxy', 'rehearse.mjs'));
-  for (const [sh, js] of [['TRUSTP', 'TRUST'], ['CONSENTP', 'CONSENT'], ['DIALOGP', 'DIALOG']]) {
+  for (const [sh, js] of [['TRUSTP', 'TRUST'], ['CONSENTP', 'CONSENT'], ['DIALOGP', 'DIALOG'], ['SELP', 'SEL'], ['YESP', 'YES']]) {
     const a = vv.match(new RegExp(`^${sh}='([^']+)'$`, 'm')), b = rh.match(new RegExp(`const ${js} = '([^']+)';`));
     assert.ok(a && b, sh);
     assert.equal(a[1], b[1], sh);
   }
+  // the select: the same number of moves, Down in tmux being the arrow key the rehearsal writes
+  const m = vv.match(/^TRUSTMOVES=(\d+)$/m), r = rh.match(/const TRUSTMOVES = (\d+);/);
+  assert.ok(m && r, 'TRUSTMOVES');
+  assert.equal(m[1], r[1], 'TRUSTMOVES');
+  assert.match(vv, /tm send-keys -t verify Down /);
+  assert.match(rh, /os\.write\(fd, b'\\x1b\[B'\)/);
 });
 
 // fix 1a items 1, 2, 6, 7, 8: each case is run, then all are compared, so each one's result shows.

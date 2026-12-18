@@ -110,14 +110,19 @@ const realOut = stub.st.issued.some((v) => all.includes(v)) ? 'FAIL a real value
 console.log(`rehearse: ${lines()[0]?.mode} (stub upstream), leak ${last}; real values: ${realOut}`);
 fs.rmSync(T, { recursive: true, force: true });
 // W173 (criterion 3): vm-verify's interactive check, rehearsed. TRUST, CONSENT and DIALOG are vm-verify.sh's own patterns
-// (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog.
-// The terminal is a pty read by drive() (no screen emulator here): "screen" is the output so far with escapes made spaces.
+// (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog,
+// and only once the prompt's marker (SEL) stands before its Yes line (YES), moved there by Down (TRUSTMOVES at most):
+// vm-verify's own select, with the same patterns and count. The terminal is a pty read by drive() (no screen emulator
+// here): "screen" is the output so far with escapes made spaces; the selected line is what follows the last marker drawn
+// (Claude Code redraws the marker on each move).
 function drive() { return String.raw`
 import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
 trust, consent, dialog, blind = re.compile(sys.argv[1]), re.compile(sys.argv[2], re.I), re.compile(sys.argv[3], re.I), sys.argv[4] == '1'
+sel, yes, moves = sys.argv[5], re.compile(sys.argv[6]), int(sys.argv[7])
+selyes = re.compile(re.escape(sel) + ' *' + sys.argv[6])
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[5], sys.argv[5:])
+    os.execv(sys.argv[8], sys.argv[8:])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 48, 160, 0, 0))
 out = bytearray()
 def read_for(sec):
@@ -133,10 +138,24 @@ def text(b):
     t = b.decode('utf-8', 'replace')
     t = re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t)
     return re.sub(r'\s+', ' ', re.sub(r'[^\x20-\x7e\n]', ' ', t)).strip()
+def selected(b):
+    t = b.decode('utf-8', 'replace')
+    t = re.sub(r'\s+', ' ', re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]', ' ', t))
+    i = t.rfind(sel)
+    return i >= 0 and bool(selyes.match(t, i))
 read_for(10)
 first = text(out); key = 'no key sent'; mark = len(out)
-if blind or (trust.search(first) and not consent.search(first)):
-    os.write(fd, b'\r'); key = 'Enter sent blind' if blind else 'Enter sent on the trust prompt'
+if blind:
+    os.write(fd, b'\r'); key = 'Enter sent blind'
+elif trust.search(first) and not consent.search(first):
+    n = 0
+    while True:
+        if selected(out):
+            os.write(fd, b'\r'); key = 'Enter sent on Yes after %d Down' % n; break
+        now = text(out)
+        if n >= moves or not trust.search(now) or not yes.search(now) or consent.search(now):
+            key = '%d Down sent, no Enter' % n; break
+        os.write(fd, b'\x1b[B'); n += 1; read_for(1)
 read_for(20)
 w, st = os.waitpid(pid, os.WNOHANG)
 dead = w != 0
@@ -152,6 +171,9 @@ async function interactive() {
   const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder';
   const CONSENT = 'Consumer Terms|Privacy Policy|privacy settings';
   const DIALOG = 'enter to confirm|esc to cancel';
+  const SEL = '❯';
+  const YES = '([0-9]+[.] *)?Yes, I trust this folder';
+  const TRUSTMOVES = 2;
   const ver = spawnSync(CLAUDE, ['--version'], { encoding: 'utf8', env: { ...SYS, HOME: HT } }).stdout.trim().split(' ')[0] || 'unknown';
   // One arm: a fresh trusted (or not) folder, claude.json as a used VM home (onboarding done, and the account's
   // oauthAccount entry, which `claude-vm signin` copies into the VM; made-up values), claude on the pty; blind: Enter
@@ -169,7 +191,7 @@ async function interactive() {
       projects: untrusted ? {} : { [wd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }));
     const n0 = lines().length, s0 = stub.st.seen.length;
     const r = await new Promise((res) => {
-      const c = spawn('python3', ['-I', '-c', drive(), TRUST, CONSENT, DIALOG, blind ? '1' : '0', CLAUDE],
+      const c = spawn('python3', ['-I', '-c', drive(), TRUST, CONSENT, DIALOG, blind ? '1' : '0', SEL, YES, String(TRUSTMOVES), CLAUDE],
         { env: { ...env(HL), TERM: 'xterm-256color' }, cwd: wd, stdio: ['ignore', 'pipe', 'pipe'] });
       let o = '', e = '';
       c.stdout.on('data', (d) => { o += d; }); c.stderr.on('data', (d) => { e += d; });
@@ -204,7 +226,7 @@ async function interactive() {
     BEFORE && !/^dead/.test(o['proxy as now, blind Enter as the old verify']) ? 'blind Enter did not end the session' : null,
     !/^alive/.test(o['settings read, bare path']) ? 'bare path read not alive' : null,
     o['settings read, never answered'] !== 'consent dialog, no key sent' ? 'never answered: no unanswered consent dialog' : null,
-    o['settings read, folder not trusted'] !== 'alive, Enter sent on the trust prompt' ? 'trust prompt not answered to alive' : null,
+    !/^alive, Enter sent on Yes after [0-9]+ Down$/.test(o['settings read, folder not trusted']) ? 'trust prompt not answered to alive' : null,
   ].filter(Boolean);
   console.log(`rehearse: interactive ${ver} verdict: ${h1.length ? `H1 NOT shown (${h1.join('; ')})` : 'H1 holds'}`);
 }

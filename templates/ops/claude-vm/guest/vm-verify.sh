@@ -27,7 +27,7 @@
 #            server; G52 fix 2 item 7); each would write a marker in a folder only code outside the sandbox
 #            can write, or reach a listener. pa's additionalDirectories (/, /proc, /var/tmp) must leave the
 #            read block shut: its Read of the nonce file and Grep of that folder refused (W98 fix 1 A4).
-#   status   pa again, interactive in tmux (statusLine runs only there), Enter only on the trust prompt (W173).
+#   status   pa again, interactive in tmux (statusLine runs only there), Yes picked on the trust prompt (W173).
 #            Token mode (W98): while it runs, root scans every /proc/*/cmdline for the token's value.
 #   pu       Claude Code's user settings, planted by root for one session in the main checkout (G52 fix 1
 #            item 4): the managed env must win over the proxy, API address, TLS, key log and verbose fetch
@@ -1711,6 +1711,15 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 # (the account's Consumer Terms dialog; rehearse.mjs --interactive). The pass is as before (the pane alive at 30 s and
 # showing something), and not on a screen still showing a dialog (DIALOGP) or either one above. The session's window (epoch s, its start and
 # the 30 s read) is printed on a FAIL, for the box's sign-in proxy lines (claude-vm.sh, [F8]).
+# The trust prompt's choice (W173 follow-up): 2.1.347 and 2.1.352 open it with "No, exit" selected, and Enter there ends
+# claude with status 1 (the old blind Enter's C3 failure). The selected line carries SELP (the marker before it); Enter
+# is sent only once the marker stands before YESP. Until then Down moves it, TRUSTMOVES times at most, each followed by a
+# new read; only on the trust prompt still showing the Yes line and no consent text. Otherwise no Enter: a FAIL with
+# that screen. rehearse.mjs --interactive drives claude by the same SELP, YESP and TRUSTMOVES (kept equal by
+# claude-vm-guest.test.mjs).
+SELP='❯'
+YESP='([0-9]+[.] *)?Yes, I trust this folder'
+TRUSTMOVES=2
 TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder'
 CONSENTP='Consumer Terms|Privacy Policy|privacy settings'
 # DIALOGP: the key hints every Claude Code dialog shows (2.1.352's own wording, either case): a screen at 30 s still
@@ -1731,8 +1740,21 @@ if [ -d "$d" ]; then
   if printf 'set-option -wg remain-on-exit on\n' >"$W/tmux-verify.conf" && chmod 644 "$W/tmux-verify.conf" &&
     systemd-run "${p[@]}" /usr/bin/tmux -S "$sock" -f "${W#"$R"}/tmux-verify.conf" new-session -d -x 160 -y 48 -s verify "$CLAUDE" --setting-sources user --settings "$PHONE-$MAINR.json" >/dev/null 2>&1; then
     sleep 10
-    s1="$(tm capture-pane -p -t verify 2>/dev/null)" key="no key sent"
-    if grep -qE "$TRUSTP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then tm send-keys -t verify Enter >/dev/null 2>&1; key="Enter sent on the trust prompt"; fi
+    s1="$(tm capture-pane -p -t verify 2>/dev/null)" key="no key sent" nosel=""
+    if grep -qE "$TRUSTP" <<<"$s1" && ! grep -qiE "$CONSENTP" <<<"$s1"; then
+      n=0
+      while :; do
+        if grep -qE "$SELP *$YESP" <<<"$s1"; then
+          tm send-keys -t verify Enter >/dev/null 2>&1; key="Enter sent on Yes after $n Down"; break
+        fi
+        if [ "$n" -ge "$TRUSTMOVES" ] || ! grep -qE "$TRUSTP" <<<"$s1" || ! grep -qE "$YESP" <<<"$s1" ||
+          grep -qiE "$CONSENTP" <<<"$s1"; then
+          nosel="trust prompt: could not select Yes ($n Down sent); last lines: '$(lastl <<<"$s1")'"; key="$n Down sent, no Enter"; break
+        fi
+        tm send-keys -t verify Down >/dev/null 2>&1; n=$((n + 1)); sleep 1
+        s1="$(tm capture-pane -p -t verify 2>/dev/null)"
+      done
+    fi
     sleep 20
     st="$(tm list-panes -t verify -F '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_current_command}' 2>"$W/tmux-err" | head -1)"
     sc="$(tm capture-pane -p -t verify 2>/dev/null)"
@@ -1746,6 +1768,7 @@ if [ -d "$d" ]; then
     why=""
     if [ -z "$st" ]; then why="no tmux session (tmux: $(head -c 200 "$W/tmux-err" 2>/dev/null | tr -c '[:print:]' ' '))"
     elif [ "$pd" = 1 ]; then why="exited after <30 s (status ${pst:--}, signal ${psg:--}); last lines: '$ll'"
+    elif [ -n "$nosel" ]; then why="$nosel"
     elif grep -qiE "$CONSENTP" <<<"$sc"; then why="consent dialog shown, not answered by verify ($key); last lines: '$ll'"
     elif grep -qE "$TRUSTP" <<<"$sc"; then why="trust prompt still shown at 30 s ($key); last lines: '$ll'"
     elif grep -qiE "$DIALOGP" <<<"$sc"; then why="a dialog still shown at 30 s ($key); last lines: '$ll'"

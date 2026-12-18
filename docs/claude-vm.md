@@ -510,7 +510,7 @@ install):
 
 The interactive check (W173) starts the planted-settings worktree's Claude Code in tmux for 30 s (the
 status line renders only there). tmux keeps a pane that dies (remain-on-exit) and verify kills its
-server after the read. At 10 s verify reads the screen and sends Enter only when it shows the workspace
+server after the read. At 10 s verify reads the screen and answers only the workspace
 trust prompt ("Quick safety check", "Accessing workspace", or the older "Do you trust the files in this
 folder") with no consent text ("Consumer Terms", "Privacy Policy", "privacy settings"). It never answers
 any other dialog, so never a consent one. It passes as before: the pane alive at 30 s and showing
@@ -523,9 +523,10 @@ With `SIGNIN_PROXY=on`, the box adds one line, `sign-in proxy refused during the
 <method path> (<n>), ...`. That line is read from the proxy's log as `claude-signin` (`proxy.py
 refusals`) and holds only refusals inside that window: an OAuth path or an upgrade refused, or a
 CONNECT to a name not allowed. Other sessions' refusals are left out. Claude Code 2.1.347 and 2.1.352
-focus "No, exit" on the trust prompt, so Enter there ends the session with status 1 and "Claude Code
-didn't start because this folder isn't trusted" (`signin-proxy/rehearse.mjs --interactive`, run on
-2026-12-18). The FAIL then names it.
+open the trust prompt with "No, exit" selected, and Enter there ends the session with status 1
+(`signin-proxy/rehearse.mjs --interactive`, 2026-12-18). So verify presses Down, at most twice, until
+the marker (❯) is on "Yes, I trust this folder", then Enter. If it cannot get there, it sends no Enter
+and FAILs with `trust prompt: could not select Yes (n Down sent)` and the screen.
 
 It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <check>`. A verify stopped
 part way puts both walls back on its way out. A FAIL with "tell Claude" and `cause:` lines comes from
