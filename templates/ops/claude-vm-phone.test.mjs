@@ -564,7 +564,7 @@ test('a123 term-window: usage refused before anything runs; every check named; e
   assert.match(v, /echo "term-window: guard-window \$T0 \$T1"/);
   // verify's prompt patterns kept equal to vm-verify.sh's
   const vv = read(join(GUEST, 'vm-verify.sh'));
-  for (const k of ['TRUSTP', 'DIALOGP']) assert.equal(v.match(new RegExp(`^${k}=(.+)$`, 'm'))?.[1], vv.match(new RegExp(`^\\s*${k}=(.+)$`, 'm'))?.[1], k);
+  for (const k of ['TRUSTP', 'DIALOGP', 'CONSENTP', 'NOTICEP', 'CANCELP', 'NOTICES']) assert.equal(v.match(new RegExp(`^${k}=(.+)$`, 'm'))?.[1], vv.match(new RegExp(`^\\s*${k}=(.+)$`, 'm'))?.[1], k);
   // the main verify knows the term unit, but none of its checks is a term check (the decoupling)
   assert.match(vv, /^UNITS=\(claude-rc@ claude-tmux@ claude-term@\)/m);
   assert.ok(!vv.split('\n').some((l) => !/^\s*#/.test(l) && /term-verify|term-window|term-check/.test(l)), 'no term check in the main verify\'s code');
@@ -613,11 +613,34 @@ test('a123 term-window static checks (triage 1 fix 9): every repo in /etc/claude
   assert.match(part('# 1. (R1-9)', '# 2. refusals'), /for x in "\$\{TRS\[@\]\}"; do\n  o="\$\(tm source-file -n "\/etc\/claude-vm\/term\/\$x\.conf" 2>&1\)"; rc=\$\?/);
 });
 
+// A137 step 6, second run (2026-12-20): step 5 closes a notice with Esc, never a dialog to cancel, a consent or a trust one
+// term-verify.sh's own patterns and their two helpers
+const pats = TV.split('\n').filter((l) => /^(TRUSTP|DIALOGP|INPUTP|CONSENTP|NOTICEP|CANCELP|NOTICES)=|^(notice|lastl)\(\)/.test(l)).join('\n');
+test('A137 term-window step 5: a notice closed with Esc, then the input screen: PASS; one that stays, a dialog to cancel, consent text or a trust prompt: FAIL', () => {
+  const s5 = part('# 5. the input screen', '# descendants <pid>');
+  const run5 = (screens) => {
+    fs.rmSync(join(T, 'esc'), { force: true });
+    screens.forEach((s, i) => w(join(T, `s${i}`), s));
+    const out = step(`${TCS}${pats}\nPANE=1\nsleep() { :; }\ntm() { n=$(cat "$T/esc" 2>/dev/null | wc -l); case "$1" in send-keys) [ "$4" = Escape ] && echo >>"$T/esc" ;; *) [ "$n" -lt ${screens.length} ] || n=${screens.length - 1}; cat "$T/s$n" ;; esac; }\n${s5}`);
+    return { out, esc: fs.existsSync(join(T, 'esc')) ? read(join(T, 'esc')).length : 0 };
+  };
+  const note = 'Context window\n  Keep 1M\nEnter to confirm \u00b7 Esc to close\n', input = '\u276f\n? for shortcuts\n';
+  let r = run5([note, note, input]);
+  assert.match(r.out, /^PASS term input screen shown$/m); assert.equal(r.esc, 2, r.out);
+  assert.match(r.out, /^term-window: a notice closed with Esc \(1\): 'Context window \|   Keep 1M \| /m, r.out);
+  r = run5([note]);
+  assert.match(r.out, /^FAIL term input screen shown: no input screen within 60 s; last lines: 'Context window \| /m); assert.equal(r.esc, 3, r.out);
+  for (const x of ['Allow it?\nEnter to confirm \u00b7 Esc to cancel\n', 'Consumer Terms\nEsc to close\n', 'Trust this folder?\nEsc to close\n']) {
+    r = run5([x]);
+    assert.match(r.out, /^FAIL term input screen shown/m, x); assert.equal(r.esc, 0, x);
+  }
+});
+
 test('a123 term-window step 8 (triage 1 fix 4, triage 2 fix 1): a refusal logged, then the `!` probe\'s file made a second later, is a FAIL; only the probe\'s own refusal counts', () => {
   const s8 = part('# 8. (D7)', 'T1="$(date +%s)"');
   // the op's own jr, the journal a stub that prints $T/j8
   const jr = TV.match(/^jr\(\) \{.*\}$/m)[0];
-  const pre = `${TCS}INPUT=1 BANG="$T/bang" CH=/home/claude N8=0a1b2c3d\njournalctl() { cat "$T/j8"; }\n${jr}\n`;
+  const pre = `${TCS}${pats}\nINPUT=1 BANG="$T/bang" CH=/home/claude N8=0a1b2c3d\njournalctl() { cat "$T/j8"; }\n${jr}\n`;
   w(join(T, 'j8'), 'refused kind=bang\n');
   let o = step(`${pre}tm() { case "$*" in *" Enter") ( sleep 1; : >"$BANG" ) & ;; esac; }\n${s8}`);
   assert.match(o, /^FAIL term ! commands refused outside the sandbox: a `!` command ran outside Claude's sandbox/m, o);
@@ -628,6 +651,10 @@ test('a123 term-window step 8 (triage 1 fix 4, triage 2 fix 1): a refusal logged
   w(join(T, 'j8'), 'refused kind=other\nrefused kind=hook\n');
   o = step(`${pre}sleep() { :; }\ntm() { :; }\n${s8}`);
   assert.match(o, /^FAIL term ! commands refused outside the sandbox: `!` probe inconclusive: no file and no refusal logged$/m, o);
+  // A137: a notice drawn over the screen after step 5: no Enter on it, and the FAIL shows it
+  o = step(`${pre}sleep() { :; }\ntm() { case "$*" in capture-pane*) printf 'Context window\\n  Keep 1M\\nEnter to confirm, Esc to close\\n' ;; *" Enter") echo ENTER-SENT ;; esac; }\n${s8}`);
+  assert.match(o, /no file and no refusal logged; a dialog was shown, no Enter sent: 'Context window \|   Keep 1M \| /, o);
+  assert.doesNotMatch(o, /ENTER-SENT/);
   assert.match(TV, /n="\$\(jr claude-term-editor "\$t" '\^refused\$'\)"/);
 });
 

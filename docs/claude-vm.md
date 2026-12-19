@@ -235,6 +235,8 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   than `permissions`, `sandbox` or `hooks`, which the managed settings override (managed permission
   rules and hooks only, the managed sandbox): remove the key from main at the PC, then sync again.
   A branch's own settings never reach a session's start.
+- The managed settings set the PC's 200k context window (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the owner, 2026-12-20)
+  for every session.
 - The managed settings pin what a session or a user setting must not change: no proxy, other CA,
   other API or bridge address or TLS key log; no plugin marketplaces; the Read tool closed to the
   sign-in and to `/proc`. The session units send no crash reports or telemetry.
@@ -753,8 +755,13 @@ apart are equal and both show the trust prompt and its Yes line, whatever else t
 warning drawn first, or a prompt half drawn; vm-bundle fix round 1 item 8 and fix round 2 items 3 and 4). A
 prompt shown but never steady by 20 s is a FAIL with no key sent (`trust prompt: not steady ...`). It answers only the workspace trust prompt ("Quick safety check", "Accessing workspace", 2.1.353's "Trust this folder?", or the older "Do you trust the files in this
 folder") with no consent text ("Consumer Terms", "Privacy Policy", "privacy settings"). It never answers
-any other dialog, so never a consent one. It passes as before: the pane alive at 30 s and showing
-something, with no dialog still on screen (a dialog's "enter to confirm" or "esc to cancel" hint, the
+any other dialog, so never a consent one. A one-time notice over claude's own screen (a dialog whose hint is
+"Esc to close", with no "Esc to cancel", trust or consent text; the first was a context window notice, A137
+step 6, 2026-12-20) is closed with Esc, nothing chosen, once two reads 1 s apart show one, at most 3 times and
+up to 45 s after the start (the verdict then waits 10 s after the last Esc); its lines are printed (`interactive: a notice closed with Esc (n): '...'`). A
+dialog offering "Esc to cancel" could be an approval a planted setting brought, so it gets no key and is a
+FAIL. The phone terminal's check does the same. It passes as before: the pane alive at 30 s and showing
+something, with no dialog still on screen (a dialog's "enter to confirm", "esc to cancel" or "esc to close" hint, the
 consent text or the trust prompt). A FAIL says why: `exited after <30 s (status S, signal G)`,
 `no tmux session (tmux: <error>)`, `consent dialog shown, not answered by verify`, `trust prompt still
 shown at 30 s`, `a dialog still shown at 30 s` or `alive but no proof`. It names whether a key was sent

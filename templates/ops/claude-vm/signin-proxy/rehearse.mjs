@@ -330,7 +330,7 @@ print(json.dumps({'dead': dead, 'status': os.WEXITSTATUS(st) if dead and os.WIFE
 async function interactive() {
   const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder|Trust this folder[?]';
   const CONSENT = 'Consumer Terms|Privacy Policy|privacy settings';
-  const DIALOG = 'enter to confirm|esc to cancel';
+  const DIALOG = 'enter to confirm|esc to (cancel|close)';
   const SEL = '❯';
   const YES = '([0-9]+[.] *)?Yes, I trust this folder';
   const TRUSTMOVES = 2;

@@ -1790,9 +1790,17 @@ TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this fo
 CONSENTP='Consumer Terms|Privacy Policy|privacy settings'
 # DIALOGP: the key hints every Claude Code dialog shows (2.1.352's own wording, either case): a screen at 30 s still
 # showing one is a FAIL, whatever the dialog.
-DIALOGP='enter to confirm|esc to cancel'
-# lastl: a screen's last 3 non-empty lines, printable, joined by ' | ', 300 characters at most.
-lastl() { grep -v '^[[:space:]]*$' | tail -n 3 | tr -c '[:print:]\n' '?' | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 }' | head -c 300; }
+DIALOGP='enter to confirm|esc to (cancel|close)'
+# A137 step 6, second run (2026-12-20): a one-time notice of Claude Code ("Keep 1M", its hint "Enter to confirm, Esc to
+# close") stood over claude's own screen. A notice is a dialog whose hint is NOTICEP, with no CANCELP hint, no trust
+# prompt and no consent text: it gets Esc (it closes, nothing chosen) once two reads 1 s apart both show one, NOTICES
+# times at most, its lines printed. A dialog to cancel (an approval a planted setting could bring) gets no key: a FAIL.
+NOTICEP='esc to close'
+CANCELP='esc to cancel'
+NOTICES=3
+notice() { grep -qiE "$NOTICEP" <<<"$1" && ! grep -qiE "$CANCELP|$CONSENTP" <<<"$1" && ! grep -qE "$TRUSTP" <<<"$1"; }
+# lastl [<lines> <characters>]: a screen's last 3 non-empty lines, printable, joined by ' | ', 300 characters at most.
+lastl() { grep -v '^[[:space:]]*$' | tail -n "${1:-3}" | tr -c '[:print:]\n' '?' | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 }' | head -c "${2:-300}"; }
 d="$MAIN/.claude/worktrees/verify-$N8-pa" sock="/run/claude-tmux/verify-$N8.sock"
 if [ -d "$d" ]; then
   p=(--quiet --collect "--unit=claude-vm-verify-$N8-status" -p Type=forking -p User=claude -p Group=claude -p "WorkingDirectory=$d"
@@ -1837,8 +1845,29 @@ if [ -d "$d" ]; then
         s1="$(tm capture-pane -p -t verify 2>/dev/null)"
       done
     fi
-    # the verdict 30 s after the start, as before
-    left=$((t0 + 30 - $(date +%s)))
+    # a notice (above) closed with Esc, until 30 s after the start, or 45 s while one still shows (40 reads at most)
+    nc=0 te=0
+    if [ -z "$nosel" ]; then
+      s0="" s1="$(tm capture-pane -p -t verify 2>/dev/null)"
+      for ((i = 0; i < 40; i++)); do
+        if notice "$s1"; then
+          if notice "$s0"; then
+            [ "$nc" -lt "$NOTICES" ] || break
+            tm send-keys -t verify Escape >/dev/null 2>&1; nc=$((nc + 1)) te="$(date +%s)"
+            detail "interactive: a notice closed with Esc ($nc): '$(lastl 12 900 <<<"$s1")'"
+            s1=""
+          fi
+          [ "$(date +%s)" -lt $((t0 + 45)) ] || break
+        else [ "$(date +%s)" -lt $((t0 + 30)) ] || break; fi
+        sleep 1s
+        s0="$s1" s1="$(tm capture-pane -p -t verify 2>/dev/null)"
+      done
+      [ "$nc" = 0 ] || key="${key/#no key sent/no key sent but Esc}, Esc sent to $nc notice(s)"
+    fi
+    # the verdict 30 s after the start, as before, and 10 s or more after the last Esc: a planted status line, hidden
+    # while a notice covers claude's own screen, still gets its time to run
+    left=$((t0 + 30)); [ $((te + 10)) -le "$left" ] || left=$((te + 10))
+    left=$((left - $(date +%s)))
     [ "$left" -le 0 ] || sleep "${left}s"
     st="$(tm list-panes -t verify -F '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_current_command}' 2>"$W/tmux-err" | head -1)"
     sc="$(tm capture-pane -p -t verify 2>/dev/null)"
@@ -1855,7 +1884,7 @@ if [ -d "$d" ]; then
     elif [ -n "$nosel" ]; then why="$nosel"
     elif grep -qiE "$CONSENTP" <<<"$sc"; then why="consent dialog shown, not answered by verify ($key); last lines: '$ll'"
     elif grep -qE "$TRUSTP" <<<"$sc"; then why="trust prompt still shown at 30 s ($key); last lines: '$ll'"
-    elif grep -qiE "$DIALOGP" <<<"$sc"; then why="a dialog still shown at 30 s ($key); last lines: '$ll'"
+    elif grep -qiE "$DIALOGP" <<<"$sc"; then why="a dialog still shown at 30 s ($key); last lines: '$ll'"; detail "interactive: that screen: '$(lastl 12 900 <<<"$sc")'"
     elif [ "$pd" != 0 ] || [ -z "${sc//[[:space:]]/}" ]; then why="alive but no proof ($key); last lines: '$ll'"; fi
     if [ -z "$why" ]; then check "planted settings, interactive" 0
     else check "planted settings, interactive" 1 "$why"; detail "interactive session window $t0 $t1"; fi

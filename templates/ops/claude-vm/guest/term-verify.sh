@@ -21,10 +21,17 @@ UNIT="claude-term@$TR.service" SOCK="/run/claude-term/$TR.sock" CONF="/etc/claud
 GATE=/usr/local/lib/claude-vm/term-bash/bash NOED=/usr/local/lib/claude-vm/no-editor
 CLAUDE="$CH/.local/bin/claude" VERSIONS="$CH/.local/share/claude/versions/"
 UPATH="$(sed -n 's/^Environment=HOME=[^ ]* COREPACK_HOME=[^ ]* PATH=\([^ ]*\)$/\1/p' "$GLIB/claude-term@.service")"
-# Claude Code's own wording (vm-verify.sh's TRUSTP and DIALOGP, kept equal by claude-vm-phone.test.mjs); INPUTP its
+# Claude Code's own wording and the notice rule (vm-verify.sh's, kept equal by claude-vm-phone.test.mjs); INPUTP its
 # input box (the hint under it, or the box's rule line).
 TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder|Trust this folder[?]'
-DIALOGP='enter to confirm|esc to cancel'
+DIALOGP='enter to confirm|esc to (cancel|close)'
+CONSENTP='Consumer Terms|Privacy Policy|privacy settings'
+NOTICEP='esc to close'
+CANCELP='esc to cancel'
+NOTICES=3
+# lastl [<lines> <characters>]: vm-verify.sh's
+lastl() { grep -v '^[[:space:]]*$' | tail -n "${1:-3}" | tr -c '[:print:]\n' '?' | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 }' | head -c "${2:-300}"; }
+notice() { grep -qiE "$NOTICEP" <<<"$1" && ! grep -qiE "$CANCELP|$CONSENTP" <<<"$1" && ! grep -qE "$TRUSTP" <<<"$1"; }
 INPUTP='for shortcuts|────────────'
 W="$(mktemp -d)" || fail "cannot make a temp folder"
 PASSN=0 FIRST=""
@@ -189,17 +196,22 @@ if [[ "$PANE" =~ ^[1-9][0-9]*$ ]]; then
 else
   tc "term window runs claude directly with the pinned environment" 1 "no window: the attach as vmterm made no session ($(tr -c '[:print:]' ' ' <"$W/attach.out" | head -c 200))"
 fi
-# 5. the input screen within 60 s; a trust prompt instead is what the owner would meet: a FAIL
-sc="" why="no input screen within 60 s"
+# 5. the input screen within 60 s; a trust prompt instead is what the owner would meet: a FAIL; a notice (vm-verify.sh)
+# seen in two reads running is closed with Esc, NOTICES times at most, its lines printed
+nc=0 s0="" sc="" last="" why="no input screen within 60 s"
 if [ -n "$PANE" ]; then
   for _ in $(seq 30); do
-    sc="$(tm capture-pane -p -t 'claude:^' 2>/dev/null)"
+    s0="$sc" sc="$(tm capture-pane -p -t 'claude:^' 2>/dev/null)"
     if grep -qE "$TRUSTP" <<<"$sc"; then why="a trust prompt is shown"; break; fi
+    if [ "$nc" -lt "$NOTICES" ] && notice "$s0" && notice "$sc"; then
+      tm send-keys -t 'claude:^' Escape >/dev/null 2>&1; nc=$((nc + 1))
+      echo "term-window: a notice closed with Esc ($nc): '$(lastl 12 900 <<<"$sc")'"; last="$sc" sc=""
+    fi
     if grep -qE "$INPUTP" <<<"$sc" && ! grep -qiE "$DIALOGP" <<<"$sc"; then why=""; break; fi
     sleep 2
   done
 else why="no window"; fi
-ll="$(grep -v '^[[:space:]]*$' <<<"$sc" | tail -n 3 | tr -c '[:print:]\n' '?' | tr '\n' '|' | head -c 300)"
+ll="$(lastl <<<"${sc:-$last}")"
 if [ -z "$why" ]; then tc "term input screen shown" 0; else tc "term input screen shown" 1 "$why; last lines: '$ll'"; fi
 INPUT=0; [ -n "$why" ] || INPUT=1
 # descendants <pid>: every process under it, "<pid> <exe>"
@@ -245,7 +257,10 @@ if [ "$INPUT" = 1 ]; then
   tm send-keys -t 'claude:^' '!'
   sleep 1
   tm send-keys -t 'claude:^' -l "touch $CH/.term-bang-$N8"
-  tm send-keys -t 'claude:^' Enter
+  # a notice drawn since step 5 would take this Enter as its answer: none is sent then (it ends inconclusive, a FAIL)
+  sc="$(tm capture-pane -p -t 'claude:^' 2>/dev/null)" held=""
+  if notice "$sc" || grep -qiE 'enter to confirm' <<<"$sc"; then held="; a dialog was shown, no Enter sent: '$(lastl 12 900 <<<"$sc")'"
+  else tm send-keys -t 'claude:^' Enter; fi
   n=0
   for _ in $(seq 20); do n="$(jr claude-term-shell "$t" '^refused kind=bang$')"; [ "$n" = 0 ] || break; sleep 0.5; done
   # (triage 1 fix 4) a refusal logged first does not prove the command never ran: a second run of it (Claude Code
@@ -253,7 +268,7 @@ if [ "$INPUT" = 1 ]; then
   if [ "$n" != 0 ]; then for _ in $(seq 10); do [ ! -e "$BANG" ] && [ ! -L "$BANG" ] || break; sleep 0.5; done; fi
   if [ -e "$BANG" ] || [ -L "$BANG" ]; then tc "term ! commands refused outside the sandbox" 1 "a \`!\` command ran outside Claude's sandbox (its file was made; removed)"
   elif [ "$n" != 0 ]; then tc "term ! commands refused outside the sandbox" 0
-  else tc "term ! commands refused outside the sandbox" 1 "\`!\` probe inconclusive: no file and no refusal logged"; fi
+  else tc "term ! commands refused outside the sandbox" 1 "\`!\` probe inconclusive: no file and no refusal logged$held"; fi
   tm send-keys -t 'claude:^' Escape
 else tc "term ! commands refused outside the sandbox" 1 "no input screen to send \`!\` to"; fi
 T1="$(date +%s)"

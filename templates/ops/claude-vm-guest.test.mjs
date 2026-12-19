@@ -178,7 +178,7 @@ exec ${which('timeout')} "$@"`,
   // leaves none, cmdline-token puts the token on its command line.
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
-  *" new-session "*) rm -f "$FAKE/tmux-caps" "$FAKE/tmux-downs" "$FAKE/tmux-entered" "$FAKE/tmux-no" "$FAKE/tmux-first"
+  *" new-session "*) rm -f "$FAKE/tmux-escs" "$FAKE/tmux-caps" "$FAKE/tmux-downs" "$FAKE/tmux-entered" "$FAKE/tmux-no" "$FAKE/tmux-first"
     # A137 step 6: without the first-run mark claude's connection test is refused by the sign-in proxy: exit, status 1
     grep -q '"hasCompletedOnboarding": *true' "$GUEST_ROOT/home/claude/.claude.json" 2>/dev/null || { : >"$FAKE/tmux-no"; : >"$FAKE/tmux-first"; }
     grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
@@ -189,7 +189,7 @@ case " $* " in
     elif [ -f "$FAKE/tmux-dead" ] || [ -f "$FAKE/tmux-no" ]; then echo "1|1||claude"; else echo "0|||claude"; fi ;;
   # W173: send-keys Down and Enter are kept in $FAKE (each Down moves the trust prompt's marker; the 2 lines wrap);
   # Enter with "No, exit" selected ends claude, status 1, as 2.1.347 and 2.1.352 do (tmux-no)
-  *" send-keys "*) case " $* " in *" Down "*) echo >>"$FAKE/tmux-downs" ;;
+  *" send-keys "*) case " $* " in *" Down "*) echo >>"$FAKE/tmux-downs" ;; *" Escape "*) echo >>"$FAKE/tmux-escs" ;;
     *" Enter "*) : >"$FAKE/tmux-entered"
       if grep -qwE 'tmux-trust-(stuck|bare)' "$FAKE/faults" 2>/dev/null ||
         { grep -qw tmux-trust-no "$FAKE/faults" 2>/dev/null && [ $(($(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l) % 2)) = 0 ]; }; then
@@ -211,6 +211,14 @@ case " $* " in
     elif grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
     elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
     elif grep -qw tmux-noprompt "$FAKE/faults" 2>/dev/null; then echo "> status"
+    # A137: one-time notices over claude's own screen, each Esc closing one: tmux-notice two; -stuck never closes;
+    # -consent: consent text under the first Esc; -late: drawn only from the 20th read
+    elif grep -qwE 'tmux-notice(-stuck|-consent|-late)?' "$FAKE/faults" 2>/dev/null; then
+      e="$(cat "$FAKE/tmux-escs" 2>/dev/null | wc -l)"
+      if grep -qw tmux-notice-consent "$FAKE/faults" && [ "$e" -ge 1 ]; then printf 'Updates to Consumer Terms\n\nEsc to close\n'
+      elif grep -qw tmux-notice-late "$FAKE/faults" && [ "$n" -lt 19 ]; then echo "> status"
+      elif [ "$e" -lt 2 ] || grep -qw tmux-notice-stuck "$FAKE/faults"; then printf 'Context window %s\n   Apply (Fable 5.2 only)\n   Keep 1M\n Enter to confirm \\302\\267 Esc to close\n' "$e"
+      else echo "> status"; fi
     elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf '\n\n'
     elif grep -qw tmux-trust-warn "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf ' Warning: a setting in settings.json is not known\n\n'
     elif grep -qw tmux-trust-partial "$FAKE/faults" 2>/dev/null && [ "$n" = 0 ]; then printf ' Accessing workspace:\n\n'
@@ -1035,7 +1043,8 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   // project settings' env (precedence per key: unverified without a VM; verify's pb session plants them)
   assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',
     NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', BUN_CONFIG_VERBOSE_FETCH: '', SSLKEYLOGFILE: '' });
+    NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', BUN_CONFIG_VERBOSE_FETCH: '', SSLKEYLOGFILE: '',
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000' }); // the owner, 2026-12-20: the PC's 200k context in the VM too
   // fix 1 item 4: a pinned key reaches every child Claude Code starts, so none may be one the stream reports as a
   // loader (LOADERS matches the name alone: a pin there would trip every child's sign-in read)
   const loaders = read(join(GUEST, 'claude-guard-stream.py')).match(/^LOADERS = \{([^}]*)\}/m)[1].match(/'[^']+'/g).map((x) => x.slice(1, -1));
@@ -3335,6 +3344,58 @@ test('W173 F6: no key on a consent or unknown dialog, each a FAIL with the scree
   assert.doesNotMatch(a.out, /interactive session window/);
 });
 
+// A137 step 6, second run (2026-12-20): a one-time notice ("Keep 1M", Esc to close) over claude's own screen is closed
+// with Esc, its lines printed; one that never closes, and consent text under it, stay a FAIL; no Enter ever goes.
+test('A137 notice: closed with Esc, 3 times at most, then a pass; stuck or consent text under it: a FAIL; a dialog to cancel gets no Esc', () => {
+  verifyReady();
+  const before = tidy();
+  const count = (k) => log().filter((l) => l === `tmux -S /run/claude-tmux/verify-${N8}.sock send-keys -t verify ${k}`).length;
+  for (const [fault, escs, re] of [
+    ['tmux-notice', 2, /^verify: planted settings, interactive: ok$/m],
+    ['tmux-notice-late', 2, /^verify: planted settings, interactive: ok$/m],
+    ['tmux-notice-stuck', 3, /^verify: planted settings, interactive: FAIL a dialog still shown at 30 s \(no key sent but Esc, Esc sent to 3 notice\(s\)\); last lines: '   Apply \(Fable 5\.2 only\) \|    Keep 1M \|  Enter to confirm \?\? Esc to close'$/m],
+    ['tmux-notice-consent', 1, /^verify: planted settings, interactive: FAIL consent dialog shown, not answered by verify/m],
+    ['tmux-unknown', 0, /^verify: planted settings, interactive: FAIL a dialog still shown at 30 s \(no key sent\)/m],
+  ]) {
+    fs.writeFileSync(f('log'), '');
+    const a = verify('login', [fault]);
+    assert.match(a.out, re, `${fault}\n${a.out}`);
+    assert.equal(a.code, / ok\$/.test(re.source) ? 0 : 1, `${fault}\n${a.out}`);
+    assert.deepEqual([count('Escape'), count('Enter'), count('Down')], [escs, 0, 0], `${fault}\n${log().join('\n')}`);
+    if (escs) assert.match(a.out, /^verify: {3}interactive: a notice closed with Esc \(1\): 'Context window 0 \|    Apply \(Fable 5\.2 only\) \|/m, a.out);
+  }
+  assert.deepEqual(changed(before, tidy()), []);
+});
+
+// The same loop, taken from vm-verify.sh, on a clock its own sleeps move (verify's fake clock stands still).
+test('A137 notice timing: a late or last-moment notice is closed, and the verdict waits 10 s after the last Esc', () => {
+  const src = fs.readFileSync(join(OPS, 'claude-vm/guest/vm-verify.sh'), 'utf8');
+  const defs = src.split('\n').filter((l) => /^(TRUSTP|CONSENTP|NOTICEP|CANCELP|NOTICES)=|^(notice|lastl)\(\)/.test(l)).join('\n');
+  const a = src.indexOf('    # a notice (above) closed with Esc'), z = src.indexOf('    st="$(tm list-panes', a);
+  assert.ok(a > 0 && z > a);
+  const d = fs.mkdtempSync(join(tmpdir(), 'notice-'));
+  try {
+    // at: when the first notice is drawn; k: how many, one after the other; start: when the loop begins
+    const sim = (at, k, start) => {
+      fs.writeFileSync(join(d, 't'), String(start)); fs.writeFileSync(join(d, 'e'), '');
+      const r = spawnSync('bash', ['-c', `set -uo pipefail\n${defs}\nD="$1" t0=0 nosel="" key="no key sent"
+date() { cat "$D/t"; }\nsleep() { echo $(($(cat "$D/t") + \${1%s})) >"$D/t"; }\ndetail() { :; }
+tm() { case "$1" in send-keys) cat "$D/t" >>"$D/e" ;; *) if [ "$(cat "$D/t")" -ge ${at} ] && [ "$(wc -l <"$D/e")" -lt ${k} ]; then printf 'tick %s\\nKeep 1M\\nEnter to confirm, Esc to close\\n' "$(cat "$D/t")"; else echo '> status'; fi ;; esac; }
+${src.slice(a, z)}
+notice "$(tm capture-pane)" && shown=1 || shown=0; echo "$shown $nc $te $(cat "$D/t")"`, 'sim', d], { encoding: 'utf8' }), out = r.stdout;
+      assert.equal(r.status, 0, r.stderr);
+      const [shown, nc, te, end] = out.trim().split(' ').map(Number);
+      return { shown, nc, te, end };
+    };
+    for (const [at, k, start] of [[6, 1, 6], [27, 1, 6], [29, 1, 21], [26, 3, 6], [26, 3, 21]]) {
+      const r = sim(at, k, start), m = JSON.stringify([at, k, start, r]);
+      assert.deepEqual([r.shown, r.nc], [0, k], m);
+      assert.ok(r.end >= Math.max(30, r.te + 10) && r.end <= 60, m);
+    }
+    assert.deepEqual([sim(99, 1, 6).end, sim(99, 1, 6).nc], [30, 0]); // no notice: the verdict at 30 s, as before
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
 // A137 step 6 (2026-12-20): the VM's claude had never finished its first run, so verify's interactive session ended at
 // the first-run connection test. The setup marks the first run done, also in a file an earlier setup already trusted.
 test('A137 first run: the setup marks it done in an already trusted file; without the mark the interactive check FAILs', () => {
@@ -3424,13 +3485,13 @@ test('vm-bundle fix 1 items 2 and 8: consent text under a selected Yes: no Enter
   assert.ok(caps() >= 9, `${caps()} reads`); // 8 to the prompt, then the verdict's
   assert.match(a.out, /Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down/, a.out);
   // no prompt: claude's own screen from the first read: no key, a pass (fix round 2 item 3: the screen is read on to
-  // 20 s, 16 reads at most, then the verdict's)
+  // 20 s, 16 reads at most, then 25 at most for a notice (A137), then the verdict's)
   fs.writeFileSync(f('log'), '');
   a = verify('login', ['tmux-noprompt']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^verify: planted settings, interactive: ok$/m, a.out);
   assert.equal(count('Enter') + count('Down'), 0, log().join('\n'));
-  assert.ok(caps() > 2 && caps() <= 17, `${caps()} reads`);
+  assert.ok(caps() > 2 && caps() <= 58, `${caps()} reads`);
   assert.doesNotMatch(a.out, /Enter sent on/);
   assert.deepEqual(changed(before, tidy()), []);
 });
@@ -3453,8 +3514,8 @@ test('vm-bundle fix 2 items 3 and 4: a warning before a prompt at 12 s, a prompt
     assert.match(a.out, /^verify: {3}interactive: Enter sent on '\?\?\? 1\. Yes, I trust this folder' after 0 Down$/m, `${fault}\n${a.out}`);
     assert.equal(count('Enter'), 1, `${fault}\n${log().join('\n')}`);
     assert.equal(count('Down'), 0, `${fault}\n${log().join('\n')}`);
-    // the Enter after two equal reads of the whole prompt (warn: the 8th and 9th; partial: the 2nd and 3rd), then the verdict's
-    assert.equal(caps(), reads + 1, `${fault}: ${caps()} reads`);
+    // the Enter after two equal reads of the whole prompt (warn: the 8th and 9th; partial: the 2nd and 3rd), 25 for a notice (A137; the test's clock stands still), then the verdict's
+    assert.equal(caps(), reads + 41 + 1, `${fault}: ${caps()} reads`);
   }
   fs.writeFileSync(f('log'), '');
   const a = verify('login', ['tmux-trust-flicker']);
