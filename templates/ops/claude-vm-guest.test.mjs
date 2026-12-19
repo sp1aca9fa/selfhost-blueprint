@@ -112,7 +112,10 @@ esac`,
   pnpm: `echo "pnpm $* in \${PWD##*/} CI=$CI store=\${npm_config_store_dir##*/}" >>"$FAKE/pnpm-log"
 ! grep -qx "\${PWD##*/} $1" "$FAKE/pnpm-fail" 2>/dev/null`,
   ps: 'echo "  2048 /usr/bin/tmux"; echo " 524288 /home/claude/.local/bin/claude remote-control --name saku"; echo " 1024 bash"',
-  'systemd-tmpfiles': 'echo "systemd-tmpfiles $*" >>"$FAKE/log"',
+  // the phone terminal's: as the real one, it fails while its group is not made (A137 step 5, 2026-12-20)
+  'systemd-tmpfiles': `echo "systemd-tmpfiles $*" >>"$FAKE/log"
+case "$*" in *claude-term.conf) [ -f "$FAKE/vmterm-made" ] || { echo "Failed to resolve group 'claude-term': No such process" >&2; exit 65; }
+  mkdir -p "$GUEST_ROOT/run/claude-term" ;; esac`,
   // W107 chunk C: the guest wall's load, logged with the file's proxy line; fails with $FAKE/nft-fail.
   nft: `echo "nft $* $(grep -c 'tcp dport' "\${@: -1}" 2>/dev/null)" >>"$FAKE/log"; [ ! -f "$FAKE/nft-fail" ]`,
   // fix 1b item 25: the diversion of /usr/bin/git as a state file; nothing on disk is renamed.

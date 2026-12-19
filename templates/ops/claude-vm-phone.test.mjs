@@ -383,6 +383,10 @@ test('a123 sshd_apply: cut off between the swap and the reload, the exit trap pu
 });
 
 // --- the route's setup (term-setup.sh) and phone-off, through guest-setup.sh's own code on a stub tree ---
+// As the real one: a group that does not exist yet fails the run (A137 step 5, 2026-12-20).
+const TMPFILES = `echo "systemd-tmpfiles $*" >>"$FAKE/log"
+case "$*" in *claude-term.conf) grep -q "^groupadd .* claude-term$" "$FAKE/log" || [ -f "$FAKE/vmterm-made" ] || { echo "Failed to resolve group 'claude-term': No such process" >&2; exit 65; }
+  mkdir -p "$GUEST_ROOT/run/claude-term" ;; esac`;
 function guestTree() {
   const R = join(T, 'root'), F = join(T, 'fake'), B = join(T, 'bin'), L = join(T, 'lib');
   fs.cpSync(GUEST, L, { recursive: true });
@@ -397,7 +401,7 @@ function guestTree() {
   exe(join(B, 'groupadd'), 'echo "groupadd $*" >>"$FAKE/log"');
   exe(join(B, 'useradd'), 'echo "useradd $*" >>"$FAKE/log"; : >"$FAKE/vmterm-made"');
   exe(join(B, 'sudo'), '[ "$*" = "-l -U vmterm" ] && echo "User vmterm is not allowed to run sudo on vm."');
-  exe(join(B, 'systemd-tmpfiles'), 'echo "systemd-tmpfiles $*" >>"$FAKE/log"');
+  exe(join(B, 'systemd-tmpfiles'), TMPFILES);
   return { R, F, B, L, D: join(R, 'etc/ssh/sshd_config.d/10-claude-vm.conf'), K: join(R, 'etc/ssh/authorized_keys/vmterm') };
 }
 function term(g, body, args = []) {
@@ -423,6 +427,18 @@ test('a123 term setup: the files, one conf per repo with the unit PATH, the acco
   assert.ok(a.log.includes('groupadd -f --system claude-term'));
   assert.ok(a.log.includes('systemd-tmpfiles --create /etc/tmpfiles.d/claude-term.conf'));
   assert.ok(!a.log.some((l) => /^systemctl (enable|start)/.test(l)), 'setup never starts or enables a term unit');
+  // the socket folder: made after its group; left alone when there; made again when gone though the conf is in place
+  // (a run that stopped between the two)
+  assert.ok(a.log.indexOf('groupadd -f --system claude-term') < a.log.indexOf('systemd-tmpfiles --create /etc/tmpfiles.d/claude-term.conf'));
+  const made = () => read(join(g.F, 'log')).split('\n').filter((l) => l.startsWith('systemd-tmpfiles')).length;
+  assert.equal(made(), 1);
+  a = term(g, 'term_files; term_account');
+  assert.equal(a.code, 0, a.out);
+  assert.equal(made(), 1);
+  fs.rmdirSync(join(g.R, 'run/claude-term'));
+  a = term(g, 'term_files; term_account');
+  assert.equal(a.code, 0, a.out);
+  assert.equal(made(), 2);
   // a repo gone from RC_REPOS: its conf removed
   w(join(g.R, 'etc/claude-vm/term/gone.conf'), 'x');
   a = term(g, 'term_files');

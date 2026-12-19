@@ -17,7 +17,7 @@ term_files() {
   CHANGED=$((c0 | CHANGED))
   c0="$CHANGED"; CHANGED=0
   put "$GLIB/claude-term.tmpfiles" "$R/etc/tmpfiles.d/claude-term.conf" 644
-  [ "$CHANGED" = 0 ] || systemd-tmpfiles --create /etc/tmpfiles.d/claude-term.conf
+  TERM_TMPF="$CHANGED" # the folder itself: term_account, once its group exists
   CHANGED=$((c0 | CHANGED))
   [ "$(readlink "$R/usr/local/sbin/claude-term-attach" 2>/dev/null)" = "$GLIB/claude-term-attach.sh" ] ||
     { CHANGED=1; [ -d "$R/usr/local/sbin" ] || mkdir -p "$R/usr/local/sbin"; ln -sfn "$GLIB/claude-term-attach.sh" "$R/usr/local/sbin/claude-term-attach"; }
@@ -44,6 +44,8 @@ term_files() {
 }
 # term_account: group claude-term (the socket folder's) and the system user vmterm (shell /bin/sh so sshd runs its
 # forced command, home root's and empty, password locked), groups exactly "vmterm claude-term", no sudo. Both modes.
+# Then the socket folder /run/claude-term, which needs that group: made when its conf changed (TERM_TMPF, from
+# term_files, which runs first) or when it is missing (a run that stopped in between).
 term_account() {
   local s
   if ! id vmterm >/dev/null 2>&1; then
@@ -58,6 +60,10 @@ term_account() {
   [ "$(id -nG vmterm)" = "vmterm claude-term" ] || fail "vmterm is in groups '$(id -nG vmterm)', not exactly vmterm claude-term"
   s="$(sudo -l -U vmterm 2>&1)" || true
   grep -q "is not allowed to run sudo" <<<"$s" || fail "sudo -l -U vmterm does not say 'not allowed': $(head -1 <<<"$s")"
+  if [ "${TERM_TMPF:-0}" = 1 ] || [ ! -d "$R/run/claude-term" ]; then
+    CHANGED=1
+    systemd-tmpfiles --create /etc/tmpfiles.d/claude-term.conf || fail "systemd-tmpfiles could not make /run/claude-term"
+  fi
 }
 # term_host: the box's address, from 10-claude-vm.conf's one AllowUsers line (cloud-init's, user-data.tmpl), which
 # must be exactly "AllowUsers vmadmin@<ip> vmfetch@<ip>" with or without " vmterm@<ip>"; anything else stops the
