@@ -16,6 +16,9 @@ if [ -r "$NETDEV" ]; then
   done <"$NETDEV"
 fi
 if [ "$ifs" = "lo " ]; then exec "$BASH_BIN" "$@"; fi
-"$LOGGER" -t claude-term-shell refused
+# (a123 triage 2 fix 1) the refusal's kind, so verify tells its own probes from anything else: bang for step 8's `!`
+# probe (its file name), hook for a managed hook (step 9 needs none refused), other for the rest (only reported)
+k=other; case "$*" in *.term-bang-*) k=bang ;; */etc/claude-code/hooks/dispatch*) k=hook ;; esac
+"$LOGGER" -t claude-term-shell "refused kind=$k"
 echo "claude-vm: no shell outside the sandbox on Claude's terminal from the phone (interfaces: ${ifs:-unreadable})" >&2
 exit 126

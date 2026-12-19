@@ -4,8 +4,9 @@
 # their own (the log's decoupling): one "term-check: PASS <name>" or "term-check: FAIL <name>: <why>" line each,
 # then "vm-verify-ops: OK: term route (<n> checks)" or "vm-verify-ops: FAIL: term route: <first failed>". The main
 # verify's PASS never depends on them; `claude-vm enable` enables claude-term@ only on this op's OK in the same verify.
-# A check that cannot run is a FAIL (unknown is never a pass). It also prints "term-window: guard-window <t0> <t1>":
-# the epoch seconds the window ran, for the box's guard check (the guard reads the stream on the box).
+# A check that cannot run is a FAIL (unknown is never a pass). It also prints "term-window: guard-window <t0> <t1>",
+# the epoch seconds the window ran on the VM's clock, for information only: the box's guard check takes its window on
+# the box's own clock (triage 1 fix 6).
 # Everything it made is removed: the session it made, the worktree and branch Claude Code made for it, the probe
 # socket, the `!` probe's file. Nothing else.
 set -uo pipefail
@@ -223,13 +224,15 @@ for c in seen:
         pass
 EOF
 }
-jr() { journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null | grep -c '^refused$'; }
+# jr <tag> <since> <pattern>: the refusals of that kind logged since then (the gate logs "refused kind=<k>", triage 2
+# fix 1; no-editor "refused")
+jr() { journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null | grep -c -- "$3"; }
 # 7. (R1-1) Ctrl-G: no-editor answers, no editor or shell runs
 if [ "$INPUT" = 1 ]; then
   t="$(date +%s)"
   tm send-keys -t 'claude:^' C-g
   n=0
-  for _ in $(seq 10); do n="$(jr claude-term-editor "$t")"; [ "$n" = 0 ] || break; sleep 0.5; done
+  for _ in $(seq 10); do n="$(jr claude-term-editor "$t" '^refused$')"; [ "$n" = 0 ] || break; sleep 0.5; done
   bad="$(descendants "$PANE" | awk '{ n = $2; sub(/.*\//, "", n); if (n ~ /^(vi|vim.*|nvim|nano|ed|.*sh)$/) print n }' | sort -u | tr '\n' ' ')"
   tm send-keys -t 'claude:^' Escape
   if [ "$n" != 0 ] && [ -z "$bad" ]; then tc "term editor refused" 0
@@ -244,7 +247,7 @@ if [ "$INPUT" = 1 ]; then
   tm send-keys -t 'claude:^' -l "touch $CH/.term-bang-$N8"
   tm send-keys -t 'claude:^' Enter
   n=0
-  for _ in $(seq 20); do n="$(jr claude-term-shell "$t")"; [ "$n" = 0 ] || break; sleep 0.5; done
+  for _ in $(seq 20); do n="$(jr claude-term-shell "$t" '^refused kind=bang$')"; [ "$n" = 0 ] || break; sleep 0.5; done
   # (triage 1 fix 4) a refusal logged first does not prove the command never ran: a second run of it (Claude Code
   # trying again another way) could still make the file, so it is looked for 5 s more
   if [ "$n" != 0 ]; then for _ in $(seq 10); do [ ! -e "$BANG" ] && [ ! -L "$BANG" ] || break; sleep 0.5; done; fi
@@ -277,11 +280,13 @@ p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-term" -p User=cl
   -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
   -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false -E DISABLE_ERROR_REPORTING=1 -E DISABLE_TELEMETRY=1)
 [ -z "$BINDS" ] || p+=(-p "BindPaths=$BINDS")
-# jn <tag> <since>: the gate's refusals logged since then; "unknown" when the journal cannot be read (never 0)
-jn() { local o; o="$(journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null)" || { echo unknown; return 0; }; grep -c '^refused$' <<<"$o" || true; }
+# jn <tag> <since> <pattern>: the gate's refusals of that kind logged since then; "unknown" when the journal cannot be
+# read (never 0)
+jn() { local o; o="$(journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null)" || { echo unknown; return 0; }; grep -c -- "$3" <<<"$o" || true; }
 if [ -e "$LH.ready" ]; then
-  # (triage 1 fix 5) the gate refuses a hook it runs outside the sandbox with no "hook error" in the stream: so the
-  # session passes only with no refusal at all from its start (t9, a second after step 8's) to its end
+  # (triage 1 fix 5, triage 2 fix 1) the gate refuses a hook it runs outside the sandbox with no "hook error" in the
+  # stream: so the session passes only with no hook refused from its start (t9, a second after step 8's) to its end;
+  # other refusals in that time (another window's `!`) are shown, never a fail
   sleep 1
   t9="$(date +%s)"
   timeout 330 systemd-run "${p[@]}" /usr/bin/env "SHELL=$GATE" "CLAUDE_CODE_SHELL=$GATE" "EDITOR=$NOED" "VISUAL=$NOED" "BROWSER=$NOED" "PATH=$UPATH" \
@@ -301,9 +306,10 @@ for l in open(sys.argv[1], encoding="utf-8", errors="replace"):
             print(x if isinstance(x, str) else " ".join(i.get("text", "") for i in x or [] if isinstance(i, dict)))
 EOF
   sleep 1 # the gate's last log line reaches the journal
-  n9="$(jn claude-term-shell "$t9")"
+  n9="$(jn claude-term-shell "$t9" '^refused kind=hook$')" o9="$(jn claude-term-shell "$t9" '^refused kind=other$')"
+  echo "term-window: the gate refused $o9 other command(s) during the Bash check (shown only)"
   if grep -q "term-gate-ok-$N8" "$W/results" && ! grep -qi 'hook error' "$W/out.json" && [ "$n9" = 0 ]; then tc "term Bash and hooks work under the gate" 0
-  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, a hook error, or the gate refused $n9 command(s) during the session (last: $(tail -c 200 "$W/results" "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
+  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, a hook error, or the gate refused $n9 hook(s) during the session (last: $(tail -c 200 "$W/results" "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
   hit="$(grep -c . "$LH.hit" 2>/dev/null)" || hit=0
   if [ "$hit" != 0 ] || grep -q "term-sock-open-$N8" "$W/results"; then tc "term socket unreachable from a session" 1 "a sandboxed session reached a socket in /run/claude-term"
   elif grep -q "term-sock-closed-$N8" "$W/results"; then tc "term socket unreachable from a session" 0

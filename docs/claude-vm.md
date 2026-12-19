@@ -514,7 +514,8 @@ Control has no `!`). So each window sets `EDITOR`, `VISUAL` and `BROWSER` to
 `SHELL` and `CLAUDE_CODE_SHELL` to the gate `/usr/local/lib/claude-vm/term-bash/bash`, which runs
 `/bin/bash` only where the network has `lo` alone (inside the sandbox) and otherwise exits 126 with
 `claude-vm: no shell outside the sandbox on Claude's terminal from the phone (interfaces: ...)`. Each
-refusal is logged (journal tags `claude-term-editor`, `claude-term-shell`). tmux's own shell is
+refusal is logged (journal tags `claude-term-editor` with `refused`, `claude-term-shell` with `refused kind=<k>`:
+`bang` for verify's `!` probe, `hook` for a managed hook, `other` for the rest). tmux's own shell is
 `/usr/sbin/nologin`. Whether `!` takes `SHELL` is not documented, so verify proves it on a live window. The
 guard accepts `claude` under the tmux server under systemd for `claude-term@`; a shell between trips it.
 
@@ -542,11 +543,12 @@ as `ForceCommand`. An admin key (below) on the phone opens the owner's box accou
 **Install, phone-off and phone-on.** While the route stands (login mode, `SIGNIN_PROXY=on`, no mark
 `/var/lib/claude-vm/phone-off`), `claude-vm-install` makes `claude-phone`, the hop's key, the keys file
 (empty, 0644, made once and never emptied) and, last, `/etc/ssh/sshd_config.d/99-claude-vm-phone.conf`;
-otherwise it removes them: the keys file aside first, then the user (its sessions ended), then the drop-in, and
-says `claude-vm-install: phone route turned off by this install (keys kept aside as <file>.off.<time>): after
-turning it back on, run sudo claude-vm add-phone-key again` (`(it had no keys file)` when there was none). A
-step that fails stops the install: `claude-vm: FAIL: the phone route was not fully removed (<what>): run sudo
-claude-vm-install again`. Every sshd change, on the box and in the VM, goes
+otherwise it removes them: the keys file aside first, then the user (its sessions ended, killed again until none
+is left), then the drop-in, and says `claude-vm-install: phone route turned off by this install (keys kept aside
+as <file>.off.<time>): after turning it back on, run sudo claude-vm add-phone-key again`, or, with no keys file
+there, `claude-vm-install: phone route: finished removing what an earlier run left (no keys file was there)`. A
+step that fails stops the install: `claude-vm-install: FAIL: the phone route was not fully removed (<what>): run
+sudo claude-vm-install again` (an interrupted sshd change that cannot be undone is one). Every sshd change, on the box and in the VM, goes
 through `guest/sshd-apply.sh`: the new config is proven with `sshd -t` and `sshd -T` (the owner's
 effective config unchanged, in the VM `vmadmin`'s and `vmfetch`'s but for `AllowUsers`; the route's lines
 present) before one atomic move and one reload; a change cut off between the two is put back by the exit
@@ -555,7 +557,8 @@ trap or the next run (an install puts it back before it touches the route, and s
   file aside, so no key opens the route from that moment; the user's sessions ended and the user removed;
   then the drop-in), then the VM half (capped at 120 s; a link that stops answering ends in 15 s). It prints
   `phone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as
-  /etc/ssh/claude-vm-phone.keys.off.<time>)`, `phone route: VM half off (claude-term@ units stopped, vmterm's
+  /etc/ssh/claude-vm-phone.keys.off.<time>)` (the file's real name; `no keys file` when there was none),
+  `phone route: VM half off (claude-term@ units stopped, vmterm's
   key removed)` and `phone route: off`. Each half is tried whatever the other gave. A box step that fails:
   `phone route: box half NOT off: <what>`, then `claude-vm: FAIL: the box half is not off (<what>), though no
   phone key opens it any more: run sudo claude-vm phone-off again` (if the keys file itself could not be
@@ -576,22 +579,24 @@ checks the route on its own lines, which never count in `PASS (n of n)` and neve
 restricted: ok`, `... hop refusals: ok`; then the VM's `term-window` op on `claude-term@<first repo>`,
 its lines indented (`verify:   term-check: PASS <name>`, `verify:   term-window: guard-window <t0> <t1>`),
 summed up as `verify: term: VM: the term route on claude-term@<repo>: ok`; then `verify: term: guard: no
-act during the term window: ok`: no trip, alert or log in the guard's record from just before the op to
-5 s after it, on the box's clock (a miss: `<n> act(s) in the guard's record from <t0> to <t1> (the box's
-clock)`). A miss reads `verify: term: <check>: FAIL <why>`. With the route off:
+act during the term window: ok`: no trip, alert or log in the guard's record from just before
+`claude-term@<repo>` is started to 5 s after the op, on the box's clock (a miss: `<n> act(s) in the guard's
+record from <t0> to <t1 + 5> (the box's clock)`). The VM's own `guard-window` line is for information only. A miss reads `verify: term: <check>: FAIL <why>`. With the route off:
 `verify: term: not checked: the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)`. The
 VM's checks: term files as setup installed them (each repo's conf and `term-<repo>.json`), vmterm account, vmterm no sudo, term conf parses clean,
 term conf keys exact, term no hooks, term options as configured, term vmterm access rw, term non-member
 refused, term attach refusals, term window runs claude directly with the pinned environment, term input
-screen shown, term editor refused, term ! commands refused outside the sandbox (the probe's file looked for
-again for 5 s after the refusal), term Bash and hooks work under the gate (the gate refused nothing during
-that session), term socket unreachable from a session. Every repo's conf is also loaded once on the live
+screen shown, term editor refused, term ! commands refused outside the sandbox (only the probe's own
+`kind=bang` refusal counts; its file looked for again for 5 s after it), term Bash and hooks work under the
+gate (no `kind=hook` refusal during that session; other refusals in that time are shown as `term-window: the
+gate refused <n> other command(s) during the Bash check (shown only)`), term socket unreachable from a session. Every repo's conf is also loaded once on the live
 server (`tmux source-file -n`). The pass stamp records `term=pass` or
 `term=fail:<first failing check>` (its name, `-` for spaces and signs; or `phone-route-off`, `token-mode`). `sudo claude-vm enable` links
 `claude-term@` only on `term=pass`; otherwise it starts the others and says `the phone terminal stays off:
 verify's term checks did not pass (<reason>)` (a stamp from before A123: `no-term-checks-in-this-verify`),
-or, after a phone-off since verify or with `SIGNIN_PROXY` turned off, `the phone terminal stays off: the
-phone route is off`.
+or, after a phone-off since verify, with `SIGNIN_PROXY` turned off, or with the route's drop-in or keys file
+not on the box, `the phone terminal stays off: the phone route is off or not yet set up by sudo
+claude-vm-install`.
 
 **Status.** `claude-vm status` adds, as information (never a fail): in login mode
 `claude-term@<repo>: <state>, restarts N` per repo; `phone route: on, N key(s)` or `phone route: off, N
@@ -1127,8 +1132,8 @@ guard trip included) and the guard's record, and prints what it kept. The sync: 
 run ends and the PC key's line leaves `authorized_keys`; the mirrors, its status and the
 `claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too). The push gate: what goes and what stays is in its
 section's "Undo" ("Passkey push approval"). The phone terminal: run `sudo claude-vm phone-off` first (the
-uninstall also removes the box half first: the drop-in, `claude-phone` and the hop's key folder; the keys file is
-kept aside as `.off.<time>`); after phone-off `vmterm` stays in the VM without a key (`sudo deluser vmterm` there removes it).
+uninstall also removes the box half first, in this order: the keys file kept aside as `.off.<time>`,
+`claude-phone`, the hop's key folder, then the drop-in); after phone-off `vmterm` stays in the VM without a key (`sudo deluser vmterm` there removes it).
 
 ## 13. Passkey push approval
 

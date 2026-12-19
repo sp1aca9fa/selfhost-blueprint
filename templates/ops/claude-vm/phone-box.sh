@@ -83,12 +83,14 @@ ph_remove() {
   if getent passwd "$PH_USER" >/dev/null; then
     PH_CH=1
     act pkill -KILL -u "$PH_USER" || true
-    if [ "$DRY" != 1 ]; then for ((i = 0; i < 10; i++)); do pgrep -u "$PH_USER" >/dev/null 2>&1 || break; sleep 0.5; done; fi
+    # (triage 2 fix 2) killed again each pass: a session that forked between the kill and the check is not waited on
+    if [ "$DRY" != 1 ]; then for ((i = 0; i < 10; i++)); do act pkill -KILL -u "$PH_USER" || true; pgrep -u "$PH_USER" >/dev/null 2>&1 || break; sleep 0.5; done; fi
     act userdel "$PH_USER" || { PH_WHY="the user $PH_USER could not be removed (userdel above)"; return 1; }
   fi
   if [ -d "$PH_HOME" ]; then PH_CH=1; act rm -rf "$PH_HOME" || { PH_WHY="${PH_HOME#"$R"} could not be removed"; return 1; }; fi
-  # (fix 7) a marker left by a cut-off apply is undone here too, even when there is no drop-in to remove
-  [ "$DRY" = 1 ] || sshd_recover || true
+  # (fix 7) a marker left by a cut-off apply is undone here too, even when there is no drop-in to remove; one that
+  # cannot be undone stops here (triage 2 fix 3: the drop-in it names may be back after a later reload)
+  [ "$DRY" = 1 ] || sshd_recover || { PH_WHY="an interrupted sshd change could not be undone (above)"; return 1; }
   if [ -e "$PH_DROP" ]; then
     PH_CH=1
     if [ "$DRY" = 1 ]; then echo "would remove ${PH_DROP#"$R"} (proven with sshd -T first, then ssh reloaded)"

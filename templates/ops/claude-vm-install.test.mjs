@@ -2174,6 +2174,21 @@ test('a123 the phone route: login mode with SIGNIN_PROXY=on installs it (user, h
   assert.doesNotMatch(sshdT('claude-phone'), /forcecommand/);
   // off again: nothing turned off, no line
   assert.doesNotMatch(installed().out, /phone route turned off/);
+  // (triage 2 fix 6) what an earlier run left (here the user), with no keys file: removed, and said so as such
+  w(f('phone-user'));
+  const left = installed();
+  assert.match(left.out, /^claude-vm-install: phone route: finished removing what an earlier run left \(no keys file was there\)$/m);
+  assert.doesNotMatch(left.out, /turned off by this install/);
+  assert.ok(!fs.existsSync(f('phone-user')));
+});
+
+test('a123 the phone route (triage 2 fix 3): an interrupted sshd change that cannot be undone stops the removal and the install, naming it', () => {
+  installed();
+  w(r('var/lib/claude-vm/sshd-apply.pending'), `dest=${r(PHDROP)}\nold=1\n`);
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /sshd-apply: WARN: \/var\/lib\/claude-vm\/sshd-apply\.pending without its saved copy: left for a person/);
+  assert.match(a.out, /^claude-vm-install: FAIL: the phone route was not fully removed \(an interrupted sshd change could not be undone \(above\)\): run sudo claude-vm-install again$/m);
 });
 
 test('a123 the phone route (triage 1 fix 7): a marker left by a cut-off sshd change, with the drop-in equal, is undone first and the drop-in placed again', () => {
@@ -2213,17 +2228,22 @@ test('a123 add-phone-key, phone-off and phone-on: Claude\'s terminal only, never
   fs.writeFileSync(f('log'), '');
   a = cli(['phone-off'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(a.out, "phone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as /etc/ssh/claude-vm-phone.keys.off.<time>)\nphone route: VM half off (claude-term@ units stopped, vmterm's key removed)\nphone route: off\n");
+  // (triage 2 fix 7) the name printed is the file the keys went to
+  const moved = fs.readdirSync(r('etc/ssh')).filter((n) => n.startsWith('claude-vm-phone.keys.off.'));
+  assert.equal(moved.length, 1, moved.join(' '));
+  assert.equal(a.out, `phone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as /etc/ssh/${moved[0]})\nphone route: VM half off (claude-term@ units stopped, vmterm's key removed)\nphone route: off\n`);
+  assert.match(read(r(`etc/ssh/${moved[0]}`)), /phone-\d{8}$/m);
   assert.ok(fs.existsSync(r('var/lib/claude-vm/phone-off')));
   assert.ok(sshLog().some((l) => / sudo \/usr\/local\/lib\/claude-vm\/guest-setup\.sh --phone-off$/.test(l)));
   assert.ok(!fs.existsSync(r(PHDROP)) && !fs.existsSync(r(PHKEYS)) && !fs.existsSync(r(PHHOME)));
-  assert.deepEqual(log().filter((l) => /^(pkill|userdel)/.test(l)), ['pkill -KILL -u claude-phone', 'userdel claude-phone']);
+  // one kill before the wait and one in its first pass (triage 2 fix 2), then userdel
+  assert.deepEqual(log().filter((l) => /^(pkill|userdel)/.test(l)), ['pkill -KILL -u claude-phone', 'pkill -KILL -u claude-phone', 'userdel claude-phone']);
   assert.equal(fs.readdirSync(r('etc/ssh')).filter((n) => n.startsWith('claude-vm-phone.keys.off.')).length, 1);
   // again: safe; the VM not confirming: the box half still off, the run fails naming the retry
   w(f('poff-fail'));
   a = cli(['phone-off'], root);
   assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /^phone route: box half off .*\nphone route: VM half NOT confirmed off: /);
+  assert.match(a.out, /^phone route: box half off \(no sshd drop-in, no user claude-phone; no keys file\)\nphone route: VM half NOT confirmed off: /);
   assert.match(a.out, /the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again once claude-vm answers/);
   fs.rmSync(f('poff-fail'));
   // the next install keeps the route off and turns the VM's half off again; add-phone-key refused
@@ -2269,6 +2289,19 @@ test('a123 phone-off (triage 1 fixes 1 and 2): the keys and the user go first, w
   assert.equal(a.code, 1, a.out);
   assert.doesNotMatch(a.out, /no user claude-phone/);
   assert.match(a.out, /^phone route: box half NOT off: the user claude-phone could not be removed \(userdel above\)$/m);
+  exe(join(BIN, 'userdel'), FAKES.userdel);
+  // (triage 2 fix 2) a session that outlives the first kill: killed again in each pass of the wait, then userdel works
+  w(f('phone-user'));
+  w(r(PHKEYS), KL);
+  fs.writeFileSync(f('log'), '');
+  const kills = 'grep -c "^pkill -KILL -u claude-phone$" "$FAKE/log"';
+  exe(join(BIN, 'pgrep'), `[ "$(${kills})" -lt 3 ]`);
+  exe(join(BIN, 'userdel'), `echo "userdel $*" >>"$FAKE/log"; [ "$(${kills})" -ge 3 ] || exit 8; rm -f "$FAKE/phone-user"`);
+  a = cli(['phone-off'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /^phone route: box half off \(no sshd drop-in, no user claude-phone; keys kept aside as /m);
+  assert.deepEqual(log().filter((l) => /^(pkill|userdel)/.test(l)), ['pkill -KILL -u claude-phone', 'pkill -KILL -u claude-phone', 'pkill -KILL -u claude-phone', 'userdel claude-phone']);
+  exe(join(BIN, 'pgrep'), FAKES.pgrep);
   exe(join(BIN, 'userdel'), FAKES.userdel);
   // the VM not answering (ssh hangs): the box half is off before the VM is asked, and the VM's call ends (capped at
   // 120 s, here 3 s through a timeout that records its arguments)
@@ -2812,6 +2845,11 @@ case "$c" in
     [ -f "$FAKE/no-connend" ] || printf '{"t":"connend","proto":"tcp","src":"192.168.123.10","dst":"203.0.113.3","dport":443,"out_b":120,"in_b":4000,"now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
     [ -f "$FAKE/no-allow4" ] || : >"$FAKE/allow4-filled"
     [ ! -f "$FAKE/ssh-fail" ] ;;
+  # (triage 2 fix 5) $FAKE/term-act-start: the guard acts while claude-term@ starts; the op begins the next second
+  *"systemctl start --quiet claude-term@"*) [ ! -f "$FAKE/term-act-start" ] || { n="$(date +%s)"; mkdir -p "$BOX_ROOT/var/log/claude-vm-guard"
+    echo '{"time":'"$n"',"act":["alert","mem","x"],"mode":"login"}' >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"
+    while [ "$(date +%s)" = "$n" ]; do :; done; }
+    [ ! -f "$FAKE/ssh-fail" ] ;;
   *) [ ! -f "$FAKE/ssh-fail" ] ;;
 esac`;
 // verify's step 5 as the owner: the box-push checks and the bundle answer from $FAKE (each has its own tests).
@@ -2889,12 +2927,23 @@ test('a123 verify: the phone route\'s checks give term=pass or the first failing
   assert.ok(sshLog().at(-1).endsWith(` ${UOFF(TMU)} && ${UON(`${RCU} ${TERMU}`)}`), sshLog().at(-1));
   // each failing piece: verify still passes with the same count; term= names the first failing check
   // (triage 1 fix 3) a phone-off since verify: the phone terminal stays off
+  const stayOff = 'the phone terminal stays off: the phone route is off or not yet set up by sudo claude-vm-install\nenabled 3 units\n';
   w(r('var/lib/claude-vm/phone-off'));
   e = cli(['enable'], root);
-  assert.deepEqual(e, { code: 0, out: 'the phone terminal stays off: the phone route is off\nenabled 3 units\n' });
+  assert.deepEqual(e, { code: 0, out: stayOff });
   assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${TMU} ${TERMU}`)} && ${UON(RCU)}`), sshLog().at(-1));
   fs.rmSync(r('var/lib/claude-vm/phone-off'));
+  // (triage 2 fix 4) the route on but not set up on the box (no drop-in, or no keys file): the phone terminal stays off
+  for (const p of [PHDROP, PHKEYS]) {
+    fs.renameSync(r(p), r(`${p}.x`));
+    e = cli(['enable'], root);
+    assert.deepEqual(e, { code: 0, out: stayOff }, p);
+    assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${TMU} ${TERMU}`)} && ${UON(RCU)}`), sshLog().at(-1));
+    fs.renameSync(r(`${p}.x`), r(p));
+  }
   const cases = [
+    // (triage 2 fix 5) an act while claude-term@ starts, before the op: in the window
+    [() => w(f('term-act-start')), 'guard--no-act-during-the-term-window'],
     // (triage 1 fix 6) the window on the box's clock: an act after the VM's window but within the op still fails it
     [() => w(f('term-act-late')), 'guard--no-act-during-the-term-window'],
     [() => w(f('term-act')), 'guard--no-act-during-the-term-window'],

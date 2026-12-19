@@ -205,7 +205,14 @@ test('a123 gate: runs bash in a namespace with only lo (the sandbox), refuses wi
     assert.equal(g.code, 126, what);
     assert.equal(g.out, '', what);
     assert.match(g.err, /^claude-vm: no shell outside the sandbox on Claude's terminal from the phone/, what);
-    assert.equal(g.logged, '-t claude-term-shell refused\n', what);
+    assert.equal(g.logged, '-t claude-term-shell refused kind=other\n', what);
+  }
+  // (triage 2 fix 1) the refusal's kind: step 8's `!` probe, a managed hook, anything else
+  for (const [args, k] of [[['-c', 'touch /home/claude/.term-bang-0a1b2c3d'], 'bang'], [['-c', '/usr/bin/env -i PATH=/usr/bin:/bin /etc/claude-code/hooks/dispatch base stop-gate.mjs || true'], 'hook'],
+    [['-c', 'echo /home/claude/.term-bang-x /etc/claude-code/hooks/dispatch'], 'bang'], [['-l', '-c', 'cat /etc/claude-code/hooks/x'], 'other']]) {
+    const g = gate(HEAD + IF('lo') + IF('enp1s0'), args);
+    assert.equal(g.code, 126, k);
+    assert.equal(g.logged, `-t claude-term-shell refused kind=${k}\n`, args.join(' '));
   }
   const v = gate(HEAD + IF('enp1s0'), ['--version']);
   assert.equal(v.code, 0);
@@ -590,33 +597,50 @@ test('a123 term-window static checks (triage 1 fix 9): every repo in /etc/claude
   assert.match(part('# 1. (R1-9)', '# 2. refusals'), /for x in "\$\{TRS\[@\]\}"; do\n  o="\$\(tm source-file -n "\/etc\/claude-vm\/term\/\$x\.conf" 2>&1\)"; rc=\$\?/);
 });
 
-test('a123 term-window step 8 (triage 1 fix 4): a refusal logged, then the `!` probe\'s file made a second later, is a FAIL', () => {
+test('a123 term-window step 8 (triage 1 fix 4, triage 2 fix 1): a refusal logged, then the `!` probe\'s file made a second later, is a FAIL; only the probe\'s own refusal counts', () => {
   const s8 = part('# 8. (D7)', 'T1="$(date +%s)"');
-  const pre = `${TCS}INPUT=1 BANG="$T/bang" CH=/home/claude N8=0a1b2c3d\njr() { echo 1; }\n`;
+  // the op's own jr, the journal a stub that prints $T/j8
+  const jr = TV.match(/^jr\(\) \{.*\}$/m)[0];
+  const pre = `${TCS}INPUT=1 BANG="$T/bang" CH=/home/claude N8=0a1b2c3d\njournalctl() { cat "$T/j8"; }\n${jr}\n`;
+  w(join(T, 'j8'), 'refused kind=bang\n');
   let o = step(`${pre}tm() { case "$*" in *" Enter") ( sleep 1; : >"$BANG" ) & ;; esac; }\n${s8}`);
   assert.match(o, /^FAIL term ! commands refused outside the sandbox: a `!` command ran outside Claude's sandbox/m, o);
   fs.rmSync(join(T, 'bang')); // (the op's exit trap removes it)
   o = step(`${pre}tm() { :; }\n${s8}`);
   assert.match(o, /^PASS term ! commands refused outside the sandbox$/m, o);
+  // another command refused (not the probe's): inconclusive, never a pass
+  w(join(T, 'j8'), 'refused kind=other\nrefused kind=hook\n');
+  o = step(`${pre}sleep() { :; }\ntm() { :; }\n${s8}`);
+  assert.match(o, /^FAIL term ! commands refused outside the sandbox: `!` probe inconclusive: no file and no refusal logged$/m, o);
+  assert.match(TV, /n="\$\(jr claude-term-editor "\$t" '\^refused\$'\)"/);
 });
 
-test('a123 term-window step 9 (triage 1 fix 5): a gate refusal during the session is a FAIL naming the count; an unreadable journal is never a pass', () => {
+test('a123 term-window step 9 (triage 1 fix 5, triage 2 fix 1): a hook refused during the session is a FAIL naming the count; another refusal is shown only; an unreadable journal is never a pass', () => {
   const s9 = part('# 9. (D7)', 'if [ -z "$FIRST" ]; then echo "$NAME: OK');
   const pre = `${TCS}R="" CH=/home/claude H="$T/h" TR=saku N8=0a1b2c3d W="$T/w" LH="$T/lh" PSOCK="$T/ps" GATE=/g NOED=/n UPATH=/usr/bin CLAUDE=/c\n` +
     'mkdir -p "$W"; : >"$LH.ready"\nAS=(true)\nbind_paths() { :; }\ntimeout() { shift; "$@"; }\n' +
     `systemd-run() { echo '{"message": {"content": [{"type": "tool_result", "content": "term-gate-ok-0a1b2c3d term-sock-closed-0a1b2c3d"}]}}'; }\n` +
-    'journalctl() { [ ! -f "$T/jfail" ] || return 1; [ ! -f "$T/refused" ] || echo refused; }\n';
+    'journalctl() { [ ! -f "$T/jfail" ] || return 1; cat "$T/j9" 2>/dev/null || true; }\n';
   const ok = /^PASS term Bash and hooks work under the gate$/m;
   let o = step(pre + s9);
   assert.match(o, ok, o);
   assert.match(o, /^PASS term socket unreachable from a session$/m, o);
-  w(join(T, 'refused'));
+  assert.match(o, /^term-window: the gate refused 0 other command\(s\) during the Bash check \(shown only\)$/m, o);
+  // another command refused (kind=other) with the token: a pass, the count shown
+  w(join(T, 'j9'), 'refused kind=other\n');
   o = step(pre + s9);
-  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused 1 command\(s\) during the session/m, o);
-  fs.rmSync(join(T, 'refused'));
+  assert.match(o, ok, o);
+  assert.match(o, /^term-window: the gate refused 1 other command\(s\) during the Bash check \(shown only\)$/m, o);
+  // a hook refused: a FAIL naming the count
+  w(join(T, 'j9'), 'refused kind=other\nrefused kind=hook\n');
+  o = step(pre + s9);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused 1 hook\(s\) during the session/m, o);
+  fs.rmSync(join(T, 'j9'));
   w(join(T, 'jfail'));
   o = step(pre + s9);
-  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused unknown command\(s\) during the session/m, o);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused unknown hook\(s\) during the session/m, o);
+  assert.match(o, /^term-window: the gate refused unknown other command\(s\)/m, o);
+  fs.rmSync(join(T, 'jfail'));
   assert.match(s9, /sleep 1\n  t9="\$\(date \+%s\)"\n  timeout 330 systemd-run/);
 });
 

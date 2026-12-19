@@ -270,7 +270,7 @@ admin is refused (`make a second key in Termius for Claude's terminal; nothing a
 `!` and an editor are refused outside Claude's sandbox. Verify checks it on its own `verify: term:` lines,
 which never fail verify; `enable` starts it only when they passed and the route is on, else says `the phone
 terminal stays off: verify's term checks did not pass (<reason>)` or `the phone terminal stays off: the phone
-route is off`. Detail: [claude-vm.md](claude-vm.md) section 5.
+route is off or not yet set up by sudo claude-vm-install`. Detail: [claude-vm.md](claude-vm.md) section 5.
 
 **The guard.** Catches a stolen sign-in. Inside the VM, its audit system (run by root) records who
 reads the sign-in, any read of another program's memory and changes to the walls, the audit rules and
@@ -333,7 +333,7 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | Sign-in or token gone | `claude-vm signin` (token mode: `claude-vm set-token`). |
 | Phone lost or stolen | `sudo claude-vm phone-off` (ends `phone route: off`; the box half goes first, so the phone's key stops working even while the VM does not answer). A `FAIL` saying the box half is off: run it again once the VM answers. A `FAIL` saying the box half is not off: run it again; if it names `sudo mv ... /root/`, run that first, then tell Claude. If it kept an admin key: remove its `phone` line from `~/.ssh/authorized_keys` (`claude-vm status` lists it as `phone admin key SHA256:...`). A new phone: `sudo claude-vm phone-on`, `sudo claude-vm-install`, `sudo claude-vm verify`, `sudo claude-vm enable`, then `sudo claude-vm add-phone-key` with its key |
 | `the phone terminal stays off: verify's term checks did not pass (...)` (from `enable`) | Remote Control runs as usual; tell Claude with the `verify: term:` lines. |
-| `the phone terminal stays off: the phone route is off` (from `enable`) | Expected after `phone-off` or with `SIGNIN_PROXY=off`. To bring it back: the new-phone steps in the row above. |
+| `the phone terminal stays off: the phone route is off or not yet set up by sudo claude-vm-install` (from `enable`) | Expected after `phone-off` or with `SIGNIN_PROXY=off`. To bring it back: the new-phone steps in the row above. Otherwise: `sudo claude-vm-install`, `sudo claude-vm verify`, `sudo claude-vm enable`. |
 | `phone route turned off by this install (...)` (from `claude-vm-install`) | Expected when you ran `phone-off` or turned `SIGNIN_PROXY` off. After turning it back on, add the phone's key again with `sudo claude-vm add-phone-key`. |
 | "the box's Claude sign-in was refused by Anthropic" (`SIGNIN_PROXY=on`) | `sudo claude-vm signin`. |
 | "claude-signin-proxy.service is not running" or "the sign-in proxy logged: ..." | Tell Claude with `sudo claude-vm status`. |

@@ -644,7 +644,7 @@ else
   # again. Only real runs (a dry run printed what it would do).
   if [ "$PH_CH" = 1 ] && [ "$DRY" = 0 ]; then
     if [ -n "$PH_ASIDE" ]; then echo "$NAME: phone route turned off by this install (keys kept aside as ${PH_ASIDE#"$R"}): after turning it back on, run sudo claude-vm add-phone-key again"
-    else echo "$NAME: phone route turned off by this install (it had no keys file): after turning it back on, run sudo claude-vm add-phone-key"; fi
+    else echo "$NAME: phone route: finished removing what an earlier run left (no keys file was there)"; fi
   fi
 fi
 

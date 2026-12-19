@@ -630,7 +630,9 @@ case "$cmd" in
     [ "$me" = root ] || fail "run with sudo"
     mkdir -p "${PH_OFF%/*}" && : >"$PH_OFF" || fail "cannot write $PH_OFF"
     bok=0
-    if ph_remove; then echo "phone route: box half off (no sshd drop-in, no user $PH_USER; keys kept aside as ${PH_KEYS#"$R"}.off.<time>)"
+    if ph_remove; then
+      if [ -n "$PH_ASIDE" ]; then k="keys kept aside as ${PH_ASIDE#"$R"}"; else k="no keys file"; fi
+      echo "phone route: box half off (no sshd drop-in, no user $PH_USER; $k)"
     else bok=1; echo "phone route: box half NOT off: $PH_WHY"; fi
     vok=0
     o="$(timeout 120 ssh "${SSHO[@]}" -o BatchMode=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "vmadmin@$VM_IP" \
@@ -1368,10 +1370,11 @@ PY
       done
       tcheck "phone route: hop refusals" "$x" "$why"
       tr0="${REPOS[0]}"
+      # (triage 1 fix 6) the window on the box's clock, around the unit's start and the whole op (triage 2 fix 5: a
+      # shell the start brings trips the guard before the op): the guard's record has the box's times, and the VM's
+      # clock may differ; the VM's own guard-window line is shown only
+      t0="$(date +%s)"
       if vm "$SUW systemctl start --quiet claude-term@$tr0.service" >/dev/null 2>&1; then
-        # (triage 1 fix 6) the window on the box's clock, around the whole op: the guard's record has the box's times,
-        # and the VM's clock may differ; the VM's own guard-window line is shown only
-        t0="$(date +%s)"
         o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window $tr0 ${nonce:8:8}" 2>&1 | clean)" || true
         t1="$(date +%s)"
         { grep -E '^(term-check|term-window): ' <<<"$o" || true; } | sed 's/^/verify:   /'
@@ -1619,13 +1622,15 @@ EOF
     [ "$(domstate)" = running ] || fail "$VM_NAME is not running"
     [ "$(vmprint)" = "$want" ] || fail "the VM's setup or settings changed since verify (or cannot be read): run sudo claude-vm verify again"
     # a123: claude-term@ linked only in login mode after its own checks passed in this verify, and while the phone route
-    # stands (triage 1 fix 3: a phone-off since verify, or SIGNIN_PROXY turned off, keeps it off); else off, saying why
-    if [ "$SIGNIN_MODE" = login ] && [ "$tv" = pass ] && ph_route; then on="$(units claude-rc) $(units claude-term)" off="$(units claude-tmux)"
+    # stands (triage 1 fix 3: a phone-off since verify, or SIGNIN_PROXY turned off, keeps it off) and the install set it
+    # up (triage 2 fix 4: its drop-in and keys file there); else off, saying why
+    ph_up() { ph_route && [ -f "$PH_DROP" ] && [ -f "$PH_KEYS" ]; }
+    if [ "$SIGNIN_MODE" = login ] && [ "$tv" = pass ] && ph_up; then on="$(units claude-rc) $(units claude-term)" off="$(units claude-tmux)"
     elif [ "$SIGNIN_MODE" = login ]; then on="$(units claude-rc)" off="$(units claude-tmux) $(units claude-term)"
     else on="$(units claude-tmux)" off="$(units claude-rc) $(units claude-term)"; fi
     vm "$(uoff $off) && $(uon $on)" || fail "systemctl in the VM failed (above)"
     if [ "$SIGNIN_MODE" = login ] && [ "$tv" != pass ]; then echo "the phone terminal stays off: verify's term checks did not pass (${tv#fail:})"
-    elif [ "$SIGNIN_MODE" = login ] && ! ph_route; then echo "the phone terminal stays off: the phone route is off"; fi
+    elif [ "$SIGNIN_MODE" = login ] && ! ph_up; then echo "the phone terminal stays off: the phone route is off or not yet set up by sudo claude-vm-install"; fi
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
     echo "enabled ${#REPOS[@]} units" ;;
