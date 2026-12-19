@@ -55,6 +55,9 @@ realgit
 # run (R8). "-": no repo to mark. GIT_COMMON_DIR names the repo's own git folder (<folder>/.git, or the
 # folder itself when it is one), so a commondir a session planted there is never read (A84). 137: killed after the grace -k gives, a timeout too.
 GTM="$(mktemp -d)" || fail "cannot make a temp folder"
+# linger: last in the exit trap of a script that writes in a folder the G52 rules watch: it lives 5 s past its last
+# write, so the guard's stream finds it as the live parent of a writer already gone (guest-update.sh says why).
+linger() { if [ -z "$R" ]; then sleep 5; else sleep "${GUEST_LINGER:-0}"; fi; }
 trap 'rm -rf -- "$GTM"' EXIT
 exec {GTERR}>&2
 gitc() {
@@ -117,7 +120,7 @@ fix() {
   [ ! -L "$3" ] && [ "$(stat -c '%U %a' "$3")" = "$1 $2" ] && return 0
   CHANGED=1
   python3 -I -c '
-import os, stat, subprocess, sys
+import os, stat, subprocess, sys, time
 top, path, who, mode = sys.argv[1:]
 rel = os.path.relpath(path, top)
 if rel.startswith("..") or os.path.isabs(rel) or rel == ".":
@@ -139,6 +142,8 @@ if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
 if subprocess.run(["chown", f"{who}:{who}", f"/proc/self/fd/{f}"], pass_fds=[f]).returncode != 0:
     sys.exit(f"chown {who} {path} failed")
 os.fchmod(f, int(mode, 8))
+if top == "/":
+    time.sleep(1)  # the parent of the chown above, gone by now, for the guard stream (see linger)
 ' "${R:-/}" "$3" "$1" "$2" || fail "cannot set $1 $2 on ${3#"$R"} (above): nothing followed"
 }
 

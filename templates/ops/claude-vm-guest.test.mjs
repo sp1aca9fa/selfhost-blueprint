@@ -5449,6 +5449,36 @@ test('vm-bundle criterion 4: guest-update.sh updates the folder in place (same i
   assert.deepEqual(treeOf(D), before);
 });
 
+// A137 step 5 (box, 2026-12-20 03:13): the guard climbs one level past a gone writer, so the script whose children
+// write in a watched folder must outlive them: 5 s in the VM, GUEST_LINGER s under a test root.
+test('A137 guard trip: guest-update, guest-setup and vm-setup-repos live on past their last write, on success and failure, exit code kept', () => {
+  const D = join(T, 'linger', 'claude-vm'), N = `${D}.new`;
+  w(join(D, 'a'), 'old\n');
+  w(join(N, 'a'), 'new\n');
+  const timed = (cmd, args) => {
+    const t = process.hrtime.bigint();
+    const p = spawnSync(...capped(60, join(ALLOW, 'bash'), [join(GUEST, cmd), ...args]), { cwd: T, encoding: 'utf8', env: { ...ENV(), GUEST_LINGER: '2' } });
+    return { code: p.status, out: p.stdout + p.stderr, s: Number(process.hrtime.bigint() - t) / 1e9 };
+  };
+  let a = timed('guest-update.sh', [D]);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(read(join(D, 'a')), 'new\n');
+  assert.ok(a.s >= 2, `${a.s}`);
+  a = timed('guest-update.sh', [D]); // no .new: refused
+  assert.equal(a.code, 1, a.out);
+  assert.ok(a.s >= 2, `${a.s}`);
+  const g = (n) => read(join(GUEST, n));
+  assert.match(g('guest-update.sh'), /^LINGER=5; \[ -z "\$\{GUEST_ROOT:-\}" \] \|\| LINGER="\$\{GUEST_LINGER:-0\}"\ntrap 'sleep "\$LINGER"' EXIT$/m);
+  assert.ok(g('guest-update.sh').indexOf("trap 'sleep") < g('guest-update.sh').indexOf('mv -T'));
+  assert.match(g('guest-common.sh'), /^linger\(\) \{ if \[ -z "\$R" \]; then sleep 5; else sleep "\$\{GUEST_LINGER:-0\}"; fi; \}$/m);
+  assert.match(g('vm-verify.sh'), /^  rm -rf -- "\$GTM"\n  linger #.*\n\}\ntrap cleanup EXIT$/m);
+  for (const n of ['guest-setup.sh', 'vm-setup-repos.sh']) {
+    const traps = g(n).split('\n').filter((l) => /^\s*trap .* EXIT\b/.test(l));
+    assert.equal(traps.length, 1, n);
+    assert.match(traps[0], /; linger' EXIT/, n);
+  }
+});
+
 test('vm-bundle criterion 4: guest-setup --stop-sessions disables and stops every session unit, then removes their links into the guest folder and the stamp; a failed stop leaves them', () => {
   const wants = r('etc/systemd/system/multi-user.target.wants');
   fs.mkdirSync(wants, { recursive: true });

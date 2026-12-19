@@ -268,6 +268,7 @@ EOF
   [ "$keep" = 1 ] || rm -rf "$B"
   rmdir "${W%/*}" "${B%/*}" 2>/dev/null
   rm -rf -- "$GTM"
+  linger # the rm and install above are in folders the G52 rules watch (an rm of a missing name counts too)
 }
 trap cleanup EXIT
 is_ref() { case "$1" in */HEAD | */refs/heads/main | */refs/remotes/origin/main | */packed-refs | */commondir) return 0 ;; esac; return 1; }

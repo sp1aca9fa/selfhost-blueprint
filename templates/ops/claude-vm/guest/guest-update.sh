@@ -18,6 +18,11 @@ fail() { echo "$NAME: FAIL: $*"; exit 1; }
 # GUEST_ROOT (tests only, as guest-common.sh): runs as the test's user; refused without $GUEST_ROOT/.guest-test-root
 if [ -n "${GUEST_ROOT:-}" ]; then [ -e "$GUEST_ROOT/.guest-test-root" ] || fail "GUEST_ROOT is set but $GUEST_ROOT/.guest-test-root is missing (never set it in the VM)"
 else [ "$(id -u)" = 0 ] || fail "run as root"; fi
+# The guard's stream reads each rename's process and parent up to LOG_WAIT (0.5 s) and its queue later, and climbs
+# one level past a gone process: each mv here is gone by then, so this script, its parent, must live on (the caller's
+# shell is one level too far). Without it the install's own renames tripped the guard (box, 2026-12-20 03:13).
+LINGER=5; [ -z "${GUEST_ROOT:-}" ] || LINGER="${GUEST_LINGER:-0}"
+trap 'sleep "$LINGER"' EXIT
 [ $# = 1 ] || { echo "usage: guest-update.sh <dir>  (the new tree is <dir>.new)" >&2; exit 2; }
 T="$1" N="$1.new"
 # only a folder named claude-vm, by an absolute path with no . or .. part: never /, never a folder of anything else

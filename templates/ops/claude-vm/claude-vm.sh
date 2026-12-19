@@ -44,11 +44,15 @@ REPOS=()
 for x in ${RC_REPOS:-}; do [[ "$x" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "RC_REPOS holds '$x', not a repo name"; REPOS+=("$x"); done
 
 SSHO=(-F /dev/null -i "$H/.ssh/claude-vm" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$H/.ssh/claude-vm.known_hosts" -o ConnectTimeout=10)
-vm() { ssh "${SSHO[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
-vmt() { ssh "${SSHO[@]}" -t "vmadmin@$VM_IP" "$@"; }
+# ServerAlive: a VM gone mid-command (the guard stopped it) ends the command in 1 min, as in install.sh. Not in
+# SSHO: phone-off gives its own, and ssh keeps the first value.
+SSHA=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+vm() { ssh "${SSHO[@]}" "${SSHA[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
+vmt() { ssh "${SSHO[@]}" "${SSHA[@]}" -t "vmadmin@$VM_IP" "$@"; }
 CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
 # G52 fix 2 (triage 2 item 4): a command in the VM that touches a watched path runs under a shell that lives on
-# past it (its exit code kept). The guard's stream walks the act's parents 1-5 ms after it and climbs only one
+# past it (its exit code kept). The guard's stream walks the act's parents 1-50 ms after it, later under load (over
+# 0.5 s when it reads the event from the log), and climbs only one
 # level past a gone process: a short command whose sudo is gone too has no live parent in vmadmin's session,
 # so the act would be judged as no one's (a false trip, the hourly status's sign-in read among them).
 LIVE="/bin/sh -c '\"\$@\"; s=\$?; sleep 1; exit \$s' _"
@@ -108,8 +112,8 @@ ALLUNITS="$(units claude-rc) $(units claude-tmux) $(units claude-term)"
 # still finds vmadmin's session as the parent of the ln or rm, which is gone by then. Disabling removes the links
 # first: a stop that fails leaves no unit to start at the next boot.
 WANTS=/etc/systemd/system/multi-user.target.wants
-uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -c 'rm -f ${l[*]} && systemctl daemon-reload && systemctl stop --quiet $*'"; }
-uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*'"; }
+uoff() { local u l=(); for u in "$@"; do l+=("$WANTS/$u"); done; echo "sudo sh -c 'rm -f ${l[*]} && systemctl daemon-reload && systemctl stop --quiet $*; s=\$?; sleep 1; exit \$s'"; }
+uon() { local u c=""; for u in "$@"; do c+="ln -sfn /etc/systemd/system/${u%%@*}@.service $WANTS/$u && "; done; echo "sudo sh -c 'mkdir -p $WANTS && $c""systemctl daemon-reload && systemctl start --quiet $*; s=\$?; sleep 1; exit \$s'"; }
 PASS="$STATE/claude-vm-verify.pass"
 # vmprint: one hash of what verify proved: the guest setup's stamp, the managed settings and every repo's phone
 # file in the VM (W157 R5: sorted, so a changed, added or removed one changes the hash), and (a123) every repo's term

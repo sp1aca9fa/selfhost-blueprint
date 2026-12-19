@@ -19,7 +19,7 @@ NAME=guest-setup
 SSHD_ROOT="$R"
 . "$GLIB/sshd-apply.sh"
 . "$GLIB/term-setup.sh"
-trap 'sshd_recover || true; rm -rf -- "$GTM"' EXIT
+trap 'sshd_recover || true; rm -rf -- "$GTM"; linger' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM

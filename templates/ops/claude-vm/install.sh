@@ -160,7 +160,8 @@ fi
 [ "$OWNER_OK" = 0 ] || OKEY="$OSSH/claude-vm" OKH="$OSSH/claude-vm.known_hosts" FKEY="$OSSH/claude-vm-fetch"
 
 SSHVM=()
-[ "$OWNER_OK" = 0 ] || SSHVM=(ssh -F /dev/null -i "$OKEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$OKH" "vmadmin@$VM_IP")
+# ServerAlive: a VM gone mid-command (the guard stopped it, box 2026-12-20) ends the command in 1 min, not never
+[ "$OWNER_OK" = 0 ] || SSHVM=(ssh -F /dev/null -i "$OKEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$OKH" "vmadmin@$VM_IP")
 
 # --- uninstall: the reverse of stage 1. The table goes only once the VM is down. ---
 if [ "$UN" = 1 ]; then
@@ -878,8 +879,9 @@ else
     # A changed guest setup needs a new verify and enable (fix 1b item 11); guest-setup.sh stops its units.
     rm -f "$VMENABLED" "$STATE/claude-vm-verify.pass"
     maint_on
-    # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it, so each rm, tar and
-    # mv in the guard's folder has a live parent in vmadmin's session when the stream walks it.
+    # G52 fix 2 (triage 2 item 4): one root shell for the whole chain, living 2 s past it: the live parent, in
+    # vmadmin's session, of its own rm and tar when the stream walks them. Only the direct parent counts: the two
+    # scripts below outlive their own children's writes themselves (linger; box trip 2026-12-20).
     # vm-bundle criterion 4 (plan F7): the new tree goes to $GDIR.new; from it, before any file of $GDIR changes,
     # guest-setup.sh --stop-sessions stops and disables the session units and removes their links into $GDIR (a
     # failed stop ends here, $GDIR untouched); then guest-update.sh updates $GDIR in place (a plain mv when it is

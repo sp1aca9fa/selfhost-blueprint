@@ -2883,8 +2883,8 @@ const TERMU = 'claude-term@selfhost-blueprint.service claude-term@tora-v2.servic
 // `systemctl enable` or `disable` (pid 1's write trips the guard); as a pattern ending the ssh line
 const WANTS = '/etc/systemd/system/multi-user.target.wants';
 const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const UON = (us) => `sudo sh -c 'mkdir -p ${WANTS} && ${us.split(' ').map((u) => `ln -sfn /etc/systemd/system/${u.split('@')[0]}@.service ${WANTS}/${u} && `).join('')}systemctl daemon-reload && systemctl start --quiet ${us}'`;
-const UOFF = (us) => `sudo sh -c 'rm -f ${us.split(' ').map((u) => `${WANTS}/${u}`).join(' ')} && systemctl daemon-reload && systemctl stop --quiet ${us}'`;
+const UON = (us) => `sudo sh -c 'mkdir -p ${WANTS} && ${us.split(' ').map((u) => `ln -sfn /etc/systemd/system/${u.split('@')[0]}@.service ${WANTS}/${u} && `).join('')}systemctl daemon-reload && systemctl start --quiet ${us}; s=$?; sleep 1; exit $s'`;
+const UOFF = (us) => `sudo sh -c 'rm -f ${us.split(' ').map((u) => `${WANTS}/${u}`).join(' ')} && systemctl daemon-reload && systemctl stop --quiet ${us}; s=$?; sleep 1; exit $s'`;
 const ON = (us) => new RegExp(`^ssh .* ${reEsc(UON(us))}$`), OFF = (us) => new RegExp(`^ssh .* ${reEsc(UOFF(us))}$`);
 const OFFALL = OFF(`${RCU} ${TMU} ${TERMU}`);
 function verifyReady() {
