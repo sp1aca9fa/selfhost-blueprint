@@ -64,7 +64,7 @@ if [ "$OP" = units ]; then
   done
   rc=0
   python3 -I "$GLIB/vm-trust.py" --check "$H/.claude.json" "${dirs[@]}" || rc=$?
-  [ "$rc" = 0 ] || fail "folder trust is not intact for ${*} (vm-trust.py exit $rc)"
+  [ "$rc" = 0 ] || fail "folder trust is not intact for ${*} (vm-trust.py exit $rc)$([ "$rc" != 3 ] || echo ", or the first run is not marked done")"
   echo "$NAME: OK: units ${T}{$(IFS=,; echo "$*")} from the setup's files, folders trusted"
   exit 0
 fi

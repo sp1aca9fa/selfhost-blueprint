@@ -328,7 +328,7 @@ print(json.dumps({'dead': dead, 'status': os.WEXITSTATUS(st) if dead and os.WIFE
   'consent_after': bool(consent.search(after)), 'trust_after': bool(trust.search(after)), 'dialog_after': bool(dialog.search(after)), 'unhandled': scr.unhandled}))
 `; }
 async function interactive() {
-  const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder';
+  const TRUST = 'Quick safety check|Accessing workspace|Do you trust the files in this folder|Trust this folder[?]';
   const CONSENT = 'Consumer Terms|Privacy Policy|privacy settings';
   const DIALOG = 'enter to confirm|esc to cancel';
   const SEL = '❯';
@@ -344,7 +344,7 @@ async function interactive() {
     const wd = join(T, `work-${label.replace(/[^a-z]+/g, '-')}`);
     fs.mkdirSync(wd, { recursive: true });
     spawnSync('git', ['init', '-q', wd], { env: SYS });
-    fs.writeFileSync(join(HL, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, lastOnboardingVersion: ver, theme: 'dark',
+    fs.writeFileSync(join(HL, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, // the first-run mark alone, as vm-trust.py sets it
       numStartups: 5, lastReleaseNotesSeen: ver, oauthAccount: { accountUuid: '00000000-0000-4000-8000-000000000001',
         emailAddress: 'owner@example.com', organizationUuid: '00000000-0000-4000-8000-000000000002', organizationRole: 'admin',
         workspaceRole: null, organizationName: 'owner@example.com\'s Organization', displayName: 'Owner', billingType: 'stripe_subscription' },

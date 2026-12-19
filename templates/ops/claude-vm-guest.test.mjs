@@ -178,7 +178,10 @@ exec ${which('timeout')} "$@"`,
   // leaves none, cmdline-token puts the token on its command line.
   tmux: `echo "tmux $*" >>"$FAKE/log"
 case " $* " in
-  *" new-session "*) rm -f "$FAKE/tmux-caps" "$FAKE/tmux-downs" "$FAKE/tmux-entered" "$FAKE/tmux-no"; grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
+  *" new-session "*) rm -f "$FAKE/tmux-caps" "$FAKE/tmux-downs" "$FAKE/tmux-entered" "$FAKE/tmux-no" "$FAKE/tmux-first"
+    # A137 step 6: without the first-run mark claude's connection test is refused by the sign-in proxy: exit, status 1
+    grep -q '"hasCompletedOnboarding": *true' "$GUEST_ROOT/home/claude/.claude.json" 2>/dev/null || { : >"$FAKE/tmux-no"; : >"$FAKE/tmux-first"; }
+    grep -qw no-claude-proc "$FAKE/faults" 2>/dev/null && exit 0; mkdir -p "$GUEST_ROOT/proc/4242"
     printf 'Name:\tclaude\nUid:\t1001\t1001\t1001\t1001\n' >"$GUEST_ROOT/proc/4242/status"
     t=""; ! grep -qw cmdline-token "$FAKE/faults" || t="--token=$CLAUDE_CODE_OAUTH_TOKEN"
     printf '%s\0' /home/claude/.local/bin/claude --settings /etc/claude-code/phone-selfhost-blueprint.json $t >"$GUEST_ROOT/proc/4242/cmdline" ;;
@@ -204,7 +207,8 @@ case " $* " in
   # tmux-trust-partial: the prompt's title alone at the first read, then the whole prompt until Enter;
   # tmux-trust-flicker: the prompt with Yes selected and a line that changes at every read, until Enter.
   *" capture-pane "*) n="$(cat "$FAKE/tmux-caps" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$FAKE/tmux-caps"
-    if grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
+    if [ -f "$FAKE/tmux-first" ]; then printf ' Unable to connect to Anthropic services\n Check your internet connection and network settings.\n'
+    elif grep -qw tmux-consent "$FAKE/faults" 2>/dev/null; then printf 'Updates to Consumer Terms and Policies\n\n  enter turns it on\n\n'
     elif grep -qw tmux-unknown "$FAKE/faults" 2>/dev/null; then printf 'Something new\n 1. Yes\n 2. No\nenter to confirm \\302\\267 esc to cancel\n'
     elif grep -qw tmux-noprompt "$FAKE/faults" 2>/dev/null; then echo "> status"
     elif grep -qw tmux-trust-late "$FAKE/faults" 2>/dev/null && [ "$n" -lt 7 ]; then printf '\n\n'
@@ -217,7 +221,9 @@ case " $* " in
     elif [ -f "$FAKE/tmux-no" ]; then printf "Claude Code didn't start because this folder isn't trusted.\n"
     elif grep -qwE 'tmux-trust-(no|stuck|bare|consent)' "$FAKE/faults" 2>/dev/null && [ ! -f "$FAKE/tmux-entered" ]; then
       d="$(cat "$FAKE/tmux-downs" 2>/dev/null | wc -l)"
-      printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n\n'
+      # tmux-title-353: 2.1.353's title, the only line of it that differs for verify
+      if grep -qw tmux-title-353 "$FAKE/faults"; then printf ' Trust this folder?\n\n'
+      else printf ' Accessing workspace:\n\n Quick safety check: Is this a project you created or one you trust?\n\n'; fi
       if grep -qw tmux-trust-bare "$FAKE/faults"; then printf ' \\342\\235\\257 No, exit\n'
       elif grep -qw tmux-trust-no "$FAKE/faults" && [ $((d % 2)) = 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n'
       elif grep -qw tmux-trust-consent "$FAKE/faults" && [ "$d" -ge 1 ]; then printf '   No, exit\n \\342\\235\\257 Yes, I trust this folder\n Updates to Consumer Terms and Policies\n'
@@ -2321,15 +2327,23 @@ test('vm-trust.py: keeps every key, exits 3 when a change is needed, refuses bad
   assert.equal(tr('--check', file, d).status, 3);
   let p = tr(file, d);
   assert.equal(p.status, 0, p.stderr);
-  assert.equal(p.stdout, `trusted ${d}\n`);
+  assert.equal(p.stdout, `trusted ${d}\nfirst run marked done\n`);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(tr('--check', file, d).status, 0);
   w(file, JSON.stringify({ a: 1, projects: { [d]: { x: [1] } } }));
   fs.chmodSync(file, 0o640);
   assert.equal(tr(file, d).status, 0);
-  assert.deepEqual(json(file), { a: 1, projects: { [d]: { x: [1], hasTrustDialogAccepted: true } } });
+  assert.deepEqual(json(file), { a: 1, projects: { [d]: { x: [1], hasTrustDialogAccepted: true } }, hasCompletedOnboarding: true });
   assert.equal(fs.statSync(file).mode & 0o777, 0o640);
   assert.equal(tr(file, d).stdout, '');
+  // the first-run mark alone missing (a home trusted by an earlier setup), or false: a change, said alone
+  for (const x of [{}, { hasCompletedOnboarding: false }]) {
+    w(file, JSON.stringify({ projects: { [d]: { hasTrustDialogAccepted: true } }, ...x }));
+    assert.equal(tr('--check', file, d).status, 3);
+    assert.equal(tr(file, d).stdout, 'first run marked done\n');
+    assert.equal(json(file).hasCompletedOnboarding, true);
+    assert.equal(tr('--check', file, d).status, 0);
+  }
   for (const bad of ['{"projects": ', '[1]', '{"projects": []}', `{"projects": {"${d}": 1}}`]) {
     w(file, bad);
     p = tr(file, d);
@@ -3321,6 +3335,23 @@ test('W173 F6: no key on a consent or unknown dialog, each a FAIL with the scree
   assert.doesNotMatch(a.out, /interactive session window/);
 });
 
+// A137 step 6 (2026-12-20): the VM's claude had never finished its first run, so verify's interactive session ended at
+// the first-run connection test. The setup marks the first run done, also in a file an earlier setup already trusted.
+test('A137 first run: the setup marks it done in an already trusted file; without the mark the interactive check FAILs', () => {
+  verifyReady();
+  const cj = () => json(H('.claude.json'));
+  assert.equal(cj().hasCompletedOnboarding, true);
+  const { hasCompletedOnboarding: _, ...old } = cj();
+  w(H('.claude.json'), JSON.stringify(old));
+  const a = verify('login', []);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^verify: planted settings, interactive: FAIL exited after <30 s \(status 1, signal -\); last lines: ' Unable to connect to Anthropic services \|  Check your internet connection/m);
+  const b = setup();
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /^first run marked done$/m);
+  assert.deepEqual(cj(), { ...old, hasCompletedOnboarding: true });
+});
+
 // W173 follow-up: 2.1.347 and 2.1.352 open the trust prompt on "No, exit" (Enter there ends claude, status 1): verify
 // moves the marker with Down until it stands on Yes, then Enter; a prompt with no Yes line, or a marker that does not
 // reach Yes in TRUSTMOVES moves, gets no Enter and is a FAIL with that screen.
@@ -3336,6 +3367,11 @@ test('W173 trust select: Down until Yes is selected, then Enter; no Yes line or 
   assert.equal(count('Down'), 1, log());
   assert.equal(count('Enter'), 1, log());
   assert.ok(log().indexOf(sk('Down')) < log().indexOf(sk('Enter')), log().join('\n'));
+  // 2.1.353's title ("Trust this folder?"), seen in the rehearsal of 2026-12-20
+  fs.writeFileSync(f('log'), '');
+  a = verify('login', ['tmux-trust-no', 'tmux-title-353']);
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual([count('Down'), count('Enter')], [1, 1], log().join('\n'));
   const cases = [
     ['tmux-trust-stuck', 2, /^verify: planted settings, interactive: FAIL trust prompt: could not select Yes \(2 Down sent\); last lines: ' \?\?\? No, exit \|    Yes, I trust this folder \|  enter to confirm \?\? esc to cancel'$/m],
     ['tmux-trust-bare', 0, /^verify: planted settings, interactive: FAIL trust prompt: could not select Yes \(0 Down sent\); last lines: ' Quick safety check: Is this a project you created or one you trust\? \|  \?\?\? No, exit \|  enter to confirm \?\? esc to cancel'$/m],

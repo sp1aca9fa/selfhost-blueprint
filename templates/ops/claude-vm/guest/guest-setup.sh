@@ -637,7 +637,7 @@ printf '%s' "$cfg" >"$t"
 put "$t" "$H/.ssh/config" 644
 rm -f "$t"
 
-# --- trust: each Remote Control repo, while its units are stopped ---
+# --- trust: each Remote Control repo, and the first-run mark (vm-trust.py), while its units are stopped ---
 dirs=()
 for r in "${RCR[@]}"; do dirs+=("$CH/code/$r"); done
 TR="$H/.claude.json"

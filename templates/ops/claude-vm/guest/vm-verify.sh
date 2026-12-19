@@ -1768,7 +1768,7 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 # FAIL names the exit status or signal and the last lines, never only 'none'. The screen is read every second from 5 s
 # to 20 s after the start (vm-bundle fix round 1 item 8: a slow start draws the prompt late; fix round 2 item 3: whatever
 # else the screen shows meanwhile, a warning line included) until it shows the workspace trust prompt (TRUSTP, Claude
-# Code's own wording, 2.1.347 to 2.1.352, plus the older one) whole and steady: fix round 2 item 4, no key before two
+# Code's own wording, 2.1.347 to 2.1.352, 2.1.353's new title, plus the older one) whole and steady: fix round 2 item 4, no key before two
 # reads 1 s apart are the same and both show TRUSTP and its Yes line (YESP), so a frame drawn in part (the title alone)
 # is never answered; a prompt with its Yes line that never holds still to 20 s gets no key, a FAIL. Enter is sent only
 # on the trust prompt with no consent text (CONSENTP):
@@ -1786,7 +1786,7 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 SELP='❯'
 YESP='([0-9]+[.] *)?Yes, I trust this folder'
 TRUSTMOVES=2
-TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder'
+TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder|Trust this folder[?]'
 CONSENTP='Consumer Terms|Privacy Policy|privacy settings'
 # DIALOGP: the key hints every Claude Code dialog shows (2.1.352's own wording, either case): a screen at 30 s still
 # showing one is a FAIL, whatever the dialog.

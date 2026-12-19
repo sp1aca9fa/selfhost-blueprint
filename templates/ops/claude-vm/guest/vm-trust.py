@@ -1,9 +1,12 @@
 #!/usr/bin/python3 -I
 """Folder trust for Claude's VM without a terminal (A75 plan section 6; permissions.md: a folder whose
-projects entry in ~/.claude.json has hasTrustDialogAccepted true is trusted).
+projects entry in ~/.claude.json has hasTrustDialogAccepted true is trusted), and Claude Code's first-run
+setup marked done (hasCompletedOnboarding). Without that mark an interactive claude starts with the first-run
+screens, whose connection test asks platform.claude.com for /v1/oauth/hello: the sign-in proxy refuses that path,
+and claude exits with status 1 (A137 step 6, 2026-12-20; the same flag alone was enough on 2.1.349 and 2.1.353).
 
-vm-trust.py --check <claude.json> <dir>...   exit 0: every dir trusted; 3: a change is needed
-vm-trust.py <claude.json> <dir>...           sets them, keeping every other key; prints "trusted <dir>"
+vm-trust.py --check <claude.json> <dir>...   exit 0: every dir trusted and the mark set; 3: a change is needed
+vm-trust.py <claude.json> <dir>...           sets them, keeping every other key; prints "trusted <dir>", "first run marked done"
 
 Exit 1 on anything unexpected, without writing: a file that is not JSON or not an object, a projects
 entry that is not an object, a link, a dir that is not an absolute plain path. Run while no Claude
@@ -67,10 +70,12 @@ def main(argv):
         if entry.get("hasTrustDialogAccepted") is not True:
             entry["hasTrustDialogAccepted"] = True
             todo.append(d)
+    first = data.get("hasCompletedOnboarding") is not True
     if check:
-        sys.exit(3 if todo else 0)
-    if not todo:
+        sys.exit(3 if todo or first else 0)
+    if not todo and not first:
         return
+    data["hasCompletedOnboarding"] = True
     tmp = f"{path}.vm-trust.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if st is None else st.st_mode & 0o777)
     try:
@@ -88,6 +93,8 @@ def main(argv):
         raise
     for d in todo:
         print(f"trusted {d}")
+    if first:
+        print("first run marked done")
 
 
 if __name__ == "__main__":

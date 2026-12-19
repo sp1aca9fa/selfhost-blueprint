@@ -23,7 +23,7 @@ CLAUDE="$CH/.local/bin/claude" VERSIONS="$CH/.local/share/claude/versions/"
 UPATH="$(sed -n 's/^Environment=HOME=[^ ]* COREPACK_HOME=[^ ]* PATH=\([^ ]*\)$/\1/p' "$GLIB/claude-term@.service")"
 # Claude Code's own wording (vm-verify.sh's TRUSTP and DIALOGP, kept equal by claude-vm-phone.test.mjs); INPUTP its
 # input box (the hint under it, or the box's rule line).
-TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder'
+TRUSTP='Quick safety check|Accessing workspace|Do you trust the files in this folder|Trust this folder[?]'
 DIALOGP='enter to confirm|esc to cancel'
 INPUTP='for shortcuts|────────────'
 W="$(mktemp -d)" || fail "cannot make a temp folder"

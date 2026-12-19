@@ -751,7 +751,7 @@ status line renders only there). tmux keeps a pane that dies (remain-on-exit) an
 server after the read. Verify reads the screen at 5 s, then every second up to 20 s, until two reads 1 s
 apart are equal and both show the trust prompt and its Yes line, whatever else the screen shows (a
 warning drawn first, or a prompt half drawn; vm-bundle fix round 1 item 8 and fix round 2 items 3 and 4). A
-prompt shown but never steady by 20 s is a FAIL with no key sent (`trust prompt: not steady ...`). It answers only the workspace trust prompt ("Quick safety check", "Accessing workspace", or the older "Do you trust the files in this
+prompt shown but never steady by 20 s is a FAIL with no key sent (`trust prompt: not steady ...`). It answers only the workspace trust prompt ("Quick safety check", "Accessing workspace", 2.1.353's "Trust this folder?", or the older "Do you trust the files in this
 folder") with no consent text ("Consumer Terms", "Privacy Policy", "privacy settings"). It never answers
 any other dialog, so never a consent one. It passes as before: the pane alive at 30 s and showing
 something, with no dialog still on screen (a dialog's "enter to confirm" or "esc to cancel" hint, the
@@ -770,6 +770,9 @@ and FAILs with `trust prompt: could not select Yes (n Down sent)` and the screen
 Enter too, must still show the trust prompt and no consent text; else no Enter and the FAIL says
 `consent text shown` or `the trust prompt gone` (vm-bundle fix round 1 item 2). The line Enter was sent on
 is printed: `interactive: Enter sent on '<line>' after n Down`. The verdict is read 30 s after the start.
+Claude Code's first run never happens in the VM: the setup marks it done (`vm-trust.py`, `hasCompletedOnboarding`),
+since its connection test asks for an OAuth path the sign-in proxy refuses, and claude then exits with
+status 1 (A137 step 6, 2026-12-20; the proxy stays as strict as it was).
 `rehearse.mjs --interactive` drives the same way on a pty of verify's size, reading it into a terminal grid
 as tmux does (cursor moves, erases, scrolling, pending wrap at the last column, the alternate screen), so a
 prompt Ink redraws in part after a Down still reads whole, and one erased reads as gone (vm-bundle approach 2;
