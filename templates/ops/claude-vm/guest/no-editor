@@ -1,0 +1,6 @@
+#!/bin/bash -p
+# EDITOR, VISUAL and BROWSER of Claude's phone terminal (a123 plan section 1): an editor (Ctrl-G) runs outside the
+# sandbox, so none runs. -p: BASH_ENV, ENV, SHELLOPTS and imported functions are ignored.
+/usr/bin/logger -t claude-term-editor refused
+echo "claude-vm: no editor on Claude's terminal from the phone" >&2
+exit 1

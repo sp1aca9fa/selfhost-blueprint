@@ -776,6 +776,17 @@ test('claude-vm-check: an unreadable OOM counter alerts and starts nothing; no s
   assert.match(sent(), /claude-vm is unknown \(virsh\) for 3 min/);
 });
 
+test('a123 claude-vm-check hourly: the phone terminal\'s claude-term@ units are watched for restarts as the others', () => {
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nclaude-term@saku: active, restarts 0\n');
+  check();
+  assert.equal(read(r(`${ST}/claude-vm-check.nrestarts`)), `time=${now()}\nclaude-rc@saku 0\nclaude-term@saku 0\n`);
+  w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 0\nclaude-term@saku: active, restarts 4\n');
+  tick(3600);
+  check();
+  assert.match(sent(), /session units restarting \(NRestarts up 3 or more in an hour\): claude-term@saku 0 -> 4/);
+});
+
 test('claude-vm-check hourly: status and NRestarts only once enabled; a rise of 3 in an hour alerts, 2 does not', () => {
   w(f('status'), 'vm: running\nsign-in: logged in\nclaude-rc@saku: active, restarts 1\nclaude-rc@kanri: active, restarts 0\n');
   check();

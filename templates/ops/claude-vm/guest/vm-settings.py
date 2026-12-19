@@ -383,6 +383,11 @@ def main(argv):
                     ids = [f"{todo}-ids/{x}" for x in lists.get(name, []) + ([glob] if glob else [])]
                     a.extend(x for x in paths + ids if x not in a)
                 outs.append((os.path.join(phones, f"phone-{name}.json"), own))
+                # a123 (log, main-session decision): the phone terminal's sessions also take no skill's !`cmd`
+                # block (it would run outside the sandbox before the model sees it); Remote Control's file is unchanged.
+                term = json.loads(json.dumps(own))
+                term["disableSkillShellExecution"] = True
+                outs.append((os.path.join(phones, f"term-{name}.json"), term))
     for path, data in outs:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)

@@ -1,0 +1,24 @@
+#!/bin/bash -p
+# The shell of Claude's phone terminal (a123 plan section 1): SHELL and CLAUDE_CODE_SHELL. Claude Code's Bash tool
+# runs it inside its sandbox, where the network namespace has only lo; a `!` command runs it outside, with the
+# VM's interfaces, and is refused. --version alone (Claude Code's shell probe) is answered. -p: BASH_ENV, ENV,
+# SHELLOPTS and imported functions are ignored, so nothing runs before the check.
+NETDEV=/proc/self/net/dev LOGGER=/usr/bin/logger BASH_BIN=/bin/bash
+if [ "$#" = 1 ] && [ "$1" = --version ]; then exec "$BASH_BIN" --version; fi
+# Interfaces: each line of net/dev past its two header lines is "<name>: <counters>"; unreadable is outside.
+# Bash builtins only: PATH is the caller's.
+ifs=""
+if [ -r "$NETDEV" ]; then
+  i=0
+  while IFS=: read -r n _; do
+    i=$((i + 1)); [ "$i" -gt 2 ] || continue
+    n="${n//[[:space:]]/}"; [ -z "$n" ] || ifs+="$n "
+  done <"$NETDEV"
+fi
+if [ "$ifs" = "lo " ]; then exec "$BASH_BIN" "$@"; fi
+# (a123 triage 2 fix 1) the refusal's kind, so verify tells its own probes from anything else: bang for step 8's `!`
+# probe (its file name), hook for a managed hook (step 9 needs none refused), other for the rest (only reported)
+k=other; case "$*" in *.term-bang-*) k=bang ;; */etc/claude-code/hooks/dispatch*) k=hook ;; esac
+"$LOGGER" -t claude-term-shell "refused kind=$k"
+echo "claude-vm: no shell outside the sandbox on Claude's terminal from the phone (interfaces: ${ifs:-unreadable})" >&2
+exit 126

@@ -86,7 +86,7 @@ unit() {
   case "$c" in */*) ;; *) c="$NODEDIR/bin/$c" ;; esac
   timeout 1860 systemd-run --quiet --wait --pipe --collect "--unit=claude-vm-loadtest@$n" --slice='system-claude\x2dvm\x2dloadtest.slice' -p User=claude -p Group=claude \
     -p "WorkingDirectory=$d" -p RuntimeMaxSec=1800 -p ProtectHome=tmpfs -p "BindPaths=$LT" -p "BindReadOnlyPaths=$H/.nvm" \
-    -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux \
+    -p PrivateTmp=yes -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/claude-vm -p InaccessiblePaths=-/run/claude-tmux -p InaccessiblePaths=-/run/claude-term \
     -E "HOME=$LT/home" -E COREPACK_HOME=/opt/claude-vm/corepack -E "PATH=$NODEDIR/bin:/usr/local/bin:/usr/bin:/bin" -E LANG=C.UTF-8 -E CI=1 \
     -E "npm_config_store_dir=$LT/store" -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks \
     -E GIT_CONFIG_KEY_1=core.fsmonitor -E GIT_CONFIG_VALUE_1=false ${PXE[@]+"${PXE[@]}"} "$c" "$@" </dev/null >>"$T/$n.log" 2>&1

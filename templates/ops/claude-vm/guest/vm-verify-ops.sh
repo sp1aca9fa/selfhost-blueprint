@@ -17,6 +17,8 @@
 #   drop-branch <repo> <vm/branch> (W131) deletes one vm/ branch (a session cannot when its ref is packed: the
 #                                  sandbox keeps packed-refs read-only), git as claude with hooks off; never main,
 #                                  never outside vm/, never a branch a worktree has checked out; prints its commit
+#   term-window <repo> <8 hex>     (a123) the phone terminal's checks on claude-term@<repo>'s own server, one line
+#                                  each, reported on their own (term-verify.sh says which and why)
 #   forget-gitdir <repo>           drops <repo>'s lines (its git folder, its .claude) from the git wrapper's
 #                                  list, after the owner checked a folder setup found replaced; the next
 #                                  `claude-vm setup-repos` records them again (fix 1b item 29)
@@ -24,8 +26,10 @@
 set -euo pipefail
 export LC_ALL=C
 NAME=vm-verify-ops
+# a123: term-window is its own script (its arguments checked there), run before guest-common makes its temp folder
+[ "${1:-}" != term-window ] || exec "$(dirname "$(readlink -f "$0")")/term-verify.sh" "${@:2}"
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | sync-make|sync-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo> | drop-branch <repo> <vm/branch>" >&2; exit 2; }
+usage() { echo "usage: vm-verify-ops push-make <repo> <8 hex> <MB> | push-clean <repo> <8 hex> | sync-make|sync-clean <repo> <8 hex> | units <login|token> <repo>... | forget-gitdir <repo> | drop-branch <repo> <vm/branch> | term-window <repo> <8 hex>" >&2; exit 2; }
 name='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
 case "${1:-}" in
   push-make) [ $# = 4 ] && [[ "$4" =~ ^[1-9][0-9]{0,5}$ ]] || usage ;;

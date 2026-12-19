@@ -1,0 +1,3 @@
+# /etc/tmpfiles.d/claude-term.conf: the tmux sockets of claude-term@<repo> (a123 plan section 1). Group
+# claude-term (vmterm only) may enter; the socket itself is claude's, opened to vmterm by server-access.
+d /run/claude-term 2750 claude claude-term -

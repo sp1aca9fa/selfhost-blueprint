@@ -41,8 +41,8 @@ MAINT_MAX, DRILL_MAX = 1800, 120     # marks older than these count as none (the
 VERSIONS = '/home/claude/.local/share/claude/versions/'
 SYSTEMD, TMUX = '/usr/lib/systemd/systemd', '/usr/bin/tmux'
 # The session units, and verify's transient ones (claude-vm verify's vm-verify: real sessions, root-made)
-UNIT = re.compile(r'claude-(rc|tmux)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-[a-z]+\.service')
-TMUX_UNIT = re.compile(r'claude-tmux@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-status\.service')
+UNIT = re.compile(r'claude-(rc|tmux|term)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-[a-z]+\.service')
+TMUX_UNIT = re.compile(r'claude-(tmux|term)@[A-Za-z0-9._-]+\.service|claude-vm-verify-[0-9a-f]{8}-status\.service')
 ADMIN = 'vmadmin'
 SESSION = re.compile(r'0::/user\.slice/user-\d+\.slice/session-\d+\.scope')  # a login's scope: root makes it
 # verify's drill units (root-made, in system.slice): under the drill mark only their events are drills

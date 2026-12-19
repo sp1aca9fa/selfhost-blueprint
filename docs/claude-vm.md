@@ -11,7 +11,7 @@ otherwise; `sudo` marks those that need root.
 | Place | What | Main files |
 |---|---|---|
 | The box (host) | the VM itself (libvirt, `VM_NAME`), the host wall, the guard, the check every minute, the daily bundle, the branch sync, the Wi-Fi watchdog, the apps' backup check, `box-push`, the `claude-vm` command | `install.sh`, `claude-vm.sh`, `claude-vm-wall.sh`, `claude-vm-guard.py`, `claude-vm-check.sh`, `claude-vm-bundle.sh`, `claude-vm-sync.sh`, `box-push.sh` |
-| The VM (guest, Ubuntu cloud image) | Claude Code sessions as user `claude` (Remote Control units in login mode, tmux units in token mode), the repos' clones, the guest wall, the audit watch and its stream to the guard, the check queue `qrun`; `vmadmin` is the box's admin user in it | `guest/guest-setup.sh`, `guest/managed-settings.json`, `guest/phone-settings.json`, `guest/claude-guard.rules`, `guest/claude-guard-stream.py`, `guest/git-wrapper.sh`, `guest/qrun.sh` |
+| The VM (guest, Ubuntu cloud image) | Claude Code sessions as user `claude` (Remote Control units in login mode, tmux units in token mode, the phone terminal's `claude-term@` units in login mode, section 5), the repos' clones, the guest wall, the audit watch and its stream to the guard, the check queue `qrun`; `vmadmin` is the box's admin user in it, `vmterm` the phone terminal's | `guest/guest-setup.sh`, `guest/managed-settings.json`, `guest/phone-settings.json`, `guest/claude-guard.rules`, `guest/claude-guard-stream.py`, `guest/git-wrapper.sh`, `guest/qrun.sh` |
 | The main PC (WSL) | `pc-box-sync`: `pc/*` branches out to the box, `box/main` and `box/vm/*` in | `pc/pc-box-sync.sh`, `pc/pc-box-sync-install.sh` |
 | GitHub | the repos; the VM reads private ones with a read-only deploy key each; only `box-push` (run by the owner) writes | |
 
@@ -80,8 +80,9 @@ four lines that start it over (run them one at a time, in order, only when told 
 What the guest setup does in the VM (it runs again on every install):
 
 - Claude Code for user `claude`, its managed settings (`/etc/claude-code/managed-settings.json`) and
-  each repo's phone sessions' settings (`phone-<repo>.json`, W157), the session units (`claude-rc@<repo>` in login
-  mode, `claude-tmux@<repo>` in token mode), `claude-work.slice`, `qrun`.
+  each repo's phone sessions' settings (`phone-<repo>.json`, W157; `term-<repo>.json` beside each), the session
+  units (`claude-rc@<repo>` in login mode, `claude-tmux@<repo>` in token mode, `claude-term@<repo>` for the phone
+  terminal, section 5), `claude-work.slice`, `qrun`, the user `vmterm`.
 - Diverts `/usr/bin/git` (the package's binary moves to `/usr/bin/git.distrib`) and puts Claude's git
   wrapper at `/usr/bin/git` and `/usr/local/bin/git`: it refuses what would run code outside the
   sandbox (hooks, filters, fsmonitor and the like from a repo's config or a planted folder).
@@ -191,8 +192,9 @@ answers (`wifi-watchdog --check`).
 
 Then, as the owner: `claude-vm setup-repos` (clones and records each repo's git folders), and the
 sign-in (`claude-vm signin`, then once `claude-vm rc-first`, which answers Remote Control's one-time
-question in a terminal) or the token (`claude-vm set-token`). The phone's ssh key goes in with
-`claude-vm add-phone-key` (the owner's `authorized_keys`, Tailscale addresses only, no tunnels).
+question in a terminal) or the token (`claude-vm set-token`). A phone key goes in with
+`sudo claude-vm add-phone-key` (Claude's terminal only) or `claude-vm add-phone-admin-key` (the owner's
+`authorized_keys`, Tailscale addresses only, no tunnels); a key in one only (section 5, the phone terminal).
 
 ## 4. The walls
 
@@ -462,6 +464,153 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
 - Hardening: kernel modules and kexec switched off once boot is done (a new module needs a reboot),
   cron closed to every user, io_uring off, no core dumps, ptrace closed.
 
+### Claude's terminal from the phone and the PC (A123)
+
+The full Claude Code the owner uses on the PC (every slash command, `/build`, `/wrap`, the status line) in
+a terminal that stays open, shown on the phone (Termius) and the PC at once: start on one, go on from the
+other. Login mode only, and only with `SIGNIN_PROXY=on` (section 11: the VM then holds only fake sign-in
+files). Remote Control (`claude-rc@`) runs beside it, unchanged.
+
+**One tmux server per repo, two ways in.**
+- In the VM, `claude-term@<repo>` (each repo of `RC_REPOS`) runs a tmux server as `claude` on
+  `/run/claude-term/<repo>.sock`, from root's conf `/etc/claude-vm/term/<repo>.conf`, with `claude-rc@`'s
+  hardening (the binds drop-in, its environment, `LimitCORE=0`, no telemetry) in
+  `system-claude\x2dterm.slice` (a copy of `claude-work.slice`). The attach command
+  `/usr/local/sbin/claude-term-attach` makes or joins the server's one session, `claude`.
+- The phone: ssh to the box as `claude-phone` (a system user with no password; its keys only in
+  `/etc/ssh/claude-vm-phone.keys`), whose one command is the hop
+  `/usr/local/lib/selfhost-box/claude-vm/phone-hop.sh`; the hop goes on as `vmterm` in the VM with the
+  box's own key (`/var/lib/claude-vm-phone/id_ed25519`, the VM's host key pinned beside it), whose one
+  command is the attach. The phone's key never reaches the VM; nothing is forwarded on either hop. The hop
+  refuses, before any ssh: `phone-hop: refused: not a repo name (send nothing for the menu)` and
+  `phone-hop: refused: Claude's terminal needs a terminal (ssh -t)`. It runs as `bash -p` (no `BASH_ENV`,
+  no function from the environment).
+- The PC: `ssh -t box claude-vm term <repo>` (the owner, no sudo; without a repo as below) runs the same
+  attach as `vmterm`, through `vmadmin`.
+- `vmterm` (made in both modes): groups `vmterm claude-term` only, password locked, no sudo. It reaches
+  the server only as a tmux client (`server-access -w vmterm`), so every window is the server's child. Its
+  one key line: `restrict,pty,from="<box address>",command="/usr/local/sbin/claude-term-attach"`, and its
+  `vmterm@<box address>` token in the VM's `AllowUsers` line.
+
+The attach takes the repo given, else the only repo, else shows a numbered menu (`1. <repo>`, ..., then
+`repo number: `, 60 s). Its refusals, one line and exit 1: `claude-term: '<repo>' has no phone terminal
+(repos: ...)`, `claude-term: the box's sign-in proxy is off: no phone terminal without it`,
+`claude-term: claude-term@<repo> is not running: claude-vm enable on the box`, `claude-term: no repo chosen`.
+
+**In the terminal.** Every window runs Claude Code directly, no shell between: `claude --setting-sources
+user --settings /etc/claude-code/term-<repo>.json --worktree`, so each session works in its own worktree off
+main, never in the main checkout that `claude-vm sync` moves. `term-<repo>.json` is the repo's
+`phone-<repo>.json` plus `disableSkillShellExecution` (a skill's !`cmd` block would run outside the
+sandbox); `vmprint` hashes it with the others. Keys, after `Ctrl-b`: `c` a new window (a new session),
+`n`, `p`, `0`-`9` switch, `d` detach (the sessions run on), `[` or `PageUp` scroll back (`q` or `Escape`
+leave). Nothing else is bound: no command prompt, menu, `run-shell`, copy to a command, hook or mouse.
+The window takes the size of the screen used last; the bar shows the repo's name.
+
+**No shell, and why `!` is blocked.** A person at Claude Code has three ways out of its sandbox: an editor
+(Ctrl-G, `/memory`), a skill's !`cmd` block, and `!` shell mode, whose commands Claude Code's docs say run
+outside the sandbox whatever `allowUnsandboxedCommands` says, with no setting that turns it off (Remote
+Control has no `!`). So each window sets `EDITOR`, `VISUAL` and `BROWSER` to
+`/usr/local/lib/claude-vm/no-editor` (`claude-vm: no editor on Claude's terminal from the phone`) and
+`SHELL` and `CLAUDE_CODE_SHELL` to the gate `/usr/local/lib/claude-vm/term-bash/bash`, which runs
+`/bin/bash` only where the network has `lo` alone (inside the sandbox) and otherwise exits 126 with
+`claude-vm: no shell outside the sandbox on Claude's terminal from the phone (interfaces: ...)`. Each
+refusal is logged (journal tags `claude-term-editor` with `refused`, `claude-term-shell` with `refused kind=<k>`:
+`bang` for verify's `!` probe, `hook` for a managed hook, `other` for the rest). tmux's own shell is
+`/usr/sbin/nologin`. Whether `!` takes `SHELL` is not documented, so verify proves it on a live window. The
+guard accepts `claude` under the tmux server under systemd for `claude-term@`; a shell between trips it.
+
+**What a stolen phone opens.** With its terminal key: Claude Code in the VM in a repo of `RC_REPOS`, as
+`claude`, with fake sign-in files, new sessions included, and nothing Claude's sandbox does not allow. No
+shell or command on the box or in the VM, no forwarding, Tailscale addresses only: each key line is
+`restrict,pty,from="100.64.0.0/10,fd7a:115c:a1e0::/48",command="<the hop>"`, and the drop-in's
+`Match User claude-phone` adds `DisableForwarding yes`, `PermitTunnel no`, `PermitUserRC no` and the hop
+as `ForceCommand`. An admin key (below) on the phone opens the owner's box account too.
+
+**Two key commands; a key in one route only.**
+- `sudo claude-vm add-phone-key` (Claude's terminal): `paste the key line: `, then `added phone key
+  SHA256:... (Claude's terminal only)` (or `phone key SHA256:... is already there (Claude's terminal
+  only)`), then one line per admin key. Refused with `claude-vm: FAIL: ...` without sudo, in token mode,
+  with `SIGNIN_PROXY` off, under the phone-off mark, before the install made the route, and for a key that
+  already opens the owner's account: `this key already opens <owner>'s box admin account: make a second
+  key in Termius for Claude's terminal; nothing added`.
+- `claude-vm add-phone-admin-key` (the owner, no sudo; the old `add-phone-key`, renamed): a line in the
+  owner's `authorized_keys` with `from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-port-forwarding,
+  no-agent-forwarding,no-X11-forwarding`, comment `phone`: `added phone admin key SHA256:... (opens
+  <owner>'s box account; Termius lock on: G62)`. Refused for a key of Claude's terminal (`this key already
+  opens Claude's phone terminal: make a second key in Termius for the box admin account; nothing added`).
+  No code removes an admin line; keeping one is the owner's G62.
+
+**Install, phone-off and phone-on.** While the route stands (login mode, `SIGNIN_PROXY=on`, no mark
+`/var/lib/claude-vm/phone-off`), `claude-vm-install` makes `claude-phone`, the hop's key, the keys file
+(empty, 0644, made once and never emptied) and, last, `/etc/ssh/sshd_config.d/99-claude-vm-phone.conf`;
+otherwise it removes them: the keys file aside first, then the user (its sessions ended, killed again until none
+is left), then the drop-in, and says `claude-vm-install: phone route turned off by this install (keys kept aside
+as <file>.off.<time>): after turning it back on, run sudo claude-vm add-phone-key again`, or, with no keys file
+there, `claude-vm-install: phone route: finished removing what an earlier run left (no keys file was there)`. A
+step that fails stops the install: `claude-vm-install: FAIL: the phone route was not fully removed (<what>): run
+sudo claude-vm-install again` (an interrupted sshd change that cannot be undone is one). Every sshd change, on the box and in the VM, goes
+through `guest/sshd-apply.sh`: the new config is proven with `sshd -t` and `sshd -T` (the owner's
+effective config unchanged, in the VM `vmadmin`'s and `vmfetch`'s but for `AllowUsers`; the route's lines
+present) before one atomic move and one reload; a change cut off between the two is put back by the exit
+trap or the next run (an install puts it back before it touches the route, and stops if it cannot).
+- `sudo claude-vm phone-off` (a lost phone) writes the mark first, then takes the box half down (the keys
+  file aside, so no key opens the route from that moment; the user's sessions ended and the user removed;
+  then the drop-in), then the VM half (capped at 120 s; a link that stops answering ends in 15 s). It prints
+  `phone route: box half off (no sshd drop-in, no user claude-phone; keys kept aside as
+  /etc/ssh/claude-vm-phone.keys.off.<time>)` (the file's real name; `no keys file` when there was none),
+  `phone route: VM half off (claude-term@ units stopped, vmterm's
+  key removed)` and `phone route: off`. Each half is tried whatever the other gave. A box step that fails:
+  `phone route: box half NOT off: <what>`, then `claude-vm: FAIL: the box half is not off (<what>), though no
+  phone key opens it any more: run sudo claude-vm phone-off again` (if the keys file itself could not be
+  moved: `...: run sudo claude-vm phone-off again; until it works, sudo mv /etc/ssh/claude-vm-phone.keys
+  /root/ stops every phone login`). A VM that does not answer: `phone route: VM half NOT confirmed off: ...`,
+  then `claude-vm: FAIL: the box half is off, so the phone reaches nothing; run sudo claude-vm phone-off again
+  once <VM_NAME> answers`. Safe to run again. While the mark stands every install keeps the route off and
+  runs the VM's `guest-setup.sh --phone-off`. If the drop-in itself misbehaves:
+  `sudo rm /etc/ssh/sshd_config.d/99-claude-vm-phone.conf && sudo systemctl reload ssh`.
+- `sudo claude-vm phone-on` removes the mark: `phone route: on at the next sudo claude-vm-install (then
+  sudo claude-vm add-phone-key)`. phone-off disabled the `claude-term@` units, so verify and enable follow
+  the install. The old keys file stays `.off`; after a theft the new phone's key goes in fresh.
+
+**Verify and enable, the term checks apart.** The `!` gate is first proven on the real VM; were its checks
+part of verify's PASS, one failing would keep Remote Control off too. So, with the units running, verify
+checks the route on its own lines, which never count in `PASS (n of n)` and never fail verify:
+`verify: term: phone route: sshd for claude-phone: ok`, `... drop-in last: ok`, `... every key line
+restricted: ok`, `... hop refusals: ok`; then the VM's `term-window` op on `claude-term@<first repo>`,
+its lines indented (`verify:   term-check: PASS <name>`, `verify:   term-window: guard-window <t0> <t1>`),
+summed up as `verify: term: VM: the term route on claude-term@<repo>: ok`; then `verify: term: guard: no
+act during the term window: ok`: no trip, alert or log in the guard's record from just before
+`claude-term@<repo>` is started to 5 s after the op, on the box's clock (a miss: `<n> act(s) in the guard's
+record from <t0> to <t1 + 5> (the box's clock)`). The VM's own `guard-window` line is for information only. A miss reads `verify: term: <check>: FAIL <why>`. With the route off:
+`verify: term: not checked: the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)`. The
+VM's checks: term files as setup installed them (each repo's conf and `term-<repo>.json`), vmterm account, vmterm no sudo, term conf parses clean,
+term conf keys exact, term no hooks, term options as configured, term vmterm access rw, term non-member
+refused, term attach refusals, term window runs claude directly with the pinned environment, term input
+screen shown, term editor refused, term ! commands refused outside the sandbox (only the probe's own
+`kind=bang` refusal counts; its file looked for again for 5 s after it), term Bash and hooks work under the
+gate (no `kind=hook` refusal during that session; other refusals in that time are shown as `term-window: the
+gate refused <n> other command(s) during the Bash check (shown only)`), term socket unreachable from a session. Every repo's conf is also loaded once on the live
+server (`tmux source-file -n`). The pass stamp records `term=pass` or
+`term=fail:<first failing check>` (its name, `-` for spaces and signs; or `phone-route-off`, `token-mode`). `sudo claude-vm enable` links
+`claude-term@` only on `term=pass`; otherwise it starts the others and says `the phone terminal stays off:
+verify's term checks did not pass (<reason>)` (a stamp from before A123: `no-term-checks-in-this-verify`),
+or, after a phone-off since verify, with `SIGNIN_PROXY` turned off, or with the route's drop-in or keys file
+not on the box, `the phone terminal stays off: the phone route is off or not yet set up by sudo
+claude-vm-install`.
+
+**Status.** `claude-vm status` adds, as information (never a fail): in login mode
+`claude-term@<repo>: <state>, restarts N` per repo; `phone route: on, N key(s)` or `phone route: off, N
+key(s)`; one `phone admin key SHA256:... (opens <owner>'s box account; Termius lock on: G62)` per admin
+key. `claude-vm-check` alerts on `claude-term@` restarts as on the other units'.
+
+**Not rehearsed.** The tmux conf runs on a real tmux only outside Claude's sandbox (it blocks unix
+sockets), from the repo root: `! bash templates/ops/claude-vm/term-rehearse/rehearse-tmux.sh`, last line
+`REHEARSAL PASS: server=up cfgerr=0 keys=42 hooks=0 shell=/usr/sbin/nologin opts=ok access=ok
+window=direct env=pinned gate=ok` or `REHEARSAL FAIL: <item>`. Only the real box and VM show `vmterm`'s
+access to `claude`'s server across users, Claude Code's own `!` and Ctrl-G, the real sshd with the
+`Match` drop-in (the tests use a fake sshd), the hop run as `claude-phone`, and Termius itself: verify's
+term lines, then the first connect.
+
 ## 6. The guard
 
 Catches and contains a stolen sign-in (G52). Inside the VM, root's audit rules watch who reads the
@@ -635,7 +784,7 @@ part way puts both walls back on its way out. A FAIL with "tell Claude" and `cau
 Claude Code's own behavior: a retry gives the same.
 
 `sudo claude-vm enable`, within an hour of a pass (same mode, repos, guest setup and settings), starts
-the mode's units for good. `claude-vm status` shows the sign-in and each unit.
+the mode's units for good, and the phone terminal's only when its own checks passed in that verify (section 5). `claude-vm status` shows the sign-in and each unit.
 
 ## 8. Repos, box-push and the daily bundle
 
@@ -771,6 +920,9 @@ Part 5 of G52 and the owner's decision G55 answer these:
   the sessions' own tools from it; verify checks both), with no file read for the guard to see. In
   login mode the session's sign-in pass (`CLAUDE_CODE_SESSION_ACCESS_TOKEN`) is likewise readable by
   user `claude` outside the sandbox (accepted at A84).
+- A person at the phone terminal (section 5) is as strong as Claude in its sandbox, and can start sessions.
+  The editor and `!` exits rest on the pinned variables and the gate, proven on a live window only by
+  verify's term checks; a Claude Code update that changes how `!` picks its shell shows only at the next verify.
 - Under a heavy event flood the guard reads the VM's audit log, about half a second later; a process
   gone by then is judged as no one's and stops the VM (the safe side).
 
@@ -979,7 +1131,9 @@ stopped once the VM is gone); it keeps the conf, the VM's disk, the bundles, the
 guard trip included) and the guard's record, and prints what it kept. The sync: its timer stops once a
 run ends and the PC key's line leaves `authorized_keys`; the mirrors, its status and the
 `claude-vm-sync-gh-*` keys stay (delete those keys on GitHub too). The push gate: what goes and what stays is in its
-section's "Undo" ("Passkey push approval").
+section's "Undo" ("Passkey push approval"). The phone terminal: run `sudo claude-vm phone-off` first (the
+uninstall also removes the box half first, in this order: the keys file kept aside as `.off.<time>`,
+`claude-phone`, the hop's key folder, then the drop-in); after phone-off `vmterm` stays in the VM without a key (`sudo deluser vmterm` there removes it).
 
 ## 13. Passkey push approval
 
