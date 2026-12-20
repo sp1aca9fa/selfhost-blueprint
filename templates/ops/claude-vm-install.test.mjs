@@ -2784,6 +2784,7 @@ case "$c" in
     echo "vm-verify-ops: OK: $n verify branches removed from $4; box/pc/verify-$5 at $({ [ ! -f "$FAKE/vm-pc-lost" ] && cat "$FAKE/vm-pc"; } 2>/dev/null || echo none)" ;;
   *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
+  "systemctl show -p ActiveState --value claude-term@"*) cat "$FAKE/term-state" ;;
   # a123: the term route's op (its window this second; $FAKE/term-fail: its FAIL; $FAKE/term-act: the guard acts in it)
   # ($FAKE/term-act-late: the VM's clock 10 s behind, its window ends before the act the box's guard records)
   *"/usr/local/sbin/vm-verify-ops term-window "*) n="$(date +%s)"; echo "term-check: PASS attach refuses a bad name"
@@ -2906,6 +2907,42 @@ echo "check reload" >>"$FAKE/log"
   fs.rmSync(f('log'));
 }
 const root = { env: { FAKE_USER: 'root' } };
+
+// A137: the terminal's own checks before a whole verify: the unit started, checked and stopped again; no stamp.
+test('A137 term-check: only root, the route on, the units stopped, no install or verify under way; the op\'s verdict is its own; the unit stopped and the mark gone either way', () => {
+  proxyOn();
+  verifyReady();
+  const mark = r('run/selfhost-box/claude-vm-guard.maint');
+  const acts = () => sshLog().filter((l) => /claude-term@|term-window/.test(l)).map((l) => l.match(/systemctl (show|start|stop)|term-window/)[0]);
+  fs.rmSync(r(PASSF().slice(r('').length)), { force: true });
+  assert.match(cli(['term-check']).out, /FAIL: run with sudo/);
+  w(f('term-state'), 'active');
+  let a = cli(['term-check'], root);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /claude-term@selfhost-blueprint\.service is active: this check is for after an install/);
+  assert.deepEqual(acts(), ['systemctl show']);
+  w(f('term-state'), 'inactive');
+  w(mark);
+  a = cli(['term-check'], root);
+  assert.match(a.out, /FAIL: an install or a verify is running/);
+  assert.ok(fs.existsSync(mark), 'another run\'s mark stays');
+  fs.rmSync(mark);
+  fs.rmSync(f('log'));
+  a = cli(['term-check'], root);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tail(a.out), 'term-check: PASS: run verify');
+  assert.deepEqual(acts(), ['systemctl show', 'systemctl start', 'term-window', 'systemctl stop']);
+  assert.ok(!fs.existsSync(mark) && !fs.existsSync(PASSF()));
+  w(f('term-fail'));
+  fs.rmSync(f('log'));
+  a = cli(['term-check'], root);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /^claude-vm: FAIL: term-check: vm-verify-ops: FAIL: term route: a window could run a shell$/m);
+  assert.deepEqual(acts(), ['systemctl show', 'systemctl start', 'term-window', 'systemctl stop']);
+  assert.ok(!fs.existsSync(mark));
+  w(r('var/lib/claude-vm/phone-off'));
+  assert.match(cli(['term-check'], root).out, /FAIL: the phone route is off/);
+});
 
 // a123 (decoupled, log.md): the term checks run with the route on, in the stamp as term=; the PASS never depends on them;
 // enable links claude-term@ only on term=pass, else says why the phone terminal stays off.

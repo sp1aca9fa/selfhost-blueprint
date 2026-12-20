@@ -6,6 +6,7 @@
 # that a login shell would run unsandboxed.
 #   status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-admin-key
 #   Claude's terminal from the phone (a123): sudo add-phone-key | sudo phone-off | sudo phone-on | term [repo]
+#   | sudo term-check (verify's check of it alone, about 3 min, before an enable)
 #   the branch sync (W111): sync-status | add-pc-key | sync-keys [--check]
 #   the push gate (W99): push-keys-check: each private repo's VM deploy key proven unable to write
 #   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
@@ -26,7 +27,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 
 usage() {
   echo "usage: claude-vm status | wall-check [--private-only] | guest-wall | setup-repos | sync <repo> | add-phone-admin-key" >&2
-  echo "       Claude's phone terminal: term [repo]; with sudo: add-phone-key | phone-off | phone-on" >&2
+  echo "       Claude's phone terminal: term [repo]; with sudo: add-phone-key | phone-off | phone-on | term-check" >&2
   echo "       branch sync: sync-status | add-pc-key | sync-keys [--check] | drop-branch <repo> <vm/branch>; push gate: push-keys-check" >&2
   echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
   echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
@@ -660,6 +661,31 @@ case "$cmd" in
     mode login
     [ $# = 0 ] || repo_arg "$1"
     vmt "sudo -u vmterm /usr/local/sbin/claude-term-attach ${1:-}" ;;
+  term-check)
+    # A137: the VM's half of verify's terminal checks alone, so a fault there shows before a whole verify. Only while
+    # the units are stopped (after an install): the op ends the server's session, which could be the owner's own. It
+    # proves nothing for enable (no stamp written). The maintenance mark as in verify, which the op runs under too.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    mode login
+    ph_route || fail "the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)"
+    [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
+    GMAINT="$RUN/claude-vm-guard.maint" u="claude-term@${REPOS[0]}.service"
+    [ -z "$(find "$GMAINT" -mmin -3 2>/dev/null)" ] || fail "an install or a verify is running: nothing checked"
+    systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing checked"
+    x="$(vm "systemctl show -p ActiveState --value $u")" || fail "$VM_NAME does not answer: nothing checked"
+    [ "$x" = inactive ] || [ "$x" = failed ] || fail "$u is $x: this check is for after an install, before enable (it would end the open sessions)"
+    x="$(head -c 32 /dev/urandom | sha256sum | cut -c1-8)"
+    [[ "$x" =~ ^[0-9a-f]{8}$ ]] || fail "no random nonce (/dev/urandom)"
+    tclean() { vm "$SUW systemctl stop --quiet $u" >/dev/null 2>&1 || echo "term-check: $u may be left running (an install or verify stops it)"; rm -f "$GMAINT"; }
+    trap tclean EXIT
+    mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
+    echo "term-check: Claude's phone terminal on ${REPOS[0]}, about 3 min"
+    vm "$SUW systemctl start --quiet $u" || fail "$u did not start in the VM"
+    o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window ${REPOS[0]} $x" 2>&1 | clean)" || true
+    { grep -E '^(term-check|term-window): ' <<<"$o" || true; }
+    grep -qE '^vm-verify-ops: OK: term route \([0-9]+ checks\)$' <<<"$o" || fail "term-check: $(tail -1 <<<"${o:-no answer}")"
+    echo "term-check: PASS: run verify" ;;
   add-pc-key)
     # W111 plan piece 4: the PC's sync key, good only for box-sync-serve (the mirrors) from the tailnet; one PC key.
     # The box's host key is printed for pc-box-sync-install, which pins it on the PC.

@@ -21,7 +21,7 @@ if [ -z "$r" ]; then
     for x in "${repos[@]}"; do i=$((i + 1)); echo "$i. $x"; done
     printf 'repo number: '
     n=""
-    read -r -t 60 n || n=""
+    read -r -t 60 n || { n=""; echo; } # the refusal on a line of its own
     [[ "$n" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$n))" -ge 1 ] && [ "$((10#$n))" -le "${#repos[@]}" ] || refuse "no repo chosen"
     r="${repos[$((10#$n - 1))]}"
   fi
