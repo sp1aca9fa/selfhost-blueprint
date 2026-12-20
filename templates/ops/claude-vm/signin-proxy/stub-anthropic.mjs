@@ -134,6 +134,12 @@ export async function startStub({ caDir, real }) {
         const packed = { title: 'run the to-do check \u2026 \u65e5\u672c\u8a9e', broken: 'half a pair \ud83d here', session_ingress_token: v };
         return send(res, 200, { data: { id: 'cse_4', title: 'plain \u2026 text', secret: Buffer.from(JSON.stringify(packed)).toString('base64url') } });
       }
+      if (path === '/v1/environments/env_jwt/work/poll') { // A140 verify: the real session token is of three parts joined by dots
+        if (!realOk(req)) return send(res, 401, { error: 'auth' });
+        const part = (n) => crypto.randomBytes(n).toString('base64url');
+        const v = `sk-ant-si-${part(60)}.${part(600)}.${part(64)}`; st.sessions.add(v);
+        return send(res, 200, { data: { id: 'cse_5', secret: Buffer.from(JSON.stringify({ version: 1, session_ingress_token: v })).toString('base64url') } });
+      }
       if (path === '/v1/environments/env_deep/work/poll') { // A140: deeper than the proxy's walk, not than its parser
         const deep = JSON.stringify({ session_token: rand('sess-') });
         return send(res, 200, `{"data":${'['.repeat(5000)}${deep}${']'.repeat(5000)}}`);

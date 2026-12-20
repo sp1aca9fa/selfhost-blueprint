@@ -1101,11 +1101,17 @@ def scan(a):
         with open(p) as f: vals += [w for w in f.read().split() if len(w) >= 40 and '-----' not in w]
     pats = [(p.encode(), k) for v in vals for p, k in ((v, 'whole'), (core(v)[:16], 'first16'), (core(v)[-16:], 'last16'))]
     fakes = {p[k].encode() for p in (st['cur'], st['prev']) if p for k in ('access', 'refresh')} | ({st['token']['fake'].encode()} if st['token'] else set())
-    skant = re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}')
+    # A140 verify: Remote Control's session token has parts joined by dots and is recorded whole, so the text is read whole
+    # too (a match cut at the first dot was never known); a known value with a dot and more text after it stays known.
+    skant = re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}[A-Za-z0-9_.-]*')
     hp = os.path.join(a.state_dir, 'issued.hashes')    # A96 run 2: an Anthropic-issued value (Remote Control's session token) is known
     issued = set(open(hp).read().split()) if os.path.exists(hp) else set()
     reals = {v.encode() for v in vals}    # a real value is already a 'whole' HIT; never print even a hash of it
-    def unknown(m): return m not in fakes and not any(r in m for r in reals) and sha(m) not in issued and sha(m) not in TEST_VALUES
+    def known(v): return v in fakes or sha(v) in issued or sha(v) in TEST_VALUES
+    def unknown(v): return not any(r in v for r in reals) and not known(v) and not known(v.partition(b'.')[0])
+    def shown(v):    # its kind, 8 hex of its SHA-256 and, with dots, how many parts
+        k = re.match(rb'sk-ant-([a-z0-9]+)-', v); n = v.count(b'.') + 1
+        return f'unknown-sk-ant({k.group(1).decode() if k else "?"} {sha(v)[:8]}{f" {n} parts" if n > 1 else ""})'
     out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0, 'extras': 0}
 
     skip = tuple(os.path.join(os.path.abspath(d), '') for d in a.sk_ant_skip or [])
@@ -1115,10 +1121,9 @@ def scan(a):
         while True:
             chunk = f.read(1 << 20); data = tail + chunk; tot['bytes'] += len(chunk)
             found |= {k for p, k in pats if p in data}
-            if sk: found |= {f'unknown-sk-ant({re.match(rb"sk-ant-([a-z0-9]+)-", m.group()).group(1).decode() if re.match(rb"sk-ant-[a-z0-9]+-", m.group()) else "?"} {sha(m.group())[:8]})'
-                             for m in skant.finditer(data) if unknown(m.group()) and (m.end() < len(data) or not chunk)}
+            if sk: found |= {shown(v) for m in skant.finditer(data) if (m.end() < len(data) or not chunk) and unknown(v := m.group().rstrip(b'.'))}
             if not chunk: break
-            tail = data[-512:]
+            tail = data[-16384:]    # longer than any token: one across two reads is seen whole in the next
         if found: out.append(f'HIT {label} {",".join(sorted(found))}')
 
     def scan_file(path, label):

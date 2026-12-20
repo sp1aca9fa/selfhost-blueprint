@@ -493,6 +493,30 @@ test('R33 A96 run 2: the leak scan treats an Anthropic-issued sk-ant value (Remo
   });
 });
 
+test('A140 leak scan: a session token of three parts joined by dots, as Remote Control gets it, is known once issued, also across two reads; another with the same first part is a HIT', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, API, { path: '/v1/environments/env_jwt/work/poll', headers: bearer(w.fake.access) });
+    const v = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString()).session_ingress_token;
+    assert.equal(v.split('.').length, 3);
+    assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
+    const root = join(w.d, 'jwtroot'); fs.mkdirSync(root);
+    const put = (s) => fs.writeFileSync(join(root, 'environ'), s);
+    const scan = () => py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root], PROXY).stdout;
+    put(`A=1\0TOKEN=${v}\0B=2\0`); assert.match(scan(), /^scan: OK files=1 /, 'issued: known');
+    put(`the token is ${v}.`); assert.match(scan(), /^scan: OK files=1 /, 'a full stop after it');
+    const dot = v.indexOf('.');
+    for (const cut of [3, dot, dot + 1, v.length - 5, v.length]) { // the scan reads 1 MiB at a time
+      put(`${' '.repeat((1 << 20) - cut)}${v}\0end`); assert.match(scan(), /^scan: OK files=1 /, `known, cut at ${cut}`);
+    }
+    const other = `${v.slice(0, v.lastIndexOf('.'))}.${'x'.repeat(86)}`;
+    put(`TOKEN=${other}\0`); assert.match(scan(), /HIT .*environ unknown-sk-ant\(si [0-9a-f]{8} 3 parts\)\n/, 'never issued: a HIT');
+    for (const cut of [3, dot + 1, other.length - 5]) {
+      put(`${' '.repeat((1 << 20) - cut)}${other}\0end`); assert.match(scan(), /HIT .*environ unknown-sk-ant\(si /, `a HIT, cut at ${cut}`);
+    }
+    put(`${v} ${w.real.access}.x`); assert.match(scan(), /HIT .*environ first16,last16,whole\n/, 'a real value with a dot after it');
+  });
+});
+
 test('A137 leak scan: the invented sign-ins in this repo\'s tests are known by exact value; one character more, or a real value beside them, is a HIT; no tracked file holds another', async () => {
   const shape = /sk-ant-[A-Za-z0-9_-]{20,}/g, repo = fileURLToPath(new URL('../..', import.meta.url));
   const vals = [...new Set(fs.readFileSync(fileURLToPath(new URL('claude-vm-signin-proxy-kit.test.mjs', import.meta.url)), 'utf8').match(shape))];

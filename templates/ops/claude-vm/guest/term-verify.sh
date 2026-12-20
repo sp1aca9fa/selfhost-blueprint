@@ -55,7 +55,8 @@ cleanup() {
       IFS=$'\t' read -r p b <<<"$new"
       case "$p" in
         "$CH/code/$TR/.claude/worktrees/"*)
-          gitc "$H/code/$TR" -C "$H/code/$TR" worktree remove --force "$p" >/dev/null 2>&1 || echo "term-window: NOT removed worktree $p"
+          # twice: a Claude session locks its worktree, and git refuses a locked one with a single --force (A140 term-check)
+          gitc "$H/code/$TR" -C "$H/code/$TR" worktree remove --force --force "$p" >/dev/null 2>&1 || echo "term-window: NOT removed worktree $p"
           [ -z "$b" ] || gitc "$H/code/$TR" -C "$H/code/$TR" branch -D "$b" >/dev/null 2>&1 || echo "term-window: NOT removed branch $b" ;;
         *) echo "term-window: NOT removed worktree $p (not under .claude/worktrees)" ;;
       esac

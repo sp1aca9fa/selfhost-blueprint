@@ -1172,6 +1172,8 @@ sign-in never enters the VM:
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
   `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
+  Remote Control's session token has parts joined by dots and is compared whole, as the proxy recorded it;
+  a HIT names the kind, 8 hex of the hash and the number of parts.
   The invented sign-ins written out in this repo's own tests are known to it by exact value (`TEST_VALUES`
   in proxy.py); a test that needs another builds it in pieces.
   `sudo claude-vm verify` runs the same scan while its sessions are up (step 6), with the proxy on;
