@@ -136,7 +136,7 @@ const FAKES = {
   // Runs the real script under DRIVER as whoever runs the test: the last argument is its path.
   runuser: `echo "runuser $*" >>"$FAKE/runuser"; [ ! -f "$FAKE/runuser-fail" ] || { echo "runuser: user nobody does not exist" >&2; exit 1; }
 exec /usr/bin/python3 -I -B "$FAKE/driver.py" "\${@: -1}"`,
-  curl: 'echo "curl $*" >>"$FAKE/curl.log"; [ ! -f "$FAKE/curl-fail" ] || exit 22; case "$*" in *http_code*) printf 200 ;; esac; for a; do case "$a" in @*) cat "${a#@}" >>"$FAKE/sent" ;; esac; done',
+  curl: 'echo "curl $*" >>"$FAKE/curl.log"; [ ! -f "$FAKE/curl-fail" ] || exit 22; case "$*" in *http_code*) cat "$FAKE/curl-code" 2>/dev/null || printf 200 ;; esac; for a; do case "$a" in @*) cat "${a#@}" >>"$FAKE/sent" ;; esac; done',
 };
 beforeEach(() => {
   T = fs.mkdtempSync(join(tmpdir(), 'cloud-rules-'));
@@ -300,7 +300,7 @@ test('cloud-rules-check: alerts and the success ping go to its own check, whatev
   assert.match(sent(), /it is disabled/);
   const l = curls().trim().split('\n');
   assert.ok(l.length >= 4 && l.every((x) => x.includes(RULES_URL)), curls());
-  assert.equal(l.filter((x) => x.endsWith(RULES_URL)).length, 2, `--known and the good day ping it, the FAIL does not:\n${curls()}`);
+  assert.equal(l.filter((x) => x.endsWith(RULES_URL)).length, 3, `--known, the good day and the one before the alert:\n${curls()}`);
   assert.equal(read(st('alerts-pending/1')), 'an old alert of the box\n');
   assert.match(read(f('runuser')), /^runuser -u nobody -- \/usr\/bin\/python3 -I -B \S+\/check-rules\.py$/m);
 });
@@ -327,6 +327,32 @@ test('cloud-rules-check: its address lost after the set-up: the alerts go to the
   assert.equal(a.code, 1);
   assert.match(sent(), /it is disabled/);
   assert.match(curls().trim().split('\n').pop(), /hc\.example\/ping\/x\/fail$/);
+  const n = curls();
+  github();
+  tick(24);
+  assert.equal(daily().last, 'cloud-rules-check: OK, watching');
+  fs.appendFileSync(join(ROOT, 'etc/selfhost-box/claude-vm.conf'), 'RC_CAPACITY=zz\n');
+  const bad = daily();
+  assert.match(bad.out, /alerts go to the box's own check/);
+  assert.equal(bad.code, 0, bad.out);
+  assert.equal(curls(), n, 'a good day never turns the box\'s shared check green');
+});
+
+test('cloud-rules-check: each alert takes its check up first, so a later one is never hidden; a second run the same day sends nothing', () => {
+  const ends = () => curls().trim().split('\n').filter((x) => !x.endsWith('/log')).map((x) => x.slice(x.lastIndexOf('/') + 1));
+  watching();
+  fs.rmSync(f('curl.log'));
+  github(undefined, { [SAKU]: WHEN2, [TORA]: WHEN2 });
+  daily();
+  assert.deepEqual(ends(), ['rules', 'fail', 'rules', 'fail'], curls());
+  daily();
+  assert.equal(ends().length, 4);
+  tick(48);
+  fs.rmSync(f('curl.log'));
+  github(disabled, { [TORA]: WHEN2 });
+  daily();
+  assert.deepEqual(ends(), ['rules', 'fail', 'rules', 'fail'], curls());
+  assert.match(sent(), /it is disabled/);
 });
 
 test('cloud-rules-check: a FAIL alerts once a day, with what to do, until it is back', () => {
@@ -401,7 +427,7 @@ test('cloud-rules-check: a FAIL in one repo does not hide that another has had n
 test('cloud-rules-check: a changed date alerts every day until --known, which takes it only when the rule is whole', () => {
   watching();
   github(undefined, { [SAKU]: WHEN2 });
-  const want = (d) => `cloud-rules-check: the rule in ${SAKU} was changed on ${d} and you have not confirmed it: if that was not you, ${STOP}; if it was, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known\n`;
+  const want = (d) => `cloud-rules-check: the rule in ${SAKU} was changed on ${d} and you have not confirmed it: if that was not you, ${STOP}; if it was, see that the rule's page shows only Deploy keys in its bypass list, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known\n`;
   for (let day = 1; day <= 5; day++) {
     for (let again = 0; again < 2; again++) {
       const a = daily();
@@ -428,6 +454,17 @@ test('cloud-rules-check: --known keeps nothing when healthchecks does not answer
   assert.deepEqual([a.code, a.last], [1, 'cloud-rules-check: nothing changed'], a.out);
   assert.equal(known().length, 0);
   fs.rmSync(f('curl-fail'));
+  w(f('curl-code'), '404');
+  a = daily(['--known']);
+  assert.match(a.out, /healthchecks answered HTTP 404 at \S+\/rules\/log: check the URL in \S*\/claude-vm\.conf$/m);
+  assert.deepEqual([a.code, known().length], [1, 0], a.out);
+  fs.rmSync(f('curl-code'));
+  assert.doesNotMatch(daily(['--known']).out, /you had confirmed/, 'the first one replaces nothing');
+  github(undefined, { [SAKU]: WHEN2, [TORA]: WHEN2 });
+  a = daily(['--known']);
+  assert.deepEqual(a.out.match(/^\S+: changed on .*, you had confirmed .*$/gm)?.map((x) => x.split(':')[0]), [SAKU, TORA], a.out);
+  assert.match(a.out, new RegExp(`^${SAKU}: changed on ${WHEN2}, you had confirmed \\S+$`, 'm'));
+  github();
   watching();
   assert.equal(known().length, 3);
   for (const n of known()) fs.rmSync(st(n));

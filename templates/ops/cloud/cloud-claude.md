@@ -16,6 +16,7 @@ there). It is thrown away later. These rules come before a project's own where t
    not that. Before each push read the branch name, the file names, every commit and its message for private names (people, private
    repos, machines, addresses), `.env` files, keys and real data. Never quote or retell the owner's prompt in a commit message, a
    branch name, a file or a comment: describe only the change. In doubt, or with any hit: push nothing and say why.
+   A tool of a connector that reaches mail, files, a calendar, documents or chats is available here: say so, do no work, push nothing.
 4. **End with what was pushed:** the repo, the branch and the full commit id, read back with `git ls-remote origin <branch>`. Nothing
    pushed: say so. It reaches `main` only when a session at home has taken it over, reviewed it and the owner has pushed it.
 5. **Usage is unknown here.** Say "unknown", never 0, and go on as `/build` says for an unknown reading. Commit often: what is not

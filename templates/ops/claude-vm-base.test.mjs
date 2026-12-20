@@ -444,6 +444,26 @@ test('fix round 1 item 3: a link at refs/remotes (or under origin) or a packed m
   assert.ok(!fs.existsSync(join(GROOT, 'var/lib/claude-vm/base.pin')));
 });
 
+test('a branch deleted on GitHub whose name becomes a folder (claude/saku, then claude/saku/fix) stops neither fetch; main stays a loose file', () => {
+  const gd = vm(BP, '.git');
+  const push = (...r) => g(work(BP), 'push', '-q', 'origin', ...r);
+  for (const args of [['base', 'pin'], ['main', BP]]) {
+    push('main:refs/heads/claude/saku');
+    let a = ops(args);
+    assert.equal(a.code, 0, a.out);
+    assert.ok(fs.existsSync(join(gd, 'refs/remotes/origin/claude/saku')), 'the old branch is there');
+    push(':refs/heads/claude/saku');
+    push('main:refs/heads/claude/saku/fix');
+    a = ops(args);
+    assert.equal(a.code, 0, `${args[0]}: ${a.out}`);
+    assert.equal(g(gd, 'rev-parse', 'refs/remotes/origin/claude/saku/fix'), origin(BP));
+    assert.ok(fs.lstatSync(join(gd, 'refs/remotes/origin/main')).isFile());
+    push(':refs/heads/claude/saku/fix');
+    a = ops(args);
+    assert.equal(a.code, 0, a.out);
+  }
+});
+
 const behind = (k) => join(GROOT, 'var/lib/claude-vm', `${k}.behind`);
 const ago = (k, s) => { const [p] = read(behind(k)).split(' '); w(behind(k), `${p} ${Math.floor(Date.now() / 1000) - s}\n`); };
 test('fix round 1 item 4, round 2 item 6: a pin behind origin/main for over 24 h with a change in its copied files is a STALE line (information: claude-vm-check alerts on it); a change elsewhere never is', () => {

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # cloud-rules-check: is GitHub's rule on the public repos still on, whole and as you confirmed it? Once a day by its
 # timer, as root; check-rules.py asks GitHub as nobody, with no login. Alerts and the daily success ping go to a
-# healthchecks check of their own (RULES_HC_URL): only "OK, watching" pings it, so a lost state or a dead box shows too.
+# healthchecks check of their own (RULES_HC_URL). It is pinged by "OK, watching", by "off", and right before each alert
+# (healthchecks tells the phone only when a check goes down, so one already down hides the next alert); by nothing else,
+# so a lost state or a dead box shows too. Without that address nothing is pinged: the box's shared check is not ours.
 #   --known  after `cloud-rehearse.sh real` said OK: takes the rule as it is now as yours, and watches from here on
 #   --off    before taking the rule off: no alerts while it is off
 # Alerts, once a day each: a FAIL; no full answer for over 47 h (the second missed day); a rule whose "last changed"
@@ -29,6 +31,9 @@ if [ -n "$RULES_HC_URL" ]; then BOX_HC_UPDATES_URL="$RULES_HC_URL" OUTBOX="$S.al
 elif [ "$MODE" = --known ]; then echo "$NAME: FAIL: RULES_HC_URL in $VMCONF is empty or not read: nothing changed"; exit 1
 elif ! compgen -G "$S.known.*" >/dev/null; then SETUP=0
 else echo "$NAME: RULES_HC_URL is empty: alerts go to the box's own check"; fi
+up() { [ -z "$RULES_HC_URL" ] || ping_ok "$NAME: $1"; }
+eval "box_$(declare -f alert)"
+alert() { up "an alert follows"; box_alert "$@"; }
 # An alert healthchecks did not take last time goes first: the success ping below waits for it.
 [ "$SETUP" = 0 ] || [ "$MODE" = --known ] || flush || true
 STOP="disconnect GitHub at claude.ai/customize/connectors (the phone works) and look at each repo's Deploy keys, then tell Claude"
@@ -41,18 +46,22 @@ DATES="$(sed -nE 's/^([A-Za-z0-9._/-]+): rule: OK \(.*; last changed ([0-9TZ:-]+
 
 if [ "$MODE" = --known ]; then
   [ "$V" = ok ] && [ -n "$DATES" ] || { echo "$NAME: FAIL: the rule is not on in every repo, or GitHub gave no full answer (above): nothing changed"; exit 1; }
-  hc_log "$NAME: the rule was confirmed" || { echo "$NAME: nothing changed"; exit 1; }
-  while read -r slug d; do put "known.${slug/\//_}" "$d"; done <<<"$DATES"
+  CONF="$VMCONF" hc_log "$NAME: the rule was confirmed" || { echo "$NAME: nothing changed"; exit 1; }
+  while read -r slug d; do
+    old="$(cat "$S.known.${slug/\//_}" 2>/dev/null)" || old=""
+    [ -z "$old" ] || [ "$old" = "$d" ] || echo "$slug: changed on $d, you had confirmed $old"
+    put "known.${slug/\//_}" "$d"
+  done <<<"$DATES"
   put full "$NOW"
   rm -f "$S.off"
   flush || true
-  ping_ok "$NAME: OK, watching"
+  up "OK, watching"
   finish 0 "OK, watching"
 fi
 [ "$SETUP" = 1 ] || finish 0 "not set up yet (RULES_HC_URL is empty): nobody is alerted"
 if [ -e "$S.off" ]; then
   [ "$V" != ok ] || { alert_once cloud-rules-off "the rule is on in every repo, but this check was switched off: sudo cloud-rules-check --known"; finish 1 FAIL; }
-  ping_ok "$NAME: off"
+  up off
   finish 0 "off (sudo cloud-rules-check --known once the rule is on again)"
 fi
 
@@ -64,7 +73,7 @@ while read -r slug d; do
   [ -n "$slug" ] || continue
   [ "$d" != "$(cat "$S.known.${slug/\//_}" 2>/dev/null)" ] || continue
   BAD=1
-  alert_once "cloud-rules-changed-$slug" "the rule in $slug was changed on $d and you have not confirmed it: if that was not you, $STOP; if it was, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known"
+  alert_once "cloud-rules-changed-$slug" "the rule in $slug was changed on $d and you have not confirmed it: if that was not you, $STOP; if it was, see that the rule's page shows only Deploy keys in its bypass list, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known"
 done <<<"$DATES"
 
 if [ "$V" != none ] && ! grep -q ': NO ANSWER: ' <<<"$OUT"; then put full "$NOW"
@@ -76,5 +85,5 @@ else
 fi
 [ "$BAD" = 0 ] || finish 1 FAIL
 [ "$V" = ok ] || finish 3 "NO ANSWER (last full answer$ago)"
-ping_ok "$NAME: OK, watching"
+up "OK, watching"
 finish 0 "OK, watching"

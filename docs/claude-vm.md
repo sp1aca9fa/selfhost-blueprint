@@ -944,8 +944,8 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   with the `chmod 700` line that closes it). Reads only.
 - `cloud-rules-check` (12:45) asks GitHub, with no login, whether the rule that keeps cloud sessions to
   `claude/*` branches is still on and whole in each public repo ([cloud-sessions.md](cloud-sessions.md)).
-  Silent until it is set up: its own healthchecks address `RULES_HC_URL` in `claude-vm.conf`, then, with
-  the rule on, `sudo cloud-rules-check --known`. From then on it alerts on a failure, on no full answer for
+  Silent until its own healthchecks address `RULES_HC_URL` is in `claude-vm.conf`: watching starts there, so
+  it goes in last, with the rule on and right before `sudo cloud-rules-check --known`. It alerts on a failure, on no full answer for
   two days, and on a rule changed since you confirmed it, each day until `--known` is run again. Before
   taking the rule off: `sudo cloud-rules-check --off`.
 - **The load test.** `claude-vm loadtest` (as the owner, about 2 hours; run it detached:

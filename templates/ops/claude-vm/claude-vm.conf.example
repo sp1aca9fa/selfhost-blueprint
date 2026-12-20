@@ -72,8 +72,9 @@ GUARD_ACT=stop
 GUARD_HC_URL=
 
 # A healthchecks check of its own for cloud-rules-check (GitHub's rule for cloud sessions), so another alert that
-# left a check down cannot hide a missing rule; set its period to 1 day and its grace to 6 hours. Empty: nothing is
-# watched yet. Filled in and the rule on: sudo cloud-rules-check --known.
+# left a check down cannot hide a missing rule; set its period to 1 day and its grace to 30 hours. Empty: nothing is
+# watched yet. Watching starts when it is filled in, so do that last: the rule on, `cloud-rehearse.sh real` OK, then
+# this address and at once sudo cloud-rules-check --known.
 RULES_HC_URL=
 # W114: at reset, the stopped VM's transcripts and logs are copied (read only) into the trip's incident folder
 # under /var/log/claude-vm-guard/incidents, up to this many MB; past INCIDENTS_MAX_GB for all incident folders

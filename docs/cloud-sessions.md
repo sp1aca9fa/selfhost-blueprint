@@ -36,10 +36,11 @@ The rule comes first in all three repos; only then is GitHub connected.
 1. Trial on a throwaway public repo `rule-test`: import the rule, `push-keys.sh pc <folder>`,
    `cloud-rehearse.sh pc <folder>`: `rehearse: OK: 3 worked, 3 refused by GitHub`.
 2. The keys for the real repos, on the PC and the box: `push-keys: OK: 3 of 3 repos`, twice.
-3. A healthchecks check for the rule (period 1 day, grace 6 hours), its address as `RULES_HC_URL` in
-   `/etc/selfhost-box/claude-vm.conf` on the box. The rule in the three repos (Settings, Rules, Rulesets, "Import a ruleset");
-   each rule's page shows "Deploy keys" as the only entry of its bypass list, set to "Always". Then `cloud-rehearse.sh real` on
-   the PC and `sudo cloud-rules-check --known` on the box: `OK, watching`.
+3. The rule in the three repos (Settings, Rules, Rulesets, "Import a ruleset"); each rule's page shows "Deploy keys" as the only
+   entry of its bypass list, set to "Always". Then `cloud-rehearse.sh real` on the PC says OK. Only then a healthchecks check for
+   the rule (period 1 day, grace 30 hours: one day without GitHub's answer stays quiet), its address as a line `RULES_HC_URL=` in
+   `/etc/selfhost-box/claude-vm.conf` on the box (the alerts start there), and at once `sudo cloud-rules-check --known`:
+   `OK, watching`.
 4. claude.ai/code: connect GitHub with "Only select repositories" and only `rule-test`. Put the text of
    [stub.sh](../templates/ops/cloud/stub.sh) in the "Setup script" of the environment "Default"; keep that one environment.
    Every other connector (mail, files, calendar, docs) is off for these sessions: see "Never".
@@ -54,6 +55,7 @@ The setup script puts the shared agents, `/build` and the cloud rules
 blueprint's commit. Without that line, or with `FAILED`: let it do nothing; raise the number in the setup script's first line,
 save, and start a new session (a broken machine is otherwise reused for days).
 
+- Before you start one: only GitHub is on in the session's list of connectors.
 - It pushes only when you ask for the push by name ("and push your claude/ branch").
 - A branch, its commits and their messages are public at once, for good. Put no private detail in a prompt that asks for code.
 - It has no private notes, ledgers, server or usage reading (as long as GitHub is its only connector): what needs them is named

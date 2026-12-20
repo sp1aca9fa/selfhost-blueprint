@@ -740,7 +740,7 @@ base_fetch() {
   local k="$1" e r o mn=1
   [ -z "$KMOD" ] || mn=0
   e="$(fetch_pre "$KG")" || { echo "$e"; return 1; }
-  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
+  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --prune --no-tags --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
     { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
   e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
   r="$(gitc "$KG" --git-dir="$KG" ls-remote origin refs/heads/main 2>/dev/null)" || { echo "cannot ask GitHub for main (ls-remote origin)"; return 1; }
