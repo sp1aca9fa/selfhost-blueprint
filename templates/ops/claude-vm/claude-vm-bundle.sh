@@ -13,7 +13,8 @@
 # that bundled today (never a whole folder, never another repo's file).
 # Fix 2 item 6: a skipped branch is in none of today's bundles, so the newest older bundle of its repo that
 # still holds it (read from its header) is kept through the prune, and named in the verdict ("no older
-# bundle holds it" when none does); claude-vm-check alerts on a skipped branch (bundles-skipped).
+# bundle holds it" when none does, "not known" when one of that repo did not read); claude-vm-check alerts
+# on a skipped branch (bundles-skipped).
 # W98 item 5: branch by branch, main first then newest, each branch's size is asked first (no transfer);
 # one that, with what the repo already took, is over twice PUSH_MAX_MB is skipped unfetched. A branch is
 # fetched without what the branches already taken reach (up to 64 of their tips). Per repo: 20 fetches
@@ -91,13 +92,20 @@ take() {
 # cuts history, yet the bundle verifies and unbundles (fix 1 item 1). 124 at the deadline (item 8).
 check() { local t; hgd "" --git-dir="$T/s" bundle verify -q "$1" 2>"$T/err" && hgd "" --git-dir="$T/s" bundle unbundle "$1" >/dev/null 2>>"$T/err" && t="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" | cut -d' ' -f1)" && [ -n "$t" ] && hgd "" --git-dir="$T/s" rev-list --objects --quiet --stdin --not --all <<<"$t" 2>>"$T/err"; }
 newscratch() { rm -rf "$T/s" && hgit "" init -q --bare --template= "$T/s"; }
+# empty <file>: a plain file of 0 bytes: a bundle cut off by a power cut, which holds nothing. wempty warns of it.
+empty() { [ -f "$1" ] && [ ! -L "$1" ] && [ ! -s "$1" ]; }
+wempty() { local w="${1%/*}"; echo "$NAME: WARN: ${w##*/}/${1##*/} is empty (a power cut?): it holds nothing"; }
 # place <part> <repo>: <part> becomes $OUT/<repo>.bundle. Today's earlier file is kept first, by a hard link
 # <repo>.bundle.<HHMMSS of its mtime> (the plain name never missing), when any of its '<sha> <ref>' heads
 # is not in the new one (a branch skipped, deleted, rewound or advanced since) or either list is unreadable
-# (unknown: kept). 1 when that name is taken: PWHY says so, both files stay.
+# (unknown: kept); an empty one (a power cut) holds nothing and is replaced, said so. 1 when that name is
+# taken or the new file does not sync to the disk: PWHY says so, both files stay. Synced before the rename, so
+# a power cut never leaves an empty file under the plain name (W98 f).
 place() {
   local f="$OUT/$2.bundle" o nw x="?" k
-  if [ -e "$f" ] || [ -L "$f" ]; then
+  sync "$1" 2>"$T/err" || { PWHY="the new bundle did not sync to the disk ($(errl))"; return 1; }
+  if empty "$f"; then wempty "$f"
+  elif [ -e "$f" ] || [ -L "$f" ]; then
     if o="$(hgd "" --git-dir="$T/s" bundle list-heads "$f" 2>/dev/null)" && nw="$(hgd "" --git-dir="$T/s" bundle list-heads "$1" 2>/dev/null)"; then
       x="$(comm -23 <(sort -u <<<"$o") <(sort -u <<<"$nw") | grep -c . || true)"
     fi
@@ -216,7 +224,7 @@ SK=()
 # the latest, inside the unit's 2 h) and reads each file's heads once (HL, HH): a VM that makes many size
 # skips cannot stretch it past the unit. Out of time, the run FAILs, the skips not looked up are named so
 # and nothing is pruned (a file that may hold a skipped branch is never removed unread).
-DL=$((SECONDS + REPO_MAX / 4)) cutk=0; declare -A HH=() HL=(); UNR=()
+DL=$((SECONDS + REPO_MAX / 4)) cutk=0; declare -A HH=() HL=() URR=(); UNR=()
 [ "$DL" -le $((RUN_MAX + 420)) ] || DL=$((RUN_MAX + 420))
 if [ "${#SKIP[@]}" -gt 0 ]; then
   DS=("$D"/????-??-??)
@@ -235,16 +243,19 @@ if [ "${#SKIP[@]}" -gt 0 ]; then
       for ((j = ${#C[@]} - 1; j >= 0; j--)); do
         c="${C[j]}"
         [ -f "$c" ] && [ ! -L "$c" ] || continue
-        # W98 fix 3: only the skipped names are kept from a header ($T/want, item 1); a file whose heads do
-        # not read before the deadline is kept, named, and FAILs the run (item 2)
-        if [ -z "${HL[$c]:-}" ]; then HL[$c]=1; o="$(hgd "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null | awk 'NR == FNR { w[$0] = 1; next } ($2 in w) { print $2 }' "$T/want" -)" || { o=""; [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 3; }; KEEPF["$c"]=1; UNR+=("${x##*/}/${c##*/}"); }; while read -r h; do [ -z "$h" ] || HH["$c $h"]=1; done <<<"$o"; fi
+        # an empty file holds nothing, so it is no unread one (W98 f): said once, and pruned like any other
+        if empty "$c"; then [ -n "${HL[$c]:-}" ] || wempty "$c"; HL[$c]=1; continue; fi
+        # W98 fix 3: only the skipped names are kept from a header ($T/want, item 1), each once however often it
+        # is repeated (W98 c); a file whose heads do not read before the deadline is kept, named, and FAILs the
+        # run (item 2)
+        if [ -z "${HL[$c]:-}" ]; then HL[$c]=1; o="$(hgd "" --git-dir="$T/s" bundle list-heads "$c" 2>/dev/null | awk 'NR == FNR { w[$0] = 1; next } ($2 in w) && !s[$2]++ { print $2 }' "$T/want" -)" || { o=""; [ "$SECONDS" -lt "$DL" ] || { cutk=1; break 3; }; KEEPF["$c"]=1; URR[$r]=1; UNR+=("${x##*/}/${c##*/}"); }; while read -r h; do [ -z "$h" ] || HH["$c $h"]=1; done <<<"$o"; fi
         if [ -n "${HH["$c refs/heads/$b"]:-}" ]; then
           KEEPF["$c"]=1 k="${x##*/}/${c##*/}"
           break
         fi
       done
     done
-    if [ -n "$k" ]; then SK+=("$s (kept: $k)"); else SK+=("$s (no older bundle holds it)"); fi
+    if [ -n "$k" ]; then SK+=("$s (kept: $k)"); elif [ -n "${URR[$r]:-}" ]; then SK+=("$s (not known: an older bundle did not read)"); else SK+=("$s (no older bundle holds it)"); fi
   done
 fi
 # the skips the cut look-up did not reach stay named in the verdict (claude-vm-check's bundles-skipped reads it)

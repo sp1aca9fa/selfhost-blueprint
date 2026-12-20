@@ -2362,6 +2362,11 @@ test('vm-trust.py: keeps every key, exits 3 when a change is needed, refuses bad
     assert.equal(read(file), bad);
     assert.equal(tr('--check', file, d).status, 1, bad);
   }
+  w(file, JSON.stringify({ a: 'x'.repeat(16 << 20) })); // over the limit: named, with the way out
+  p = tr(file, d);
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /is over the limit of 16 MiB .*move it away and run setup again, which makes a new one: nothing written/);
+  assert.equal(fs.statSync(file).size, (16 << 20) + 8);
   fs.rmSync(file);
   fs.symlinkSync(join(T, 'elsewhere.json'), file);
   assert.match(tr(file, d).stderr, /is a link/);
