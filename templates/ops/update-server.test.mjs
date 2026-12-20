@@ -180,6 +180,13 @@ function setup(t, { workflow = true, ciStatus = null } = {}) {
       git(server, ['fetch', '-q', 'origin']);
       git(server, ['switch', '-q', '-c', name, '--track', `origin/${name}`]);
     },
+    /** The server's checkout on main, following no branch. */
+    unfollow: () => git(server, ['branch', '--unset-upstream']),
+    /** A command line as a message gives it, run in the server's checkout. */
+    git(line) {
+      assert.match(line, /^git [a-z]+( [\w/-]+)+$/);
+      return git(server, line.split(' ').slice(1));
+    },
     /** A private submodule in the work clone, committed and pushed on its next push({ sub: true }). */
     submodule() {
       writeFileSync(join(dir, '.gitconfig'), '[protocol "file"]\n\tallow = always\n');
@@ -297,6 +304,20 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     assert.match(a.out, /This checkout follows origin\/prod, not origin\/main: not updating/);
     assert.equal(s.head(), here);
     assert.equal(s.curlCalls(), 0);
+  });
+
+  test('a main that follows nothing: the line names the two commands, and they make it update again', (t) => {
+    const s = setup(t);
+    s.unfollow();
+    s.answer([CHECK_GREEN, PROCESS_GREEN]);
+    const target = s.push();
+    const a = s.tick([]);
+    assert.equal(a.status, 1);
+    const cure = /follows no branch, not origin\/main: not updating \((.*), then (.*)\)\./.exec(a.out);
+    assert.ok(cure, a.out);
+    for (const line of cure.slice(1)) s.git(line);
+    assert.equal(s.tick([]).status, 0);
+    assert.equal(s.head(), target);
   });
 
   test('a red process run: holds, records the commit, logs and alerts with step process, once', (t) => {

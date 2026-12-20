@@ -274,7 +274,7 @@ follows_main() {
   local up
   up="$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null)" || up="no branch"
   [ "$up" != origin/main ] || return 0
-  echo "$(date -Iseconds) This checkout follows $up, not origin/main: not updating (git switch main)."
+  echo "$(date -Iseconds) This checkout follows $up, not origin/main: not updating (git switch main, then git branch -u origin/main)."
   return 1
 }
 
