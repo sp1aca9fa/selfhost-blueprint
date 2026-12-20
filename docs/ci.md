@@ -55,6 +55,13 @@ set, so nothing in CI reaches live sources.
     `unknown` (curl error, HTTP error or rate limit, unreadable answer, bad sha; also more runs
     than the page of 100 shows, counted before the process job is dropped, unless a visible
     counted run failed). The script never prints the API's answer.
+  - Any workflow on any branch can name a job `check`, and GitHub lists it on the commit like
+    main's own. So before the script says `success` it asks a second time, for the workflow runs of
+    a push to `main` on that commit
+    (`/actions/runs?event=push&branch=main&head_sha=<sha>`): the green `check` must belong to such a
+    run of `.github/workflows/ci.yml` (same check suite), else the word is `pending`; the second
+    answer failing, unreadable or longer than its page is `unknown`. So CI must run on a push to
+    `main`, in a file named `ci.yml`. A red or running run of any origin still holds the update.
   - `check` is the job id in `ci.yml`. Renaming it holds every update back until the script
     follows; a project with another CI job id changes the script to match.
   - Only `success` updates. `pending` and `unknown` change nothing (the next tick asks again; the
@@ -68,7 +75,8 @@ set, so nothing in CI reaches live sources.
     own text (the server never left its version).
   - Where the repo runs the process check (`.github/workflows/process.yml` in the server's commit
     or the new one, so a push deleting it is gated too), the same answer gives a second word
-    (`ci-status.sh --process <sha>`, one call): the runs named exactly `process-check`. After CI's
+    (`ci-status.sh --process <sha>`, the same calls): the runs named exactly `process-check`, green
+    only from a run of `process.yml` by a push to `main` (else `missing`). After CI's
     `success`, only a process `success` (every such run concluded success) updates. `failure` (any
     other conclusion but skipped or neutral) is handled as a CI failure with the step `process`;
     `pending`, `missing` (none, or only skipped or neutral) and `unknown` wait. Their 24-hour alert
@@ -270,7 +278,8 @@ never tested. So the script does two things:
 - It drops the check run named exactly `process-check` before the verdict. A run with no name, or any
   other name, still counts, so the gate keeps failing safe. The page guard (more than 100 runs) uses
   the unfiltered counts.
-- `success` needs a run named exactly `check` that concluded `success`. A rename, an added workflow,
+- `success` needs a run named exactly `check` that concluded `success`, in main's own run of
+  `ci.yml` ("Rules" above). A rename, an added workflow,
   missing CI, or a `check` that concluded `skipped` or `neutral` (CI did not test the commit) gives
   `pending` and the existing 24-hour alert. So `check` must have no job-level `if:`, `name:` or
   `strategy:` (the last two rename the run), which a test asserts. Other runs keep the rule: skipped

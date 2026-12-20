@@ -4,18 +4,24 @@
 #   ops/ci-status.sh <full 40-character commit sha>
 #   ops/ci-status.sh --process <sha>   two words: CI's, then the process job's (below)
 #
-#   success   the CI job's run (named exactly `check`) concluded success, and every counted run
-#             completed and concluded success, neutral or skipped
+#   success   the CI job's run (named exactly `check`, from main's own run of ci.yml) concluded
+#             success, and every counted run completed and concluded success, neutral or skipped
 #   failure   a completed counted run concluded anything else (failure, cancelled, timed out, ...)
 #   pending   a counted run is not completed yet, or no `check` run concluded success: none yet, CI
 #             renamed or removed, or `check` skipped or neutral, which means CI did not test the
-#             commit (the 24-hour alert says so)
+#             commit, or a green `check` only from a run that is not main's (the 24-hour alert says so)
 #   unknown   no answer to trust: the remote is not github.com, the sha is not a full sha, curl
 #             failed, GitHub answered an error (a rate limit too) or something unreadable
 #
 # Counted: every check run except the process job, dropped by its exact name in the code below, so
 # it can never stand in for CI nor turn CI's word red (docs/ci.md, "Process check"). The name stays
 # on one line of this file: the server check before that job lands counts the lines holding it.
+#
+# Any workflow on any branch can name a job `check`, and GitHub lists it on the commit all the same.
+# So a success is confirmed by a second request: the workflow runs of a push to main on this commit.
+# Only a check run of such a run of ci.yml counts as CI's success, and only one of process.yml as the
+# process job's; without one the word is `pending` (CI) or `missing` (process). The other words need
+# no confirming: a red or running run of any origin only holds the update.
 #
 # With --process, a second word judges only the runs with that exact name, from the same answer:
 #   success   every such run concluded success
@@ -27,8 +33,8 @@
 # The update script (ops/update-server.sh --auto) installs a commit only on `success` (and, where
 # the repo runs the process job, on `success success`); anything else never counts as green.
 # Check runs (GitHub Actions) are the signal; the older commit status API is not read. No token:
-# the repo is public (60 calls an hour per address unauthenticated). It never prints GitHub's
-# answer, only the words; it always exits 0.
+# the repo is public (60 calls an hour per address unauthenticated; one call, two for a commit that
+# looks green). It never prints GitHub's answer, only the words; it always exits 0.
 set -uo pipefail
 
 both=0
@@ -56,21 +62,29 @@ repo="${BASH_REMATCH[5]%.git}"
 [[ "$owner" =~ ^\.*$ || "$repo" =~ ^\.*$ ]] && say unknown
 
 body="$(mktemp)" || say unknown
-trap 'rm -f "$body"' EXIT
-# A renamed repo answers with a redirect: followed (https only, at most 3); the code checked is
-# the final answer's.
-code="$(curl -s -m 20 -L --max-redirs 3 --proto-redir =https -o "$body" -w '%{http_code}' \
-  -H 'Accept: application/vnd.github+json' \
-  -H 'X-GitHub-Api-Version: 2022-11-28' \
-  "https://api.github.com/repos/$owner/$repo/commits/$sha/check-runs?per_page=100" 2>/dev/null)" ||
-  say unknown
-[ "$code" = 200 ] || say unknown
+trap 'rm -f "$body" "${main_runs:-}"' EXIT
+main_runs="$(mktemp)" || say unknown
+# ask <path and query> <file>: GitHub's answer into the file. A renamed repo answers with a
+# redirect: followed (https only, at most 3); the code checked is the final answer's.
+ask() {
+  local code
+  code="$(curl -s -m 20 -L --max-redirs 3 --proto-redir =https -o "$2" -w '%{http_code}' \
+    -H 'Accept: application/vnd.github+json' \
+    -H 'X-GitHub-Api-Version: 2022-11-28' \
+    "https://api.github.com/repos/$owner/$repo/$1" 2>/dev/null)" || return 1
+  [ "$code" = 200 ]
+}
+ask "commits/$sha/check-runs?per_page=100" "$body" || say unknown
 
 # Reads the answer with node (the server has no jq). Order matters: one failed run is a failure
 # even while others still run; runs beyond the 100 on this page leave the verdict unknown unless
 # a visible one failed. The page checks use every run; only the verdict drops the process job, and
 # only on an exact match (a run with no name, or any other name, is counted).
-words="$(
+# Given a second file, the workflow runs of a push to main on this commit, it also confirms the
+# green words: a check run and the workflow run it belongs to share one check suite. The fields are
+# checked here too, not only asked for in the query; a path may carry the ref after an @. A list it
+# cannot read, or one longer than its page, is unknown.
+verdict() {
   node -e '
     const fs = require("node:fs");
     const PROCESS_JOB = "process-check";
@@ -99,6 +113,22 @@ words="$(
           else if (total > runs.length) proc = "unknown";
           else if (own.length > 0 && own.every((r) => r.conclusion === "success")) proc = "success";
           else proc = "missing";
+          if (process.argv[2] && out === "success") {
+            const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            if (m.total_count !== m.workflow_runs.length) throw new Error("not the whole list");
+            const ofMain = (job, workflow) => {
+              const suites = m.workflow_runs
+                .filter((w) => w.event === "push" && w.head_branch === "main")
+                .filter((w) => w.head_sha === process.argv[3] && Number.isInteger(w.check_suite_id))
+                .filter((w) => String(w.path).split("@")[0] === ".github/workflows/" + workflow)
+                .map((w) => w.check_suite_id);
+              return runs.some(
+                (r) => r.name === job && r.conclusion === "success" && suites.includes(r.check_suite?.id),
+              );
+            };
+            if (!ofMain(CI_JOB, "ci.yml")) out = "pending";
+            if (proc === "success" && !ofMain(PROCESS_JOB, "process.yml")) proc = "missing";
+          }
         }
       }
     } catch {
@@ -106,12 +136,22 @@ words="$(
       proc = "unknown";
     }
     console.log(out + " " + proc);
-  ' "$body" 2>/dev/null
-)"
-re_words='^(success|failure|pending|unknown) (success|failure|pending|missing|unknown)$'
-[[ "$words" =~ $re_words ]] || say unknown unknown
-word="${BASH_REMATCH[1]}"
-proc="${BASH_REMATCH[2]}"
-# An unknown CI word leaves nothing to trust in the process word either.
-[ "$word" = unknown ] && say unknown unknown
+  ' "$@" 2>/dev/null
+}
+# judge [<file>]: sets the two words.
+judge() {
+  local words re_words='^(success|failure|pending|unknown) (success|failure|pending|missing|unknown)$'
+  words="$(verdict "$body" "$@")"
+  [[ "$words" =~ $re_words ]] || say unknown unknown
+  word="${BASH_REMATCH[1]}"
+  proc="${BASH_REMATCH[2]}"
+  # An unknown CI word leaves nothing to trust in the process word either.
+  [ "$word" != unknown ] || say unknown unknown
+}
+
+judge
+if [ "$word" = success ]; then
+  ask "actions/runs?event=push&branch=main&head_sha=$sha&per_page=100" "$main_runs" || say unknown unknown
+  judge "$main_runs" "$sha"
+fi
 say "$word" "$proc"
