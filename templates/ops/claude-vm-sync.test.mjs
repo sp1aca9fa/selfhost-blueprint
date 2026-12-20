@@ -928,6 +928,33 @@ test('part 2b fix 2-1 (A7): an approved tip stays in pub when the VM moves the e
   assert.doesNotMatch(status('tool'), /^held /m);
 });
 
+// W153: the VM has not moved the entry, but the gate got stricter (a new gate id) and now holds its approved tip:
+// it leaves pub (the PC files from there) and shows as held, on this run and the next; a code branch stays.
+test('part 2b W153: an approved tip a stricter gate holds leaves pub, though GitHub still holds it; the old gate back, it returns', () => {
+  const { GHB, recf, entry, tip } = movedEntry();
+  const K = '1765843222-0123456789abcdef';
+  const e = entry(K, 'x');
+  g(vmdir('tool'), 'push', '-q', GHB, `vm/todo-${K}`);
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  const gl = join(LIBVM, 'claude-vm-git.sh'), each = 'case "${p##*/}" in .mcp.json | claude.md |', was = read(gl);
+  assert.ok(was.includes(each));
+  fs.writeFileSync(gl, was.replace(each, `case "\${p##*/}" in ${K}.md | .mcp.json | claude.md |`));
+  for (const n of [1, 2]) {
+    a = sync();
+    assert.equal(a.code, 0, a.out);
+    assert.equal(tip(K), '', `run ${n}`);
+    assert.match(status('tool'), new RegExp(`^held vm/todo-${K} ${e} each `, 'm'));
+    assert.match(read(recf), new RegExp(`^todo-${K}\\t${e}\\theld\\t.*: a trust file$`, 'm'), 'no approved tip on record');
+  }
+  fs.writeFileSync(gl, was);
+  a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(tip(K), e);
+  assert.doesNotMatch(status('tool'), /^held /m);
+});
+
 // vm-usage-todos part 2: the approved entries go to the VM on the to-do op's stdin; their sha256 is in the key.
 const todoIns = () => fs.readdirSync(FAKE).filter((x) => x.startsWith('todo-in.')).sort((a, b) => a.slice(8) - b.slice(8)).map((x) => read(f(x)));
 const ghEntry = (GHB, key) => g(GHB, 'update-ref', `refs/heads/vm/todo-${key}`, rev(GHB, 'refs/heads/main')) || rev(GHB, 'refs/heads/main');
