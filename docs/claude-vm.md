@@ -518,7 +518,8 @@ The attach takes the repo given, else the only repo, else shows a numbered menu 
 user --settings /etc/claude-code/term-<repo>.json --worktree`, so each session works in its own worktree off
 main, never in the main checkout that `claude-vm sync` moves. `term-<repo>.json` is the repo's
 `phone-<repo>.json` plus `disableSkillShellExecution` (a skill's !`cmd` block would run outside the
-sandbox); `vmprint` hashes it with the others. Keys, after `Ctrl-b`: `c` a new window (a new session),
+sandbox); the managed settings set the same key for every session, Remote Control's too (W175), and the
+file keeps its own. `vmprint` hashes it with the others. Keys, after `Ctrl-b`: `c` a new window (a new session),
 `n`, `p`, `0`-`9` switch, `d` detach (the sessions run on), `[` or `PageUp` scroll back (`q` or `Escape`
 leave). Nothing else is bound: no command prompt, menu, `run-shell`, copy to a command, hook or mouse.
 The window takes the size of the screen used last; the bar shows the repo's name.

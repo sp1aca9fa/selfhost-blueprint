@@ -132,7 +132,8 @@ esac`,
   journalctl: `echo "journalctl $*" >>"$FAKE/log"; cat "$FAKE/journal" 2>/dev/null; exit 0`,
   chown: `p="\${2:-}"; case "$p" in /proc/self/fd/*) p="$(readlink "$p")"; echo "chown $1 $p (fd)" >>"$FAKE/log" ;; *) echo "chown $*" >>"$FAKE/log" ;; esac
 [ "$1" = -R ] || echo "$p \${1%%:*}" >>"$FAKE/owners"`,
-  stat: `if [ "$1 $2" = "-c %U %a" ]; then
+  stat: `if [ "$*" = "-c %F %U %G %a $GUEST_ROOT/run/claude-term" ] && [ -d "$3" ]; then echo "directory claude claude-term 2750"
+elif [ "$1 $2" = "-c %U %a" ]; then
   o="$(awk -v p="$3" '$1 == p { o = $2 } END { print o }' "$FAKE/owners" 2>/dev/null)"
   echo "\${o:-root} $(/usr/bin/stat -c %a "$3")"
 else exec /usr/bin/stat "$@"; fi`,
@@ -1028,6 +1029,7 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   for (const p of ['~/.ssh', '~/.claude', '~/.claude/.credentials.json', '~/.claude.json', '/etc/claude-vm/token.env', '/run/claude-tmux']) assert.ok(m.sandbox.filesystem.denyRead.includes(p), p);
   assert.equal(m.sandbox.filesystem.denyWrite, undefined);
   assert.equal(m.permissions.disableBypassPermissionsMode, 'disable');
+  assert.equal(m.disableSkillShellExecution, true, "W175: a skill's !`cmd` block runs outside the sandbox");
   // W98: Read, Grep and Glob blocked outside the working folders (no folder added: skills load from one, R1);
   // /proc itself denied besides its contents; the sandbox's reads of the tools' own files outside the folder
   assert.equal(m.permissions.blockReadsOutsideWorkingDirectories, true);

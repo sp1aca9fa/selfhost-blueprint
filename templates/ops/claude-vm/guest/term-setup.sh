@@ -60,7 +60,8 @@ term_account() {
   [ "$(id -nG vmterm)" = "vmterm claude-term" ] || fail "vmterm is in groups '$(id -nG vmterm)', not exactly vmterm claude-term"
   s="$(sudo -l -U vmterm 2>&1)" || true
   grep -q "is not allowed to run sudo" <<<"$s" || fail "sudo -l -U vmterm does not say 'not allowed': $(head -1 <<<"$s")"
-  if [ "${TERM_TMPF:-0}" = 1 ] || [ ! -d "$R/run/claude-term" ]; then
+  # W177: also when the folder is not as the rule makes it: a run stopped after term_files left the rule in place
+  if [ "${TERM_TMPF:-0}" = 1 ] || [ "$(stat -c '%F %U %G %a' "$R/run/claude-term" 2>/dev/null)" != "directory claude claude-term 2750" ]; then
     CHANGED=1
     systemd-tmpfiles --create /etc/tmpfiles.d/claude-term.conf || fail "systemd-tmpfiles could not make /run/claude-term"
   fi
