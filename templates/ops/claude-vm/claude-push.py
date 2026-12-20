@@ -555,6 +555,8 @@ WEB = 'claude-push-web'
 POLL_EVERY, CAP_WINDOW, TMP_KEEP, INBOX_FILES, VIEW_CLOSED = 60, 3600, 10, 50, 30
 VMKEY_PAST, VMKEY_AHEAD = 7 * 86400, 86400      # silent failure 15: the VM's clock only drops a request
 T_REQ, T_PREP, T_PUSH = 120, 300, 600           # the runner's limits (s); the unit's own is 30 min
+TODO = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'claude-todo.py')
+T_TODO = 100                                    # A142: the to-do step (its own limit is 90 s)
 INBOX_NAME = re.compile(r'(assert|deny|prepare)-([0-9a-f]{16})-[0-9a-f]{16}\.json')
 TMP_NAME = re.compile(r'\.tmp-[0-9a-f]{16}')
 CODE = rx(r'[a-z][a-z0-9-]{0,39}')              # vm-git-serve's result grammar (chunk 2)
@@ -671,14 +673,14 @@ def result_line(r):
             'failed': f'failed {code}', 'denied': s, 'expired': s, 'unknown': s}.get(s)
 
 
-def runner(box, args, limit, inp=b''):
-    """claude-push-run.sh beside this file: (exit code, stdout) or None when it could not start or ran past
+def runner(box, args, limit, inp=b'', cmd=('/bin/bash', RUNNER)):
+    """claude-push-run.sh beside this file (or cmd): (exit code, stdout) or None when it could not start or ran past
     limit (its whole process group killed). Its stderr goes to ours (the journal). Live: a fixed PATH and
     nothing else from our environment (R5); under a test root, the caller's PATH and BOX_ROOT."""
     env = ({'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'BOX_ROOT': box.root, 'HOME': box.home, 'LC_ALL': 'C'}
            if box.root else {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': LIVE_HOME, 'LC_ALL': 'C'})
     try:
-        p = subprocess.Popen(['/bin/bash', RUNNER, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+        p = subprocess.Popen([*cmd, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                              start_new_session=True, close_fds=True)
     except OSError as e:
         log(f'cannot start the runner: {e}')
@@ -985,7 +987,17 @@ def tick(box):
     now = int(time.time())
     write_view(box, recs, now)
     write_bytes(box.lasttick, f'{now}\n'.encode('ascii'))
-    print('ok')
+    print('ok', flush=True)
+    todo_step(box)
+
+
+def todo_step(box):
+    """A142: phone sessions' to-do entries into the global list (claude-todo.py, which shares no code and no record with
+    the push gate). After everything else, last-tick too: nothing it does or fails at changes this run's result."""
+    try:
+        runner(box, ['tick'], T_TODO, cmd=(sys.executable, '-I', '-B', TODO))
+    except Exception as e:  # any: the code pushes of this run are done
+        log(f'the to-do step failed: {type(e).__name__}')
 
 
 # --- the page (plan 1.4, 1.7 steps 1, 2 and 5; criterion 3; chunk 4) ---
