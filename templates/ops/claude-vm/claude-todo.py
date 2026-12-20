@@ -20,6 +20,7 @@ R = os.environ.get('BOX_ROOT', '')
 HOME = R + '/var/lib/claude-push'
 OFF = R + '/etc/selfhost-box/claude-push/todo-off'
 SOCK = R + '/run/claude-todo/filer.sock'
+INBOX = R + '/var/lib/claude-push-inbox'
 STATE, WATCH = HOME + '/state/todo.json', HOME + '/state/todo-watch'
 HERE = os.path.dirname(os.path.realpath(__file__))
 PATH = os.environ.get('PATH', '/usr/bin:/bin')
@@ -244,7 +245,7 @@ def gate(m, parent, new, kind, key='', repo='', target='', date=''):
         raise Gate('a line of the done file changed')
     # rule 4: the result passes the list's check, in a filer that did not make it
     r = ask({'v': 1, 'op': 'check', 'date': date or today(), 'files': pack(list_files(m, new))})
-    if r['code'] != 'ok' or r['files']:
+    if r['code'] != 'ok' or r['files'] or r.get('full') and kind in ('new', 'note'):
         raise Gate('the result does not pass the list\'s check')
     return filed
 
@@ -361,16 +362,29 @@ def watch(st):
     return f"{since} {code} {st['ok'] or st['since']} {st['why']}\n"
 
 
+def tapped(t):
+    """An approval or a refusal came in since t: the pusher's next run answers it, and this step ends to let it. Only one
+    newer than this step counts: a file the pusher cannot remove never stops the to-dos."""
+    try:
+        with os.scandir(INBOX) as d:
+            return any(e.stat(follow_symlinks=False).st_mtime >= t for e in d)
+    except OSError:
+        return False
+
+
 def tick():
     if os.path.lexists(OFF):
         for p in (STATE, WATCH):
             if os.path.lexists(p):
                 os.unlink(p)
         return
-    end, now, st = time.monotonic() + T_ALL, int(time.time()), load()
+    end, t0, st = time.monotonic() + T_ALL, time.time(), load()
+    now = int(t0)
     left = lambda: end - time.monotonic()
     todo, up, asked, ent, repos, ready = st['todo'], True, [], {}, top_repos(), False
     for repo in repos:
+        if tapped(t0):
+            return log('an approval came in: to-dos wait for the next run')
         r = run(['todos', repo], min(T_REPO, left())) if left() > 1 else None
         if r and r[0] == 3:
             up = False  # the VM is down: its own alerts say so, and the other repos are not tried
@@ -384,6 +398,8 @@ def tick():
             w = line.split(' ')
             if len(w) == 3 and w[0] == 'entry' and VMKEY(w[1]):
                 ent.setdefault(f'{repo} {w[1]}', w[2])
+    if tapped(t0):
+        return log('an approval came in: to-dos wait for the next run')
     for k in [k for k in todo if k not in ent and (k.split(' ')[0] in asked or k.split(' ')[0] not in repos)]:
         del todo[k]  # it has its final result, or its session took it back, or its repo left repos.conf
     st['away'] = {r: t for r, t in st['away'].items() if r in repos}

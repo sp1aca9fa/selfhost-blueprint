@@ -77,7 +77,7 @@ if [ "$OP" = verify ]; then
   [ ! -e "$H/run.lock" ] || { exec 9<"$H/run.lock" && flock -w 300 9; } || { echo "not busy" >&3; exit 0; }
   set -- verify 240
 fi
-END=$((SECONDS + $2)) ENT=() WHY=no-setup B="" DONE=0
+END=$((SECONDS + $2)) ENT=() WHY=no-setup B="" DONE=0 HELD=" "
 left() { echo $((END - SECONDS)); }
 [ "$OP" = file ] && while read -r REPO k b; do
   okname "$REPO" && [[ "$k" =~ $vkey ]] && isb64 "$b" || fail "bad entry line"
@@ -85,6 +85,9 @@ left() { echo $((END - SECONDS)); }
 done
 [ "${#ENT[@]}" = 0 ] || mapfile -t ENT < <(printf '%s\n' "${ENT[@]}" | sort)
 I=0
+# of: the item an entry names (its fifth line), or nothing. tapped: an approval came in since this run began.
+of() { [ "$1" = - ] || base64 -d <<<"$1" 2>/dev/null | tr -d '\0' | sed -nE '5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }
+tapped() { [ -n "$(find "$R/var/lib/claude-push-inbox" -mindepth 1 -maxdepth 1 -newer "$T/start" -print -quit 2>/dev/null)" ]; }
 # stop: the entry being worked on and every later one waits, for the reason in WHY (the list's or GitHub's state).
 stop() {
   local k r b
@@ -104,6 +107,7 @@ okname "$LIST" && SLUG="$(slug_of "$LIST")" || { echo "$NAME: $SRC/guest/todo.co
 mkdir -p "$H/tmp" "$H/todo"
 T="$(mktemp -d -p "$H/tmp")"
 trap 'rm -rf "$T"' EXIT
+: >"$T/start"
 export TMPDIR="$T"
 M="$H/todo/list.git" GHX=()
 if [ -n "$R" ]; then
@@ -193,7 +197,11 @@ echo ok >&3
 
 for ((; I < ${#ENT[@]}; I++)); do
   [ "$DONE" -lt 5 ] && [ "$(left)" -ge 15 ] || { echo "$NAME: $((${#ENT[@]} - I)) to-dos left for the next minute"; break; }
+  ! tapped || { echo "$NAME: an approval came in: $((${#ENT[@]} - I)) to-dos left for the next run"; break; }
   read -r k REPO b <<<"${ENT[$I]}"
+  # an answer that waits is not overtaken by the done of the same item: the item would be closed without it
+  it="$(of "$b")" || it=""
+  if [ -n "$it" ] && [[ "$HELD" == *" $it="* ]]; then h="${HELD#*" $it="}"; echo "result $REPO $k waiting ${h%% *}" >&3; continue; fi
   for t in 1 2 3 none; do
     [ "$t" != none ] || { WHY=main-moved; stop; }
     o="$(todo file "$B" "$REPO" "$k" <<<"$b")"
@@ -204,9 +212,12 @@ for ((; I < ${#ENT[@]}; I++)); do
         [ "$WHY" = main-moved ] || stop
         base || stop ;;
       # the entry's own end, or a wait of its own: a list at its limit still takes a `done`, which makes room
-      "filed "* | "refused "* | "waiting list-full" | "waiting filer-failed" | "waiting gate-refused") echo "result $REPO $k $o" >&3; break ;;
+      "filed "* | "refused "* | "waiting list-full" | "waiting filer-failed" | "waiting gate-refused")
+        echo "result $REPO $k $o" >&3
+        case "$o" in "waiting f"* | "waiting g"*) [ -z "$it" ] || HELD="$HELD$it=${o#waiting } " ;; esac
+        break ;;
       "waiting "*) WHY="${o#waiting }"; stop ;;
-      *) echo "result $REPO $k waiting filer-failed" >&3; break ;;
+      *) echo "result $REPO $k waiting filer-failed" >&3; [ -z "$it" ] || HELD="$HELD$it=filer-failed "; break ;;
     esac
   done
 done

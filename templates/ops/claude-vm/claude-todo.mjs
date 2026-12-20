@@ -4,9 +4,11 @@
 // One JSON request on stdin, one JSON answer on stdout; every file's content is base64, so no byte is changed:
 //   { v: 1, op: "check" | "file", date: "YYYY-MM-DD", files: { "<path>": "<base64>" },   the list's files at GitHub main
 //     repo, key, entry: "<base64>" }                                                     (op file) the repo asked, the ref
-//   { v: 1, code: "ok", files: { "<path>": "<base64>" | null }, id, kind, target }       changed files (null: deleted)
+//   { v: 1, code: "ok", files: { "<path>": "<base64>" | null }, id, kind, target, full } changed files (null: deleted);
+//                                               full: a file of the list is over its line limit (only new and note need room)
 //   { v: 1, code: "refused", why: "<word>" }    the entry's own fault: it is never tried again
 //   { v: 1, code: "waiting", why: "<word>" }    the list's state, or a fault not understood: the entry waits
+// An item over its 40 lines stops nothing (the owner's line from github.com takes one there); an entry never makes one.
 // check: builds the list, then checks it; `files` is what the build changed (an owner's edit made on github.com).
 // file: new -> an item V<n>; note -> a comment item V<n>; answer -> appended to the item it names; done -> that item
 // closed (the list code's own done); each with its line in actions/vm-direct.txt. The rules for an entry's text are
@@ -55,12 +57,20 @@ function changes(dir, files) {
 }
 
 const OVER = /^global-[a-z-]+\.md: \d+ lines, over /;
-const codeOf = (problems) => (problems.every((p) => OVER.test(p)) ? 'list-full' : 'list-not-clean');
-// The list as the PC's build leaves it, or its state as the reason to wait (never the entry's fault).
+const LONG = new RegExp(`^([A-Za-z0-9][A-Za-z0-9-]*\\.md): \\d+ lines, over ${A.ITEM_MAX_LINES} `);
+// list-not-clean, with the first item at fault (-a79), so that a phone session can say which edit to undo.
+const broken = (problems) => {
+  const m = /(?:^|\s)(?!global-)([A-Za-z][A-Za-z0-9-]{0,20})\.md: /.exec(problems.join('\n'));
+  return new Waiting(`list-not-clean${m ? `-${m[1].toLowerCase()}` : ''}`, problems.join('\n'));
+};
+// The list as the PC's build leaves it, or its state as the reason to wait (never the entry's fault): the items over
+// their length, and whether a file of the list is over its own.
 function clean(ix) {
-  try { A.build(ix); } catch (e) { throw new Waiting('list-not-clean', e.message); }
+  try { A.build(ix); } catch (e) { throw broken([e.message]); }
   const problems = A.check(ix);
-  if (problems.length) throw new Waiting(codeOf(problems), problems.join('\n'));
+  const bad = problems.filter((p) => !OVER.test(p) && !LONG.test(p));
+  if (bad.length) throw broken(bad);
+  return { full: problems.some((p) => OVER.test(p)), long: problems.map((p) => LONG.exec(p)?.[1]).filter(Boolean) };
 }
 
 function readItem(dir, id) {
@@ -125,7 +135,8 @@ export function answer(req) {
   try {
     lay(dir, req.files);
     const ix = join(dir, INDEX);
-    clean(ix);
+    const was = clean(ix);
+    let now = was;
     let done = { id: '', kind: 'build', target: '' };
     if (req.op === 'file') {
       done = fileOne(ix, req);
@@ -133,9 +144,11 @@ export function answer(req) {
       const old = existsSync(led) ? readFileSync(led, 'utf8') : '';
       if (old && !old.endsWith('\n')) throw new Waiting('list-not-clean', 'the last line of vm-direct.txt has no end');
       writeFileSync(led, `${old}${req.key} ${req.repo} ${done.kind} ${done.id} ${req.date}\n`);
-      clean(ix); // the list was clean, so what is wrong now is room (list-full), or a fault to look at
+      now = clean(ix);
+      if (now.full && ['new', 'note'].includes(done.kind)) throw new Waiting('list-full');
+      if (now.long.some((f) => !was.long.includes(f))) throw new Waiting('list-not-clean', 'the entry made an item too long');
     }
-    return { v: 1, code: 'ok', files: changes(dir, req.files), ...done };
+    return { v: 1, code: 'ok', files: changes(dir, req.files), ...done, full: now.full };
   } catch (e) {
     if (!(e instanceof Refused) && !(e instanceof Waiting)) throw e;
     process.stderr.write(`claude-todo: ${e.code}\n`); // never the entry's text or the list's: this goes to the journal

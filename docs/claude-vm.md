@@ -1339,7 +1339,8 @@ The owner's call (2026-12-21): "no tap for to-dos, keep it for code". So a phone
    is one git blob under `refs/vm-todo/<key>` in that repo's git folder: no commit, so it can never travel with a push to a
    public repo. 8 KB at most, and 60 a day.
 2. Each minute the last step of the pusher's run (`claude-todo.py tick`, as `claude-push`) asks the VM for each repo's
-   entries over the same restricted key: 20 seconds a repo, 90 in all, after the code pushes are done.
+   entries over the same restricted key: 20 seconds a repo, 90 in all, after the code pushes are done. A tap that comes in
+   meanwhile ends this step after the repo or entry it is at, so it waits seconds, not the whole step.
 3. The box fetches GitHub's main of the list's repo and hands the list's files and one entry to the **filer**
    (`claude-todo.mjs`, the same list code as the PC's, copied in `templates/ops/claude-vm/list/`). The filer is another
    user (`claude-todo`) behind a local socket (`claude-todo.socket`): no key, no network, no home, nothing to write to. It
@@ -1363,8 +1364,8 @@ enters the list when the PC is back".
 
 | Waits for | What it means | What to do |
 |---|---|---|
-| `list-full` | the list is at its line limit | close something: `done` still goes through |
-| `list-not-clean` | the list on GitHub does not pass its check | a PC session repairs it and pushes |
+| `list-full` | the list is at its line limit | close something: `done` and `answer` still go through |
+| `list-not-clean`, `list-not-clean-a79` | the list on GitHub does not pass its check, at item A79 | undo the last edit of that item on github.com, or a PC session repairs it and pushes. An item over its 40 lines is no fault here: only the PC's own check asks to shorten it |
 | `main-moved`, `github-away` | GitHub, or a push from the PC at the same moment | nothing; it is tried each minute. For hours: `sudo claude-push keys --check` |
 | `push-refused` | GitHub answers but does not take the box's push (the write key, or a rule on the branch) | `sudo claude-push keys --check`. After 2 minutes the box sends no more stamps, so new to-dos take the tap until a push goes through |
 | `filer-away`, `filer-failed` | the filer's socket or program | `journalctl -u claude-push -u 'claude-todo@*'`; install again |
@@ -1379,6 +1380,10 @@ sends nothing) and says `to-do filing: works`, or `to-do filing: NOT WORKING: <w
 **Turning it off.** `sudo touch /etc/selfhost-box/claude-push/todo-off`: from the next minute nothing is asked or
 filed, and within 10 minutes sessions are back on the tap. Remove the file to go on. Install writes that file itself, with the reason,
 when the filer's node, user or socket cannot be set up, and alerts; it takes back only its own.
+
+Before it is off for long, before an older version is installed and before the VM is made again, run `todo-file list` in a session of each repo
+(or `git for-each-ref refs/vm-todo` there): entries "not in the list yet" stay in the VM only, an older `todo-file` does not show
+them, and no bundle holds them. File those again by the tap, or copy their text.
 
 **What it does not cover.** A session that was talked into it by something it read can file nonsense, or close an open item: no tap
 stops it, the done line and the commit show it, and the item's text is kept. The list holds words only: nothing in it runs. The

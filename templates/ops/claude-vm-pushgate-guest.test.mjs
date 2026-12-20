@@ -958,6 +958,8 @@ test('todo-file A142: the box\'s result in words; waiting and nothing yet are no
   assert.equal(nw.status, 0, nw.stderr);
   assert.match(nw.stdout, /the box files it within about 2 minutes: todo-file list shows the result/);
   const k = SAVED.exec(nw.stdout)[1];
+  assert.equal(serve(`result selfhost-blueprint ${k} waiting list-not-clean-a79`).status, 0);
+  assert.match(tf(B, ['list']).stdout, /does not pass its own check, at item A79: undoing the last edit of that item on github\.com is enough/);
   assert.equal(serve(`result selfhost-blueprint ${k} waiting github-away`).status, 0);
   const l = tf(B, ['list']);
   assert.equal(l.status, 0, l.stderr);

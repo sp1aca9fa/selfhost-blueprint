@@ -38,7 +38,7 @@ test('check: a built list changes nothing; a stale one answers the build\'s chan
   const r = filer(stale, '', null);
   assert.deepEqual([r.code, r.kind, Object.keys(r.files).sort()], ['ok', 'build', ['actions/.last-index', 'global-actions.md']]);
   assert.deepEqual(check(onDisk(apply(stale, r.files))), []);
-  says(filer({ ...LIST, 'actions/A1.md': 'no header\n' }, '', null), 'waiting', 'list-not-clean');
+  says(filer({ ...LIST, 'actions/A1.md': 'no header\n' }, '', null), 'waiting', 'list-not-clean-a1');
 });
 
 test('new: an item V<n> in the VM group whatever prefix it asked for, one ledger line, the list clean', () => {
@@ -144,8 +144,40 @@ test('the list full or broken: the entry waits; done still works on a full list;
   says(run({}, { ...full, [ix]: full[ix].replace('x\n', 'x\nx\n') }), 'waiting', 'list-full');
   const broken = { ...LIST, 'actions/C1.md': LIST['actions/C1.md'].replace('kind: comment', 'kind: nothing') };
   assert.notEqual(broken['actions/C1.md'], LIST['actions/C1.md']);
-  says(run({}, broken), 'waiting', 'list-not-clean');
+  says(run({}, broken), 'waiting', 'list-not-clean-c1');
+  says(run({}, { ...LIST, 'actions/_config.json': '{' }), 'waiting', 'list-not-clean');
   assert.equal(run({}, { ...broken, 'actions/C1.md': LIST['actions/C1.md'] }).code, 'ok');
+});
+
+test('main itself over its line limit: an answer and a done still go through, and say so; new and note wait for room', () => {
+  const ix = 'global-actions.md', lines = LIST[ix].split('\n').length - 1;
+  const over = { ...LIST, [ix]: LIST[ix].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(203 - lines)}`) };
+  assert.deepEqual([filer(over, '', null).code, filer(over, '', null).full, filer(LIST, '', null).full], ['ok', true, false]);
+  says(run({}, over), 'waiting', 'list-full');
+  says(run({ kind: 'comment', note: 'A1' }, over), 'waiting', 'list-full');
+  assert.equal(run({ kind: 'answer', note: 'D1', body: 'blue' }, over).code, 'ok');
+  const r = run({ kind: 'done', note: 'A1' }, over);
+  assert.deepEqual([r.code, r.full], ['ok', true]);
+});
+
+test('an item over its 40 lines (an owner line from github.com) stops no entry of any kind; none makes one longer', () => {
+  const body = Array.from({ length: 33 }, (_, i) => `line ${i}`).join('\n');
+  const at40 = { ...LIST, 'actions/A3.md': LIST['actions/A3.md'].replace(/line 0\n[^]*$/, `${body}\n`) };
+  const n40 = at40['actions/A3.md'].split('\n').length - 1;
+  const full = { ...at40, 'actions/A3.md': at40['actions/A3.md'] + 'x\n'.repeat(40 - n40) };
+  // the owner writes under its line in the index, as on github.com: the build moves the line into the item, now over 40
+  const built = filer(full, '', null);
+  const list = apply(full, built.files);
+  const ix = list['global-actions.md'].split('\n');
+  ix.splice(ix.findIndex((l) => l.includes('(actions/A3.md)')) + 1, 0, '  > Owner: yes, go');
+  const edited = { ...list, 'global-actions.md': ix.join('\n') };
+  const b = filer(edited, '', null);
+  assert.equal(b.code, 'ok');
+  assert.match(b.files['actions/A3.md'], /> Owner: yes, go/);
+  assert.ok(b.files['actions/A3.md'].split('\n').length - 1 > 40);
+  for (const o of [{}, { kind: 'comment', note: 'A3' }, { kind: 'answer', note: 'D1', body: 'blue' }, { kind: 'done', note: 'A1' }]) assert.equal(run(o, edited).code, 'ok', JSON.stringify(o));
+  says(run({ kind: 'answer', note: 'A3' }, edited), 'refused', 'item-full');
+  says(run({ kind: 'done', note: 'A3' }, edited), 'refused', 'owner-unread');
 });
 
 test('a request it cannot read, or a path not of the list: waiting (filer-failed); nothing left, no text in its messages', () => {

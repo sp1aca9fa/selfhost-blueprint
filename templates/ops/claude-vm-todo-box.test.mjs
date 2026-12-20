@@ -191,7 +191,7 @@ test('B16 verify\'s try: the whole way and GitHub unchanged; each broken part na
   assert.equal(V().stdout, 'not gate-refused\n');
   fs.rmSync(join(FAKE, 'evil.mjs'));
   pc({ 'actions/A1.md': 'no header\n' });
-  assert.equal(V().stdout, 'not list-not-clean\n');
+  assert.equal(V().stdout, 'not list-not-clean-a1\n');
   fs.renameSync(GH, `${GH}.away`);
   assert.equal(V().stdout, 'not github-away\n');
   fs.renameSync(`${GH}.away`, GH);
@@ -271,7 +271,7 @@ test('B2 no entry: the list is checked every 3 minutes, writes nothing, and only
   age(180);
   tick();
   assert.equal(sshLog().filter((x) => x === 'todo-ok').length, 3);
-  assert.equal(watch()[3], 'list-not-clean');
+  assert.equal(watch()[3], 'list-not-clean-a1');
   assert.notEqual(base, MAIN());
 });
 
@@ -353,10 +353,10 @@ test('B7 the list full or broken: entries wait with the reason and their time, a
   pc({ 'actions/A1.md': 'no header\n' });
   const k = put('saku');
   tick();
-  assert.equal(RES('saku', k), 'waiting list-not-clean');
+  assert.equal(RES('saku', k), 'waiting list-not-clean-a1');
   assert.equal(ledger().length, 0);
   const [since, code] = watch();
-  assert.equal(code, 'list-not-clean');
+  assert.equal(code, 'list-not-clean-a1');
   const sent = read(join(FAKE, 'results.log'));
   tick();
   assert.equal(watch()[0], since, 'the first time stays');
@@ -434,6 +434,49 @@ test('B19 another folder in actions/ is no part of the list and stops nothing; a
   const k2 = put('saku');
   tick();
   assert.equal(RES('saku', k2), 'waiting list-not-clean');
+});
+
+test('B20 an answer that waits is not overtaken by the done of its item; other items go on; main over its limit still takes a done', () => {
+  // a filer that fails on the answer only
+  w(join(FAKE, 'evil.mjs'), `import { spawnSync } from 'node:child_process';
+const c = []; for await (const x of process.stdin) { c.push(x); if (x[x.length - 1] === 10) break; }
+const q = Buffer.concat(c), j = JSON.parse(q);
+if (j.op === 'file' && Buffer.from(j.entry, 'base64').toString().includes('kind: answer')) process.exit(0);
+process.stdout.write(spawnSync(process.execPath, [${JSON.stringify(join(LIB, 'claude-todo.mjs'))}], { input: q, maxBuffer: 32 << 20 }).stdout);`);
+  const a = put('saku', { kind: 'answer', note: 'D1', body: 'blue' }), d = put('app', { kind: 'done', note: 'D1', body: 'blue it is' });
+  const o = put('app', { kind: 'done', note: 'A1', body: 'ran it' });
+  tick();
+  assert.deepEqual([RES('saku', a), RES('app', d), RES('app', o)], ['waiting filer-failed', 'waiting filer-failed', 'filed A1']);
+  fs.rmSync(join(FAKE, 'evil.mjs'));
+  tick();
+  assert.deepEqual([RES('saku', a), RES('app', d)], ['filed D1', 'filed D1']);
+  assert.match(at('actions/detail/D1.md'), /blue/);
+  const cur = at('global-actions.md'), lines = cur.split('\n').length - 1;
+  pc({ 'global-actions.md': cur.replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(203 - lines)}`) }, 'over');
+  const [x, y] = [put('saku'), put('app', { kind: 'done', note: 'A3', body: 'done' })];
+  tick();
+  assert.deepEqual([RES('saku', x), RES('app', y)], ['waiting list-full', 'filed A3']);
+});
+
+test('B21 a tap that comes in ends the step at the next repo or entry; an old file in the inbox does not', () => {
+  const box = join(ROOT, 'var/lib/claude-push-inbox'), old = join(box, 'old.json');
+  w(old);
+  fs.utimesSync(old, NOW - 600, NOW - 600);
+  const a = put('saku');
+  tick();
+  assert.equal(RES('saku', a), 'filed V1');
+  // the first push is when the tap comes
+  w(join(FAKE, 'race'), `[ -f "${box}/assert.json" ] || { sleep 0.1; : >"${box}/assert.json"; }\n`);
+  const [b, c] = [put('saku'), put('saku')];
+  assert.match(tick(), /an approval came in: 1 to-dos left/);
+  assert.deepEqual([RES('saku', b), RES('saku', c)], ['filed V2', '']);
+  fs.rmSync(join(FAKE, 'race'));
+  fs.utimesSync(join(box, 'assert.json'), NOW + 3600, NOW + 3600);
+  assert.match(tick(), /an approval came in: to-dos wait/);
+  assert.equal(RES('saku', c), '');
+  fs.rmSync(join(box, 'assert.json'));
+  tick();
+  assert.equal(RES('saku', c), 'filed V3');
 });
 
 test('B8 the PC pushes at the same moment: never forced, the entry goes on top; moving on and on waits', () => {
@@ -517,7 +560,7 @@ test('B12 the off switch: nothing asked, nothing filed, no state left to alarm; 
   const k = put('saku');
   pc({ 'actions/A1.md': 'no header\n' });
   tick();
-  assert.equal(watch()[1], 'list-not-clean');
+  assert.equal(watch()[1], 'list-not-clean-a1');
   const calls = sshLog().length;
   w(OFF());
   tick();

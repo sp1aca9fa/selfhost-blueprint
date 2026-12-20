@@ -108,6 +108,16 @@ WHY = {
     "push-refused": "GitHub does not take the box's push",
     "filer-away": FILER, "filer-failed": FILER, "gate-refused": FILER, "no-setup": FILER,
 }
+
+
+def why(code):
+    m = re.fullmatch(r"list-not-clean-([a-z][a-z0-9-]*)", code)
+    if m:
+        return (f"the list on GitHub does not pass its own check, at item {m[1].upper()}: undoing the last edit of "
+                "that item on github.com is enough, or the owner's PC repairs it")
+    return WHY.get(code, code)
+
+
 # Body lines actions-index.mjs could read as the owner's or as Claude's reply (ownerWroteLast, ticks), after NFKC
 # and casefold (a fullwidth ＞ is >). Narrowed (plan F16): "Owner: renew the domain" passes.
 OWNERISH = [re.compile(r"^\s*>"), re.compile(r"^\s*[-*+]\s*\[[ x]\]"), re.compile(r"^\s*(>\s*)?claude \(\d{4}-\d{2}-\d{2}")]
@@ -507,11 +517,11 @@ def file_direct(me, g, cmd, head, body, verify, wait):
                   "(the copy under /opt/claude-vm/todo shows it in a few minutes)")
             return
         if word == "refused":
-            die(f"refused, the list is unchanged: {WHY.get(what, what)} ({what})")
+            die(f"refused, the list is unchanged: {why(what)} ({what})")
         if time.monotonic() >= end:
             break
         time.sleep(0.5)
-    print(f"todo-file: not in the list yet{': ' + WHY.get(what, what) if word else ''}. It is saved and the box tries again "
+    print(f"todo-file: not in the list yet{': ' + why(what) if word else ''}. It is saved and the box tries again "
           "each minute: do not file it again; todo-file list shows the result")
 
 
@@ -623,7 +633,7 @@ def direct_lines():
         f = dict(x.split(": ", 1) for x in text.split("\n")[:6] if ": " in x)
         kind = f.get("kind", "?")
         subj = f"{kind}: {f['title']}" if "title" in f else f"{'note' if kind == 'comment' else kind} on {f.get('note', '?')}"
-        say = {"filed": what, "": "the box has not read it yet"}.get(word, WHY.get(what, what))
+        say = {"filed": what, "": "the box has not read it yet"}.get(word, why(what))
         lines.append("".join(c for c in f"  {k} {word or 'saved'}: {subj} ({say})" if c.isprintable()))
     return [f"todo-file: global list, no tap, from {own[0]}: {n['waiting']} not in the list yet, {n['refused']} refused, "
             f"{n['filed']} filed (last {LIST_DAYS} days)"] + lines
