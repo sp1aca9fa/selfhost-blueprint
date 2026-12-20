@@ -44,7 +44,7 @@ done
 case "$url" in
   *"/actions/runs?"*)
     sha="\${url#*head_sha=}"
-    run='{"event":"push","head_branch":"main","head_sha":"'"\${sha%%&*}"'","path":".github/workflows/'
+    run='{"event":"push","head_branch":"main","head_sha":"'"\${sha%%&*}"'","status":"completed","conclusion":"success","path":".github/workflows/'
     if [ -e "$FAKE_DIR/not-main" ]; then
       echo '{"total_count":0,"workflow_runs":[]}' >"$out"
     else

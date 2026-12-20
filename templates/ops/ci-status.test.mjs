@@ -90,6 +90,8 @@ const mainRun = (changes = {}) => ({
   head_branch: 'main',
   head_sha: SHA,
   check_suite_id: 11,
+  status: 'completed',
+  conclusion: 'success',
   ...changes,
 });
 function mainRuns(runs, total = runs.length) {
@@ -428,9 +430,12 @@ describe('ops/ci-status.sh: green only from a push to main', () => {
       expectWord('pending');
       expectWord('pending missing', PROCESS);
     }
-    // Main's own run exists, but its check is not there yet: only the foreign one is green.
+    // Main's own run exists, but its check is not there yet, or was skipped: only the foreign one
+    // is green.
     mainRuns([CI]);
     answer([foreign('check')]);
+    expectWord('pending');
+    answer([runOf('completed', 'skipped'), foreign('check')]);
     expectWord('pending');
     // Neither side names a suite: two missing values are not a match.
     mainRuns([{ ...CI, check_suite_id: undefined }]);
@@ -446,6 +451,28 @@ describe('ops/ci-status.sh: green only from a push to main', () => {
     expectWord('success missing', PROCESS);
     mainRuns([CI, { ...PROCESS_MAIN, head_branch: 'claude/x' }]);
     expectWord('success missing', PROCESS);
+  });
+
+  // A workflow with the right to write checks can post a green one by the API: GitHub files it in
+  // another run's suite, main's own included, and lists it instead of the older one of that name.
+  it('a green check in the suite of main\'s own run counts only once that run itself is green', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    for (const own of [
+      { status: 'queued', conclusion: null },
+      { status: 'in_progress', conclusion: null },
+      { status: 'in_progress', conclusion: 'success' },
+      { conclusion: 'failure' },
+      { conclusion: 'cancelled' },
+      { conclusion: 'startup_failure' },
+      { conclusion: 'skipped' },
+      { status: undefined, conclusion: undefined },
+    ]) {
+      mainRuns([{ ...CI, ...own }, PROCESS_MAIN]);
+      expectWord('pending');
+      expectWord('pending success', PROCESS);
+      mainRuns([CI, { ...PROCESS_MAIN, ...own }]);
+      expectWord('success missing', PROCESS);
+    }
   });
 
   it('a red or running run of any origin still holds the words', () => {
@@ -653,6 +680,11 @@ describe('ops/ci-status.sh and the process job', () => {
   }
   const WORKFLOWS = join(ROOT, '.github/workflows');
   const workflowFiles = () => readdirSync(WORKFLOWS).filter((file) => /\.ya?ml$/.test(file));
+
+  it('the CI workflow runs on every push, main included, with no branch or path left out', () => {
+    const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+    assert.match(ci, /^on:\n {2}push:\n {2}pull_request:\n\n/m);
+  });
 
   it('the CI workflow has a job check, and nothing named like the process job', () => {
     const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
