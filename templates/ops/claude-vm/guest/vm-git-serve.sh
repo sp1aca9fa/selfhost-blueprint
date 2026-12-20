@@ -142,7 +142,12 @@ result() {
     sort -rn | tail -n +600 | while read -r _ x; do rm -f -- "$dir/$x"; done
 }
 # item: the item an entry names (its fifth line `note: <id>`), or nothing.
-item() { [ "$1" = blob ] && [ "$2" -ge 1 ] && [ "$2" -le 8192 ] && { gt "$TG" -C "$d" cat-file blob "$3" 2>/dev/null || true; } | sed -nE '5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }
+# item: the item an entry names (line 5 `note: <id>`); with a fourth argument, only when it is an answer (line 3)
+item() {
+  local only=""
+  [ -z "${4:-}" ] || only='3{/^kind: answer$/!q};'
+  [ "$1" = blob ] && [ "$2" -ge 1 ] && [ "$2" -le 8192 ] && { gt "$TG" -C "$d" cat-file blob "$3" 2>/dev/null || true; } | sed -nE "${only}5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *\$/\\1/p"
+}
 # todos: the entries with no final result yet (header). A git that fails or times out ends the op with its code.
 todos() {
   local refs ref typ size sha k l b it n=0 first=() last=() held=" "
@@ -154,11 +159,13 @@ todos() {
     case "$l" in
       "filed "* | "refused "*) ;;
       # one that waits for a reason of its own comes after the others: 20 of them never hide the done that makes room
-      "waiting list-full" | "waiting filer-failed" | "waiting gate-refused")
+      "waiting list-full") last+=("$k $typ $size $sha") ;;
+      # a failing answer holds its item too: a newer entry for it, so a done never goes out before the answer that
+      # waits; nothing else holds an item, as on the box (adversarial re-review 2 and 4)
+      "waiting filer-failed" | "waiting gate-refused")
         last+=("$k $typ $size $sha")
-        it="$(item "$typ" "$size" "$sha")" || it=""
+        it="$(item "$typ" "$size" "$sha" answer)" || it=""
         [ -z "$it" ] || held="$held$it " ;;
-      # and so does a newer entry for the same item: a done never goes out before the answer that waits
       *)
         it=""
         [ "$held" = " " ] || { it="$(item "$typ" "$size" "$sha")" || it=""; }

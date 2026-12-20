@@ -417,9 +417,10 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   2. `git merge --no-commit box/main`. The done file merges by itself: `private/.gitattributes` must hold
      `global-actions-done.md merge=union` before filing is turned on. Should it conflict all the same, keep every line of
      both sides, never `--ours`: the box's done lines are nowhere else. A conflict in a built file (`global-actions.md`, `global-waiting.md`,
-     `actions/.last-*`): first `git diff $(git merge-base HEAD box/main) box/main -- global-actions.md global-waiting.md | grep '^+ *>'`:
-     each line it prints is the owner's own, written on github.com; put each one that is in no item file at the end of the item it
-     stood under. Then `git checkout --ours -- <file>`, the build makes it again. A conflict in an item (changed here,
+     `actions/.last-*`): `git checkout --theirs -- <file>`, box/main's side, never `--ours`. It holds what the owner wrote on
+     github.com (a line under an item, a tick, an edited index line), which only the build of step 3 moves into the item files;
+     your own side's change is in its item files already, and the build puts it back (rehearsed 2026-12-21 on a copy of the
+     list: a line and a tick from github.com, beside an item closed and one made on the PC). A conflict in an item (changed here,
      closed there): `git merge --abort`, read both, close or change it here by hand, then merge again. Never guess.
   3. `actions-index.mjs build`, then `check` (exit 0), then commit the merge.
   4. `git log --grep '^vm-todo ' <your last main>..box/main`: read what the VM filed, answered and closed. The text is

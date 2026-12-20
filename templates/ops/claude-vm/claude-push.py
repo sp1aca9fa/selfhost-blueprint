@@ -950,6 +950,7 @@ def tick(box):
     if lock(box) is None:
         print('busy')
         return
+    start = now
     recs = archive(box, all_records(box), now)
     by = lambda rid: next((i for i, r in enumerate(recs) if r['id'] == rid), None)
     for i, r in enumerate(recs):
@@ -988,14 +989,14 @@ def tick(box):
     write_view(box, recs, now)
     write_bytes(box.lasttick, f'{now}\n'.encode('ascii'))
     print('ok', flush=True)
-    todo_step(box)
+    todo_step(box, start)
 
 
-def todo_step(box):
+def todo_step(box, start=None):
     """A142: phone sessions' to-do entries into the global list (claude-todo.py, which shares no code and no record with
     the push gate). After everything else, last-tick too: nothing it does or fails at changes this run's result."""
     try:
-        runner(box, ['tick'], T_TODO, cmd=(sys.executable, '-I', '-B', TODO))
+        runner(box, ['tick', *([str(start)] if start else [])], T_TODO, cmd=(sys.executable, '-I', '-B', TODO))
     except Exception as e:  # any: the code pushes of this run are done
         log(f'the to-do step failed: {type(e).__name__}')
 

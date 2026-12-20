@@ -1392,7 +1392,8 @@ when the filer's node, user or socket cannot be set up, and alerts; it takes bac
 
 Before it is off for long, before an older version is installed and before the VM is made again, run `todo-file list` in a session of each repo
 (or `git for-each-ref refs/vm-todo` there): entries "not in the list yet" stay in the VM only, an older `todo-file` does not show
-them, and no bundle holds them. File those again by the tap, or copy their text.
+them, and no bundle holds them. File those again by the tap, or copy their text; then, in that session, `git update-ref -d
+refs/vm-todo/<key>` for each one, or the box files it a second time once filing is back on.
 
 **What it does not cover.** A session that was talked into it by something it read can file nonsense, or close an open item: no tap
 stops it, the done line and the commit show it, and the item's text is kept. The list holds words only: nothing in it runs. The

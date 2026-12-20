@@ -547,7 +547,8 @@ def file(base, repo, key, m):
 
 def run(args, limit, inp=b''):
     """claude-todo.sh: (exit code, stdout lines), or None past limit (its whole process group killed)."""
-    env = {'PATH': PATH, 'HOME': os.environ.get('HOME', HOME), 'LC_ALL': 'C', **({'BOX_ROOT': R} if R else {})}
+    env = {'PATH': PATH, 'HOME': os.environ.get('HOME', HOME), 'LC_ALL': 'C', **({'BOX_ROOT': R} if R else {}),
+           **({'TODO_T0': str(TAP)} if TAP else {})}
     p = subprocess.Popen(['/bin/bash', HERE + '/claude-todo.sh', *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True)
     try:
         out, _ = p.communicate(inp, timeout=max(1, limit))
@@ -609,7 +610,7 @@ def watch(st):
 
 def tapped(t):
     """An approval or a refusal came in since t: the pusher's next run answers it, and this step ends to let it. Only one
-    newer than this step counts: a file the pusher cannot remove never stops the to-dos."""
+    newer than the pusher's run start counts: a file the pusher cannot remove never stops the to-dos."""
     try:
         with os.scandir(INBOX) as d:
             return any(e.stat(follow_symlinks=False).st_mtime >= t for e in d)
@@ -618,31 +619,43 @@ def tapped(t):
 
 
 def item_of(b):
-    """The item an entry names (its fifth line `note: <id>`), or ''."""
+    """The item a waiting answer names (its third line `kind: answer`, its fifth `note: <id>`), or ''."""
     try:
         lines = base64.b64decode(b, validate=True).decode('utf-8').split('\n')
     except (ValueError, UnicodeDecodeError):
         return ''
-    m = re.fullmatch(r'note: +([A-Za-z][A-Za-z0-9-]{0,39}) *', lines[4]) if len(lines) > 4 else None
+    m = re.fullmatch(r'note: +([A-Za-z][A-Za-z0-9-]{0,39}) *', lines[4]) if len(lines) > 4 and lines[2] == 'kind: answer' else None
     return m.group(1) if m else ''
+
+
+def b64text(b):
+    try:
+        return base64.b64decode(b, validate=True).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return ''
 
 
 def order(ent, todo):
     """Time order (the key starts with its time), across repos; an entry that last failed the filer or the gate goes
-    after the others, and so does every newer entry for the same item, in their order."""
+    after the others; when it is an answer, so does every newer entry for its item, in their order: a done never goes
+    out before the answer that waits, and nothing else is held (adversarial re-review 4)."""
     first, last, held = {}, {}, set()
     for k in sorted(ent, key=lambda k: (k.split(' ')[1], k)):
-        it = item_of(ent[k])
-        if todo[k]['line'] in ('waiting filer-failed', 'waiting gate-refused') or (it and it in held):
+        failed = todo[k]['line'] in ('waiting filer-failed', 'waiting gate-refused')
+        if failed or held and re.search(r'\nnote: +(' + '|'.join(map(re.escape, held)) + r') *\n', '\n' + b64text(ent[k])):
             last[k] = ent[k]
-            if it:
-                held.add(it)
+            if failed and item_of(ent[k]):
+                held.add(item_of(ent[k]))
         else:
             first[k] = ent[k]
     return {**first, **last}
 
 
-def tick():
+TAP = None  # the pusher's run start: an approval since then ends this step (adversarial re-review 3)
+
+
+def tick(since=''):
+    global TAP
     if os.path.lexists(OFF):
         for p in (STATE, WATCH):
             if os.path.lexists(p):
@@ -650,10 +663,11 @@ def tick():
         return
     end, t0, st = time.monotonic() + T_ALL, time.time(), load()
     now = int(t0)
+    TAP = int(since) if re.fullmatch(r'[0-9]{9,11}', since) and now - 600 <= int(since) <= now else now
     left = lambda: end - time.monotonic()
     todo, up, asked, ent, repos, ready = st['todo'], True, [], {}, top_repos(), False
     for repo in repos:
-        if tapped(t0):
+        if tapped(TAP):
             return log('an approval came in: to-dos wait for the next run')
         r = run(['todos', repo], min(T_REPO, left())) if left() > 1 else None
         if r and r[0] == 3:
@@ -668,7 +682,7 @@ def tick():
             w = line.split(' ')
             if len(w) == 3 and w[0] == 'entry' and VMKEY(w[1]):
                 ent.setdefault(f'{repo} {w[1]}', w[2])
-    if tapped(t0):
+    if tapped(TAP):
         return log('an approval came in: to-dos wait for the next run')
     for k in [k for k in todo if k not in ent and (k.split(' ')[0] in asked or k.split(' ')[0] not in repos)]:
         del todo[k]  # it has its final result, or its session took it back, or its repo left repos.conf
@@ -706,8 +720,8 @@ def tick():
 
 
 def main(a):
-    if a == ['tick']:
-        return tick()
+    if a[:1] == ['tick'] and len(a) <= 2:
+        return tick(a[1] if len(a) == 2 else '')
     try:
         if len(a) == 3 and a[0] == 'check' and HEX40(a[1]):
             print(check(a[1], a[2]))

@@ -1075,6 +1075,15 @@ test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a 
   assert.ok(held.slice(0, 4).includes(K(82)), held.join());
   assert.ok(!held.includes(K(81)) || held.indexOf(K(81)) > held.indexOf(K(80)), held.join());
   assert.ok(!held.slice(0, 4).includes(K(81)), held.join());
+  // only a failing answer holds its item: a failing comment, or an answer that waits for room, holds nothing
+  put(K(83), 'vm-todo 1\nkey: x\nkind: comment\nprefix: A\nnote: A2\n---\nslow\n');
+  assert.equal(serve(`result app ${K(83)} waiting filer-failed`).status, 0);
+  put(K(84), 'vm-todo 1\nkey: x\nkind: answer\nprefix: D\nnote: D2\n---\nred\n');
+  assert.equal(serve(`result app ${K(84)} waiting list-full`).status, 0);
+  put(K(85), 'vm-todo 1\nkey: x\nkind: done\nprefix: A\nnote: A2\n---\nok\n');
+  put(K(86), 'vm-todo 1\nkey: x\nkind: done\nprefix: D\nnote: D2\n---\nok\n');
+  const free = todos('app').map((x) => x[0]);
+  assert.ok(free.slice(0, 6).includes(K(85)) && free.slice(0, 6).includes(K(86)), free.join());
   assert.ok(!fs.existsSync(join(RES(), '.todo-direct'))); // todos never says that filing works
   stamp();
   assert.deepEqual(fs.readdirSync(RES()).filter((n) => n.startsWith('.')), ['.todo-direct']);

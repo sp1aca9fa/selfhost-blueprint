@@ -90,6 +90,8 @@ done
 I=0
 # of: the item an entry names (its fifth line), or nothing. tapped: an approval came in since this run began.
 of() { [ "$1" = - ] || base64 -d <<<"$1" 2>/dev/null | tr -d '\0' | sed -nE '5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }
+# ans: the same, only for an answer (line 3): only a failing answer holds its item (adversarial re-review 4)
+ans() { [ "$1" = - ] || base64 -d <<<"$1" 2>/dev/null | tr -d '\0' | sed -nE '3{/^kind: answer$/!q};5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }
 tapped() { [ -n "$(find "$R/var/lib/claude-push-inbox" -mindepth 1 -maxdepth 1 -newer "$T/start" -print -quit 2>/dev/null)" ]; }
 # stop: the entry being worked on and every later one waits, for the reason in WHY (the list's or GitHub's state).
 stop() {
@@ -111,6 +113,8 @@ mkdir -p "$H/tmp" "$H/todo"
 T="$(mktemp -d -p "$H/tmp")"
 trap 'rm -rf "$T"' EXIT
 : >"$T/start"
+# an approval since the pusher's run began counts, not only one since this script began (adversarial re-review 3)
+if [[ "${TODO_T0:-}" =~ ^[0-9]{9,11}$ ]]; then touch -d "@$((TODO_T0 - 1))" "$T/start" 2>/dev/null || true; fi
 export TMPDIR="$T"
 M="$H/todo/list.git" GHX=()
 if [ -n "$R" ]; then
@@ -217,10 +221,10 @@ for ((; I < ${#ENT[@]}; I++)); do
       # the entry's own end, or a wait of its own: a list at its limit still takes a `done`, which makes room
       "filed "* | "refused "* | "waiting list-full" | "waiting filer-failed" | "waiting gate-refused")
         echo "result $REPO $k $o" >&3
-        case "$o" in "waiting f"* | "waiting g"*) [ -z "$it" ] || HELD="$HELD$it=${o#waiting } " ;; esac
+        case "$o" in "waiting f"* | "waiting g"*) a="$(ans "$b")" || a=""; [ -z "$a" ] || HELD="$HELD$a=${o#waiting } " ;; esac
         break ;;
       "waiting "*) WHY="${o#waiting }"; stop ;;
-      *) echo "result $REPO $k waiting filer-failed" >&3; [ -z "$it" ] || HELD="$HELD$it=filer-failed "; break ;;
+      *) echo "result $REPO $k waiting filer-failed" >&3; a="$(ans "$b")" || a=""; [ -z "$a" ] || HELD="$HELD$a=filer-failed "; break ;;
     esac
   done
 done

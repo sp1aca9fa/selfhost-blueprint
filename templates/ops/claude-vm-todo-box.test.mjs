@@ -93,7 +93,7 @@ case "$1" in
     [ ! -f "${FAKE}/flood-$2" ] || exec yes "junk"
     [ ! -f "${FAKE}/raw-$2" ] || { cat "${FAKE}/raw-$2"; exit 0; }
     [ ! -f "${FAKE}/fail-$2" ] || exit 1
-    # the guest's order: those that wait for a reason of their own last, and newer ones for the same item behind them
+    # the guest's order: those that wait for a reason of their own last, and newer ones behind a failing answer
     n=0 held=" " first=() last=()
     for f in "$D/entries/$2"/*; do
       [ -f "$f" ] || continue
@@ -101,7 +101,8 @@ case "$1" in
       l="$(head -1 "$D/results/$2/$k" 2>/dev/null)"
       case "$l" in
         "filed "* | "refused "*) ;;
-        "waiting list-full" | "waiting filer-failed" | "waiting gate-refused") last+=("$f"); held="$held$it " ;;
+        "waiting list-full") last+=("$f") ;;
+        "waiting filer-failed" | "waiting gate-refused") last+=("$f"); ! grep -qx 'kind: answer' "$f" || held="$held$it " ;;
         *) if [ -n "$it" ] && [[ "$held" == *" $it "* ]]; then last+=("$f"); else first+=("$f"); fi ;;
       esac
     done
@@ -219,8 +220,8 @@ process.stdout.write(JSON.stringify(r) + '\\n', () => process.exit(0));
 `);
 
 const ENV = () => ({ PATH: `${BIN}:${process.env.PATH}`, LANG: 'C.UTF-8' });
-function tick({ killed = false } = {}) {
-  const p = spawnSync('python3', ['-I', '-B', join(LIB, 'claude-todo.py'), 'tick'], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT, HOME: HOME() }, timeout: 130000 });
+function tick({ killed = false, since } = {}) {
+  const p = spawnSync('python3', ['-I', '-B', join(LIB, 'claude-todo.py'), 'tick', ...(since ? [String(since)] : [])], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT, HOME: HOME() }, timeout: 130000 });
   if (killed) assert.equal(p.signal, 'SIGKILL', p.stderr);
   else assert.deepEqual([p.status, p.stdout], [0, ''], p.stderr);
   return p.stderr;
@@ -498,6 +499,21 @@ process.stdout.write(spawnSync(process.execPath, [${JSON.stringify(join(LIB, 'cl
   assert.doesNotMatch(at('actions/D1.md'), /status: done/);
 });
 
+test('B22b a failing entry that is not an answer holds nothing: the newer done for its item goes out', () => {
+  w(join(FAKE, 'evil.mjs'), `import { spawnSync } from 'node:child_process';
+const c = []; for await (const x of process.stdin) { c.push(x); if (x[x.length - 1] === 10) break; }
+const q = Buffer.concat(c), j = JSON.parse(q);
+if (j.op === 'file' && /Slow/.test(Buffer.from(j.entry, 'base64').toString())) process.exit(0);
+process.stdout.write(spawnSync(process.execPath, [${JSON.stringify(join(LIB, 'claude-todo.mjs'))}], { input: q, maxBuffer: 32 << 20 }).stdout);`);
+  const b = put('saku', { kind: 'comment', note: 'A3', body: 'Slow disk.' });
+  tick();
+  assert.equal(RES('saku', b), 'waiting filer-failed');
+  const d = put('app', { kind: 'done', note: 'A3', body: 'ran it' });
+  tick();
+  assert.equal(RES('app', d), 'filed A3');
+  clean();
+});
+
 test('B21 a tap that comes in ends the step at the next repo or entry; an old file in the inbox does not', () => {
   const box = join(ROOT, 'var/lib/claude-push-inbox'), old = join(box, 'old.json');
   w(old);
@@ -515,7 +531,14 @@ test('B21 a tap that comes in ends the step at the next repo or entry; an old fi
   assert.match(tick(), /an approval came in: to-dos wait/);
   assert.equal(RES('saku', c), '');
   fs.rmSync(join(box, 'assert.json'));
-  tick();
+  // a tap since the pusher's run began counts, though it came before this step began (adversarial re-review 3)
+  const now = Math.floor(Date.now() / 1000);
+  w(join(box, 'deny.json'));
+  fs.utimesSync(join(box, 'deny.json'), now - 20, now - 20);
+  assert.match(tick({ since: now - 30 }), /an approval came in: to-dos wait/);
+  assert.equal(RES('saku', c), '');
+  // a start the pusher could not have sent (an hour old, or not a time) is not used
+  tick({ since: now - 3600 });
   assert.equal(RES('saku', c), 'filed V3');
 });
 
