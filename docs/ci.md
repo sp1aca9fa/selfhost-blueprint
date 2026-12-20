@@ -59,9 +59,12 @@ set, so nothing in CI reaches live sources.
     main's own. So before the script says `success` it asks a second time, for the workflow runs of
     a push to `main` on that commit
     (`/actions/runs?event=push&branch=main&head_sha=<sha>`): the green `check` must belong to such a
-    run of `.github/workflows/ci.yml` (same check suite), else the word is `pending`; the second
-    answer failing, unreadable or longer than its page is `unknown`. So CI must run on a push to
-    `main`, in a file named `ci.yml`. A red or running run of any origin still holds the update.
+    run of `.github/workflows/ci.yml` (same check suite), and that run itself must have ended in
+    success (a workflow can post a green check into another run's suite, but cannot set that run's
+    result), else the word is `pending`; the second answer failing, unreadable or longer than its
+    page is `unknown`. So CI must run on every push to `main`, in a file named `ci.yml`.
+  - A running run of any origin still holds the update, and a red one ends it for that commit: the
+    server alerts and waits for a newer push, an update by hand, or `update-failed` deleted (below).
   - `check` is the job id in `ci.yml`. Renaming it holds every update back until the script
     follows; a project with another CI job id changes the script to match.
   - Only `success` updates. `pending` and `unknown` change nothing (the next tick asks again; the
@@ -92,8 +95,9 @@ set, so nothing in CI reaches live sources.
   - The update goes to exactly the checked commit (`git merge --ff-only <sha>` after the fetch),
     never a later one that arrived while CI was read.
   - The API is called only while a new, not-failed commit waits: at most 12 calls an hour per app
-    at a 5-minute timer, against GitHub's 60 an hour per address unauthenticated (shared by the
-    apps on one server).
+    at a 5-minute timer, or 24 while CI is green and something else still holds the update (the
+    process check, a job's lock). GitHub allows 60 an hour per address unauthenticated, shared by
+    the apps on one server: two apps waiting like that fit, three read `unknown` for part of the hour.
   - By hand the script prints both statuses as warnings and updates anyway (the owner chose to).
   - `<APP>_UPDATE_REQUIRE_CI=0` (environment or `.env`, read as the app reads `.env`: quotes,
     `#` comments) turns both gates off, for a fork without CI. The private submodule is not gated:

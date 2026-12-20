@@ -20,8 +20,10 @@
 # Any workflow on any branch can name a job `check`, and GitHub lists it on the commit all the same.
 # So a success is confirmed by a second request: the workflow runs of a push to main on this commit.
 # Only a check run of such a run of ci.yml counts as CI's success, and only one of process.yml as the
-# process job's; without one the word is `pending` (CI) or `missing` (process). The other words need
-# no confirming: a red or running run of any origin only holds the update.
+# process job's, and only once that run itself ended in success: a check can be posted by the API into
+# another run's suite, a run's own result cannot. Without one the word is `pending` (CI) or `missing`
+# (process). The other words need no confirming, whatever the origin: a running one holds the update,
+# a red one ends it for this commit (update-server.sh alerts and waits for a newer push).
 #
 # With --process, a second word judges only the runs with that exact name, from the same answer:
 #   success   every such run concluded success
@@ -81,9 +83,9 @@ ask "commits/$sha/check-runs?per_page=100" "$body" || say unknown
 # a visible one failed. The page checks use every run; only the verdict drops the process job, and
 # only on an exact match (a run with no name, or any other name, is counted).
 # Given a second file, the workflow runs of a push to main on this commit, it also confirms the
-# green words: a check run and the workflow run it belongs to share one check suite. The fields are
-# checked here too, not only asked for in the query; a path may carry the ref after an @. A list it
-# cannot read, or one longer than its page, is unknown.
+# green words: a check run and the workflow run it belongs to share one check suite, and that run
+# itself ended in success. The fields are checked here too, not only asked for in the query; a path
+# may carry the ref after an @. A list it cannot read, or one longer than its page, is unknown.
 verdict() {
   node -e '
     const fs = require("node:fs");
@@ -119,6 +121,7 @@ verdict() {
             const ofMain = (job, workflow) => {
               const suites = m.workflow_runs
                 .filter((w) => w.event === "push" && w.head_branch === "main")
+                .filter((w) => w.status === "completed" && w.conclusion === "success")
                 .filter((w) => w.head_sha === process.argv[3] && Number.isInteger(w.check_suite_id))
                 .filter((w) => String(w.path).split("@")[0] === ".github/workflows/" + workflow)
                 .map((w) => w.check_suite_id);
