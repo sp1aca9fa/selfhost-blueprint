@@ -112,6 +112,7 @@ test('the texts: each rule is there, the first line of the pasted script is the 
     /Push only your own `claude\/<task>` branch/, /Never push `main`, another branch or a tag/, /Never open or merge a pull request/, /never write `Ship-Reviews:`/,
     /never change settings, rules, keys, webhooks or repos/, /never look for another way/, /public at once, and for good/, /Push only when the owner's ask names the push/,
     /private names .*`\.env` files, keys and real data/, /Never quote or retell the owner's prompt/, /full commit id, read back with `git ls-remote origin <branch>`/,
+    /A tool of a connector that reaches mail, files, a calendar, documents or chats is available here: say so, do no work, push nothing\./,
     /Say "unknown", never 0/, /Commit often/, /named in the report as not done/,
   ]) assert.match(c, re);
   assert.match(s, /^# setup version \d+\n/);

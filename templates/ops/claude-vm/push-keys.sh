@@ -41,7 +41,7 @@ trap 'drop; rm -rf "$T"' EXIT
 printf 'github.com %s\n' "$GH_HOSTKEY" >"$T/known"
 
 # prove <key> <slug>: WHY is empty when GitHub takes the key as a writing deploy key of that repo, "unknown" when
-# it knows no such key, else the reason. One connection for both questions, so one passphrase.
+# it knows no such key (ssh says the same after three mistyped passphrases), else the reason. One connection for both questions, so one passphrase.
 prove() {
   local hi
   S="$(ghssh "$1" "$T/known") -o ControlMaster=auto -o ControlPath=$T/cm -o ControlPersist=60"
@@ -56,10 +56,7 @@ prove() {
     fi
   elif [[ "$hi" = */* ]]; then WHY="GitHub knows this key as a deploy key of $hi, not of $2: each repo needs its own key, show Claude"
   elif [ -n "$hi" ]; then WHY="GitHub knows this key as your account (Hi $hi), not as the repo: remove it at https://github.com/settings/keys and add it at https://github.com/$2/settings/keys/new"
-  elif grep -q 'Permission denied' "$T/hi"; then
-    # ssh says the same after three wrong passphrases
-    echo "$NAME: $repo: GitHub refused the key. Its passphrase once more, to tell a typing mistake from a key not added yet:"
-    if ssh-keygen -y -f "$1" >/dev/null 2>&1; then WHY=unknown; else WHY="the passphrase of ~/.ssh/$(basename "$1") was typed wrong: nothing changed for $repo, run this again (the key on GitHub is fine)"; fi
+  elif grep -q 'Permission denied' "$T/hi"; then WHY=unknown
   else WHY="no answer from GitHub ($(tail -n 1 "$T/hi" | tr -cd '[:print:]')): nothing changed for $repo"; fi
   drop
 }
@@ -107,7 +104,8 @@ one() {
     [ "${pk:-.ssh/github-push}" = .ssh/github-push ] || { bad "PUSH_KEY in $CONF is $pk, not .ssh/github-push: nothing done, show Claude"; return 1; }
     key="github-push-$repo" what="box-push pushes with"
   fi
-  if [ -e "$HOME/.ssh/$key" ]; then prove "$HOME/.ssh/$key" "$slug"; else
+  local again=""
+  if [ -e "$HOME/.ssh/$key" ]; then again="Already added there? Then its passphrase was typed wrong: press Enter and type it again."$'\n'; prove "$HOME/.ssh/$key" "$slug"; else
     echo "$NAME: $repo: making the key ~/.ssh/$key (it asks for a new passphrase, twice)"
     ssh-keygen -q -t ed25519 -C "$key" -f "$HOME/.ssh/$key" || { bad "ssh-keygen made no key"; return 1; }
     WHY=unknown
@@ -116,11 +114,11 @@ one() {
     [ -r "$HOME/.ssh/$key.pub" ] || { bad "no ~/.ssh/$key.pub beside the key"; return 1; }
     printf '\n%s: %s: add this key at https://github.com/%s/settings/keys/new , title %s, "Allow write access" ticked:\n' "$NAME" "$repo" "$slug" "$key"
     cat "$HOME/.ssh/$key.pub"
-    printf 'Then press Enter here: '
+    printf '%sThen press Enter here: ' "$again"
     read -r _ || true
     echo
     prove "$HOME/.ssh/$key" "$slug"
-    [ "$WHY" != unknown ] || WHY="GitHub does not know this key yet: nothing changed for $repo, run this again after adding it"
+    [ "$WHY" != unknown ] || WHY="GitHub does not know this key yet, or its passphrase was typed wrong: nothing changed for $repo, run this again"
   fi
   [ -z "$WHY" ] || { bad "$WHY"; return 1; }
   if [ "$MODE" = pc ]; then

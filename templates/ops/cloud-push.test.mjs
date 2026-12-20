@@ -121,7 +121,7 @@ test('pc: a key GitHub does not take as a writing deploy key of that repo change
   fs.writeFileSync(CFG(), OWN);
   const git0 = gitcfg('app');
   const cases = [
-    [null, /^push-keys: FAIL: app: GitHub does not know this key yet: nothing changed for app, run this again after adding it$/m],
+    [null, /^push-keys: FAIL: app: GitHub does not know this key yet, or its passphrase was typed wrong: nothing changed for app, run this again$/m],
     ['account acme', /^push-keys: FAIL: app: GitHub knows this key as your account \(Hi acme\), not as the repo: remove it at https:\/\/github\.com\/settings\/keys and add it at https:\/\/github\.com\/acme\/app\/settings\/keys\/new$/m],
     ['deploy acme/other', /^push-keys: FAIL: app: GitHub knows this key as a deploy key of acme\/other, not of acme\/app/m],
     ['read acme/app', /^push-keys: FAIL: app: the key can only read: delete it at https:\/\/github\.com\/acme\/app\/settings\/keys and add it again with "Allow write access" ticked$/m],
@@ -167,12 +167,17 @@ test('pc: a config write cut short (a full disk) leaves ~/.ssh/config byte for b
   assert.ok(read(CFG()).endsWith(OWN));
 });
 
-test('pc: a mistyped passphrase is named as that, never as a key GitHub does not know', () => {
-  spawnSync(KEYGEN, ['-q', '-t', 'ed25519', '-N', 'right', '-f', join(H, '.ssh/push-app')]);
-  const a = run(['pc', folder('app')], ''); // no gh-push-app: GitHub answers "Permission denied", as after three wrong ones
-  assert.equal(a.code, 1, a.out);
-  assert.match(a.out, /FAIL: app: the passphrase of ~\/\.ssh\/push-app was typed wrong/);
-  assert.doesNotMatch(a.out, /settings\/keys\/new/);
+test('pc: a key that was there and is refused: a mistyped passphrase is named as a cause, and Enter tries it again', () => {
+  const again = /^Already added there\? Then its passphrase was typed wrong: press Enter and type it again\.$/m;
+  const n = run(['pc', folder('app')]); // makes the key: no passphrase was asked before, so none was mistyped
+  assert.doesNotMatch(n.out, again);
+  exe('ssh-real', read(join(BIN, 'ssh')).replace(/^#!.*\n/, ''));
+  exe('ssh', `if ! [ -e "${T}/once" ]; then : >"${T}/once"; echo "git@github.com: Permission denied (publickey)." >&2; exit 255; fi; exec ssh-real "$@"`);
+  github('push-app', 'deploy acme/app');
+  const a = run(['pc', folder('app')]);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, again);
+  assert.equal(a.last, 'push-keys: OK: 1 of 1 repos');
 });
 
 test('pc: refused with nothing written: another host, no repo, a push address of the owner, half a block in the ssh config, bad arguments', () => {
