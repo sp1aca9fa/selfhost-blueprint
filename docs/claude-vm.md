@@ -1118,6 +1118,8 @@ sign-in never enters the VM:
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
   `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
+  The invented sign-ins written out in this repo's own tests are known to it by exact value (`TEST_VALUES`
+  in proxy.py); a test that needs another builds it in pieces.
   `sudo claude-vm verify` runs the same scan while its sessions are up (step 6), with the proxy on;
   a hit, nothing scanned, or no sign-in held is a verify FAIL, so `claude-vm enable` waits for a clean scan.
   The scan runs within 1 GB of memory; a file that changed while it was read passes, a tar that broke

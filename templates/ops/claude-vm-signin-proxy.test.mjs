@@ -467,6 +467,32 @@ test('R33 A96 run 2: the leak scan treats an Anthropic-issued sk-ant value (Remo
   });
 });
 
+test('A137 leak scan: the invented sign-ins in this repo\'s tests are known by exact value; one character more, or a real value beside them, is a HIT; no tracked file holds another', async () => {
+  const shape = /sk-ant-[A-Za-z0-9_-]{20,}/g, repo = fileURLToPath(new URL('../..', import.meta.url));
+  const vals = [...new Set(fs.readFileSync(fileURLToPath(new URL('claude-vm-signin-proxy-kit.test.mjs', import.meta.url)), 'utf8').match(shape))];
+  assert.equal(vals.length, 3);
+  await inWorld(PROXY, [], async (w) => {
+    const root = join(w.d, 'tvroot'); fs.mkdirSync(root);
+    const scan = () => py(['scan', '--state-dir', w.state, '--uid', String(UID), '--root', root], PROXY);
+    const ls = spawnSync('git', ['-C', repo, 'ls-files', '-z'], { encoding: 'utf8' });
+    assert.equal(ls.status, 0, ls.stderr);
+    const held = new Set();
+    for (const n of ls.stdout.split('\0').filter(Boolean)) {
+      const p = join(repo, n);
+      if (fs.existsSync(p) && fs.lstatSync(p).isFile()) for (const v of fs.readFileSync(p, 'latin1').match(shape) ?? []) held.add(v);
+    }
+    assert.ok(vals.every((v) => held.has(v)));
+    fs.writeFileSync(join(root, 'held'), [...held].map((v) => `'${v}'\n`).join(''));
+    assert.match(scan().stdout, /^scan: OK files=1 /, 'a tracked file holds an sk-ant- text the scan does not know: build it in pieces');
+    for (const v of vals) {
+      fs.writeFileSync(join(root, 'more'), `'${v}x'\n`);
+      assert.match(scan().stdout, /HIT .*more unknown-sk-ant\(o[ar]t01 [0-9a-f]{8}\)\n/);
+    }
+    fs.writeFileSync(join(root, 'more'), `'${vals[0]}' ${w.real.access}`);
+    assert.match(scan().stdout, /HIT .*more first16,last16,whole\n/);
+  });
+});
+
 test('R12 an unreadable 2xx refresh reply (not JSON, brotli) gives 502 REAL REFRESH UNREADABLE and no real value; the next refresh is a local 400, never resent', async () => {
   for (const mode of ['nonjson', 'brotli']) {
     await inWorld(PROXY, ['--replay-s', '0'], async (w) => {

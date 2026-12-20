@@ -78,6 +78,13 @@ REFRESH_UA = 'signin-proxy/1'    # W107 X3: the refresh request's only User-Agen
 LABEL = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 CRED_KEY = re.compile(r'token|jwt|secret|credential|key', re.I)    # response keys whose values are recorded
 SCAN_CAP, BODY_CAP, HEAD_CAP, REPLAY_S, MIN_ISSUED = 8 << 20, 64 << 10, 64 << 10, 60, 8
+# A137: SHA-256 of the invented sign-ins written out in this repo's own tests (claude-vm-signin-proxy-kit.test.mjs): every
+# clone and session worktree in the VM holds them, so the leak scan knows them, by exact value only. A real value is
+# looked for first and apart from this list. A test fails when a tracked file holds one that is not here.
+TEST_VALUES = frozenset((
+    '44447b6b79200d2a0ee88d41c440527c695850c5de88700e5ac0334f696a8a31',
+    'decb981a2e09e7ab033621535bf1f4dc6f7cb04369b82db66b1493b0bc631974',
+    '49b966af7a5784bb1a8c6022fe4d66d46b816d90b26594b2899f4cfca594b8ac',))
 EUID = os.geteuid()
 CNF = """[req]
 distinguished_name=dn
@@ -1040,7 +1047,7 @@ def init(a):
 
 def scan(a):
     """Leak scan (F3, F4): each real value whole and the first and last 16 characters of its random part, and any
-    sk-ant- value that is neither an issued fake nor Anthropic-issued (printed as its kind and 8 hex of its SHA-256), in the files owned by --uid under each root (one filesystem per root),
+    sk-ant- value that is neither an issued fake, Anthropic-issued nor one of TEST_VALUES (printed as its kind and 8 hex of its SHA-256), in the files owned by --uid under each root (one filesystem per root),
     in --extra files, and in the environ and cmdline of the processes of --uid. Prints names and pids, never values."""
     with open(os.path.join(a.state_dir, 'state.json')) as f: st = json.load(f)
     vals = [v for v in [(st['real'] or {}).get('access'), (st['real'] or {}).get('refresh'), (st['token'] or {}).get('real')] + st['spent'] if v]
@@ -1052,7 +1059,7 @@ def scan(a):
     hp = os.path.join(a.state_dir, 'issued.hashes')    # A96 run 2: an Anthropic-issued value (Remote Control's session token) is known
     issued = set(open(hp).read().split()) if os.path.exists(hp) else set()
     reals = {v.encode() for v in vals}    # a real value is already a 'whole' HIT; never print even a hash of it
-    def unknown(m): return m not in fakes and not any(r in m for r in reals) and sha(m) not in issued
+    def unknown(m): return m not in fakes and not any(r in m for r in reals) and sha(m) not in issued and sha(m) not in TEST_VALUES
     out, bad, tot = [], [], {'files': 0, 'bytes': 0, 'procs': 0, 'extras': 0}
 
     skip = tuple(os.path.join(os.path.abspath(d), '') for d in a.sk_ant_skip or [])
