@@ -19,7 +19,8 @@ Edit and Write tools; shell commands cannot write them either (the sandbox keeps
 `.claude/settings*.json` read-only on its own). So a session cannot loosen its own sandbox: a
 settings change Claude wants becomes an owner step. It
 rests on the machine's login setup: `gh` signs in with a fine-grained, read-only token (Actions,
-Contents, Metadata, Pull requests), and the ssh key has a passphrase with no ssh agent, so
+Contents, Metadata, Pull requests), and the ssh key has a passphrase with no standing ssh agent (only the
+owner's `ssh-unlock`, for one terminal and a limited time, out of a sandboxed command's reach: `docs/main-pc.md`), so
 `git push` of `main` stays the owner's, typed in their own shell, and a local session never pushes
 (a cloud task pushes only its own `claude/*` branch, from its own machine, to a public repo only
 when the owner's ask names that push: `/build` section 5 step 8).

@@ -121,6 +121,8 @@ that changes the guest setup stops and disables the session units and says to ru
 enable; one that changes nothing leaves them running. To take changed scripts, run
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns
 the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf change only).
+From the PC, `vm-update <commit>` does all of it in one go: push, base copy, fresh copy, install, verify, enable,
+stopping at the first failure (`docs/main-pc.md`, "Steps that repeat").
 
 Before it changes the guest folder, the install stops the sync's timer (it stays enabled and in
 `selfhost-apps.target`, so box-stop's check holds) and waits for a sync run under way (11 minutes at most, the

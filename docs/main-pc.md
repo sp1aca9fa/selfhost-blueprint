@@ -88,3 +88,25 @@ For an owner step with long or failing output, the step starts the line with `ru
 echo never reaches the log.
 Sessions cannot change run-log.sh (W158: denied in the user settings; changes come as patches the owner
 applies), and it refuses a `run-logs/` that is missing or a link, or a log name that already exists.
+
+### Steps that repeat: one script, one log, one password (the owner, 2026-12-20)
+
+In every project, commands the owner runs more than once become one script, not a list of lines to paste:
+- it runs under one `run-log`, names each step before it starts, stops at the first failure and says which;
+- the ssh key's passphrase is asked once, by `ssh-unlock`; the server's sudo password once, by putting the server
+  work in one `sudo`. No script reads, stores or passes on a password: each is typed at ssh's or sudo's own prompt;
+- it is safe to run again, and runs from a copy Claude's sessions cannot change (the blueprint's: the base clone).
+
+The blueprint's, linked once into `~/.local/bin` from the base clone's `templates/ops/`:
+
+| Command | Does |
+|---|---|
+| `ssh-unlock` | opens a shell where ssh, scp and `git push` stop asking for the passphrase, for 2 hours (`-t 30m`, at most `8h`); `exit`, closing the window or the time locks it again |
+| `ssh-unlock <command...>` | the same for that one command |
+| `vm-update <commit>` | push, base copy, copy to the box, install, verify, enable on Claude's VM (`docs/claude-vm.md` section 3) |
+| `vm-logs [hours]` | collects the VM's and the sign-in proxy's recent logs for Claude; changes nothing |
+
+`ssh-unlock` starts an `ssh-agent` for that shell alone, with its socket in a private folder in `~/.ssh`. A
+sandboxed session's shell commands see no `~/.ssh` and can open no unix socket, so they cannot use it (checked
+2026-12-20); hooks and MCP servers run outside the sandbox, so start Claude Code in another terminal, never in the
+unlocked one. The box's sudo password is a different one and is still asked.
