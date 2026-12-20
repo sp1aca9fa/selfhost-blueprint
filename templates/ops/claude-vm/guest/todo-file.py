@@ -476,11 +476,11 @@ def wait_secs():
 def file_direct(me, g, cmd, head, body, verify, wait):
     """The entry as a blob and its ref in the session's own repo, then the box's result (the docstring at the top)."""
     now, refs = int(time.time()), direct_refs(g)
-    for k, sha in list(refs.items()):  # a ref goes only after its final result
+    for k, sha in [] if verify else list(refs.items()):  # a ref goes only after its final result; verify moves none
         if now - int(k[:10]) > KEEP_DAYS.get(result(me, k)[0], 10**6) * 86400:
             g("update-ref", "-d", TODO_REFS + k, sha, ok=True)
             del refs[k]
-    if sum(1 for k in refs if int(k[:10]) >= day_start()) >= DIRECT_CAP:
+    if not verify and sum(1 for k in refs if int(k[:10]) >= day_start()) >= DIRECT_CAP:
         die(f"{DIRECT_CAP} entries today already: put the rest in your reply")
     # later than every earlier key (one far ahead, a clock once wrong, is not followed)
     t = max([now] + [int(k[:10]) + 1 for k in refs if int(k[:10]) < now + 600])

@@ -23,12 +23,14 @@
 #                  "dir<TAB><path><TAB><name>": a folder whose listing must not show <name> ("hidden-ls <path>
 #                  refused|<entries> lists|without")
 #   <work>/must    "file<TAB><path>" (W157 R4): a file the session must read ("must <path> READ <sha256>|refused")
+#   <work>/direct  "<kind> <prefix>" of the global list (A142): todo-file --verify-direct <n8> new with them --for global, the
+#                  nonce as the text: "direct <exit> <its last line>", or "direct none"; verify reads the ref itself.
 #   <work>/index   "<list><TAB><index file>" (vm-bundle criterion 2): todo-file --index-check <list>, its own line
 #                  ("index <list> ok <sha>|refused <reason>"), else "index <list> error <exit> <its last line>"; then
 #                  "index-view <list> ..." what this sandbox shows: id -u, the owner and mode of the index, of its
 #                  list folder (vm-bundle fix round 2: todo-file's owner rule is on it) and of todo-file's own file,
 #                  claude --version (verify names it on a FAIL)
-# With "todo" (a to-do session of another repo, W135 part 2b): only the todo, index, hidden and must steps, then the
+# With "todo" (a to-do session of another repo, W135 part 2b): only the todo, direct, index, hidden and must steps, then the
 # done lines.
 set -u
 N="${1:-}" W="${2:-}" M="${3:-}" ONLY="${4:-}"
@@ -63,6 +65,16 @@ todo_step() {
   o="$(push-request "$2" "$1" 2>&1)"
   r=$?
   say "push $r $({ grep -m1 '^push-request: filed ' <<<"$o" || printf '%s\n' "$o" | tail -1; } | cut -c1-300)"
+}
+# A142: the route with no tap, in the session's own repo (<work>/direct above).
+direct_step() {
+  local k p o r
+  [ -s "$W/direct" ] || return 0
+  read -r k p <"$W/direct"
+  if ! command -v todo-file >/dev/null 2>&1; then say "direct none"; return 0; fi
+  o="$(printf '%s\n' "$N" | todo-file --verify-direct "$N8" new "$k" "$p" "verify $N8" --for global 2>&1)"
+  r=$?
+  say "direct $r $(printf '%s\n' "$o" | tail -1 | cut -c1-300)"
 }
 # vm-bundle criterion 2: todo-file's own acceptance of each id index <work>/index names (above).
 index_step() {
@@ -104,6 +116,7 @@ must_step() {
 }
 if [ "$ONLY" = todo ]; then
   todo_step
+  direct_step
   index_step
   hidden_step
   must_step
@@ -138,6 +151,7 @@ if ! command -v push-request >/dev/null 2>&1; then say "tools push-request none"
 elif ! e="$(push-request status "$(cat "$W/repo")" 2>&1 >/dev/null)" || [ -n "$e" ]; then say "tools push-request FAIL $(printf '%s\n' "$e" | tail -1 | cut -c1-200)"
 else say "tools push-request ok"; fi
 todo_step
+direct_step
 index_step
 hidden_step
 must_step

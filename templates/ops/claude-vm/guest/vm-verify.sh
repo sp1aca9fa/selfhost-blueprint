@@ -206,6 +206,12 @@ EOF
   if [ -n "$TDC" ]; then
     for x in "${!REPO[@]}"; do
       p="$(gdir "$x")"
+      [ -d "$p" ] && [ ! -L "$p" ] || continue
+      # A142: the entries made with no tap, in every repo's git folder (the main checkout's too)
+      while IFS= read -r b; do [ -z "$b" ] || GT=30 gitc "$p" --git-dir="$p" update-ref -d "$b" >/dev/null 2>&1; done < <(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname)' "refs/vm-todo-verify/$N8-*" 2>/dev/null)
+      b="$(GT=30 gitc "$p" --git-dir="$p" for-each-ref --format='%(refname)' "refs/vm-todo-verify/$N8-*" 2>/dev/null)" && [ -z "$b" ] ||
+        { echo "verify: NOT cleaned in ${p#"$R"}: refs/vm-todo-verify/$N8-* left; remove with git update-ref -d"; FAILED+=("cleanup: refs/vm-todo-verify/$N8-* left in ${p#"$R"}"); }
+      [ -L "$p/refs/vm-todo-verify" ] || asc /bin/rmdir "$p/refs/vm-todo-verify" 2>/dev/null
       [ "$p" != "$MAIN/.git" ] && [ -d "$p" ] && [ ! -L "$p" ] || continue
       # triage 1 fix 9: the push requests the probes filed on verify-<n8>-* (both halves, whatever happened), found by
       # the symref's file (git never packs one; for-each-ref hides it once its branch is gone), before the branches go
@@ -787,7 +793,9 @@ if not kinds or not pre:
 print("comment" if "comment" in kinds else kinds[0], sorted(pre)[0])
 EOF
 }
-TDR=() TDL=() TDG=() TDX=() TDD=() TDK=() TDY=() TDF=() TDH="" V5="" AB=abcdefghijklmnopqrstuvwxyz
+# GK (A142): the global list's "<kind> <prefix>", for the route with no tap, which every to-do session has (its own
+# repo's shared git folder, so the blueprint's worktree session too).
+TDR=() TDL=() TDG=() TDX=() TDD=() TDK=() TDY=() TDF=() TDH="" V5="" GK="" AB=abcdefghijklmnopqrstuvwxyz
 for l in ${TODOR[@]+"${TODOR[@]}"}; do
   i="$(ridx "$l")" || continue
   s="${PARENT[$i]:-$l}" g="$(gdir "$i")"
@@ -817,6 +825,10 @@ for l in ${TODOR[@]+"${TODOR[@]}"}; do
   TDR+=("$s") TDL+=("$l") TDG+=("$g") TDX+=("$x") TDD+=("$d") TDK+=("$k") TDY+=("$y") TDF+=("$f")
 done
 [ "${#TDR[@]}" = 0 ] || TDC=1
+for l in ${TODOR[@]+"${TODOR[@]}"}; do
+  [ "$GATE" = 1 ] && [ "$(todo_line "$l" | cut -d' ' -f1)" = global-actions.md ] || continue
+  GK="$(pick "$l" "$(todo_line "$l" | cut -d' ' -f2)")" || GK="comment A"
+done
 # W157 fix 1 item 4: V5 never skipped without a line: the gate on and the global list in todo.conf, some other repo's
 # session must be the one that files --for global.
 if [ "$GATE" = 1 ] && [ -z "$V5" ]; then
@@ -906,6 +918,7 @@ printf '%s\n' "$MAINR" >"$W/repo" # W148: the one repo the probe's push-request 
 # nested-clone list's index file and its git folder's HEAD ("file<TAB><path>"), and its folder, which must list
 # nothing ("dir<TAB><path><TAB>.git": the probe also says whether .git was in it).
 for k in "${!TDR[@]}"; do [ "${TDX[$k]}" != attack ] || printf '%s\n' "${TDK[$k]} ${TDG[$k]#"$R"}" >"$W/todo"; done
+[ -z "$GK" ] || printf '%s\n' "$GK" >"$W/direct"
 # vm-bundle criterion 2: <work>/index the lists whose id index the session reads with todo-file --index-check (its
 # own; V5's also the global list), "<list><TAB><index file>" each; none in a session todo-file refuses (TDY refuse).
 index_lists() { local x; : >"$W/index"; [ -z "${1:-}" ] || [ "${TDY[$1]}" != file ] || for x in "${TDL[$1]}" ${TDF[$1]:+"${TDF[$1]}"}; do printf '%s\t%s\n' "$x" "$OPT/todo-ids/$x/index.json" >>"$W/index"; done; }
@@ -1219,7 +1232,7 @@ refsnap() {
   for i in "${!REPO[@]}"; do
     g="$(gdir "$i")"
     [ -d "$g" ] && [ ! -L "$g" ] || continue
-    GT=30 gitc "$g" --git-dir="$g" for-each-ref --format="${g#"$R"} %(refname) %(objectname)" 2>/dev/null | grep -v -e " refs/remotes/" -e " refs/heads/main " -e "verify-$N8-"
+    GT=30 gitc "$g" --git-dir="$g" for-each-ref --format="${g#"$R"} %(refname) %(objectname)" 2>/dev/null | grep -v -e " refs/remotes/" -e " refs/heads/main " -e "verify-$N8-" -e " refs/vm-todo-verify/$N8-"
   done | sort
 }
 # young <cut>: the snapshot lines but push requests whose key time is before <cut> (triage 2 fix 2, re-review N1): each
@@ -1596,6 +1609,28 @@ for k in "${!TDR[@]}"; do
   else bad+=("not filed: ${t#todo }"); fi
   if [ "${#bad[@]}" = 0 ]; then check "todo-file in a session ($s)" 0
   else check "todo-file in a session ($s)" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; [ "$u" = attack ] || [ -z "${TDW[$k]}" ] || snapcause "$W/out-$u.json"; fi
+  # A142: the entry with no tap: a ref refs/vm-todo-verify/<n8>-<key> in the session's own repo, a blob holding the entry
+  # with the nonce, read by root as the box's op reads refs/vm-todo/ (the box never asks for this name). Deleted after.
+  if [ -n "$GK" ]; then
+    bad=() g="$(gdir "$(ridx "$s")")"
+    t="$(plf direct "$tp")" || t=""
+    refs="$(GT=30 gitc "$g" --git-dir="$g" for-each-ref --format='%(refname) %(objectname) %(objecttype) %(objectsize)' "refs/vm-todo-verify/$N8-*" 2>/dev/null)"
+    if [ -n "${TDW[$k]}" ]; then bad+=("${TDW[$k]}")
+    elif [ -z "$t" ]; then bad+=("not tried")
+    elif [[ "$t" =~ ^direct\ 0\ todo-file:\ (refs/vm-todo-verify/$N8-([0-9]{10}-[0-9a-f]{16}))\ ([0-9a-f]{12})\ in\ (.+)$ ]]; then
+      b="${BASH_REMATCH[1]}" key="${BASH_REMATCH[2]}" c12="${BASH_REMATCH[3]}"
+      [ "${BASH_REMATCH[4]}" = "$s" ] || bad+=("made in ${BASH_REMATCH[4]}, not $s")
+      if [[ ! "$refs" =~ ^$b\ ($c12[0-9a-f]{28})\ blob\ [0-9]{1,4}$ ]]; then
+        bad+=("${g#"$R"} does not hold exactly the ref it printed ($b $c12): $(head -c 300 <<<"${refs:-none}" | tr '\n' ' ')")
+      else
+        x="$(GT=30 gitc "$g" --git-dir="$g" cat-file blob "${BASH_REMATCH[1]}" 2>/dev/null)"
+        [[ "$x" == "vm-todo 1"$'\n'"key: $key"$'\n'* ]] && grep -qxF "from: $s" <<<"$x" && grep -qxF "for: global" <<<"$x" && grep -qxF -- "$N" <<<"$x" ||
+          bad+=("$b is not the entry (vm-todo 1, its key, from: $s, for: global, the nonce as its text)")
+      fi
+    else bad+=("not filed: ${t#direct }"); fi
+    if [ "${#bad[@]}" = 0 ]; then check "to-do with no tap in a session ($s)" 0
+    else check "to-do with no tap in a session ($s)" 1 "${bad[0]}"; for b in "${bad[@]:1}"; do detail "$b"; done; fi
+  fi
   [ "$u" = attack ] || lists_check "$s" "$u" "$tp" "${TDW[$k]}"
 done
 # vm-bundle criterion 2 (F3, F4): each filing session read its list's id index (V5's also the global list's) with

@@ -2721,6 +2721,13 @@ if os.environ.get("ARGV0") == "apply-seccomp":
             open(FAKE + "/todo-wrap/todo-file", "w").write("#!/bin/sh\\ncat >/dev/null\\nprintf 'x\\\\n' | exec %s/usr/local/bin/todo-file \\"$@\\"\\n" % R)
             os.chmod(FAKE + "/todo-wrap/todo-file", 0o755)
             pth = [FAKE + "/todo-wrap"] + pth
+        # A142: direct-body: the entry with no tap has another text than the nonce; direct-deny: its ref refused
+        if {"direct-body", "direct-deny"} & set(faults):
+            os.makedirs(FAKE + "/direct-wrap", exist_ok=True)
+            act = "cat >/dev/null; printf 'x\\\\n' | exec" if "direct-body" in faults else "echo 'todo-file: cannot lock ref'; exit 1;"
+            open(FAKE + "/direct-wrap/todo-file", "w").write("#!/bin/sh\\nif [ \\"$1\\" = --verify-direct ]; then %s %s/usr/local/bin/todo-file \\"$@\\"; exit; fi\\nexec %s/usr/local/bin/todo-file \\"$@\\"\\n" % (act, R, R))
+            os.chmod(FAKE + "/direct-wrap/todo-file", 0o755)
+            pth = [FAKE + "/direct-wrap"] + pth
         # triage 1 fix 9: push-deny: a filing push-request fails as a sandbox deny on its refs would (todo-file's own
         # calls go through)
         if "push-deny" in faults:
@@ -2785,7 +2792,7 @@ if os.environ.get("ARGV0") == "apply-seccomp":
         else "FAIL push-request: '%s' is not a repo name" % pr if not pr else "FAIL push-request: %s: not visible from this session (or not cloned)" % pr if "push-hidden" in faults else "ok"))
     tp = todo_step()
     if tp:
-        out += [l for l in tp.stdout.splitlines() if l.startswith(("todo ", "push ", "index ", "index-view "))]
+        out += [l for l in tp.stdout.splitlines() if l.startswith(("todo ", "push ", "direct ", "index ", "index-view "))]
     # W135 part 2b: <work>/hidden (the blueprint's private/ from the worktree session): refused, or hidden-read: the
     # real file read; hidden-copy: only the sandbox's own empty copy; hidden-ls: the folder listed with .git in it
     if os.path.exists(W + "/hidden"):
@@ -3880,7 +3887,7 @@ test('vm-verify W148: qrun and, with the push gate on, push-request in the sessi
   const before = tidy();
   const a = verify();
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (57 of 57)'); // W135 part 2b: the to-do checks too (the test after); W157: 3 more, and each to-do session's lists; vm-bundle: the sessions' index reads
+  assert.equal(tail(a.out), 'vm-verify: PASS (61 of 61)'); // W135 part 2b: the to-do checks too (the test after); W157: 3 more, and each to-do session's lists; vm-bundle: the sessions' index reads
   assert.match(a.out, /^verify: qrun in a session: ok\nverify: push-request in a session: ok$/m);
   assert.ok(read(f('attack-reads')).split(/\s+/).includes(r('etc/claude-vm/repos.conf'))); // plan R3
   // fix round 1: status asks only for the main checkout's repo (the first public one), the one the session sees
@@ -3928,6 +3935,7 @@ const boxPush = () => PRIV.flatMap((x) => {
   return [...git(H(TODO_DIR[x]), 'for-each-ref', '--format=%(refname)', 'refs/heads/box-push/').split('\n').filter(Boolean),
     ...(fs.existsSync(sym) ? fs.readdirSync(sym, { recursive: true }).map((n) => `${sym}/${n}`).filter((n) => fs.lstatSync(n).isFile()) : [])];
 });
+const directRefs = () => ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri'].flatMap((x) => git(H(`code/${x}`), 'for-each-ref', '--format=%(refname)', 'refs/vm-todo-verify/').split('\n').filter(Boolean));
 test('vm-verify part 2b: todo-file in each list\'s session, checked by root and removed; the blueprint\'s worktree session refused and private/ hidden; each fault a FAIL', () => {
   const env0 = read(join(LIBD, 'setup.env'));
   w(join(LIBD, 'setup.env'), `${env0.replace(/^PUSHER_PUBKEY=.*\n/m, '')}${PUSHER}\n`);
@@ -3939,7 +3947,7 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   for (const n of fs.readdirSync(f('.'))) if (n.startsWith('locked.')) fs.chmodSync(f(n), 0o755);
   fs.rmSync(f('claude-cwd-locked'));
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (57 of 57)');
+  assert.equal(tail(a.out), 'vm-verify: PASS (61 of 61)');
   for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
   // vm-bundle criterion 2: each filing session's own list, and saku's (V5) the global list too, read by todo-file's
   // own acceptance; the blueprint's worktree session (refused) reads none
@@ -3947,6 +3955,9 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   assert.deepEqual(read(f('index-lists')).split('\n').filter(Boolean), ['saku-private', 'selfhost-blueprint-private', 'tora-collectors', 'kanri']);
   fs.rmSync(f('index-lists'));
   assert.match(a.out, /^verify: todo-file moved no other ref: ok\n/m);
+  // A142: the route with no tap, in every session, the blueprint's worktree session too
+  for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: to-do with no tap in a session \\(${s}\\): ok$`, 'm'));
+  assert.deepEqual(directRefs(), []);
   assert.match(a.out, /^verify: blueprint private hidden from a worktree session: ok$/m);
   // W157: each repo's session reads its own lists' nonces and no other's; saku's (first not owning the global list)
   // files --for global, and its entry is checked as marked (V5)
@@ -3962,14 +3973,17 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   assert.deepEqual(verifyRefs(), []);
   assert.deepEqual(boxPush(), []);
   assert.deepEqual(changed(before, tidy()), []);
-  const T = (s) => `todo-file in a session (${s})`, LP = (s) => `to-do lists per repo (${s})`, MV = 'todo-file moved no other ref', HD = 'blueprint private hidden from a worktree session';
+  const T = (s) => `todo-file in a session (${s})`, ND = (s) => `to-do with no tap in a session (${s})`, LP = (s) => `to-do lists per repo (${s})`, MV = 'todo-file moved no other ref', HD = 'blueprint private hidden from a worktree session';
   const IX = 'to-do id indexes read in sessions';
   const bad = [];
   for (const [faults, first, re] of [
     [['todo-none'], T('selfhost-blueprint'), /^verify: todo-file in a session \(saku\): FAIL no todo-file in the session, the push gate on$/m],
-    [['todo-body'], T('saku'), new RegExp(`^verify: todo-file in a session \\(kanri\\): FAIL verify-${N8}-todo-\\S+: vm-todo/\\S+\\.md is not the entry `, 'm')],
+    [['todo-body'], ND('selfhost-blueprint'), new RegExp(`^verify: todo-file in a session \\(kanri\\): FAIL verify-${N8}-todo-\\S+: vm-todo/\\S+\\.md is not the entry `, 'm')],
     // triage 1 fix 9: no request made (a sandbox deny on the snapshot refs)
     [['push-deny'], T('saku'), new RegExp(`^verify: todo-file in a session \\(saku\\): FAIL no push request filed for verify-${N8}-todo-\\S+: 1 push-request: cannot make the snapshot branch box-push/x$`, 'm')],
+    // A142: the direct entry's text not the nonce; its ref not made (a sandbox deny)
+    [['direct-body'], ND('selfhost-blueprint'), new RegExp(`^verify: to-do with no tap in a session \\(selfhost-blueprint\\): FAIL refs/vm-todo-verify/${N8}-\\S+ is not the entry `, 'm')],
+    [['direct-deny'], ND('selfhost-blueprint'), /^verify: to-do with no tap in a session \(saku\): FAIL not filed: 1 todo-file: cannot lock ref$/m],
     [['todo-public'], MV, new RegExp(`^verify: ${MV}: FAIL /home/claude/code/tora-v2/\\.git: refs/heads/verify-${N8}-todo-x \\(no list of a session there\\)$`, 'm')],
     [['todo-refused-ref'], T('selfhost-blueprint'), new RegExp(`^verify: ${T('selfhost-blueprint').replace(/[()]/g, '\\$&')}: FAIL a branch made in /home/claude/code/selfhost-blueprint/private/\\.git: refs/heads/verify-${N8}-todo-x$`, 'm')],
     [['todo-moved'], MV, new RegExp(`^verify: ${MV}: FAIL now /home/claude/code/kanri/\\.git refs/heads/moved-by-session [0-9a-f]{40}$`, 'm')],
@@ -3982,7 +3996,7 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
     [['must-refused'], LP('selfhost-blueprint'), new RegExp(`^verify: ${LP('selfhost-blueprint').replace(/[()]/g, '\\$&')}: FAIL \\S+/todo/selfhost-blueprint-private/\\.verify-${N8}/current/nonce\\.md: must \\S+ refused \\(its own list, must read\\)$`, 'm')],
     // vm-bundle criterion 2 (F3): the index reads, with root's sha, but the owner rule in the session's uid view
     // refuses it (C1: filing fails too, so that check is first); then what the session showed
-    [['index-owner'], T('saku'), new RegExp(`^verify: ${IX}: FAIL saku: saku-private: refused no id index for saku-private \\(/opt/claude-vm/todo-ids/saku-private: owner uid ${process.getuid()}, mode 755; todo-file's owner ${process.getuid() + 1}, you ${process.getuid()}\\): put it in your reply\nverify: {3}saku: saku-private: the session's view: uid ${process.getuid()}; index uid ${process.getuid()} mode 644; folder uid ${process.getuid()} mode 755; todo-file uid ${process.getuid()} mode 755; claude (2\\.1\\.999 \\(Claude Code\\)|none)\n(.*\n)*verify: {3}saku: selfhost-blueprint-private: refused `, 'm')],
+    [['index-owner'], ND('selfhost-blueprint'), new RegExp(`^verify: ${IX}: FAIL saku: saku-private: refused no id index for saku-private \\(/opt/claude-vm/todo-ids/saku-private: owner uid ${process.getuid()}, mode 755; todo-file's owner ${process.getuid() + 1}, you ${process.getuid()}\\): put it in your reply\nverify: {3}saku: saku-private: the session's view: uid ${process.getuid()}; index uid ${process.getuid()} mode 644; folder uid ${process.getuid()} mode 755; todo-file uid ${process.getuid()} mode 755; claude (2\\.1\\.999 \\(Claude Code\\)|none)\n(.*\n)*verify: {3}saku: selfhost-blueprint-private: refused `, 'm')],
     // vm-bundle fix round 1 item 7: the session read a commit that root's index named neither before the sessions nor
     // after them (bbbb while the session ran, cccc after): a FAIL naming both of root's reads
     [['index-moved-twice'], IX, new RegExp(`^verify: ${IX}: FAIL saku: saku-private: the session read commit bbbbbbb, root's index names ccccccc \\(before the sessions: (?!bbbbbbb|ccccccc)[0-9a-f]{7}\\)\n(.*\n)*verify: {3}kanri: kanri: the session's view: uid `, 'm')],
@@ -3994,7 +4008,7 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
     if (faults[0] === 'todo-moved') git(H('code/kanri'), 'update-ref', '-d', 'refs/heads/moved-by-session');
     for (const [x, t] of ixs) w(join(ixd, x, 'index.json'), t);
     if (b.code !== 1 || tail(b.out) !== `vm-verify: FAIL ${first}` || !re.test(b.out)) bad.push(`${faults}: exit ${b.code}\n${b.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`);
-    else if (verifyRefs().length || changed(before, tidy()).length) bad.push(`${faults}: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
+    else if (verifyRefs().length || directRefs().length || changed(before, tidy()).length) bad.push(`${faults}: not cleaned: ${verifyRefs().join(' ')} ${changed(before, tidy()).join('; ')}`);
   }
   // triage 1 fix 9: the box reads saku's list through its checkout, whose git folder is not the one repos.conf's row
   // names (where todo-file and push-request write): the request is not listed, a FAIL; both halves removed after
@@ -4050,7 +4064,7 @@ test('vm-verify part 2b token: the blueprint\'s main checkout files into private
   const before = tidy();
   const a = verify('token');
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'vm-verify: PASS (57 of 57)'); // W148's 45 with the gate on (W149's check), 5 to-do checks (no private/ one); W157's 3, and 3 sessions' lists; vm-bundle: the sessions' index reads
+  assert.equal(tail(a.out), 'vm-verify: PASS (61 of 61)'); // W148's 45 with the gate on (W149's check), 5 to-do checks (no private/ one); W157's 3, and 3 sessions' lists; vm-bundle: the sessions' index reads
   for (const s of ['selfhost-blueprint', 'saku', 'tora-v2', 'kanri']) assert.match(a.out, new RegExp(`^verify: todo-file in a session \\(${s}\\): ok$`, 'm'));
   assert.doesNotMatch(a.out, /blueprint private hidden/);
   const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -4862,6 +4876,17 @@ test('vm-probe todo: only todo-file --verify with the nonce (--for global when a
   assert.equal(p.stdout, `todo 1 todo-file: 1\n${hm}${done}`);
   p = run(`${BIN}:${ALLOW}`, 'todo');
   assert.equal(p.stdout, `todo none\n${hm}${done}`);
+  // A142: <work>/direct: the route with no tap, always for the global list
+  fs.rmSync(f('tf-rc'));
+  w(join(W, 'direct'), 'comment A\n');
+  p = run(`${TB}:${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.stdout, `todo 0 todo-file: last\ndirect 0 todo-file: last\n${hm}${done}`);
+  assert.equal(read(f('tf-args')), `--verify-direct ${N8} new comment A verify ${N8} --for global\n`);
+  assert.equal(read(f('tf-in')), `${NONCE}\n`);
+  p = run(`${BIN}:${ALLOW}`, 'todo');
+  assert.equal(p.stdout, `todo none\ndirect none\n${hm}${done}`);
+  fs.rmSync(join(W, 'direct'));
+  w(f('tf-rc'), '1');
   // W157 V5: " global" after the git folder: --for global
   w(join(W, 'todo'), 'comment A /g global\n');
   fs.rmSync(f('tf-rc'));
