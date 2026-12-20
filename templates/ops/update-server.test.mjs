@@ -149,6 +149,12 @@ function setup(t, { workflow = true, ciStatus = null } = {}) {
       });
       return { status: r.status, out: r.stdout + r.stderr };
     },
+    branch(name, gone = null) {
+      if (gone) git(work, ['push', '-q', 'origin', '--delete', gone]);
+      git(work, ['push', '-q', 'origin', `main:refs/heads/${name}`]);
+    },
+    /** A plain fetch of every branch, as an older script did. */
+    fetchAll: () => git(server, ['fetch', '-q', 'origin']),
     head: () => git(server, ['rev-parse', 'HEAD']),
     short: (sha) => git(server, ['rev-parse', '--short', sha]),
     log: () => read(join(state, 'update.log')),
@@ -172,6 +178,22 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     assert.match(s.log(), /MyApp is up: /);
     assert.equal(s.failed(), null);
     assert.equal(s.curlCalls(), 1);
+  });
+
+  test('two branches whose names clash do not stop the updates, by the timer or by hand', (t) => {
+    const s = setup(t);
+    s.branch('claude/a');
+    s.fetchAll();
+    s.branch('claude/a/b', 'claude/a');
+    assert.throws(() => s.fetchAll(), /claude\/a/, 'a fetch of every branch fails here');
+    let target = s.push();
+    s.answer([CHECK_GREEN, PROCESS_GREEN]);
+    s.tick();
+    assert.equal(s.head(), target);
+    target = s.push();
+    const a = s.tick([]);
+    assert.equal(a.status, 0, a.out);
+    assert.equal(s.head(), target);
   });
 
   test('a red process run: holds, records the commit, logs and alerts with step process, once', (t) => {

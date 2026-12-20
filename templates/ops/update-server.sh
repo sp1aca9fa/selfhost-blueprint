@@ -290,9 +290,12 @@ main() {
   # The commit this run updates to: the upstream as fetched now, never a later one fetched after
   # its CI status was read.
   local target short status process
+  # main alone, never every branch: two branches whose names clash (claude/a deleted, then claude/a/b
+  # pushed) make a fetch of all of them fail at every try, and this server would stop updating.
+  local FETCH="--no-tags origin +refs/heads/main:refs/remotes/origin/main"
   if [ "$AUTO" = 1 ]; then
     exec >>"$STATE_DIR/update.log" 2>&1
-    git fetch -q origin
+    git fetch -q $FETCH
     target="$(git rev-parse '@{u}')"
     if [ "$(git rev-parse HEAD)" = "$target" ]; then
       # Nothing waits: no 24 h clock running.
@@ -328,7 +331,7 @@ main() {
     echo "=== $(date -Iseconds) update"
   else
     take_lock || return 1
-    if ! git fetch -q origin; then
+    if ! git fetch -q $FETCH; then
       echo "Could not fetch from GitHub: nothing changed."
       return 1
     fi
