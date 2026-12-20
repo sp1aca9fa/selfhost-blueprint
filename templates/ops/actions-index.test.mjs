@@ -279,6 +279,10 @@ test('new items get the next free id and never overwrite', () => {
   assert.equal(newItem(index, 'decision', 'C', 'Another', '2026-11-28'), join(dir, 'C9.md'));
   writeFileSync(index.replace(/\.md$/, '-done.md'), '- 2026-11-28: C12 settled.\n');
   assert.equal(newItem(index, 'decision', 'C', 'After a done one', '2026-11-28'), join(dir, 'C13.md'));
+  // W176: a made-up id of five digits, quoted in the done file or even used once, is not the list's highest.
+  writeFileSync(index.replace(/\.md$/, '-done.md'), '- 2026-11-28: C12 settled; tried with C99998.\n');
+  writeFileSync(join(dir, 'C99999.md'), item('C99999', 'decision'));
+  assert.equal(newItem(index, 'decision', 'C', 'After a made-up one', '2026-11-28'), join(dir, 'C14.md'));
   assert.throws(() => newItem(index, 'nope', 'C', 'x'), /kind "nope"/);
   // split's <kind>-<n> shape is refused for any configured kind (the hand-delete guard lets those go).
   assert.throws(() => newItem(index, 'step', 'decision-', 'x'), /prefix "decision-" gives split's <kind>-<n> ids/);

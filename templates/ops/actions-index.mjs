@@ -706,7 +706,7 @@ export function highestId(indexPath, prefix, config = loadConfig(itemsDir(indexP
   const texts = [indexPath, doneFile(indexPath), ...outputFiles(indexPath, config).slice(1).map((f) => f.path)].filter(existsSync).map((f) => readFileSync(f, 'utf8'));
   const kept = existsSync(join(dir, 'detail')) ? readdirSync(join(dir, 'detail')).map((f) => f.replace(/\.md$/, '')) : [];
   const ids = [...loadItems(dir).map((i) => i.header?.id ?? ''), ...kept, ...texts.flatMap((t) => t.match(new RegExp(`\\b${prefix}\\d+\\b`, 'g')) ?? [])];
-  const nums = ids.map((id) => new RegExp(`^${prefix}(\\d+)$`).exec(id)).filter(Boolean).map((m) => Number(m[1]));
+  const nums = ids.map((id) => new RegExp(`^${prefix}(\\d+)$`).exec(id)).filter(Boolean).map((m) => Number(m[1])).filter((n) => n < 10000); // W176: five digits is a made-up test id (W99998), never the list's highest
   return nums.length ? Math.max(...nums) : 0;
 }
 
