@@ -53,7 +53,7 @@ esac`,
   stat: `if [ "$1" = -c ] && [ "$2" = '%U %G %a' ] && o="$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)" && [ -f "$o" ]; then
   m="$(/usr/bin/stat -c %a "$3")" || exit 1; echo "$(cat "$o") $m"; else exec /usr/bin/stat "$@"; fi`,
   // A142: nodejs.org, from the test's own archive (never the network); FAKE/no-net: away
-  curl: 'echo "curl $*" >>"$FAKE/log"; [ ! -e "$FAKE/no-net" ] || exit 6; while [ $# -gt 1 ]; do [ "$1" != -o ] || o="$2"; shift; done; case "$1" in https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz) cp "$NODETAR" "$o" ;; *) exit 22 ;; esac',
+  curl: 'echo "curl $*" >>"$FAKE/log"; l="$BOX_ROOT/var/lib/claude-push/run.lock"; [ ! -e "$l" ] || /usr/bin/flock -n "$l" true || echo "HELD: a download with the pusher locked" >>"$FAKE/log"; [ ! -e "$FAKE/no-net" ] || exit 6; while [ $# -gt 1 ]; do [ "$1" != -o ] || o="$2"; shift; done; case "$1" in https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz) cp "$NODETAR" "$o" ;; *) exit 22 ;; esac',
   // runuser -u <user> -- <command> <args>: the command by name, each /var/lib path under the test root
   runuser: 'echo "runuser $*" >>"$FAKE/log"; shift 3; c="$(basename "$1")"; shift; a=(); for x in "$@"; do [[ "$x" != /var/lib/* ]] || x="$BOX_ROOT$x"; a+=("$x"); done; exec "$c" "${a[@]}"',
 };
@@ -501,10 +501,12 @@ test('A142 install: the filer\'s user, its units, node as pinned; the socket on;
   const n = rd(join(FAKE, 'log')).length;
   assert.match(drive('install').out, /nothing to change/);
   assert.doesNotMatch(rd(join(FAKE, 'log')).slice(n), /curl|systemctl (enable|restart)/);
-  // another pin: fetched again; a node changed on the box: put back
+  // another pin: fetched again, with the pusher's lock let go; a node changed on the box: put back
+  w(r('var/lib/claude-push/run.lock'), '');
   const b = nodeTar('b', 'v24.22.1 again');
   assert.equal(drive('install', b).code, 0);
   assert.match(rd(NODEBIN()), /again/);
+  assert.doesNotMatch(rd(join(FAKE, 'log')), /HELD/);
   fs.appendFileSync(NODEBIN(), 'echo evil\n');
   assert.equal(drive('install', b).code, 0);
   assert.doesNotMatch(rd(NODEBIN()), /evil/);

@@ -120,7 +120,6 @@ pg_install() {
   cat "$SRC/claude-push.py" "$SRC"/claude-push-page/* | sha256sum | cut -d' ' -f1 >"$W/pg/code"
   put "$W/pg/code" "$STATE/claude-push.code" 644
   pu=$((pu | PUT))
-  todo_install
   pg_free # the code and settings are in place: ticks may run again
   [ "$(systemctl is-enabled claude-push.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push.timer
   [ "$(systemctl is-enabled claude-push-web.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push-web.socket
@@ -134,6 +133,7 @@ pg_install() {
     pg_map change
     [ "$DRY" = 1 ] || [ "$(pg_judge | cut -d' ' -f1)" = ok ] || fail "Tailscale Serve port $PUSHGATE_HTTPS_PORT is not exactly the page's mapping after making it: tailscale serve status"
   fi
+  todo_install # last, with the pusher's lock let go: a slow download holds back no code push
 }
 
 # A142: the to-do filer (claude-todo@.service): its user and its node, root's, at /usr/local/lib/selfhost-box/node. What
@@ -209,7 +209,7 @@ pg_remove() {
   [ "$p" = 0 ] || change systemctl daemon-reload
   [ ! -L "$PGLINK" ] || change rm -f "$PGLINK"
   pg_free
-  echo "$NAME: the push gate is off; kept: the users $PGU and $PGW (and claude-todo, with its ${VMLIB%/*}/node), ${PGH#"$R"} (requests, events, keys), ${PGV#"$R"}, ${PGI#"$R"} and ${PGE#"$R"} (passkeys, settings); docs/claude-vm.md, Passkey push approval, says how to remove them"
+  echo "$NAME: the push gate is off; kept: the users $PGU and $PGW (and claude-todo, with its node, /usr/local/lib/selfhost-box/node), ${PGH#"$R"} (requests, events, keys), ${PGV#"$R"}, ${PGI#"$R"} and ${PGE#"$R"} (passkeys, settings); docs/claude-vm.md, Passkey push approval, says how to remove them"
 }
 
 # claude-vm-check, each minute with PUSHGATE=on (plan 1.9.6, 3.7-3.9): the Serve state judged as install judges it,

@@ -320,6 +320,9 @@ test('B6 a repo that hangs, floods or lies stops only itself, inside the step\'s
   const k = put('tora');
   const good = key();
   w(join(FAKE, 'raw-saku'), `${good} bm90IGFuIGVudHJ5 x\n../../etc/passwd AAAA\n$(touch ${T}/pwned) AAAA\n${'9'.repeat(300)}\n${good} !!!\n`);
+  // the runner's own answer holds none of it (claude-todo.py reads each line again)
+  const sh = spawnSync('bash', [join(LIB, 'claude-todo.sh'), 'todos', 'saku'], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT, HOME: HOME() } });
+  assert.deepEqual([sh.status, sh.stdout], [0, ''], sh.stderr);
   const t = Date.now();
   const err = tick();
   assert.ok(Date.now() - t < 60000, `${Date.now() - t} ms`);
@@ -331,7 +334,7 @@ test('B6 a repo that hangs, floods or lies stops only itself, inside the step\'s
   fs.rmSync(join(FAKE, 'hang-app'));
   w(join(FAKE, 'flood-app'));
   const k2 = put('tora');
-  tick();
+  assert.doesNotMatch(tick(), /ran past/, 'cut at its size, not read into memory until the time is over');
   assert.equal(RES('tora', k2), 'filed V2');
   // one repo's result that hangs holds back no other repo's
   fs.rmSync(join(FAKE, 'flood-app'));
