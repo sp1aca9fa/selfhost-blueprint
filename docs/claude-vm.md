@@ -912,9 +912,10 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   with the `chmod 700` line that closes it). Reads only.
 - `cloud-rules-check` (12:45) asks GitHub, with no login, whether the rule that keeps cloud sessions to
   `claude/*` branches is still on and whole in each public repo ([cloud-sessions.md](cloud-sessions.md)).
-  It watches from its first all-OK run, so it is silent until the rule is set; then it alerts on a
-  failure, on no full answer for two days, and on a rule changed since. Before taking the rule off:
-  `sudo cloud-rules-check --off`.
+  Silent until it is set up: its own healthchecks address `RULES_HC_URL` in `claude-vm.conf`, then, with
+  the rule on, `sudo cloud-rules-check --known`. From then on it alerts on a failure, on no full answer for
+  two days, and on a rule changed since you confirmed it, each day until `--known` is run again. Before
+  taking the rule off: `sudo cloud-rules-check --off`.
 - **The load test.** `claude-vm loadtest` (as the owner, about 2 hours; run it detached:
   `setsid nohup claude-vm loadtest >loadtest.log 2>&1 </dev/null &`) runs 1, 2, 4 and 8 copies of
   Saku's tests and Tora's typecheck in the VM while timing `LOADTEST_URL` on the box each second. A

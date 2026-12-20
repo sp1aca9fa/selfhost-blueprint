@@ -99,7 +99,7 @@ sys.argv = sys.argv[1:]
 import runpy
 runpy.run_path(script, run_name='__main__')
 `;
-const WHEN = '2026-12-21T10:00:00Z', WHEN2 = '2026-12-25T03:04:05Z', WHEN3 = '2026-12-26T03:04:05Z';
+const WHEN = '2026-12-21T10:00:00Z', WHEN2 = '2026-12-25T03:04:05Z';
 const held = (id) => ['creation', 'update', 'deletion'].map((type) => ({ type, ruleset_source_type: 'Repository', ruleset_source: 'x', ruleset_id: id }));
 // One repo as GitHub shows it without a login when the rule is on: no bypass list.
 function healthy(slug, when = WHEN) {
@@ -136,7 +136,7 @@ const FAKES = {
   // Runs the real script under DRIVER as whoever runs the test: the last argument is its path.
   runuser: `echo "runuser $*" >>"$FAKE/runuser"; [ ! -f "$FAKE/runuser-fail" ] || { echo "runuser: user nobody does not exist" >&2; exit 1; }
 exec /usr/bin/python3 -I -B "$FAKE/driver.py" "\${@: -1}"`,
-  curl: 'echo "curl $*" >>"$FAKE/log"; for a; do case "$a" in @*) cat "${a#@}" >>"$FAKE/sent" ;; esac; done',
+  curl: 'echo "curl $*" >>"$FAKE/curl.log"; [ ! -f "$FAKE/curl-fail" ] || exit 22; case "$*" in *http_code*) printf 200 ;; esac; for a; do case "$a" in @*) cat "${a#@}" >>"$FAKE/sent" ;; esac; done',
 };
 beforeEach(() => {
   T = fs.mkdtempSync(join(tmpdir(), 'cloud-rules-'));
@@ -147,6 +147,7 @@ beforeEach(() => {
   w(join(ROOT, 'etc/selfhost-box/box.conf'), 'BOX_HC_UPDATES_URL=https://hc.example/ping/x\n');
   w(f('clock'), `${T0}\n`);
   w(f('driver.py'), DRIVER);
+  conf(RULES_URL);
   github();
 });
 afterEach(() => fs.rmSync(T, { recursive: true, force: true }));
@@ -268,31 +269,70 @@ test('check-rules: a FAIL wins over no answer, in another repo and later in the 
 });
 
 // --- cloud-rules-check.sh ---
-const watching = () => { const a = daily(); assert.equal(a.last, 'cloud-rules-check: OK, watching', a.out); tick(24); };
+const watching = () => { const a = daily(['--known']); assert.equal(a.last, 'cloud-rules-check: OK, watching', a.out); tick(24); };
 const disabled = (a) => { a[`${P}/rulesets/42`][1].enforcement = 'disabled'; };
+const RULES_URL = 'https://hc.example/ping/rules';
+const STOP = `${LIMIT} (the phone works) and look at each repo's Deploy keys, then tell Claude`;
+const conf = (url) => w(join(ROOT, 'etc/selfhost-box/claude-vm.conf'), read(join(VM, 'claude-vm.conf.example')).replace(/^RULES_HC_URL=.*$/m, `RULES_HC_URL=${url}`));
+const known = () => (fs.existsSync(st('.')) ? fs.readdirSync(st('.')) : []).filter((n) => n.startsWith('cloud-rules-check.known'));
+const curls = () => read(f('curl.log'));
 
-test('cloud-rules-check: no alert before the first OK, whatever GitHub says; the first OK starts the watch', () => {
-  for (const change of [disabled, (a) => { a[P] = 'timeout'; }]) {
+test('cloud-rules-check: not set up (no address of its own): nobody is alerted, and --known refuses', () => {
+  conf('');
+  for (const change of [disabled, (a) => { a[P] = 'timeout'; }, undefined]) {
     github(change);
     const a = daily();
-    assert.deepEqual([a.code, a.last], [0, 'cloud-rules-check: not watching yet (no run has been OK)'], a.out);
+    assert.deepEqual([a.code, a.last], [0, 'cloud-rules-check: not set up yet (RULES_HC_URL is empty): nobody is alerted'], a.out);
     assert.equal(read(st('cloud-rules-check.last')), `${now()}\n`);
-    tick(24 * 3);
+    tick(24);
   }
-  assert.deepEqual([sent(), fs.existsSync(st('cloud-rules-check.on'))], ['', false]);
-  github();
+  const a = daily(['--known']);
+  assert.deepEqual([a.code, curls()], [1, ''], a.out);
+  assert.match(a.last, /FAIL: RULES_HC_URL in \S+ is empty or not read: nothing changed$/);
+});
+
+test('cloud-rules-check: alerts and the success ping go to its own check, whatever waits in the box\'s queue', () => {
+  w(st('alerts-pending/1'), 'an old alert of the box\n');
   watching();
-  assert.equal(sent(), '');
-  assert.match(read(f('runuser')), /^runuser -u nobody -- \/usr\/bin\/python3 -I -B \S+\/check-rules\.py$/m);
+  assert.equal(daily().last, 'cloud-rules-check: OK, watching');
   github(disabled);
   assert.equal(daily().code, 1);
   assert.match(sent(), /it is disabled/);
+  const l = curls().trim().split('\n');
+  assert.ok(l.length >= 4 && l.every((x) => x.includes(RULES_URL)), curls());
+  assert.equal(l.filter((x) => x.endsWith(RULES_URL)).length, 2, `--known and the good day ping it, the FAIL does not:\n${curls()}`);
+  assert.equal(read(st('alerts-pending/1')), 'an old alert of the box\n');
+  assert.match(read(f('runuser')), /^runuser -u nobody -- \/usr\/bin\/python3 -I -B \S+\/check-rules\.py$/m);
+});
+
+test('cloud-rules-check: an alert healthchecks did not take is sent the next day, before any success ping', () => {
+  watching();
+  github(disabled);
+  w(f('curl-fail'));
+  daily();
+  assert.equal(sent(), '');
+  fs.rmSync(f('curl-fail'));
+  tick(24);
+  github();
+  assert.equal(daily().last, 'cloud-rules-check: OK, watching');
+  assert.match(sent(), /it is disabled/);
+});
+
+test('cloud-rules-check: its address lost after the set-up: the alerts go to the box\'s check, and it says so', () => {
+  watching();
+  conf('');
+  github(disabled);
+  const a = daily();
+  assert.match(a.out, /^cloud-rules-check: RULES_HC_URL is empty: alerts go to the box's own check$/m);
+  assert.equal(a.code, 1);
+  assert.match(sent(), /it is disabled/);
+  assert.match(curls().trim().split('\n').pop(), /hc\.example\/ping\/x\/fail$/);
 });
 
 test('cloud-rules-check: a FAIL alerts once a day, with what to do, until it is back', () => {
   watching();
   github((a) => { disabled(a); a[`repos/${TORA}`] = [404, {}]; });
-  const want = `cloud-rules-check: ${SAKU}: FAIL: it is disabled; ${TORA}: FAIL: the repo is gone (404): ${LIMIT} (the phone works), then tell Claude\n`;
+  const want = `cloud-rules-check: ${SAKU}: FAIL: it is disabled; ${TORA}: FAIL: the repo is gone (404): ${STOP}\n`;
   let a = daily();
   assert.deepEqual([a.code, a.last, sent()], [1, 'cloud-rules-check: FAIL', want], a.out);
   assert.equal(read(st('cloud-rules-check.last')), `${now()}\n`);
@@ -358,61 +398,60 @@ test('cloud-rules-check: a FAIL in one repo does not hide that another has had n
   assert.match(sent(), /GitHub gave no full answer since 2026-12-21 12:45/);
 });
 
-test('cloud-rules-check: a changed date alerts on three daily runs, once a day, and only then is the new date kept', () => {
+test('cloud-rules-check: a changed date alerts every day until --known, which takes it only when the rule is whole', () => {
   watching();
   github(undefined, { [SAKU]: WHEN2 });
-  const want = (d) => `cloud-rules-check: the rule in ${SAKU} was changed on ${d}: if that was not you, ${LIMIT} (the phone works), then tell Claude\n`;
-  for (let day = 1; day <= 3; day++) {
-    for (let again = 0; again < 2; again++) { // a second run the same day sends nothing and does not count
+  const want = (d) => `cloud-rules-check: the rule in ${SAKU} was changed on ${d} and you have not confirmed it: if that was not you, ${STOP}; if it was, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known\n`;
+  for (let day = 1; day <= 5; day++) {
+    for (let again = 0; again < 2; again++) {
       const a = daily();
-      assert.equal(sent(), want(WHEN2).repeat(day), `day ${day}: ${a.out}`);
-      if (day < 3 || !again) assert.deepEqual([a.code, a.last], [1, 'cloud-rules-check: FAIL'], a.out);
+      assert.deepEqual([a.code, a.last, sent()], [1, 'cloud-rules-check: FAIL', want(WHEN2).repeat(day)], a.out);
     }
     tick(24);
   }
-  const a = daily();
-  assert.deepEqual([a.code, a.last, sent()], [0, 'cloud-rules-check: OK, watching', want(WHEN2).repeat(3)], a.out);
-  // changed again while the first change is still being told: the count starts again for the new date
+  for (const change of [disabled, (x) => { x[P] = 'timeout'; }]) {
+    github(change, { [SAKU]: WHEN2 });
+    const a = daily(['--known']);
+    assert.equal(a.code, 1);
+    assert.match(a.last, /FAIL: the rule is not on in every repo, or GitHub gave no full answer \(above\): nothing changed$/);
+  }
+  github(undefined, { [SAKU]: WHEN2 });
+  assert.equal(daily().code, 1, 'the refused --known took no date');
   fs.rmSync(f('sent'));
-  github(undefined, { [SAKU]: WHEN3 });
-  daily();
-  tick(24);
-  const later = '2026-12-27T00:00:00Z';
-  github(undefined, { [SAKU]: later });
-  for (let day = 1; day <= 4; day++) { daily(); tick(24); }
-  assert.equal(sent(), want(WHEN3) + want(later).repeat(3));
+  watching();
+  assert.deepEqual([daily().last, sent()], ['cloud-rules-check: OK, watching', '']);
 });
 
-test('cloud-rules-check: a day without an answer is not one of the three; a lost date is told, not taken as known', () => {
+test('cloud-rules-check: --known keeps nothing when healthchecks does not answer; lost dates are told, never taken as known', () => {
+  w(f('curl-fail'));
+  let a = daily(['--known']);
+  assert.deepEqual([a.code, a.last], [1, 'cloud-rules-check: nothing changed'], a.out);
+  assert.equal(known().length, 0);
+  fs.rmSync(f('curl-fail'));
   watching();
-  github(undefined, { [SAKU]: WHEN2 });
-  daily();
-  tick(24);
-  github((a) => { a[P] = 'timeout'; });
-  daily();
-  tick(24);
-  github(undefined, { [SAKU]: WHEN2 });
-  for (let day = 1; day <= 3; day++) { daily(); tick(24); }
-  assert.equal(sent().match(/was changed on/g).length, 3);
-  fs.rmSync(f('sent'));
-  for (const n of fs.readdirSync(st('.'))) if (n.startsWith('cloud-rules-check.changed')) fs.rmSync(st(n));
-  daily();
+  assert.equal(known().length, 3);
+  for (const n of known()) fs.rmSync(st(n));
+  a = daily();
+  assert.equal(a.code, 1);
   assert.equal(sent().match(/was changed on/g).length, 3, 'one per repo');
 });
 
-test('cloud-rules-check: --off is quiet until a run is OK again, which takes the dates of that day as known', () => {
+test('cloud-rules-check: --off is quiet while the rule is off, tells when it is on again, and a change made meanwhile is never taken', () => {
   watching();
   let a = daily(['--off']);
-  assert.deepEqual([a.code, a.out], [0, 'cloud-rules-check: off: no alerts until a run is OK again\n']);
+  assert.deepEqual([a.code, a.out], [0, 'cloud-rules-check: off: no alerts while the rule is off\n']);
+  assert.equal(daily(['--off']).code, 0, 'twice is fine');
   github((x) => { x[`${P}/rulesets`][1] = []; });
   a = daily();
-  assert.deepEqual([a.code, a.last, sent()], [0, 'cloud-rules-check: not watching yet (no run has been OK)', ''], a.out);
+  assert.deepEqual([a.code, a.last, sent()], [0, 'cloud-rules-check: off (sudo cloud-rules-check --known once the rule is on again)', ''], a.out);
   tick(24);
   github(undefined, { [SAKU]: WHEN2 });
+  a = daily();
+  assert.equal(a.code, 1);
+  assert.equal(sent(), 'cloud-rules-check: the rule is on in every repo, but this check was switched off: sudo cloud-rules-check --known\n');
   watching();
-  assert.equal(sent(), '');
-  assert.equal(daily(['--off']).code, 0);
-  assert.equal(daily(['--off']).code, 0, 'twice is fine');
+  github((x) => { x[`${P}/rulesets`][1] = []; }, { [SAKU]: WHEN2 });
+  assert.equal(daily().code, 1, '--known ends the off');
 });
 
 test('cloud-rules-check: not root, another argument or no alert address stops it', () => {

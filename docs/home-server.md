@@ -302,7 +302,7 @@ changes the VM's setup stops the sessions and says so: verify and enable again.
 
 The VM's install also puts three box jobs in place (claude-vm.md section 10): `wifi-watchdog` restarts
 Wi-Fi after 7 minutes without the router and reboots the box after 17; `backups-check` (12:30) alerts
-on the apps' backups; `cloud-rules-check` (12:45) alerts when GitHub's rule for cloud sessions is off or changed.
+on the apps' backups; `cloud-rules-check` (12:45) alerts, at `RULES_HC_URL`, when GitHub's rule for cloud sessions is off or changed.
 
 **The owner's routine.** Tasks move on branches named by place: `pc/<task>` made on the PC, `vm/<task>`
 in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
@@ -350,7 +350,7 @@ in the VM (the PC's side of the sync is installed once, claude-vm.md section 9).
 | `verify: FAIL <check>` or a `cause:` line | Do not enable; tell Claude (a retry gives the same). |
 | Setup stops on a git folder "not the folder recorded", or says snapd is back | Tell Claude; do not run `forget-gitdir` or a rebuild alone. |
 | A backups-check alert | Run the `chmod 700` line it prints, if any; otherwise tell Claude. |
-| A cloud-rules-check alert | If it says the rule failed, or changed and that was not you: disconnect GitHub at claude.ai/customize/connectors (the phone works), then tell Claude. Otherwise tell Claude. |
+| A cloud-rules-check alert | If it says the rule failed, or changed and that was not you: disconnect GitHub at claude.ai/customize/connectors (the phone works), look at each repo's Deploy keys, then tell Claude. Otherwise tell Claude. |
 | The box rebooted by itself | Between 04:30 and 06:00: the reboot window (section 7), nothing to do. At another time: likely the Wi-Fi watchdog, after 17 minutes without the router; check the router. |
 
 What the guard does not cover (root inside the VM, the allowed services as exits, the sessions' own

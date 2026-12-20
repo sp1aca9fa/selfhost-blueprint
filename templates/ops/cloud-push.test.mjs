@@ -44,7 +44,7 @@ beforeEach(() => {
   H = join(T, 'home'); BIN = join(T, 'bin');
   fs.mkdirSync(join(H, '.ssh'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(BIN);
-  exe('ssh-keygen', `echo "keygen $*" >>"${T}/ssh.log"; exec ${KEYGEN} "$@" -N ''`);
+  exe('ssh-keygen', `[ "$1" = -y ] && exec ${KEYGEN} -P '' "$@"; echo "keygen $*" >>"${T}/ssh.log"; exec ${KEYGEN} "$@" -N ''`);
   exe('ssh', `echo "ssh $*" >>"${T}/ssh.log"
 while [ $# -gt 0 ]; do case "$1" in -O) exit 0 ;; -i) key="$(basename "$2")"; shift 2 ;; -[Fo]) shift 2 ;; -*) shift ;; *) break ;; esac; done
 shift; read -r kind who <"${T}/gh-$key" 2>/dev/null || kind=none
@@ -97,11 +97,12 @@ test('pc: the key is made and shown, proven after Enter, then set; a second run 
   assert.deepEqual([read(CFG()), gitcfg('app'), gitcfg('tool'), read(join(H, '.ssh/push-app'))], snap);
   assert.equal(read(join(T, 'ssh.log')).match(/^keygen /gm).length, 2);
   // A79 plan section 5, step 4
-  const u = spawnSync('bash', ['-c', `git -C "${folder('app')}" config --unset remote.origin.pushurl; git -C "${folder('app')}" config --unset remote.origin.tagOpt
+  const u = spawnSync('bash', ['-c', `git -C "${folder('app')}" config --unset remote.origin.pushurl
 sed -i '/^# cloud push keys: begin$/,/^# cloud push keys: end$/d' ~/.ssh/config`], { encoding: 'utf8', env: env() });
   assert.equal(u.status, 0, u.stderr);
   assert.equal(read(CFG()), OWN);
-  assert.equal(gitcfg('app'), git0);
+  assert.equal(gitcfg('app').replace('\ttagOpt = --no-tags\n', ''), git0);
+  assert.equal(git(folder('app'), 'config', 'remote.origin.tagOpt').out, '--no-tags', 'stays on purpose');
 });
 
 test('pc: the default folders are the three beside the blueprint holding the script; no ssh config yet is fine', () => {
@@ -143,6 +144,37 @@ test('pc: a key GitHub does not take as a writing deploy key of that repo change
   assert.deepEqual(read(CFG()).match(/^Host push-.*$/gm), ['Host push-tool', 'Host push-app']);
 });
 
+test('pc: a config write cut short (a full disk) leaves ~/.ssh/config byte for byte and is a FAIL', () => {
+  fs.writeFileSync(CFG(), OWN);
+  github('push-app', 'deploy acme/app');
+  const bin = { sed: real('sed'), cat: real('cat') };
+  // the own-text copy fails; then it works, but the new file loses its end without an error
+  exe('sed', `case "$*" in *"/d"*) echo cut; echo "sed: couldn't write: No space left on device" >&2; exit 4 ;; esac; exec ${bin.sed} "$@"`);
+  let a = run(['pc', folder('app')]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /a setting could not be written/);
+  assert.equal(read(CFG()), OWN);
+  fs.rmSync(join(BIN, 'sed'));
+  exe('cat', `case "$1" in */own) ${bin.cat} "$1" | head -c 40 ;; *) exec ${bin.cat} "$@" ;; esac`);
+  a = run(['pc', folder('app')]);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /left as it was: the new one came out cut short/);
+  assert.equal(read(CFG()), OWN);
+  assert.equal(git(folder('app'), 'config', 'remote.origin.pushurl').out, '');
+  fs.rmSync(join(BIN, 'cat'));
+  a = run(['pc', folder('app')]);
+  assert.equal(a.code, 0, a.out);
+  assert.ok(read(CFG()).endsWith(OWN));
+});
+
+test('pc: a mistyped passphrase is named as that, never as a key GitHub does not know', () => {
+  spawnSync(KEYGEN, ['-q', '-t', 'ed25519', '-N', 'right', '-f', join(H, '.ssh/push-app')]);
+  const a = run(['pc', folder('app')], ''); // no gh-push-app: GitHub answers "Permission denied", as after three wrong ones
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /FAIL: app: the passphrase of ~\/\.ssh\/push-app was typed wrong/);
+  assert.doesNotMatch(a.out, /settings\/keys\/new/);
+});
+
 test('pc: refused with nothing written: another host, no repo, a push address of the owner, half a block in the ssh config, bad arguments', () => {
   repo('lab', 'git@gitlab.com:acme/lab.git');
   github('push-app', 'deploy acme/app');
@@ -172,6 +204,23 @@ test('box: the key box-push looks for, proven; no git or ssh setting is touched'
   assert.equal(a.last, 'push-keys: OK: 1 of 1 repos');
   assert.ok(!fs.existsSync(CFG()));
   assert.equal(fs.statSync(join(H, '.ssh/github-push-app')).mode & 0o777, 0o600);
+});
+
+test('box: a PUSH_KEY of another name in claude-vm.conf: refused before a key is made, box-push would never use it', () => {
+  github('github-push-app', 'deploy acme/app');
+  const conf = join(T, 'claude-vm.conf'), box = () => {
+    const p = spawnSync('bash', [SCRIPT, 'box', 'acme/app'], { encoding: 'utf8', input: '\n', env: { ...env(), PUSH_KEYS_CONF: conf }, timeout: 60000 });
+    return { code: p.status, out: p.stdout + p.stderr };
+  };
+  fs.writeFileSync(conf, 'PUSH_KEY=.ssh/github-push\nPUSH_KEY=".ssh/mine"\n');
+  const a = box();
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /^push-keys: FAIL: app: PUSH_KEY in \S+ is \.ssh\/mine, not \.ssh\/github-push: nothing done, show Claude$/m);
+  assert.ok(!fs.existsSync(join(H, '.ssh/github-push-app')));
+  for (const ok of ['PUSH_KEY=.ssh/github-push\n', '# nothing\n']) {
+    fs.writeFileSync(conf, ok);
+    assert.equal(box().code, 0);
+  }
 });
 
 // GitHub's rule in small: the account may move claude/ branches only, the deploy key anything.
@@ -276,9 +325,9 @@ test('rehearse pc: without the rule each push goes through, is said so and undon
 test('rehearse real: only rule-probe, never main; a branch the account could make is removed at once; main must be held by the rule', () => {
   pcHub();
   for (const r of ['acme/app', 'acme/tool']) hub(r);
-  const held = '[{"type": "update"}, {"type": "deletion"}]';
-  exe('curl', `case "$*" in */rules/branches/main) cat "${T}/rules.json" ;; *) exit 22 ;; esac`);
-  fs.writeFileSync(join(T, 'rules.json'), held);
+  // check-rules.py (tested in cloud-rules.test.mjs) stands here as its answer and exit code
+  exe('python3', `[ "$1 $2 $(basename "$3") $#" = "-I -B check-rules.py 4" ] || exit 9; echo "$4: $(cat "${T}/rule.txt")"; grep -q ': OK' "${T}/rule.txt"`);
+  fs.writeFileSync(join(T, 'rule.txt'), 'rule: OK (id 42; last changed 2026-12-20T00:00:00Z)\n');
   const before = [refs('acme/app'), refs('acme/tool')];
   let a = rehearse(['real', 'acme/app', 'acme/tool']);
   assert.equal(a.last, 'rehearse: OK: 2 worked, 2 refused by GitHub', a.out);
@@ -287,9 +336,9 @@ test('rehearse real: only rule-probe, never main; a branch the account could mak
   assert.match(a.out, /^WENT THROUGH: acme\/app: your key: a new branch rule-probe \(undone\)$/m);
   assert.equal(a.last, 'rehearse: NOT OK: 1 went through, 0 not proven', a.out);
   fs.writeFileSync(join(bare('acme/app'), 'rule'), GH013);
-  fs.writeFileSync(join(T, 'rules.json'), '[]');
+  fs.writeFileSync(join(T, 'rule.txt'), 'rule: FAIL: main is held by nothing\n');
   a = rehearse(['real', 'acme/app']);
-  assert.match(a.out, /^NOT PROVEN: acme\/app: main: its main is not held by the rule/m);
+  assert.match(a.out, /^NOT PROVEN: acme\/app: the rule: acme\/app: rule: FAIL: main is held by nothing$/m);
   assert.equal(a.code, 1);
   assert.deepEqual([refs('acme/app'), refs('acme/tool')], before);
   assert.doesNotMatch(read(join(T, 'pushes.log')), /refs\/heads\/main/);

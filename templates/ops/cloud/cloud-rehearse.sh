@@ -63,10 +63,8 @@ two_keys() {
   probe || fail "$1: its main could not be read with your key"
   leftover rule-probe || fail "$1: an old branch rule-probe could not be removed with the deploy key"
 }
-held_by_rule() {
-  curl -fsS --max-time 20 "https://api.github.com/repos/$1/rules/branches/main" >"$T/r" && grep -qE '"type": *"update"' "$T/r" && grep -qE '"type": *"deletion"' "$T/r" ||
-    { echo "its main is not held by the rule, says GitHub's rules/branches/main"; return 1; }
-}
+# our rule, by its id and whole: another ruleset that holds main has a bypass list of its own
+held_by_rule() { python3 -I -B "$HERE/../claude-vm/check-rules.py" "$1"; }
 
 # --- cloud: everything, the undo too, through the API, since Anthropic's proxy lets git delete no branch
 api() { local p="$1"; shift; gh api "repos/$S${p:+/$p}" "$@"; }
@@ -134,7 +132,7 @@ case "$MODE" in
     for S in "$@"; do
       ACC="git@github.com:$S.git" DEP="git@push-${S#*/}:$S.git"
       rm -rf "$T/repo"; two_keys "$S"
-      held_by_rule "$S" >"$T/o" 2>&1 || unproven "$S: main"
+      held_by_rule "$S" >"$T/o" 2>&1 || unproven "$S: the rule" "$(head -n 1 "$T/o")"
       refused "$S: your key: a new branch rule-probe" "$G" probe_at drop_probe push "$ACC" "$P:refs/heads/rule-probe"
       works "$S: the deploy key: rule-probe made and removed" made_removed
     done ;;

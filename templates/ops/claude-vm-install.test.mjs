@@ -1142,6 +1142,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   w(r('home/owner/.ssh/authorized_keys'), `${pcl}\n${keep}`);
   fs.chmodSync(r('home/owner/.ssh/authorized_keys'), 0o600);
   w(r('home/owner/.ssh/claude-vm-sync-gh-kanri'), 'key');
+  w(r('home/owner/.ssh/github-push-saku'), 'key');
   w(r(`${ST}/claude-vm-sync/saku`), 'dir gh ok 1\n');
   w(r('home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD'), 'ref: refs/heads/main\n');
   fs.rmSync(f('log'));
@@ -1163,7 +1164,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   }
   for (const kept of ['etc/selfhost-box/claude-vm.conf', `${VD}/disk.qcow2`, `${ST}/claude-vm-bundles/saku-2026-12-03.bundle`, `${ST}/claude-vm-ssh-host-ed25519`,
     'home/owner/.ssh/claude-vm', 'home/owner/.ssh/claude-vm-fetch', 'home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD', `${LIB}/box-common.sh`,
-    'home/owner/.ssh/claude-vm-sync-gh-kanri', `${ST}/claude-vm-sync/saku`, 'home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD']) {
+    'home/owner/.ssh/claude-vm-sync-gh-kanri', 'home/owner/.ssh/github-push-saku', `${ST}/claude-vm-sync/saku`, 'home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD']) {
     assert.ok(fs.existsSync(r(kept)), kept);
   }
   assert.equal(read(r('home/owner/.ssh/authorized_keys')), keep);
@@ -1171,7 +1172,8 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   // the sync stopped first and waited for, before the check's timer
   const sq = L.indexOf('systemctl show -p ActiveState --value claude-vm-sync.service');
   assert.ok(i('systemctl disable --now claude-vm-sync.timer') >= 0 && i('systemctl disable --now claude-vm-sync.timer') < sq && sq < i('systemctl disable --now claude-vm-check.timer'), L.join('\n'));
-  assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys: delete them on GitHub too\)/);
+  assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys\) and \S+\.ssh\/github-push-\* \(the box-push deploy keys\): delete both on GitHub too/);
+  assert.match(a.out, /^claude-vm-install: to remove those too: .*; sudo rm -f .* \S+\.ssh\/github-push-\*$/m);
   assert.match(a.out, /^claude-vm-install: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %\(refname\)' refs\/remotes\/box \| git update-ref --stdin \(in each repo, as claude\)$/m);
   for (const t of TIMERS) {
     assert.ok(L.includes(`systemctl disable --now ${t}`), L.join('\n'));

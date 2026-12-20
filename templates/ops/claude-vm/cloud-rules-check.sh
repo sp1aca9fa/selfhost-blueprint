@@ -1,51 +1,71 @@
 #!/usr/bin/env bash
-# cloud-rules-check: is GitHub's rule on the public repos still on and whole? Once a day by its timer, as root; check-rules.py
-# asks GitHub as nobody, with no login. [--off]: stop watching (before taking the rule off). It watches from the first run
-# that is all OK; before that it alerts nobody. Alerts (box-common, once a day each): a FAIL; no full answer for over 47 h
-# (the second missed day); a rule whose "last changed" moved, on three days, since who may bypass it shows only to the admin.
-# Exit 0, 1 (FAIL) or 3 (no answer). State in $STATE: cloud-rules-check.on, .full (last full answer), .changed.<repo>, .last.
+# cloud-rules-check: is GitHub's rule on the public repos still on, whole and as you confirmed it? Once a day by its
+# timer, as root; check-rules.py asks GitHub as nobody, with no login. Alerts and the daily success ping go to a
+# healthchecks check of their own (RULES_HC_URL): only "OK, watching" pings it, so a lost state or a dead box shows too.
+#   --known  after `cloud-rehearse.sh real` said OK: takes the rule as it is now as yours, and watches from here on
+#   --off    before taking the rule off: no alerts while it is off
+# Alerts, once a day each: a FAIL; no full answer for over 47 h (the second missed day); a rule whose "last changed"
+# is not the one you confirmed (who may bypass it shows only to the admin), until --known; the rule on after --off.
+# Exit 0, 1 (FAIL) or 3 (no answer). State in $STATE: cloud-rules-check.known.<repo>, .off, .full (last full answer), .last,
+# .alerts/ (what healthchecks has not taken yet).
 set -Eeuo pipefail
 export LC_ALL=C
 NAME=cloud-rules-check
 trap 'echo "$NAME: FAIL: unexpected error (line $LINENO)"; exit 1' ERR
 SRC="$(dirname "$(readlink -f "$0")")"
-case "$#:${1:-}" in 0: | 1:--off) ;; *) echo "usage: sudo cloud-rules-check [--off]" >&2; exit 2 ;; esac
+case "$#:${1:-}" in 0: | 1:--off | 1:--known) ;; *) echo "usage: sudo cloud-rules-check [--known | --off]" >&2; exit 2 ;; esac
 if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else . "$SRC/../box-common.sh"; fi
 . "$SRC/claude-vm-common.sh"
 need_root
-S="$STATE/$NAME" NOW="$(date +%s)" TODAY="$(date +%F)" BAD=0 rc=0
-[ $# = 0 ] || { rm -f "$S.on"; echo "$NAME: off: no alerts until a run is OK again"; exit 0; }
-load_conf || exit 1
+S="$STATE/$NAME" NOW="$(date +%s)" BAD=0 rc=0 MODE="${1:-}"
 put() { mkdir -p "$STATE" && echo "$2" >"$S.$1.new" && mv -f "$S.$1.new" "$S.$1"; }
 finish() { put last "$NOW"; echo "$NAME: $2"; exit "$1"; }
-STOP="disconnect GitHub at claude.ai/customize/connectors (the phone works), then tell Claude"
+[ "$MODE" != --off ] || { put off "$NOW"; echo "$NAME: off: no alerts while the rule is off"; exit 0; }
+load_conf || exit 1
+load_vm_conf || { RULES_HC_URL=""; echo "$NAME: $VMWHY: alerts go to the box's own check"; }
+# Set up = it has its address, or a confirmed rule from when it had one; before that nobody is alerted.
+SETUP=1
+if [ -n "$RULES_HC_URL" ]; then BOX_HC_UPDATES_URL="$RULES_HC_URL" OUTBOX="$S.alerts"
+elif [ "$MODE" = --known ]; then echo "$NAME: FAIL: RULES_HC_URL in $VMCONF is empty or not read: nothing changed"; exit 1
+elif ! compgen -G "$S.known.*" >/dev/null; then SETUP=0
+else echo "$NAME: RULES_HC_URL is empty: alerts go to the box's own check"; fi
+# An alert healthchecks did not take last time goes first: the success ping below waits for it.
+[ "$SETUP" = 0 ] || [ "$MODE" = --known ] || flush || true
+STOP="disconnect GitHub at claude.ai/customize/connectors (the phone works) and look at each repo's Deploy keys, then tell Claude"
 
 OUT="$(timeout 300 runuser -u nobody -- /usr/bin/python3 -I -B "$SRC/check-rules.py" 2>&1 | clean)" || rc=$?
 echo "$OUT"
 # The last line must say the same as the exit code: a crash of python ends 1 too, and says nothing about the rule.
 case "$rc:${OUT##*$'\n'}" in "0:check-rules: the rule is on in "*) V=ok ;; "1:check-rules: FAIL in "*) V=fail ;; *) V=none ;; esac
-WATCH=1
-[ -e "$S.on" ] || WATCH=0
-[ "$WATCH" = 1 ] || [ "$V" = ok ] || finish 0 "not watching yet (no run has been OK)"
+DATES="$(sed -nE 's/^([A-Za-z0-9._/-]+): rule: OK \(.*; last changed ([0-9TZ:-]+)\)$/\1 \2/p' <<<"$OUT")"
+
+if [ "$MODE" = --known ]; then
+  [ "$V" = ok ] && [ -n "$DATES" ] || { echo "$NAME: FAIL: the rule is not on in every repo, or GitHub gave no full answer (above): nothing changed"; exit 1; }
+  hc_log "$NAME: the rule was confirmed" || { echo "$NAME: nothing changed"; exit 1; }
+  while read -r slug d; do put "known.${slug/\//_}" "$d"; done <<<"$DATES"
+  put full "$NOW"
+  rm -f "$S.off"
+  flush || true
+  ping_ok "$NAME: OK, watching"
+  finish 0 "OK, watching"
+fi
+[ "$SETUP" = 1 ] || finish 0 "not set up yet (RULES_HC_URL is empty): nobody is alerted"
+if [ -e "$S.off" ]; then
+  [ "$V" != ok ] || { alert_once cloud-rules-off "the rule is on in every repo, but this check was switched off: sudo cloud-rules-check --known"; finish 1 FAIL; }
+  ping_ok "$NAME: off"
+  finish 0 "off (sudo cloud-rules-check --known once the rule is on again)"
+fi
 
 if [ "$V" = fail ]; then
   BAD=1 f="$(grep ': FAIL: ' <<<"$OUT")"
   alert_once cloud-rules "${f//$'\n'/; }: $STOP"
 fi
-# .changed.<repo>: "<known date>", or "<known date> <new date> <days told> <last day told>" while a change is being told
 while read -r slug d; do
   [ -n "$slug" ] || continue
-  f="changed.${slug/\//_}" old="" new="" n=0 day=""
-  [ "$WATCH" = 1 ] || { put "$f" "$d"; continue; }
-  [ ! -e "$S.$f" ] || read -r old new n day <"$S.$f" || true
-  [ "$d" != "$old" ] || continue
+  [ "$d" != "$(cat "$S.known.${slug/\//_}" 2>/dev/null)" ] || continue
   BAD=1
-  alert_once "cloud-rules-changed-$slug-$d" "the rule in $slug was changed on $d: if that was not you, $STOP"
-  [ "$d" = "$new" ] && [[ "$n" =~ ^[12]$ ]] || n=0 day=""
-  [ "$day" = "$TODAY" ] || n=$((n + 1))
-  # Told on three days before it counts as known: healthchecks is silent while a check is already down.
-  if [ "$n" -ge 3 ]; then put "$f" "$d"; else put "$f" "${old:-unknown} $d $n $TODAY"; fi
-done <<<"$(sed -nE 's/^([A-Za-z0-9._/-]+): rule: OK \(.*; last changed ([0-9TZ:-]+)\)$/\1 \2/p' <<<"$OUT")"
+  alert_once "cloud-rules-changed-$slug" "the rule in $slug was changed on $d and you have not confirmed it: if that was not you, $STOP; if it was, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known"
+done <<<"$DATES"
 
 if [ "$V" != none ] && ! grep -q ': NO ANSWER: ' <<<"$OUT"; then put full "$NOW"
 else
@@ -56,5 +76,5 @@ else
 fi
 [ "$BAD" = 0 ] || finish 1 FAIL
 [ "$V" = ok ] || finish 3 "NO ANSWER (last full answer$ago)"
-[ "$WATCH" = 1 ] || put on "$TODAY"
+ping_ok "$NAME: OK, watching"
 finish 0 "OK, watching"
