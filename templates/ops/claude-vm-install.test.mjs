@@ -307,7 +307,7 @@ const changes = () => log().filter((l) => MUTATING.test(l));
 const enable = () => w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const IMGDATA = 'a fake cloud image\n';
-const TIMERS = ['claude-vm-bundle.timer', 'claude-vm-check.timer', 'wifi-watchdog.timer', 'backups-check.timer'];
+const TIMERS = ['claude-vm-bundle.timer', 'claude-vm-check.timer', 'wifi-watchdog.timer', 'backups-check.timer', 'cloud-rules-check.timer'];
 const UNITS = [...TIMERS.flatMap((t) => [t.replace('.timer', '.service'), t]), 'claude-vm-guard.service'];
 const ADDR = `1: lo    inet 127.0.0.1/8 scope host lo
 2: wlp1s0    inet 192.168.1.20/24 brd 192.168.1.255 scope global dynamic wlp1s0
@@ -492,10 +492,15 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   assert.equal(fs.statSync(r('etc/libvirt/hooks/qemu.d/50-claude-vm-wall')).mode & 0o777, 0o755);
   for (const [l, t] of [['usr/local/sbin/claude-vm-wall', 'claude-vm-wall.sh'], ['usr/local/bin/claude-vm', 'claude-vm.sh'], ['usr/local/sbin/claude-vm-install', 'install.sh'],
     ['usr/local/bin/box-push', 'box-push.sh'], ['usr/local/sbin/claude-vm-bundle', 'claude-vm-bundle.sh'], ['usr/local/sbin/claude-vm-check', 'claude-vm-check.sh'],
-    ['usr/local/sbin/wifi-watchdog', 'wifi-watchdog.sh'], ['usr/local/sbin/backups-check', 'backups-check.sh']]) {
+    ['usr/local/sbin/wifi-watchdog', 'wifi-watchdog.sh'], ['usr/local/sbin/backups-check', 'backups-check.sh'], ['usr/local/sbin/cloud-rules-check', 'cloud-rules-check.sh']]) {
     assert.equal(fs.readlinkSync(r(l)), r(`${LIB}/claude-vm/${t}`));
   }
   assert.equal(read(r(`${LIB}/claude-vm/guest/guest-wall.nft`)), read(join(VM, 'guest/guest-wall.nft')));
+  // A79: cloud-rules-check reads these two as nobody
+  for (const x of ['check-rules.py', 'cloud-rule.json']) {
+    assert.equal(read(r(`${LIB}/claude-vm/${x}`)), read(join(VM, x)));
+    assert.ok(fs.statSync(r(`${LIB}/claude-vm/${x}`)).mode & 0o004, x);
+  }
   assert.equal(read(r(`${LIB}/claude-vm/guest/hooks/tora-v2/no-turso.py`)), read(join(VM, 'guest/hooks/tora-v2/no-turso.py')));
   assert.match(a.out, /deploy key for kanri: ssh-ed25519 AAAAtest {2}add at https:\/\/github\.com\/o\/kanri\/settings\/keys\/new\nguest-setup: OK\n/);
   assert.equal(read(r('etc/default/libvirt-guests.orig')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
@@ -1137,6 +1142,7 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   w(r('home/owner/.ssh/authorized_keys'), `${pcl}\n${keep}`);
   fs.chmodSync(r('home/owner/.ssh/authorized_keys'), 0o600);
   w(r('home/owner/.ssh/claude-vm-sync-gh-kanri'), 'key');
+  w(r('home/owner/.ssh/github-push-saku'), 'key');
   w(r(`${ST}/claude-vm-sync/saku`), 'dir gh ok 1\n');
   w(r('home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD'), 'ref: refs/heads/main\n');
   fs.rmSync(f('log'));
@@ -1151,14 +1157,14 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   assert.equal(read(r('etc/default/libvirt-guests')), '# libvirt-guests settings\n#ON_BOOT=start\nON_SHUTDOWN=suspend\nPARALLEL_SHUTDOWN=0\n');
   for (const gone of ['etc/default/libvirt-guests.orig', 'etc/systemd/system/machine.slice.d/50-claude-vm.conf', 'etc/libvirt/hooks/qemu.d/50-claude-vm-wall',
     'usr/local/sbin/claude-vm-wall', 'usr/local/bin/claude-vm', 'usr/local/sbin/claude-vm-install', `${LIB}/claude-vm`,
-    'usr/local/bin/box-push', 'usr/local/sbin/claude-vm-bundle', 'usr/local/sbin/claude-vm-check', 'usr/local/sbin/wifi-watchdog', 'usr/local/sbin/backups-check',
+    'usr/local/bin/box-push', 'usr/local/sbin/claude-vm-bundle', 'usr/local/sbin/claude-vm-check', 'usr/local/sbin/wifi-watchdog', 'usr/local/sbin/backups-check', 'usr/local/sbin/cloud-rules-check',
     'usr/local/sbin/claude-vm-sync', 'usr/local/sbin/box-sync-serve', 'etc/systemd/system/claude-vm-sync.service', 'etc/systemd/system/claude-vm-sync.timer',
     ...UNITS.map((u) => `etc/systemd/system/${u}`)]) {
     assert.ok(!fs.existsSync(r(gone)), gone);
   }
   for (const kept of ['etc/selfhost-box/claude-vm.conf', `${VD}/disk.qcow2`, `${ST}/claude-vm-bundles/saku-2026-12-03.bundle`, `${ST}/claude-vm-ssh-host-ed25519`,
     'home/owner/.ssh/claude-vm', 'home/owner/.ssh/claude-vm-fetch', 'home/owner/.local/share/claude-vm/mirrors/saku.git/HEAD', `${LIB}/box-common.sh`,
-    'home/owner/.ssh/claude-vm-sync-gh-kanri', `${ST}/claude-vm-sync/saku`, 'home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD']) {
+    'home/owner/.ssh/claude-vm-sync-gh-kanri', 'home/owner/.ssh/github-push-saku', `${ST}/claude-vm-sync/saku`, 'home/owner/.local/share/claude-vm/sync/pub/saku.git/HEAD']) {
     assert.ok(fs.existsSync(r(kept)), kept);
   }
   assert.equal(read(r('home/owner/.ssh/authorized_keys')), keep);
@@ -1166,7 +1172,8 @@ test('uninstall: the VM down then undefined, the wall unloaded after, .orig rest
   // the sync stopped first and waited for, before the check's timer
   const sq = L.indexOf('systemctl show -p ActiveState --value claude-vm-sync.service');
   assert.ok(i('systemctl disable --now claude-vm-sync.timer') >= 0 && i('systemctl disable --now claude-vm-sync.timer') < sq && sq < i('systemctl disable --now claude-vm-check.timer'), L.join('\n'));
-  assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys: delete them on GitHub too\)/);
+  assert.match(a.out, /\S+\.ssh\/claude-vm-sync-gh-\* \(the sync deploy keys\) and \S+\.ssh\/github-push-\* \(the box-push deploy keys\): delete both on GitHub too/);
+  assert.match(a.out, /^claude-vm-install: to remove those too: .*; sudo rm -f .* \S+\.ssh\/github-push-\*$/m);
   assert.match(a.out, /^claude-vm-install: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %\(refname\)' refs\/remotes\/box \| git update-ref --stdin \(in each repo, as claude\)$/m);
   for (const t of TIMERS) {
     assert.ok(L.includes(`systemctl disable --now ${t}`), L.join('\n'));
@@ -1925,7 +1932,7 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
   assert.ok(t >= 0 && q > t, L.join('\n'));
   assert.equal(L.filter((l) => l === 'systemctl show -p ActiveState --value claude-vm-check.service').length, 5, 'waited through 3 activating (4 reads, then the last check)');
   // fix 2 item 9: the other timers only after the wait
-  for (const x of ['claude-vm-bundle', 'wifi-watchdog', 'backups-check']) assert.ok(at(new RegExp(`^systemctl disable --now ${x}\\.timer$`)) > q, `${x}\n${L.join('\n')}`);
+  for (const x of ['claude-vm-bundle', 'wifi-watchdog', 'backups-check', 'cloud-rules-check']) assert.ok(at(new RegExp(`^systemctl disable --now ${x}\\.timer$`)) > q, `${x}\n${L.join('\n')}`);
   assert.ok(q < at(/^virsh shutdown claude-vm$/) && q < at(/^nft delete table/), L.join('\n'));
   // it never stops: nothing more removed
   installed();

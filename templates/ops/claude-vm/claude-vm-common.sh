@@ -80,6 +80,8 @@ load_vm_conf() {
   # G52 part 4: what a tripwire does (stop pulls the VM's plug; alert only tells, for a first week of watching)
   # and the trips' own healthchecks check (install refuses it empty; the guard then falls back to VM_HC_URL's).
   GUARD_ACT="${GUARD_ACT:-stop}" GUARD_HC_URL="${GUARD_HC_URL:-}"
+  # A79: cloud-rules-check's own healthchecks check; empty = the rule is not watched yet
+  RULES_HC_URL="${RULES_HC_URL:-}"
   # W114: the VM logs a reset copies (MB), and all the trips' incident folders together (GB)
   FORENSIC_COPY_MAX_MB="${FORENSIC_COPY_MAX_MB:-4096}" INCIDENTS_MAX_GB="${INCIDENTS_MAX_GB:-20}"
   VM_HC_URL="${VM_HC_URL:-}" VM_IO_BYTES_SEC="${VM_IO_BYTES_SEC:-157286400}" VM_IO_IOPS="${VM_IO_IOPS:-3000}"
@@ -96,6 +98,7 @@ load_vm_conf() {
     "RC_CAPACITY:^[1-9]$" "QRUN_SLOTS:^[1-9]$" "SANDBOX_ALLOW_GITHUB:^(no|yes)$" "SIGNIN_PROXY:^(off|on)$" "SIGNIN_PROXY_PORT:^[1-9][0-9]{3,4}$"
     "VM_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$" "VM_IO_BYTES_SEC:^[1-9][0-9]{6,10}$" "VM_IO_IOPS:^[1-9][0-9]{2,6}$"
     "GUARD_ACT:^(stop|alert)$" "GUARD_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$"
+    "RULES_HC_URL:^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/-]+)?$"
     "FORENSIC_COPY_MAX_MB:^[1-9][0-9]{1,5}$" "INCIDENTS_MAX_GB:^[1-9][0-9]{0,4}$"
     "PUSHGATE:^(off|on)$" "PUSHGATE_CAP:^[1-9][0-9]?$" "PUSHGATE_HTTPS_PORT:^[1-9][0-9]{0,4}$" "PUSHGATE_ENROLL_HTTPS_PORT:^[1-9][0-9]{0,4}$"
     "PUSHGATE_LOCAL_PORT:^[1-9][0-9]{0,3}$" "PUSHGATE_ENROLL_LOCAL_PORT:^[1-9][0-9]{0,3}$" "PUSHGATE_OPERATOR_OK:^([a-z_][a-z0-9_-]{0,31})?$")

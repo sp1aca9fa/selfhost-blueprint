@@ -1,0 +1,7 @@
+[Unit]
+Description=GitHub's rule on the public repos, checked daily at 12:45
+[Timer]
+OnCalendar=*-*-* 12:45:00
+Persistent=true
+[Install]
+WantedBy=timers.target

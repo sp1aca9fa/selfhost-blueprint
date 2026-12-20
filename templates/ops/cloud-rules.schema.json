@@ -1,0 +1,172 @@
+{
+ "$comment": "GitHub's REST description (api.github.com, read 2026-12-20), the body of POST /repos/{owner}/{repo}/rulesets: descriptions left out, and of its rule types only the three cloud-rule.json uses",
+ "type": "object",
+ "properties": {
+  "name": {
+   "type": "string"
+  },
+  "target": {
+   "type": "string",
+   "enum": [
+    "branch",
+    "tag",
+    "push"
+   ],
+   "default": "branch"
+  },
+  "enforcement": {
+   "$ref": "#/components/schemas/repository-rule-enforcement"
+  },
+  "bypass_actors": {
+   "type": "array",
+   "items": {
+    "$ref": "#/components/schemas/repository-ruleset-bypass-actor"
+   }
+  },
+  "conditions": {
+   "$ref": "#/components/schemas/repository-ruleset-conditions"
+  },
+  "rules": {
+   "type": "array",
+   "items": {
+    "$ref": "#/components/schemas/repository-rule"
+   }
+  }
+ },
+ "required": [
+  "name",
+  "enforcement"
+ ],
+ "components": {
+  "schemas": {
+   "repository-rule-enforcement": {
+    "type": "string",
+    "enum": [
+     "disabled",
+     "active",
+     "evaluate"
+    ]
+   },
+   "repository-ruleset-bypass-actor": {
+    "type": "object",
+    "required": [
+     "actor_type"
+    ],
+    "properties": {
+     "actor_id": {
+      "type": "integer",
+      "nullable": true
+     },
+     "actor_type": {
+      "type": "string",
+      "enum": [
+       "Integration",
+       "OrganizationAdmin",
+       "RepositoryRole",
+       "Team",
+       "DeployKey",
+       "User"
+      ]
+     },
+     "bypass_mode": {
+      "type": "string",
+      "enum": [
+       "always",
+       "pull_request",
+       "exempt"
+      ],
+      "default": "always"
+     }
+    }
+   },
+   "repository-ruleset-conditions": {
+    "type": "object",
+    "properties": {
+     "ref_name": {
+      "type": "object",
+      "properties": {
+       "include": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "exclude": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "repository-rule-creation": {
+    "type": "object",
+    "required": [
+     "type"
+    ],
+    "properties": {
+     "type": {
+      "type": "string",
+      "enum": [
+       "creation"
+      ]
+     }
+    }
+   },
+   "repository-rule-update": {
+    "type": "object",
+    "required": [
+     "type"
+    ],
+    "properties": {
+     "type": {
+      "type": "string",
+      "enum": [
+       "update"
+      ]
+     },
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "update_allows_fetch_and_merge": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "update_allows_fetch_and_merge"
+      ]
+     }
+    }
+   },
+   "repository-rule-deletion": {
+    "type": "object",
+    "required": [
+     "type"
+    ],
+    "properties": {
+     "type": {
+      "type": "string",
+      "enum": [
+       "deletion"
+      ]
+     }
+    }
+   },
+   "repository-rule": {
+    "oneOf": [
+     {
+      "$ref": "#/components/schemas/repository-rule-creation"
+     },
+     {
+      "$ref": "#/components/schemas/repository-rule-update"
+     },
+     {
+      "$ref": "#/components/schemas/repository-rule-deletion"
+     }
+    ]
+   }
+  }
+ }
+}

@@ -439,6 +439,37 @@ test('box-push refuses before fetching: low or unknown free space, bad names, an
   assert.ok(!pushed());
 });
 
+// A79: GitHub's rule lets only deploy keys past claude/, so box-push's one write uses the repo's own key when it is there.
+test('box-push: with ~/.ssh/github-push-<repo> the push alone uses it, on its own connection; without it all as before', () => {
+  const plain = push(['app', 'fix'], 'no\n');
+  assert.doesNotMatch(plain.out, /pushing with/);
+  const none = push(['app', 'fix']);
+  assert.equal(none.code, 0, none.out);
+  assert.match(none.out, /box-push: pushing with \S+\/\.ssh\/github-push$/m);
+  commit(vmdir('tool'), 't2', { 'x.txt': 'x2\n' });
+  w(join(H, '.ssh/github-push-tool'), 'not a real key\n');
+  fs.rmSync(f('ssh.log'));
+  const a = push(['tool', 'main']);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /pushing with \S+\/\.ssh\/github-push-tool$/m);
+  const L = read(f('ssh.log')).split('\n').filter((l) => l.startsWith('ssh ') && l.includes('git@github.com') && !l.includes('-O exit'));
+  const W = L.filter((l) => l.includes('git-receive-pack')), R = L.filter((l) => !l.includes('git-receive-pack'));
+  assert.equal(W.length, 1);
+  assert.match(W[0], /-i \S+\/\.ssh\/github-push-tool -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\S+\/github_known_hosts/);
+  assert.doesNotMatch(W[0], /Control(Path|Master)/);
+  assert.ok(R.length > 0);
+  for (const l of R) assert.match(l, /-i \S+\/\.ssh\/github-push -o .*ControlPath=/);
+  // there but unreadable, or a link to nothing: stopped before GitHub is asked anything, never the other key
+  for (const breakIt of [() => fs.chmodSync(join(H, '.ssh/github-push-tool'), 0), () => { fs.rmSync(join(H, '.ssh/github-push-tool')); fs.symlinkSync('nowhere', join(H, '.ssh/github-push-tool')); }]) {
+    breakIt();
+    fs.rmSync(f('ssh.log'), { force: true });
+    const b = push(['tool', 'main']);
+    assert.equal(b.code, 1);
+    assert.match(tail(b.out), /FAIL: cannot read \S+\/\.ssh\/github-push-tool$/);
+    assert.equal(read(f('ssh.log')), '');
+  }
+});
+
 test('vm-git-serve: only upload-pack, size, bundle and heads, on a listed and cloned repo; anything else refused with nothing on stdout', () => {
   plant();
   fs.rmSync(vmdir('tool'), { recursive: true });

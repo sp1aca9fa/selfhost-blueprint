@@ -31,6 +31,8 @@ box-push selfhost-blueprint claude/notes main
 Setup, once: make the key with
 ssh-keygen -t ed25519 -f ~/.ssh/github-push
 then add ~/.ssh/github-push.pub on GitHub (your account, SSH keys); PUSH_KEY in /etc/selfhost-box/claude-vm.conf names it.
+A repo with the cloud rule (docs/cloud-sessions.md) takes the push itself only from its own deploy key, ~/.ssh/github-push-<repo>:
+/usr/local/lib/selfhost-box/claude-vm/push-keys.sh box <owner/repo> makes it, and ssh then asks a second passphrase.
 EOF
   exit 2
 }
@@ -54,7 +56,7 @@ owner_ctx
 KEY="$H/$PUSH_KEY"
 read_host_repos
 SLUG="$(slug_of "$REPO")" || fail "'$REPO' is not in $HREPOS"
-GHURL="git@github.com:$SLUG.git" GHX=() MD="$H/.local/share/claude-vm/mirrors"
+GHURL="git@github.com:$SLUG.git" GHX=() PKEY="$KEY" MD="$H/.local/share/claude-vm/mirrors"
 TR="${BOX_PUSH_TEST_REMOTE:-}"
 if [ -n "$TR" ]; then
   t="${TR#"$H/.local/share/claude-vm/verify-push-"}"
@@ -71,6 +73,10 @@ if [ -n "$TR" ]; then
   echo "$NAME: TEST: $TR stands in for GitHub; nothing goes to GitHub"
 else
   [ -r "$KEY" ] || fail "no push key at $KEY (see box-push --help)"
+  # A79: the push alone goes over the repo's own deploy key when there is one; one that cannot be read never falls back.
+  PKEY="$KEY-$REPO"
+  if [ ! -e "$PKEY" ] && [ ! -L "$PKEY" ]; then PKEY="$KEY"; fi
+  [ -r "$PKEY" ] || fail "cannot read $PKEY"
   corpus_list git@github.com: .git
 fi
 CD="$MD/corpus"
@@ -83,6 +89,9 @@ T="$(mktemp -d)"
 printf 'github.com %s\n' "$GH_HOSTKEY" >"$T/github_known_hosts"
 # One GitHub connection for the whole run (ControlMaster), so ssh asks the passphrase once.
 GHSSH="$(ghssh "$KEY" "$T/github_known_hosts") -o ControlMaster=auto -o ControlPath=$T/cm -o ControlPersist=300"
+# Another key gets a connection of its own: the shared one is already signed in as your account.
+PSSH="$GHSSH"
+[ "$PKEY" = "$KEY" ] || PSSH="$(ghssh "$PKEY" "$T/github_known_hosts")"
 cleanup() {
   [ ! -S "$T/cm" ] || $GHSSH -O exit git@github.com >/dev/null 2>&1 || true
   rm -rf "$T"
@@ -112,6 +121,7 @@ printf '%s: push these %s commit(s) to %s %s? Type yes: ' "$NAME" "$n" "$SLUG" "
 a=""
 read -r a || true
 [ "$a" = yes ] || fail "not confirmed: nothing pushed"
-gh -C "$M" push --no-verify --recurse-submodules=no "$GHURL" "refs/vm/incoming:refs/heads/$TG" ||
+[ -n "$TR" ] || echo "$NAME: pushing with $PKEY"
+hgit "$PSSH" "${GHX[@]}" -C "$M" push --no-verify --recurse-submodules=no "$GHURL" "refs/vm/incoming:refs/heads/$TG" ||
   fail "GitHub refused the push (above): nothing changed there"
 echo "$NAME: OK: pushed $n commit(s) to $SLUG $TG (now ${PG_TIP:0:12})"

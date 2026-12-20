@@ -26,14 +26,14 @@ WALL="$R/usr/local/sbin/claude-vm-wall" HOSTKEY="$STATE/claude-vm-ssh-host-ed255
 LINKS=("claude-vm-wall.sh:$WALL" "claude-vm.sh:$R/usr/local/bin/claude-vm" "install.sh:$R/usr/local/sbin/claude-vm-install"
   "box-push.sh:$R/usr/local/bin/box-push" "claude-vm-bundle.sh:$R/usr/local/sbin/claude-vm-bundle"
   "claude-vm-check.sh:$R/usr/local/sbin/claude-vm-check" "wifi-watchdog.sh:$R/usr/local/sbin/wifi-watchdog"
-  "backups-check.sh:$R/usr/local/sbin/backups-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard"
+  "backups-check.sh:$R/usr/local/sbin/backups-check" "cloud-rules-check.sh:$R/usr/local/sbin/cloud-rules-check" "claude-vm-guard.sh:$R/usr/local/sbin/claude-vm-guard"
   "claude-vm-sync.sh:$R/usr/local/sbin/claude-vm-sync" "box-sync-serve.sh:$R/usr/local/sbin/box-sync-serve")
-# The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check),
+# The host's units: the daily bundles (C4) and the checks (C6: claude-vm-check, wifi-watchdog, backups-check; A79: cloud-rules-check),
 # their not-apps lines (box-stop refuses a unit it cannot place), and the bundles' folder, owner-only. G52: the
 # guard (claude-vm-guard.service), enabled before the VM is made or started: the hook refuses a start without it.
 UNITS=(claude-vm-bundle.service claude-vm-bundle.timer claude-vm-check.service claude-vm-check.timer
-  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer claude-vm-guard.service)
-TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer)
+  wifi-watchdog.service wifi-watchdog.timer backups-check.service backups-check.timer cloud-rules-check.service cloud-rules-check.timer claude-vm-guard.service)
+TIMERS=(claude-vm-bundle.timer claude-vm-check.timer wifi-watchdog.timer backups-check.timer cloud-rules-check.timer)
 NOTAPPS="$R/etc/selfhost-box/not-apps" BD="$STATE/claude-vm-bundles"
 # W107 (G52 part 5): the sign-in proxy, an app of the box (never in not-apps), under its own system user.
 # W107 review R5/X5: the box login's own home (Claude Code installed there for `claude-vm signin`), apart from
@@ -258,8 +258,8 @@ if [ "$UN" = 1 ]; then
   fi
   [ "$CHANGED" = 1 ] || echo "$NAME: nothing to change"
   [ ! -d "$SPD" ] || echo "$NAME: kept ${SPD#"$R"} (the real Claude sign-in, if one was made: claude-vm signout before an uninstall ends it), ${SPLG#"$R"} and ${SPL#"$R"}, owned by the system user $SPU"
-  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record and the trips' incident folders), ${JDROP#"$R"} (the box journal's 30 days: removed, journald would delete its logs past its 4 GB default), $STATE/wifi-watchdog.state, $STATE/backups-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys: delete them on GitHub too)}"
-  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-*}"
+  echo "$NAME: kept ${VMCONF_REAL:-$VMCONF}, $VD (the VM's disk: it may hold unpushed work), $STATE/claude-vm-* (bundles, WAN address, the VM's host key, the checks' state, a standing guard trip), $R/var/log/claude-vm-guard (the guard's record and the trips' incident folders), ${JDROP#"$R"} (the box journal's 30 days: removed, journald would delete its logs past its 4 GB default), $STATE/wifi-watchdog.state, $STATE/backups-check.*, $STATE/cloud-rules-check.*${OKEY:+, $OKEY, $FKEY, $R$OHOME/.local/share/claude-vm (the box-push and sync mirrors), $OSSH/claude-vm-sync-gh-* (the sync deploy keys) and $OSSH/github-push-* (the box-push deploy keys): delete both on GitHub too}"
+  echo "$NAME: to remove those too: sudo rm -rf $VD $STATE/claude-vm-* $R/var/log/claude-vm-guard $STATE/wifi-watchdog.state $STATE/backups-check.* $STATE/cloud-rules-check.*${OKEY:+ $R$OHOME/.local/share/claude-vm}; sudo rm -f ${VMCONF_REAL:-$VMCONF}${OKEY:+ $OKEY $OKEY.pub $OKH $FKEY $FKEY.pub $OSSH/claude-vm-sync-gh-* $OSSH/github-push-*}"
   echo "$NAME: in the VM, the PC's branches it was sent: git for-each-ref --format='delete %(refname)' refs/remotes/box | git update-ref --stdin (in each repo, as claude)"
   echo "$NAME: and the packages: sudo apt remove ${PKGS[*]} libguestfs-tools"
   if [ "$DRY" = 1 ]; then echo "$NAME: dry run, nothing changed"; else echo "$NAME: OK: stage 1 uninstalled"; fi

@@ -1,0 +1,16 @@
+[Unit]
+Description=GitHub's rule on the public repos: still on, only claude/ branches open to cloud sessions
+After=network-online.target
+Wants=network-online.target
+# Not an app (listed in /etc/selfhost-box/not-apps).
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloud-rules-check
+# 1 (FAIL) is reported by its alert and 3 (no answer) by the next days' runs, not as a failed unit (boot-check).
+SuccessExitStatus=1 3
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/selfhost-box
