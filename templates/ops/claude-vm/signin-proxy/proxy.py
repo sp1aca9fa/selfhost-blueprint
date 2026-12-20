@@ -85,7 +85,7 @@ SCAN_CAP, BODY_CAP, HEAD_CAP, REPLAY_S, MIN_ISSUED = 8 << 20, 64 << 10, 64 << 10
 # unknown, and the answer's "headers" and "names" say what came instead. This table is the only place to change.
 USAGE = {'five_hour': (18000, 'anthropic-ratelimit-unified-5h-utilization', 'anthropic-ratelimit-unified-5h-reset'),
          'seven_day': (604800, 'anthropic-ratelimit-unified-7d-utilization', 'anthropic-ratelimit-unified-7d-reset')}
-USAGE_NAME = re.compile(r'anthropic-ratelimit-unified-[a-z0-9-]{1,60}')
+USAGE_NAME = re.compile(r'anthropic-ratelimit-unified-[a-z0-9_-]{1,60}')
 EUID = os.geteuid()
 CNF = """[req]
 distinguished_name=dn
@@ -149,8 +149,8 @@ def note_usage(rh):
                       re.fullmatch(r'[0-9]{10}', r) is not None and now < int(r) <= now + 2 * length)
                 if all(ok): read[k], state[k] = (round(float(u) * 100, 2), int(r), at), 'ok'
                 else: state[k] = 'unparsed: ' + ', '.join(n for n, good in zip(pair, ok) if not good)
-            seen = tuple(sorted({n for n in names if n.endswith('-utilization')})[:10]) or USED[2]
-            USED = read, state, seen if 'none' in state.values() else ()
+            seen = tuple(sorted({n for n in names if n.endswith('utilization')})[:10]) or USED[2]
+            USED = read, state, seen if any(v != 'ok' for v in state.values()) else ()
     except Exception: pass
 
 def usage_answer():

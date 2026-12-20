@@ -79,7 +79,7 @@
       },
       {
         "matcher": "Agent|Task",
-        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" /etc/claude-code/hooks/dispatch base agent-slug-gate.mjs", "timeout": 5 }]
+        "hooks": [{ "type": "command", "command": "/usr/bin/env -i PATH=/usr/bin:/bin \"CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR\" CLAUDE_USAGE_FILE=/run/claude-usage/usage.json /etc/claude-code/hooks/dispatch base agent-slug-gate.mjs", "timeout": 5 }]
       }
     ],
     "PostToolUse": [

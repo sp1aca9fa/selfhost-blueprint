@@ -1422,6 +1422,18 @@ async function r52(file = PROXY) {
     assert.ok(u.seven_day.age < u.five_hour.age, 'the window read just now is newer');
     assert.equal(u.headers.five_hour, `unparsed: ${U}`);
   });
+  // one header renamed beside its real reset: the state is unparsed, not none, and the names still say what came
+  await inWorld(file, [], async (w) => {
+    const N = UH('5h', 'used_utilization');
+    w.stub.st.usage = { ...limits({ [U]: undefined }), [N]: '0.777' };
+    await messages(w, w.fake.access);
+    const u = await usage(w);
+    assert.equal(u.headers.five_hour, `unparsed: ${U}`);
+    assert.deepEqual(u.names, [N, UH('7d', 'utilization')].sort());
+    w.stub.st.usage = limits();
+    await messages(w, w.fake.access);
+    assert.deepEqual((await usage(w)).names, [], 'both read: nothing to name');
+  });
   // another name: both windows none, and the names (never a value) say what came; at most 10
   await inWorld(file, [], async (w) => {
     w.stub.st.usage = { ...Object.fromEntries([...Array(12)].map((_, i) => [UH(`x${String(i).padStart(2, '0')}`, 'utilization'), '0.777'])), [UH('5h', 'status')]: 'allowed',
@@ -1503,7 +1515,7 @@ for (const [name, check, anchor, replacement] of [
   ['M21 a refused value takes the older reading away: R52 fails', r52, "else: state[k] = 'unparsed: '", "else: read.pop(k, None); state[k] = 'unparsed: '"],
   ['M22 any host\'s model path is read: R53 fails', r53, "infer and host == 'api.anthropic.com'", 'infer'],
   ['M23 any path of the host is read: R53 fails', r53, "infer and host == 'api.anthropic.com'", "host == 'api.anthropic.com'"],
-  ['M24 a failing note reaches the reply: R54 fails', r54, '            USED = read, state, seen if \'none\' in state.values() else ()\n    except Exception: pass', '            USED = read, state, seen if \'none\' in state.values() else ()\n    except KeyError: pass'],
+  ['M24 a failing note reaches the reply: R54 fails', r54, '            USED = read, state, seen if any(v != \'ok\' for v in state.values()) else ()\n    except Exception: pass', '            USED = read, state, seen if any(v != \'ok\' for v in state.values()) else ()\n    except KeyError: pass'],
 ]) {
   test(name, async () => {
     const src = fs.readFileSync(PROXY, 'utf8');

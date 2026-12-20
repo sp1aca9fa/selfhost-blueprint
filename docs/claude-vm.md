@@ -240,11 +240,11 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
 - The plan's usage (the 5-hour and weekly windows), only with `SIGNIN_PROXY=on`: root's `claude-usage.service`
   (`guest/vm-usage.py`, put at `/usr/local/sbin/vm-usage`) asks the box's sign-in proxy once a minute (section 11) and
   writes `/run/claude-usage/usage.json`, which every session may read. The managed settings name it in
-  `CLAUDE_USAGE_FILE`, so `node /opt/claude-vm/base/current/tools/usage.mjs --json` answers as on the PC, and
+  `CLAUDE_USAGE_FILE` (the slug gate's own command too, so it refuses a new agent at its line), so `node /opt/claude-vm/base/current/tools/usage.mjs --json` answers as on the PC, and
   `managed-CLAUDE.md` tells the sessions so. Unknown is never 0: a window no reply has shown yet is `null`; each reading
   keeps the time its reply passed the proxy, so one over 10 minutes old is `stale` although the file is new; an odd
-  answer, or none, leaves the file as it was. The setup links the unit itself (a `systemctl enable` would trip the guard)
-  and only warns when it does not start; with the proxy off it removes the unit and its link.
+  answer, or none, leaves the file as it was. The setup links the unit itself (a `systemctl enable` would trip the guard),
+  restarts it at every run and only warns when it does not start; with the proxy off it removes the unit and its link.
 - The managed settings pin what a session or a user setting must not change: no proxy, other CA,
   other API or bridge address or TLS key log; no plugin marketplaces; the Read tool closed to the
   sign-in and to `/proc`. The session units send no crash reports or telemetry.
@@ -345,9 +345,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   writes `NOT-FILED-YET.txt`, the to-do entries the owner approved that the PC has not filed yet (vm-usage-todos
   part 2): the sync passes the `vm/todo-<key>` tips GitHub holds on that command's stdin (the newest 2,000), and
   `vm-base.py unfiled` reads each commit by its id, rehashed, never by a ref of the clone, leaves out the keys in
-  the copy's `vm-filed.txt`, and shows the newest 50 (64 KiB at most), their text behind `|`. An entry it cannot
-  read, whose form is not `todo-file`'s or whose message does not match its file, is named by its key with the
-  reason; what is not shown is counted. Its first line has the time it was made: over 2 hours old is not current
+  the copy's `vm-filed.txt`, and shows the newest 50 (64 KiB at most), every word of an entry (its kind, title, `from`
+  and text) behind `|`, and its head says that the owner approved only the title line. An entry it cannot
+  read, whose form is not `todo-file`'s, which the PC's filer would refuse (a kind the list does not take, text that
+  reads as the owner's) or whose message does not match its file, is named by its key with the reason; what is not shown is counted. Its first line has the time it was made: over 2 hours old is not current
   (GitHub not read since). A copy at the same
   sha is made again when its `VM-COPY.txt` is missing or names other paths (a todo.conf change); files and
   folders the new paths no longer name are removed from it (vm-bundle fix round 1 item 5). Each session reads only its own repo's lists
@@ -809,9 +810,10 @@ part way puts both walls back on its way out. A FAIL with "tell Claude" and `cau
 Claude Code's own behavior: a retry gives the same.
 
 The plan's usage (section 5) has lines of its own, which never count in `PASS (n of n)` and never fail verify: `verify:
-NOT WORKING: usage reading: <why>` (the service not running; its program, unit or link not the install's; the file missing
-or not version 1 JSON; a session cannot read its folder, tried with a file root puts there for the run; the proxy off with
-the unit still there). A window still unknown is named with what the proxy saw, `usage reading: five_hour unknown (headers:
+NOT WORKING: usage reading: <why>` (the service not running; its program, unit or link not the install's; the file missing,
+not version 1 JSON, without an answer of the proxy yet, or not written again for 3 minutes; a session cannot read its folder, tried with a file root puts there for the run; the proxy off with
+the unit still there). Each window is said with its age, `usage reading: five_hour read 2 min ago`; an older reading kept
+because its header no longer reads has its state behind it. A window still unknown is named with what the proxy saw, `usage reading: five_hour unknown (headers:
 none; came: ...)`: `none` right after the proxy starts means no model reply yet; after a reply it means Anthropic's header
 names changed, and `came:` lists the ones that did come. One thing is a FAIL, shown only then: `usage reading's files root's`,
 when one of those files is a link, not root's or writable by others.
@@ -1100,7 +1102,7 @@ sign-in never enters the VM:
   The reply passes on unchanged. `GET /claude-usage` (that exact line, from the VM's address only, unlogged)
   answers `{version, five_hour, seven_day, headers, names}`: each window's percent, reset and age in seconds, a
   window not seen left out; `headers` says per window `ok`, `none` or `unparsed: <names>`, and `names` the limit
-  headers that came while a window had none. A value out of shape or range is not taken: the older reading stays
+  headers that came while a window was not `ok`. A value out of shape or range is not taken: the older reading stays
   and ages. It asks Anthropic nothing and holds no secret. A proxy from before this answers 400 and logs one
   `bad-target` a minute until the box's install has run.
 - `sudo claude-vm signin` signs in on the box as `claude-signin`, with Claude Code installed on first

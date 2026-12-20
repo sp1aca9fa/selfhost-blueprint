@@ -12,7 +12,7 @@ its ages go on counting. It starts with a file of no windows. No secret: root's,
 import http.client, json, math, os, re, sys, time
 
 LENGTH = {'five_hour': 18000, 'seven_day': 604800}    # tools/usage.mjs's windows, in seconds
-NAME = r'anthropic-ratelimit-unified-[a-z0-9-]{1,60}'
+NAME = r'anthropic-ratelimit-unified-[a-z0-9_-]{1,60}'
 STATE = re.compile(rf'ok|none|unparsed: {NAME}(, {NAME})?')
 MAX = 16384
 

@@ -217,12 +217,12 @@ async function odd(feed = FEED) {
       assert.equal(JSON.parse(kept).five_hour.used_percentage, 5, how);
     }
     // one window only: the other is unknown, and a reset that has passed is unknown and stale, never its old percent
-    s.reply = j((a) => { delete a.seven_day; a.headers.seven_day = 'none'; a.names = ['anthropic-ratelimit-unified-x-utilization']; });
+    s.reply = j((a) => { delete a.seven_day; a.headers.seven_day = 'none'; a.names = ['anthropic-ratelimit-unified-x_y-utilization']; });
     assert.ok(await until(() => !v.read().seven_day));
     let u = v.usage();
     assert.equal(u.fiveHour.pct, 5);
     assert.equal(u.sevenDay, null);
-    assert.deepEqual(v.read().names, ['anthropic-ratelimit-unified-x-utilization']);
+    assert.deepEqual(v.read().names, ['anthropic-ratelimit-unified-x_y-utilization']);
     s.reply = j((a) => { a.five_hour.resets_at = inS(-5); });
     assert.ok(await until(() => v.read().five_hour.resets_at < inS(0)));
     u = v.usage();
