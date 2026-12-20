@@ -104,8 +104,8 @@ uncommitted changes is not updated. The restart needs a sudoers rule allowing on
 `systemctl restart <<APP>>-app`.
 
 It updates only to a commit GitHub CI passed on (`ops/ci-status.sh <sha>` reads the commit's check
-runs, and counts a green one only from a push to `main`; no token for a public repo), and to exactly that commit even when a later one arrived
-meanwhile. The main repo's `origin` must say `github.com`: clone a public repo from its https
+runs, and counts a green one only from a push to `main` whose own run ended green; no token for a
+public repo), and to exactly that commit even when a later one arrived meanwhile. The main repo's `origin` must say `github.com`: clone a public repo from its https
 address, which needs no key. With an ssh host alias as origin, the script answers `unknown` for
 every commit and the server never updates (the private submodule's alias is fine). While CI
 runs, or when GitHub gives no usable answer (no network, an error, its rate limit), nothing
