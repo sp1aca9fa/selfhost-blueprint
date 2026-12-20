@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'claude-vm', 'signin-proxy', 'kit.sh');
 const real = (c) => spawnSync('bash', ['-c', `type -P ${c}`], { encoding: 'utf8' }).stdout.trim();
-const ALLOWED = 'bash env cat sed cut mkdir rm mv flock readlink dirname grep cp awk ln chmod tail head sort wc tr date timeout touch seq mkfifo uniq ls'.split(' ');
+const ALLOWED = 'bash env cat sed cut mkdir rm mv flock readlink dirname grep cp awk ln chmod tail head sort wc tr date timeout touch mkfifo uniq ls'.split(' ');
 const SETUP = 'sk-ant-oat01-SETUPTOKENsecret0123456789abcdefXYZ';
 const REALS = ['sk-ant-oat01-REALACCESSsecret0123456789abcdef', 'sk-ant-ort01-REALREFRESHsecret0123456789abcdef'];
 const MSG = '{"host": "api.anthropic.com", "method": "POST", "path": "/v1/messages?beta=true", "creds": {"authorization": "fake-current"}, "swapped": ["authorization"], "status": 200, "events": []}';
@@ -57,7 +57,9 @@ case "$*" in "-f -") cat >${F}/nft-table ;; "list table inet signin_proxy_kit") 
   pkill: `echo "pkill $*" >>${F}/log; for p in $(cat ${F}/pids 2>/dev/null); do grep -q fake-claude /proc/$p/cmdline 2>/dev/null && kill -9 $p; done; true`,
   chown: `echo "chown $*" >>${F}/log`, chgrp: `echo "chgrp $*" >>${F}/log`, openssl: 'true',
   journalctl: '[ ! -f FF/reject ] || echo "spkit-reject IN= OUT=eth0 SRC=10.0.0.2 DST=203.0.113.9 PROTO=TCP SPT=5 DPT=443"'.replace('FF', F),
-  sleep: `case "$1" in 600|1800) echo "sleep $1" >>${F}/log ;; esac; exec ${real('sleep')} 0.02`,
+  // the kit's wait for an answer greps token-1h.out, which its background claude creates: under load the grep came first
+  seq: `[ "$1" != 150 ] || for i in {1..500}; do [ ! -e ${K}/work/token-1h.out ] || break; ${real('sleep')} 0.02; done; exec ${real('seq')} "$@"`,
+  sleep: `case "$1" in 600|1800) echo "sleep $1" >>${F}/log ;; esac; d=0.02; [ "$1" != 2 ] || [ -s ${K}/work/token-1h.out ] || d=0.2; exec ${real('sleep')} "$d"`,
   find: `a=(); while [ $# -gt 0 ]; do if [ "$1" = -user ] || [ "$1" = -uid ] && [ "$2" = 991 ]; then a+=(-name 'spf.*'); shift 2; else a+=("$1"); shift; fi; done
 case "\${a[*]}" in *-delete*) echo "find \${a[*]}" >>${F}/log ;; esac; exec ${real('find')} "\${a[@]}"`,
 });

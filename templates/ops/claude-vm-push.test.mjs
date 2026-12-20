@@ -989,9 +989,14 @@ test('claude-vm-bundle W98 fix 3 item 1: a skipped branch is found among 1,000,0
   mk(day(3), many);
   mk(day(2), ['main', 'z0x']);
   assert.match(g(T, 'bundle', 'list-heads', join(BD(), day(2), 'app.bundle')), /refs\/heads\/z0x$/m);
+  // one pack thread: git's index-pack starts one per CPU, each reserving address space, so a loaded machine with
+  // many CPUs could pass the limit by their overlap alone; the limit is here for the look-up
+  const git = spawnSync('bash', ['-c', 'command -v git'], { encoding: 'utf8', env: ENV() }).stdout.trim();
+  exe(join(BIN, 'git'), `echo x >>"${f('one-thread')}"; exec ${git} -c pack.threads=1 "$@"`);
   const p = spawnSync('bash', ['-c', 'ulimit -v 262144 && exec bash "$0"', join(LIBVM, 'claude-vm-bundle.sh')], { encoding: 'utf8', env: ENV(), timeout: 120000 });
   const out = p.stderr + p.stdout;
   assert.equal(p.status, 0, out.slice(-2000));
+  assert.ok(fs.existsSync(f('one-thread')), 'the one-thread git was used');
   assert.match(tail(out), new RegExp(`: OK: 2 repos bundled .*; 1 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): app z0 \\(kept: ${day(3)}/app\\.bundle\\); 0 old day\\(s\\) removed, 30 days kept$`));
 });
 
