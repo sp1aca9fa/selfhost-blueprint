@@ -153,7 +153,7 @@ done`,
   'virt-copy-out': 'true',
   // triage 2 item 1: the fixed appliance ($FAKE/mfa-fail: its build fails) and libguestfs-tools's version ($FAKE/gfver)
   // W118.1: $FAKE/mfa-touch: a package changes during the build (dpkg's status file touched)
-  'libguestfs-make-fixed-appliance': `echo "libguestfs-make-fixed-appliance $*" >>"$FAKE/log"; [ ! -f "$FAKE/mfa-fail" ] || exit 1
+  'libguestfs-make-fixed-appliance': `echo "libguestfs-make-fixed-appliance $*" >>"$FAKE/log"; [ ! -x "$FAKE/on-mfa" ] || "$FAKE/on-mfa"; [ ! -f "$FAKE/mfa-fail" ] || exit 1
 [ ! -f "$FAKE/mfa-touch" ] || { s="$BOX_ROOT/var/lib/dpkg/status"; touch -d "@$(($(stat -c %Y "$s") + 5))" "$s"; }
 mkdir "$1" && for x in README.fixed kernel initrd root; do echo "$x $(cat "$FAKE/gfver" 2>/dev/null)" >"$1/$x"; done`,
   'dpkg-query': `[ "$*" = '-W -f=\${Version} libguestfs-tools' ] || exit 1; cat "$FAKE/gfver" 2>/dev/null || echo 1:1.52.0-6`,
@@ -4676,7 +4676,7 @@ test('vm-bundle approach 2 fix 2 item 2: a hold begun during the to-do loop: no 
       const a = install();
       assert.ok(fs.existsSync(f('held-at')), 'the hold was taken at the to-do read');
       assert.equal(a.code, 1, a.out);
-      assert.equal(tail(a.out), `claude-vm-install: FAIL: the VM's to-do copies are not built: ${why} (no sync started for it); run install again once it ends`);
+      assert.equal(tail(a.out), `claude-vm-install: FAIL: the VM's to-do copies are not built: ${why} (no sync started once it began); run install again once it ends`);
       const L = log();
       const read1 = L.findIndex((l) => /^ssh .*vm-sync-ops\.sh todo-state$/.test(l));
       assert.ok(L.indexOf('systemctl start claude-vm-sync.timer') >= 0, L.join('\n'));
@@ -4685,6 +4685,31 @@ test('vm-bundle approach 2 fix 2 item 2: a hold begun during the to-do loop: no 
       assert.equal(L.filter((l) => l === 'systemctl start claude-vm-sync.service').length, 1, L.join('\n'));
     } finally { heldUndo(file); }
     assert.ok(lockFree(file));
+  }
+});
+
+// W174 point 1: the same hold begun while the appliance is built, after the end started the timer and before the loop's
+// first start: the loop's first look finds it, so no sync run starts at all.
+test('W174 point 1: a hold begun during the appliance step: no sync start at all, the hold FAIL', () => {
+  installed();
+  const LOCK = r('run/selfhost-box/claude-vm-install.lock'), BSL = r('run/selfhost-box/box-stop.lock');
+  let v = 0;
+  for (const [file, mode, why] of [[LOCK, '-s', 'another install is under way'], [BSL, '-x', 'box-stop runs']]) {
+    fs.writeFileSync(f('active'), read(f('active')).split('\n').filter((l) => l !== 'claude-vm-sync.timer').join('\n'));
+    fs.rmSync(f('held-at'), { force: true });
+    w(f('gfver'), `1:1.52.0-6ubuntu${++v}\n`);
+    bumpStatus();
+    exe(f('on-mfa'), HOLDAT('*', mode, file));
+    fs.rmSync(f('log'), { force: true });
+    try {
+      const a = install();
+      assert.ok(fs.existsSync(f('held-at')), 'the hold was taken at the appliance build');
+      assert.equal(a.code, 1, a.out);
+      assert.equal(tail(a.out), `claude-vm-install: FAIL: the VM's to-do copies are not built: ${why} (no sync started for it); run install again once it ends`);
+      const L = log();
+      assert.ok(L.indexOf('systemctl start claude-vm-sync.timer') >= 0, L.join('\n'));
+      assert.ok(!L.includes('systemctl start claude-vm-sync.service'), L.join('\n'));
+    } finally { heldUndo(file); fs.rmSync(f('on-mfa'), { force: true }); }
   }
 });
 

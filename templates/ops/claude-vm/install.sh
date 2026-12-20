@@ -1054,10 +1054,11 @@ todo_check() {
 # keeps its copies (a warning), anything else needs them, so a FAIL, to be run again once the other ends (td_held).
 # Approach 2 fix round 2 item 2: the holds are decided again before each sync start (box-stop or another install may
 # have begun since the end above, during the appliance or between starts); one found there sets TDHOLD and ends the
-# loop the same way.
+# loop the same way, saying whether a sync had started before it (TDNONE, W174 point 2).
+TDNONE="no sync started for it"
 td_held() {
-  if [ -e "$VMENABLED" ] && [ "$CHANGED" = 0 ]; then echo "$NAME: warning: to-do copies not brought up to date: $TDHOLD (no sync started for it); run install again once it ends"
-  else fail "the VM's to-do copies are not built: $TDHOLD (no sync started for it); run install again once it ends"; fi
+  if [ -e "$VMENABLED" ] && [ "$CHANGED" = 0 ]; then echo "$NAME: warning: to-do copies not brought up to date: $TDHOLD ($TDNONE); run install again once it ends"
+  else fail "the VM's to-do copies are not built: $TDHOLD ($TDNONE); run install again once it ends"; fi
 }
 if [ "$DRY" = 0 ] && [ -n "$TDHOLD" ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
   td_held
@@ -1068,6 +1069,7 @@ elif [ "$DRY" = 0 ] && { [ ! -e "$VMENABLED" ] || ! todo_check; }; then
     # approach 2 fix round 2 (N1): the holds decided again before each start; box-stop or another install may have begun since the end above
     if lock_held "$RUN/box-stop.lock" -s; then TDHOLD="box-stop runs"; break
     elif another_install; then TDHOLD="another install is under way"; break; fi
+    TDNONE="no sync started once it began"
     timeout 300 systemctl start claude-vm-sync.service >/dev/null 2>&1 || true
     todo_check && break
   done
