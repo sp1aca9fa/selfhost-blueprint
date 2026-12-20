@@ -1283,10 +1283,11 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   const want = structuredClone(m.sandbox);
   // W157 D2: plus its own to-do list (the blueprint's: selfhost-blueprint-private), read and added
   // vm-bundle fix round 2 (spec criterion 6): and only its own list's id index folder (the global list's is the same here)
-  want.filesystem.allowRead = ['~/.nvm', '~/.gitconfig', '~/.config/git', '/opt/claude-vm/todo/selfhost-blueprint-private', '/opt/claude-vm/todo-ids/selfhost-blueprint-private'];
+  // A142: and the copy of its +folders (reports, builds), its own list's only
+  want.filesystem.allowRead = ['~/.nvm', '~/.gitconfig', '~/.config/git', '/opt/claude-vm/todo/selfhost-blueprint-private', '/opt/claude-vm/todo-more/selfhost-blueprint-private', '/opt/claude-vm/todo-ids/selfhost-blueprint-private'];
   assert.deepEqual(rest, want);
   assert.deepEqual(p.permissions, { defaultMode: 'acceptEdits', blockReadsOutsideWorkingDirectories: true, disableBypassPermissionsMode: 'disable',
-    additionalDirectories: ['/opt/claude-vm/todo/selfhost-blueprint-private'] });
+    additionalDirectories: ['/opt/claude-vm/todo/selfhost-blueprint-private', '/opt/claude-vm/todo-more/selfhost-blueprint-private'] });
   assert.equal(p.hooks, undefined);
   assert.equal(p.autoCompactEnabled, true);
   assert.equal(read(r('var/lib/claude-vm/setup.sha')), `${STAMP}\n`);
@@ -2017,10 +2018,11 @@ test('part 2a: the managed settings deny /opt/claude-vm/todo (writes; reads to t
   const m = json(cc('managed-settings.json'));
   assert.equal(m.permissions.additionalDirectories, undefined);
   assert.ok(m.sandbox.filesystem.denyWrite.includes('/opt/claude-vm/todo'));
-  // vm-bundle fix round 2: and the id indexes' folder, a sandbox deny only (each phone file allows its lists' folders)
-  assert.deepEqual(m.sandbox.filesystem.denyRead.slice(-2), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids']);
+  assert.ok(m.sandbox.filesystem.denyWrite.includes('/opt/claude-vm/todo-more'));
+  // vm-bundle fix round 2: and the id indexes' folder, a sandbox deny only (each phone file allows its lists' folders); A142: and the +folders' copy
+  assert.deepEqual(m.sandbox.filesystem.denyRead.slice(-3), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids', '/opt/claude-vm/todo-more']);
   assert.ok(!m.permissions.deny.some((x) => /todo-ids/.test(x)), m.permissions.deny.join(' '));
-  for (const x of ['Edit(//opt/claude-vm/todo)', 'Edit(//opt/claude-vm/todo/**)']) assert.ok(m.permissions.deny.includes(x), x);
+  for (const x of ['Edit(//opt/claude-vm/todo)', 'Edit(//opt/claude-vm/todo/**)', 'Edit(//opt/claude-vm/todo-more/**)']) assert.ok(m.permissions.deny.includes(x), x);
   // a Read() rule would be final under allowManagedPermissionRulesOnly: no phone file could open its own list
   assert.ok(!m.permissions.deny.some((x) => /^Read\(\/\/opt\/claude-vm\/todo/.test(x)), m.permissions.deny.join(' '));
   assert.ok(!fs.existsSync(cc('phone-settings.json')));
@@ -2079,7 +2081,8 @@ test('W157: each repo\'s phone file adds exactly its own to-do lists; stale and 
   assert.equal(setup().code, 0);
   assert.deepEqual(fs.readdirSync(r('etc/claude-code')).filter((x) => x.startsWith('phone')).sort(),
     ['phone-kanri.json', 'phone-saku.json', 'phone-selfhost-blueprint.json', 'phone-tora-v2.json']);
-  const want = { 'selfhost-blueprint': [L('selfhost-blueprint-private')], saku: [L('saku-private')], 'tora-v2': [L('tora-collectors')], kanri: [L('kanri'), L('selfhost-blueprint-private')] };
+  // A142: the global list's +folders (reports, builds) for the blueprint's sessions only, never Kanri's by the share
+  const want = { 'selfhost-blueprint': [L('selfhost-blueprint-private'), '/opt/claude-vm/todo-more/selfhost-blueprint-private'], saku: [L('saku-private')], 'tora-v2': [L('tora-collectors')], kanri: [L('kanri'), L('selfhost-blueprint-private')] };
   const base = ['~/.nvm', '~/.gitconfig', '~/.config/git'];
   // vm-bundle fix round 2 (spec criterion 6): each repo's own lists' id index folders, then the global list's (todo-file
   // --for global), never the bare folder nor another repo's list
@@ -2090,7 +2093,8 @@ test('W157: each repo\'s phone file adds exactly its own to-do lists; stale and 
     assert.deepEqual(p.permissions.additionalDirectories, dirs, repo);
     assert.deepEqual(p.sandbox.filesystem.allowRead, [...base, ...dirs, ...ids[repo]], repo);
     assert.ok(!p.sandbox.filesystem.allowRead.includes('/opt/claude-vm/todo-ids'), repo);
-    assert.deepEqual(p.sandbox.filesystem.denyRead.slice(-2), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids'], repo);
+    assert.deepEqual(p.sandbox.filesystem.denyRead.slice(-3), ['/opt/claude-vm/todo', '/opt/claude-vm/todo-ids', '/opt/claude-vm/todo-more'], repo);
+    if (repo !== 'selfhost-blueprint') assert.ok(!JSON.stringify(p).includes('todo-more/'), repo);
     assert.equal(fs.lstatSync(cc(`phone-${repo}.json`)).mode & 0o7777, 0o644, repo);
   }
   assert.ok(!(JSON.parse(read(cc('managed-settings.json'))).sandbox.filesystem.allowRead || []).includes('/opt/claude-vm/todo-ids'));

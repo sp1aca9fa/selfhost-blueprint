@@ -942,10 +942,14 @@ test('A142 todo: a +folder copied; bad entries in it left out and counted; missi
   const s1 = ghMove(PV, 'reports', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n', 'reports/a/plan.md': 'plan\n', 'reports/one.md': '1\n',
     'reports/with space.md': 'x\n', 'reports/CLAUDE.md': 'x\n', 'reports/.hidden': 'x\n', 'reports/big.bin': 'd'.repeat((1 << 20) + 1),
     'reports/b/c/d/e/deep.md': 'ok\n', 'reports/b/c/d/e/f/deeper.md': 'x\n' });
-  const note = () => read(opt('todo', PV, 'current/VM-COPY.txt'));
+  // the +folders are in a copy of their own (todo-more, which a share never reaches); the list's copy holds none
+  const note = () => read(opt('todo-more', PV, 'current/VM-COPY.txt'));
   let a = ops(['todo', PV, s1]);
   assert.equal(a.out, `todo ${PV} ${s1} installed (without builds)\n`);
-  const at = (p) => opt('todo', PV, 'current', p);
+  const at = (p) => opt('todo-more', PV, 'current', p);
+  assert.ok(!fs.existsSync(opt('todo', PV, 'current', 'reports')) && fs.existsSync(opt('todo', PV, 'current', 'global-actions.md')));
+  assert.equal(read(at('global-actions.md')), 'index\n');
+  assert.equal(fs.lstatSync(opt('todo-more')).mode & 0o7777, 0o755);
   assert.equal(read(at('reports/a/plan.md')), 'plan\n');
   assert.equal(read(at('reports/b/c/d/e/deep.md')), 'ok\n');
   for (const p of ['reports/with space.md', 'reports/CLAUDE.md', 'reports/.hidden', 'reports/big.bin', 'reports/a/link.md', 'reports/b/c/d/e/f']) assert.ok(!fs.existsSync(at(p)), p);

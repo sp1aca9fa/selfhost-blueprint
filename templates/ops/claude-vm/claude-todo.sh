@@ -53,13 +53,15 @@ if [ "$OP" = todos ]; then
   out="$(vm_cmd "todos $2" </dev/null | head -c 300000)" && rc=0 || rc=$?
   [ "$rc" != 255 ] || { echo "$NAME: cannot reach the VM"; exit 3; }
   [ "$rc" = 0 ] || fail "the VM did not answer 'todos $2' (exit $rc)"
-  n=0
+  n=0 bad=0
   while read -r k b x; do
-    [[ "$k" =~ $vkey ]] && isb64 "$b" && [ -z "$x" ] || { [ -z "$k" ] || echo "$NAME: a line of $2's to-dos skipped"; continue; }
+    [[ "$k" =~ $vkey ]] && isb64 "$b" && [ -z "$x" ] || { [ -z "$k" ] || bad=$((bad + 1)); continue; }
     [ "$n" -lt 20 ] || { echo "$NAME: over 20 to-dos for $2: the rest later"; break; }
     n=$((n + 1))
     echo "entry $k $b" >&3
   done <<<"$out"
+  # one line whatever their number: a VM taken over cannot bury the journal
+  [ "$bad" = 0 ] || echo "$NAME: $bad line(s) of $2's to-dos skipped"
   exit 0
 fi
 if [ "$OP" = todo-ok ]; then vm_cmd todo-ok </dev/null >/dev/null && echo ok >&3 || fail "the VM did not take todo-ok"; exit 0; fi
@@ -83,7 +85,8 @@ left() { echo $((END - SECONDS)); }
   okname "$REPO" && [[ "$k" =~ $vkey ]] && isb64 "$b" || fail "bad entry line"
   ENT+=("$k $REPO $b")
 done
-[ "${#ENT[@]}" = 0 ] || mapfile -t ENT < <(printf '%s\n' "${ENT[@]}" | sort)
+# in the order given: tick puts them in time order, with those that failed the filer or the gate (and newer ones for the
+# same item) last, so a few that hang the filer each minute starve no new one
 I=0
 # of: the item an entry names (its fifth line), or nothing. tapped: an approval came in since this run began.
 of() { [ "$1" = - ] || base64 -d <<<"$1" 2>/dev/null | tr -d '\0' | sed -nE '5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }

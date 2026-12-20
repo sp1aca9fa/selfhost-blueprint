@@ -344,7 +344,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   ends ` (without <path>)` (`claude-vm sync-status` shows `todo-without`). A leading `+` marks an optional folder (A142: the
   global row's `reports` and `builds`, which items name): at most 600 files and 8 MiB, left out and named like a `?` path when
   missing or larger; a link, a name that is not plain or a file over 1 MiB in it is left out alone, and `VM-COPY.txt` says how
-  many. Such a folder can never stop the list's copy. Each copy holds `VM-COPY.txt`: the
+  many. Such a folder can never stop the list's copy. The `+` folders go to a copy of their own,
+  `/opt/claude-vm/todo-more/<repo>/current/`, made first from the whole row (so a row refused there stops both, as
+  before); the list's copy holds none of them (A142 security review finding 3: Kanri's share of the global list does not
+  reach the setup's reports). Each copy holds `VM-COPY.txt`: the
   commit, its date (UTC) and the paths copied or left out, so a session knows the copy is GitHub's main as of
   then: the owner's last push, or for the global list also the last to-do the box filed (the managed CLAUDE.md says so); the id index carries the same `date`. Beside `current`, root
   writes `NOT-FILED-YET.txt`, the to-do entries the owner approved that the PC has not filed yet (vm-usage-todos
@@ -438,8 +441,9 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   (`/opt/claude-vm/todo/<list>`); `allowRead` also holds the id index folder of each of those lists and of
   the global list (`/opt/claude-vm/todo-ids/<list>`, the global list's for every repo: todo.conf's row whose first
   path is `global-actions.md`; never the bare `todo-ids` folder, vm-bundle fix round 2, criterion 6: a session
-  reads no other repo's main sha, commit date, ids or prefixes). The managed file adds no folder and puts
-  `/opt/claude-vm/todo` and `/opt/claude-vm/todo-ids` in `sandbox.filesystem.denyRead` only, never as a `Read()`
+  reads no other repo's main sha, commit date, ids or prefixes). A list whose row has a `+` folder also gives its own
+  repo's file (never a share) `/opt/claude-vm/todo-more/<list>`. The managed file adds no folder and puts
+  `/opt/claude-vm/todo`, `/opt/claude-vm/todo-ids` and `/opt/claude-vm/todo-more` in `sandbox.filesystem.denyRead` only, never as a `Read()`
   rule. Why (docs read 2026-12-17, CLI 2.1.349):
   - list keys merge across settings files, so a managed grant could not be narrowed by a repo's file
     (https://code.claude.com/docs/en/settings);
@@ -1347,14 +1351,19 @@ The owner's call (2026-12-21): "no tap for to-dos, keep it for code". So a phone
    answers with the changed files.
 4. The **gate** (`claude-todo.py`) makes the commit and reads it back from git, as if the filer were an enemy: one
    commit on GitHub's main, only the files that kind of entry may change, exactly this entry's line in the ledger
-   (`actions/vm-direct.txt`), every older line of text kept, and the list's check passed in a second filer.
+   (`actions/vm-direct.txt`), every older line of text kept, and the list's check passed in a second filer. It does
+   not take the filer's word for the text: it works out in Python, from the list on GitHub and the entry, the exact text
+   each changed file must hold (the item, the answer under its mark, the done line, the index lines between the
+   markers) and refuses anything else, so a filer that went wrong cannot slip in an owner line or a rule.
 5. It pushes that one commit to main (never forced), reads main back, and leaves the result in the VM: `filed <id>`,
    `refused <code>` (the entry's own fault, final) or `waiting <code>` (tried again each minute). The session's copy of the
    list follows within about 4 minutes.
 
 What an entry can do: add an item `V<n>` (group "From Claude's VM, not checked"), add a note that names an item, add an
 answer under a mark that says Claude reported it and the owner did not type it, or close an item (its text is kept in
-`actions/detail/`, its line in the done file). It can never change or remove an owner line, close an item
+`actions/detail/`, its line in the done file marked `closed from Claude's VM, not confirmed on the PC`; a PC session
+asks the owner again before it acts on such a close, or on such an answer, for anything that is the owner's to decide:
+`docs/claude-setup.md`, step 4). It can never change or remove an owner line, close an item
 whose owner line was not read, or close a decision that holds no answer. Every entry is a commit of its own on GitHub, so each can be
 undone on its own.
 

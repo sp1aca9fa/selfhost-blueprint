@@ -93,7 +93,7 @@ test('done: closed by the list\'s own done, its text kept in detail; not while a
   assert.deepEqual([r.code, r.id, r.kind, r.target], ['ok', 'A1', 'done', 'A1']);
   assert.equal(r.files['actions/A1.md'], null);
   assert.ok(r.files['actions/detail/A1.md'].includes(LIST['actions/A1.md']));
-  assert.ok(r.files['global-actions-done.md'].includes(`- ${DATE}: A1 (Run the backup): closed from Claude's VM (entry ${r.k}): It ran, all good.; detail: actions/detail/A1.md`));
+  assert.ok(r.files['global-actions-done.md'].includes(`- ${DATE}: A1 (Run the backup): closed from Claude's VM, not confirmed on the PC (entry ${r.k}): It ran, all good.; detail: actions/detail/A1.md`));
   assert.deepEqual(check(onDisk(apply(LIST, r.files))), []);
   says(run({ kind: 'done', note: 'A2' }), 'refused', 'owner-unread');
   says(run({ kind: 'done', note: 'D1' }), 'refused', 'no-answer');

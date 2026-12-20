@@ -41,8 +41,9 @@
   Read yours there with the Read tool. Another repo's list is refused here by design: do not try. Your
   own list's Read refused: say so in your reply, with the path.
 - The copy is as of GitHub's main (the owner's last push from the PC, and what the box filed since): its `VM-COPY.txt`
-  names that commit and its date (and the done file, when copied). The global list's copy also holds the setup's
-  `reports/` and `builds/`: an item naming `private/reports/<x>` means `reports/<x>` in that copy. Items changed on the PC and not pushed are on the PC
+  names that commit and its date (and the done file, when copied). A blueprint session also has the setup's `reports/` and
+  `builds/`, in a copy of their own: an item naming `private/reports/<x>` means
+  `/opt/claude-vm/todo-more/selfhost-blueprint-private/current/reports/<x>`. Items changed on the PC and not pushed are on the PC
   only.
 - Beside `current`, in your own list's folder, `/opt/claude-vm/todo/<repo>/NOT-FILED-YET.txt` holds the
   entries the owner approved that the PC has not filed yet: read it with the list (the Read tool) and
@@ -78,4 +79,5 @@
   else, or `todo-file` missing: put the item in your reply, written in full, and file it when the route is back.
 - Never run `actions-index.mjs` `new`, `done` or `build`, and never edit an actions file, its item files
   or the done files in this VM, in any repo or branch.
-- Never copy text from `/opt/claude-vm/todo/` into a tracked file of a public repo: it is private.
+- Never copy text from `/opt/claude-vm/todo/` or `/opt/claude-vm/todo-more/` into a tracked file of a public repo: it is
+  private.

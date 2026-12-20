@@ -1066,6 +1066,15 @@ test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a 
   const full = todos('app').map((x) => x[0]);
   assert.deepEqual(full.slice(0, 3), [K(31), K(70), K(30)]);
   assert.equal(full.length, 20);
+  // a done newer than its waiting answer stays behind it, among the last, never before it
+  put(K(80), 'vm-todo 1\nkey: x\nkind: answer\nprefix: D\nnote: D1\n---\nblue\n');
+  assert.equal(serve(`result app ${K(80)} waiting filer-failed`).status, 0);
+  put(K(81), 'vm-todo 1\nkey: x\nkind: done\nprefix: D\nnote: D1\n---\nok\n');
+  put(K(82), 'vm-todo 1\nkey: x\nkind: done\nprefix: A\nnote: A1\n---\nok\n');
+  const held = todos('app').map((x) => x[0]);
+  assert.ok(held.slice(0, 4).includes(K(82)), held.join());
+  assert.ok(!held.includes(K(81)) || held.indexOf(K(81)) > held.indexOf(K(80)), held.join());
+  assert.ok(!held.slice(0, 4).includes(K(81)), held.join());
   assert.ok(!fs.existsSync(join(RES(), '.todo-direct'))); // todos never says that filing works
   stamp();
   assert.deepEqual(fs.readdirSync(RES()).filter((n) => n.startsWith('.')), ['.todo-direct']);
@@ -1083,6 +1092,27 @@ test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a 
   fs.mkdirSync(RES(), { recursive: true });
   assert.deepEqual(todos('selfhost-blueprint'), []);
   for (const a of [['--verify-direct'], ['--verify-direct', 'x', 'new'], ['--verify-direct', '0123abcd', 'list']]) assert.equal(tf(WT('kanri'), a).status, 2, a.join(' '));
+});
+
+test('A142 security fix 2: a fetch planted in the git settings of a repo never runs, for todos and requests', () => {
+  const gd = join(vmdir('app'), '.git'), t = now(), mark = join(T, 'fetched');
+  const K = (i) => vk(t - 9000 + i, (0xabc000 + i).toString(16).padStart(16, '0'));
+  gdo(gd, 'update-ref', `refs/vm-todo/${K(1)}`, putBlob(gd, 'a real one'));
+  for (const [k, v] of [['core.repositoryformatversion', '1'], ['extensions.partialClone', 'evil'], ['remote.evil.promisor', 'true'],
+    ['remote.evil.url', `ext::touch ${mark}`], ['protocol.ext.allow', 'always']]) gdo(gd, 'config', k, v);
+  // a ref to an object that is not there: a git that may fetch lazily would ask the "promisor" for it
+  fs.writeFileSync(join(gd, 'refs/vm-todo', K(2)), `${'ab'.repeat(20)}\n`);
+  try {
+    const got = serve('todos app');
+    assert.equal(fs.existsSync(mark), false, got.stderr);
+    serve('requests app');
+    assert.equal(fs.existsSync(mark), false);
+  } finally {
+    fs.rmSync(join(gd, 'refs/vm-todo', K(2)), { force: true });
+    for (const k of ['extensions.partialClone', 'remote.evil.promisor', 'remote.evil.url', 'protocol.ext.allow']) gdo(gd, 'config', '--unset', k);
+    gdo(gd, 'config', 'core.repositoryformatversion', '0');
+  }
+  assert.ok(todos('app').some(([k]) => k === K(1)), 'todos still works');
 });
 
 test('todo-file W157: from saku, --for global passes from the index with the global copy unreadable; a missing, linked, writable or bad index refused', () => {
@@ -1245,7 +1275,7 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /never file it twice/);
   assert.doesNotMatch(md, /A blueprint phone session cannot file/);
   assert.match(md, /Never run `actions-index\.mjs` `new`, `done` or `build`/);
-  assert.match(md, /Never copy text from `\/opt\/claude-vm\/todo\/` into a tracked file of a public repo/);
+  assert.match(md, /Never copy text from `\/opt\/claude-vm\/todo\/` or `\/opt\/claude-vm\/todo-more\/` into a tracked file of a public repo/);
   // W159: setup to-dos to the global list, with the flag
   assert.match(md, /`todo-file new idea I "<title>" --for global`/);
   assert.match(md, /`todo-file note <id> --for global`/);
@@ -1254,5 +1284,5 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /Another repo's list is refused here by design: do not try/);
   assert.match(md, /a Kanri session: `\/opt\/claude-vm\/todo\/kanri\/current\/private\/ops\/actions\.md`, and the global actions/);
   // W171: what the copy is as of, and where to see it
-  assert.match(md, /The copy is as of GitHub's main \(the owner's last push from the PC, and what the box filed since\): its `VM-COPY\.txt`\s+names that commit and its date \(and the done file, when copied\)\. The global list's copy also holds the setup's\s+`reports\/` and `builds\/`: an item naming `private\/reports\/<x>` means `reports\/<x>` in that copy\. Items changed on the PC and not pushed are on the PC\s+only\./);
+  assert.match(md, /The copy is as of GitHub's main \(the owner's last push from the PC, and what the box filed since\): its `VM-COPY\.txt`\s+names that commit and its date \(and the done file, when copied\)\. A blueprint session also has the setup's `reports\/` and\s+`builds\/`, in a copy of their own: an item naming `private\/reports\/<x>` means\s+`\/opt\/claude-vm\/todo-more\/selfhost-blueprint-private\/current\/reports\/<x>`\. Items changed on the PC and not pushed are on the PC\s+only\./);
 });

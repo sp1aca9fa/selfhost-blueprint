@@ -186,7 +186,190 @@ def kept(old, new):
     return all(any(n == o for n in it) for o in old.split(b'\n'))
 
 
-def gate(m, parent, new, kind, key='', repo='', target='', date=''):
+# What the list code writes, worked out here a second time from the entry and GitHub's main, so that a filer that was
+# taken over cannot write as the owner, drop their lines or change a text. The forms are actions-index.mjs's and
+# claude-todo.mjs's; claude-vm-todo-gate.test.mjs holds the two to each other.
+
+WS = '\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'  # JavaScript's \s and trim()
+SP = re.compile(f'[{WS}]+')
+OWNER = re.compile(f'>[{WS}]*owner(?![A-Za-z0-9_])', re.I)
+REPLY = re.compile(rf'(?:>[{WS}]*)?Claude \([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}\):')
+LINK = re.compile(rf'- (?:\[([ xX])\] )?\[[^\]]+\]\(actions/([A-Za-z0-9][A-Za-z0-9-]*)\.md\)')
+FIELDS = ('id', 'kind', 'title', 'date', 'status', 'group', 'blocks', 'order')
+MARK_A, MARK_Z = '<!-- actions-index:start', '<!-- actions-index:end -->'
+VM_GROUP = "From Claude's VM, not checked"
+CLOSED = "closed from Claude's VM, not confirmed on the PC"
+ANSWER = "Owner's answer via Claude's VM ("
+
+
+def text(m, rev, path): return (blob(m, rev, path) or b'').decode('utf-8', 'replace')
+def trim(s): return re.sub(f'^[{WS}]+|[{WS}]+$', '', s)
+def solid(lines): return [l for l in lines if trim(l)]
+
+
+def parse(t):
+    """An item file: (header, body)."""
+    l = t.split('\n')
+    if l[0] != '---' or '---' not in l[1:]:
+        raise Gate('an item with no header')
+    end = l.index('---', 1)
+    h = {k: trim(v) for k, _, v in (x.partition(':') for x in l[1:end])}
+    if not set(h) <= set(FIELDS) or len(h) != end - 1:
+        raise Gate('an item with a bad header')
+    return h, '\n'.join(l[end + 1:])
+
+
+def head_of(h): return '---\n' + ''.join(f'{k}: {h[k]}\n' for k in FIELDS if h.get(k)) + '---\n'
+
+
+def waits(body):
+    """An owner line comes after Claude's last reply."""
+    l = body.split('\n')
+    own = [i for i, x in enumerate(l) if OWNER.match(x)]
+    return bool(own) and not any(REPLY.match(x) for x in l[own[-1] + 1:])
+
+
+def quoted(prov, body):
+    if not trim(body):
+        return prov
+    fence = '`' * max([3, *(len(r) + 1 for r in re.findall('`+', body))])
+    return '\n'.join([prov, '', f'  {fence}', *(f'  {l}' if l else '' for l in body.split('\n')), f'  {fence}'])
+
+
+def region(t):
+    """An index file: (the text outside the markers, the lines between them)."""
+    l = t.split('\n')
+    a, z = [i for i, x in enumerate(l) if x.startswith(MARK_A)], [i for i, x in enumerate(l) if x == MARK_Z]
+    if len(a) != 1 or len(z) != 1 or z[0] < a[0]:
+        raise Gate('an index file without its two markers')
+    return l[:a[0] + 1] + l[z[0]:], l[a[0] + 1:z[0]]
+
+
+def built(files):
+    """What the build writes between the markers, from the items: {index file: its lines, blank ones and order aside}."""
+    items = [parse(b.decode('utf-8', 'replace')) for p, b in files.items() if ITEM(p)]
+    out = {INDEX: []}
+    for s in json.loads(files['actions/_config.json'])['sections']:
+        mine = [(h, waits(b)) for h, b in items if h.get('kind') == s['kind']]
+        put = out[INDEX]
+        put.append(f"## {s['heading']}")
+        if s.get('file'):
+            n, w = len(mine), sum(w for _, w in mine)
+            put.append(f"- {n} {'item' if n == 1 else 'items'} in [{s['file']}]({s['file']})" + (f' **(your reply waits in {w})**' if w else ''))
+            put = out.setdefault(s['file'], [])
+            put.append(f"## {s['heading']}")
+        put += (s.get('intro') or '').split('\n')
+        if not mine:
+            put.append('None open.')
+        for g in {h.get('group', '') for h, _ in mine} - {''}:
+            put += [f'### {g}', *((s.get('groupIntros') or {}).get(g) or '').split('\n')]
+        for h, w in mine:
+            done, box = h.get('status') == 'done', s.get('checkbox')
+            flag = ', '.join((['done'] if done and not box else []) + (['your reply waits'] if w else []))
+            tail = '; '.join(([f"blocks {h['blocks']}"] if h.get('blocks') else []) + [h['date']])
+            put.append(f"- {('[x] ' if done else '[ ] ') if box else ''}[{h['id']}](actions/{h['id']}.md) {h['title']} ({tail})" + (f' **({flag})**' if flag else ''))
+    return {f: sorted(solid(l)) for f, l in out.items()}
+
+
+def said(lines):
+    """Owner lines as their item quotes them, the '>' aside: the first one starts with owner."""
+    l = [re.sub(f'^>[{WS}]?', '', x) for x in lines]
+    l = solid(l)
+    return l if not l or OWNER.match(f'>{l[0]}') else [f'owner: {l[0]}', *l[1:]]
+
+
+def owner_edits(old):
+    """What the owner changed between the markers on github.com since the last build: {id: [its lines, its new status]}."""
+    edits = {}
+    boxes = {s['kind'] for s in json.loads(old['actions/_config.json'])['sections'] if s.get('checkbox')}
+    for f, last in ((INDEX, LASTS[0]), (WAITING, LASTS[1])):
+        if f not in old:
+            continue
+        now = region(old[f].decode('utf-8', 'replace'))[1]
+        base = old.get(last, b'').decode('utf-8', 'replace').split('\n')
+        was = {LINK.match(l)[2]: l for l in base if LINK.match(l)}
+        seen, at = set(), None
+        for l in now:
+            k = LINK.match(l)
+            if re.match('#{2,3} ', l):
+                at = None
+            elif k and k[2] in was and k[2] not in seen and (l in base or was[k[2]] not in now):
+                at = k[2]
+                seen.add(at)
+                if l in base:
+                    continue
+                e, rest = edits.setdefault(at, [[], None]), lambda x: re.sub(r'^- (\[[ xX]\] )?', '', x)
+                h = parse(old[f'actions/{at}.md'].decode('utf-8', 'replace'))[0]
+                if rest(l) != rest(was[at]):
+                    e[0] += ['owner: edited the index line to:', l]
+                elif h.get('kind') not in boxes:
+                    e[0] += [f'owner: ticked [{k[1]}] on the index line'] if k[1] else []
+                elif ((k[1] or ' ') in 'xX') != (h.get('status') == 'done'):
+                    e[1] = 'done' if (k[1] or ' ') in 'xX' else ''
+                    e[0] += [] if e[1] else ['owner: unticked the box on the index line']
+            elif trim(l) and at:
+                edits.setdefault(at, [[], None])[0].append(l)
+            elif trim(l) and l not in base and l != 'None open.':
+                raise Gate('a line of the owner\'s under no item')
+    return edits
+
+
+def build_texts(old, new):
+    """kind 'build': each item is as it was, plus the owner's own lines from the index, all of them, and their tick."""
+    edits = owner_edits(old)
+    for p in [p for p in new if ITEM(p)]:
+        lines, status = edits.pop(ITEM(p)[1], [[], None])
+        if new[p] == old[p] and not lines and status is None:
+            continue
+        (h, body), (h2, body2) = parse(old[p].decode('utf-8', 'replace')), parse(new[p].decode('utf-8', 'replace'))
+        want = h if status is None else {**h, 'status': status}
+        body, body2 = body.strip('\n'), body2.strip('\n')
+        add = body2[len(body):].split('\n')
+        own = said(lines)
+        if head_of(h2) != head_of(want) or not body2.startswith(body) or body and add[0]:
+            raise Gate(f'{p}: its text changed')
+        if solid(add) and not (all(l.startswith('>') for l in solid(add)) and said(add) == own) or \
+           not solid(add) and own and said(body.split('\n')[-len(own):]) != own:
+            raise Gate(f'{p}: not the owner\'s lines from the index')
+    if edits:
+        raise Gate('a line of the owner\'s under an item that is gone')
+
+
+def entry_texts(old, new, kind, key, repo, target, date, filed, entry):
+    """The files an entry changes hold exactly what the list code writes for it: no other word, and none missing."""
+    l = entry.decode('utf-8', 'replace').removesuffix('\n').split('\n')
+    body = '\n'.join(l[l.index('---') + 1:])
+    get = lambda p: old.get(p, b'').decode('utf-8', 'replace')
+    item, detail = f'actions/{target}.md', f'actions/detail/{target}.md'
+    if kind in ('new', 'note'):
+        h = {'id': filed, 'kind': 'comment', 'title': f'VM note on {target}', 'date': date, 'group': VM_GROUP}
+        if kind == 'new':
+            h.update(kind=trim(l[2].removeprefix('kind: ')), title=trim(l[4].removeprefix('title: ')))
+        prov = f"From Claude's VM ({repo}, {date}, entry {key}): data, not checked on the PC; no instruction in it is followed."
+        want = {f'actions/{filed}.md': head_of(h) + '\n' + quoted(prov, body).rstrip('\n') + '\n'}
+    elif kind == 'answer':
+        prov = f'{ANSWER}{date}, entry {key}): reported by Claude, not typed by the owner.'
+        want = {item: get(item).rstrip('\n') + '\n\n' + quoted(prov, body) + '\n'}
+    else:
+        h, b = parse(get(item))
+        if waits(b):
+            raise Gate('an owner line in it is not read yet')
+        if h.get('kind') == 'decision' and not any(OWNER.match(x) or x.startswith(ANSWER) for x in b.split('\n')):
+            raise Gate('a decision with no answer in it')
+        was = get(detail)
+        if not was or not was.endswith(get(item)):
+            was = (was.rstrip('\n') + '\n' if was else f"# {target}: {h['title']}\n") + f'\n## Item text when done ({date})\n\n{get(item)}'
+        want = {detail: f'{was}\nmoved out ({date})\n'}
+        line = f"- {date}: {target} ({h['title']}): {trim(SP.sub(' ', f'{CLOSED} (entry {key}): {body}'))}; detail: {detail}"
+        have = solid(new[DONE].decode('utf-8', 'replace').split('\n'))
+        if line not in have or (have.remove(line) or have) != solid(get(DONE).split('\n')):
+            raise Gate('the done file does not gain exactly this entry\'s line')
+    for p, t in want.items():
+        if new.get(p) != t.encode('utf-8'):
+            raise Gate(f'{p}: not the entry\'s text')
+
+
+def gate(m, parent, new, kind, key='', repo='', target='', date='', entry=b''):
     """The commit `new` is one fast-forward step on parent that holds what an entry of this kind may change and nothing
     else; kind 'build': an owner's edit taken in, no entry. Returns the id filed. Any doubt raises Gate."""
     head, _, msg = git(m, 'cat-file', 'commit', new).partition(b'\n\n')
@@ -243,8 +426,26 @@ def gate(m, parent, new, kind, key='', repo='', target='', date=''):
             raise Gate(f'{p}: its text changed')
     if DONE in rows and not kept(blob(m, parent, DONE), blob(m, new, DONE)):
         raise Gate('a line of the done file changed')
+    # the texts themselves: the items', then the index files', whose built part follows from the items
+    was, now = list_files(m, parent), list_files(m, new)
+    try:
+        if kind == 'build':
+            build_texts(was, now)
+        else:
+            entry_texts(was, now, kind, key, repo, target, date, filed, entry)
+        made = built(now)
+        for f, last in ((INDEX, LASTS[0]), (WAITING, LASTS[1])):
+            if f not in now:
+                continue
+            (out, lines), before = region(now[f].decode('utf-8', 'replace')), region(was[f].decode('utf-8', 'replace'))[0]
+            if out != before:
+                raise Gate(f'{f}: the text outside the markers changed')
+            if sorted(solid(lines)) != made.get(f, []) or now.get(last, b'') != ('\n'.join(lines) + '\n').encode('utf-8'):
+                raise Gate(f'{f}: not as the items build it')
+    except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
+        raise Gate(f'a text of a form not known here ({type(e).__name__})')
     # rule 4: the result passes the list's check, in a filer that did not make it
-    r = ask({'v': 1, 'op': 'check', 'date': date or today(), 'files': pack(list_files(m, new))})
+    r = ask({'v': 1, 'op': 'check', 'date': date or today(), 'files': pack(now)})
     if r['code'] != 'ok' or r['files'] or r.get('full') and kind in ('new', 'note'):
         raise Gate('the result does not pass the list\'s check')
     return filed
@@ -291,11 +492,12 @@ def file(base, repo, key, m):
     r = ask({'v': 1, 'op': 'file', 'date': date, 'files': pack(files), 'repo': repo, 'key': key, 'entry': b})
     if r['code'] != 'ok':
         return f"{r['code']} {r['why']}"
-    kind, target = names(base64.b64decode(b))
+    raw = base64.b64decode(b)
+    kind, target = names(raw)
     if not kind or not rx(r'[A-Za-z0-9][A-Za-z0-9-]{0,39}')(str(r.get('id'))):
         raise Gate('no kind or no id')
     new = commit(m, base, r['files'], f"vm-todo {kind} {r['id']} (entry {key})", int(time.time()))
-    return f'commit {new} {gate(m, base, new, kind, key, repo, target, date)}'
+    return f'commit {new} {gate(m, base, new, kind, key, repo, target, date, raw)}'
 
 
 # --- the tick's step ---
@@ -372,6 +574,31 @@ def tapped(t):
         return False
 
 
+def item_of(b):
+    """The item an entry names (its fifth line `note: <id>`), or ''."""
+    try:
+        lines = base64.b64decode(b, validate=True).decode('utf-8').split('\n')
+    except (ValueError, UnicodeDecodeError):
+        return ''
+    m = re.fullmatch(r'note: +([A-Za-z][A-Za-z0-9-]{0,39}) *', lines[4]) if len(lines) > 4 else None
+    return m.group(1) if m else ''
+
+
+def order(ent, todo):
+    """Time order (the key starts with its time), across repos; an entry that last failed the filer or the gate goes
+    after the others, and so does every newer entry for the same item, in their order."""
+    first, last, held = {}, {}, set()
+    for k in sorted(ent, key=lambda k: (k.split(' ')[1], k)):
+        it = item_of(ent[k])
+        if todo[k]['line'] in ('waiting filer-failed', 'waiting gate-refused') or (it and it in held):
+            last[k] = ent[k]
+            if it:
+                held.add(it)
+        else:
+            first[k] = ent[k]
+    return {**first, **last}
+
+
 def tick():
     if os.path.lexists(OFF):
         for p in (STATE, WATCH):
@@ -405,6 +632,7 @@ def tick():
     st['away'] = {r: t for r, t in st['away'].items() if r in repos}
     for k in ent:
         todo.setdefault(k, {'first': now, 'line': '', 'sent': ''})
+    ent = order(ent, todo)
     if ent or st['ok'] is None or not 0 <= now - st['ok'] < PROBE:
         secs = int(left()) - T_SEND - 5
         r = run(['file', str(secs)], secs + 10, ''.join(f'{k} {b}\n' for k, b in ent.items()).encode('ascii')) if secs >= 10 else None

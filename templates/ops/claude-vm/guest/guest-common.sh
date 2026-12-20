@@ -214,10 +214,12 @@ todo_line() { local i; for i in "${!TODOR[@]}"; do [ "${TODOR[$i]}" != "$1" ] ||
 # The flat index files of before, <list>.json and their .<list>.json.new temporaries, are removed: root's derived
 # files, rebuilt by the next todo run from the copy (no stored data); a link is removed, never followed (find -P).
 todo_dirs() {
-  local x="$OPT/todo" y="$OPT/todo-ids"
+  local x="$OPT/todo" y="$OPT/todo-ids" z
   install -d -m 755 "$OPT" || fail "cannot make ${OPT#"$R"}"
-  [ ! -L "$x" ] || fail "${x#"$R"} is a link"
-  install -d -m 755 "$x" && chmod 755 "$x" || fail "cannot make ${x#"$R"}"
+  for z in "$x" "$OPT/todo-more"; do
+    [ ! -L "$z" ] || fail "${z#"$R"} is a link"
+    install -d -m 755 "$z" && chmod 755 "$z" || fail "cannot make ${z#"$R"}"
+  done
   [ -L "$x/pending" ] || [ ! -d "$x/pending" ] || rmdir "$x/pending" 2>/dev/null || true
   [ ! -L "$y" ] || fail "${y#"$R"} is a link"
   install -d -m 755 "$y" && chmod 755 "$y" || fail "cannot make ${y#"$R"}"

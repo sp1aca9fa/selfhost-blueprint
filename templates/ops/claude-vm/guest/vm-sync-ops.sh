@@ -147,10 +147,23 @@ if [ "$OP" = todo ]; then
   todo_dirs
   install -d -m 755 "$VMSTATE" || fail "cannot make ${VMSTATE#"$R"}"
   read -ra pa <<<"$p" # W171: no glob (a ?path)
-  s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" "${pa[@]}" 2>&1)" || s=$?
+  # A142 (security review finding 3): the +folders (reports, builds) go to a copy of their own, $OPT/todo-more, which
+  # only the list's own repo's phone file may read (vm-settings.py); the list's copy, which TODO_SHARE also gives to
+  # another repo's sessions, holds none of them. That copy is made first, from the whole row (its checks as before:
+  # a row it refuses stops here, the list's copy untouched); what it went without names the list's too.
+  li=("${pa[@]:0:2}") w=""
+  for x in "${pa[@]:2}"; do [ "${x:0:1}" = + ] || li+=("$x"); done
+  if [ "${#li[@]}" != "${#pa[@]}" ]; then
+    install -d -m 755 "$VMSTATE/more" || fail "cannot make ${VMSTATE#"$R"}/more"
+    s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo-more" "$VMSTATE/more" "${pa[@]}" 2>&1)" || s=$?
+    o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
+    [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)(\ \(without\ [^()]+\))?$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
+    w="${BASH_REMATCH[2]}"
+  fi
+  s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" "${li[@]}" 2>&1)" || s=$?
   o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
   [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)(\ \(without\ [^()]+\))?$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
-  c="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  c="${BASH_REMATCH[1]}${w:-${BASH_REMATCH[2]}}"
   if [ -n "$in$bad" ]; then
     # Its own time limits (a session can put a FIFO where an object was): GT ends that git, 60 s the whole step.
     s=3 o=""

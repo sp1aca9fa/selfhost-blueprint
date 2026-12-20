@@ -344,8 +344,8 @@ def main(argv):
     if fs.get("denyWrite"):
         die(f"{base} already lists denyWrite paths: they are generated here")
     if todo:
-        deny_write.append(todo)
-        dirs.add(todo)
+        deny_write += [todo, todo + "-more"]
+        dirs.update((todo, todo + "-more"))
     fs["denyWrite"] = deny_write
     perms = managed.setdefault("permissions", {})
     rules = list(perms.get("deny", []))
@@ -363,7 +363,7 @@ def main(argv):
             rules.append(f"Read({r}/**)")
     perms["deny"] = list(dict.fromkeys(rules))
     if todo:
-        fs["denyRead"] = list(fs.get("denyRead", [])) + [todo, todo + "-ids"]  # after the Read() rules: a sandbox deny only
+        fs["denyRead"] = list(fs.get("denyRead", [])) + [todo, todo + "-ids", todo + "-more"]  # after the Read() rules: a sandbox deny only
 
     phone = json.loads(json.dumps({"sandbox": sb}))
     merge(phone["sandbox"], add.get("sandbox", {}), "sandbox")
@@ -372,12 +372,13 @@ def main(argv):
             phone[k] = v
     outs = [(out_m, managed), (out_p, phone)]
     if phones:
-        lists, glob = todo_lists(conf, shares) if todo else ({}, None)
+        lists, glob, mine = todo_lists(conf, shares) if todo else ({}, None, {})
         for name, kind, parent, sub, mod in repos(conf):
             if parent is None:
                 own = json.loads(json.dumps(phone))
                 if todo:
-                    paths = [f"{todo}/{x}" for x in lists.get(name, [])]
+                    # A142: <todo>-more/<L> (its reports and builds) only for L's own repo, never by a share
+                    paths = [f"{todo}/{x}" for x in lists.get(name, [])] + [f"{todo}-more/{x}" for x in mine.get(name, [])]
                     own.setdefault("permissions", {})["additionalDirectories"] = paths
                     a = own["sandbox"].setdefault("filesystem", {}).setdefault("allowRead", [])
                     ids = [f"{todo}-ids/{x}" for x in lists.get(name, []) + ([glob] if glob else [])]
@@ -398,12 +399,13 @@ def todo_lists(conf, shares):
     """{top-level repo: [its lists]} (W157 D2): each todo.conf row L goes to L itself when L is a top-level repo,
     else to L's parent in repos.conf; then each --todo-share L:S. A share naming a list not in todo.conf or a repo
     that is not a top-level row of repos.conf stops the settings. Also returns the global list: the one row whose
-    first path is GLOBAL_INDEX, when exactly one such row is a list here (else None)."""
+    first path is GLOBAL_INDEX, when exactly one such row is a list here (else None), and {top-level repo: its own
+    lists}, the shares left out (A142: only those get <todo>-more)."""
     rows = repos(conf)
     top = [n for n, k, p, s, m in rows if p is None]
     parent = {n: p for n, k, p, s, m in rows}
     path = os.path.join(os.path.dirname(conf), "todo.conf")
-    names, first = [], {}
+    names, first, plus = [], {}, set()
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -411,14 +413,18 @@ def todo_lists(conf, shares):
                 if w and not w[0].startswith("#"):
                     names.append(w[0])
                     first.setdefault(w[0], w[1] if len(w) > 1 else "")
+                    if any(x.startswith("+") for x in w[1:]):
+                        plus.add(w[0])
     except OSError as e:
         die(f"cannot read {path}: {e.strerror}")
     kind = {n: k for n, k, p, s, m in rows}
-    out = {}
+    out, mine = {}, {}
     for n in [x for x in names if x in kind]:  # a list this VM does not clone is skipped, as read_todo does
         if kind[n] != "private":
             die(f"{path}: {n} is not a private repo in {conf}")
         out.setdefault(n if parent[n] is None else parent[n], []).append(n)
+        if n in plus:  # its +folders' copy (vm-sync-ops todo): only a row with one has it
+            mine.setdefault(n if parent[n] is None else parent[n], []).append(n)
     for n, s in shares:
         if n not in names or n not in kind:
             die(f"--todo-share {n}:{s}: {n} is not a list in {path}")
@@ -427,7 +433,7 @@ def todo_lists(conf, shares):
         if n not in out.setdefault(s, []):
             out[s].append(n)
     glob = [n for n in names if first.get(n) == GLOBAL_INDEX]
-    return out, glob[0] if len(glob) == 1 and glob[0] in kind else None
+    return out, glob[0] if len(glob) == 1 and glob[0] in kind else None, mine
 
 
 def merge(into, extra, where):

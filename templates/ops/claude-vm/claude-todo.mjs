@@ -124,7 +124,7 @@ function fileOne(ix, { repo, key, date, entry }) {
       refuse(`${e.note} is a decision with no answer in it`, undefined, 'no-answer');
     }
     if (!config.doneHeadings?.[item.header.kind]) refuse(`no done heading for kind ${item.header.kind}`, undefined, 'kind-not-taken');
-    A.doneItem(ix, e.note, `closed from Claude's VM (entry ${key}): ${e.body}`, { today: date });
+    A.doneItem(ix, e.note, `closed from Claude's VM, not confirmed on the PC (entry ${key}): ${e.body}`, { today: date });
   }
   return { kind, id: e.note, target: e.note };
 }

@@ -44,7 +44,11 @@ set -euo pipefail
 NAME=vm-git-serve
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
 fail() { echo "$NAME: FAIL: $*" >&2; exit 1; }
+# No transport and no fetch of a missing object: a "promisor" remote in the repo's own config would run its command here.
+# (GIT_ALLOW_PROTOCOL, not protocol.allow: the repo's config can widen that one. It is what stops it on the VM's git 2.43;
+# GIT_NO_LAZY_FETCH, from git 2.44, also stops the fetch itself.)
 G=(env -i "PATH=$PATH" HOME=/nonexistent LANG=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+  GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
   "$GITREAL" -c 'safe.directory=*' -c core.hooksPath=/dev/null -c core.fsmonitor=false)
 TU=3600 TB=1500 TG=300
 [ -z "$R" ] || [ -z "${VM_GIT_SERVE_TEST:-}" ] || { [[ "$VM_GIT_SERVE_TEST" =~ ^[1-9][0-9]{0,3}$ ]] || fail "VM_GIT_SERVE_TEST is not 1-9999"; TU=$VM_GIT_SERVE_TEST TB=$TU TG=$TU; }
@@ -137,9 +141,11 @@ result() {
   find "$dir" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9]{10}-[0-9a-f]{16}' ! -name "$1" -printf '%T@ %f\n' |
     sort -rn | tail -n +600 | while read -r _ x; do rm -f -- "$dir/$x"; done
 }
+# item: the item an entry names (its fifth line `note: <id>`), or nothing.
+item() { [ "$1" = blob ] && [ "$2" -ge 1 ] && [ "$2" -le 8192 ] && { gt "$TG" -C "$d" cat-file blob "$3" 2>/dev/null || true; } | sed -nE '5s/^note: +([A-Za-z][A-Za-z0-9-]{0,39}) *$/\1/p'; }
 # todos: the entries with no final result yet (header). A git that fails or times out ends the op with its code.
 todos() {
-  local refs ref typ size sha k l b n=0 first=() last=()
+  local refs ref typ size sha k l b it n=0 first=() last=() held=" "
   refs="$(gt "$TG" -C "$d" for-each-ref --sort=refname --format='%(refname) %(objecttype) %(objectsize) %(objectname)' refs/vm-todo/)" || { k=$?; echo "$NAME: cannot list refs/vm-todo in $repo" >&2; exit "$k"; }
   while read -r ref typ size sha; do
     [[ "$ref" =~ ^refs/vm-todo/$vkey$ ]] || continue
@@ -148,8 +154,15 @@ todos() {
     case "$l" in
       "filed "* | "refused "*) ;;
       # one that waits for a reason of its own comes after the others: 20 of them never hide the done that makes room
-      "waiting list-full" | "waiting filer-failed" | "waiting gate-refused") last+=("$k $typ $size $sha") ;;
-      *) first+=("$k $typ $size $sha") ;;
+      "waiting list-full" | "waiting filer-failed" | "waiting gate-refused")
+        last+=("$k $typ $size $sha")
+        it="$(item "$typ" "$size" "$sha")" || it=""
+        [ -z "$it" ] || held="$held$it " ;;
+      # and so does a newer entry for the same item: a done never goes out before the answer that waits
+      *)
+        it=""
+        [ "$held" = " " ] || { it="$(item "$typ" "$size" "$sha")" || it=""; }
+        if [ -n "$it" ] && [[ "$held" == *" $it "* ]]; then last+=("$k $typ $size $sha"); else first+=("$k $typ $size $sha"); fi ;;
     esac
   done <<<"$refs"
   for l in ${first[@]+"${first[@]}"} ${last[@]+"${last[@]}"}; do
