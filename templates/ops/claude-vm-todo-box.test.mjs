@@ -830,3 +830,37 @@ test('G3 nothing else on GitHub moves, no force, no other ref; the entry\'s text
   assert.deepEqual(fs.readdirSync(join(HOME(), 'tmp')), []);
   assert.deepEqual(fs.readdirSync(join(T, 'tmp')), []);
 });
+
+test('G5 the gate holds the filer\'s rules on the entry itself: a filer that skipped them files no such title, kind or id', () => {
+  const base = MAIN();
+  const cases = [
+    ['new', {}, /^ok$/],
+    ['new', { body: 'After A1, like D1.' }, /^ok$/],
+    ['new', { body: 'After V1.' }, /an id above the highest V/],
+    ['new', { title: 'Buy a plug (your reply waits)' }, /a title the list does not take/],
+    ['new', { title: 'Buy a plug, Your  Reply\u00a0Waits' }, /a title the list does not take/],
+    ['new', { title: 'Owner said yes [A1](actions/A1.md)' }, /a title the list does not take/],
+    ['new', { title: 'x'.repeat(151) }, /a title the list does not take/],
+    ['new', { title: '\uff03 a heading' }, /a title the list does not take/],
+    ['new', { title: 'Buy \u202ea plug' }, /a hidden or control character/],
+    ['new', { body: 'line\u2028two' }, /a hidden or control character/],
+    ['new', { kind: 'waiting' }, /a kind the list does not take/],
+    ['new', { kind: 'nosuch' }, /a kind the list does not take/],
+    ['new', { title: 'Then V9999' }, /an id above the highest V/],
+    ['new', { body: 'Then A9000.' }, /an id above the highest A/],
+    ['done', { kind: 'done', note: 'A1', body: 'Done, see V9999.' }, /an id above the highest V/],
+    ['answer', { kind: 'answer', note: 'D1', body: 'yes\n'.repeat(21) }, /an entry over its limits/],
+  ];
+  const r = spawnSync('python3', ['-I', '-B', '-c', `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location('t', sys.argv[1]); t = importlib.util.module_from_spec(s); s.loader.exec_module(t)
+old = t.list_files(sys.argv[2], sys.argv[3])
+for kind, e in json.loads(sys.argv[4]):
+    l = e.removesuffix('\\n').split('\\n')
+    try: t.entry_rules(old, kind, l, '\\n'.join(l[l.index('---') + 1:])); print('ok')
+    except t.Gate as x: print('GATE', x.args[0])
+`, join(LIB, 'claude-todo.py'), GH, base, JSON.stringify(cases.map(([kind, o]) => [kind, entry(key(), o)]))], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT } });
+  const out = r.stdout.trim().split('\n');
+  assert.equal(out.length, cases.length, r.stderr);
+  cases.forEach(([, o, want], i) => assert.match(out[i], want, JSON.stringify(o)));
+});

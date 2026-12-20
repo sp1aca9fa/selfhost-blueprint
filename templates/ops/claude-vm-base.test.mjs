@@ -978,6 +978,23 @@ test('A142 todo: a +folder copied; bad entries in it left out and counted; missi
   }
 });
 
+// A142 re-review finding 2: a list copy made before the +folders had their own copy still holds reports/. Once the
+// list moves, the previous copy keeps no path the row does not name, and neither does the current one.
+test('A142 todo: the previous copy of a list loses what the row no longer names (reports/ from before todo-more)', () => {
+  todoSetup(`${PV} global-actions.md actions +reports`);
+  const s1 = ghMove(PV, 'one', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n', 'reports/r.md': 'r\n' });
+  assert.equal(ops(['todo', PV, s1]).out, `todo ${PV} ${s1} installed\n`);
+  for (const p of ['reports/old.md', 'stray.md']) { fs.mkdirSync(dirname(opt('todo', PV, s1, p)), { recursive: true }); fs.writeFileSync(opt('todo', PV, s1, p), 'old\n'); }
+  const s2 = ghMove(PV, 'two', { 'actions/A2.md': 'a2\n' });
+  assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} installed\n`);
+  assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s2);
+  for (const c of [s1, s2]) {
+    assert.ok(!fs.existsSync(opt('todo', PV, c, 'reports')) && !fs.existsSync(opt('todo', PV, c, 'stray.md')), c);
+    assert.equal(read(opt('todo', PV, c, 'actions/A1.md')), 'a1\n', c);
+  }
+  assert.equal(read(opt('todo-more', PV, 'current/reports/r.md')), 'r\n');
+});
+
 // vm-bundle fix round 1 item 6: an optional ?path that is a link at the sha, or under a part that is a file, is left
 // out with its reason in VM-COPY.txt; the required paths still install. Item 5: a same-sha rebuild whose path list
 // drops a path removes that path's files and emptied folders; VM-COPY.txt and the index are rebuilt.

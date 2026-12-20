@@ -448,6 +448,28 @@ def read_note(dest):
     return (named, without, date) if date else None
 
 
+def prune(top, names):
+    """A142 re-review finding 2: a to-do copy holds only the row's paths and its note. A path the row no longer names
+    (the + folders, since they went to their own copy) leaves the current and the previous copy, so no other
+    session's grant keeps reading it."""
+    if not os.path.isdir(top) or os.path.islink(top):
+        return
+    keep = set(names) | {COPY_NOTE}
+
+    def walk(d, rel):
+        for n in os.listdir(d):
+            r, p = rel + n, os.path.join(d, n)
+            if r in keep or any(r.startswith(k + "/") for k in keep):
+                continue
+            if os.path.isdir(p) and not os.path.islink(p) and any(k.startswith(r + "/") for k in keep):
+                walk(p, r + "/")
+            elif os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+    walk(top, "")
+
+
 def todo_main(gitdir, sha, repo, root, state, paths):
     """The to-do copy of one private repo (P-8: <root>/<repo> made 755, a link refused)."""
     if not HEX.match(sha):
@@ -491,6 +513,9 @@ def todo_main(gitdir, sha, repo, root, state, paths):
         files[COPY_NOTE] = todo_note(sha, date, names, skipped, partly)
     tail = f" (without {', '.join(without)})" if without else ""
     finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}", tail, replace={COPY_NOTE})
+    for c in {sha, old} - {None}:
+        if HEX.match(c):
+            prune(os.path.join(out, c), names)
     put_index(os.path.join(os.path.dirname(root), "todo-ids"), repo, id_index(here, names, sha, date))
     return 0
 

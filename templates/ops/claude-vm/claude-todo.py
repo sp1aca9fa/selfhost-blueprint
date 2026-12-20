@@ -14,7 +14,7 @@ answer came from an enemy. refused = the entry's own fault, final. waiting = the
 each minute, and claude-vm-check alerts after 30 minutes (not for the day's cap).
 Off switch: /etc/selfhost-box/claude-push/todo-off (any content): nothing is asked or filed, the VM's stamp goes stale
 and its sessions fall back to the tap. A first line `by install ...` alerts daily; the owner's does not."""
-import base64, binascii, json, os, re, signal, socket, stat, subprocess, sys, time
+import base64, binascii, json, os, re, signal, socket, stat, subprocess, sys, time, unicodedata
 
 R = os.environ.get('BOX_ROOT', '')
 HOME = R + '/var/lib/claude-push'
@@ -188,7 +188,7 @@ def kept(old, new):
 
 # What the list code writes, worked out here a second time from the entry and GitHub's main, so that a filer that was
 # taken over cannot write as the owner, drop their lines or change a text. The forms are actions-index.mjs's and
-# claude-todo.mjs's; claude-vm-todo-gate.test.mjs holds the two to each other.
+# claude-todo.mjs's; the box tests (claude-vm-todo-box.test.mjs, G1 to G5) hold the two to each other.
 
 WS = '\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'  # JavaScript's \s and trim()
 SP = re.compile(f'[{WS}]+')
@@ -335,10 +335,53 @@ def build_texts(old, new):
         raise Gate('a line of the owner\'s under an item that is gone')
 
 
+VM_KINDS = ('step', 'decision', 'comment', 'idea')    # actions-ingest.mjs VM_KINDS
+TITLE_BAD = re.compile(r'[\[\]*<>|\\`]')
+
+
+def hidden(t):
+    """actions-ingest.mjs HIDDEN: a control, format or line/paragraph separator character, or one that shows as blank."""
+    return any(unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or c in '\u115f\u1160\u3164\uffa0\u2800' for c in t)
+
+
+def highest(old, p):
+    """actions-index.mjs highestId over the list as it was: item and detail ids, and every <p><n> of its texts."""
+    texts = [v.decode('utf-8', 'replace') for k, v in old.items() if '/' not in k]
+    ids = [m[1] for k in old if (m := ITEM(k) or DETAIL(k))] + [x for t in texts for x in re.findall(rf'\b{p}\d+\b', t, re.A)]
+    return max([n for x in ids if (m := re.fullmatch(rf'{p}(\d+)', x)) and (n := int(m[1])) < 10000], default=0)
+
+
+def entry_rules(old, kind, l, body):
+    """The filer's rules on the entry itself (parseEntry, guardItem, guardIds), held again here: a filer that skipped
+    them would otherwise put a title or an id in the list that the honest one refuses."""
+    if any(hidden(x) for x in l[1:6] + body.split('\n')):
+        raise Gate('a hidden or control character in the entry')
+    lines = body.split('\n')
+    if len(lines) > 20 or len(body.encode('utf-8')) > 4096 or any(len(x) > 300 for x in lines):
+        raise Gate('an entry over its limits')
+    texts = [body]
+    if kind == 'new':
+        t, k = trim(l[4].removeprefix('title: ')), trim(l[2].removeprefix('kind: '))
+        n = unicodedata.normalize('NFKC', t)
+        if not t or len(t.encode('utf-16-le')) // 2 > 150 or TITLE_BAD.search(t) or TITLE_BAD.search(n) or n.startswith('#') \
+           or 'your reply waits' in SP.sub(' ', n.lower()):
+            raise Gate('a title the list does not take')
+        conf = json.loads(old['actions/_config.json'])
+        if k == 'waiting' or k not in conf.get('vmKinds', VM_KINDS) or k not in {x['kind'] for x in conf['sections']}:
+            raise Gate('a kind the list does not take from the VM')
+        texts.append(t)
+    ps = {'V'} | {m[1] for k in old if (m := ITEM(k) or DETAIL(k)) and (m := re.fullmatch(r'([A-Za-z][A-Za-z-]*)[0-9]+', m[1]))}
+    for p in ps:
+        top = highest(old, p)
+        if any(int(n) > top for x in texts for n in re.findall(rf'\b{p}(\d+)\b', x, re.A)):
+            raise Gate(f'an id above the highest {p}')
+
+
 def entry_texts(old, new, kind, key, repo, target, date, filed, entry):
     """The files an entry changes hold exactly what the list code writes for it: no other word, and none missing."""
     l = entry.decode('utf-8', 'replace').removesuffix('\n').split('\n')
     body = '\n'.join(l[l.index('---') + 1:])
+    entry_rules(old, kind, l, body)
     get = lambda p: old.get(p, b'').decode('utf-8', 'replace')
     item, detail = f'actions/{target}.md', f'actions/detail/{target}.md'
     if kind in ('new', 'note'):
