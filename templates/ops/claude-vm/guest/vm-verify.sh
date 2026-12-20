@@ -1832,7 +1832,7 @@ cmdcheck() { # <scan output or empty> <why when not scanned>
 # new read; only on the trust prompt still showing the Yes line and no consent text. Every read, the one before Enter
 # too, must still show the trust prompt and no consent text (vm-bundle fix round 1 item 2: a consent dialog drawn under
 # a Yes line is never answered). Otherwise no Enter: a FAIL with that screen. The line Enter was sent on is printed. rehearse.mjs --interactive drives claude by the same SELP, YESP and TRUSTMOVES (kept equal by
-# claude-vm-guest.test.mjs).
+# claude-vm-guest.cases.mjs).
 SELP='❯'
 YESP='([0-9]+[.] *)?Yes, I trust this folder'
 TRUSTMOVES=2

@@ -110,7 +110,7 @@ const realOut = stub.st.issued.some((v) => all.includes(v)) ? 'FAIL a real value
 console.log(`rehearse: ${lines()[0]?.mode} (stub upstream), leak ${last}; real values: ${realOut}`);
 fs.rmSync(T, { recursive: true, force: true });
 // W173 (criterion 3): vm-verify's interactive check, rehearsed. TRUST, CONSENT and DIALOG are vm-verify.sh's own patterns
-// (kept equal by claude-vm-guest.test.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog,
+// (kept equal by claude-vm-guest.cases.mjs): Enter is sent only on the workspace trust prompt, never on a consent dialog,
 // and only once the prompt's marker (SEL) stands before its Yes line (YES) on one row, moved there by Down (TRUSTMOVES
 // at most): vm-verify's own select, with the same patterns and count. The terminal is a pty read by drive() into a
 // terminal grid of the pty's size (vm-bundle approach 2, rereview 2 finding 4): "the screen" is the grid's rows, as

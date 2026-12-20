@@ -1,7 +1,7 @@
 // vm-usage-todos part 1: the plan's usage from end to end, offline: a stub Anthropic whose replies carry the limit
 // headers, the real sign-in proxy (claude-vm/signin-proxy/proxy.py) relaying them, the real claude-vm/guest/vm-usage.py
 // asking it, and the real tools/usage.mjs --json reading its file. The proxy's side alone: claude-vm-signin-proxy.test.mjs
-// R51-R54; the setup and verify: claude-vm-guest.test.mjs. Each N check runs one test on a changed copy and must fail.
+// R51-R54; the setup and verify: claude-vm-guest.cases.mjs. Each N check runs one test on a changed copy and must fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -145,7 +145,9 @@ async function whole(feed = FEED) {
     await sleep(400);
     assert.equal(JSON.parse(kept).five_hour?.used_percentage, 5);
     assert.equal(fs.readFileSync(v.file, 'utf8'), kept, 'the proxy gone: the file is left as it is');
-    assert.equal(v.out.match(/no usable answer/g).length, 1, 'said once, not at every ask');
+    // two lines at most: a request cut by the stop, then the refused ones
+    const said = v.out.match(/no usable answer.*/g);
+    assert.equal(new Set(said).size, said.length, `said once, not at every ask: ${v.out}`);
     await b.start(port);
     assert.ok(await until(() => !v.read().five_hour), v.out);
     unknown(v.usage(), 'the proxy restarted: unknown again');

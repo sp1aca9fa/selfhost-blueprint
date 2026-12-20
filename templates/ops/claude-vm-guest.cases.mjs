@@ -4,7 +4,7 @@
 // bare repos under $FAKE/remotes; a push is refused as GitHub refuses a read-only key), id, systemctl,
 // systemd-tmpfiles, chown, apparmor_parser, bwrap, curl; node, corepack and claude are fake programs in the
 // fake home. Real: git, ssh-keygen, python3, coreutils.
-import { test, before, after, beforeEach, afterEach } from 'node:test';
+import { test as nodeTest, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -14,6 +14,16 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
+// The tests run one after another for about 40 minutes, so claude-vm-guest-<n>.test.mjs (1 to 8) each run every
+// 8th test, side by side. This file given to node --test by name runs them all (with --test-name-pattern: some).
+const [PART, PARTS] = globalThis.GUEST_PART || [1, 1];
+let seq = 0;
+const test = (name, fn) => { if (seq++ % PARTS === PART - 1) nodeTest(name, fn); };
+nodeTest(`guest tests, part ${PART} of ${PARTS}: every part has its file`, () => {
+  const want = Array.from({ length: 8 }, (_, i) => `claude-vm-guest-${i + 1}.test.mjs`);
+  assert.deepEqual(fs.readdirSync(OPS).filter((f) => /^claude-vm-guest-\d+\.test\.mjs$/.test(f)).sort(), want);
+  for (const [i, f] of want.entries()) assert.match(fs.readFileSync(join(OPS, f), 'utf8'), new RegExp(`GUEST_PART = \\[${i + 1}, 8\\];`));
+});
 // W118 criterion 4: the scripts run in each test's own folder (run() below). This process works in a trap folder
 // holding an empty .claude/settings.json, as the sandbox's placeholder at the repo root: a script started without
 // its own folder would load it (the fake claude reads .claude/settings.json from where it runs), wherever node runs.
