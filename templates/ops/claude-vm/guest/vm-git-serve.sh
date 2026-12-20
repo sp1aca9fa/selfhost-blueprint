@@ -139,20 +139,29 @@ result() {
 }
 # todos: the entries with no final result yet (header). A git that fails or times out ends the op with its code.
 todos() {
-  local refs ref typ size sha k l b n=0
+  local refs ref typ size sha k l b n=0 first=() last=()
   refs="$(gt "$TG" -C "$d" for-each-ref --sort=refname --format='%(refname) %(objecttype) %(objectsize) %(objectname)' refs/vm-todo/)" || { k=$?; echo "$NAME: cannot list refs/vm-todo in $repo" >&2; exit "$k"; }
   while read -r ref typ size sha; do
     [[ "$ref" =~ ^refs/vm-todo/$vkey$ ]] || continue
-    k="${BASH_REMATCH[1]}" l="" b=""
+    k="${BASH_REMATCH[1]}" l=""
     if [ -f "$RES/$repo/$k" ] && [ ! -L "$RES/$repo/$k" ]; then IFS= read -r l <"$RES/$repo/$k" || true; fi
-    case "$l" in "filed "* | "refused "*) continue ;; esac
+    case "$l" in
+      "filed "* | "refused "*) ;;
+      # one that waits for a reason of its own comes after the others: 20 of them never hide the done that makes room
+      "waiting list-full" | "waiting filer-failed" | "waiting gate-refused") last+=("$k $typ $size $sha") ;;
+      *) first+=("$k $typ $size $sha") ;;
+    esac
+  done <<<"$refs"
+  for l in ${first[@]+"${first[@]}"} ${last[@]+"${last[@]}"}; do
+    read -r k typ size sha <<<"$l"
+    b=""
     if [ "$typ" = blob ] && [ "$size" -ge 1 ] && [ "$size" -le 8192 ]; then
       b="$(gt "$TG" -C "$d" cat-file blob "$sha" | base64 -w0)" || { echo "$NAME: cannot read a to-do entry in $repo" >&2; exit 1; }
     fi
     printf '%s %s\n' "$k" "${b:--}"
     n=$((n + 1))
     [ "$n" -lt 20 ] || break
-  done <<<"$refs"
+  done
 }
 
 case "$op" in

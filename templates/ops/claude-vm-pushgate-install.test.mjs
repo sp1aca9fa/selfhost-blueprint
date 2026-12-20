@@ -43,11 +43,11 @@ const FAKES = {
 case "$1" in
   is-enabled) grep -qx "$u" "$FAKE/enabled" 2>/dev/null && echo enabled ;;
   is-active) grep -qx "$u" "$FAKE/active" 2>/dev/null ;;
-  enable) echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
+  enable | restart) [ ! -e "$FAKE/no-$u" ] || exit 1; [ "$1" = enable ] || exit 0; echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
   disable) for f in enabled active; do { grep -vx "$u" "$FAKE/$f" || true; } >"$FAKE/$f.n" 2>/dev/null; mv "$FAKE/$f.n" "$FAKE/$f"; done ;;
   show) if [ -e "$FAKE/activating" ]; then echo activating; else echo inactive; fi ;;
 esac`,
-  useradd: 'echo "useradd $*" >>"$FAKE/log"; echo "${@: -1}" >>"$FAKE/users"',
+  useradd: 'echo "useradd $*" >>"$FAKE/log"; [ ! -e "$FAKE/no-${@: -1}" ] || exit 1; echo "${@: -1}" >>"$FAKE/users"',
   getent: '[ "$1" = passwd ] && grep -qx "$2" "$FAKE/users" 2>/dev/null && echo "$2:x:990:990::/nonexistent:/usr/sbin/nologin"',
   chown: 'echo "chown $*" >>"$FAKE/log"; mkdir -p "$FAKE/own"; echo "${2/:/ }" >"$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)"',
   stat: `if [ "$1" = -c ] && [ "$2" = '%U %G %a' ] && o="$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)" && [ -f "$o" ]; then
@@ -513,6 +513,25 @@ test('A142 install: the filer\'s user, its units, node as pinned; the socket on;
   const c = drive('remove', { PUSHGATE: 'off' });
   assert.match(rd(join(FAKE, 'log')), /systemctl disable --now claude-todo\.socket/);
   assert.deepEqual(fs.readdirSync(r('etc/systemd/system')), [], c.out);
+});
+
+test('A142 install: no user or no socket turns filing off with the reason, and the install goes on; the next one puts it right', () => {
+  for (const [x, why] of [['claude-todo', /the user claude-todo could not be made$/m], ['claude-todo.socket', /claude-todo\.socket could not be started$/m]]) {
+    w(join(FAKE, `no-${x}`), '');
+    const a = drive('install');
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /^PUB ssh-ed25519/m);
+    assert.match(rd(OFF()), why);
+    fs.rmSync(join(FAKE, `no-${x}`));
+  }
+  assert.equal(drive('install').code, 0);
+  assert.equal(fs.existsSync(OFF()), false);
+  // a changed unit: the socket is started again; when that fails, the same
+  w(join(FAKE, 'no-claude-todo.socket'), '');
+  fs.appendFileSync(r('etc/systemd/system/claude-todo.socket'), '# old\n');
+  const b = drive('install');
+  assert.equal(b.code, 0, b.out);
+  assert.match(rd(OFF()), /claude-todo\.socket could not be started again$/m);
 });
 
 test('A142 install: no pin, a wrong sum or no download turns filing off with the reason, and the install goes on', () => {

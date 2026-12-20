@@ -125,7 +125,7 @@ pg_install() {
   [ "$(systemctl is-enabled claude-push-web.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push-web.socket
   [ "$(systemctl is-enabled claude-push-web.service 2>/dev/null)" = enabled ] || change systemctl enable claude-push-web.service
   if [ "$pu" = 1 ]; then
-    for u in claude-push-web.socket claude-push.path claude-push-web.service claude-todo.socket; do
+    for u in claude-push-web.socket claude-push.path claude-push-web.service; do # claude-todo.socket: todo_install
       ! systemctl is-active --quiet "$u" || change systemctl restart "$u"
     done
   fi
@@ -141,8 +141,14 @@ pg_install() {
 # a todo-off that install wrote is taken back: the owner's stays.
 todo_install() {
   local why="" off="$PGE/todo-off" l
-  getent passwd claude-todo >/dev/null || change useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin claude-todo
-  todo_node || why="$TODOWHY"
+  getent passwd claude-todo >/dev/null || change useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin claude-todo || why="the user claude-todo could not be made"
+  [ -n "$why" ] || todo_node || why="$TODOWHY"
+  if [ -n "$why" ]; then :
+  elif [ "$(systemctl is-enabled claude-todo.socket 2>/dev/null)" != enabled ]; then
+    change systemctl enable --now claude-todo.socket || why="claude-todo.socket could not be started"
+  elif [ "$pu" = 1 ] && systemctl is-active --quiet claude-todo.socket; then
+    change systemctl restart claude-todo.socket || why="claude-todo.socket could not be started again"
+  fi
   l="$(head -n 1 "$off" 2>/dev/null | head -c 300)" || l=""
   if [ -n "$why" ]; then
     echo "$NAME: warning: to-do filing is off: $why"
@@ -151,7 +157,6 @@ todo_install() {
     put "$W/pg/todo-off" "$off" 644
     return 0
   fi
-  [ "$(systemctl is-enabled claude-todo.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-todo.socket
   if [[ "$l" == "by install "* ]]; then change rm -f "$off"
   elif [ -e "$off" ]; then echo "$NAME: to-do filing stays off ($off: $(printf %s "$l" | tr -dc ' -~'))"; fi
 }

@@ -26,6 +26,7 @@ PATH = os.environ.get('PATH', '/usr/bin:/bin')
 
 T_REPO, T_ALL, T_SEND, T_FILER = 20, 90, 10, 20  # seconds: a repo asked, the whole step, results to a repo, one filer call
 PROBE = 170                                      # s between checks with no entry (every third minute's tick)
+T_REFUSED = 120                                  # s an entry's push is refused before the stamp is withheld
 DAY_CAP = 60                                     # entries a day, all repos: a runaway session, not a budget
 ANSWER_MAX = 16 << 20
 INDEX, WAITING, DONE, LEDGER = 'global-actions.md', 'global-waiting.md', 'global-actions-done.md', 'actions/vm-direct.txt'
@@ -72,14 +73,15 @@ def blob(m, rev, path):
 
 def list_files(m, rev):
     """The list's files at rev, {path: bytes}: the only part of that private repo the filer gets. A link, or a file in
-    actions/ with a name no item has, is a list that a person must look at."""
+    actions/ with a name no item has, is a list that a person must look at. A folder in actions/ other than detail/ is
+    no part of the list: left out, as its build and check do."""
     paths, shas = [], []
     for e in git(m, 'ls-tree', '-r', '-z', '--full-tree', rev, '--', INDEX, WAITING, DONE, 'actions').split(b'\0')[:-1]:
         meta, _, p = e.partition(b'\t')
         mode, _, sha = meta.split(b' ')
         p = p.decode('utf-8', 'replace')
         if mode not in (b'100644', b'100755') or not LISTPATH(p):
-            if p.startswith('actions/detail/'):
+            if p.count('/') > 1:
                 continue
             raise Waiting('list-not-clean')
         paths.append(p)
@@ -367,7 +369,7 @@ def tick():
         return
     end, now, st = time.monotonic() + T_ALL, int(time.time()), load()
     left = lambda: end - time.monotonic()
-    todo, up, asked, ent, repos = st['todo'], True, [], {}, top_repos()
+    todo, up, asked, ent, repos, ready = st['todo'], True, [], {}, top_repos(), False
     for repo in repos:
         r = run(['todos', repo], min(T_REPO, left())) if left() > 1 else None
         if r and r[0] == 3:
@@ -395,11 +397,15 @@ def tick():
             if line.startswith('not ') and CODE(line[4:]):
                 st['why'] = line[4:]
             elif line == 'ok':
-                st['ok'], st['why'] = now, '-'
-                if up and not ((s := run(['todo-ok'], min(T_SEND, left()))) and s[0] == 0):
-                    log('the VM did not take the stamp todo-ok')
+                st['ok'], st['why'], ready = now, '-', True
             elif len(w) == 4 and w[0] == 'result' and f'{w[1]} {w[2]}' in todo and LINE(w[3]):
                 todo[f'{w[1]} {w[2]}']['line'] = w[3]
+    # the stamp last: GitHub may be readable and take no push, which only an entry shows. Then no stamp, and sessions are
+    # back on the tap; the entry is tried each minute, and the first push that is taken brings the stamp back.
+    if any(todo[k]['line'] == 'waiting push-refused' and now - todo[k]['first'] >= T_REFUSED for k in ent):
+        log('GitHub takes no push to the list: no stamp for the VM')
+    elif ready and up and not ((s := run(['todo-ok'], min(T_SEND, left()))) and s[0] == 0):
+        log('the VM did not take the stamp todo-ok')
     for repo in asked:  # each repo's results on their own: one that hangs keeps only its own back
         send = [k for k in ent if k.split(' ')[0] == repo and todo[k]['line'] and
                 (todo[k]['line'] != todo[k]['sent'] or not todo[k]['line'].startswith('waiting '))]

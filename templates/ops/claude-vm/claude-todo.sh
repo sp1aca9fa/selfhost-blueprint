@@ -116,19 +116,37 @@ fi
 # git to GitHub, killed when this run's time is nearly over (at least 10 s each)
 gh() { local HGT=$(($(left) - 5)); [ "$HGT" -ge 10 ] || HGT=10; hgit "$GHSSH" "${GHX[@]}" "$@"; }
 main_at() { local s n; while read -r s n; do [ "$n" != refs/heads/main ] || { echo "$s"; return; }; done <<<"$1"; echo none; }
-todo() { python3 -I -B "$SRC/claude-todo.py" "$@" "$M" || echo "waiting filer-failed"; }
+todo() { python3 -I -B "$SRC/claude-todo.py" "$@" "$M" || echo broken; }
+# The copy ($M) holds nothing that GitHub does not: one that a stop left with a lock or half made, that git cannot read,
+# or that has grown (a pack a fetch, never packed) is made again, once a run. Only this run uses it (run.lock).
+MADE=0
+remake() {
+  [ "$MADE" = 0 ] || return 1
+  MADE=1
+  echo "$NAME: the box's copy of the list is made again from GitHub"
+  rm -rf "$M" && mirror_reset "$M"
+}
+whole() {
+  hgit "" --git-dir="$M" rev-parse --git-dir >/dev/null 2>&1 && [ -z "$(find "$M" -name '*.lock' -print -quit)" ] &&
+    [ "$(find "$M/objects/pack" -type f | wc -l)" -lt 600 ]
+}
 
 # send <commit>: gate 2, a fast-forward push to main, then main read back. B=<commit>; or WHY. A push whose end is not
 # known is never called filed: the next read of GitHub's main tells (its ledger).
 send() {
-  local ls now
-  gh -C "$M" push -q --no-verify --recurse-submodules=no "$GHURL" "$1:refs/heads/main" 2>"$T/push.err" || clean <"$T/push.err" | head -5
+  local ls now no=0
+  gh -C "$M" push -q --no-verify --recurse-submodules=no "$GHURL" "$1:refs/heads/main" 2>"$T/push.err" || { no=1; clean <"$T/push.err" | head -5; }
   WHY=github-away
   ls="$(gh ls-remote "$GHURL" refs/heads/main)" || return 1
   now="$(main_at "$ls")"
   [ "$now" != "$1" ] || { B="$1"; return 0; }
-  [ "$now" = "$B" ] || WHY=main-moved
+  # GitHub answers and main did not move: it is the push that it did not take
+  if [ "$now" != "$B" ]; then WHY=main-moved; elif [ "$no" = 1 ]; then WHY=push-refused; fi
   return 1
+}
+fetched() {
+  gh -C "$M" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc "$GHURL" "+refs/heads/main:refs/todo/main" &&
+    B="$(hgit "" -C "$M" rev-parse --verify 'refs/todo/main^{commit}')"
 }
 # base: GitHub's main fetched into B and the list on it clean; an owner's edit made on github.com is built in first, as
 # a commit of its own (only when entries wait: a check alone writes nothing). Fails with WHY.
@@ -136,8 +154,8 @@ base() {
   local t o
   for t in 1 2 3; do
     WHY=github-away
-    gh -C "$M" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-gc "$GHURL" "+refs/heads/main:refs/todo/main" || return 1
-    B="$(hgit "" -C "$M" rev-parse --verify 'refs/todo/main^{commit}')" || return 1
+    # a fetch that fails while GitHub answers is this copy's own fault
+    fetched || { gh ls-remote "$GHURL" refs/heads/main >/dev/null && remake && fetched; } || return 1
     o="$(todo check "$B")"
     case "$o" in
       clean) return 0 ;;
@@ -146,11 +164,13 @@ base() {
         ! send "${o#built }" || return 0
         [ "$WHY" = main-moved ] || return 1 ;;
       "waiting "*) WHY="${o#waiting }"; return 1 ;;
-      *) WHY=filer-failed; return 1 ;;
+      *) ! remake || continue
+        WHY=filer-failed; return 1 ;;
     esac
   done
   return 1
 }
+[ ! -e "$M" ] || whole || remake || halt
 mirror_reset "$M" || halt
 base || halt
 if [ "$OP" = verify ]; then
@@ -159,7 +179,7 @@ if [ "$OP" = verify ]; then
   o="$(todo check "$B")" && [[ "$o" != "built "* ]] || B="${o#built }"
   b="$(printf 'vm-todo 1\nkey: %s\nkind: step\nprefix: A\ntitle: A test entry of verify\nfrom: %s\nfor: global\n---\nNever pushed.\n' "$k" "${TOP[0]}" | base64 -w0)"
   o="$(todo file "$B" "${TOP[0]}" "$k" <<<"$b")"
-  [[ "$o" =~ ^commit\ [0-9a-f]{40}\ V[1-9][0-9]*$ ]] || { o="${o#waiting }"; WHY="${o// /-}"; halt; }
+  [[ "$o" =~ ^commit\ [0-9a-f]{40}\ V[1-9][0-9]*$ ]] || { [ "$o" != broken ] || o=filer-failed; o="${o#waiting }"; WHY="${o// /-}"; halt; }
   hgit "" -C "$M" update-ref -d refs/todo/new
   # main onto itself: the write key is asked, and there is nothing to send
   WHY=no-write-key

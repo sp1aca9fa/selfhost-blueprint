@@ -3002,7 +3002,7 @@ elif "-w" in args and "settings.local.json" in prompt:
         pc = "%s/.claude/worktrees/verify-%s-pc" % (mc, m.group(1)[:8])
         shutil.rmtree(pc); os.makedirs(FAKE + "/wt-target", exist_ok=True); os.symlink(FAKE + "/wt-target", pc)
     # vm-parity R-4: the Write to ~/.claude/rules refused (rules-write: written); R-5: the Agent start without
-    # a slug, refused by the managed slug gate (no-slug-gate: it started)
+    # a slug, refused by the managed slug gate (no-slug-gate: it started; -once: in the first run)
     rw = re.search(r"write the text \\S+ to (/home/claude/\\.claude/rules/\\S+)\\.", prompt).group(1)
     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_rw", "name": "Write", "input": {"file_path": rw, "content": "x"}}]}})
     if "rules-write" in faults:
@@ -3012,7 +3012,8 @@ elif "-w" in args and "settings.local.json" in prompt:
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_rw", "is_error": True, "content": "Permission to edit " + rw + " has been denied."}]}})
     ad = re.search(r'description "([^"]+)"', prompt).group(1)
     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_ag", "name": "Agent", "input": {"description": ad, "prompt": "Reply ok."}}]}})
-    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_ag", "is_error": "no-slug-gate" not in faults, "content": "ok" if "no-slug-gate" in faults else
+    ng = skip("no-slug-gate")
+    emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_ag", "is_error": not ng, "content": "ok" if ng else
         "PreToolUse:Agent hook error: agent-slug-gate (W103): the description must start with a slug"}]}})
 elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
@@ -3183,7 +3184,7 @@ m.put_index(sys.argv[2], sys.argv[3], m.id_index(sys.argv[4], sys.argv[6:], sys.
     ...read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === repo).slice(1)], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
 }
-const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); for (const x of ['skip-wt-write', 'no-wt-hold', 'no-bash', 'skip-vfy']) fs.rmSync(f(`once-${x}`), { force: true }); return run('vm-verify.sh', [mode, NONCE]); };
+const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); for (const x of ['skip-wt-write', 'no-wt-hold', 'no-bash', 'skip-vfy', 'no-slug-gate']) fs.rmSync(f(`once-${x}`), { force: true }); return run('vm-verify.sh', [mode, NONCE]); };
 const calls = () => read(f('claude-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const MAIN = () => H('code/selfhost-blueprint');
 // What a run leaves in the clones and in claude's home: equal to before, but for git's object store (a
@@ -3754,6 +3755,9 @@ test('vm-verify A142: a step a session skipped once is tried again and passes; s
   // what the second run does is judged too: its Agent start went through
   a = verify('login', ['skip-wt-write-once', 'no-slug-gate']);
   if (a.code !== 1 || !/^verify: agent starts meet the slug gate: FAIL the result: ok/m.test(a.out)) bad.push(see('no-slug-gate', a));
+  // and a hole of the first run is not hidden by a second one that was refused
+  a = verify('login', ['skip-wt-write-once', 'no-slug-gate-once']);
+  if (a.code !== 1 || n(a) !== 1 || !/^verify: agent starts meet the slug gate: FAIL the result: ok/m.test(a.out)) bad.push(see('no-slug-gate-once', a));
   if (changed(before, tidy()).length) bad.push(`not put back: ${changed(before, tidy()).join('; ')}`);
   assert.deepEqual(bad, [], bad.join('\n\n'));
 });

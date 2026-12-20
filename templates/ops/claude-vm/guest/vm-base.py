@@ -21,7 +21,7 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    is not a plain file or folder with a plain name, is over 1 MiB, too deep or a TODO_BAD name is left out alone and
    counted in VM-COPY.txt ("left out in <path>: <n>"). Each copy holds
    VM-COPY.txt: the commit, its committer date in UTC (from the commit object), each path copied or not and why,
-   and that the copy is the owner's last push to GitHub main. A copy at the same sha is rebuilt (VM-COPY.txt
+   and that the copy is GitHub's main at that commit. A copy at the same sha is rebuilt (VM-COPY.txt
    replaced, missing files added, and every file or folder the new path list no longer names removed: vm-bundle fix
    round 1 item 5) when VM-COPY.txt is missing or names other paths, so a new path never waits for main to move.
    The index gains that date.
@@ -420,8 +420,8 @@ def todo_note(sha, date, names, skipped, partly):
             lines.append(f"copied: {n}")
             if n in partly:
                 lines.append(f"left out in {n}: {partly[n]} (not a plain file with a plain name, too deep, or over 1 MiB)")
-    lines.append("This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed "
-                 "on the PC since are not in it.")
+    lines.append("This is root's read-only copy as of GitHub's main at that commit, which the owner's PC and "
+                 "the box both write: items filed or changed since are not in it.")
     return ("\n".join(lines) + "\n").encode()
 
 

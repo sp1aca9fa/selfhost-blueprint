@@ -871,7 +871,7 @@ test('W171 todo: done files copied, VM-COPY.txt exact; a missing or over-1-MiB ?
   g(work(PV), 'push', '-q', 'origin', 'main');
   g(vm(BP, 'private'), 'fetch', '-q', 'origin');
   const s1 = g(work(PV), 'rev-parse', 'HEAD');
-  const END = "This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed on the PC since are not in it.\n";
+  const END = "This is root's read-only copy as of GitHub's main at that commit, which the owner's PC and the box both write: items filed or changed since are not in it.\n";
   let a = ops(['todo', PV, s1]);
   assert.equal(a.code, 0, a.out);
   assert.equal(a.out, `todo ${PV} ${s1} installed\n`);
@@ -1004,7 +1004,7 @@ test('vm-bundle fix 1 items 5 and 6: an optional link or a path under a file lef
   assert.equal(a.out, `todo ${PV} ${s2} installed\n`);
   assert.deepEqual(tree(opt('todo', PV, s2)), ['VM-COPY.txt f 644', 'actions d 755', 'actions/A1.md f 644', 'global-actions.md f 644']);
   assert.equal(note(), `VM-COPY 1\ncommit: ${s2}\ndate: ${utc(s2)}\ncopied: global-actions.md\ncopied: actions\n`
-    + "This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed on the PC since are not in it.\n");
+    + "This is root's read-only copy as of GitHub's main at that commit, which the owner's PC and the box both write: items filed or changed since are not in it.\n");
   assert.deepEqual(JSON.parse(read(idx)), { sha: s2, kinds: ['comment', 'decision', 'idea', 'step'], sections: ['check', 'comment', 'decision', 'idea', 'step'], prefixes: [], ids: ['A1'], date: utc(s2) });
   assert.equal(ops(['todo', PV, s2]).out, `todo ${PV} ${s2} current\n`);
   // a link planted in the copy that the list does not name: unlinked, its target untouched

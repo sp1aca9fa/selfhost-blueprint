@@ -375,6 +375,67 @@ test('B7 the list full or broken: entries wait with the reason and their time, a
   clean();
 });
 
+test('B17 what a stop left in the box\'s copy (a lock, half a repo, a broken pack) is made again, and the entry is filed', () => {
+  put('saku');
+  tick();
+  const M = join(HOME(), 'todo/list.git');
+  const packs = () => fs.readdirSync(join(M, 'objects/pack')).map((f) => join(M, 'objects/pack', f));
+  let i = 1;
+  for (const [what, hurt] of [
+    ['a lock on the fetched ref', () => w(join(M, 'refs/todo/main.lock'))],
+    ['a lock on the commit made', () => w(join(M, 'refs/todo/new.lock'))],
+    ['an empty folder', () => { fs.rmSync(M, { recursive: true }); fs.mkdirSync(M); }],
+    ['no HEAD', () => fs.rmSync(join(M, 'HEAD'))],
+    ['packs cut short', () => { assert.ok(packs().length); for (const p of packs()) { fs.chmodSync(p, 0o644); fs.truncateSync(p, 10); } }],
+    ['an empty ref', () => w(join(M, 'refs/todo/main'))],
+    ['600 pack files', () => { for (let j = 0; j < 600; j++) w(join(M, `objects/pack/tmp_pack_${j}`)); }],
+  ]) {
+    hurt();
+    const k = put('saku');
+    const err = tick();
+    i += 1;
+    assert.equal(RES('saku', k), `filed V${i}`, `${what}: ${err}`);
+  }
+  assert.ok(packs().length < 50);
+  // the copy is whole: it is not made again
+  put('saku');
+  assert.doesNotMatch(tick(), /made again from GitHub/);
+  clean();
+});
+
+test('B18 GitHub readable but taking no push: the entry waits as push-refused, after 2 minutes no stamp, and the first push taken brings it back', () => {
+  const hook = join(GH, 'hooks/pre-receive'), ok = join(VMD, 'todo-ok');
+  exe(hook, 'exit 1');
+  const k = put('saku');
+  tick();
+  assert.equal(RES('saku', k), 'waiting push-refused');
+  assert.ok(fs.existsSync(ok), 'one refusal is no fault yet');
+  fs.rmSync(ok);
+  const s = state();
+  s.todo[`saku ${k}`].first -= 121;
+  w(join(HOME(), 'state/todo.json'), JSON.stringify(s));
+  assert.match(tick(), /GitHub takes no push to the list/);
+  assert.equal(fs.existsSync(ok), false);
+  assert.equal(watch()[1], 'push-refused');
+  fs.rmSync(hook);
+  tick();
+  assert.equal(RES('saku', k), 'filed V1');
+  assert.ok(fs.existsSync(ok));
+});
+
+test('B19 another folder in actions/ is no part of the list and stops nothing; a link or an odd name beside the items does', () => {
+  pc({ 'actions/old/a b.txt': 'x\n' });
+  const k = put('saku');
+  tick();
+  assert.equal(RES('saku', k), 'filed V1');
+  assert.equal(at('actions/old/a b.txt'), 'x\n');
+  clean();
+  pc({ 'actions/a b.md': 'x\n' });
+  const k2 = put('saku');
+  tick();
+  assert.equal(RES('saku', k2), 'waiting list-not-clean');
+});
+
 test('B8 the PC pushes at the same moment: never forced, the entry goes on top; moving on and on waits', () => {
   const k = put('saku');
   const mv = (once) => w(join(FAKE, 'race'), `${once ? `rm "${FAKE}/race"` : ''}

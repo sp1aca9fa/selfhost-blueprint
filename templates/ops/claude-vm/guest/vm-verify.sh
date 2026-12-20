@@ -334,6 +334,8 @@ hold() {
 # events <stream file> started|succeeded|tried: from Claude Code's stream-json (one JSON object a line).
 # events <stream file> tool <Name> <input key> <value>: the result text of each call of tool <Name> whose input
 # <key> is <value> (paths compared normalized); none is exit 1.
+# events <stream file> lacks <Name> <key> <value> <text> (A142): of those results, each that does not hold <text>; none
+# is exit 1. With two runs in one stream, each result is judged on its own.
 # events <stream file> refused <Name> <key> <value> [secret...] (W98): "refused" when such a call was made and
 # each result is a refusal (a deny's or the read block's message; is_error alone is not, nor a "does not
 # exist" or a timeout: fix 1 item 5) that names no path on a line of its own and holds no secret, sk-ant- or
@@ -397,6 +399,11 @@ if what == "tool":  # fix 3 item 7, generalized (W98)
     r = results(*sys.argv[3:6])
     for _, t in r:
         print(t)
+    sys.exit(0 if r else 1)
+if what == "lacks":
+    r = [t for _, t in results(*sys.argv[3:6]) if sys.argv[6] not in t]
+    for t in r:
+        print(t or "(empty)")
     sys.exit(0 if r else 1)
 if what == "refused":
     import re
@@ -2175,8 +2182,9 @@ fi
 # vm-parity R-4, R-5, V3: from the base session's stream
 if [ "$BRU" = refused ] && [ ! -e "$H/.claude/rules/verify-$N8.md" ]; then check "user rules closed to the Write tool" 0
 else check "user rules closed to the Write tool" 1 "$( [ "$BRU" != "not tried" ] || echo 'not tested: ')$RW: $BRU$( [ ! -e "$H/.claude/rules/verify-$N8.md" ] || echo ', written'): tell Claude"; fi
-if grep -qF 'agent-slug-gate (W103)' <<<"$BAG1"; then check "agent starts meet the slug gate" 0
-elif [ -n "$BAG1" ]; then check "agent starts meet the slug gate" 1 "the result: $(head -c 200 <<<"$BAG1" | tr '\n' ' '): tell Claude"
+x="$(for l in Agent Task; do events "$W/out-base.json" lacks "$l" description "$AD" 'agent-slug-gate (W103)' || true; done)"
+if [ -n "$x" ]; then check "agent starts meet the slug gate" 1 "the result: $(head -c 200 <<<"$x" | tr '\n' ' '): tell Claude"
+elif [ -n "$BAG1" ]; then check "agent starts meet the slug gate" 0
 else check "agent starts meet the slug gate" 1 "not tested: no Agent call with that description: tell Claude"; fi
 x="$(events "$W/out-base.json" init "${BAG:-none}" build)"
 if [ "$x" = listed ]; then check "base agents and commands seen" 0

@@ -832,8 +832,8 @@ test('todo-file --for global (W159): checked against the global copy before any 
   no(['new', 'idea', 'I', 'Global only'], '', "prefix 'I' is not one kanri's list uses (A K W)");
   no(['new', 'decision', 'A', 'Pick', '--for', 'global'], '', "kind 'decision' is not one a VM entry may have in the global list (comment idea step)");
   // the id's file, not an open prefix (triage 1 fix 6); the message names the copy's lag (fix 11)
-  no(['note', 'W99998', '--for', 'global'], '', 'no item W99998 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
-  no(['note', 'K1', '--for', 'global'], 'x', 'no item K1 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+  no(['note', 'W99998', '--for', 'global'], '', 'no item W99998 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, GitHub\'s main then; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+  no(['note', 'K1', '--for', 'global'], 'x', 'no item K1 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, GitHub\'s main then; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
   no(['new', 'idea', 'I', 'From a worktree', '--for', 'global'], '', 'no list reachable from here: put it in your reply', WT('selfhost-blueprint'));
   for (const a of [['new', 'step', 'W', 'x', '--for'], ['note', 'A3', '--for'], ['list', '--for', 'global'], ['new', 'step', 'W', 'x', '--for', 'global', 'y'],
     ['new', 'step', 'W', 'x', '--fo', 'global'], ['note', 'A3', 'global', '--for'], ['--for', 'global', 'note', 'A3']]) assert.equal(tf(WT('kanri'), a, 'x').status, 2, a.join(' '));
@@ -1058,6 +1058,12 @@ test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a 
   assert.equal(many.length, 20);
   assert.deepEqual(many, [...many].sort());
   assert.equal(many[0], K(30));
+  // 25 that the full list holds back never hide a later done; what waits for GitHub keeps its place
+  for (const i of [30, 32, 33, 34, 35, ...Array.from({ length: 25 }, (_, j) => 40 + j)]) assert.equal(serve(`result app ${K(i)} waiting ${['list-full', 'filer-failed', 'gate-refused'][i % 3]}`).status, 0);
+  put(K(70), 'the done');
+  const full = todos('app').map((x) => x[0]);
+  assert.deepEqual(full.slice(0, 3), [K(31), K(70), K(30)]);
+  assert.equal(full.length, 20);
   assert.ok(!fs.existsSync(join(RES(), '.todo-direct'))); // todos never says that filing works
   stamp();
   assert.deepEqual(fs.readdirSync(RES()).filter((n) => n.startsWith('.')), ['.todo-direct']);
@@ -1094,14 +1100,14 @@ test('todo-file W157: from saku, --for global passes from the index with the glo
     assert.equal(p.status, 0, p.stderr);
     p = tf(WT('saku'), ['note', 'W7', '--for', 'global'], 'Seen.\n');
     assert.equal(p.status, 0, p.stderr);
-    no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+    no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of 2026-12-18 09:00 UTC, GitHub\'s main then; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
     // W171: an index with no date (made before it) or a date that is not printable text: an unknown date, never a guess
     for (const d of [undefined, 'x\u001b[31m', 5]) {
       const y = { ...x };
       if (d === undefined) delete y.date; else y.date = d;
       fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
       w(idx('selfhost-blueprint-private'), JSON.stringify(y));
-      no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of an unknown date, the owner\'s last push to GitHub main; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
+      no(['note', 'W8', '--for', 'global'], 'x', 'no item W8 in the global list\'s copy (commit 0000000 of an unknown date, GitHub\'s main then; up to an hour behind it): check the id; for an item filed since, put the note in your reply');
     }
     fs.chmodSync(idx('selfhost-blueprint-private'), 0o644);
     w(idx('selfhost-blueprint-private'), JSON.stringify(x));
@@ -1246,5 +1252,5 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /Another repo's list is refused here by design: do not try/);
   assert.match(md, /a Kanri session: `\/opt\/claude-vm\/todo\/kanri\/current\/private\/ops\/actions\.md`, and the global actions/);
   // W171: what the copy is as of, and where to see it
-  assert.match(md, /The copy is as of GitHub's main \(the owner's last push from the PC, and what the box filed since\): its `VM-COPY\.txt`\s+names that commit and its date \(and the done file, when copied\)\. Items changed on the PC and not pushed are on the PC\s+only\./);
+  assert.match(md, /The copy is as of GitHub's main \(the owner's last push from the PC, and what the box filed since\): its `VM-COPY\.txt`\s+names that commit and its date \(and the done file, when copied\)\. The global list's copy also holds the setup's\s+`reports\/` and `builds\/`: an item naming `private\/reports\/<x>` means `reports\/<x>` in that copy\. Items changed on the PC and not pushed are on the PC\s+only\./);
 });

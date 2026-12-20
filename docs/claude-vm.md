@@ -1366,6 +1366,7 @@ enters the list when the PC is back".
 | `list-full` | the list is at its line limit | close something: `done` still goes through |
 | `list-not-clean` | the list on GitHub does not pass its check | a PC session repairs it and pushes |
 | `main-moved`, `github-away` | GitHub, or a push from the PC at the same moment | nothing; it is tried each minute. For hours: `sudo claude-push keys --check` |
+| `push-refused` | GitHub answers but does not take the box's push (the write key, or a rule on the branch) | `sudo claude-push keys --check`. After 2 minutes the box sends no more stamps, so new to-dos take the tap until a push goes through |
 | `filer-away`, `filer-failed` | the filer's socket or program | `journalctl -u claude-push -u 'claude-todo@*'`; install again |
 | `gate-refused` | the box would not push the commit made for it | nothing was pushed; `journalctl -u claude-push` says why |
 | `daily-cap` | 60 entries were filed today (a constant in `claude-todo.py`) | nothing; tomorrow |
@@ -1377,7 +1378,7 @@ sends nothing) and says `to-do filing: works`, or `to-do filing: NOT WORKING: <w
 
 **Turning it off.** `sudo touch /etc/selfhost-box/claude-push/todo-off`: from the next minute nothing is asked or
 filed, and within 10 minutes sessions are back on the tap. Remove the file to go on. Install writes that file itself, with the reason,
-when the filer's node cannot be installed, and alerts; it takes back only its own.
+when the filer's node, user or socket cannot be set up, and alerts; it takes back only its own.
 
 **What it does not cover.** A session that was talked into it by something it read can file nonsense, or close an open item: no tap
 stops it, the done line and the commit show it, and the item's text is kept. The list holds words only: nothing in it runs. The

@@ -105,6 +105,7 @@ WHY = {
     "list-full": "the list is at its length limit: closing items makes room", "daily-cap": "the day's limit is reached: it is filed tomorrow",
     "list-not-clean": "the list on GitHub does not pass its own check: the owner's PC must look at it",
     "main-moved": "the list changed at the same moment", "github-away": "the box cannot reach GitHub",
+    "push-refused": "GitHub does not take the box's push",
     "filer-away": FILER, "filer-failed": FILER, "gate-refused": FILER, "no-setup": FILER,
 }
 # Body lines actions-index.mjs could read as the owner's or as Claude's reply (ownerWroteLast, ticks), after NFKC
@@ -543,7 +544,7 @@ def entry_head(args, copy, where, strict):
             # The id's item or detail/ file, as the PC's idsHere counts (triage 1 fix 6: no open-prefix check, the
             # global list's closed ids are all in detail/). The copy syncs when main moves or hourly (fix 11).
             if args[1] not in ids:
-                die(f"no item {args[1]} in the global list's copy ({what}, the owner's last push to GitHub main; up to an "
+                die(f"no item {args[1]} in the global list's copy ({what}, GitHub's main then; up to an "
                     "hour behind it): check the id; for an item filed since, put the note in your reply")
         return f"kind: {'comment' if cmd == 'note' else cmd}\nprefix: {m.group(1)}\nnote: {args[1]}", f"{cmd} on {args[1]}"
 

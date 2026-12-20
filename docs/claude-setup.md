@@ -414,8 +414,9 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   fetches `box/main` each minute):
   1. `git merge --ff-only box/main`. "Already up to date" or a fast-forward: go on. Refused because both sides moved:
      commit your own change first, then step 2.
-  2. `git merge --no-commit box/main`. The done file merges by itself when `.gitattributes` holds
-     `global-actions-done.md merge=union`. A conflict in a built file (`global-actions.md`, `global-waiting.md`,
+  2. `git merge --no-commit box/main`. The done file merges by itself: `private/.gitattributes` must hold
+     `global-actions-done.md merge=union` before filing is turned on. Should it conflict all the same, keep every line of
+     both sides, never `--ours`: the box's done lines are nowhere else. A conflict in a built file (`global-actions.md`, `global-waiting.md`,
      `actions/.last-*`): `git checkout --ours -- <file>`, the build makes it again. A conflict in an item (changed here,
      closed there): `git merge --abort`, read both, close or change it here by hand, then merge again. Never guess.
   3. `actions-index.mjs build`, then `check` (exit 0), then commit the merge.
