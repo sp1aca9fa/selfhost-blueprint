@@ -440,6 +440,23 @@ test('R31 A96 run 1: a session credential packed as base64 JSON under "secret" p
   });
 });
 
+test('A137 step 13: a work/poll reply whose packed JSON holds text outside latin-1 (a session title) reaches the client whole; its credential is issued, the text is not', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, API, { path: '/v1/environments/env_text/work/poll', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 200);
+    const o = JSON.parse(Buffer.from(JSON.parse(r.body).data.secret, 'base64url').toString());
+    assert.match(o.title, /\u2026 \u65e5/);
+    assert.ok(await until(() => w.lines().some((l) => l.keys?.includes('secret'))));
+    assert.ok(!w.lines().some((l) => l.events?.some((e) => e.startsWith('error '))), 'no crash logged');
+    const poll = async (tok) => http(w, API, { path: '/v1/sessions/poll', headers: bearer(tok) });
+    assert.equal((await poll(o.session_ingress_token)).status, 200, 'the credential beside the text is issued');
+    assert.equal((await poll(Buffer.from(o.title).toString('latin1'))).status, 403, 'the text is foreign as a credential');
+    const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
+    assert.deepEqual(fs.readFileSync(join(w.state, 'issued.hashes'), 'utf8').trim().split('\n').sort(),
+      [JSON.parse(r.body).data.secret, o.session_ingress_token].map(sha).sort(), 'only the credential and its wrapper are recorded');
+  });
+});
+
 test('R32 A96 run 1: --sk-ant-skip drops only the sk-ant-shape check there; a real value in the same folder is still a HIT', async () => {
   await inWorld(PROXY, [], async (w) => {
     const root = join(w.d, 'skroot'), ver = join(root, 'versions');

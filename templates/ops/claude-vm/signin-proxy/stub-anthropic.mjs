@@ -10,6 +10,7 @@
 //   GET  /v1/environments/env_1/work/poll  issues a session credential in a JSON reply (Remote Control's kind, D22;
 //                             an RC path, W107 S6)
 //   GET  /v1/environments/env_2/work/poll  the same, packed as base64 JSON under "secret" (Remote Control's work/poll, A96)
+//   GET  /v1/environments/env_text/work/poll  the same, with text outside latin-1 beside the credential (A137 step 13)
 //   POST /v1/store            keeps the JSON body's "value" (a value the VM sent, W107 S6); 200 {}
 //   GET  /v1/environments/env_echo/work/poll  that kept value under session_token (an echo on an RC path: never recorded)
 //   GET  /v1/nested-cred      credential keys nested in a non-RC reply (a transcript, a tool input: passes, unrecorded)
@@ -122,6 +123,12 @@ export async function startStub({ caDir, real }) {
         const v = rand('sess-');
         st.sessions.add(v);
         return send(res, 200, { session: { id: 'cse_1', session_token: v } });
+      }
+      if (path === '/v1/environments/env_text/work/poll') { // A137 step 13: the packed JSON also holds text no header can carry
+        if (!realOk(req)) return send(res, 401, { error: 'auth' });
+        const v = rand('sk-ant-si-'); st.sessions.add(v);
+        const packed = { title: 'run the to-do check \u2026 \u65e5\u672c\u8a9e', broken: 'half a pair \ud83d here', session_ingress_token: v };
+        return send(res, 200, { data: { id: 'cse_4', title: 'plain \u2026 text', secret: Buffer.from(JSON.stringify(packed)).toString('base64url') } });
       }
       if (path === '/v1/environments/env_2/work/poll') { // A96 run 1: Remote Control's work/poll reply packs the credential as base64 JSON
         if (!realOk(req)) return send(res, 401, { error: 'auth' });

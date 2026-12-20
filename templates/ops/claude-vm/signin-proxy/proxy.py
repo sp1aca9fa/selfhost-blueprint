@@ -265,7 +265,8 @@ class State:
 
     def record(s, v):    # a value Anthropic issued (finding 2); real values and fakes are never recorded
         if not isinstance(v, str) or len(v) < MIN_ISSUED or v in s.fmap or v in s.allreals: return
-        hx = sha(v)
+        try: hx = sha(v)
+        except UnicodeEncodeError: return    # A137 step 13: text no header can carry (a session title packed beside the credential)
         if hx in s.issued: return
         s.issued.add(hx)
         fd = os.open(s.hashes, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
