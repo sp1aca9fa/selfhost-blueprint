@@ -55,7 +55,7 @@ save, and start a new session (a broken machine is otherwise reused for days).
 - It has no private notes, ledgers, server or usage reading: what needs them is named in its report as not done.
 - The report ends with the repo, the branch and the full commit id. Keep it: the id is how the work is taken over.
 
-## Take `claude/<task>` over
+## Take it over: `claude/<task>`
 
 In a session on the PC or in the box's VM, ask "take `claude/<task>`" with the commit id from the report. That session runs:
 
