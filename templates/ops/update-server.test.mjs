@@ -30,15 +30,29 @@ const FAKE_GIT = `#!/usr/bin/env bash
 exec "$REAL_GIT" "$@"
 `;
 
-// Fake curl: one line per call, the file "body" to -o, 200 for -w.
+// Fake curl: one line per call, the file "body" to -o, 200 for -w. Asked for the workflow runs of a
+// push to main (ci-status.sh confirms a green answer with them), it names main's own run of both
+// workflows on the sha asked about (check suites 11 and 12); none when the file "not-main" exists.
 const FAKE_CURL = `#!/usr/bin/env bash
 echo call >>"$FAKE_DIR/curl-calls"
 out=""
 while [ $# -gt 0 ]; do
   [ "$1" = "-o" ] && out="$2"
+  url="$1"
   shift
 done
-cat "$FAKE_DIR/body" >"$out"
+case "$url" in
+  *"/actions/runs?"*)
+    sha="\${url#*head_sha=}"
+    run='{"event":"push","head_branch":"main","head_sha":"'"\${sha%%&*}"'","path":".github/workflows/'
+    if [ -e "$FAKE_DIR/not-main" ]; then
+      echo '{"total_count":0,"workflow_runs":[]}' >"$out"
+    else
+      echo '{"total_count":2,"workflow_runs":['"$run"'ci.yml","check_suite_id":11},'"$run"'process.yml","check_suite_id":12}]}' >"$out"
+    fi
+    ;;
+  *) cat "$FAKE_DIR/body" >"$out" ;;
+esac
 printf 200
 `;
 
@@ -56,7 +70,13 @@ esac
 exit 0
 `;
 
-const run = (name, status, conclusion = null) => ({ id: 1, name, status, conclusion });
+const run = (name, status, conclusion = null) => ({
+  id: 1,
+  name,
+  status,
+  conclusion,
+  check_suite: { id: name === 'process-check' ? 12 : 11 },
+});
 const CHECK_GREEN = run('check', 'completed', 'success');
 const CHECK_RED = run('check', 'completed', 'failure');
 const PROCESS_GREEN = run('process-check', 'completed', 'success');
@@ -177,7 +197,21 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     assert.equal(s.head(), target);
     assert.match(s.log(), /MyApp is up: /);
     assert.equal(s.failed(), null);
-    assert.equal(s.curlCalls(), 1);
+    assert.equal(s.curlCalls(), 2);
+  });
+
+  test('green checks that are not of a push to main do not update (W180)', (t) => {
+    const s = setup(t);
+    const here = s.head();
+    writeFileSync(join(s.dir, 'not-main'), '');
+    s.push();
+    s.answer([CHECK_GREEN, PROCESS_GREEN]);
+    s.tick();
+    assert.equal(s.head(), here);
+    assert.equal(s.failed(), null);
+    rmSync(join(s.dir, 'not-main'));
+    s.tick();
+    assert.notEqual(s.head(), here);
   });
 
   test('two branches whose names clash do not stop the updates, by the timer or by hand', (t) => {
@@ -214,7 +248,7 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     s.tick();
     s.tick();
     assert.notEqual(s.head(), target);
-    assert.equal(s.curlCalls(), 1);
+    assert.equal(s.curlCalls(), 2);
     assert.equal(alerts(s).length, 1);
     assert.equal(activity(s).length, 1);
   });
@@ -234,7 +268,7 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     s.tick();
     assert.deepEqual(alerts(s), [want, want, want]);
     assert.equal(activity(s).length, 1);
-    assert.equal(s.curlCalls(), 1);
+    assert.equal(s.curlCalls(), 2);
     assert.match(s.log(), /the admins are told: the process check failed on/);
   });
 

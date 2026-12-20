@@ -20,7 +20,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 const SCRIPT = join(import.meta.dirname, 'ci-status.sh');
 const ROOT = join(import.meta.dirname, '..');
 const SHA = 'a'.repeat(40);
-const CHECK_RUNS_URL = `https://api.github.com/repos/example-org/example-app/commits/${SHA}/check-runs?per_page=100`;
+const API = 'https://api.github.com/repos/example-org/example-app';
+const CHECK_RUNS_URL = `${API}/commits/${SHA}/check-runs?per_page=100`;
+const MAIN_RUNS_URL = `${API}/actions/runs?event=push&branch=main&head_sha=${SHA}&per_page=100`;
 
 // Fake git: answers `remote get-url origin` with the file "remote" (fails when it is missing).
 const FAKE_GIT = `#!/usr/bin/env bash
@@ -28,20 +30,22 @@ const FAKE_GIT = `#!/usr/bin/env bash
 exit 1
 `;
 
-// Fake curl: records its arguments (and one line per call), writes the file "body" to -o and prints
-// the file "code" (default 200) for -w; exits with the file "curl-exit" when it exists, printing
-// nothing.
+// Fake curl: records its arguments (and one line per call), writes the file "body" ("main-runs" for
+// the workflow runs) to -o and prints the file "code" ("main-code"; default 200) for -w; exits with
+// the file "curl-exit" ("main-exit") when it exists, printing nothing.
 const FAKE_CURL = `#!/usr/bin/env bash
-printf '%s\\n' "$@" >"$FAKE_DIR/curl-args"
+body=body code=code exit=curl-exit args=curl-args
+case "$*" in *"/actions/runs?"*) body=main-runs code=main-code exit=main-exit args=main-args ;; esac
+printf '%s\\n' "$@" >"$FAKE_DIR/$args"
 echo call >>"$FAKE_DIR/curl-calls"
-[ -e "$FAKE_DIR/curl-exit" ] && exit "$(cat "$FAKE_DIR/curl-exit")"
+[ -e "$FAKE_DIR/$exit" ] && exit "$(cat "$FAKE_DIR/$exit")"
 out=""
 while [ $# -gt 0 ]; do
   [ "$1" = "-o" ] && out="$2"
   shift
 done
-cat "$FAKE_DIR/body" >"$out"
-if [ -e "$FAKE_DIR/code" ]; then cat "$FAKE_DIR/code"; else printf 200; fi
+cat "$FAKE_DIR/$body" >"$out"
+if [ -e "$FAKE_DIR/$code" ]; then cat "$FAKE_DIR/$code"; else printf 200; fi
 `;
 
 let dir;
@@ -57,6 +61,7 @@ beforeEach(() => {
     chmodSync(join(dir, 'bin', name), 0o755);
   }
   writeFileSync(join(dir, 'remote'), 'git@github.com:example-org/example-app.git\n');
+  mainRuns([mainRun(), mainRun({ path: '.github/workflows/process.yml', check_suite_id: 12 })]);
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -70,7 +75,26 @@ function run(args = [SHA]) {
 }
 
 const curlArgs = () => readFileSync(join(dir, 'curl-args'), 'utf8').trim().split('\n');
-const runOf = (status, conclusion = null, name = 'check') => ({ id: 1, name, status, conclusion });
+// Every check run belongs to main's own run of its workflow, unless a test says otherwise.
+const suiteOf = (name) => ({ id: name === 'process-check' ? 12 : 11 });
+const runOf = (status, conclusion = null, name = 'check') => ({
+  id: 1,
+  name,
+  status,
+  conclusion,
+  check_suite: suiteOf(name),
+});
+const mainRun = (changes = {}) => ({
+  path: '.github/workflows/ci.yml',
+  event: 'push',
+  head_branch: 'main',
+  head_sha: SHA,
+  check_suite_id: 11,
+  ...changes,
+});
+function mainRuns(runs, total = runs.length) {
+  writeFileSync(join(dir, 'main-runs'), JSON.stringify({ total_count: total, workflow_runs: runs }));
+}
 const processRun = (status, conclusion = null) => runOf(status, conclusion, 'process-check');
 const otherRun = (status, conclusion = null) => runOf(status, conclusion, 'other-job');
 function answer(runs, total = runs.length) {
@@ -342,16 +366,116 @@ describe('ops/ci-status.sh --process', () => {
     }
   });
 
-  it('asks GitHub once, the same request as the one-word verdict', () => {
-    answer([GREEN, processRun('completed', 'success')]);
+  it('asks GitHub the same requests as the one-word verdict: one, two when CI looks green', () => {
     // The body's temporary file differs from run to run.
-    const args = () => curlArgs().map((arg) => (arg.startsWith(dir) ? '<tmp>' : arg));
+    const args = (file) =>
+      readFileSync(join(dir, file), 'utf8').split('\n').map((arg) => (arg.startsWith(dir) ? '<tmp>' : arg));
+    const calls = () => {
+      const n = readFileSync(join(dir, 'curl-calls'), 'utf8').split('\n').length - 1;
+      rmSync(join(dir, 'curl-calls'));
+      return n;
+    };
+    answer([GREEN, processRun('completed', 'success')]);
     run();
-    const one = args();
-    rmSync(join(dir, 'curl-calls'));
+    const one = [args('curl-args'), args('main-args')];
+    assert.ok(one[1].includes(MAIN_RUNS_URL));
+    assert.equal(calls(), 2);
     run(PROCESS);
-    assert.deepEqual(args(), one);
-    assert.equal(readFileSync(join(dir, 'curl-calls'), 'utf8'), 'call\n');
+    assert.deepEqual([args('curl-args'), args('main-args')], one);
+    assert.equal(calls(), 2);
+    for (const status of [runOf('in_progress'), runOf('completed', 'failure')]) {
+      answer([status, processRun('completed', 'success')]);
+      run(PROCESS);
+      assert.equal(calls(), 1);
+    }
+  });
+});
+
+// W180: a job named `check` (or like the process job) in a workflow pushed on another branch shows
+// on the commit like main's own. It never makes the words green.
+describe('ops/ci-status.sh: green only from a push to main', () => {
+  const PROCESS = ['--process', SHA];
+  const GREEN = runOf('completed', 'success');
+  const CI = mainRun();
+  const PROCESS_MAIN = mainRun({ path: '.github/workflows/process.yml', check_suite_id: 12 });
+  const foreign = (name) => ({ ...runOf('completed', 'success', name), check_suite: { id: 99 } });
+
+  it('both words green when both runs are main\'s own, the path with its ref too', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    expectWord('success success', PROCESS);
+    mainRuns([{ ...CI, path: `${CI.path}@refs/heads/main` }, { ...PROCESS_MAIN, path: `${PROCESS_MAIN.path}@main` }]);
+    expectWord('success success', PROCESS);
+    // Another branch's green run beside main's own changes nothing.
+    answer([foreign('check'), GREEN, processRun('completed', 'success')]);
+    expectWord('success success', PROCESS);
+  });
+
+  it('pending: the green check is not of a ci.yml run of a push to main on this commit', () => {
+    answer([GREEN]);
+    for (const runs of [
+      [],
+      [PROCESS_MAIN],
+      [{ ...CI, head_branch: 'claude/x' }],
+      [{ ...CI, event: 'pull_request' }],
+      [{ ...CI, event: 'workflow_dispatch' }],
+      [{ ...CI, head_sha: 'b'.repeat(40) }],
+      [{ ...CI, path: '.github/workflows/other.yml' }],
+      [{ ...CI, path: 'x/.github/workflows/ci.yml' }],
+      [{ ...CI, path: undefined }],
+      [{ ...CI, check_suite_id: 98 }],
+    ]) {
+      mainRuns(runs);
+      expectWord('pending');
+      expectWord('pending missing', PROCESS);
+    }
+    // Main's own run exists, but its check is not there yet: only the foreign one is green.
+    mainRuns([CI]);
+    answer([foreign('check')]);
+    expectWord('pending');
+    // Neither side names a suite: two missing values are not a match.
+    mainRuns([{ ...CI, check_suite_id: undefined }]);
+    answer([{ ...GREEN, check_suite: undefined }]);
+    expectWord('pending');
+  });
+
+  it('missing: the green process run is not of a process.yml run of a push to main', () => {
+    answer([GREEN, foreign('process-check')]);
+    expectWord('success missing', PROCESS);
+    answer([GREEN, processRun('completed', 'success')]);
+    mainRuns([CI]);
+    expectWord('success missing', PROCESS);
+    mainRuns([CI, { ...PROCESS_MAIN, head_branch: 'claude/x' }]);
+    expectWord('success missing', PROCESS);
+  });
+
+  it('a red or running run of any origin still holds the words', () => {
+    answer([GREEN, { ...foreign('check'), conclusion: 'failure' }]);
+    expectWord('failure');
+    answer([GREEN, { ...foreign('check'), status: 'in_progress', conclusion: null }]);
+    expectWord('pending');
+  });
+
+  it('unknown: the workflow runs cannot be read, or are more than the page', () => {
+    answer([GREEN, processRun('completed', 'success')]);
+    const both = () => {
+      expectWord('unknown');
+      expectWord('unknown unknown', PROCESS);
+    };
+    for (const body of ['not json', '', 'null', '[]', '{"total_count":1}', '{"workflow_runs":[]}',
+      '{"total_count":1,"workflow_runs":[null]}']) {
+      writeFileSync(join(dir, 'main-runs'), body);
+      both();
+    }
+    mainRuns([CI, PROCESS_MAIN], 101);
+    both();
+    mainRuns([CI, PROCESS_MAIN]);
+    for (const code of ['403', '404', '500']) {
+      writeFileSync(join(dir, 'main-code'), code);
+      both();
+    }
+    rmSync(join(dir, 'main-code'));
+    writeFileSync(join(dir, 'main-exit'), '28');
+    both();
   });
 });
 
