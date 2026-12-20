@@ -113,8 +113,9 @@ ssh box 'for r in selfhost-blueprint saku tora-v2; do mv ~/.ssh/github-push-$r ~
 - The connection's rights cover more than pushes: the app may add webhooks and create repos. On a public repo a webhook sends
   only public things. Test both before any private repo or copy of one is ever given to it.
 - A pushed workflow file runs on GitHub with the repo's own token. The rule holds for it too, but it could post a false
-  `check` on `main`. A false failure: the servers wait and alert. A false pass: a server may install a commit the owner pushed
-  before its real checks are done; its own checks still run after the install.
+  `check` on `main`. A false failure: the servers wait and alert. A false pass works only on an app whose `ops/ci-status.sh`
+  is older than 2026-12-20 (W180: the green check must come from main's own run, itself green): its server may install a
+  commit the owner pushed before its real checks are done; its own checks still run after the install.
 - Branches under `claude/` stay on GitHub until deleted by hand.
 - Anyone who can act as the owner's account can switch the rule off. The daily check sees it the next day, not at once.
   They can also add a deploy key with write access, which passes the rule and which the daily check cannot see: after any change

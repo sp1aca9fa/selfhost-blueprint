@@ -60,11 +60,12 @@ set, so nothing in CI reaches live sources.
     a push to `main` on that commit
     (`/actions/runs?event=push&branch=main&head_sha=<sha>`): the green `check` must belong to such a
     run of `.github/workflows/ci.yml` (same check suite), and that run itself must have ended in
-    success (a workflow can post a green check into another run's suite, but cannot set that run's
-    result), else the word is `pending`; the second answer failing, unreadable or longer than its
+    success (a workflow can post a green check into another run's suite, but as far as we know it
+    cannot set that run's result; not tried on GitHub), else the word is `pending`; the second answer failing, unreadable or longer than its
     page is `unknown`. So CI must run on every push to `main`, in a file named `ci.yml`.
   - A running run of any origin still holds the update, and a red one ends it for that commit: the
-    server alerts and waits for a newer push, an update by hand, or `update-failed` deleted (below).
+    server alerts and waits for a newer push, an update by hand, or that red run (whichever branch
+    it is from) re-run to green and then `update-failed` deleted (below).
   - `check` is the job id in `ci.yml`. Renaming it holds every update back until the script
     follows; a project with another CI job id changes the script to match.
   - Only `success` updates. `pending` and `unknown` change nothing (the next tick asks again; the
@@ -79,7 +80,7 @@ set, so nothing in CI reaches live sources.
   - Where the repo runs the process check (`.github/workflows/process.yml` in the server's commit
     or the new one, so a push deleting it is gated too), the same answer gives a second word
     (`ci-status.sh --process <sha>`, the same calls): the runs named exactly `process-check`, green
-    only from a run of `process.yml` by a push to `main` (else `missing`). After CI's
+    only from a run of `process.yml` by a push to `main` that itself ended in success (else `missing`). After CI's
     `success`, only a process `success` (every such run concluded success) updates. `failure` (any
     other conclusion but skipped or neutral) is handled as a CI failure with the step `process`;
     `pending`, `missing` (none, or only skipped or neutral) and `unknown` wait. Their 24-hour alert
@@ -95,8 +96,8 @@ set, so nothing in CI reaches live sources.
   - The update goes to exactly the checked commit (`git merge --ff-only <sha>` after the fetch),
     never a later one that arrived while CI was read.
   - The API is called only while a new, not-failed commit waits: at most 12 calls an hour per app
-    at a 5-minute timer, or 24 while CI is green and something else still holds the update (the
-    process check, a job's lock). GitHub allows 60 an hour per address unauthenticated, shared by
+    at a 5-minute timer, or 24 while the check runs look green and the update still waits (a
+    green `check` not confirmed as main's, the process check, a job's lock). GitHub allows 60 an hour per address unauthenticated, shared by
     the apps on one server: two apps waiting like that fit, three read `unknown` for part of the hour.
   - By hand the script prints both statuses as warnings and updates anyway (the owner chose to).
   - `<APP>_UPDATE_REQUIRE_CI=0` (environment or `.env`, read as the app reads `.env`: quotes,

@@ -9,7 +9,8 @@
 #   failure   a completed counted run concluded anything else (failure, cancelled, timed out, ...)
 #   pending   a counted run is not completed yet, or no `check` run concluded success: none yet, CI
 #             renamed or removed, or `check` skipped or neutral, which means CI did not test the
-#             commit, or a green `check` only from a run that is not main's (the 24-hour alert says so)
+#             commit, or a green `check` but no run of main's own ci.yml that ended in success
+#             (the 24-hour alert says so)
 #   unknown   no answer to trust: the remote is not github.com, the sha is not a full sha, curl
 #             failed, GitHub answered an error (a rate limit too) or something unreadable
 #
@@ -21,7 +22,7 @@
 # So a success is confirmed by a second request: the workflow runs of a push to main on this commit.
 # Only a check run of such a run of ci.yml counts as CI's success, and only one of process.yml as the
 # process job's, and only once that run itself ended in success: a check can be posted by the API into
-# another run's suite, a run's own result cannot. Without one the word is `pending` (CI) or `missing`
+# another run's suite; a run's own result cannot, as far as we know (not tried). Without one the word is `pending` (CI) or `missing`
 # (process). The other words need no confirming, whatever the origin: a running one holds the update,
 # a red one ends it for this commit (update-server.sh alerts and waits for a newer push).
 #
