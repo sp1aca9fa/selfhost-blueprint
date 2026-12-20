@@ -515,7 +515,7 @@ test('A142 install: the filer\'s user, its units, node as pinned; the socket on;
 
 test('A142 install: no pin, a wrong sum or no download turns filing off with the reason, and the install goes on', () => {
   const pin = /^NODESHA=(.*)$/m.exec(fs.readFileSync(join(VM, 'claude-push-box.sh'), 'utf8'))[1];
-  assert.ok(/^[0-9a-f]{64}$/.test(pin) || pin.startsWith('PLACEHOLDER'), pin);
+  assert.match(pin, /^[0-9a-f]{64}$/);
   const cases = [[{ TODO_NODE_SHA: 'PLACEHOLDER' }, /has no sha256 in claude-push-box\.sh/], [{ TODO_NODE_SHA: 'a'.repeat(64) }, /is not the pinned one/], [{}, /could not be downloaded/]];
   for (const [env, why] of cases) {
     if (why.source.includes('downloaded')) w(join(FAKE, 'no-net'), '');
@@ -534,8 +534,8 @@ test('A142 install: no pin, a wrong sum or no download turns filing off with the
   fs.rmSync(join(FAKE, 'no-net'));
   assert.equal(drive('install').code, 0);
   assert.equal(fs.existsSync(OFF()), false, 'install takes back its own switch');
-  // the owner's and verify's stay
-  for (const l of ['', 'off for the trip\n', 'by verify 2026-12-22: the socket does not answer\n']) {
+  // the owner's stays
+  for (const l of ['', 'off for the trip\n']) {
     w(OFF(), l);
     assert.match(drive('install').out, /to-do filing stays off/);
     drive('install', { TODO_NODE_SHA: 'PLACEHOLDER' });
@@ -570,8 +570,8 @@ test('A142 the minute check: the switch, a wait, a repo not read, no check, no r
   assert.equal(run(`${old} list-full ${old} -\n`, old), '');
   w(r('proc/uptime'), '1900.12 1000.00\n');
   assert.match(run(`${old} list-full ${old} -\n`), /todo-waits-list-full/);
-  // the switch: the owner's says nothing, install's and verify's do; nothing else is said while it is there
-  for (const [l, re] of [['', /^$/], ['off for now\n', /^$/], ['by install 2026-12-22: no node\n', /^ALERT todo-off: .*\(install 2026-12-22: no node\)/], ['by verify 2026-12-22: x\n', /^ALERT todo-off/]]) {
+  // the switch: the owner's says nothing, install's does; nothing else is said while it is there
+  for (const [l, re] of [['', /^$/], ['off for now\n', /^$/], ['by install 2026-12-22: no node\n', /^ALERT todo-off: .*\(install 2026-12-22: no node\)/]]) {
     w(OFF(), l);
     assert.match(run(`${old} list-full ${old} -\n`), re);
   }

@@ -1079,6 +1079,24 @@ case "$cmd" in
       grep -qx 'claude-push selftest: PASS (9 of 9)' <<<"$o" && [ "$(tail -1 <<<"$o")" = "live state unchanged" ] && x=0 || x=1
       check "pushgate ok|bad-signature|replay|moved-target|trust|private-content" "$x" "$(tail -1 <<<"$o" | clean)"
     fi
+    # Step 5d (A142): phone sessions' to-dos with no tap, tried for real as claude-push (claude-todo.sh verify: GitHub,
+    # the filer behind its socket, the gate, the write key, the VM; nothing is filed). Never a FAIL and not counted: the
+    # VM and the code pushes work without it, sessions then use the tap, and the box tries again each minute by itself.
+    # What does not work is said at the end, next to the PASS.
+    TODOS=""
+    if [ "${#FAILED[@]}" = 0 ] && [ "$PUSHGATE" = on ]; then
+      l="$R/etc/selfhost-box/claude-push/todo-off"
+      if [ -e "$l" ]; then TODOS="switched off: $(head -n 1 "$l" | head -c 200 | clean)" || TODOS="switched off"
+      else
+        for x in 1 2 3; do
+          TODOS="$(timeout -k 10 700 runuser -u claude-push -- /usr/bin/env -i "PATH=$PATH" HOME=/var/lib/claude-push LC_ALL=C ${BOX_ROOT:+"BOX_ROOT=$BOX_ROOT"} /bin/bash "$SRC/claude-todo.sh" verify </dev/null 2> >(clean >&2) | tail -1 | clean)" || TODOS="no answer"
+          [ "$TODOS" != ok ] || break
+          [ "$x" = 3 ] || sleep "${TODO_RETRY:-30}"
+        done
+        if [ "$TODOS" = ok ]; then TODOS="" && echo "verify: to-do filing: works (a test entry made and judged, none sent)"
+        else TODOS="${TODOS#not }" && TODOS="${TODOS:-no answer} (sessions use the tap meanwhile; journalctl -u claude-push; tell Claude)"; fi
+      fi
+    fi
     # Step 5b (W111 plan piece 8): the branch sync, on the first repo. Its timer enabled, in selfhost-apps.target
     # (box-stop waits for it), its last run under 5 min ago; the PC key's line exact (the test below bypasses
     # sshd); a run passes vm/verify-<hex>-ok to the mirror and holds -trust; box-sync-serve, as sshd runs it for
@@ -1646,6 +1664,7 @@ EOF
     n=$((PASSED + gn + pn))
     mkdir -p "$STATE" && (umask 077 && printf 'time=%s mode=%s print=%s repos=%s term=%s\n' "$(date +%s)" "$SIGNIN_MODE" "$fp" "$(IFS=,; echo "${REPOS[*]}")" "${TV:-fail:not-checked}" >"$PASS.new") &&
       mv -f "$PASS.new" "$PASS" || fail "cannot write $PASS"
+    [ -z "${TODOS:-}" ] || echo "verify: to-do filing: NOT WORKING: $TODOS"
     echo "verify: PASS ($n of $n)" ;;
   enable)
     # Only after a verify pass from the last hour, for the same mode, repos, guest setup and settings; then

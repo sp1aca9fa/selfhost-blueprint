@@ -157,6 +157,48 @@ while True:
 `, dir, process.execPath, join(LIB, 'claude-todo.mjs'), FAKE, join(T, 'tmp')], { stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((ok, no) => { SOCKD.stdout.once('data', ok); SOCKD.once('exit', () => no(new Error('the stand-in socket did not start'))); });
 }
+// claude-todo.sh verify, and what claude-vm verify says of it (its step 5d, cut out of the script; runuser a stand-in)
+const V = (op = ['verify'], env = {}) => spawnSync('/bin/bash', [join(LIB, 'claude-todo.sh'), ...op], { encoding: 'utf8', input: '', env: { ...ENV(), BOX_ROOT: ROOT, HOME: HOME(), ...env }, timeout: 120000 });
+test('B16 verify\'s try: the whole way and GitHub unchanged; each broken part named; said at the end, never a FAIL', () => {
+  const base = MAIN(), refs = g(GH, 'for-each-ref');
+  let p = V();
+  assert.deepEqual([p.status, p.stdout], [0, 'ok\n'], p.stderr);
+  assert.deepEqual(sshLog(), ['todos app', 'todos saku', 'todos tora', 'todo-ok']);
+  assert.deepEqual([MAIN(), g(GH, 'for-each-ref')], [base, refs]);
+  assert.doesNotMatch(g(join(HOME(), 'todo/list.git'), 'for-each-ref'), /refs\/todo\/new/);
+  const src = read(join(LIB, 'claude-vm.sh')), step = /\n    TODOS=""\n[^]*?\n    fi\n(?=    # Step 5b)/.exec(src)[0];
+  exe(join(BIN, 'runuser'), '[ "$1 $2 $3" = "-u claude-push --" ] || exit 9; shift 3; exec "$@"');
+  const say = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail; R="$BOX_ROOT" FAILED=() PUSHGATE=on; ${/^clean\(\).*$/m.exec(read(join(LIB, 'claude-vm-common.sh')))[0]}${step}echo "end: $TODOS"`], { encoding: 'utf8', env: { ...ENV(), BOX_ROOT: ROOT, SRC: LIB, TODO_RETRY: '0' }, timeout: 120000 });
+  p = say();
+  assert.equal(p.stdout, 'verify: to-do filing: works (a test entry made and judged, none sent)\nend: \n', p.stderr);
+  // an owner's edit not built in yet is no fault
+  const l = readList(SEED);
+  const tip = pc({ 'actions/A1.md': l['actions/A1.md'].replace('Run it.', 'Run it now.') });
+  assert.equal(V().stdout, 'ok\n');
+  assert.equal(MAIN(), tip);
+  // the write key refused (GitHub answers so before a push sends anything), then each other part
+  const git = read(join(BIN, 'git'));
+  exe(join(BIN, 'git'), git.replace('#!/bin/bash\n', '').replace(/^\[ "\$cmd" != push \].*$/m, 'if [ "$cmd" = push ]; then echo "ERROR: The key you are authenticating with has been marked as read only." >&2; exit 128; fi'));
+  p = V();
+  assert.equal(p.stdout, 'not no-write-key\n');
+  assert.match(p.stderr, /marked as read only/);
+  assert.match(say().stdout, /^end: no-write-key \(sessions use the tap meanwhile;/m);
+  fs.writeFileSync(join(BIN, 'git'), git);
+  w(join(FAKE, 'fail-saku'));
+  assert.equal(V().stdout, 'not vm-read\n');
+  fs.rmSync(join(FAKE, 'fail-saku'));
+  evil('f["actions/A1.md"] = "x\\n";');
+  assert.equal(V().stdout, 'not gate-refused\n');
+  fs.rmSync(join(FAKE, 'evil.mjs'));
+  pc({ 'actions/A1.md': 'no header\n' });
+  assert.equal(V().stdout, 'not list-not-clean\n');
+  fs.renameSync(GH, `${GH}.away`);
+  assert.equal(V().stdout, 'not github-away\n');
+  fs.renameSync(`${GH}.away`, GH);
+  w(OFF(), 'off for the trip\n');
+  assert.match(say().stdout, /^end: switched off: off for the trip$/m);
+});
+
 // A hostile filer: the real answer, changed by js ("f" its files as text, "r" the answer, "q" the request). op check is real.
 const evil = (js) => w(join(FAKE, 'evil.mjs'), `import { spawnSync } from 'node:child_process';
 let t = ''; for await (const c of process.stdin) { t += c; if (t.endsWith('\\n')) break; }

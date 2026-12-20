@@ -13,7 +13,7 @@ and one entry, builds the commit from its answer, and then gate() judges the com
 answer came from an enemy. refused = the entry's own fault, final. waiting = the list, GitHub or this box: tried again
 each minute, and claude-vm-check alerts after 30 minutes (not for the day's cap).
 Off switch: /etc/selfhost-box/claude-push/todo-off (any content): nothing is asked or filed, the VM's stamp goes stale
-and its sessions fall back to the tap. A first line `by verify ...` or `by install ...` alerts daily; the owner's does not."""
+and its sessions fall back to the tap. A first line `by install ...` alerts daily; the owner's does not."""
 import base64, binascii, json, os, re, signal, socket, stat, subprocess, sys, time
 
 R = os.environ.get('BOX_ROOT', '')

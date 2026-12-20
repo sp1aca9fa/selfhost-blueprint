@@ -12,6 +12,10 @@
 #                    Prints 'result <repo> <key> filed <id> | refused <code> | waiting <code>'. No entry: the check
 #                    alone. No new entry is started in the last 15 of its seconds (no result: the next minute's).
 #   todo-ok          tells the VM that filing works (the stamp that keeps its todo-file off the tap route).
+#   verify           claude-vm verify's try of the whole way but the last step: GitHub's main fetched, the list
+#                    checked, a test entry made into a commit by the real filer and passed by the gate, the write key
+#                    tried on main with a push that sends nothing (--dry-run), the VM asked for each repo's entries and
+#                    sent the stamp. Prints 'ok' or 'not <code>'; GitHub's main is never changed.
 #   results          stdin '<repo> <key> <line>' lines to the VM: 'sent <repo> <key>' for each it took.
 # A stop anywhere loses nothing and files nothing twice: the entry's ledger line (actions/vm-direct.txt) is in its own
 # commit and is read from GitHub's main before anything is made; the VM lists the entry until it has a final result.
@@ -38,8 +42,8 @@ OP="${1:-}"
 case "$OP:$#" in
   todos:2) okname "$2" || fail "bad repo name" ;;
   file:2) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] || fail "bad seconds" ;;
-  todo-ok:1 | results:1) ;;
-  *) echo "usage: claude-todo todos <repo> | file <seconds> | todo-ok | results"; exit 2 ;;
+  todo-ok:1 | results:1 | verify:1) ;;
+  *) echo "usage: claude-todo todos <repo> | file <seconds> | todo-ok | verify | results"; exit 2 ;;
 esac
 load_vm_conf || fail "$VMWHY"
 pusher_ctx
@@ -67,10 +71,15 @@ if [ "$OP" = results ]; then
   exit 0
 fi
 
-# file. The entries first (a bad line is this box's own mistake: none is read then).
+# file and verify. The entries first (a bad line is this box's own mistake: none is read then).
+if [ "$OP" = verify ]; then
+  # the minute's run works in the same copy: it ends first, and none starts meanwhile
+  [ ! -e "$H/run.lock" ] || { exec 9<"$H/run.lock" && flock -w 300 9; } || { echo "not busy" >&3; exit 0; }
+  set -- verify 240
+fi
 END=$((SECONDS + $2)) ENT=() WHY=no-setup B="" DONE=0
 left() { echo $((END - SECONDS)); }
-while read -r REPO k b; do
+[ "$OP" = file ] && while read -r REPO k b; do
   okname "$REPO" && [[ "$k" =~ $vkey ]] && isb64 "$b" || fail "bad entry line"
   ENT+=("$k $REPO $b")
 done
@@ -144,6 +153,22 @@ base() {
 }
 mirror_reset "$M" || halt
 base || halt
+if [ "$OP" = verify ]; then
+  read -r -a TOP < <(awk 'NF == 2 && $1 !~ /^#/ { sub(/.*\//, "", $1); printf "%s ", $1 }' "$SRC/guest/repos.conf") || true
+  k="$(date +%s)-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  o="$(todo check "$B")" && [[ "$o" != "built "* ]] || B="${o#built }"
+  b="$(printf 'vm-todo 1\nkey: %s\nkind: step\nprefix: A\ntitle: A test entry of verify\nfrom: %s\nfor: global\n---\nNever pushed.\n' "$k" "${TOP[0]}" | base64 -w0)"
+  o="$(todo file "$B" "${TOP[0]}" "$k" <<<"$b")"
+  [[ "$o" =~ ^commit\ [0-9a-f]{40}\ V[1-9][0-9]*$ ]] || { o="${o#waiting }"; WHY="${o// /-}"; halt; }
+  hgit "" -C "$M" update-ref -d refs/todo/new
+  # main onto itself: the write key is asked, and there is nothing to send
+  WHY=no-write-key
+  gh -C "$M" push -q --dry-run --no-verify --recurse-submodules=no "$GHURL" refs/todo/main:refs/heads/main 2>"$T/push.err" || { clean <"$T/push.err" | head -5; halt; }
+  WHY=vm-read
+  for REPO in "${TOP[@]}"; do vm_cmd "todos $REPO" </dev/null >/dev/null || halt; done
+  WHY=vm-stamp
+  vm_cmd todo-ok </dev/null >/dev/null || halt
+fi
 echo ok >&3
 
 for ((; I < ${#ENT[@]}; I++)); do

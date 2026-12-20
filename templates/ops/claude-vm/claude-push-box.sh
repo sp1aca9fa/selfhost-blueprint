@@ -10,7 +10,7 @@ PGUNITS=(claude-push.service claude-push.timer claude-push.path claude-push-web.
 # A142: node for the to-do filer, from nodejs.org, pinned: the line of node-v<version>-linux-x64.tar.xz in
 # https://nodejs.org/dist/v<version>/SHASUMS256.txt. Not 64 hex digits: nothing is downloaded and filing is off.
 NODEV=24.22.1
-NODESHA=PLACEHOLDER-the-sha256-of-node-v24.22.1-linux-x64.tar.xz-from-SHASUMS256.txt
+NODESHA=6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6
 [ -z "$R" ] || NODESHA="${TODO_NODE_SHA:-$NODESHA}"
 PGKEY='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$'
 
@@ -138,7 +138,7 @@ pg_install() {
 
 # A142: the to-do filer (claude-todo@.service): its user and its node, root's, at /usr/local/lib/selfhost-box/node. What
 # is missing turns filing off with the reason (todo-off; sessions fall back to the tap) and never stops the install. Only
-# a todo-off that install wrote is taken back: verify's and the owner's stay.
+# a todo-off that install wrote is taken back: the owner's stays.
 todo_install() {
   local why="" off="$PGE/todo-off" l
   getent passwd claude-todo >/dev/null || change useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin claude-todo
@@ -262,7 +262,7 @@ pg_watch() {
   todo_watch "$now"
 }
 # A142: to-do filing (claude-todo.py writes todo-watch each minute: '<since> <code> <ok> <why>'). Alerts, once a day
-# each: switched off by install or verify (the owner's own switch is known to them); an entry waiting 30 min (the code
+# each: switched off by install (the owner's own switch is known to them); an entry waiting 30 min (the code
 # says for what; the day's cap never gets here) or a repo not read; filing not working for 30 min; its step not run for
 # 30 min. Not in the first 30 min after a start of the box: what is written there is from before it.
 todo_watch() {
@@ -270,7 +270,7 @@ todo_watch() {
   if [ -e "$off" ] || [ -L "$off" ]; then
     rm -f "$miss"
     l="$(head -n 1 "$off" 2>/dev/null | head -c 300 | tr -dc ' -~')" || l=""
-    [[ "$l" != "by install "* && "$l" != "by verify "* ]] ||
+    [[ "$l" != "by install "* ]] ||
       alert_once todo-off "phone sessions' to-dos are not filed on their own, they need the tap (${l#by }): tell Claude"
     return 0
   fi
