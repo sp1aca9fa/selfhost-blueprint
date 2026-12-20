@@ -273,10 +273,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `/opt/claude-vm/{base,rules}/<sha>/`, with `current` naming the one in use. `guest/vm-base.py` reads
   them from the VM's own clones (the recorded git folders, not a session's files). It rehashes every
   object it reads, takes only those paths, and only plain files: a link, a gitlink or an odd mode
-  refuses the copy. A pin must be on origin/main's first-parent chain. Before a pin, root fetches
-  the clone and asks GitHub for its main (`git ls-remote`): a pin is never taken from an
+  refuses the copy. A pin must be on origin/main's first-parent chain. Before a pin, root asks
+  GitHub for its main (`git ls-remote`) and fetches the clone: a pin is never taken from an
   `origin/main` a session could have moved, and one that differs from GitHub's after the fetch
-  fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes`, `refs/remotes/origin` or `refs/remotes/box`, or under the last two, and at or anywhere under `logs` (the reflogs a fetch and the move of `main` append to, `logs/ORIG_HEAD` included). It fetches no tags and never writes `FETCH_HEAD`, and afterwards it
+  fails the pin. Every fetch root runs first refuses a link at `refs`, `refs/remotes`, `refs/remotes/origin` or `refs/remotes/box`, or under the last two, and at or anywhere under `logs` (the reflogs a fetch and the move of `main` append to, `logs/ORIG_HEAD` included). It fetches no tags and never writes `FETCH_HEAD`. It drops the clone's copies of branches deleted on GitHub, never `origin/main`: a GitHub without `main` fails the fetch and no ref changes. Afterwards it
   requires `main` and `origin/main` still as loose files.
 - **Links.** `~/.claude/agents`, `~/.claude/commands` and `~/.claude/CLAUDE.md` are root's links to
   `current`. A file already at one of those names is renamed to `<name>.pre-vm-parity` and kept.

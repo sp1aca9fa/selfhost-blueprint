@@ -111,6 +111,10 @@ shift 5
 e=()
 while [[ "$1" == *=* ]]; do case "$1" in HOME=*) ;; *) e+=("$1") ;; esac; shift; done
 if [ "$1 $2 $4" = "/bin/sh -c _" ] && [ "$3" = '"$@"; s=$?; sleep 1; exit $s' ]; then shift 4; fi
+# $FAKE/after-fetch "<ref file> <sha>": a session moves that ref right after root's fetch
+[ ! -f "$FAKE/after-fetch" ] || [[ " $* " != *" fetch "* ]] || {
+  /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$@" || exit
+  read -r f c <"$FAKE/after-fetch"; echo "$c" >"$f"; exit 0; }
 exec /usr/bin/env -i "\${e[@]}" HOME="$FAKE/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$@"`);
   exe(join(FAKE, 'bin/chown'), 'echo "chown $*" >>"$FAKE/log"');
   // fix round 1 item 5: the VM's journal, the hook-dispatch lines only ($FAKE/journal; $FAKE/journal-fail: unreadable)
@@ -390,12 +394,12 @@ test('fix round 1 item 1: a first pin and base pin take GitHub\'s main (fetched,
   assert.equal(a.out, `base ${c} installed\n`);
   assert.equal(st('base.pin'), c);
   assert.notEqual(st('base.pin'), evil);
-  // pin, with the fetch leaving the planted origin/main (a refspec that skips main, standing in for a ref moved
-  // between the fetch and the read): GitHub's answer differs, a FAIL, pin and copy kept
+  // pin, with origin/main moved to C' between the fetch and the read: GitHub's answer differs, a FAIL, pin and
+  // copy kept
   ({ c, evil } = plantOrigin(BP));
   const cfg = vm(BP, '.git/config');
   const cfg0 = read(cfg);
-  fs.writeFileSync(cfg, cfg0.replace('fetch = +refs/heads/*:refs/remotes/origin/*', 'fetch = +refs/heads/main:refs/remotes/origin/other'));
+  w(join(FAKE, 'after-fetch'), `${vm(BP, '.git/refs/remotes/origin/main')} ${evil}\n`);
   a = ops(['base', 'pin']);
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, new RegExp(`^base: FAIL: origin/main in /home/claude/code/selfhost-blueprint/\\.git is ${evil.slice(0, 7)} after the fetch, GitHub's main is ${c.slice(0, 7)}: GitHub's main moved during the pin, or the VM's origin/main differs: run sudo claude-vm base-advance again; the same FAIL twice: tell Claude \\(pin and copy unchanged\\)$`, 'm'));
@@ -407,11 +411,15 @@ test('fix round 1 item 1: a first pin and base pin take GitHub\'s main (fetched,
   assert.equal(a.code, 1, a.out);
   assert.match(a.out, /^base: FAIL: origin\/main in .* after the fetch, GitHub's main is /m);
   assert.equal(st('base.pin'), c);
-  fs.writeFileSync(cfg, cfg0);
-  // the fetch puts origin/main back: the pin is GitHub's main
+  fs.rmSync(join(FAKE, 'after-fetch'));
+  // the fetch puts origin/main back, also where the clone's config has a refspec that skips main: the pin is
+  // GitHub's main
+  fs.writeFileSync(cfg, cfg0.replace('fetch = +refs/heads/*:refs/remotes/origin/*', 'fetch = +refs/heads/main:refs/remotes/origin/other'));
+  assert.notEqual(read(cfg), cfg0);
   a = ops(['base', 'pin']);
   assert.equal(a.code, 0, a.out);
   assert.equal(st('base.pin'), c);
+  assert.equal(origin(BP), c);
 });
 
 test('fix round 1 item 3: a link at refs/remotes (or under origin) or a packed main stops the pin\'s fetch; nothing written through it', () => {
@@ -461,6 +469,21 @@ test('a branch deleted on GitHub whose name becomes a folder (claude/saku, then 
     push(':refs/heads/claude/saku/fix');
     a = ops(args);
     assert.equal(a.code, 0, a.out);
+  }
+});
+
+test('a GitHub without main (renamed, or deleted) stops both fetches and changes no ref: origin/main stays the loose file the sandbox denies', () => {
+  const gd = vm(BP, '.git'), om = join(gd, 'refs/remotes/origin/main');
+  const was = origin(BP);
+  g(work(BP), 'push', '-q', 'origin', 'main:refs/heads/trunk');
+  g(join(GH, `${BP}.git`), 'update-ref', '-d', 'refs/heads/main');
+  for (const [args, why] of [[['main', BP], 'the fetch of origin into selfhost-blueprint failed'], [['base', 'pin'], 'GitHub named no main for ']]) {
+    const a = ops(args);
+    assert.equal(a.code, 1, a.out);
+    assert.ok(a.out.includes(why), a.out);
+    assert.ok(fs.lstatSync(om).isFile());
+    assert.equal(read(om).trim(), was);
+    assert.ok(!fs.existsSync(join(gd, 'refs/remotes/origin/trunk')));
   }
 });
 

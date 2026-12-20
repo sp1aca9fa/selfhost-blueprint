@@ -732,22 +732,26 @@ fetch_post() {
     [ -f "$1/$x" ] && [ ! -L "$1/$x" ] || { echo "$x is no longer a loose file in $3 (run claude-vm setup-repos to put it back)"; return 1; }
   done
 }
-# base_fetch <kind> (fix round 1 items 1 and 3): GitHub's main for a pin, on stdout. KG fetched from origin with
-# fetch_pre and fetch_post around it, then main asked of GitHub itself (ls-remote): that answer is what a pin may
+# What root fetches from origin. --prune clears a deleted branch whose name became a folder; main is named by
+# itself so that a GitHub without main fails the fetch and changes no ref: pruned, refs/remotes/origin/main would
+# be no file any more, and the sandbox's deny on it would hold nothing.
+OREFS=('+refs/heads/main:refs/remotes/origin/main' '+refs/heads/*:refs/remotes/origin/*')
+# base_fetch <kind> (fix round 1 items 1 and 3): GitHub's main for a pin, on stdout. Main asked of GitHub itself
+# (ls-remote), then KG fetched from origin with fetch_pre and fetch_post around it: GitHub's answer is what a pin may
 # take. The clone's origin/main must equal it: a session writes the clone's objects and, were a refs folder
 # renamed, its origin/main, so a differing one is a FAIL, never a pin. One FAIL line on stdout and 1 otherwise.
 base_fetch() {
   local k="$1" e r o mn=1
   [ -z "$KMOD" ] || mn=0
   e="$(fetch_pre "$KG")" || { echo "$e"; return 1; }
-  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --prune --no-tags --no-write-fetch-head --no-recurse-submodules origin >/dev/null 2>&1 ||
-    { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
-  e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
   r="$(gitc "$KG" --git-dir="$KG" ls-remote origin refs/heads/main 2>/dev/null)" || { echo "cannot ask GitHub for main (ls-remote origin)"; return 1; }
   # only the line naming exactly refs/heads/main (ls-remote's pattern also matches refs/heads/x/refs/heads/main:
   # fix round 2 item 8); none: r empty, a FAIL below
   r="$(awk '$2 == "refs/heads/main" { print $1; exit }' <<<"$r")"
   [[ "$r" =~ ^[0-9a-f]{40}$ ]] || { echo "GitHub named no main for ${KG#"$R"} (ls-remote origin)"; return 1; }
+  gitc "$KG" -C "$KG" --git-dir="$KG" fetch --quiet --prune --no-tags --no-write-fetch-head --no-recurse-submodules origin "${OREFS[@]}" >/dev/null 2>&1 ||
+    { echo "the fetch of origin into ${KG#"$R"} failed"; return 1; }
+  e="$(fetch_post "$KG" "$mn" "${KG#"$R"}")" || { echo "$e"; return 1; }
   o="$(origin_sha)" || o=none
   [ "$o" = "$r" ] || { echo "origin/main in ${KG#"$R"} is ${o:0:7} after the fetch, GitHub's main is ${r:0:7}: GitHub's main moved during the pin, or the VM's origin/main differs: run sudo claude-vm base-advance again; the same FAIL twice: tell Claude"; return 1; }
   echo "$r"
