@@ -268,6 +268,16 @@ check_version() {
   pnpm --silent plugins >/dev/null && pnpm typecheck && pnpm test
 }
 
+# Only `main` is fetched and installed, so a checkout that follows another branch is told so, never
+# left on an old commit in silence.
+follows_main() {
+  local up
+  up="$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null)" || up="no branch"
+  [ "$up" != origin/main ] || return 0
+  echo "$(date -Iseconds) This checkout follows $up, not origin/main: not updating (git switch main)."
+  return 1
+}
+
 # The whole run is one function, read in full before it starts: the update may rewrite this file.
 main() {
   AUTO=0
@@ -287,16 +297,19 @@ main() {
   # The CI gate's state (ci_read): a 5-minute timer logs a waiting commit once per status change
   # and tells the admins once when the server went 24 h without updating.
   local ci_file="$STATE_DIR/update-ci"
-  # The commit this run updates to: the upstream as fetched now, never a later one fetched after
+  # The commit this run updates to: GitHub's main as fetched now, never a later one fetched after
   # its CI status was read.
   local target short status process
   # main alone, never every branch: two branches whose names clash (claude/a deleted, then claude/a/b
-  # pushed) make a fetch of all of them fail at every try, and this server would stop updating.
-  local FETCH="--no-tags origin +refs/heads/main:refs/remotes/origin/main"
+  # pushed) make a fetch of all of them fail at every try, and this server would stop updating. Not
+  # the submodules' branches either, for the same reason: `git submodule update` below gets the one
+  # commit main names.
+  local FETCH="--no-tags --no-recurse-submodules origin +refs/heads/main:refs/remotes/origin/main"
   if [ "$AUTO" = 1 ]; then
     exec >>"$STATE_DIR/update.log" 2>&1
+    follows_main || return 1
     git fetch -q $FETCH
-    target="$(git rev-parse '@{u}')"
+    target="$(git rev-parse refs/remotes/origin/main)"
     if [ "$(git rev-parse HEAD)" = "$target" ]; then
       # Nothing waits: no 24 h clock running.
       rm -f "$ci_file"
@@ -330,12 +343,13 @@ main() {
     rm -f "$ci_file"
     echo "=== $(date -Iseconds) update"
   else
+    follows_main || return 1
     take_lock || return 1
     if ! git fetch -q $FETCH; then
       echo "Could not fetch from GitHub: nothing changed."
       return 1
     fi
-    target="$(git rev-parse '@{u}')"
+    target="$(git rev-parse refs/remotes/origin/main)"
     short="$(git rev-parse --short "$target")"
     if [ "$(git rev-parse HEAD)" != "$target" ] && ci_required; then
       read -r status process <<<"$(ci_status "$target")"

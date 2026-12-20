@@ -126,9 +126,9 @@ function setup(t, { workflow = true, ciStatus = null } = {}) {
     dir,
     state,
     /** Pushes a commit: a change, plus the workflow added or deleted when asked. Returns its sha. */
-    push({ addWorkflow = false, deleteWorkflow = false } = {}) {
+    push({ addWorkflow = false, deleteWorkflow = false, sub = false } = {}) {
       writeFileSync(join(work, 'a.txt'), `${++n}\n`);
-      git(work, ['add', 'a.txt']);
+      git(work, ['add', 'a.txt', ...(sub ? ['private'] : [])]);
       if (addWorkflow) {
         mkdirSync(join(work, '.github/workflows'), { recursive: true });
         writeFileSync(join(work, WORKFLOW), 'name: Process\n');
@@ -154,7 +154,41 @@ function setup(t, { workflow = true, ciStatus = null } = {}) {
       git(work, ['push', '-q', 'origin', `main:refs/heads/${name}`]);
     },
     /** A plain fetch of every branch, as an older script did. */
-    fetchAll: () => git(server, ['fetch', '-q', 'origin']),
+    fetchAll: () => git(server, ['fetch', '-q', '--no-recurse-submodules', 'origin']),
+    /** The server's checkout moved to another branch of origin. */
+    follow(name) {
+      git(server, ['fetch', '-q', 'origin']);
+      git(server, ['switch', '-q', '-c', name, '--track', `origin/${name}`]);
+    },
+    /** A private submodule in the work clone, committed and pushed on its next push({ sub: true }). */
+    submodule() {
+      writeFileSync(join(dir, '.gitconfig'), '[protocol "file"]\n\tallow = always\n');
+      const bare = join(dir, 'private.git');
+      const inner = join(work, 'private');
+      const commit = () => {
+        writeFileSync(join(inner, 'p.txt'), `${++n}\n`);
+        git(inner, ['add', 'p.txt']);
+        git(inner, ['commit', '-q', '-m', `Private ${n}`]);
+        git(inner, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+        return git(inner, ['rev-parse', 'HEAD']);
+      };
+      git(dir, ['init', '-q', '--bare', '-b', 'main', 'private.git']);
+      git(dir, ['clone', '-q', bare, 'seed']);
+      git(join(dir, 'seed'), ['commit', '-q', '--allow-empty', '-m', 'Start']);
+      git(join(dir, 'seed'), ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+      git(work, ['submodule', '--quiet', 'add', bare, 'private']);
+      git(work, ['commit', '-q', '-m', 'Add the submodule']);
+      git(work, ['push', '-q', 'origin', 'main']);
+      return {
+        push: commit,
+        branch(name, gone = null) {
+          if (gone) git(inner, ['push', '-q', 'origin', '--delete', gone]);
+          git(inner, ['push', '-q', 'origin', `HEAD:refs/heads/${name}`]);
+        },
+        fetchAll: () => git(join(server, 'private'), ['fetch', '-q', 'origin']),
+        head: () => git(join(server, 'private'), ['rev-parse', 'HEAD']),
+      };
+    },
     head: () => git(server, ['rev-parse', 'HEAD']),
     short: (sha) => git(server, ['rev-parse', '--short', sha]),
     log: () => read(join(state, 'update.log')),
@@ -194,6 +228,41 @@ describe('ops/update-server.sh --auto: the process check gate', () => {
     const a = s.tick([]);
     assert.equal(a.status, 0, a.out);
     assert.equal(s.head(), target);
+  });
+
+  test('names that clash in the private submodule stop no update either, by the timer or by hand', (t) => {
+    const s = setup(t);
+    const sub = s.submodule();
+    s.answer([CHECK_GREEN, PROCESS_GREEN]);
+    s.tick([]);
+    sub.branch('claude/a');
+    sub.fetchAll();
+    sub.branch('claude/a/b', 'claude/a');
+    assert.throws(() => sub.fetchAll(), /claude\/a/, 'a fetch of every branch fails here');
+    for (const args of [['--auto'], []]) {
+      const inner = sub.push();
+      const target = s.push({ sub: true });
+      const a = s.tick(args);
+      assert.equal(a.status, 0, a.out + s.log());
+      assert.equal(s.head(), target);
+      assert.equal(sub.head(), inner);
+    }
+  });
+
+  test('a checkout that follows another branch is not updated, and says so, by the timer and by hand', (t) => {
+    const s = setup(t);
+    s.branch('prod');
+    s.follow('prod');
+    const here = s.head();
+    s.push();
+    s.answer([CHECK_GREEN, PROCESS_GREEN]);
+    assert.equal(s.tick().status, 1);
+    assert.match(s.log(), /This checkout follows origin\/prod, not origin\/main: not updating/);
+    const a = s.tick([]);
+    assert.equal(a.status, 1);
+    assert.match(a.out, /This checkout follows origin\/prod, not origin\/main: not updating/);
+    assert.equal(s.head(), here);
+    assert.equal(s.curlCalls(), 0);
   });
 
   test('a red process run: holds, records the commit, logs and alerts with step process, once', (t) => {
