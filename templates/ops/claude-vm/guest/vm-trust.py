@@ -53,7 +53,8 @@ def main(argv):
             with os.fdopen(fd, "rb") as f:
                 raw = f.read((16 << 20) + 1)
             if len(raw) > 16 << 20:
-                die(f"{path} is over 16 MiB: nothing written")
+                die(f"{path} is over the limit of 16 MiB (a normal one is far under 1 MB; what filled it?): "
+                    "move it away and run setup again, which makes a new one: nothing written")
             data = json.loads(raw.decode("utf-8"))
         except ValueError as e:
             die(f"{path} is not JSON ({e}): nothing written")

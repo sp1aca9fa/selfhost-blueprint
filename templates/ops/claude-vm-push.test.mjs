@@ -939,7 +939,7 @@ test('claude-vm-bundle W98 fix 2 item 1: the skipped-branch look-up reads each f
   // W98 fix 3 item 2: files whose heads do not read (before the deadline) are kept and named: a FAIL, never
   // "holds nothing" with the files pruned
   assert.equal(a.code, 1, a.out);
-  assert.match(tail(a.out), new RegExp(`: FAIL: 2 of 2 bundled in \\S+; 5 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): (app z\\d \\(no older bundle holds it\\)(, |; )){5}older bundles whose heads did not read, kept: ${day(40)}/app\\.bundle, ${day(45)}/app\\.bundle; old bundles of the repos that bundled removed: 0$`));
+  assert.match(tail(a.out), new RegExp(`: FAIL: 2 of 2 bundled in \\S+; 5 branch\\(es\\) skipped \\(over twice PUSH_MAX_MB\\): (app z\\d \\(not known: an older bundle did not read\\)(, |; )){5}older bundles whose heads did not read, kept: ${day(40)}/app\\.bundle, ${day(45)}/app\\.bundle; old bundles of the repos that bundled removed: 0$`));
   for (const d of [day(40), day(45)]) assert.equal(read(join(BD(), d, 'app.bundle')), 'old', d);
   const lh = read(f('lh.log')).split('\n').filter((l) => /\/\d{4}-\d\d-\d\d\/app\.bundle$/.test(l)).map((l) => l.split('/').slice(-2).join('/'));
   assert.deepEqual(lh.sort(), [day(0), day(40), day(45)].map((d) => `${d}/app.bundle`).sort());
@@ -1033,14 +1033,47 @@ test('claude-vm-bundle W98 fix 3 item 1: a skipped branch is found among 1,000,0
 
 // W98 fix 3 item 3: the look-up's deadline is checked at each folder, not only when a read fails: folders with
 // no file of the repo (they grow by one a day while a repo FAILs) cannot stretch it past the unit.
-test('claude-vm-bundle W98 fix 3 item 3: 5 skips walking 20000 folders with no file of the repo are cut at the look-up budget; nothing pruned', () => {
+test('claude-vm-bundle W98 fix 3 item 3: 25 skips walking 20000 folders with no file of the repo are cut at the look-up budget; nothing pruned', () => {
   MAX1();
-  branches(['z0', 'z1', 'z2', 'z3', 'z4'], randomBytes((2 << 20) + 4096));
+  branches(Array.from({ length: 25 }, (_, i) => `z${i}`), randomBytes((2 << 20) + 4096));
   for (let i = 0; i < 20000; i++) fs.mkdirSync(join(BD(), `${1000 + Math.floor(i / 100)}-${String(i % 100).padStart(2, '0')}-00`));
   const a = bundleT('20 600 8');
   assert.equal(a.code, 1, a.out.slice(-2000));
-  assert.match(tail(a.out), /: FAIL: 2 of 2 bundled in \S+; 5 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d \((no older bundle holds it|look-up not done)\)(, |; )){5}skipped branches: the look-up in older bundles ran out of time; nothing pruned; old bundles of the repos that bundled removed: 0$/);
+  assert.match(tail(a.out), /: FAIL: 2 of 2 bundled in \S+; 25 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d+ \((no older bundle holds it|look-up not done)\)(, |; )){25}skipped branches: the look-up in older bundles ran out of time; nothing pruned; old bundles of the repos that bundled removed: 0$/);
   assert.equal(fs.readdirSync(BD()).filter((d) => /^1\d{3}-\d\d-00$/.test(d)).length, 20000);
+});
+
+// W98 points c and f: a name repeated in a planted header is handed on once; an empty bundle file (a power cut)
+// holds nothing: it neither FAILs the look-up nor is kept as unread, and today's is replaced.
+test('claude-vm-bundle W98 f: an empty older or same-day bundle file is said to hold nothing and never FAILs the run; an old one is pruned', () => {
+  MAX1();
+  branches(['z0', 'z1'], randomBytes((2 << 20) + 4096));
+  for (const d of [day(0), day(3), day(40)]) w(join(BD(), d, 'app.bundle'), '');
+  const a = bundle();
+  assert.equal(a.code, 0, a.out);
+  for (const d of [day(0), day(3), day(40)]) assert.equal(a.out.split(`WARN: ${d}/app.bundle is empty (a power cut?): it holds nothing\n`).length, 2, d);
+  assert.match(tail(a.out), /: OK: 2 repos bundled .*; 2 branch\(es\) skipped \(over twice PUSH_MAX_MB\): (app z\d \(no older bundle holds it\)(, |; )){2}1 old day\(s\) removed, 30 days kept$/);
+  assert.ok(fs.statSync(join(BD(), day(0), 'app.bundle')).size > 0);
+  assert.deepEqual(fs.readdirSync(join(BD(), day(0))).sort(), ['app.bundle', 'tool.bundle']);
+  assert.ok(!fs.existsSync(join(BD(), day(40))));
+});
+test('claude-vm-bundle W98 f: a new bundle that does not sync to the disk is a FAIL; today\'s earlier file stays', () => {
+  assert.equal(bundle().code, 0);
+  const ab = join(BD(), day(0), 'app.bundle'), was = fs.readFileSync(ab);
+  exe(join(BIN, 'sync'), 'case "$*" in *app.bundle.part) echo "sync: error syncing: Input/output error" >&2; exit 1 ;; esac');
+  commit(vmdir('app'), 'more', { 'm.txt': 'm\n' });
+  const a = bundle();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /: FAIL: 1 of 2 bundled in \S+; app: the new bundle did not sync to the disk \(sync: error syncing: Input\/output error\);/);
+  assert.ok(fs.readFileSync(ab).equals(was));
+  assert.deepEqual(fs.readdirSync(join(BD(), day(0))).sort(), ['app.bundle', 'tool.bundle']);
+});
+test('claude-vm-bundle W98 c: the look-up hands on a name once, however often a header repeats it', () => {
+  const m = read(join(LIBVM, 'claude-vm-bundle.sh')).match(/list-heads "\$c" 2>\/dev\/null \| awk '([^']+)'/);
+  assert.ok(m, 'the look-up\'s awk');
+  w(f('want'), 'refs/heads/z0\nrefs/heads/z1\n');
+  const p = spawnSync('awk', [m[1], f('want'), '-'], { encoding: 'utf8', input: 'a refs/heads/z0\n'.repeat(1000) + 'a refs/heads/z0x\na refs/heads/z1\n' });
+  assert.equal(p.stdout, 'refs/heads/z0\nrefs/heads/z1\n', p.stderr);
 });
 
 test('vm-git-serve: a FIFO where git reads (packed-refs) makes heads time out (exit 124), never hang', () => {

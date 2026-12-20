@@ -231,14 +231,16 @@ fetch_tip() {
 # record says it passed approved ("gh": seen on GitHub; unknown never removes it) or names it the approved tip pub keeps
 # (<approved>, triage 2 fix 1), any other one waits. Pub holding a tip alone is no approval (an older sync, or a
 # fault, may have put it there; triage 1 fix 2).
-# keep_approved <x>: AK = the tip pub holds for to-do entry <x> when it is approved, else empty (pub's ref is then
-# removed by the caller); evaluated before the record changes.
+# keep_approved <x> <the VM's tip>: AK = the tip pub holds for to-do entry <x> when it is approved, else empty
+# (pub's ref is then removed by the caller); evaluated before the record changes. Only a tip the VM has moved past
+# is kept so: the VM's own tip stands or falls by the gate's answer, so a stricter gate takes an approved one out
+# of pub (W153).
 todo_x() { [ "$KIND" = private ] && [[ "$1" =~ ^todo-([0-9]{10}-[0-9a-f]{16})$ ]] && TK="${BASH_REMATCH[1]}"; }
 approved() {
   [ "${GHT[$1]:-}" = "$2" ] || { [ "$GHR" = 0 ] && [ "${PUBV[$1]:-}" = "$2" ] &&
     { { [ "${RT[$1]:-}" = "$2" ] && [ "${RS[$1]:-}" = pass ] && [ "${RW[$1]:-}" = gh ]; } || [ "${RA[$1]:-}" = "$2" ]; }; }
 }
-keep_approved() { AK="" && { [ -z "${PUBV[$1]:-}" ] || ! approved "$1" "${PUBV[$1]}" || AK=${PUBV[$1]}; }; }
+keep_approved() { AK="" && { [ -z "${PUBV[$1]:-}" ] || [ "${PUBV[$1]}" = "$2" ] || ! approved "$1" "${PUBV[$1]}" || AK=${PUBV[$1]}; }; }
 dir_vmin() {
   local pm x t o s rc have excl n TK AK
   pm="$(ref refs/heads/main)"
@@ -284,7 +286,7 @@ dir_vmin() {
     # approved tip pub holds stays when the VM moves the entry past it (triage 1 fix 7: the PC files what GitHub holds),
     # its approval on record (triage 2 fix 1: a later run that cannot read GitHub keeps it, the branch gone too).
     AK=""
-    [ -z "$TK" ] || keep_approved "$x"
+    [ -z "$TK" ] || keep_approved "$x" "$t"
     if [ "$rc" = 0 ] && [ -n "$TK" ] && ! approved "$x" "$t"; then
       { [ -n "$AK" ] || [ -z "${PUBV[$x]:-}" ] || pg update-ref -d "refs/heads/vm/$x"; } && { [ -z "${INH[$x]:-}" ] || { mg update-ref -d "refs/held/$x" && GC=1; }; } ||
         { res vm-in fail "vm/$x waits for the owner's approval but its refs did not move"; continue; }

@@ -66,6 +66,7 @@
     ]
   },
   "worktree": { "baseRef": "head" },
+  "disableSkillShellExecution": true,
   "allowManagedPermissionRulesOnly": true,
   "allowManagedHooksOnly": true,
   "allowManagedMcpServersOnly": true,

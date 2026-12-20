@@ -386,7 +386,7 @@ test('a123 sshd_apply: cut off between the swap and the reload, the exit trap pu
 // As the real one: a group that does not exist yet fails the run (A137 step 5, 2026-12-20).
 const TMPFILES = `echo "systemd-tmpfiles $*" >>"$FAKE/log"
 case "$*" in *claude-term.conf) grep -q "^groupadd .* claude-term$" "$FAKE/log" || [ -f "$FAKE/vmterm-made" ] || { echo "Failed to resolve group 'claude-term': No such process" >&2; exit 65; }
-  mkdir -p "$GUEST_ROOT/run/claude-term" ;; esac`;
+  mkdir -p "$GUEST_ROOT/run/claude-term"; rm -f "$FAKE/sock-stat" ;; esac`;
 function guestTree() {
   const R = join(T, 'root'), F = join(T, 'fake'), B = join(T, 'bin'), L = join(T, 'lib');
   fs.cpSync(GUEST, L, { recursive: true });
@@ -402,6 +402,9 @@ function guestTree() {
   exe(join(B, 'useradd'), 'echo "useradd $*" >>"$FAKE/log"; : >"$FAKE/vmterm-made"');
   exe(join(B, 'sudo'), '[ "$*" = "-l -U vmterm" ] && echo "User vmterm is not allowed to run sudo on vm."');
   exe(join(B, 'systemd-tmpfiles'), TMPFILES);
+  // the socket folder's owner, group and mode: as the rule makes them, or $FAKE/sock-stat's (until the rule is applied)
+  exe(join(B, 'stat'), `case "$*" in *"%F %U %G %a $GUEST_ROOT/run/claude-term") [ -d "$GUEST_ROOT/run/claude-term" ] || exit 1
+    cat "$FAKE/sock-stat" 2>/dev/null || echo "directory claude claude-term 2750" ;; *) exec /usr/bin/stat "$@" ;; esac`);
   return { R, F, B, L, D: join(R, 'etc/ssh/sshd_config.d/10-claude-vm.conf'), K: join(R, 'etc/ssh/authorized_keys/vmterm') };
 }
 function term(g, body, args = []) {
@@ -439,6 +442,16 @@ test('a123 term setup: the files, one conf per repo with the unit PATH, the acco
   a = term(g, 'term_files; term_account');
   assert.equal(a.code, 0, a.out);
   assert.equal(made(), 2);
+  // W177: the folder there with another owner, group or mode (an older rule's, the new one in place but not applied)
+  for (const [i, s] of ['directory root claude-term 2750', 'directory claude claude 2750', 'directory claude claude-term 755'].entries()) {
+    w(join(g.F, 'sock-stat'), `${s}\n`);
+    a = term(g, 'term_files; term_account; echo "changed=$CHANGED"');
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /changed=1/);
+    assert.equal(made(), 3 + i, s);
+  }
+  a = term(g, 'term_files; term_account');
+  assert.equal(made(), 5);
   // a repo gone from RC_REPOS: its conf removed
   w(join(g.R, 'etc/claude-vm/term/gone.conf'), 'x');
   a = term(g, 'term_files');
@@ -540,7 +553,7 @@ test('a123 settings: vm-settings.py writes term-<repo>.json beside phone-<repo>.
   const c = read(join(GUEST, 'guest-common.sh'));
   assert.match(c, /for f in "\$t"\/p\/phone-\*\.json "\$t"\/p\/term-\*\.json; do \[ ! -e "\$f" \] \|\| put/);
   assert.match(c, /for f in "\$CC"\/phone-\*\.json "\$CC\/phone-settings\.json" "\$CC"\/term-\*\.json; do/);
-  assert.ok(!JSON.parse(read(join(GUEST, 'phone-settings.json'))).disableSkillShellExecution, 'Remote Control\'s file unchanged');
+  assert.ok(!JSON.parse(read(join(GUEST, 'phone-settings.json'))).disableSkillShellExecution, 'set for every session by the managed settings (W175)');
 });
 
 // --- vm-verify-ops term-window: its own script, its arguments checked, each check of the plan named ---
