@@ -135,12 +135,12 @@ test('requests skips every pair that is not a whole, plain one', () => {
 });
 
 test('pusher mode allows only upload-pack, size, requests and result; the owner key keeps its ops; any other mode is refused', () => {
-  for (const c of ['bundle app', `bundle app vm/fix-1 ${TIP}`, 'heads app', 'requests', 'requests app extra', 'result app', 'push app']) {
+  for (const c of ['bundle app', `bundle app vm/fix-1 ${TIP}`, 'heads app', 'requests', 'requests app extra', 'result app', 'push app', 'todos', 'todos app x', 'todos ../app', 'todo-ok app', 'todo-ok\n']) {
     const p = serve(c);
     assert.equal(p.status, 1, c);
-    assert.match(p.stderr, /the push gate's key: only git-upload-pack, size, requests and result, on a listed repo\)$/m, c);
+    assert.match(p.stderr, /the push gate's key: only git-upload-pack, size, requests, result and todos, on a listed repo, and todo-ok\)$/m, c);
   }
-  for (const c of ['requests app', `result app ${vk(now())} denied`]) {
+  for (const c of ['requests app', `result app ${vk(now())} denied`, 'todos app', 'todo-ok']) {
     const p = serve(c, []);
     assert.equal(p.status, 1, c);
     assert.match(p.stderr, /refused: '.*' \(only git-upload-pack, size, bundle and heads, on a listed repo\)$/m, c);
@@ -160,7 +160,7 @@ test('pusher mode allows only upload-pack, size, requests and result; the owner 
 test('result writes only the grammar, by rename, 0644, in the repo folder', () => {
   const k = vk(now());
   for (const line of ['queued', `open ${HEX}`, 'refused moved-tip', 'denied', 'expired', `pushed ${TIP}`, 'failed push-failed', 'unknown',
-    'refused a', `failed ${'x'.repeat(40)}`]) {
+    'refused a', 'filed V12', 'filed check-3', 'waiting github-away', `failed ${'x'.repeat(40)}`]) {
     const p = serve(`result app ${k} ${line}`);
     assert.equal(p.status, 0, `${line}: ${p.stderr}`);
     assert.equal(read(join(RES(), 'app', k)), `${line}\n`);
@@ -170,6 +170,7 @@ test('result writes only the grammar, by rename, 0644, in the repo folder', () =
   assert.deepEqual(fs.readdirSync(join(RES(), 'app')), [k]);
   for (const c of [`result app ${k} open 0123`, `result app ${k} pushed ${TIP.toUpperCase()}`, `result app ${k} refused Bad`,
     `result app ${k} refused ${'x'.repeat(41)}`, `result app ${k} denied x`, `result app ${k} denied\nqueued`, `result app ${k} `,
+    `result app ${k} filed`, `result app ${k} filed -V1`, `result app ${k} filed V1 x`, `result app ${k} filed ${'V'.repeat(41)}`, `result app ${k} waiting`, `result app ${k} waiting X`,
     `result app ${k} failed`, `result app ${k} refused 1x`, `result app ../x ${'1'.repeat(10)}-${HEX} denied`,
     `result app 123-${HEX} denied`, `result app ${k.toUpperCase()}X denied`, `result app ${k}/x denied`, `result ../app ${k} denied`]) {
     const p = serve(c);
@@ -192,10 +193,10 @@ test('result writes only the grammar, by rename, 0644, in the repo folder', () =
   assert.match(off.stderr, /no results folder \/var\/lib\/claude-vm-push\/results \(the push gate is off/);
 });
 
-test('result keeps at most 200 a repo: the oldest go, never the one just written', () => {
+test('result keeps at most 600 a repo: the oldest go, never the one just written', () => {
   const dir = join(RES(), 'app'), t = now();
   fs.mkdirSync(dir);
-  for (let i = 0; i < 205; i++) {
+  for (let i = 0; i < 605; i++) {
     const p = join(dir, vk(t - 10000 + i, i.toString(16).padStart(16, '0')));
     w(p, 'queued\n');
     fs.utimesSync(p, t - 10000 + i, t - 10000 + i);
@@ -206,10 +207,10 @@ test('result keeps at most 200 a repo: the oldest go, never the one just written
   const p = serve(`result app ${oldest} expired`);
   assert.equal(p.status, 0, p.stderr);
   const left = fs.readdirSync(dir).filter((n) => n !== 'notes').sort();
-  assert.equal(left.length, 200);
+  assert.equal(left.length, 600);
   assert.ok(left.includes(oldest));
   assert.equal(read(join(dir, oldest)), 'expired\n');
-  // 204 others, 199 kept: the 5 oldest go
+  // 604 others, 599 kept: the 5 oldest go
   for (let i = 1; i <= 5; i++) assert.ok(!left.includes(vk(t - 10000 + i, i.toString(16).padStart(16, '0'))), String(i));
   assert.ok(left.includes(vk(t - 10000 + 6, (6).toString(16).padStart(16, '0'))));
   assert.ok(fs.existsSync(join(dir, 'notes')));
@@ -877,6 +878,205 @@ test('todo-file --for global (W159): checked against the global copy before any 
 
 // W157 D2b: todo-file reads each list's id index, never its copy, so a saku session (which may read only saku-private's
 // copy) still checks --for global; the index must be root's plain file with no group or other write.
+// A142: the global list's entries with no tap: a blob under refs/vm-todo/<key> in the session's own repo, read by the
+// box's todos op. stamp(<age>): the box's todo-ok, that many seconds ago. NOW: no wait for a result nobody writes.
+const stamp = (age = 0) => { const p = serve('todo-ok'); assert.equal(p.status, 0, p.stderr); const t = now() - age; fs.utimesSync(join(RES(), '.todo-direct'), t, t); };
+const NOW = { GUEST_TEST_TODO_WAIT: '0' };
+const SAVED = /^todo-file: saved ([0-9]{10}-[0-9a-f]{16}) for the global list \(no tap needed\)$/m;
+const todos = (repo) => { const p = serve(`todos ${repo}`); assert.equal(p.status, 0, p.stderr); return p.stdout.split('\n').filter(Boolean).map((l) => l.split(' ')); };
+const vt = (gd) => gdo(gd, 'for-each-ref', '--format=%(refname)', 'refs/vm-todo/', 'refs/vm-todo-verify/').split('\n').filter(Boolean);
+const BP = () => C('selfhost-blueprint/.git');
+const putBlob = (gd, input) => { const p = spawnSync('git', [`--git-dir=${gd}`, 'hash-object', '-w', '--stdin'], { input, encoding: 'utf8', env: GENV() }); assert.equal(p.status, 0, p.stderr); return p.stdout.trim(); };
+
+test('todo-file A142: while the box files, new, note, answer and done for the global list go with no tap from a blueprint worktree and a project, in order, as the box reads them', () => {
+  layout(); stamp();
+  const before = gsnap();
+  const keys = [], run = (cwd, args, input) => {
+    const p = tf(cwd, args, input, NOW);
+    assert.equal(p.status, 0, `${args}: ${p.stderr}`);
+    assert.match(p.stdout, /not in the list yet\. It is saved and the box tries again each minute/);
+    keys.push(SAVED.exec(p.stdout)[1]);
+  };
+  const B = WT('selfhost-blueprint');
+  run(B, ['new', 'step', 'W', 'From the phone'], 'line one\n');
+  run(B, ['answer', 'A3'], 'Yes, build it.\n');
+  run(B, ['done', 'A3', '--for', 'global'], 'Built.\n');
+  run(B, ['note', 'V12'], 'An id filed a minute ago, not in the copy.\n');
+  run(C('selfhost-blueprint'), ['new', 'idea', 'A', 'Main checkout'], '');
+  run(WT('kanri'), ['done', 'W7', '--for', 'global'], 'Done from kanri.\n');
+  const got = todos('selfhost-blueprint');
+  assert.deepEqual(got.map((x) => x[0]), keys.slice(0, 5)); // strictly later keys: the answer before its done
+  const text = got.map(([, b]) => Buffer.from(b, 'base64').toString('utf8'));
+  assert.equal(text[0], `vm-todo 1\nkey: ${keys[0]}\nkind: step\nprefix: W\ntitle: From the phone\nfrom: selfhost-blueprint\nfor: global\n---\nline one\n`);
+  assert.equal(text[1], `vm-todo 1\nkey: ${keys[1]}\nkind: answer\nprefix: A\nnote: A3\nfrom: selfhost-blueprint\nfor: global\n---\nYes, build it.\n`);
+  assert.match(text[2], /\nkind: done\nprefix: A\nnote: A3\n/);
+  assert.match(text[3], /\nkind: comment\nprefix: V\nnote: V12\n/);
+  text.forEach((x, i) => ING.parseEntry(x, keys[i], { direct: true })); // the box's own reader takes each
+  const kb = Buffer.from(todos('kanri')[0][1], 'base64').toString('utf8');
+  assert.match(kb, /\nkind: done\nprefix: W\nnote: W7\nfrom: kanri\nfor: global\n/);
+  ING.parseEntry(kb, keys[5], { direct: true });
+  // no branch, no commit, no push request, no checkout touched: only the refs
+  noEntries();
+  assert.equal(gdo(BP(), 'for-each-ref', 'refs/box-push/', 'refs/heads/box-push/'), '');
+  const after = gsnap();
+  for (const k of Object.keys(after)) after[k] = after[k].split('\n').filter((l) => !l.startsWith('refs/vm-todo/')).join('\n');
+  assert.deepEqual(after, before);
+  // it travels with nothing the owner or the gate fetches or a session pushes
+  assert.doesNotMatch(serve('heads selfhost-blueprint', []).stdout, /vm-todo/);
+  const dst = join(T, 'public.git');
+  git(T, 'init', '-q', '--bare', dst);
+  git(B, 'push', '-q', dst, '--all');
+  git(B, 'push', '-q', dst, '--tags');
+  assert.equal(git(dst, 'for-each-ref', 'refs/vm-todo/'), '');
+  assert.equal(gitOk(dst, 'cat-file', '-e', gdo(BP(), 'rev-parse', `refs/vm-todo/${keys[0]}`)), false);
+});
+
+test('todo-file A142: the box\'s result in words; waiting and nothing yet are no errors; --no-wait; list shows each', () => {
+  layout(); stamp();
+  const B = WT('selfhost-blueprint');
+  // the box as a loop beside the command: it answers the first entry newer than <last> with <line>
+  const box = `(for i in $(seq 100); do
+    k="$(git --git-dir="$1" for-each-ref --sort=-refname --count=1 --format='%(refname:lstrip=2)' refs/vm-todo/)"
+    if [ -n "$k" ] && [ "$k" != "$2" ]; then mkdir -p "$3"; echo "$4" >"$3/.t"; mv "$3/.t" "$3/$k"; exit; fi
+    sleep 0.1; done) & python3 -I "$5" "\${@:6}"; r=$?; wait; exit $r`;
+  const withBox = (args, line) => {
+    const last = (vt(BP()).sort().pop() || '').slice('refs/vm-todo/'.length);
+    return spawnSync('bash', ['-c', box, 'x', BP(), last, join(RES(), 'selfhost-blueprint'), line, join(GUEST, 'todo-file.py'), ...args],
+      { cwd: B, input: 'text\n', encoding: 'utf8', env: { ...GENV(), GUEST_ROOT: GROOT, TZ: 'UTC', GUEST_TEST_TODO_WAIT: '15' } });
+  };
+  for (const [args, line, re] of [[['new', 'step', 'W', 'One'], 'filed V12', /^todo-file: filed as V12 \(/m],
+    [['answer', 'A3'], 'filed A3', /^todo-file: answer added to A3 \(/m], [['done', 'A3'], 'filed A3', /^todo-file: closed A3 \(/m]]) {
+    const p = withBox(args, line);
+    assert.equal(p.status, 0, p.stderr);
+    assert.match(p.stdout, re);
+  }
+  const bad = withBox(['done', 'W7'], 'refused owner-unread');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /^todo-file: refused, the list is unchanged: the item holds a line of the owner's .* \(owner-unread\)$/m);
+  assert.match(withBox(['done', 'W7'], 'refused some-new-code').stderr, /refused, the list is unchanged: some-new-code \(some-new-code\)/);
+  const nw = tf(B, ['new', 'step', 'W', 'Two', '--for', 'global', '--no-wait'], ''); // would wait 100 s without the flag
+  assert.equal(nw.status, 0, nw.stderr);
+  assert.match(nw.stdout, /the box files it within about 2 minutes: todo-file list shows the result/);
+  const k = SAVED.exec(nw.stdout)[1];
+  assert.equal(serve(`result selfhost-blueprint ${k} waiting github-away`).status, 0);
+  const l = tf(B, ['list']);
+  assert.equal(l.status, 0, l.stderr);
+  const lines = l.stdout.trim().split('\n');
+  assert.equal(lines[0], 'todo-file: global list, no tap, from selfhost-blueprint: 1 not in the list yet, 2 refused, 3 filed (last 30 days)');
+  assert.equal(lines[1], `  ${k} waiting: step: Two (the box cannot reach GitHub)`);
+  assert.match(l.stdout, /^ {2}\S+ filed: answer on A3 \(A3\)$/m);
+  assert.match(l.stdout, /^ {2}\S+ refused: done on W7 \(the item holds/m);
+  // in a project: its own list first, then the global one's
+  const j = tf(WT('kanri'), ['list']);
+  assert.match(j.stdout, /^todo-file: kanri: 0 not pushed, 0 pushed .*\ntodo-file: global list, no tap, from kanri: 0 not in the list yet, 0 refused, 0 filed /);
+});
+
+test('todo-file A142: a stamp that is old, ahead, a link or absent is the tap route; answer and done are refused; a project\'s own list keeps its tap', () => {
+  layout();
+  const B = WT('selfhost-blueprint'), K = WT('kanri'), NOLIST = 'todo-file: no list reachable from here: put it in your reply\n';
+  const off = (why) => {
+    const p = tf(B, ['new', 'step', 'W', 'x'], '', NOW);
+    assert.deepEqual([p.status, p.stderr], [1, NOLIST], why);
+    for (const [cwd, c] of [[B, 'done'], [K, 'answer']]) {
+      const q = tf(cwd, [c, 'A3', '--for', 'global'], 'x', NOW);
+      assert.equal(q.status, 1, why);
+      assert.match(q.stderr, new RegExp(`^todo-file: ${c} needs the route without a tap, and the box has not confirmed it`), why);
+    }
+  };
+  off('absent');
+  stamp(601); off('old');
+  stamp(-700); off('ahead');
+  const real = join(T, 'real'), st = join(RES(), '.todo-direct');
+  fs.renameSync(st, real);
+  fs.utimesSync(real, now(), now());
+  fs.symlinkSync(real, st); off('a link');
+  fs.rmSync(st);
+  noEntries();
+  const g = tf(K, ['note', 'A3', '--for', 'global'], 'x\n', NOW);
+  assert.equal(g.status, 0, g.stderr);
+  assert.match(g.stdout, ENTRY);
+  assert.match(g.stdout, /saved; it needs the owner's approval on the phone, then it enters the list when the PC is back\n$/);
+  stamp();
+  assert.match(tf(K, ['new', 'step', 'A', 'Own list'], '', NOW).stdout, ENTRY);
+  const c = tf(K, ['done', 'A3'], 'x', NOW);
+  assert.deepEqual([c.status, c.stderr], [1, "todo-file: done works on the global list only (--for global); for an item of this repo's list: todo-file note <id>\n"]);
+  // a private part's own checkout: the box does not ask there, so the tap route
+  assert.match(tf(C('saku/private'), ['note', 'A3', '--for', 'global'], 'x\n', NOW).stdout, ENTRY);
+  for (const gd of [BP(), ...Object.values(GD)]) assert.deepEqual(vt(gd), [], gd);
+});
+
+test('todo-file A142: form errors leave no ref; 60 a day; old refs go only after their result; a key is later than every earlier one', () => {
+  layout(); stamp();
+  const B = WT('selfhost-blueprint'), gd = BP(), t = now(), D = 86400;
+  const no = (args, input, re, code = 1) => { const p = tf(B, args, input, NOW); assert.equal(p.status, code, args.join(' ')); if (re) assert.match(p.stderr, re); };
+  no(['done', 'A3'], '\n', /is empty/);
+  no(['answer', 'A3'], '> owner: yes\n', /line 1 reads as an owner line/);
+  no(['done', '12'], 'x', /is not an item id/);
+  no(['done', 'A3', '--for', 'kanri'], 'x', /--for takes only the value global/);
+  no(['new', 'decision', 'W', 'x'], '', /kind 'decision' is not one/);
+  no(['new', 'step', 'Q', 'x'], '', /prefix 'Q' is not one/);
+  for (const a of [['done'], ['answer', 'A3', 'x'], ['done', 'A3', '--no-wait', '--for', 'global'], ['--no-wait']]) no(a, 'x', null, 2);
+  assert.deepEqual(vt(gd), []);
+  const sha = putBlob(gd, 'x');
+  const ref = (age, h, line) => {
+    const k = vk(t - age, h.repeat(16));
+    gdo(gd, 'update-ref', `refs/vm-todo/${k}`, sha);
+    if (line) w(join(RES(), 'selfhost-blueprint', k), `${line}\n`);
+    return `refs/vm-todo/${k}`;
+  };
+  const gone = [ref(8 * D, 'a', 'filed V1'), ref(31 * D, 'b', 'refused no-item')];
+  const stay = [ref(6 * D, 'c', 'filed V2'), ref(29 * D, 'd', 'refused no-item'), ref(60 * D, 'e', 'waiting list-full'), ref(60 * D, 'f')];
+  const ahead = ref(-100, '9'); // a clock a little ahead when it was made
+  const p = tf(B, ['new', 'step', 'W', 'Next'], '', NOW);
+  assert.equal(p.status, 0, p.stderr);
+  const k = SAVED.exec(p.stdout)[1];
+  assert.equal(Number(k.slice(0, 10)), t + 101);
+  const left = vt(gd);
+  for (const r of gone) assert.ok(!left.includes(r), r);
+  for (const r of [...stay, ahead, `refs/vm-todo/${k}`]) assert.ok(left.includes(r), r);
+  for (let i = 0; i < 58; i++) gdo(gd, 'update-ref', `refs/vm-todo/${t + 60}-${i.toString(16).padStart(16, '0')}`, sha);
+  no(['new', 'step', 'W', 'Over'], '', /^todo-file: 60 entries today already: put the rest in your reply$/m);
+});
+
+test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a time, oldest first; an unreadable one is named; only todo-ok sets the stamp; --verify-direct is never asked for', () => {
+  const gd = join(vmdir('app'), '.git'), t = now();
+  const put = (k, input) => gdo(gd, 'update-ref', `refs/vm-todo/${k}`, putBlob(gd, input));
+  const K = (i) => vk(t - 5000 + i, i.toString(16).padStart(16, '0'));
+  for (let i = 0; i < 21; i++) { put(K(i), `n${i}`); assert.equal(serve(`result app ${K(i)} ${i % 2 ? 'filed V1' : 'refused no-item'}`).status, 0); }
+  put(K(30), 'new one');
+  put(K(31), 'waits');
+  assert.equal(serve(`result app ${K(31)} waiting github-away`).status, 0);
+  assert.deepEqual(todos('app'), [[K(30), Buffer.from('new one').toString('base64')], [K(31), Buffer.from('waits').toString('base64')]]);
+  put(K(32), 'x'.repeat(8192)); put(K(33), 'x'.repeat(8193)); put(K(34), '');
+  gdo(gd, 'update-ref', `refs/vm-todo/${K(35)}`, 'refs/heads/main'); // a commit, no blob
+  gdo(gd, 'update-ref', 'refs/vm-todo/junk', 'refs/heads/main');
+  gdo(gd, 'update-ref', `refs/vm-todo/${K(36)}/x`, 'refs/heads/main');
+  gdo(gd, 'update-ref', `refs/vm-todo-verify/0123abcd-${K(37)}`, 'refs/heads/main');
+  assert.deepEqual(todos('app').slice(2).map(([k, b]) => [k, b.length]), [[K(32), 10924], [K(33), 1], [K(34), 1], [K(35), 1]]);
+  for (let i = 40; i < 65; i++) put(K(i), `m${i}`);
+  const many = todos('app').map((x) => x[0]);
+  assert.equal(many.length, 20);
+  assert.deepEqual(many, [...many].sort());
+  assert.equal(many[0], K(30));
+  assert.ok(!fs.existsSync(join(RES(), '.todo-direct'))); // todos never says that filing works
+  stamp();
+  assert.deepEqual(fs.readdirSync(RES()).filter((n) => n.startsWith('.')), ['.todo-direct']);
+  assert.equal(fs.statSync(join(RES(), '.todo-direct')).mode & 0o777, 0o644);
+  fs.rmSync(RES(), { recursive: true });
+  const p = serve('todo-ok');
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /no results folder/);
+  assert.match(serve('todos nope').stderr, /'nope' is not in repos.conf/);
+  // vm-verify's own: no stamp, no results folder, no wait, a ref of its own
+  layout();
+  const v = tf(WT('selfhost-blueprint'), ['--verify-direct', '0123abcd', 'new', 'step', 'W', 'verify 0123abcd'], '0123abcd\n');
+  assert.equal(v.status, 0, v.stderr);
+  assert.match(v.stdout, /^todo-file: refs\/vm-todo-verify\/0123abcd-[0-9]{10}-[0-9a-f]{16} [0-9a-f]{12} in selfhost-blueprint\n$/);
+  fs.mkdirSync(RES(), { recursive: true });
+  assert.deepEqual(todos('selfhost-blueprint'), []);
+  for (const a of [['--verify-direct'], ['--verify-direct', 'x', 'new'], ['--verify-direct', '0123abcd', 'list']]) assert.equal(tf(WT('kanri'), a).status, 2, a.join(' '));
+});
+
 test('todo-file W157: from saku, --for global passes from the index with the global copy unreadable; a missing, linked, writable or bad index refused', () => {
   layout();
   const gcopy = join(GROOT, 'opt/claude-vm/todo/selfhost-blueprint-private');

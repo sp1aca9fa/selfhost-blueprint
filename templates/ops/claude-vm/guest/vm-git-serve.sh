@@ -23,11 +23,19 @@
 #                                   vmkey dated over 7 days before or 1 day after the VM's clock: skipped.
 #   result <repo> <vmkey> <line>    writes <line> (the grammar below, nothing else) to
 #                                   /var/lib/claude-vm-push/results/<repo>/<vmkey> (vmfetch's, 0644, replaced
-#                                   by rename; at most 200 a repo, the oldest by time removed), which sessions
+#                                   by rename; at most 600 a repo, the oldest by time removed), which sessions
 #                                   read with push-request status. <line>: queued | open <16 hex> |
 #                                   refused <code> | denied | expired | pushed <40 hex> | failed <code> |
 #                                   unknown; <code> is [a-z][a-z0-9-]{0,39}.
-# Without the argument (the owner's key, box-push and bundles) nothing changes: requests and result are refused.
+#                                   A142, a to-do's: filed <id> | refused <code> | waiting <code>.
+#   todos <repo>                    A142: '<key> <base64>' a line, oldest first, at most 20: the to-do entries
+#                                   sessions left for the global list with todo-file (a ref refs/vm-todo/<key> naming
+#                                   a blob; no commit, so it travels with no branch). '-' for the text when it is not
+#                                   a blob of 1 to 8192 bytes: the box refuses it. A key whose result is final (filed,
+#                                   refused) is left out, so old ones never hide a new one. Read-only.
+#   todo-ok                         A142: the box says that filing works: results/.todo-direct written anew; todo-file
+#                                   takes the route without a tap only while that file is under 10 minutes old.
+# Without the argument (the owner's key, box-push and bundles) nothing changes: these ops are refused.
 # Git runs with no hook, no fsmonitor, no system or global config, and under a timeout (W98 item 8: a FIFO
 # a session plants where git reads makes it exit 124, never hang): upload-pack 3600 s (and its own
 # --timeout=600), bundles 1500 s, the rest 300 s. VM_GIT_SERVE_TEST=<s> sets all three, with GUEST_ROOT only.
@@ -47,7 +55,7 @@ c="${SSH_ORIGINAL_COMMAND-}"
 case "$#:${1-}" in 0:) MODE=owner ;; 1:pusher) MODE=pusher ;; *) fail "refused: mode '${*//[^[:print:]]/?}' (none, or pusher)" ;; esac
 name='([A-Za-z0-9][A-Za-z0-9._-]{0,99})' bname='([A-Za-z0-9_][A-Za-z0-9._/-]{0,199})' shas='((\ [0-9a-f]{40}){0,64})'
 vkey='([0-9]{10}-[0-9a-f]{16})' code='[a-z][a-z0-9-]{0,39}'
-rline="(queued|open [0-9a-f]{16}|refused $code|denied|expired|pushed [0-9a-f]{40}|failed $code|unknown)"
+rline="(queued|open [0-9a-f]{16}|refused $code|denied|expired|pushed [0-9a-f]{40}|failed $code|unknown|filed [A-Za-z0-9][A-Za-z0-9-]{0,39}|waiting $code)"
 op=""
 if [[ "$c" =~ ^git-upload-pack\ \'$name\'$ ]]; then op=upload-pack
 elif [[ "$c" =~ ^size\ $name\ $bname$shas$ ]]; then op=size
@@ -55,10 +63,19 @@ elif [ "$MODE" = owner ] && [[ "$c" =~ ^bundle\ $name$ ]]; then op=bundle
 elif [ "$MODE" = owner ] && [[ "$c" =~ ^bundle\ $name\ $bname$shas$ ]]; then op=bundle1
 elif [ "$MODE" = owner ] && [[ "$c" =~ ^heads\ $name$ ]]; then op=heads
 elif [ "$MODE" = pusher ] && [[ "$c" =~ ^requests\ $name$ ]]; then op=requests
-elif [ "$MODE" = pusher ] && [[ "$c" =~ ^result\ $name\ $vkey\ $rline$ ]]; then op=result; fi
+elif [ "$MODE" = pusher ] && [[ "$c" =~ ^result\ $name\ $vkey\ $rline$ ]]; then op=result
+elif [ "$MODE" = pusher ] && [[ "$c" =~ ^todos\ $name$ ]]; then op=todos
+elif [ "$MODE" = pusher ] && [ "$c" = todo-ok ]; then op=todo-ok; fi
 if [ -z "$op" ]; then
-  [ "$MODE" = owner ] || fail "refused: '${c//[^[:print:]]/?}' (the push gate's key: only git-upload-pack, size, requests and result, on a listed repo)"
+  [ "$MODE" = owner ] || fail "refused: '${c//[^[:print:]]/?}' (the push gate's key: only git-upload-pack, size, requests, result and todos, on a listed repo, and todo-ok)"
   fail "refused: '${c//[^[:print:]]/?}' (only git-upload-pack, size, bundle and heads, on a listed repo)"
+fi
+RES="$R/var/lib/claude-vm-push/results"
+if [ "$op" = todo-ok ]; then
+  [ -d "$RES" ] && [ ! -L "$RES" ] || fail "no results folder ${RES#"$R"} (the push gate is off in this VM's setup)"
+  t="$RES/.todo-direct.$$"
+  date +%s >"$t" && chmod 644 "$t" && mv -fT "$t" "$RES/.todo-direct" || { rm -f "$t"; fail "cannot write the stamp"; }
+  exit 0
 fi
 repo="${BASH_REMATCH[1]}" br="${BASH_REMATCH[2]:-}" bases="${BASH_REMATCH[3]:-}"
 
@@ -108,20 +125,38 @@ requests() {
 # result <vmkey> <line>: the line in the results folder (header). The folder is guest-setup's (vmfetch's, no
 # link); the repo's folder is made here. Only this op writes there, and every name in it is a checked vmkey.
 result() {
-  local top="$R/var/lib/claude-vm-push/results" dir tmp
+  local top="$RES" dir tmp
   [ -d "$top" ] && [ ! -L "$top" ] || fail "no results folder ${top#"$R"} (the push gate is off in this VM's setup)"
   dir="$top/$repo"
   [ ! -L "$dir" ] || fail "${dir#"$R"} is a link"
   [ -d "$dir" ] || mkdir -m 755 "$dir" || fail "cannot make ${dir#"$R"}"
   tmp="$dir/.tmp-$1-$$"
   printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dir/$1" || { rm -f "$tmp"; fail "cannot write the result of $1"; }
-  # at most 200 a repo: the oldest (by time written) go, never the one just written; tmp files a cut run left
+  # at most 600 a repo (A142: over a week of to-dos at the box's 60 a day, so a filed one's result outlives its ref): the oldest (by time written) go, never the one just written; tmp files a cut run left
   find "$dir" -maxdepth 1 -type f -name '.tmp-*' -mmin +1 -delete 2>/dev/null || true
   find "$dir" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9]{10}-[0-9a-f]{16}' ! -name "$1" -printf '%T@ %f\n' |
-    sort -rn | tail -n +200 | while read -r _ x; do rm -f -- "$dir/$x"; done
+    sort -rn | tail -n +600 | while read -r _ x; do rm -f -- "$dir/$x"; done
+}
+# todos: the entries with no final result yet (header). A git that fails or times out ends the op with its code.
+todos() {
+  local refs ref typ size sha k l b n=0
+  refs="$(gt "$TG" -C "$d" for-each-ref --sort=refname --format='%(refname) %(objecttype) %(objectsize) %(objectname)' refs/vm-todo/)" || { k=$?; echo "$NAME: cannot list refs/vm-todo in $repo" >&2; exit "$k"; }
+  while read -r ref typ size sha; do
+    [[ "$ref" =~ ^refs/vm-todo/$vkey$ ]] || continue
+    k="${BASH_REMATCH[1]}" l="" b=""
+    if [ -f "$RES/$repo/$k" ] && [ ! -L "$RES/$repo/$k" ]; then IFS= read -r l <"$RES/$repo/$k" || true; fi
+    case "$l" in "filed "* | "refused "*) continue ;; esac
+    if [ "$typ" = blob ] && [ "$size" -ge 1 ] && [ "$size" -le 8192 ]; then
+      b="$(gt "$TG" -C "$d" cat-file blob "$sha" | base64 -w0)" || { echo "$NAME: cannot read a to-do entry in $repo" >&2; exit 1; }
+    fi
+    printf '%s %s\n' "$k" "${b:--}"
+    n=$((n + 1))
+    [ "$n" -lt 20 ] || break
+  done <<<"$refs"
 }
 
 case "$op" in
+  todos) todos; exit 0 ;;
   upload-pack) exec timeout -k 5 "$TU" "${G[@]}" upload-pack --timeout=600 "$d" ;;
   requests) requests; exit 0 ;;
   result) result "$br" "$bases"; exit 0 ;;

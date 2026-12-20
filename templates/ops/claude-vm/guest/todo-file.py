@@ -5,8 +5,21 @@ holds its project's list (W135 part 2b, plan section 1 C2; docs/claude-vm.md sec
 
   todo-file new <kind> <prefix> <title>   a new item; its body on stdin (may be empty: </dev/null)
   todo-file note <id>                     a note on the item <id>; its text on stdin
-  ... --for global                        (after new or note) for the global list, not the session's (W159)
+  todo-file answer <id>                   (global list) the owner's answer, given in chat, added to the item <id>
+  todo-file done <id>                     (global list) closes the item <id>; what was done on stdin
+  ... --for global                        (after any of these) for the global list, not the session's (W159)
+  ... --no-wait                           (last) does not wait for the box's result: for all but the last of several
   todo-file list                          this VM's entries in the session's list, the last 30 days
+
+The global list, with no tap (A142; the owner's call of 2026-12-21: "no tap for to-dos, keep it for code"): for the
+global list (--for global, or a session of the repo it belongs to), while the box says it files (RES/.todo-direct,
+written by the box's todo-ok after a run that worked, under 10 minutes old), the entry is a blob named by a ref
+refs/vm-todo/<key> in the session's OWN repo's shared git folder. No commit and no branch, so it goes out with no push,
+and a worktree of the public blueprint can make it. The box reads it within a minute (vm-git-serve todos), files it at
+GitHub's main and writes the result to RES/<repo>/<key>: filed <id>, refused <code> or waiting <code>, which this waits
+for (WAIT s). A key is later than every earlier one of the repo: the box files in key order (an answer, then its done).
+Refs go 7 days after "filed", 30 after "refused", never before a result. Otherwise (the stamp old, a private part's own
+checkout) new and note take the route below, with its tap; answer and done are refused.
 
 An entry is one commit on top of the private repo's origin/main that adds vm-todo/<key>.md, on a new branch
 vm/todo-<key>, made by plumbing only (no checkout, no index, no work tree, no ref but that branch), then
@@ -39,6 +52,9 @@ list is that row writes it unmarked, today's form byte for byte (R5): no marked 
 
 --verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
 never carries it; no push gate check, no push-request.
+
+--verify-direct <8 hex> (vm-verify only, hidden): the route without a tap whatever the stamp says, the ref
+refs/vm-todo-verify/<n8>-<key>, which the box never asks for; no wait.
 
 --index-check <list> (vm-verify only, hidden; vm-bundle criterion 2): reads a todo.conf list's id index as an entry
 would, in the caller's own view (a session's sandbox maps root to another uid, C1), and prints "index <list> ok <sha>"
@@ -73,6 +89,24 @@ BLANKS = set("\u115f\u1160\u3164\uffa0\u2800")  # hidden() (fix 5)
 PREFIX = re.compile(r"^[A-Za-z][A-Za-z-]*$")
 ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
 KEY = re.compile(r"^\d{10}-[0-9a-f]{16}$")
+# The route without a tap (A142): the refs, the stamp's longest age, the entries a day (the box's own cap, all repos
+# together), the wait for a result, the days a ref stays after one.
+TODO_REFS, STAMP_MAX, DIRECT_CAP, WAIT, KEEP_DAYS = "refs/vm-todo/", 600, 60, 100, {"filed": 7, "refused": 30}
+RESULT = re.compile(r"(?:(filed) ([A-Za-z0-9][A-Za-z0-9-]{0,39})|(refused|waiting) ([a-z][a-z0-9-]{0,39}))\n?")
+FILER = "the box's own filing failed (it alerts the owner when that lasts 30 minutes)"
+WHY = {
+    "item-closed": "that item is closed already", "no-item": "no item of that id in the global list",
+    "item-full": "the item would be too long with it: file it as a note (todo-file note <id>)",
+    "owner-unread": "the item holds a line of the owner's that nobody answered yet: it cannot be closed from here",
+    "no-answer": "a decision closes only with an answer in it: todo-file answer <id> first, then done",
+    "owner-line": "its text would read as the owner's own line: reword it",
+    "id-above-highest": "its text names an item id that does not exist yet: reword it",
+    "kind-not-taken": "the list takes no such kind from here", "bad-entry": "its form is not one the list takes",
+    "list-full": "the list is at its length limit: closing items makes room", "daily-cap": "the day's limit is reached: it is filed tomorrow",
+    "list-not-clean": "the list on GitHub does not pass its own check: the owner's PC must look at it",
+    "main-moved": "the list changed at the same moment", "github-away": "the box cannot reach GitHub",
+    "filer-away": FILER, "filer-failed": FILER, "gate-refused": FILER, "no-setup": FILER,
+}
 # Body lines actions-index.mjs could read as the owner's or as Claude's reply (ownerWroteLast, ticks), after NFKC
 # and casefold (a fullwidth ＞ is >). Narrowed (plan F16): "Owner: renew the domain" passes.
 OWNERISH = [re.compile(r"^\s*>"), re.compile(r"^\s*[-*+]\s*\[[ x]\]"), re.compile(r"^\s*(>\s*)?claude \(\d{4}-\d{2}-\d{2}")]
@@ -84,7 +118,7 @@ def die(msg, code=1):
 
 
 def usage(code):
-    print("usage: todo-file new <kind> <prefix> <title> <body | todo-file note <id> <text | todo-file list", file=sys.stderr)
+    print("usage: todo-file new <kind> <prefix> <title> <body | todo-file note|answer|done <id> <text (each: [--for global] [--no-wait]) | todo-file list", file=sys.stderr)
     sys.exit(code)
 
 
@@ -158,33 +192,83 @@ def todo_rows():
     return todo
 
 
-def the_list(gate):
-    """(list repo, its todo.conf paths, session repo, Git) or a refusal."""
+def the_list(gate, fail=die):
+    """(list repo, its todo.conf paths, session repo, Git) or a refusal (fail)."""
     if gate and not os.path.isdir(RES):
-        die("push gate off: put it in your reply")
+        fail("push gate off: put it in your reply")
     conf = rows()
     c, out, err = run(["bash", PUSH_REQUEST, "where"])
     if c != 0:
-        die(err.strip().removeprefix("push-request: ") + ": " + NOLIST)
+        fail(err.strip().removeprefix("push-request: ") + ": " + NOLIST)
     me = out.strip()
     todo = todo_rows()
     found = [r for r in todo if r in conf and conf[r][0] == "private" and (conf[r][1] == me or r == me)]
     if len(found) != 1:
-        die(NOLIST)
+        fail(NOLIST)
     lst = found[0]
     # A linked worktree (its git folder is not the common one) reaches its parent's shared git folder, a submodule's
     # included, never a nested clone's .git (the blueprint's private/): refused, nothing tried.
     linked = real(here_git("rev-parse", "--absolute-git-dir")) != real(here_git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     if linked and conf[lst][1] and not conf[lst][3]:
-        die(NOLIST)
+        fail(NOLIST)
     gd = git_dir(conf, lst)
     wt = here_git("rev-parse", "--show-toplevel") or repo_dir(conf, lst)
     if not os.path.isdir(gd) or not os.path.isdir(wt):
-        die(NOLIST)
+        fail(NOLIST)
     g = Git(gd, wt)
     if not g("rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}", ok=True)[0]:
-        die(NOLIST)
+        fail(NOLIST)
     return lst, todo[lst], me, g
+
+
+def global_row(todo):
+    glob = [r for r, p in todo.items() if p[:1] == [GLOBAL_INDEX]]
+    if len(glob) != 1:
+        die(f"todo.conf names no global list ({GLOBAL_INDEX}): put it in your reply")
+    return glob[0]
+
+
+def own_repo():
+    """(the session's repo, Git on its shared git folder), where an entry with no tap goes; None in no repo, or in a
+    private part's own checkout (the box asks the top repos only)."""
+    conf = rows()
+    c, out, _ = run(["bash", PUSH_REQUEST, "where"])
+    me = out.strip()
+    if c != 0 or me not in conf or conf[me][1]:
+        return None
+    gd, wt = git_dir(conf, me), here_git("rev-parse", "--show-toplevel") or repo_dir(conf, me)
+    return (me, Git(gd, wt)) if os.path.isdir(gd) and os.path.isdir(wt) else None
+
+
+def direct_on():
+    """The box said within STAMP_MAX that it files entries (only vmfetch can write in RES, never a session)."""
+    try:
+        st = os.lstat(RES + "/.todo-direct")
+    except OSError:
+        return False
+    return S_ISREG(st.st_mode) and abs(time.time() - st.st_mtime) < STAMP_MAX
+
+
+def direct_route(cmd, target, forced):
+    """(global list, its paths, session repo, Git) when this entry takes the route without a tap, else None."""
+    direct_only = cmd in ("answer", "done")
+    if not (forced or direct_only or direct_on()):
+        return None
+    if not forced and not os.path.isdir(RES):
+        die("push gate off: put it in your reply")
+    todo, own = todo_rows(), own_repo()
+    if not target and own:
+        conf, rs = rows(), [r for r, p in todo.items() if p[:1] == [GLOBAL_INDEX]]
+        target = len(rs) == 1 and rs[0] in conf and own[0] in (rs[0], conf[rs[0]][1])
+    if direct_only and own and not target:
+        die(f"{cmd} works on the global list only (--for global); for an item of this repo's list: todo-file note <id>")
+    if own and target and (forced or direct_on()):
+        lst = global_row(todo)
+        return lst, todo[lst], own[0], own[1]
+    if direct_only or forced:
+        die(f"{cmd} needs the route without a tap, and the box has not confirmed it in the last {STAMP_MAX // 60} minutes "
+            "(or this folder is not a project's own): put it in your reply")
+    return None
 
 
 def owner_rule():
@@ -356,25 +440,86 @@ def entries(g, prefix):
     return out
 
 
-def file_entry(args, verify):
+def result(repo, key):
+    """The box's result of an entry: (word, id or code), or ("", "") when there is none yet."""
+    p = f"{RES}/{repo}/{key}"
+    try:
+        if not os.path.islink(p):
+            with open(p, encoding="ascii", errors="replace") as f:
+                m = RESULT.fullmatch(f.read(200))
+            if m:
+                return m.group(1) or m.group(3), m.group(2) or m.group(4)
+    except OSError:
+        pass
+    return "", ""
+
+
+def direct_refs(g):
+    """{key: object} of this repo's refs/vm-todo/<key>."""
+    out = {}
+    for line in g("for-each-ref", "--format=%(refname) %(objectname)", TODO_REFS).splitlines():
+        ref, _, sha = line.partition(" ")
+        if KEY.match(ref.removeprefix(TODO_REFS)):
+            out[ref.removeprefix(TODO_REFS)] = sha
+    return out
+
+
+def day_start():
+    lt = time.localtime()
+    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+
+
+def wait_secs():
+    return float(os.environ["GUEST_TEST_TODO_WAIT"]) if R and "GUEST_TEST_TODO_WAIT" in os.environ else WAIT
+
+
+def file_direct(me, g, cmd, head, body, verify, wait):
+    """The entry as a blob and its ref in the session's own repo, then the box's result (the docstring at the top)."""
+    now, refs = int(time.time()), direct_refs(g)
+    for k, sha in list(refs.items()):  # a ref goes only after its final result
+        if now - int(k[:10]) > KEEP_DAYS.get(result(me, k)[0], 10**6) * 86400:
+            g("update-ref", "-d", TODO_REFS + k, sha, ok=True)
+            del refs[k]
+    if sum(1 for k in refs if int(k[:10]) >= day_start()) >= DIRECT_CAP:
+        die(f"{DIRECT_CAP} entries today already: put the rest in your reply")
+    # later than every earlier key (one far ahead, a clock once wrong, is not followed)
+    t = max([now] + [int(k[:10]) + 1 for k in refs if int(k[:10]) < now + 600])
+    key = f"{t}-{os.urandom(8).hex()}"
+    if not KEY.match(key):
+        die(f"the clock reads {now}")
+    text = f"vm-todo 1\nkey: {key}\n{head}\n---\n" + (body + "\n" if body else "")
+    blob = g("hash-object", "-w", "--no-filters", "--stdin", inp=text.encode()).strip()
+    ref = f"refs/vm-todo-verify/{verify}-{key}" if verify else TODO_REFS + key
+    g("update-ref", ref, blob, "")  # create only
+    if verify:
+        print(f"todo-file: {ref} {blob[:12]} in {me}")
+        return
+    print(f"todo-file: saved {key} for the global list (no tap needed)", flush=True)
+    if not wait:
+        print("todo-file: the box files it within about 2 minutes: todo-file list shows the result")
+        return
+    end = time.monotonic() + wait_secs()
+    while True:
+        word, what = result(me, key)
+        if word == "filed":
+            print(f"todo-file: {dict(answer='answer added to', done='closed').get(cmd, 'filed as')} {what} "
+                  "(the copy under /opt/claude-vm/todo shows it in a few minutes)")
+            return
+        if word == "refused":
+            die(f"refused, the list is unchanged: {WHY.get(what, what)} ({what})")
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    print(f"todo-file: not in the list yet{': ' + WHY.get(what, what) if word else ''}. It is saved and the box tries again "
+          "each minute: do not file it again; todo-file list shows the result")
+
+
+def entry_head(args, copy, where, strict):
+    """(the entry's lines kind to title or note, the message's end) after the checks against the list's copy. strict:
+    a note's id must be in the copy (the tap route to the global list); without a tap the box checks it at GitHub's
+    main, which knows an item filed a minute ago."""
     cmd = args[0]
-    target = None  # --for: only the exact trailing pair, after new's three or note's one argument
-    if (cmd == "new" and len(args) == 6 and args[4] == "--for") or (cmd == "note" and len(args) == 4 and args[2] == "--for"):
-        target, args = args[-1], args[:-2]
-    if (cmd == "new" and len(args) != 4) or (cmd == "note" and len(args) != 2):
-        usage(2)
-    if target is not None and target != "global":
-        die("--for takes only the value global")
-    lst, paths, me, g = the_list(gate=not verify)
-    clst, cpaths, where = lst, paths, f"{lst}'s list"  # the list whose copy checks the entry, and its name in messages
-    if target:
-        todo = todo_rows()
-        glob = [r for r, p in todo.items() if p[:1] == [GLOBAL_INDEX]]
-        if len(glob) != 1:
-            die(f"todo.conf names no global list ({GLOBAL_INDEX}): put it in your reply")
-        clst, cpaths, where = glob[0], todo[glob[0]], "the global list"
-    mark = bool(target) and clst != lst  # the global row's own sessions write unmarked (R5)
-    kinds, prefixes, sections, ids, what = copy_of(clst, cpaths)
+    kinds, prefixes, sections, ids, what = copy
     # Every section's <kind>- (triage 2 fix 3, re-review N2), not only the VM kinds': split's <kind>-<n> ids, which
     # actions-index.mjs's new refuses, so the PC could never file the entry.
     split = {f"{k}-" for k in sections}
@@ -385,28 +530,52 @@ def file_entry(args, verify):
         if not PREFIX.match(prefix) or prefix in split or prefix not in prefixes:
             die(f"prefix '{prefix}' is not one {where} uses ({' '.join(sorted(prefixes))})")
         check_title(title)
-        head, msg = f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"{kind} {prefix}: {title}"
+        return f"kind: {kind}\nprefix: {prefix}\ntitle: {title}", f"{kind} {prefix}: {title}"
     else:
         m = ID.match(args[1])
         if not m:
             die(f"'{args[1]}' is not an item id (letters, then 1 to 6 digits)")
-        if "comment" not in kinds:
+        if cmd == "note" and "comment" not in kinds:
             die(f"{where} takes no comment from the VM (a section and vmKinds): a note cannot be filed")
         if m.group(1) in split:
             die(f"prefix '{m.group(1)}' is not one {where} uses for a VM note (split's <kind>-<n> ids)")
-        if target:  # the PC's note checks, made before the body is read (R6): no stdin needed, no write, no request
+        if strict:  # the PC's note checks, made before the body is read (R6): no stdin needed, no write, no request
             # The id's item or detail/ file, as the PC's idsHere counts (triage 1 fix 6: no open-prefix check, the
             # global list's closed ids are all in detail/). The copy syncs when main moves or hourly (fix 11).
             if args[1] not in ids:
                 die(f"no item {args[1]} in the global list's copy ({what}, the owner's last push to GitHub main; up to an "
                     "hour behind it): check the id; for an item filed since, put the note in your reply")
-        head, msg = f"kind: comment\nprefix: {m.group(1)}\nnote: {args[1]}", f"note on {args[1]}"
+        return f"kind: {'comment' if cmd == 'note' else cmd}\nprefix: {m.group(1)}\nnote: {args[1]}", f"{cmd} on {args[1]}"
+
+
+def file_entry(args, verify, forced=False, wait=True):
+    cmd = args[0]
+    n = 4 if cmd == "new" else 2
+    target = None  # --for: only the exact trailing pair, after new's three or the one id
+    if len(args) == n + 2 and args[n] == "--for":
+        target, args = args[-1], args[:-2]
+    if len(args) != n:
+        usage(2)
+    if target is not None and target != "global":
+        die("--for takes only the value global")
+    direct = direct_route(cmd, bool(target), forced)
+    if direct:
+        glst, gpaths, me, g = direct
+        head = entry_head(args, copy_of(glst, gpaths), "the global list", strict=False)[0]
+        file_direct(me, g, cmd, f"{head}\nfrom: {me}\nfor: global", read_body(need=cmd != "new"), verify, wait)
+        return
+    lst, paths, me, g = the_list(gate=not verify)
+    clst, cpaths, where = lst, paths, f"{lst}'s list"  # the list whose copy checks the entry, and its name in messages
+    if target:
+        todo = todo_rows()
+        clst = global_row(todo)
+        cpaths, where = todo[clst], "the global list"
+    mark = bool(target) and clst != lst  # the global row's own sessions write unmarked (R5)
+    head, msg = entry_head(args, copy_of(clst, cpaths), where, strict=bool(target))
     msg = ("vm-todo for global: " if mark else "vm-todo: ") + msg
     head += f"\nfrom: {me}" + ("\nfor: global" if mark else "")
     body = read_body(need=cmd == "note")
-    lt = time.localtime()
-    today = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
-    if sum(1 for k in entries(g, "vm/todo-") if int(k[:10]) >= today) >= CAP:
+    if sum(1 for k in entries(g, "vm/todo-") if int(k[:10]) >= day_start()) >= CAP:
         die(f"{CAP} entries today already: put the rest in your reply")
     base = g("rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
     if g("cat-file", "-e", f"{base}:vm-todo", ok=True)[0]:
@@ -430,10 +599,46 @@ def file_entry(args, verify):
     if c != 0:
         sys.stderr.write(err)
         die(f"the entry is made, its push request not: file it with: push-request {lst} {branch}")
+    print("todo-file: saved; it needs the owner's approval on the phone, then it enters the list when the PC is back")
+
+
+class NoList(Exception):
+    pass
+
+
+def direct_lines():
+    """This repo's entries that need no tap, newest first, each with its result; None when that route is not here."""
+    own = own_repo()
+    refs = {k: s for k, s in direct_refs(own[1]).items() if int(k[:10]) >= time.time() - LIST_DAYS * 86400} if own else {}
+    if not refs and not (own and direct_on()):
+        return None
+    n, lines = {"filed": 0, "refused": 0, "waiting": 0}, []
+    for k in sorted(refs, reverse=True):
+        word, what = result(own[0], k)
+        n[word or "waiting"] += 1
+        if len(lines) >= 40:
+            continue
+        _, text = own[1]("cat-file", "blob", refs[k], ok=True)
+        f = dict(x.split(": ", 1) for x in text.split("\n")[:6] if ": " in x)
+        kind = f.get("kind", "?")
+        subj = f"{kind}: {f['title']}" if "title" in f else f"{'note' if kind == 'comment' else kind} on {f.get('note', '?')}"
+        say = {"filed": what, "": "the box has not read it yet"}.get(word, WHY.get(what, what))
+        lines.append("".join(c for c in f"  {k} {word or 'saved'}: {subj} ({say})" if c.isprintable()))
+    return [f"todo-file: global list, no tap, from {own[0]}: {n['waiting']} not in the list yet, {n['refused']} refused, "
+            f"{n['filed']} filed (last {LIST_DAYS} days)"] + lines
 
 
 def list_entries():
-    lst, _, _, g = the_list(gate=True)
+    def stop(msg):
+        raise NoList(msg)
+    direct = direct_lines()
+    try:
+        lst, _, _, g = the_list(gate=True, fail=stop)
+    except NoList as e:
+        if direct is None:
+            die(str(e))
+        print("\n".join(direct))
+        return
     since, pushed, shown = int(time.time()) - LIST_DAYS * 86400, 0, []
     for k, subj in sorted(entries(g, "vm/todo-").items(), reverse=True):
         if int(k[:10]) < since:
@@ -450,7 +655,7 @@ def list_entries():
                "none": "no push request" + again if vk == "-" else "not picked up by the box yet"}.get(word, word + again)
         shown.append(f"  {k} {word}: {subj.removeprefix('vm-todo: ')} ({say})")
     print(f"todo-file: {lst}: {len(shown)} not pushed, {pushed} pushed (last {LIST_DAYS} days)")
-    for line in shown:
+    for line in shown + (direct or []):
         print(line)
 
 
@@ -485,8 +690,8 @@ def main(argv):
             usage(2)
         index_check(argv[1])
         return
-    verify = ""
-    if argv[:1] == ["--verify"]:
+    verify, forced = "", argv[:1] == ["--verify-direct"]
+    if forced or argv[:1] == ["--verify"]:
         if len(argv) < 2 or not re.fullmatch(r"[0-9a-f]{8}", argv[1]):
             usage(2)
         verify, argv = argv[1], argv[2:]
@@ -494,8 +699,9 @@ def main(argv):
         usage(2)
     if argv[0] in ("-h", "--help"):
         usage(0)
-    if argv[0] in ("new", "note"):
-        file_entry(argv, verify)
+    if argv[0] in ("new", "note", "answer", "done"):
+        wait = argv[-1] != "--no-wait"
+        file_entry(argv if wait else argv[:-1], verify, forced, wait)
     elif argv == ["list"] and not verify:
         list_entries()
     else:
