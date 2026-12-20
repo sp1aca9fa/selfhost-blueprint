@@ -1,7 +1,7 @@
 // G52 part 5 (plan: .agent-runs/2026-12-07-g52-part5/plan.md, section 7 A): the sign-in proxy
 // (claude-vm/signin-proxy/proxy.py) against a stub Anthropic, offline, as the session user, never root.
 // A small client here stands in for Claude Code: CONNECT, TLS with the kit CA, raw HTTP/1.1.
-// R1-R14 and R16-R50 check behaviour; M1-M18 run one of them on a mutated copy of proxy.py and must see it fail.
+// R1-R14 and R16-R54 check behaviour; M1-M24 run one of them on a mutated copy of proxy.py and must see it fail.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1335,6 +1335,184 @@ print(r)`, file], { env: ENV, encoding: 'utf8' });
   assert.equal(w.stdout.trim(), "[None, None, ('2001:4860:4860::8888', 443)]", w.stderr);
 }
 test('R50 G52 hole 9 fix C6/S1: the plain relay refuses a listed name that resolves to a non-global address; lookups are IPv4 only; NAT64 and 6to4 addresses are never taken', () => r50());
+
+// ---- vm-usage-todos part 1: the plan's usage windows, read from the model replies the proxy relays ----
+
+const UH = (w, x) => `anthropic-ratelimit-unified-${w}-${x}`;
+const inS = (s) => Math.floor(Date.now() / 1000) + s;
+// The four headers as ASSUMED (a fraction, epoch seconds); a key given as undefined is left out.
+const limits = (o = {}) => Object.fromEntries(Object.entries({ [UH('5h', 'utilization')]: '0.05', [UH('5h', 'reset')]: String(inS(3600)),
+  [UH('7d', 'utilization')]: '0.41', [UH('7d', 'reset')]: String(inS(86400)), ...o }).filter(([, v]) => v !== undefined));
+// One raw request to the proxy itself, no CONNECT.
+async function raw(w, text, ms = 5000) {
+  const s = net.connect(w.port, '127.0.0.1');
+  s.on('error', () => {});
+  s.write(text);
+  return parseResp(await readAll(s, ms));
+}
+const ASK = 'GET /claude-usage HTTP/1.1\r\nHost: x\r\n\r\n';
+async function usage(w) {
+  const r = await raw(w, ASK);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.headers['content-type'], 'application/json');
+  assert.equal(Number(r.headers['content-length']), r.body.length);
+  return JSON.parse(r.body);
+}
+const NONE = { version: 1, headers: { five_hour: 'none', seven_day: 'none' }, names: [] };
+
+async function r51(file = PROXY) {
+  for (const [how, body, status] of [['JSON', undefined, 200], ['a stream', { model: 'm', stream: true, messages: [] }, 200], ['a 429', undefined, 429]]) {
+    await inWorld(file, [], async (w) => {
+      assert.deepEqual(await usage(w), NONE, 'nothing seen yet: unknown, never 0');
+      await messages(w, w.fake.access);
+      assert.deepEqual(await usage(w), NONE, 'a reply without the headers changes nothing');
+      w.stub.st.usage = limits();
+      if (status !== 200) w.stub.st.modelStatus = status;
+      const r = await messages(w, w.fake.access, body);
+      assert.equal(r.status, status, how);
+      const u = await usage(w);
+      for (const k of ['five_hour', 'seven_day']) {
+        assert.ok(Number.isInteger(u[k]?.age) && u[k].age >= 0 && u[k].age <= 5, `${how}: ${JSON.stringify(u)}`);
+        delete u[k].age;
+      }
+      assert.deepEqual(u, { version: 1, five_hour: { used_percentage: 5, resets_at: Number(w.stub.st.usage[UH('5h', 'reset')]) },
+        seven_day: { used_percentage: 41, resets_at: Number(w.stub.st.usage[UH('7d', 'reset')]) }, headers: { five_hour: 'ok', seven_day: 'ok' }, names: [] }, how);
+      // kept in memory only: no file of the state folder and no log line holds it, and a restart forgets it
+      const files = fs.readdirSync(w.state, { recursive: true }).map((x) => join(w.state, x)).filter((x) => fs.statSync(x).isFile());
+      for (const x of [...files, w.log]) assert.doesNotMatch(fs.readFileSync(x, 'latin1'), /ratelimit|used_percentage|utilization|claude-usage/, x);
+      assert.doesNotMatch(w.out, /ratelimit|used_percentage|utilization|claude-usage/);
+      await w.stop();
+      await w.start();
+      assert.deepEqual(await usage(w), NONE, 'a restart: unknown again');
+    });
+  }
+}
+test('R51 usage: a model reply\'s two windows (JSON, stream, 429) are given with their age; nothing seen, no such header or a restart is no window; no file or log holds them', () => r51());
+
+// Each bad form gives no window for it and leaves an older reading with its older time; `headers` names the header at fault.
+async function r52(file = PROXY) {
+  const U = UH('5h', 'utilization'), Z = UH('5h', 'reset');
+  const bad = [['missing', { [U]: undefined }, U], ['missing reset', { [Z]: undefined }, Z], ['twice', { [U]: ['0.05', '0.05'] }, U], ['reset twice', { [Z]: [String(inS(60)), String(inS(60))] }, Z],
+    ...['NaN', '5%', '-1', '3', '2.01', '', '1e-1', '0,05', '.5', 'inf'].map((v) => [v, { [U]: v }, U]),
+    ['past reset', { [Z]: String(inS(-10)) }, Z], ['ms reset', { [Z]: `${inS(3600)}000` }, Z], ['far reset', { [Z]: String(inS(36000 + 600)) }, Z], ['a date', { [Z]: '2026-12-20T10:00:00Z' }, Z],
+    ['both', { [U]: 'x', [Z]: 'y' }, `${U}, ${Z}`]];
+  await inWorld(file, [], async (w) => {
+    for (const [how, o, names] of bad) {
+      w.stub.st.usage = limits(o);
+      assert.equal((await messages(w, w.fake.access)).status, 200);
+      const u = await usage(w);
+      assert.equal(u.five_hour, undefined, how);
+      assert.equal(u.headers.five_hour, `unparsed: ${names}`, how);
+      assert.equal(u.seven_day.used_percentage, 41, `${how}: the other window is read on its own`);
+    }
+    // the edges that count: 0 and 2 (over the limit), a reset just inside twice the window
+    for (const [v, pct] of [['0', 0], ['0.0', 0], ['2', 200], ['1.07', 107], ['0.123456', 12.35]]) {
+      w.stub.st.usage = limits({ [U]: v, [Z]: String(inS(36000 - 5)) });
+      await messages(w, w.fake.access);
+      assert.equal((await usage(w)).five_hour?.used_percentage, pct, v);
+    }
+    const before = (await usage(w)).five_hour;
+    await sleep(2100);
+    w.stub.st.usage = limits({ [U]: 'NaN' });
+    await messages(w, w.fake.access);
+    const u = await usage(w);
+    assert.equal(u.five_hour.used_percentage, before.used_percentage);
+    assert.equal(u.five_hour.resets_at, before.resets_at);
+    assert.ok(u.five_hour.age >= before.age + 2, `the older reading keeps its older time: ${JSON.stringify(u)}`);
+    assert.ok(u.seven_day.age < u.five_hour.age, 'the window read just now is newer');
+    assert.equal(u.headers.five_hour, `unparsed: ${U}`);
+  });
+  // another name: both windows none, and the names (never a value) say what came; at most 10
+  await inWorld(file, [], async (w) => {
+    w.stub.st.usage = { ...Object.fromEntries([...Array(12)].map((_, i) => [UH(`x${String(i).padStart(2, '0')}`, 'utilization'), '0.777'])), [UH('5h', 'status')]: 'allowed',
+      [`${UH('y'.repeat(60), 'utilization')}`]: '0.777', 'x-other-utilization': '0.777' };
+    await messages(w, w.fake.access);
+    const r = await raw(w, ASK);
+    assert.deepEqual(JSON.parse(r.body), { ...NONE, names: [...Array(10)].map((_, i) => UH(`x${String(i).padStart(2, '0')}`, 'utilization')) });
+    assert.doesNotMatch(r.text, /777|allowed/);
+  });
+}
+test('R52 usage: each bad header (missing, twice, not a fraction, out of range, a reset past, far or in ms) gives no window and is named; the older reading keeps its age; unknown names are listed, never their values', () => r52());
+
+// Where a reading may come from and who may ask: only the model calls of api.anthropic.com, only that exact request.
+async function r53(file = PROXY) {
+  await inWorld(file, [], async (w) => {
+    w.stub.st.usage = limits();
+    assert.equal((await http(w, MCP, { method: 'POST', path: '/v1/mcp/x', headers: { ...bearer(w.fake.access), ...json }, body: {} })).status, 200);
+    assert.equal((await http(w, MCP, { method: 'POST', path: '/v1/messages', headers: { ...bearer(w.fake.access), ...json }, body: {} })).status, 200);
+    assert.equal((await http(w, API, { path: '/api/oauth/profile', headers: bearer(w.fake.access) })).status, 200);
+    assert.equal((await refresh(w, w.fake.refresh)).status, 200);
+    assert.equal((await messages(w, rnd('someone-elses-'))).status, 403); // the proxy's own answer
+    // the VM sending the headers itself changes nothing
+    const own = limits(); w.stub.st.usage = {};
+    assert.equal((await messages(w, w.fake.access, undefined, own)).status, 200);
+    assert.deepEqual(await usage(w), NONE);
+    const n = w.stub.st.seen.length, bads = () => w.events().filter((e) => e === 'bad-target').length, lines = w.lines().length;
+    await usage(w);
+    assert.equal(w.lines().length, lines, 'an answer is not logged');
+    const other = ['POST /claude-usage HTTP/1.1', 'PUT /claude-usage HTTP/1.1', 'HEAD /claude-usage HTTP/1.1', 'GET /claude-usage?x=1 HTTP/1.1', 'GET /claude-usage/ HTTP/1.1', 'GET /other HTTP/1.1',
+      'GET https://api.anthropic.com/claude-usage HTTP/1.1', 'get /claude-usage HTTP/1.1', 'GET /claude-usage'];
+    for (const [i, l] of other.entries()) {
+      const r = await raw(w, `${l}\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}`);
+      assert.equal(r.text, 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n', l);
+      assert.ok(await until(() => bads() === i + 1), l);
+    }
+    assert.notEqual((await raw(w, 'GET http://x.example/claude-usage HTTP/1.1\r\nHost: x.example\r\n\r\n')).status, 200, 'the absolute form is the plain relay\'s');
+    assert.deepEqual(await usage(w), NONE);
+    assert.equal(w.stub.st.seen.length, n, 'nothing went upstream');
+  });
+  await inWorld(file, ['--client', '10.9.9.9'], async (w) => {
+    assert.equal((await raw(w, ASK)).text, '', 'another address gets no answer');
+  });
+}
+test('R53 usage: not from the connector host, another path, a refresh or the proxy\'s own answer, nor from the VM; only `GET /claude-usage` is answered, unlogged; any other request and client as before', () => r53());
+
+// The relayed reply is the same byte for byte with the note or without it, with it failing, and with clients that never read.
+const sameBytes = async (file) => {
+  let head;
+  await inWorld(file, [], async (w) => {
+    w.stub.st.usage = { ...limits({ [UH('5h', 'reset')]: '4000000000', [UH('7d', 'reset')]: '4000000000' }), date: 'Sun, 20 Dec 2026 10:00:00 GMT' };
+    const idle = [];
+    for (let i = 0; i < 5; i += 1) { const s = net.connect(w.port, '127.0.0.1'); s.on('error', () => {}); s.pause(); s.write(ASK); idle.push(s); }
+    const t0 = Date.now();
+    const r = await messages(w, w.fake.access);
+    assert.ok(Date.now() - t0 < 5000, 'clients that never read do not slow a reply');
+    for (const s of idle) s.destroy();
+    head = r.text;
+  });
+  return head;
+};
+async function r54(file = PROXY) {
+  const src = fs.readFileSync(file, 'utf8');
+  const copy = (name, anchor, to) => {
+    assert.equal(src.split(anchor).length, 2, anchor);
+    const f = join(fs.mkdtempSync(join(T, 'mut-')), `${name}.py`);
+    fs.writeFileSync(f, src.replace(anchor, to));
+    return f;
+  };
+  const got = await sameBytes(file);
+  assert.match(got, /^HTTP\/1\.1 200 OK\r\n[^]*pong/);
+  assert.equal(await sameBytes(copy('without', '    if usage: note_usage(rh)\n', '')), got);
+  assert.equal(await sameBytes(copy('raising', '        now, at = time.time(), clock()\n', "        raise RuntimeError('x')\n")), got);
+}
+test('R54 usage: the relayed reply is byte for byte the same without the note and with the note failing; askers that never read slow nothing', () => r54());
+
+for (const [name, check, anchor, replacement] of [
+  ['M19 the usage note left out: R51 fails', r51, '    if usage: note_usage(rh)\n', ''],
+  ['M20 a header there twice is read: R52 fails', r52, "if names.count(n) == 1 else ''", "if n in names else ''"],
+  ['M21 a refused value takes the older reading away: R52 fails', r52, "else: state[k] = 'unparsed: '", "else: read.pop(k, None); state[k] = 'unparsed: '"],
+  ['M22 any host\'s model path is read: R53 fails', r53, "infer and host == 'api.anthropic.com'", 'infer'],
+  ['M23 any path of the host is read: R53 fails', r53, "infer and host == 'api.anthropic.com'", "host == 'api.anthropic.com'"],
+  ['M24 a failing note reaches the reply: R54 fails', r54, '            USED = read, state, seen if \'none\' in state.values() else ()\n    except Exception: pass', '            USED = read, state, seen if \'none\' in state.values() else ()\n    except KeyError: pass'],
+]) {
+  test(name, async () => {
+    const src = fs.readFileSync(PROXY, 'utf8');
+    assert.equal(src.split(anchor).length, 2, `anchor occurs exactly once: ${anchor}`);
+    const copy = join(fs.mkdtempSync(join(T, 'mut-')), 'proxy.py');
+    fs.writeFileSync(copy, src.replace(anchor, replacement));
+    await assert.rejects(check(copy), `${name}: the check stayed green`);
+  });
+}
 
 // W173 [F8]: `refusals` lists the refusals logged inside a window (both ends kept), most first, at most 5 kinds; lines
 // without a number for t, not JSON or not an object, and other events are skipped; the rolled files are read too.

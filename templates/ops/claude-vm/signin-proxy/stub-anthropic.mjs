@@ -31,6 +31,8 @@
 //   POST /v1/mcp/*            mcp-proxy.anthropic.com: needs a valid real access token; the reply carries a nested
 //                             session_token key (connector output, never recorded by the proxy, W107); /v1/mcp/top-cred
 //                             carries one at the top level (W107 C3: refused, 502)
+//   st.usage {name: value or [values]}  added to the headers of every reply, whatever its host or path, and st.modelStatus
+//                             (429) sent in place of a model reply (vm-usage-todos part 1)
 //   a WebSocket upgrade       needs a valid real access token; then echoes every byte
 // Every request is recorded in st.seen ({ host, method, path, headers, body }).
 import https from 'node:https';
@@ -53,13 +55,13 @@ export async function startStub({ caDir, real }) {
   const st = {
     access: new Set([real.access]), refresh: real.refresh, token: real.token, sessions: new Set(),
     issued: [real.access, real.refresh, real.token].filter(Boolean), // every real value, for leak checks
-    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null, stored: '', revokeReply: null, grove: 'answered',
+    seen: [], refreshes: 0, revoked: [], mode: 'ok', delay: 0, wsAuth: null, echo: null, stored: '', revokeReply: null, grove: 'answered', usage: {}, modelStatus: 0,
   };
   const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer /, '');
   const realOk = (req) => st.access.has(bearer(req)) || (st.token && bearer(req) === st.token);
   const send = (res, code, body, headers = {}) => {
     const b = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-    res.writeHead(code, { 'content-type': 'application/json', 'content-length': b.length, ...headers });
+    res.writeHead(code, { 'content-type': 'application/json', 'content-length': b.length, ...st.usage, ...headers });
     res.end(b);
   };
 
@@ -100,6 +102,7 @@ export async function startStub({ caDir, real }) {
       }
       if (path.startsWith('/v1/messages') && req.method === 'POST') {
         if (!realOk(req)) return send(res, 401, { type: 'error', error: { type: 'authentication_error' } });
+        if (st.modelStatus) return send(res, st.modelStatus, { type: 'error', error: { type: 'rate_limit_error' } });
         let j = {};
         if (!req.headers['content-encoding']) try { j = JSON.parse(body.toString()); } catch { j = {}; }
         const content = [{ type: 'text', text: 'pong' }];

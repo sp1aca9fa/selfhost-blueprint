@@ -30,10 +30,12 @@ Usage:
   proxy.py status --state-dir D --log F [--ca-dir C]  sign-in held, inflight, last refresh, refused upstream, the CA's and
       leaves' days left, alarms in 24 h (exit 1 on a problem, or the CA ending within 30 days)
   proxy.py scan --state-dir D --uid N [--root DIR...] [--tar -] [--procs] [--pid N...] [--extra F...] [--secret-file F...] [--sk-ant-skip DIR...]
+serve also answers `GET /claude-usage` (origin form, from the client's address): how much of the plan's 5-hour and
+weekly windows is used, read from the replies it relays and kept in memory only (vm-usage-todos part 1).
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, calendar, collections, fcntl, hashlib, ipaddress, json, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
+import argparse, base64, calendar, collections, fcntl, hashlib, ipaddress, json, math, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -78,6 +80,12 @@ REFRESH_UA = 'signin-proxy/1'    # W107 X3: the refresh request's only User-Agen
 LABEL = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 CRED_KEY = re.compile(r'token|jwt|secret|credential|key', re.I)    # response keys whose values are recorded
 SCAN_CAP, BODY_CAP, HEAD_CAP, REPLAY_S, MIN_ISSUED = 8 << 20, 64 << 10, 64 << 10, 60, 8
+# vm-usage-todos part 1: the plan's usage windows, each its length in seconds, its utilization header (a fraction) and its
+# reset header (epoch seconds). ASSUMED: Anthropic documents neither the names nor the units; a wrong one reads as
+# unknown, and the answer's "headers" and "names" say what came instead. This table is the only place to change.
+USAGE = {'five_hour': (18000, 'anthropic-ratelimit-unified-5h-utilization', 'anthropic-ratelimit-unified-5h-reset'),
+         'seven_day': (604800, 'anthropic-ratelimit-unified-7d-utilization', 'anthropic-ratelimit-unified-7d-reset')}
+USAGE_NAME = re.compile(r'anthropic-ratelimit-unified-[a-z0-9-]{1,60}')
 EUID = os.geteuid()
 CNF = """[req]
 distinguished_name=dn
@@ -97,6 +105,8 @@ A = S = LOGFD = UPCTX = None
 CAPPED = False
 MAP, CTXS, CTX_AT, QUIET = {}, {}, {}, {}
 LOG_LOCK, LEAF_LOCK, QUIET_LOCK, SEEN_LOCK = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
+# The usage snapshot, never changed in place: {window: (percent, reset, clock when seen)}, {window: state}, names.
+USED, USED_LOCK = ({}, dict.fromkeys(USAGE, 'none'), ()), threading.Lock()
 
 def fail(code, msg):
     print(msg, file=sys.stderr)
@@ -118,6 +128,35 @@ def inference(target):
     passed). Matched after decoding, collapsing slashes and dot segments, anywhere in the target (absolute form too)."""
     p = posixpath.normpath(re.sub(r'/+', '/', unquote(target.partition('?')[0]).lower()))
     return re.search(r'/v\d+/(messages|complete)', p) is not None
+
+def clock(): return time.clock_gettime(time.CLOCK_BOOTTIME)    # ages: no clock step moves it, a suspend counts
+
+def note_usage(rh):
+    """The usage windows in a model reply's head, into USED. A window counts only with each of its two headers there once
+    and in range; else its older reading stays, with its older time, and its state names the headers at fault. Reads rh
+    only, writes nothing out, and never raises: the relayed reply is the same whatever it finds."""
+    global USED
+    try:
+        names = [h[0].lower() for h in rh if USAGE_NAME.fullmatch(h[0].lower())]
+        if not names: return
+        now, at = time.time(), clock()
+        with USED_LOCK:
+            read, state = dict(USED[0]), dict(USED[1])
+            for k, (length, *pair) in USAGE.items():
+                if not any(n in names for n in pair): continue
+                u, r = (hget(rh, n) if names.count(n) == 1 else '' for n in pair)
+                ok = (re.fullmatch(r'[0-9]{1,2}(\.[0-9]{1,20})?', u) is not None and float(u) <= 2,
+                      re.fullmatch(r'[0-9]{10}', r) is not None and now < int(r) <= now + 2 * length)
+                if all(ok): read[k], state[k] = (round(float(u) * 100, 2), int(r), at), 'ok'
+                else: state[k] = 'unparsed: ' + ', '.join(n for n, good in zip(pair, ok) if not good)
+            seen = tuple(sorted({n for n in names if n.endswith('-utilization')})[:10]) or USED[2]
+            USED = read, state, seen if 'none' in state.values() else ()
+    except Exception: pass
+
+def usage_answer():
+    (read, state, names), at = USED, clock()
+    return json.dumps({'version': 1, **{k: {'used_percentage': p, 'resets_at': r, 'age': math.ceil(at - seen)} for k, (p, r, seen) in read.items()},
+                       'headers': state, 'names': names}).encode()
 
 def openssl(*args):    # argv list, never a shell; only reached with a name that passed valid_host
     subprocess.run(['openssl', *args], check=True, capture_output=True, env={'PATH': '/usr/bin:/bin'})
@@ -492,6 +531,9 @@ class Handler(socketserver.BaseRequestHandler):
         except (ValueError, OSError): return
         method, target = (line.split(' ') + ['', ''])[:2]
         if method != 'CONNECT' and target[:7].lower() == 'http://': return plain(c, head, line, hdrs)    # G52 hole 9: apt
+        if line == 'GET /claude-usage HTTP/1.1':    # vm-usage-todos: read-only, nothing sent on, not logged
+            body = usage_answer()
+            c.sendall(f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body); return
         host, _, port = target.rpartition(':'); host = host.lower()
         if method != 'CONNECT' or port != '443' or not valid_host(host):    # before any openssl call (F22)
             log(events=['bad-target'], length=len(target)); c.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'); return
@@ -661,15 +703,16 @@ def one(t, rf, host, head):
         sent += b'\n' + rbody
         rc = swap and host not in NO_RECORD and not infer and any(rx.fullmatch(rawp) for rx in RC_PATHS)
         mode = 'rc' if rc else 'top' if swap else None    # W107 C3/S6: what record_json does with the reply
-        return response(t, rf, u, method, rec, qclose, mode, swap and host not in NO_RECORD, ws, sent)
+        return response(t, rf, u, method, rec, qclose, mode, swap and host not in NO_RECORD, ws, sent, infer and host == 'api.anthropic.com')
 
-def response(t, rf, u, method, rec, qclose, mode, cookies=True, ws=False, sent=b''):
+def response(t, rf, u, method, rec, qclose, mode, cookies=True, ws=False, sent=b'', usage=False):
     """mode (W107 C3/S6): 'rc' an RC_PATHS reply, its RC keys recorded; 'top' any other reply on a swapped host
     (inference and connector replies too), nothing recorded, a top-level credential key refused; None (a host outside
     SWAP_HOSTS, which never got a real value) neither. A stream or a reply past SCAN_CAP is never parsed, so neither
     check reaches it (a known limit, docs/claude-vm.md section 11).
     cookies: Set-Cookie values are recorded (False only outside SWAP_HOSTS; the model cannot write reply headers, r2 fix 6).
-    ws: a 101 reply may be relayed (W107 X7/R8). sent: what the client sent, never recorded as issued (W107)."""
+    ws: a 101 reply may be relayed (W107 X7/R8). sent: what the client sent, never recorded as issued (W107).
+    usage: a model reply, its usage headers noted (vm-usage-todos part 1)."""
     urf = u.makefile('rb')
     while True:
         head = read_head(urf)
@@ -678,6 +721,7 @@ def response(t, rf, u, method, rec, qclose, mode, cookies=True, ws=False, sent=b
         line, rh = parse(head); status = rec['status'] = int(line.split(' ')[1])
         if not (100 <= status < 200 and status != 101): break
         t.sendall(head)
+    if usage: note_usage(rh)
     for h in rh if cookies else ():
         if h[0].lower() == 'set-cookie':
             name, _, val = h[1].split(';')[0].partition('=')

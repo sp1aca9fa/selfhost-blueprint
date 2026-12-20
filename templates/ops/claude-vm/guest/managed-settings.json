@@ -3,7 +3,8 @@
     "HTTPS_PROXY": "", "HTTP_PROXY": "", "ALL_PROXY": "", "https_proxy": "", "http_proxy": "", "all_proxy": "",
     "NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/ca-certificates.crt", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1", "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
-    "BUN_CONFIG_VERBOSE_FETCH": "", "SSLKEYLOGFILE": "", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000"
+    "BUN_CONFIG_VERBOSE_FETCH": "", "SSLKEYLOGFILE": "", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000",
+    "CLAUDE_USAGE_FILE": "/run/claude-usage/usage.json"
   },
   "sandbox": {
     "enabled": true,

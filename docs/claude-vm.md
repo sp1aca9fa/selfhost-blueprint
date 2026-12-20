@@ -237,6 +237,14 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   A branch's own settings never reach a session's start.
 - The managed settings set the PC's 200k context window (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the owner, 2026-12-20)
   for every session.
+- The plan's usage (the 5-hour and weekly windows), only with `SIGNIN_PROXY=on`: root's `claude-usage.service`
+  (`guest/vm-usage.py`, put at `/usr/local/sbin/vm-usage`) asks the box's sign-in proxy once a minute (section 11) and
+  writes `/run/claude-usage/usage.json`, which every session may read. The managed settings name it in
+  `CLAUDE_USAGE_FILE`, so `node /opt/claude-vm/base/current/tools/usage.mjs --json` answers as on the PC, and
+  `managed-CLAUDE.md` tells the sessions so. Unknown is never 0: a window no reply has shown yet is `null`; each reading
+  keeps the time its reply passed the proxy, so one over 10 minutes old is `stale` although the file is new; an odd
+  answer, or none, leaves the file as it was. The setup links the unit itself (a `systemctl enable` would trip the guard)
+  and only warns when it does not start; with the proxy off it removes the unit and its link.
 - The managed settings pin what a session or a user setting must not change: no proxy, other CA,
   other API or bridge address or TLS key log; no plugin marketplaces; the Read tool closed to the
   sign-in and to `/proc`. The session units send no crash reports or telemetry.
@@ -793,6 +801,14 @@ It ends with the units stopped and `verify: PASS (n of n)` or `verify: FAIL <che
 part way puts both walls back on its way out. A FAIL with "tell Claude" and `cause:` lines comes from
 Claude Code's own behavior: a retry gives the same.
 
+The plan's usage (section 5) has lines of its own, which never count in `PASS (n of n)` and never fail verify: `verify:
+NOT WORKING: usage reading: <why>` (the service not running; its program, unit or link not the install's; the file missing
+or not version 1 JSON; a session cannot read its folder, tried with a file root puts there for the run; the proxy off with
+the unit still there). A window still unknown is named with what the proxy saw, `usage reading: five_hour unknown (headers:
+none; came: ...)`: `none` right after the proxy starts means no model reply yet; after a reply it means Anthropic's header
+names changed, and `came:` lists the ones that did come. One thing is a FAIL, shown only then: `usage reading's files root's`,
+when one of those files is a link, not root's or writable by others.
+
 `sudo claude-vm enable`, within an hour of a pass (same mode, repos, guest setup and settings), starts
 the mode's units for good, and the phone terminal's only when its own checks passed in that verify (section 5). `claude-vm status` shows the sign-in and each unit.
 
@@ -1064,6 +1080,16 @@ sign-in never enters the VM:
   own paths at any depth (only there are its session keys taken as Anthropic-issued), elsewhere at the
   top level only. A value the VM itself sent earlier (the last 65,536, kept as hashes in memory) is
   never taken as Anthropic-issued when a reply echoes it.
+- The plan's usage: the proxy reads the limit headers of each reply to a model call
+  (`anthropic-ratelimit-unified-5h-utilization`, a fraction, `-5h-reset`, epoch seconds, and the `7d` pair;
+  assumed names and scale until compared once with `/usage` in the Claude app) and keeps the last reading of
+  each window with its time, in memory only: a restart forgets it, and neither the state nor the log holds it.
+  The reply passes on unchanged. `GET /claude-usage` (that exact line, from the VM's address only, unlogged)
+  answers `{version, five_hour, seven_day, headers, names}`: each window's percent, reset and age in seconds, a
+  window not seen left out; `headers` says per window `ok`, `none` or `unparsed: <names>`, and `names` the limit
+  headers that came while a window had none. A value out of shape or range is not taken: the older reading stays
+  and ages. It asks Anthropic nothing and holds no secret. A proxy from before this answers 400 and logs one
+  `bad-target` a minute until the box's install has run.
 - `sudo claude-vm signin` signs in on the box as `claude-signin`, with Claude Code installed on first
   use in a home of its own (`/var/lib/claude-signin-login`, which the proxy's unit can neither read nor
   write) and its own terminal; root only reads that user's files as that user and never follows a

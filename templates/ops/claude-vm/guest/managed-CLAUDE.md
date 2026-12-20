@@ -22,6 +22,14 @@
 - The Read tool cannot open files outside your working folder: read the loop or an agent's file with
   `cat` (for example `cat /opt/claude-vm/base/current/claude/commands/build.md`).
 
+## The plan's usage in this VM
+- `node /opt/claude-vm/base/current/tools/usage.mjs --json` gives the 5-hour and weekly windows, as on the PC
+  (the rules' and the loop's usage checks). The box reads them from the replies it relays, about once a minute.
+- A window that is `null`, or `"stale": true`, is unknown: never 0, never "plenty left". After a pause the
+  first answer can be up to a minute behind: wait a minute and run it again.
+- Still unknown: `cat /run/claude-usage/usage.json` and report its `headers` (why a window is unknown); no such
+  file, or no `headers`, means the box's sign-in proxy is off or does not answer.
+
 ## The to-do lists in this VM
 - Root keeps read-only copies of the private repos' to-do lists (the actions indexes and their item
   files, the global actions and waiting lists) at GitHub's main, refreshed by the box, under

@@ -1,0 +1,23 @@
+# The Claude plan's usage for the VM's sessions: vm-usage asks the box's sign-in proxy once a minute and writes
+# /run/claude-usage/usage.json. Only with SIGNIN_PROXY on (guest-setup.sh). A loop, not a timer: no unit start a minute.
+[Unit]
+Description=Claude VM usage reading from the sign-in proxy
+
+[Service]
+EnvironmentFile=/etc/claude-vm/signin-proxy.conf
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/vm-usage
+Restart=always
+RestartSec=30
+RuntimeDirectory=claude-usage
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

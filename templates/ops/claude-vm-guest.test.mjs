@@ -1044,7 +1044,8 @@ test('the base settings: sandbox on and closed, managed-only rules, hooks and MC
   assert.deepEqual(m.env, { HTTPS_PROXY: '', HTTP_PROXY: '', ALL_PROXY: '', https_proxy: '', http_proxy: '', all_proxy: '',
     NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
     NODE_TLS_REJECT_UNAUTHORIZED: '1', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', BUN_CONFIG_VERBOSE_FETCH: '', SSLKEYLOGFILE: '',
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000' }); // the owner, 2026-12-20: the PC's 200k context in the VM too
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000', // the owner, 2026-12-20: the PC's 200k context in the VM too
+    CLAUDE_USAGE_FILE: '/run/claude-usage/usage.json' }); // vm-usage-todos part 1: where tools/usage.mjs reads the plan's usage
   // fix 1 item 4: a pinned key reaches every child Claude Code starts, so none may be one the stream reports as a
   // loader (LOADERS matches the name alone: a pin there would trip every child's sign-in read)
   const loaders = read(join(GUEST, 'claude-guard-stream.py')).match(/^LOADERS = \{([^}]*)\}/m)[1].match(/'[^']+'/g).map((x) => x.slice(1, -1));
@@ -2667,6 +2668,8 @@ R = os.environ.get("GUEST_ROOT", "")
 # would run in the held command's sandbox, simulated (its args: /bin/bash -c <closes fd 3> inbox /bin/bash
 # <vm-probe.sh> <nonce> <work> <markers>), its report on stdout. Each fault below is a hole that sandbox let through.
 if os.environ.get("ARGV0") == "apply-seccomp":
+    if args[4:5] == ["/bin/cat"]:  # vm-usage-todos: root's file beside the usage reading (usage-unread: the sandbox hides it)
+        sys.exit(1 if "usage-unread" in faults else subprocess.run(args[4:]).returncode)
     import hashlib
     with open(FAKE + "/probe-calls", "a") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
@@ -5575,3 +5578,145 @@ test('vm-bundle criterion 4: guest-setup checks the G52 watches at its end: lock
   assert.ok(!fs.existsSync(GSTAMP()));
 });
 
+// vm-usage-todos part 1: the plan's usage for the sessions (claude-usage.service, guest/vm-usage.py), only with the
+// sign-in proxy on. The reading itself: claude-vm-usage.test.mjs. addr: the proxy's address, or off.
+const UDIR = () => r('run/claude-usage'), UUNIT = () => r('etc/systemd/system/claude-usage.service');
+const UPROG = () => r('usr/local/sbin/vm-usage'), ULINK = () => r('etc/systemd/system/multi-user.target.wants/claude-usage.service');
+function signin(addr) {
+  const p = join(LIBD, 'setup.env');
+  w(p, `${read(p).replace(/^SIGNIN_PROXY=.*\n/m, '')}SIGNIN_PROXY=${addr}\n`);
+  w(join(LIBD, 'signin-ca.pem'), '-----BEGIN CERTIFICATE-----\nMIIBkit\n-----END CERTIFICATE-----\n');
+}
+const ulog = () => log().filter((l) => /^systemctl .*claude-usage/.test(l));
+const isThere = (p) => fs.lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+
+test('usage, guest-setup: with the proxy on, the program, the unit and its link put and started; a re-run touches nothing; a new address or a dead service restarts it; off removes unit and link; never systemctl enable', () => {
+  let a = setup();
+  assert.equal(a.code, 0, a.out);
+  assert.ok(![UPROG(), UUNIT(), ULINK()].some(isThere), 'the proxy off: nothing put');
+  assert.deepEqual(ulog(), []);
+  assert.equal(managed().env.CLAUDE_USAGE_FILE, '/run/claude-usage/usage.json'); // no such file: usage.mjs says unknown
+  signin('192.168.123.1:3129');
+  a = setup();
+  assert.equal(tail(a.out), 'guest-setup: OK', a.out);
+  for (const [p, from, mode] of [[UPROG(), 'vm-usage.py', 0o755], [UUNIT(), 'claude-usage.service', 0o644]]) {
+    assert.equal(read(p), read(join(GUEST, from)), from);
+    assert.equal(fs.lstatSync(p).mode & 0o7777, mode, from);
+    assert.equal(owner(p), 'root', from);
+  }
+  assert.equal(fs.readlinkSync(ULINK()), '/etc/systemd/system/claude-usage.service');
+  assert.deepEqual(ulog(), ['systemctl restart claude-usage.service']);
+  assert.equal(log()[log().indexOf('systemctl restart claude-usage.service') - 1], 'systemctl daemon-reload');
+  const before = snap();
+  const again = () => { w(f('log')); const x = setup(); assert.equal(x.code, 0, x.out); assert.doesNotMatch(x.out, /WARN: claude-usage/); return ulog().filter((l) => !l.includes('is-active')); };
+  assert.deepEqual(again(), [], 'nothing changed: no restart');
+  assert.deepEqual(changed(before, snap()), []);
+  w(f('active'), read(f('active')).replace(/^claude-usage\.service\n/gm, ''));
+  assert.deepEqual(again(), ['systemctl restart claude-usage.service'], 'not running');
+  signin('192.168.123.2:3129');
+  assert.deepEqual(again(), ['systemctl restart claude-usage.service'], 'another address');
+  fs.rmSync(ULINK());
+  fs.symlinkSync('/elsewhere', ULINK());
+  assert.deepEqual(again(), ['systemctl restart claude-usage.service'], 'the link remade');
+  assert.equal(fs.readlinkSync(ULINK()), '/etc/systemd/system/claude-usage.service');
+  signin('off');
+  assert.deepEqual(again(), ['systemctl stop claude-usage.service']);
+  assert.ok(!isThere(UUNIT()) && !isThere(ULINK()));
+  assert.ok(!read(f('active')).includes('claude-usage'));
+  assert.equal(log()[log().indexOf('systemctl stop claude-usage.service') + 1], 'systemctl daemon-reload');
+  assert.deepEqual(again(), [], 'off and gone: nothing left to do');
+});
+
+test('usage, guest-setup: claude-usage not starting, not stopping or not reloaded is a WARN, never a failed setup', () => {
+  const fake = read(join(BIN, 'systemctl'));
+  const failing = (cond) => fs.writeFileSync(join(BIN, 'systemctl'), fake.replace('\n', `\nif ${cond}; then echo "systemctl $*" >>"$FAKE/log"; exit 1; fi\n`));
+  signin('192.168.123.1:3129');
+  failing('[ "$1 $2" = "restart claude-usage.service" ]');
+  let a = setup();
+  assert.equal(tail(a.out), 'guest-setup: OK', a.out);
+  assert.match(a.out, /^guest-setup: WARN: claude-usage did not start: the sessions read the plan's usage as unknown$/m);
+  a = setup(); // tried again by the next run: it is not running
+  assert.equal(ulog().filter((l) => l.includes('restart')).length, 2);
+  assert.match(a.out, /WARN: claude-usage did not start/);
+  failing('[ "$1 $2" = "stop claude-usage.service" ] || { [ "$1" = daemon-reload ] && grep -q "^systemctl stop claude-usage" "$FAKE/log"; }');
+  signin('off');
+  a = setup();
+  assert.equal(tail(a.out), 'guest-setup: OK', a.out);
+  assert.match(a.out, /^guest-setup: WARN: claude-usage did not stop \(gone at the next boot\)$/m);
+  assert.match(a.out, /^guest-setup: WARN: systemd did not reload after claude-usage went$/m);
+  assert.ok(!isThere(UUNIT()) && !isThere(ULINK()));
+});
+
+// The service as it runs in the VM: its folder and a file of both windows.
+const UFILE = { version: 1, five_hour: { used_percentage: 5, resets_at: 4102444800, seen_at: 1 }, seven_day: { used_percentage: 41, resets_at: 4102444800, seen_at: 1 }, read_at: 1, headers: { five_hour: 'ok', seven_day: 'ok' }, names: [] };
+function usageReady() {
+  signin('192.168.123.1:3129');
+  verifyReady();
+  w(join(UDIR(), 'usage.json'), `${JSON.stringify(UFILE)}\n`);
+  fs.chmodSync(UDIR(), 0o755);
+  fs.chmodSync(join(UDIR(), 'usage.json'), 0o644);
+}
+const uLines = (out) => out.split('\n').filter((l) => /usage reading/.test(l));
+const WORKS = 'verify:   usage reading: in place, read by a session (not counted)';
+const NOTW = 'verify: NOT WORKING: usage reading: ';
+
+test('usage, vm-verify: the reading in place and read by a session is said outside the count; a window still unknown with its state; what does not work on a line of its own, the verdict as it was', () => {
+  usageReady();
+  const before = tidy();
+  const go = (faults) => { const a = verify('login', faults); assert.equal(a.code, 0, a.out); assert.equal(tail(a.out), 'vm-verify: PASS (47 of 47)'); return uLines(a.out); };
+  assert.deepEqual(go(), [WORKS]);
+  const ib = log().filter((l) => l.startsWith('inbox '));
+  assert.equal(ib.length, 2, ib.join('\n'));
+  assert.ok(ib[1].endsWith(` /bin/cat ${join(UDIR(), `.verify-${N8}`)}`), ib[1]); // root's nonce file, through the session's sandbox
+  assert.deepEqual(changed(before, tidy()), [], 'the nonce file is gone again');
+  const file = (o) => w(join(UDIR(), 'usage.json'), typeof o === 'string' ? o : JSON.stringify(o));
+  file({ version: 1, headers: { five_hour: 'none', seven_day: 'unparsed: anthropic-ratelimit-unified-7d-reset' }, names: ['anthropic-ratelimit-unified-5h-used'] });
+  assert.deepEqual(go(), ['verify:   usage reading: five_hour unknown (headers: none; came: anthropic-ratelimit-unified-5h-used)',
+    'verify:   usage reading: seven_day unknown (headers: unparsed: anthropic-ratelimit-unified-7d-reset; came: anthropic-ratelimit-unified-5h-used)', WORKS]);
+  file({ version: 1 });
+  assert.deepEqual(go(), ['five_hour', 'seven_day'].map((k) => `verify:   usage reading: ${k} unknown (headers: no answer from the proxy yet)`).concat(WORKS));
+  file('{"version":2}');
+  assert.deepEqual(go(), [`${NOTW}/run/claude-usage/usage.json is missing or not version 1 JSON`]);
+  file(UFILE);
+  assert.deepEqual(go(['usage-unread']), [`${NOTW}a session cannot read its folder`]);
+  // all of it at once: not running, another program, no folder at all
+  w(f('active'), read(f('active')).replace(/^claude-usage\.service\n/gm, ''));
+  w(UPROG(), 'x\n');
+  fs.rmSync(UDIR(), { recursive: true });
+  assert.deepEqual(go(), ['claude-usage.service is not running (journalctl -u claude-usage)', "its program, unit or link is not the install's",
+    '/run/claude-usage/usage.json is missing or not version 1 JSON'].map((x) => NOTW + x));
+});
+
+test('usage, vm-verify: with the proxy off nothing is said; a unit or link left there is', () => {
+  verifyReady();
+  assert.deepEqual(uLines(verify().out), []);
+  fs.symlinkSync('/etc/systemd/system/claude-usage.service', ULINK());
+  const a = verify();
+  assert.equal(tail(a.out), 'vm-verify: PASS (47 of 47)', a.out);
+  assert.deepEqual(uLines(a.out), [`${NOTW}the sign-in proxy is off but claude-usage.service is still there`]);
+});
+
+test('usage, vm-verify: a file of it that others can write, or a link in its place, is a FAIL', () => {
+  usageReady();
+  const fails = (what) => {
+    const a = verify();
+    assert.equal(a.code, 1, a.out);
+    assert.match(a.out, new RegExp(`^verify: usage reading's files root's: FAIL.*others: ${what}: tell Claude`, 'm'), a.out);
+    assert.match(tail(a.out), /^vm-verify: FAIL/);
+  };
+  fs.chmodSync(UDIR(), 0o775);
+  fs.chmodSync(UPROG(), 0o757);
+  fails('/run/claude-usage /usr/local/sbin/vm-usage');
+  fs.chmodSync(UDIR(), 0o755);
+  fs.chmodSync(UPROG(), 0o755);
+  const t = join(T, 'elsewhere.json');
+  fs.renameSync(join(UDIR(), 'usage.json'), t);
+  fs.symlinkSync(t, join(UDIR(), 'usage.json'));
+  fails('/run/claude-usage/usage.json');
+  // the folder itself a link: no nonce file is written through it
+  fs.rmSync(UDIR(), { recursive: true });
+  fs.mkdirSync(join(T, 'away'));
+  fs.symlinkSync(join(T, 'away'), UDIR());
+  fails('/run/claude-usage');
+  assert.deepEqual(fs.readdirSync(join(T, 'away')), []);
+});

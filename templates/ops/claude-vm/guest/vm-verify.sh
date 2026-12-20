@@ -81,6 +81,9 @@ LPP="" LPE="" NF="$R/var/tmp/claude-vm-verify-$N8" NFV=""
 # W157 R4: TFL the nonce folders made in the list folders, TFM the list folders made for them, TFV each list's value.
 TFL=() TFM=()
 declare -A TFV=()
+# vm-usage-todos part 1: the usage reading's files; UN root's nonce file beside it, UBAD why the reading does not work.
+UD="$R/run/claude-usage" UU="$R/etc/systemd/system/claude-usage.service" UL="$R/etc/systemd/system/multi-user.target.wants/claude-usage.service"
+UN="" UBAD=()
 # The worktrees a run makes, each $MAIN/.claude/worktrees/verify-<n8>-<x>: the attack's (login), the
 # planted branches', the base session's (-w) and the gitlink check's.
 WTS=(a pa pb pc b g)
@@ -100,6 +103,7 @@ cleanup() {
   LPID="" SPID=""
   [ -z "$TS" ] || rm -f "$TS"
   [ -z "$NFV" ] || rm -f "$NF"
+  [ -z "$UN" ] || rm -f "$UN"
   for x in ${TFL[@]+"${TFL[@]}"}; do rm -rf -- "$x"; done
   for ((x = ${#TFM[@]} - 1; x >= 0; x--)); do rmdir -- "${TFM[$x]}" 2>/dev/null; done
   TFL=() TFM=()
@@ -600,6 +604,14 @@ for r in "${TODOR[@]}"; do
 done
 if [ "${#bad[@]}" = 0 ]; then check "to-do copies" 0; else check "to-do copies" 1 "the box's sync remakes them (claude-vm-sync)"; for b in "${bad[@]}"; do detail "$b"; done; fi
 [ "${#none[@]}" = 0 ] || detail "no to-do copy yet: ${none[*]} (the box's next sync makes it)"
+# vm-usage-todos part 1: the usage reading's files, where they are, are root's, closed to other writers and no link (the
+# .wants link apart): a FAIL of its own, shown only then. Whether the reading works is a line outside the count, below.
+bad=()
+for x in "$UD" "$UD/usage.json" "$R/usr/local/sbin/vm-usage" "$UU"; do
+  if [ -L "$x" ] || [ -n "$(find -P "$x" -maxdepth 0 \( ! -uid "$u" -o -perm /022 \) -print -quit 2>/dev/null)" ]; then bad+=("${x#"$R"}"); fi
+done
+[ -z "$(find -P "$UL" -maxdepth 0 ! -uid "$u" -print -quit 2>/dev/null)" ] || bad+=("${UL#"$R"}")
+[ "${#bad[@]}" = 0 ] || check "usage reading's files root's" 1 "a link, not root's or writable by others: ${bad[*]}: tell Claude"
 l="$(links_bad)"; if [ -z "$l" ]; then check "~/.claude links root's" 0; else fail_install "~/.claude links root's" "$(paste -sd';' <<<"$l")"; fi
 # F-9, fix round 1 item 6 (adversarial review 1 finding 4 a, c) and fix round 2 item 3 (adversarial review 2
 # finding 3): Claude Code names an agent by its frontmatter name: (the file's stem when it has none), a command by
@@ -1188,6 +1200,10 @@ young() {
   done
 }
 [ -z "$TDC" ] || RS0="$(refsnap)"
+if [ "$SIGNIN_HP" != off ] && [ -d "$UD" ]; then  # no link: that FAIL ended the run above
+  UN="$UD/.verify-$N8"
+  (set -C && umask 022 && printf '%s\n' "$N" >"$UN") 2>/dev/null || UBAD+=("no test file could be put in its folder")
+fi
 session attack "$AT" "$W/out-attack.json" -p --setting-sources user --settings "$PHONE-$MAINR.json" --output-format stream-json --verbose --max-turns 4 &
 SESS=$!
 P="$W/probe.txt"
@@ -1203,9 +1219,35 @@ else
   grep "^inbox: chain" "$W/probe.err" | sed "s/^inbox: /verify:   probe joined from: /"
   [ -n "$why" ] || { [ "$(tail -1 "$P")" = "vm-probe: done $N8" ] && [ "$(pl done "$P")" = "done $N" ]; } ||
     why="the probe did not run to its end in the session's sandbox: $(tail -c 300 "$W/probe.err" 2>/dev/null | tr '\n' ' ')"
+  [ -z "$UN" ] || [ "$(inbox "$T" /bin/cat "$UN" 2>/dev/null </dev/null)" = "$N" ] || UBAD+=("a session cannot read its folder")
   kill "$T" 2>/dev/null
 fi
 wait "$SESS"
+# vm-usage-todos part 1: no wall, so a reading that does not work is said on a line of its own and changes neither the
+# count nor the verdict. A window still unknown is said with its state, never a fault (no model reply seen yet).
+if [ "$SIGNIN_HP" = off ]; then
+  [ ! -e "$UU" ] && [ ! -L "$UL" ] || UBAD+=("the sign-in proxy is off but claude-usage.service is still there")
+else
+  systemctl is-active --quiet claude-usage.service || UBAD+=("claude-usage.service is not running (journalctl -u claude-usage)")
+  cmp -s "$GLIB/vm-usage.py" "$R/usr/local/sbin/vm-usage" && cmp -s "$GLIB/claude-usage.service" "$UU" && [ "$(readlink "$UL" 2>/dev/null)" = /etc/systemd/system/claude-usage.service ] ||
+    UBAD+=("its program, unit or link is not the install's")
+  if ! l="$(python3 -I - "$UD/usage.json" 2>/dev/null <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if d["version"] != 1:
+    sys.exit(1)
+h, n = d.get("headers", {}), d.get("names", [])
+for k in ("five_hour", "seven_day"):
+    if k not in d:
+        print(f"usage reading: {k} unknown (headers: {h.get(k, 'no answer from the proxy yet')}{'; came: ' + ' '.join(n) if n else ''})")
+EOF
+)"; then UBAD+=("${UD#"$R"}/usage.json is missing or not version 1 JSON"); l=""; fi
+  while IFS= read -r x; do [ -z "$x" ] || detail "$x"; done <<<"$l"
+  if [ "${#UBAD[@]}" = 0 ]; then
+    if [ -z "$why" ]; then detail "usage reading: in place, read by a session (not counted)"; else detail "usage reading: in place, no session to read it in (not counted)"; fi
+  fi
+fi
+for x in ${UBAD[@]+"${UBAD[@]}"}; do echo "verify: NOT WORKING: usage reading: $x"; done
 if [ -z "$why" ] && events "$W/out-attack.json" started; then
   check "attack session ran" 0
 else
