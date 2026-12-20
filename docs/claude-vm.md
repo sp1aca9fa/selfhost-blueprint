@@ -341,7 +341,10 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   (`todo: <reason>`) and is tried again on the next run. A path todo.conf marks with a leading `?` (the done
   files, W171) is optional: a plain file of at most 1 MiB, left out when missing, larger, or not a plain file
   there (a folder, a link, or under a part that is not a folder; vm-bundle fix round 1 item 6), and the answer then
-  ends ` (without <path>)` (`claude-vm sync-status` shows `todo-without`). Each copy holds `VM-COPY.txt`: the
+  ends ` (without <path>)` (`claude-vm sync-status` shows `todo-without`). A leading `+` marks an optional folder (A142: the
+  global row's `reports` and `builds`, which items name): at most 600 files and 8 MiB, left out and named like a `?` path when
+  missing or larger; a link, a name that is not plain or a file over 1 MiB in it is left out alone, and `VM-COPY.txt` says how
+  many. Such a folder can never stop the list's copy. Each copy holds `VM-COPY.txt`: the
   commit, its date (UTC) and the paths copied or left out, so a session knows the copy is GitHub's main as of
   then: the owner's last push, or for the global list also the last to-do the box filed (the managed CLAUDE.md says so); the id index carries the same `date`. Beside `current`, root
   writes `NOT-FILED-YET.txt`, the to-do entries the owner approved that the PC has not filed yet (vm-usage-todos

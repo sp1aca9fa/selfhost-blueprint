@@ -15,7 +15,11 @@ vm-base.py todo <git folder> <sha> <repo> <out root> <state folder> <path>...   
    W171 (vm-bundle plan criterion 6, F9): a path written ?<path> is optional, a plain file of at most 1 MiB (its
    object size read before its data): missing at the sha, over the cap, or not a plain file there (a folder, a link,
    a gitlink, or under a part that is not a folder: vm-bundle fix round 1 item 6), the copy is made without it, the
-   reason named in VM-COPY.txt, and the last line gains " (without <path>, ...)". The first two paths of a row stay required (no ?). Each copy holds
+   reason named in VM-COPY.txt, and the last line gains " (without <path>, ...)". The first two paths of a row stay required (no ?, no +).
+   A142: +<path> is an optional FOLDER (the owner's reports and plans), which can never stop the list's copy: missing,
+   not a folder, or over PLUS_FILES files or PLUS_TOTAL bytes, it is left out and named like a ?path; inside it, what
+   is not a plain file or folder with a plain name, is over 1 MiB, too deep or a TODO_BAD name is left out alone and
+   counted in VM-COPY.txt ("left out in <path>: <n>"). Each copy holds
    VM-COPY.txt: the commit, its committer date in UTC (from the commit object), each path copied or not and why,
    and that the copy is the owner's last push to GitHub main. A copy at the same sha is rebuilt (VM-COPY.txt
    replaced, missing files added, and every file or folder the new path list no longer names removed: vm-bundle fix
@@ -71,6 +75,7 @@ OBJ_MAX, FILES, TOTAL, DEPTH, CHAIN = 1 << 20, 400, 8 << 20, 4, 5000
 TODO_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
 TODO_BAD = {"claude.md", "agents.md", ".claude"}
 TODO_DEPTH, TODO_FILES, TODO_TOTAL = 6, 2000, 16 << 20
+PLUS_FILES, PLUS_TOTAL = 600, 8 << 20  # A142: each +<path> folder, beside the lists' own limits
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 # The to-do id index (W157 D2b, moved here from todo-file.py so there is one derivation): todo-file reads it, never a
 # list's copy, since each session reads only its own lists' copies.
@@ -92,6 +97,10 @@ BATCH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vm-git-batch.
 
 class Refused(Exception):
     pass
+
+
+class Over(Exception):
+    """A +folder over its limits (plus_walk)."""
 
 
 class Objects:
@@ -188,7 +197,29 @@ def commit_date(data):
     return "unknown"
 
 
-def take(objs, root_tree, kind, todo=None, skipped=None):
+def plus_walk(objs, path, sha, out, left):
+    """A +folder's files into out ({path: data}); left: [how many entries were left out]. Raises Over past the limits."""
+    for mode, name, s in entries(objs.get(sha, "tree")):
+        p = f"{path}/{name}"
+        deep = len(p.split("/")) > (TODO_DEPTH - 1 if mode == "40000" else TODO_DEPTH)
+        if name.startswith("."):
+            continue
+        if not TODO_NAME.match(name) or name.lower() in TODO_BAD or deep or mode not in ("40000", "100644", "100755"):
+            left[0] += 1
+            continue
+        if mode == "40000":
+            plus_walk(objs, p, s, out, left)
+            continue
+        data, _ = objs.get(s, "blob", capped=True)
+        if data is None:
+            left[0] += 1
+            continue
+        out[p] = data
+        if len(out) > PLUS_FILES or sum(map(len, out.values())) > PLUS_TOTAL:
+            raise Over
+
+
+def take(objs, root_tree, kind, todo=None, skipped=None, partly=None):
     """skipped (todo): {path: why} for each optional ?path left out (W171 F9: missing, or over 1 MiB; vm-bundle fix
     round 1 item 6: not a plain file at the sha, or under a part that is not a folder)."""
     files, total = {}, [0]
@@ -250,6 +281,22 @@ def take(objs, root_tree, kind, todo=None, skipped=None):
 
     if todo is not None:
         for t in todo:
+            if t.startswith("+"):
+                t = t[1:]
+                mode, sha = lookup(t, optional=True)
+                if mode != "40000":
+                    skipped[t] = sha if mode is None else "not a folder"
+                    continue
+                got, left = {}, [0]
+                try:
+                    plus_walk(objs, t, sha, got, left)
+                except Over:
+                    skipped[t] = f"over {PLUS_FILES} files or {PLUS_TOTAL >> 20} MiB"
+                    continue
+                files.update(got)
+                if left[0]:
+                    partly[t] = left[0]
+                continue
             if t.startswith("?"):
                 mode, sha = lookup(t[1:], optional=True)
                 if mode is None:
@@ -362,7 +409,7 @@ def changed(kind, gitdir, pin, origin):
     return 0 if a == b else 1
 
 
-def todo_note(sha, date, names, skipped):
+def todo_note(sha, date, names, skipped, partly):
     """VM-COPY.txt (W171): the commit, its date, each path copied or not and why, what the copy is."""
     lines = ["VM-COPY 1", f"commit: {sha}", f"date: {date}"]
     for n in names:
@@ -371,6 +418,8 @@ def todo_note(sha, date, names, skipped):
             lines.append(f"not copied: {n} ({why})")
         else:
             lines.append(f"copied: {n}")
+            if n in partly:
+                lines.append(f"left out in {n}: {partly[n]} (not a plain file with a plain name, too deep, or over 1 MiB)")
     lines.append("This is root's read-only copy as of the owner's last push to GitHub main: items filed or changed "
                  "on the PC since are not in it.")
     return ("\n".join(lines) + "\n").encode()
@@ -405,15 +454,18 @@ def todo_main(gitdir, sha, repo, root, state, paths):
         raise Refused(f"'{sha[:80]}' is not a 40-hex commit name")
     if not REPO.match(repo) or ".." in repo:
         raise Refused(f"'{repo[:80]}' is not a repo name")
-    names = [t[1:] if t.startswith("?") else t for t in paths]
+    names = [t[1:] if t[:1] in ("?", "+") else t for t in paths]
     for t in names:
         parts = t.split("/")
         if not t or t.startswith("/") or any(not TODO_NAME.match(x) or x in (".", "..") for x in parts) or len(parts) > TODO_DEPTH:
             raise Refused(f"'{t[:80]}' is not a plain relative path")
         if t == COPY_NOTE:
             raise Refused(f"'{t}' is the copy's own note, not a list path")
-    if any(t.startswith("?") for t in paths[:2]):
-        raise Refused("the first two paths of a todo.conf row (the list and its actions folder) are required: no ?")
+    if any(t[:1] in ("?", "+") for t in paths[:2]):
+        raise Refused("the first two paths of a todo.conf row (the list and its actions folder) are required: no ?, no +")
+    for t in paths:
+        if t[:1] == "+" and any(o != t[1:] and (o + "/").startswith(t[1:] + "/") or (t[1:] + "/").startswith(o + "/") and o != t[1:] for o in names):
+            raise Refused(f"'{t[:80]}' holds, or is inside, another path of the row")
     if not os.path.isdir(root) or os.path.islink(root):
         raise Refused(f"{root} is not a folder")
     out = os.path.join(root, repo)
@@ -429,14 +481,14 @@ def todo_main(gitdir, sha, repo, root, state, paths):
     if note and sorted(note[0]) == sorted(names):
         files, without, date = None, note[1], note[2]
     else:
-        objs, skipped = Objects(gitdir), {}
+        objs, skipped, partly = Objects(gitdir), {}, {}
         try:
             data = objs.get(sha, "commit")
-            files = take(objs, commit_fields(data)[0], "todo", paths, skipped)
+            files = take(objs, commit_fields(data)[0], "todo", paths, skipped, partly)
         finally:
             objs.close()
         date, without = commit_date(data), [n for n in names if n in skipped]
-        files[COPY_NOTE] = todo_note(sha, date, names, skipped)
+        files[COPY_NOTE] = todo_note(sha, date, names, skipped, partly)
     tail = f" (without {', '.join(without)})" if without else ""
     finish(out, state, f"todo-{repo}", sha, old, files, f"todo {repo}", tail, replace={COPY_NOTE})
     put_index(os.path.join(os.path.dirname(root), "todo-ids"), repo, id_index(here, names, sha, date))

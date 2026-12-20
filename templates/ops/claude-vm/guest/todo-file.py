@@ -179,14 +179,14 @@ def real(p):
 
 
 def todo_rows():
-    """todo.conf: {repo: [paths]}, a ?path's ? stripped (W171: an optional done file; vm-base.py alone reads it)."""
+    """todo.conf: {repo: [paths]}, a ?path's ? and a +path's + stripped (an optional file or folder; vm-base.py alone reads it)."""
     todo = {}
     try:
         with open(TODO_CONF, encoding="utf-8") as f:
             for line in f:
                 p = line.split()
                 if p and not p[0].startswith("#"):
-                    todo[p[0]] = [x[1:] if x.startswith("?") else x for x in p[1:]]
+                    todo[p[0]] = [x[1:] if x[:1] in ("?", "+") else x for x in p[1:]]
     except OSError:
         die("cannot read /etc/claude-session/todo.conf: " + NOLIST)
     return todo

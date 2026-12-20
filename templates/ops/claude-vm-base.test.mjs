@@ -932,6 +932,48 @@ test('W171 todo: done files copied, VM-COPY.txt exact; a missing or over-1-MiB ?
   }
 });
 
+// A142: a +path is an optional folder: what cannot be copied in it is left out alone and counted; nothing in it ever
+// stops the list's copy.
+test('A142 todo: a +folder copied; bad entries in it left out and counted; missing, a file or over the limits left out whole; + refused on the first two and around another path', () => {
+  todoSetup(`${PV} global-actions.md actions +reports +builds`);
+  fs.mkdirSync(join(work(PV), 'reports/a'), { recursive: true });
+  fs.symlinkSync('/etc/passwd', join(work(PV), 'reports/a/link.md'));
+  g(work(PV), 'add', 'reports');
+  const s1 = ghMove(PV, 'reports', { 'global-actions.md': 'index\n', 'actions/A1.md': 'a1\n', 'reports/a/plan.md': 'plan\n', 'reports/one.md': '1\n',
+    'reports/with space.md': 'x\n', 'reports/CLAUDE.md': 'x\n', 'reports/.hidden': 'x\n', 'reports/big.bin': 'd'.repeat((1 << 20) + 1),
+    'reports/b/c/d/e/deep.md': 'ok\n', 'reports/b/c/d/e/f/deeper.md': 'x\n' });
+  const note = () => read(opt('todo', PV, 'current/VM-COPY.txt'));
+  let a = ops(['todo', PV, s1]);
+  assert.equal(a.out, `todo ${PV} ${s1} installed (without builds)\n`);
+  const at = (p) => opt('todo', PV, 'current', p);
+  assert.equal(read(at('reports/a/plan.md')), 'plan\n');
+  assert.equal(read(at('reports/b/c/d/e/deep.md')), 'ok\n');
+  for (const p of ['reports/with space.md', 'reports/CLAUDE.md', 'reports/.hidden', 'reports/big.bin', 'reports/a/link.md', 'reports/b/c/d/e/f']) assert.ok(!fs.existsSync(at(p)), p);
+  assert.match(note(), /^copied: reports\nleft out in reports: 5 \(/m);
+  assert.match(note(), /^not copied: builds \(missing at /m);
+  assert.equal(ops(['todo', PV, s1]).out, `todo ${PV} ${s1} current (without builds)\n`);
+  // over the files limit, and a file where the folder was: left out whole, the list still follows
+  const many = Object.fromEntries(Array.from({ length: 601 }, (_, i) => [`builds/f${i}.md`, 'x\n']));
+  const s2 = ghMove(PV, 'many', many);
+  a = ops(['todo', PV, s2]);
+  assert.equal(a.out, `todo ${PV} ${s2} installed (without builds)\n`);
+  assert.match(note(), /^not copied: builds \(over 600 files or 8 MiB\)$/m);
+  assert.ok(!fs.existsSync(at('builds')) && fs.existsSync(at('reports/one.md')));
+  g(work(PV), 'rm', '-rq', 'builds');
+  const s3 = ghMove(PV, 'a file', { builds: 'x\n' });
+  a = ops(['todo', PV, s3]);
+  assert.equal(a.out, `todo ${PV} ${s3} installed (without builds)\n`);
+  assert.match(note(), /^not copied: builds \(not a folder\)$/m);
+  for (const [line, why] of [[`${PV} +global-actions.md actions`, /required/], [`${PV} global-actions.md +actions`, /required/],
+    [`${PV} global-actions.md actions +actions/detail`, /another path/]]) {
+    todoSetup(line);
+    a = ops(['todo', PV, s1]);
+    assert.equal(a.code, 1, `${line}: ${a.out}`);
+    assert.match(a.out, why, line);
+    assert.equal(fs.readlinkSync(opt('todo', PV, 'current')), s3, line);
+  }
+});
+
 // vm-bundle fix round 1 item 6: an optional ?path that is a link at the sha, or under a part that is a file, is left
 // out with its reason in VM-COPY.txt; the required paths still install. Item 5: a same-sha rebuild whose path list
 // drops a path removes that path's files and emptied folders; VM-COPY.txt and the index are rebuilt.
