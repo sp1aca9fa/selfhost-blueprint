@@ -72,6 +72,8 @@ that session and the owner's push. Never by a merge on GitHub.
 ## Never
 
 - `/web-setup`: it gives the cloud the PC's own GitHub login.
+- A password, key or token in the cloud environment's variables or setup script, or its network access set to "Full": leave the
+  network as it is.
 - Accept new permissions the GitHub app asks for while away: nothing stops working without them.
 - Switch off or delete the rule while GitHub is connected. A missing rule, also one you removed yourself: disconnect GitHub first.
 
