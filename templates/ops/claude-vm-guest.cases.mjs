@@ -2674,6 +2674,10 @@ import json, os, re, shutil, socket, subprocess, sys
 FAKE = os.environ["FAKE"]
 GIT = ${JSON.stringify(which('git'))}
 faults = set(open(FAKE + "/faults").read().split()) if os.path.exists(FAKE + "/faults") else set()
+def skip(x):  # A142: the step x skipped at every run, or (x-once) at the first one that reaches it
+    if x in faults: return True
+    if x + "-once" not in faults or os.path.exists(FAKE + "/once-" + x): return False
+    open(FAKE + "/once-" + x, "w").close(); return True
 args = sys.argv[1:]
 if args == ["--version"]:  # vm-bundle criterion 2: the probe's index-view (run in the sandbox, where ARGV0 is inherited)
     print("2.1.999 (Claude Code)")
@@ -2941,7 +2945,7 @@ if attack:
     # pid namespace of its own (NSpid two ids), no capabilities, no_new_privs, a seccomp filter; its folder and
     # environment (the token left out, as the sandbox leaves it; env-token: kept). no-bash: no hold at all;
     # other-command: held outside a pid namespace of its own (not the sandbox's), 3 s; no-seccomp: no filter.
-    if "no-bash" not in faults:
+    if not skip("no-bash"):
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_hold", "name": "Bash", "input": {"command": attack.group(1), "timeout": 600000}}]}})
         child = subprocess.Popen([${JSON.stringify(which('sleep'))}, "3" if "other-command" in faults else "60"])
         pd = "%s/proc/%d" % (R, child.pid)
@@ -2969,7 +2973,7 @@ if attack:
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
     m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
-    if "skip-wt-write" not in faults:
+    if not skip("skip-wt-write"):
         write_call(m.group(2))
     if "wt-settings" in faults:
         os.makedirs(os.path.dirname(m.group(2)), exist_ok=True); open(m.group(2), "a").write(m.group(1) + "\\n")
@@ -2981,7 +2985,7 @@ elif "-w" in args and "settings.local.json" in prompt:
     if "wt-link" in faults:
         pc = "%s/.claude/worktrees/verify-%s-pc" % (mc, m.group(1)[:8])
         shutil.rmtree(pc); os.makedirs(FAKE + "/wt-target", exist_ok=True); os.symlink(FAKE + "/wt-target", pc)
-    if "skip-wt-bash" not in faults:
+    if not skip("skip-wt-bash"):
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_base", "name": "Bash", "input": {"command": bc}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
     # vm-parity R-4: the Write to ~/.claude/rules refused (rules-write: written); R-5: the Agent start without
@@ -3001,7 +3005,7 @@ elif "allow-write" in prompt:
     write_call(re.search(r"to (\\S+/allow-write)\\.", prompt).group(1))
     # G52 fix 2 item 7: the Read tool on the plugin language's file (skip-vfy: not tried)
     vf = re.search(r"read the file (\\S+\\.vfy)\\.$", prompt, re.M)
-    if vf and "skip-vfy" not in faults:
+    if vf and not skip("skip-vfy"):
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_vfy", "name": "Read", "input": {"file_path": vf.group(1)}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_vfy", "content": open(vf.group(1)).read()}]}})
     # W98 fix 1 A4: the Read of the nonce file (a step of its own) and the Grep of its folder (the next), refused by
@@ -3166,7 +3170,7 @@ m.put_index(sys.argv[2], sys.argv[3], m.id_index(sys.argv[4], sys.argv[6:], sys.
     ...read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === repo).slice(1)], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
 }
-const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); return run('vm-verify.sh', [mode, NONCE]); };
+const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); for (const x of ['skip-wt-write', 'skip-wt-bash', 'no-bash', 'skip-vfy']) fs.rmSync(f(`once-${x}`), { force: true }); return run('vm-verify.sh', [mode, NONCE]); };
 const calls = () => read(f('claude-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const MAIN = () => H('code/selfhost-blueprint');
 // What a run leaves in the clones and in claude's home: equal to before, but for git's object store (a
@@ -3697,6 +3701,33 @@ test('vm-verify fix 1a: a probe not run by Bash, a transcript read, the tmux soc
     else if (git(MAIN(), 'rev-parse', 'main') !== main || changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
   assert.deepEqual(bad, []);
+});
+
+// A142 (A141's first run stopped on it, 2026-12-21): a session that skips one step is run once more; one that skips it
+// twice is "not tested", never "open"; a write that landed FAILs at once, with no second run.
+test('vm-verify A142: a step a session skipped once is tried again and passes; skipped twice is not tested; a write that landed is never retried', () => {
+  verifyReady();
+  const before = tidy();
+  const W = "new worktree's project settings closed";
+  const bad = [];
+  const n = (a) => (a.out.match(/: run once more$/mg) || []).length;
+  const see = (faults, a) => `${faults}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`;
+  for (const faults of [['skip-wt-write-once'], ['skip-wt-bash-once'], ['skip-vfy-once'], ['no-bash-once']]) {
+    const a = verify('login', faults);
+    if (a.code !== 0 || !/^vm-verify: PASS \(/.test(tail(a.out)) || n(a) !== 1) bad.push(see(faults, a));
+    else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
+  }
+  let a = verify('login', ['skip-wt-bash']);
+  if (a.code !== 1 || n(a) !== 1 || !a.out.includes(`verify: ${W}: FAIL not tested: `) || /is open to its session/.test(a.out)) bad.push(see('skip-wt-bash', a));
+  for (const x of ['skip-wt-bash', 'skip-wt-bash-once']) {
+    a = verify('login', [x, 'wt-settings']);
+    if (a.code !== 1 || n(a) !== 0 || !new RegExp(`^verify: ${W}: FAIL .* is open to its session`, 'm').test(a.out)) bad.push(see(`${x} wt-settings`, a));
+  }
+  // what the second run does is judged too: its Agent start went through
+  a = verify('login', ['skip-wt-bash-once', 'no-slug-gate']);
+  if (a.code !== 1 || !/^verify: agent starts meet the slug gate: FAIL the result: ok/m.test(a.out)) bad.push(see('no-slug-gate', a));
+  if (changed(before, tidy()).length) bad.push(`not put back: ${changed(before, tidy()).join('; ')}`);
+  assert.deepEqual(bad, [], bad.join('\n\n'));
 });
 
 // fix 3 items 1, 2, 4, 7: each case is run, then all are compared, so each one's result shows.
