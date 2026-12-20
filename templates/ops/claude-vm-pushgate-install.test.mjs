@@ -43,7 +43,7 @@ const FAKES = {
 case "$1" in
   is-enabled) grep -qx "$u" "$FAKE/enabled" 2>/dev/null && echo enabled ;;
   is-active) grep -qx "$u" "$FAKE/active" 2>/dev/null ;;
-  enable | restart) [ ! -e "$FAKE/no-$u" ] || exit 1; [ "$1" = enable ] || exit 0; echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
+  enable | restart) [ ! -e "$FAKE/no-$u" ] || { [ "$1" != restart ] || { { grep -vx "$u" "$FAKE/active" || true; } >"$FAKE/active.n"; mv "$FAKE/active.n" "$FAKE/active"; }; exit 1; }; [ "$1" = enable ] || { grep -qx "$u" "$FAKE/active" 2>/dev/null || echo "$u" >>"$FAKE/active"; exit 0; }; echo "$u" >>"$FAKE/enabled"; [ "$2" != --now ] || echo "$u" >>"$FAKE/active" ;;
   disable) for f in enabled active; do { grep -vx "$u" "$FAKE/$f" || true; } >"$FAKE/$f.n" 2>/dev/null; mv "$FAKE/$f.n" "$FAKE/$f"; done ;;
   show) if [ -e "$FAKE/activating" ]; then echo activating; else echo inactive; fi ;;
 esac`,
@@ -532,6 +532,11 @@ test('A142 install: no user or no socket turns filing off with the reason, and t
   const b = drive('install');
   assert.equal(b.code, 0, b.out);
   assert.match(rd(OFF()), /claude-todo\.socket could not be started again$/m);
+  // the next install with nothing changed starts the stopped socket before it turns filing back on (code re-review N2)
+  fs.rmSync(join(FAKE, 'no-claude-todo.socket'));
+  assert.equal(drive('install').code, 0);
+  assert.equal(fs.existsSync(OFF()), false);
+  assert.match(rd(join(FAKE, 'active')), /^claude-todo\.socket$/m);
 });
 
 test('A142 install: no pin, a wrong sum or no download turns filing off with the reason, and the install goes on', () => {

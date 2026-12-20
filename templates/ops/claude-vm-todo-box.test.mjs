@@ -402,6 +402,9 @@ test('B17 what a stop left in the box\'s copy (a lock, half a repo, a broken pac
     ['an empty ref', () => w(join(M, 'refs/todo/main'))],
     ['600 pack files', () => { for (let j = 0; j < 600; j++) w(join(M, `objects/pack/tmp_pack_${j}`)); }],
   ]) {
+    // a copy that looks whole is made again at most once an hour: each case comes an hour after the last remake
+    const st = join(HOME(), 'todo/remade');
+    if (fs.existsSync(st)) fs.utimesSync(st, NOW - 7200, NOW - 7200);
     hurt();
     const k = put('saku');
     const err = tick();
@@ -412,6 +415,14 @@ test('B17 what a stop left in the box\'s copy (a lock, half a repo, a broken pac
   // the copy is whole: it is not made again
   put('saku');
   assert.doesNotMatch(tick(), /made again from GitHub/);
+  // a fault that is not the copy's, within the hour: the copy that looks whole is not fetched again (code re-review N1)
+  for (const p of packs()) { fs.chmodSync(p, 0o644); fs.truncateSync(p, 10); }
+  const k = put('saku');
+  assert.doesNotMatch(tick(), /made again from GitHub/);
+  assert.match(RES('saku', k), /^waiting /);
+  fs.utimesSync(join(HOME(), 'todo/remade'), NOW - 7200, NOW - 7200);
+  assert.match(tick(), /made again from GitHub/);
+  assert.match(RES('saku', k), /^filed V/);
   clean();
 });
 

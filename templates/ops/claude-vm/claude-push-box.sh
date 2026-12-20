@@ -146,7 +146,8 @@ todo_install() {
   if [ -n "$why" ]; then :
   elif [ "$(systemctl is-enabled claude-todo.socket 2>/dev/null)" != enabled ]; then
     change systemctl enable --now claude-todo.socket || why="claude-todo.socket could not be started"
-  elif [ "$pu" = 1 ] && systemctl is-active --quiet claude-todo.socket; then
+  # a changed unit, or a socket a failed restart left stopped (code re-review N2)
+  elif [ "$pu" = 1 ] || ! systemctl is-active --quiet claude-todo.socket; then
     change systemctl restart claude-todo.socket || why="claude-todo.socket could not be started again"
   fi
   l="$(head -n 1 "$off" 2>/dev/null | head -c 300)" || l=""

@@ -129,11 +129,14 @@ gh() { local HGT=$(($(left) - 5)); [ "$HGT" -ge 10 ] || HGT=10; hgit "$GHSSH" "$
 main_at() { local s n; while read -r s n; do [ "$n" != refs/heads/main ] || { echo "$s"; return; }; done <<<"$1"; echo none; }
 todo() { python3 -I -B "$SRC/claude-todo.py" "$@" "$M" || echo broken; }
 # The copy ($M) holds nothing that GitHub does not: one that a stop left with a lock or half made, that git cannot read,
-# or that has grown (a pack a fetch, never packed) is made again, once a run. Only this run uses it (run.lock).
+# or that has grown (a pack a fetch, never packed) is made again, once a run; a copy that looks whole only once an hour,
+# so a fault that is not the copy's never fetches the whole repo each minute (code re-review N1). Only this run uses it.
 MADE=0
 remake() {
   [ "$MADE" = 0 ] || return 1
+  ! whole || [ -z "$(find "$H/todo/remade" -mmin -60 2>/dev/null)" ] || return 1
   MADE=1
+  : >"$H/todo/remade"
   echo "$NAME: the box's copy of the list is made again from GitHub"
   rm -rf "$M" && mirror_reset "$M"
 }
@@ -175,8 +178,9 @@ base() {
         ! send "${o#built }" || return 0
         [ "$WHY" = main-moved ] || return 1 ;;
       "waiting "*) WHY="${o#waiting }"; return 1 ;;
-      *) ! remake || continue
-        WHY=filer-failed; return 1 ;;
+      *) WHY=filer-failed
+        ! remake || continue
+        return 1 ;;
     esac
   done
   return 1
