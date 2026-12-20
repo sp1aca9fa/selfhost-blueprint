@@ -1229,9 +1229,13 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /`todo-file list`/);
   assert.match(md, /One entry per item/);
   assert.match(md, /never to a public repo/);
-  assert.match(md, /taps to approve/);
-  assert.match(md, /no list reachable from here, as in a blueprint phone session/);
-  assert.match(md, /or missing: put the item\s+in your reply/);
+  assert.match(md, /The owner taps to approve each on the phone/);
+  assert.match(md, /or `todo-file` missing: put the item in your reply, written in full/);
+  // A142: the global list with no tap, kept current by the session without being asked
+  for (const c of ['answer', 'done']) assert.ok(md.includes(`\`todo-file ${c} <id>\``), c);
+  assert.match(md, /you keep it current, without being asked/);
+  assert.match(md, /never file it twice/);
+  assert.doesNotMatch(md, /A blueprint phone session cannot file/);
   assert.match(md, /Never run `actions-index\.mjs` `new`, `done` or `build`/);
   assert.match(md, /Never copy text from `\/opt\/claude-vm\/todo\/` into a tracked file of a public repo/);
   // W159: setup to-dos to the global list, with the flag
@@ -1242,5 +1246,5 @@ test('managed CLAUDE.md tells sessions how to file a push request and a to-do en
   assert.match(md, /Another repo's list is refused here by design: do not try/);
   assert.match(md, /a Kanri session: `\/opt\/claude-vm\/todo\/kanri\/current\/private\/ops\/actions\.md`, and the global actions/);
   // W171: what the copy is as of, and where to see it
-  assert.match(md, /The copy is as of the owner's last push to GitHub main: its `VM-COPY\.txt` names that commit and its\s+date \(and the done file, when copied\)\. Items filed or changed on the PC since are on the PC only\./);
+  assert.match(md, /The copy is as of GitHub's main \(the owner's last push from the PC, and what the box filed since\): its `VM-COPY\.txt`\s+names that commit and its date \(and the done file, when copied\)\. Items changed on the PC and not pushed are on the PC\s+only\./);
 });

@@ -69,9 +69,11 @@ database. Its freshness is its file time, which is the newest backup's (the copy
 run-pushed's area, which no session can read; `<wrapper> <<APP>> status` shows its last 20 lines). Sources
 marked `noAi` are left out of anything Claude reads.
 
-To-do items filed from Claude's VM (`todo-file`, `docs/claude-vm.md` section 5) arrive on the PC as
+To-do items filed from Claude's VM (`todo-file`, `docs/claude-vm.md` section 5) for a project's list arrive on the PC as
 `box/vm/todo-<key>` branches only after the owner approved each push; `actions-index.mjs build` on the
 main checkout files them into the actions list once `vmIngest` is on in its `_config.json`.
+Those for the global list are filed by the box on GitHub's main with no approval: a PC session merges `box/main` first
+(`docs/claude-setup.md`, "The owner's files").
 
 ## Talking to the server
 
