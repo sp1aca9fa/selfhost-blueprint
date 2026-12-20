@@ -1,0 +1,48 @@
+[Unit]
+Description=Claude's VM: files one to-do entry of a phone session, on the files it is handed (A142)
+# a failed one leaves nothing behind (each connection is a unit of its own)
+CollectMode=inactive-or-failed
+[Service]
+# node reads a phone session's text here, so it runs apart from the pusher, which holds the GitHub keys: a user with no
+# key, home or shell, no network, nothing to write but its own /tmp. Its input and output are the connection.
+User=claude-todo
+Group=claude-todo
+ExecStart=/usr/local/lib/selfhost-box/node --max-old-space-size=256 /usr/local/lib/selfhost-box/claude-vm/claude-todo.mjs
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# the pusher waits 20 s at most
+RuntimeMaxSec=20
+MemoryMax=512M
+TasksMax=64
+Nice=5
+PrivateNetwork=yes
+# none: node gets its connection open and needs no socket of its own (tailscaled's and others' in /run stay shut)
+RestrictAddressFamilies=none
+InaccessiblePaths=-/var/lib -/srv -/mnt -/etc/selfhost-box
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+# not ~@resources (node reads and raises its file limit at start), and an error instead of a kill: node tries some
+# calls (io_uring) and goes on without them. No MemoryDenyWriteExecute: node compiles as it runs.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077

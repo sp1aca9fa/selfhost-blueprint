@@ -6,7 +6,12 @@ PGU=claude-push PGW=claude-push-web
 PGH="$R/var/lib/claude-push" PGV="$R/var/lib/claude-push-view" PGI="$R/var/lib/claude-push-inbox"
 PGE="$R/etc/selfhost-box/claude-push" PGC="$R/run/claude-push-check" PGLINK="$R/usr/local/sbin/claude-push"
 PGLOCK="$R/run/claude-push-enroll.lock"
-PGUNITS=(claude-push.service claude-push.timer claude-push.path claude-push-web.socket claude-push-web.service)
+PGUNITS=(claude-push.service claude-push.timer claude-push.path claude-push-web.socket claude-push-web.service claude-todo.socket claude-todo@.service)
+# A142: node for the to-do filer, from nodejs.org, pinned: the line of node-v<version>-linux-x64.tar.xz in
+# https://nodejs.org/dist/v<version>/SHASUMS256.txt. Not 64 hex digits: nothing is downloaded and filing is off.
+NODEV=24.22.1
+NODESHA=PLACEHOLDER-the-sha256-of-node-v24.22.1-linux-x64.tar.xz-from-SHASUMS256.txt
+[ -z "$R" ] || NODESHA="${TODO_NODE_SHA:-$NODESHA}"
 PGKEY='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,80}=*$'
 
 # pg_judge: "<page> <enroll> <rp|-> <host|-> <page port alone>" (claude-push.py serve_judge). Tailscale missing or not answering, or
@@ -115,12 +120,13 @@ pg_install() {
   cat "$SRC/claude-push.py" "$SRC"/claude-push-page/* | sha256sum | cut -d' ' -f1 >"$W/pg/code"
   put "$W/pg/code" "$STATE/claude-push.code" 644
   pu=$((pu | PUT))
+  todo_install
   pg_free # the code and settings are in place: ticks may run again
   [ "$(systemctl is-enabled claude-push.timer 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push.timer
   [ "$(systemctl is-enabled claude-push-web.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-push-web.socket
   [ "$(systemctl is-enabled claude-push-web.service 2>/dev/null)" = enabled ] || change systemctl enable claude-push-web.service
   if [ "$pu" = 1 ]; then
-    for u in claude-push-web.socket claude-push.path claude-push-web.service; do
+    for u in claude-push-web.socket claude-push.path claude-push-web.service claude-todo.socket; do
       ! systemctl is-active --quiet "$u" || change systemctl restart "$u"
     done
   fi
@@ -128,6 +134,42 @@ pg_install() {
     pg_map change
     [ "$DRY" = 1 ] || [ "$(pg_judge | cut -d' ' -f1)" = ok ] || fail "Tailscale Serve port $PUSHGATE_HTTPS_PORT is not exactly the page's mapping after making it: tailscale serve status"
   fi
+}
+
+# A142: the to-do filer (claude-todo@.service): its user and its node, root's, at /usr/local/lib/selfhost-box/node. What
+# is missing turns filing off with the reason (todo-off; sessions fall back to the tap) and never stops the install. Only
+# a todo-off that install wrote is taken back: verify's and the owner's stay.
+todo_install() {
+  local why="" off="$PGE/todo-off" l
+  getent passwd claude-todo >/dev/null || change useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin claude-todo
+  todo_node || why="$TODOWHY"
+  l="$(head -n 1 "$off" 2>/dev/null | head -c 300)" || l=""
+  if [ -n "$why" ]; then
+    echo "$NAME: warning: to-do filing is off: $why"
+    [ -e "$off" ] && { [[ "$l" != "by install "* ]] || [[ "$l" == *": $why" ]]; } && return 0
+    echo "by install $(date '+%F %T'): $why" >"$W/pg/todo-off"
+    put "$W/pg/todo-off" "$off" 644
+    return 0
+  fi
+  [ "$(systemctl is-enabled claude-todo.socket 2>/dev/null)" = enabled ] || change systemctl enable --now claude-todo.socket
+  if [[ "$l" == "by install "* ]]; then change rm -f "$off"
+  elif [ -e "$off" ]; then echo "$NAME: to-do filing stays off ($off: $(printf %s "$l" | tr -dc ' -~'))"; fi
+}
+# todo_node: node as pinned is installed (its archive's and its own sha256 are in the record); else fetched and checked.
+todo_node() {
+  local n="${VMLIB%/*}/node" rec="$STATE/claude-todo-node" d="node-v$NODEV-linux-x64" x="$W/pg/node.tar.xz" s
+  s="$(sha256sum "$n" 2>/dev/null | cut -d' ' -f1)" || s=""
+  [ -n "$s" ] && [ "$(cat "$rec" 2>/dev/null)" = "$NODESHA $s" ] && [ "$(stat -c %a "$n")" = 755 ] && return 0
+  TODOWHY="node $NODEV has no sha256 in claude-push-box.sh (NODESHA)"
+  [[ "$NODESHA" =~ ^[0-9a-f]{64}$ ]] || return 1
+  TODOWHY="node $NODEV could not be downloaded"
+  change timeout 600 curl -fsSL --proto =https --retry 3 -o "$x" "https://nodejs.org/dist/v$NODEV/$d.tar.xz" || return 1
+  [ "$DRY" = 0 ] || { echo "would run: install node $NODEV at $n once its sha256 is $NODESHA"; return 0; }
+  TODOWHY="the downloaded node $NODEV is not the pinned one"
+  [ "$(sha256sum "$x" | cut -d' ' -f1)" = "$NODESHA" ] || return 1
+  TODOWHY="node $NODEV could not be unpacked and installed"
+  tar -xJf "$x" -C "$W/pg" "$d/bin/node" && "$W/pg/$d/bin/node" --version >/dev/null &&
+    put "$W/pg/$d/bin/node" "$n" 755 && s="$(sha256sum "$n" | cut -d' ' -f1)" && echo "$NODESHA $s" >"$W/pg/node.rec" && put "$W/pg/node.rec" "$rec" 644
 }
 
 # The pusher's public key for the VM (setup.env), read as claude-push (its folder: a link it put there reaches
@@ -151,7 +193,7 @@ pg_remove() {
       change tailscale serve "--https=$PUSHGATE_HTTPS_PORT" off
     elif [ "$e" = taken ]; then echo "$NAME: Tailscale Serve port $PUSHGATE_HTTPS_PORT points elsewhere (not the page): left as it is"; fi
   fi
-  for u in claude-push.timer claude-push.path claude-push-web.socket claude-push-web.service; do
+  for u in claude-push.timer claude-push.path claude-push-web.socket claude-push-web.service claude-todo.socket; do
     [ ! -e "$SD/$u" ] || { [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] && ! systemctl is-active --quiet "$u"; } || change systemctl disable --now "$u"
   done
   # a push under way ends first: a stop in the middle leaves its record 'unknown'. A run may take up to 30 min
@@ -167,7 +209,7 @@ pg_remove() {
   [ "$p" = 0 ] || change systemctl daemon-reload
   [ ! -L "$PGLINK" ] || change rm -f "$PGLINK"
   pg_free
-  echo "$NAME: the push gate is off; kept: the users $PGU and $PGW, ${PGH#"$R"} (requests, events, keys), ${PGV#"$R"}, ${PGI#"$R"} and ${PGE#"$R"} (passkeys, settings); docs/claude-vm.md, Passkey push approval, says how to remove them"
+  echo "$NAME: the push gate is off; kept: the users $PGU and $PGW (and claude-todo, with its ${VMLIB%/*}/node), ${PGH#"$R"} (requests, events, keys), ${PGV#"$R"}, ${PGI#"$R"} and ${PGE#"$R"} (passkeys, settings); docs/claude-vm.md, Passkey push approval, says how to remove them"
 }
 
 # claude-vm-check, each minute with PUSHGATE=on (plan 1.9.6, 3.7-3.9): the Serve state judged as install judges it,
@@ -217,4 +259,45 @@ pg_watch() {
   [[ "$t" =~ ^[0-9]{1,12}$ ]] && [ $((now - t)) -lt 600 ] ||
     alert_once pushgate-tick "the push gate's pusher has not finished a run for over 10 min (journalctl -u claude-push)"
   [ ! -e "$PGH/state/inbox-stuck" ] || alert_once pushgate-inbox "the push gate's inbox holds an entry it cannot remove (sudo ls -la /var/lib/claude-push-inbox; tell Claude)"
+  todo_watch "$now"
+}
+# A142: to-do filing (claude-todo.py writes todo-watch each minute: '<since> <code> <ok> <why>'). Alerts, once a day
+# each: switched off by install or verify (the owner's own switch is known to them); an entry waiting 30 min (the code
+# says for what; the day's cap never gets here) or a repo not read; filing not working for 30 min; its step not run for
+# 30 min. Not in the first 30 min after a start of the box: what is written there is from before it.
+todo_watch() {
+  local now="$1" f="$PGH/state/todo-watch" off="$PGE/todo-off" miss="$PGC/todo-missing" l t up
+  if [ -e "$off" ] || [ -L "$off" ]; then
+    rm -f "$miss"
+    l="$(head -n 1 "$off" 2>/dev/null | head -c 300 | tr -dc ' -~')" || l=""
+    [[ "$l" != "by install "* && "$l" != "by verify "* ]] ||
+      alert_once todo-off "phone sessions' to-dos are not filed on their own, they need the tap (${l#by }): tell Claude"
+    return 0
+  fi
+  read -r up _ 2>/dev/null <"$R/proc/uptime" || up=""
+  [[ ! "$up" =~ ^([0-9]{1,9})\. ]] || [ "${BASH_REMATCH[1]}" -ge 1800 ] || return 0
+  l=""
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    rm -f "$miss"
+    t="$(stat -c %Y "$f" 2>/dev/null)" l="$(timeout 5 head -c 200 "$f" 2>/dev/null)" || l=""
+  else
+    [ -e "$miss" ] || : >"$miss"
+    t="$(stat -c %Y "$miss" 2>/dev/null)" || t=""
+  fi
+  if ! [[ "$t" =~ ^[0-9]{1,12}$ ]] || [ $((now - t)) -ge 1800 ]; then
+    alert_once todo-step "the step that files phone sessions' to-dos has not run for 30 min (journalctl -u claude-push; tell Claude)"
+    return 0
+  fi
+  [ -n "$l" ] || return 0
+  if ! [[ "$l" =~ ^(0|[1-9][0-9]{0,11})\ (-|[a-z][a-z0-9-]{0,39})\ ([1-9][0-9]{0,11})\ (-|[a-z][a-z0-9-]{0,39})$ ]]; then
+    alert_once todo-step "the record of phone sessions' to-dos cannot be read (journalctl -u claude-push; tell Claude)"
+    return 0
+  fi
+  local since="${BASH_REMATCH[1]}" code="${BASH_REMATCH[2]}" ok="${BASH_REMATCH[3]}" why="${BASH_REMATCH[4]}"
+  if [ "$since" != 0 ] && [ $((now - since)) -ge 1800 ]; then
+    if [ "$code" = vm-read ]; then alert_once todo-vm-read "phone sessions' to-dos of one repo in Claude's VM could not be read for 30 min (journalctl -u claude-push; tell Claude)"
+    else alert_once "todo-waits-$code" "a phone session's to-do has waited over 30 min to be filed: $code (docs/claude-vm.md, To-dos without a tap; tell Claude)"; fi
+  fi
+  [ $((now - ok)) -lt 1800 ] || [ "$since" != 0 ] ||
+    alert_once todo-stale "filing phone sessions' to-dos has not worked for 30 min: $why (journalctl -u claude-push; tell Claude)"
 }

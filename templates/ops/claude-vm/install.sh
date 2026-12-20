@@ -447,7 +447,7 @@ if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
 fi
 
 # This folder, the commands and the hook.
-for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py "$SRC"/claude-push-page/*; do
+for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py "$SRC"/claude-push-page/* "$SRC"/list/*; do
   [ -f "$s" ] || continue
   m=644 && [ ! -x "$s" ] || m=755
   put "$s" "$VMLIB/${s#"$SRC"/}" "$m"

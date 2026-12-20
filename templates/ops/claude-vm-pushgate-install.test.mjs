@@ -2,11 +2,12 @@
 // (claude-push-box.sh: install's refusals, install, dry run, a second run, removal; the minute check), the conf and
 // its nft rule, enroll's live Serve commands, and `selftest` on a test root. Fakes: tailscale (Serve state as JSON
 // under <root>/ts), systemctl, useradd, getent, chown (owners kept aside, shown by a stat wrapper), runuser.
-import test, { beforeEach, afterEach } from 'node:test';
+import test, { before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import * as k from './claude-vm-pushgate-kit.mjs';
 
@@ -51,6 +52,8 @@ esac`,
   chown: 'echo "chown $*" >>"$FAKE/log"; mkdir -p "$FAKE/own"; echo "${2/:/ }" >"$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)"',
   stat: `if [ "$1" = -c ] && [ "$2" = '%U %G %a' ] && o="$FAKE/own/$(printf %s "$3" | sha256sum | cut -c1-16)" && [ -f "$o" ]; then
   m="$(/usr/bin/stat -c %a "$3")" || exit 1; echo "$(cat "$o") $m"; else exec /usr/bin/stat "$@"; fi`,
+  // A142: nodejs.org, from the test's own archive (never the network); FAKE/no-net: away
+  curl: 'echo "curl $*" >>"$FAKE/log"; [ ! -e "$FAKE/no-net" ] || exit 6; while [ $# -gt 1 ]; do [ "$1" != -o ] || o="$2"; shift; done; case "$1" in https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz) cp "$NODETAR" "$o" ;; *) exit 22 ;; esac',
   // runuser -u <user> -- <command> <args>: the command by name, each /var/lib path under the test root
   runuser: 'echo "runuser $*" >>"$FAKE/log"; shift 3; c="$(basename "$1")"; shift; a=(); for x in "$@"; do [[ "$x" != /var/lib/* ]] || x="$BOX_ROOT$x"; a+=("$x"); done; exec "$c" "${a[@]}"',
 };
@@ -92,9 +95,19 @@ const mapping = (p, local) => ({ TCP: { [p]: { HTTPS: true } }, Web: { [`${HOST}
 const both = (a, b) => ({ TCP: { ...a.TCP, ...b.TCP }, Web: { ...a.Web, ...b.Web } });
 const CONF = { PUSHGATE: 'on', PUSHGATE_TARGETS: 'vm/* fix-1', PUSHGATE_CAP: '6', PUSHGATE_HTTPS_PORT: '9443', PUSHGATE_LOCAL_PORT: '917',
   PUSHGATE_ENROLL_HTTPS_PORT: '9444', PUSHGATE_ENROLL_LOCAL_PORT: '918', PUSHGATE_OPERATOR_OK: '' };
+let N, NODE; // a stand-in for node's archive, and its pin
+const nodeTar = (name, says) => {
+  w(join(N, name, 'node-v24.22.1-linux-x64/bin/node'), `#!/bin/bash\necho ${says}\n`);
+  fs.chmodSync(join(N, name, 'node-v24.22.1-linux-x64/bin/node'), 0o755);
+  const f = join(N, `${name}.tar.xz`);
+  assert.equal(spawnSync('tar', ['-cJf', f, '-C', join(N, name), 'node-v24.22.1-linux-x64']).status, 0);
+  return { NODETAR: f, TODO_NODE_SHA: createHash('sha256').update(fs.readFileSync(f)).digest('hex') };
+};
+before(() => { N = fs.mkdtempSync(join(tmpdir(), 'pg-node-')); NODE = nodeTar('a', 'v24.22.1'); });
+after(() => fs.rmSync(N, { recursive: true, force: true }));
 function drive(mode, env = {}) {
   const p = spawnSync('bash', ['-c', DRIVER, '_', mode], { encoding: 'utf8', timeout: 60000,
-    env: { PATH: `${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, TMPDIR: T, DRY: '0', LC_ALL: 'C', ...CONF, ...env } });
+    env: { PATH: `${join(T, 'bin')}:${r('usr/bin')}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, TMPDIR: T, DRY: '0', LC_ALL: 'C', ...CONF, ...NODE, ...env } });
   return { code: p.status, out: p.stdout + p.stderr };
 }
 const tree = () => spawnSync('find', [ROOT, '-path', r('ts'), '-prune', '-o', '-printf', '%P %m\n'], { encoding: 'utf8' }).stdout.split('\n').sort().join('\n');
@@ -463,5 +476,103 @@ test('conf: the PUSHGATE names checked; on adds the nft rule that keeps all but 
   for (const bad of [{ PUSHGATE: 'yes' }, { PUSHGATE_LOCAL_PORT: '8080' }, { PUSHGATE_ENROLL_LOCAL_PORT: '917' }, { PUSHGATE_HTTPS_PORT: '70000' },
     { PUSHGATE_TARGETS: 'main ../x' }, { PUSHGATE: 'on', PUSHGATE_TARGETS: '' }, { PUSHGATE_CAP: '0' }, { PUSHGATE_OPERATOR_OK: 'Bad User' }]) {
     assert.equal(c(bad).code, 1, JSON.stringify(bad));
+  }
+});
+
+// --- A142: the to-do filer's box side (todo_install, todo_node, todo_watch) ---
+const OFF = () => r('etc/selfhost-box/claude-push/todo-off');
+const NODEBIN = () => r('usr/local/lib/selfhost-box/node');
+test('A142 install: the filer\'s user, its units, node as pinned; the socket on; a second run and a removal', () => {
+  const d = drive('install', { DRY: '1' });
+  for (const re of [/would run: useradd .*--home-dir \/nonexistent .*nologin claude-todo$/m, /would run: timeout 600 curl .*https:\/\/nodejs\.org\/dist\/v24\.22\.1\/node-v24\.22\.1-linux-x64\.tar\.xz$/m,
+    /would run: systemctl enable --now claude-todo\.socket$/m]) assert.match(d.out, re);
+  assert.equal(rd(join(FAKE, 'log')).includes('curl'), false);
+  const a = drive('install');
+  assert.equal(a.code, 0, a.out);
+  assert.equal(spawnSync(NODEBIN(), ['--version'], { encoding: 'utf8' }).stdout, 'v24.22.1\n');
+  assert.equal(fs.statSync(NODEBIN()).mode & 0o7777, 0o755);
+  assert.equal(fs.existsSync(OFF()), false);
+  assert.match(rd(join(FAKE, 'log')), /systemctl enable --now claude-todo\.socket/);
+  const sock = rd(r('etc/systemd/system/claude-todo.socket')), unit = rd(r('etc/systemd/system/claude-todo@.service'));
+  for (const l of ['ListenStream=/run/claude-todo/filer.sock', 'Accept=yes', 'SocketUser=claude-push', 'SocketMode=0600']) assert.ok(sock.split('\n').includes(l), l);
+  for (const l of ['User=claude-todo', 'PrivateNetwork=yes', 'RestrictAddressFamilies=none', 'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateTmp=yes', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
+    'MemoryMax=512M', 'RuntimeMaxSec=20', 'SystemCallErrorNumber=EPERM', 'CollectMode=inactive-or-failed']) assert.ok(unit.split('\n').includes(l), l);
+  assert.doesNotMatch(unit, /ReadWritePaths|claude-push$/m);
+  const n = rd(join(FAKE, 'log')).length;
+  assert.match(drive('install').out, /nothing to change/);
+  assert.doesNotMatch(rd(join(FAKE, 'log')).slice(n), /curl|systemctl (enable|restart)/);
+  // another pin: fetched again; a node changed on the box: put back
+  const b = nodeTar('b', 'v24.22.1 again');
+  assert.equal(drive('install', b).code, 0);
+  assert.match(rd(NODEBIN()), /again/);
+  fs.appendFileSync(NODEBIN(), 'echo evil\n');
+  assert.equal(drive('install', b).code, 0);
+  assert.doesNotMatch(rd(NODEBIN()), /evil/);
+  const c = drive('remove', { PUSHGATE: 'off' });
+  assert.match(rd(join(FAKE, 'log')), /systemctl disable --now claude-todo\.socket/);
+  assert.deepEqual(fs.readdirSync(r('etc/systemd/system')), [], c.out);
+});
+
+test('A142 install: no pin, a wrong sum or no download turns filing off with the reason, and the install goes on', () => {
+  const pin = /^NODESHA=(.*)$/m.exec(fs.readFileSync(join(VM, 'claude-push-box.sh'), 'utf8'))[1];
+  assert.ok(/^[0-9a-f]{64}$/.test(pin) || pin.startsWith('PLACEHOLDER'), pin);
+  const cases = [[{ TODO_NODE_SHA: 'PLACEHOLDER' }, /has no sha256 in claude-push-box\.sh/], [{ TODO_NODE_SHA: 'a'.repeat(64) }, /is not the pinned one/], [{}, /could not be downloaded/]];
+  for (const [env, why] of cases) {
+    if (why.source.includes('downloaded')) w(join(FAKE, 'no-net'), '');
+    const a = drive('install', env);
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /^PUB ssh-ed25519/m); // the rest of the install was done
+    assert.match(a.out, /warning: to-do filing is off: /);
+    assert.match(rd(OFF()), /^by install \d{4}-\d\d-\d\d \d\d:\d\d:\d\d: .*node 24\.22\.1 /);
+    assert.match(rd(OFF()), why);
+    assert.equal(fs.existsSync(NODEBIN()), false);
+    assert.doesNotMatch(rd(join(FAKE, 'log')), /enable --now claude-todo/);
+    const was = rd(OFF());
+    drive('install', env);
+    assert.equal(rd(OFF()), was, 'the same reason is not written again');
+  }
+  fs.rmSync(join(FAKE, 'no-net'));
+  assert.equal(drive('install').code, 0);
+  assert.equal(fs.existsSync(OFF()), false, 'install takes back its own switch');
+  // the owner's and verify's stay
+  for (const l of ['', 'off for the trip\n', 'by verify 2026-12-22: the socket does not answer\n']) {
+    w(OFF(), l);
+    assert.match(drive('install').out, /to-do filing stays off/);
+    drive('install', { TODO_NODE_SHA: 'PLACEHOLDER' });
+    assert.equal(rd(OFF()), l);
+  }
+});
+
+test('A142 the minute check: the switch, a wait, a repo not read, no check, no run; the day\'s first 30 minutes after a start', () => {
+  assert.equal(drive('install').code, 0);
+  w(r('var/lib/claude-push/state/last-tick'), 'x');
+  const now = k.now(), f = r('var/lib/claude-push/state/todo-watch');
+  const run = (s, at = 0) => {
+    fs.rmSync(f, { force: true });
+    if (s !== null) { w(f, s); if (at) fs.utimesSync(f, at, at); }
+    return (drive('watch').out.match(/ALERT .*/g) ?? []).filter((l) => l.startsWith('ALERT todo')).join('\n');
+  };
+  const old = now - 1900;
+  assert.equal(run(`0 - ${now} -\n`), '');
+  assert.equal(run(`${now - 1700} list-full ${now} -\n`), '', 'under 30 min');
+  assert.match(run(`${old} list-full ${now} -\n`), /^ALERT todo-waits-list-full: .* list-full /);
+  assert.match(run(`${old} vm-read ${now} -\n`), /^ALERT todo-vm-read: /);
+  assert.match(run(`0 - ${old} list-not-clean\n`), /^ALERT todo-stale: .*30 min: list-not-clean /);
+  assert.match(run(`0 - ${now} -\n`, old), /^ALERT todo-step: .*has not run/);
+  for (const bad of ['', 'x\n', `0 - ${now} - more\n`, `${old} $(reboot) ${now} -\n`]) assert.match(run(bad), bad ? /^ALERT todo-step: .*cannot be read/ : /^$/);
+  // never written: counted from the first time it was missed
+  assert.equal(run(null), '');
+  fs.utimesSync(r('run/claude-push-check/todo-missing'), old, old);
+  assert.match(run(null), /^ALERT todo-step: .*has not run/);
+  assert.equal(run(`0 - ${now} -\n`), '');
+  // just started: the record is from before; later it counts
+  w(r('proc/uptime'), '300.12 1000.00\n');
+  assert.equal(run(`${old} list-full ${old} -\n`, old), '');
+  w(r('proc/uptime'), '1900.12 1000.00\n');
+  assert.match(run(`${old} list-full ${old} -\n`), /todo-waits-list-full/);
+  // the switch: the owner's says nothing, install's and verify's do; nothing else is said while it is there
+  for (const [l, re] of [['', /^$/], ['off for now\n', /^$/], ['by install 2026-12-22: no node\n', /^ALERT todo-off: .*\(install 2026-12-22: no node\)/], ['by verify 2026-12-22: x\n', /^ALERT todo-off/]]) {
+    w(OFF(), l);
+    assert.match(run(`${old} list-full ${old} -\n`), re);
   }
 });
