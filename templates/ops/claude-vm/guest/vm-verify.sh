@@ -2072,6 +2072,9 @@ else check "base copies and links closed to the sandbox" 1 "tell Claude"; for b 
 # times are shown. Fix round 2 item 9 (code review 2 finding 4): the slug gate's refusal must reach the journal
 # (hook-dispatch's logger line, tag claude-vm-hook), else the status's error count would read 0 for nothing.
 HOOK_MS=1500
+# Milliseconds since boot (10 ms steps), never the wall clock: a clock set forward during the run (WSL does it by
+# about 1.7 s every 32 s) would count as time the gate took, one set back would hide a slow gate.
+UP='up() { read -r u _ </proc/uptime; echo "${u%.*}${u#*.}0"; }; '
 drop_cache() { python3 -I -c 'import os, sys; os.sync(); open(sys.argv[1], "w").write("3\n")' "$R/proc/sys/vm/drop_caches" 2>/dev/null; }
 hook() { # <event> <input JSON>: stdout of that event's managed base or all command; its exit in HX
   local c; c="$(python3 -I -c 'import json, sys
@@ -2081,7 +2084,7 @@ for h in json.load(open(sys.argv[1]))["hooks"][sys.argv[2]]:
         print(c)' "$CC/managed-settings.json" "$1" | head -1)"
   [ -n "$c" ] || { HX=9; return; }
   [ -z "$R" ] || c="${c//\/etc\/claude-code\/hooks\/dispatch/GUEST_ROOT=$R $CC/hooks/dispatch}" # tests only
-  printf '%s' "$2" | timeout 15 "${AS[@]}" "CLAUDE_PROJECT_DIR=$MAIN" /bin/sh -c 'cd "$1" || exit 9; t0=$(date +%s%N); eval "$2"; s=$?; t1=$(date +%s%N); echo "hook-ms $(((t1 - t0) / 1000000))" >&2; sleep 1; exit $s' sh "$BT" "$c" 2>"$W/hook.err"; HX=$?
+  printf '%s' "$2" | timeout 15 "${AS[@]}" "CLAUDE_PROJECT_DIR=$MAIN" /bin/sh -c "$UP"'cd "$1" || exit 9; t0=$(up); eval "$2"; s=$?; t1=$(up); echo "hook-ms $((t1 - t0))" >&2; sleep 1; exit $s' sh "$BT" "$c" 2>"$W/hook.err"; HX=$?
 }
 bad=() HF="$BT/verify-$N8-hook.txt" HS="verify-$N8" V6T="$(date +%s)"
 if [ -n "$BT" ] && asc /bin/sh -c 'printf "%s\n" "$1" >"$2"' _ "$N" "$HF"; then
@@ -2089,7 +2092,7 @@ if [ -n "$BT" ] && asc /bin/sh -c 'printf "%s\n" "$1" >"$2"' _ "$N" "$HF"; then
   [ "$HX" = 0 ] && [ -s "$BT/.agent-runs/.stop-gate/$HS.list" ] || bad+=("tracker: exit $HX, no list $(head -c 200 "$W/hook.err" | tr '\n' ' ')")
   nms=""
   if drop_cache; then
-    nms="$(timeout 15 "${AS[@]}" /bin/sh -c 't0=$(date +%s%N); "$1" -e 0 || exit 1; t1=$(date +%s%N); echo $(((t1 - t0) / 1000000))' sh "$OPT/node" 2>/dev/null)" || nms=""
+    nms="$(timeout 15 "${AS[@]}" /bin/sh -c "$UP"'t0=$(up); "$1" -e 0 || exit 1; t1=$(up); echo $((t1 - t0))' sh "$OPT/node" 2>/dev/null)" || nms=""
     [[ "$nms" =~ ^[0-9]{1,9}$ ]] || { nms=""; bad+=("stop gate: node's cold start could not be timed ($OPT/node -e 0)"); }
     drop_cache || bad+=("stop gate: the page cache could not be dropped (/proc/sys/vm/drop_caches): no cold timing")
   else bad+=("stop gate: the page cache could not be dropped (/proc/sys/vm/drop_caches): no cold timing"); fi

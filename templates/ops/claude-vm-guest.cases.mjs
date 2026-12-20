@@ -4650,6 +4650,19 @@ test('vm-verify vm-parity: a bad base copy, link or shadowing repo agent stops b
   assert.deepEqual(bad, []);
 });
 
+// W174: the wall clock jumped 1.7 s in the middle of a measurement and a quick gate read as a slow one.
+test('vm-verify times the hooks on the time since boot, never the wall clock', () => {
+  const vv = read(join(GUEST, 'vm-verify.sh'));
+  assert.doesNotMatch(vv, /date \+%s(%N|%3N)|EPOCHREALTIME/);
+  const up = vv.match(/^UP='(up\(\) \{ .* \}; )'$/m)[1];
+  assert.equal(vv.split('/bin/sh -c "$UP"\'').length, 3); // the hook and node's cold start
+  const p = spawnSync('/bin/sh', ['-c', `${up}a=$(up); sleep 0.5; b=$(up); echo "$a $((b - a))"`], { encoding: 'utf8' });
+  assert.match(p.stdout, /^\d+ \d+$/m, p.stderr);
+  const [a, d] = p.stdout.trim().split(' ').map(Number), boot = Number(read('/proc/uptime').split(' ')[0]) * 1000;
+  assert.ok(d >= 480 && d < 20000, p.stdout);
+  assert.ok(a <= boot && boot - a < 60000, `${a} of ${boot}`);
+});
+
 test('vm-verify: stale settings, a running unit or no sign-in stop before any session; bad arguments are refused', () => {
   const cases = [
     [() => fs.appendFileSync(r('etc/claude-code/managed-settings.json'), ' '), 'settings current'],
