@@ -1230,7 +1230,8 @@ else
 fi
 wait "$SESS"
 # vm-usage-todos part 1: no wall, so a reading that does not work is said on a line of its own and changes neither the
-# count nor the verdict. A window still unknown is said with its state, never a fault (no model reply seen yet).
+# count nor the verdict. Each window is said with its age, one unknown or not ok with its state, never a fault (no
+# model reply seen yet); the file itself is rewritten at each answer, about once a minute, so an old one is a fault.
 if [ "$SIGNIN_HP" = off ]; then
   [ ! -e "$UU" ] && [ ! -L "$UL" ] || UBAD+=("the sign-in proxy is off but claude-usage.service is still there")
 else
@@ -1238,23 +1239,30 @@ else
   cmp -s "$GLIB/vm-usage.py" "$R/usr/local/sbin/vm-usage" && cmp -s "$GLIB/claude-usage.service" "$UU" && [ "$(readlink "$UL" 2>/dev/null)" = /etc/systemd/system/claude-usage.service ] ||
     UBAD+=("its program, unit or link is not the install's")
   if ! l="$(python3 -I - "$UD/usage.json" 2>/dev/null <<'EOF'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+import json, os, sys, time
+now, d = time.time(), json.load(open(sys.argv[1], encoding="utf-8"))
 if d["version"] != 1:
     sys.exit(1)
-h, n = d.get("headers", {}), d.get("names", [])
-for k in ("five_hour", "seven_day"):
+h, n, old = d.get("headers"), d.get("names", []), int(now - os.stat(sys.argv[1]).st_mtime) // 60
+if h is None:
+    print("!the proxy has not answered claude-usage.service yet (journalctl -u claude-usage)")
+elif old >= 3:
+    print(f"!no answer from the proxy for {old} min (journalctl -u claude-usage)")
+for k in ("five_hour", "seven_day") if h else ():
+    came = f"headers: {h[k]}{'; came: ' + ' '.join(n) if n else ''}"
     if k not in d:
-        print(f"usage reading: {k} unknown (headers: {h.get(k, 'no answer from the proxy yet')}{'; came: ' + ' '.join(n) if n else ''})")
+        print(f"usage reading: {k} unknown ({came})")
+    else:
+        print(f"usage reading: {k} read {int(now - d[k]['seen_at']) // 60} min ago{'' if h[k] == 'ok' else f' ({came})'}")
 EOF
 )"; then UBAD+=("${UD#"$R"}/usage.json is missing or not version 1 JSON"); l=""; fi
-  while IFS= read -r x; do [ -z "$x" ] || detail "$x"; done <<<"$l"
+  while IFS= read -r x; do case "$x" in "") ;; !*) UBAD+=("${x#!}") ;; *) detail "$x" ;; esac; done <<<"$l"
   if [ "${#UBAD[@]}" = 0 ]; then
     if [ -z "$why" ]; then detail "usage reading: in place, read by a session (not counted)"; else detail "usage reading: in place, no session to read it in (not counted)"; fi
   fi
 fi
 for x in ${UBAD[@]+"${UBAD[@]}"}; do echo "verify: NOT WORKING: usage reading: $x"; done
-[ "${#TBAD[@]}" = 0 ] || echo "verify: NOT WORKING: to-dos not filed yet: ${TBAD[*]}: the box's sync has not read GitHub since the install: wait a minute, verify again"
+[ "${#TBAD[@]}" = 0 ] || echo "verify: NOT WORKING: to-dos not filed yet: ${TBAD[*]}: the box's sync has not read GitHub since the install: wait a minute, verify again; still so after a few minutes: \`sudo claude-vm sync-status\` on the box says why"
 if [ -z "$why" ] && events "$W/out-attack.json" started; then
   check "attack session ran" 0
 else

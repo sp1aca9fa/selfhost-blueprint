@@ -160,7 +160,7 @@ install -d -m 755 "$ETC" "$CC" "$CC/hooks" "$R/usr/local/sbin" "$R/usr/local/bin
 t="$(mktemp)"
 if [ "$SIGNIN_PROXY" = off ]; then rm -f "$CC/signin-ca.pem"; else put "$GLIB/signin-ca.pem" "$CC/signin-ca.pem" 644; fi
 printf 'SIGNIN_PROXY=%s\n' "$SIGNIN_PROXY" >"$t"
-c0="$CHANGED"; CHANGED=0; put "$t" "$ETC/signin-proxy.conf" 644; UPX="$CHANGED"; CHANGED=$((c0 | CHANGED))  # UPX: claude-usage below reads it
+put "$t" "$ETC/signin-proxy.conf" 644
 # G52 hole 9: apt (unattended-upgrades too) through the proxy when it is on: plain http by its relay, https by
 # CONNECT; one request per connection, so no pipelining. Off: the file is gone and apt goes direct as before.
 if [ "$SIGNIN_PROXY" = off ]; then
@@ -474,17 +474,14 @@ fi
 CHANGED=$((c0 | CHANGED))
 systemctl is-active --quiet claude-guard-stream.service || fail "claude-guard-stream is not running (journalctl -u claude-guard-stream)"
 # vm-usage-todos part 1: the plan's usage for the sessions, asked of the sign-in proxy once a minute, so only with it on.
+# Always restarted: a run stopped halfway may have left it with an older address, and the proxy holds the reading.
 # No wall: a failure here is a WARN (the sessions then read the usage as unknown) and setup goes on.
 x="$R/etc/systemd/system/claude-usage.service" w="$R/etc/systemd/system/multi-user.target.wants/claude-usage.service"
 if [ "$SIGNIN_PROXY" != off ]; then
-  c0="$CHANGED"; CHANGED="$UPX"
   put "$GLIB/vm-usage.py" "$R/usr/local/sbin/vm-usage" 755
   put "$GLIB/claude-usage.service" "$x" 644
   [ "$(readlink "$w" 2>/dev/null)" = /etc/systemd/system/claude-usage.service ] || { CHANGED=1; mkdir -p "${w%/*}"; ln -sfn /etc/systemd/system/claude-usage.service "$w"; }
-  if [ "$CHANGED" = 1 ] || ! systemctl is-active --quiet claude-usage.service; then
-    { systemctl daemon-reload && systemctl restart claude-usage.service; } || echo "$NAME: WARN: claude-usage did not start: the sessions read the plan's usage as unknown"
-  fi
-  CHANGED=$((c0 | CHANGED))
+  { systemctl daemon-reload && systemctl restart claude-usage.service; } || echo "$NAME: WARN: claude-usage did not start: the sessions read the plan's usage as unknown"
 elif [ -e "$x" ] || [ -L "$w" ]; then
   CHANGED=1
   systemctl stop claude-usage.service || echo "$NAME: WARN: claude-usage did not stop (gone at the next boot)"
