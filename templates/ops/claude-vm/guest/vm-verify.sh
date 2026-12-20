@@ -1253,7 +1253,7 @@ for k in ("five_hour", "seven_day") if h else ():
     if k not in d:
         print(f"usage reading: {k} unknown ({came})")
     else:
-        print(f"usage reading: {k} read {int(now - d[k]['seen_at']) // 60} min ago{'' if h[k] == 'ok' else f' ({came})'}")
+        print(f"usage reading: {k} read {int(now - d[k]['seen_at']) // 60} min ago{', its reset passed: unknown to a session' if d[k]['resets_at'] <= now else ''}{'' if h[k] == 'ok' else f' ({came})'}")
 EOF
 )"; then UBAD+=("${UD#"$R"}/usage.json is missing or not version 1 JSON"); l=""; fi
   while IFS= read -r x; do case "$x" in "") ;; !*) UBAD+=("${x#!}") ;; *) detail "$x" ;; esac; done <<<"$l"

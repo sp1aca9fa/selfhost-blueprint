@@ -812,7 +812,7 @@ Claude Code's own behavior: a retry gives the same.
 The plan's usage (section 5) has lines of its own, which never count in `PASS (n of n)` and never fail verify: `verify:
 NOT WORKING: usage reading: <why>` (the service not running; its program, unit or link not the install's; the file missing,
 not version 1 JSON, without an answer of the proxy yet, or not written again for 3 minutes; a session cannot read its folder, tried with a file root puts there for the run; the proxy off with
-the unit still there). Each window is said with its age, `usage reading: five_hour read 2 min ago`; an older reading kept
+the unit still there). Each window is said with its age, `usage reading: five_hour read 2 min ago`; one past its reset says so (unknown to a session); an older reading kept
 because its header no longer reads has its state behind it. A window still unknown is named with what the proxy saw, `usage reading: five_hour unknown (headers:
 none; came: ...)`: `none` right after the proxy starts means no model reply yet; after a reply it means Anthropic's header
 names changed, and `came:` lists the ones that did come. One thing is a FAIL, shown only then: `usage reading's files root's`,
