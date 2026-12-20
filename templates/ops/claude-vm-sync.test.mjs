@@ -8,7 +8,7 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -120,6 +120,9 @@ case "$host" in
     if [ -f "${f('rc5always')}" ] && [[ "$a" == recv* ]]; then cat >/dev/null; exit 5; fi
     if [ -f "${f('mainrc')}" ] && [[ "$a" == main* ]]; then exit "$(cat "${f('mainrc')}")"; fi
     if [ -f "${f('todorc')}" ] && [[ "$a" == todo* ]]; then echo "vm-sync-ops: FAIL: todo tool: planted"; exit "$(cat "${f('todorc')}")"; fi
+    if [[ "$a" == "todo "* ]]; then # what came on stdin, kept for the tests (one file a call), and passed on
+      echo >>"${f('todo.n')}"; i="${f('todo-in.')}$(wc -l <"${f('todo.n')}")"; cat >"$i"; exec <"$i"
+    fi
     if [ -f "${f('todoout')}" ] && [[ "$a" == "todo "* ]]; then cat "${f('todoout')}"; exit 0; fi
     exec env -i "PATH=${join(FAKE, 'vmbin')}:/usr/bin:/bin" "TMPDIR=${join(T, 'tmp')}" GUEST_ROOT="${GROOT}" FAKE="${join(FAKE, 'vm')}" bash "${OPSV}" $a ;;
   git@github.com)
@@ -580,6 +583,8 @@ test('units: the timer each minute joins selfhost-apps.target; the service runs 
   assert.match(s, /^TimeoutStartSec=10min$/m);
 });
 
+// vm-usage-todos part 2: the to-do key's 4th field, the sha256 of the approved entries' list; here that of none (a newline).
+const NO_ENTRY = '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b';
 // Part 2a (W135 gap 6): after vm-main, a private repo's to-do copy at pub's main, once per main and hour; a
 // failure is vm-main's ("todo: ..."), keeps no key, and is tried again on the next run.
 test('part 2a: the to-do copy is asked for the private repo only, once per main and hour; a failure fails vm-main and is retried', () => {
@@ -589,7 +594,7 @@ test('part 2a: the to-do copy is asked for the private repo only, once per main 
   const pm = rev(pub('tool'), 'refs/heads/main');
   assert.equal(todo().length, 1, a.out + calls());
   assert.deepEqual(todo(), [`vmadmin@${VMIP} sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo tool ${pm}`]);
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none ${NO_ENTRY}\n$`));
   assert.ok(!fs.existsSync(join(SD, 'app.todo')));
   clearCalls();
   a = sync();
@@ -639,7 +644,7 @@ test('vm-bundle criterion 5: the to-do key holds the guest sha; a new guest sha 
   assert.equal(a.code, 0, a.out);
   const todo = () => calls().split('\n').filter((l) => /\/vm-sync-ops\.sh todo /.test(l));
   const pm = rev(pub('tool'), 'refs/heads/main');
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g1}\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g1} ${NO_ENTRY}\n$`));
   clearCalls();
   assert.equal(sync().code, 0);
   assert.deepEqual(todo(), []);
@@ -648,13 +653,13 @@ test('vm-bundle criterion 5: the to-do key holds the guest sha; a new guest sha 
   clearCalls();
   assert.equal(sync().code, 0);
   assert.equal(todo().length, 1);
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g2}\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} ${g2} ${NO_ENTRY}\n$`));
   // a record that is not one sha256: none, so the key changes and the copy is asked for again
   w(GS, 'not a sha\n');
   clearCalls();
   assert.equal(sync().code, 0);
   assert.equal(todo().length, 1);
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none ${NO_ENTRY}\n$`));
   // no main on the box: nomain with the guest sha, no to-do call
   w(GS, `${g1}\n`);
   g(pub('tool'), 'update-ref', '-d', 'refs/heads/main');
@@ -675,7 +680,7 @@ test('W171: a to-do copy made without a done file: kept in the key file and show
   fs.rmSync(join(SD, 'tool.todo'));
   a = sync();
   assert.equal(a.code, 0, a.out);
-  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none\nwithout ops/actions-done.md\n$`));
+  assert.match(read(join(SD, 'tool.todo')), new RegExp(`^${pm} \\d{10} none ${NO_ENTRY}\nwithout ops/actions-done.md\n$`));
   assert.match(status('tool'), /^todo-without ops\/actions-done.md$/m);
   assert.match(status('tool'), /^dir vm-main ok \d+$/m);
   // an answer with an unexpected tail: a failure, no key kept
@@ -922,3 +927,120 @@ test('part 2b fix 2-1 (A7): an approved tip stays in pub when the VM moves the e
   assert.ok(!has(pub('tool'), e3) && !has(pub('tool'), e2));
   assert.doesNotMatch(status('tool'), /^held /m);
 });
+
+// vm-usage-todos part 2: the approved entries go to the VM on the to-do op's stdin; their sha256 is in the key.
+const todoIns = () => fs.readdirSync(FAKE).filter((x) => x.startsWith('todo-in.')).sort((a, b) => a.slice(8) - b.slice(8)).map((x) => read(f(x)));
+const ghEntry = (GHB, key) => g(GHB, 'update-ref', `refs/heads/vm/todo-${key}`, rev(GHB, 'refs/heads/main')) || rev(GHB, 'refs/heads/main');
+const listSha = (...l) => createHash('sha256').update(`${l.join('\n')}\n`).digest('hex');
+const EK = (n) => `17658432${String(n).padStart(2, '0')}-0123456789abcdef`;
+
+test('vm-usage-todos: the approved entries are sent newest first, once; a new or withdrawn approval sends them again in the same hour', () => {
+  const { GHB } = movedEntry();
+  const keyf = () => read(join(SD, 'tool.todo'));
+  assert.equal(sync().code, 0);
+  assert.deepEqual(todoIns(), ['approved 1 0\nend\n']);
+  const s1 = ghEntry(GHB, EK(1));
+  let a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(todoIns().length, 2);
+  assert.equal(todoIns()[1], `approved 1 1\n${EK(1)} ${s1}\nend\n`);
+  assert.ok(keyf().endsWith(` none ${listSha(`${EK(1)} ${s1}`)}\n`), keyf());
+  assert.equal(sync().code, 0);
+  assert.equal(todoIns().length, 2, 'nothing new: not sent again');
+  const s2 = ghEntry(GHB, EK(2));
+  assert.equal(sync().code, 0);
+  assert.equal(todoIns()[2], `approved 1 2\n${EK(2)} ${s2}\n${EK(1)} ${s1}\nend\n`);
+  g(GHB, 'update-ref', '-d', `refs/heads/vm/todo-${EK(1)}`);
+  assert.equal(sync().code, 0);
+  assert.equal(todoIns()[3], `approved 1 1\n${EK(2)} ${s2}\nend\n`);
+  assert.ok(!fs.existsSync(join(SD, 'tool.todo.in')));
+});
+
+test('vm-usage-todos: GitHub not read: nothing is due for that alone; a run due anyway sends no entries, notes "unread", and the next good run sends them', () => {
+  const { GHB, unread, reread } = movedEntry();
+  const keyf = join(SD, 'tool.todo'), s1 = ghEntry(GHB, EK(1)), h = listSha(`${EK(1)} ${s1}`);
+  assert.equal(sync().code, 0);
+  assert.equal(todoIns().length, 1);
+  const k = read(keyf);
+  assert.ok(k.endsWith(` ${h}\n`), k);
+  unread();
+  assert.equal(sync().code, 1);
+  assert.equal(todoIns().length, 1);
+  assert.equal(read(keyf), k);
+  // the hour moved: the copy is due, the entries are not known
+  w(keyf, k.replace(/ \d{10} /, ' 2000010100 '));
+  assert.equal(sync().code, 1);
+  assert.deepEqual(todoIns().slice(1), ['']);
+  assert.match(read(keyf), / \d{10} none unread\n$/);
+  // still not read: not asked again
+  assert.equal(sync().code, 1);
+  assert.equal(todoIns().length, 2);
+  reread();
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.equal(todoIns()[2], `approved 1 1\n${EK(1)} ${s1}\nend\n`);
+  assert.ok(read(keyf).endsWith(` ${h}\n`));
+});
+
+test('vm-usage-todos: the VM did not take the entries: vm-main fails with the reason, the copy stands, sent again each run until taken', () => {
+  const keyf = join(SD, 'tool.todo');
+  assert.equal(sync().code, 0);
+  const pm = rev(pub('tool'), 'refs/heads/main');
+  for (const [why, n] of [['input', 2], ['error: planted', 3]]) {
+    if (n === 2) fs.rmSync(keyf);
+    w(f('todoout'), `unfiled tool FAIL ${why}\ntodo tool ${pm} installed (without ops/actions-done.md)\n`);
+    const a = sync();
+    assert.equal(a.code, 1, a.out);
+    assert.equal(todoIns().length, n);
+    assert.match(status('tool'), new RegExp(`^dir vm-main fail \\d+ \\d+ to-do entries: ${why}$`, 'm'));
+    assert.match(read(keyf), new RegExp(`^${pm} \\d{10} none unread\nwithout ops/actions-done.md\n$`));
+  }
+  w(f('todoout'), `unfiled tool ok 0 0 0\ntodo tool ${pm} current\n`);
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  assert.match(status('tool'), /^dir vm-main ok \d+$/m);
+  assert.match(read(keyf), new RegExp(`^${pm} \\d{10} none ${NO_ENTRY}\n$`));
+});
+
+test('vm-usage-todos: over 2000 approved entries: the newest 2000 are sent, with how many there are', () => {
+  const { GHB } = movedEntry(), m = rev(GHB, 'refs/heads/main');
+  const ks = Array.from({ length: 2003 }, (_, i) => `${1765843200 + i}-0123456789abcdef`);
+  const p = spawnSync('git', ['-C', GHB, 'update-ref', '--stdin'], { input: ks.map((k) => `create refs/heads/vm/todo-${k} ${m}\n`).join(''), encoding: 'utf8', env: GENV() });
+  assert.equal(p.status, 0, p.stderr);
+  const a = sync();
+  assert.equal(a.code, 0, a.out);
+  const l = todoIns().at(-1).split('\n');
+  assert.equal(l[0], 'approved 1 2003');
+  assert.deepEqual(l.slice(1), [...ks.reverse().slice(0, 2000).map((k) => `${k} ${m}`), 'end', '']);
+});
+
+// Mixed versions: the box and the VM are installed one after the other. The other side is 8c742d6, the last commit
+// before the entries (its files from git; a checkout without that commit skips, named).
+const OLD = (p) => spawnSync('git', ['-C', OPS, 'show', `8c742d6:./claude-vm/${p}`], { encoding: 'utf8' });
+for (const [name, files, list] of [['new box, old VM', ['guest/vm-sync-ops.sh', 'guest/vm-base.py'], false],
+  ['old box, new VM', ['claude-vm-sync.sh'], false], ['both new', [], true]]) {
+  test(`vm-usage-todos mixed versions: ${name}: the to-do copy is made${list ? ', and the list' : ', no list'}`, (t) => {
+    for (const p of files) {
+      const o = OLD(p);
+      if (o.status !== 0) { t.skip('commit 8c742d6 is not in this checkout'); return; }
+      fs.writeFileSync(join(LIBVM, p), o.stdout);
+    }
+    const { GHB } = movedEntry();
+    w(join(GROOT, 'etc/claude-vm/todo.conf'), 'tool ops/actions.md ops/actions\n');
+    fs.mkdirSync(join(GROOT, 'opt/claude-vm'), { recursive: true });
+    const gd = join(vmdir('tool'), '.git');
+    w(join(GROOT, 'var/lib/claude-vm/gitdirs'), `${fs.statSync(gd).ino}\tgit\t${gd}\n`);
+    ghMove('tool', 'list', { 'ops/actions.md': '# Actions\n', 'ops/actions/A1.md': 'id: A1\nkind: step\n---\nx\n',
+      'ops/actions/_config.json': '{"sections":[{"kind":"step"}]}\n' });
+    ghEntry(GHB, EK(1));
+    const a = sync();
+    assert.equal(a.code, 0, a.out + status('tool'));
+    const o = join(GROOT, 'opt/claude-vm/todo/tool');
+    assert.equal(fs.readlinkSync(join(o, 'current')), rev(GHB, 'refs/heads/main'));
+    assert.equal(read(join(o, 'current/ops/actions.md')), '# Actions\n');
+    // main's commit is no entry: named as one that could not be read
+    const n = read(join(o, 'NOT-FILED-YET.txt'));
+    if (list) assert.match(n, new RegExp(`^Could not be read: ${EK(1)} \\(wrong form\\)$`, 'm'));
+    else assert.equal(n, '');
+  });
+}

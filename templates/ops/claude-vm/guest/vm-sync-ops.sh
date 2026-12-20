@@ -18,6 +18,12 @@
 #                            installed|current", with " (without <path>, ...)" when an optional ?path was left out
 #                            (W171: missing, or over 1 MiB; VM-COPY.txt in the copy says which), "todo <repo> none"
 #                            (no todo.conf line) or "vm-sync-ops: FAIL: ...".
+#                            Stdin (vm-usage-todos part 2): the to-do entries the owner approved on GitHub, as
+#                            "approved 1 <total>", "<key> <sha>" lines newest first (at most 2000), "end"; the ones
+#                            not filed yet go into root's /opt/claude-vm/todo/<repo>/NOT-FILED-YET.txt (vm-base.py
+#                            unfiled). One more line then, before the last: "unfiled <repo> ok <shown> <unreadable>
+#                            <not shown>" or "unfiled <repo> FAIL input|timeout|error: <why>" (the file stays as it
+#                            was); the copy and the exit are as without it. Empty stdin: not told, no such line.
 #   todo-state               (vm-bundle criterion 5, the install's read) one line per todo.conf list: "todo-state
 #                            <list> notcloned", or "todo-state <list> <copy sha|none> <index sha|none> <index
 #                            error|-> <index date>" (<state>/todo-<list>.sha and /opt/claude-vm/todo-ids/<list>/index.json,
@@ -39,7 +45,7 @@ set -euo pipefail
 export LC_ALL=C
 NAME=vm-sync-ops
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
-usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> | todo-state | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
+usage() { echo "usage: vm-sync-ops recv <repo> <MB> [none] | main <repo> [<sha>] | todo <repo> <sha> [<approved entries] | todo-state | base install|status|pin [<bsha> <psha>]" >&2; exit 2; }
 H40='^[0-9a-f]{40}$'
 # vm-bundle fix round 1 item 3: no op while the guest setup stamp is missing. guest-setup --stop-sessions removes it
 # before an install updates the guest folder (and writes it again at its end), as do a changed setup and verify's
@@ -114,6 +120,12 @@ esac
 [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$2" != *..* ]] || usage
 [ -n "$R" ] || [ "$(id -u)" = 0 ] || fail "run as root"
 OP="$1" RP="$2"
+# The approved entries (todo): stdin read before any child could take it. More than the cap, or not ended in 20 s: bad.
+in="" bad=""
+if [ "$OP" = todo ] && [ ! -t 0 ]; then
+  in="$(timeout 20 head -c 262145 2>/dev/null)" || bad=1
+  [ "${#in}" -le 262144 ] || bad=1
+fi
 # Text a session may have written (ref names, folder names), printable on one line.
 cl() { printf %s "$1" | tr -c '\40-\176' '?'; }
 read_repos
@@ -138,7 +150,21 @@ if [ "$OP" = todo ]; then
   s=0 && o="$(python3 -I "$GLIB/vm-base.py" todo "$g" "$3" "$RP" "$OPT/todo" "$VMSTATE" "${pa[@]}" 2>&1)" || s=$?
   o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
   [ "$s" = 0 ] && [[ "$o" =~ ^todo\ $RP\ $3\ (installed|current)(\ \(without\ [^()]+\))?$ ]] || fail "todo $RP: ${o#vm-base: FAIL: }"
-  echo "todo $RP $3 ${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  c="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  if [ -n "$in$bad" ]; then
+    # Its own time limits (a session can put a FIFO where an object was): GT ends that git, 60 s the whole step.
+    s=3 o=""
+    [ -n "$bad" ] || { s=0 && o="$(GT=20 timeout -k 5 60 python3 -I "$GLIB/vm-base.py" unfiled "$g" "$3" "$RP" "$OPT/todo" "${pa[1]:-}" <<<"$in" 2>&1)" || s=$?; }
+    o="$(tail -1 <<<"$o" | tr -c '\40-\176\n' '?')"
+    case "$s" in
+      0) [[ "$o" =~ ^unfiled\ $RP\ ok\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || o="unfiled $RP FAIL error: no answer" ;;
+      3) o="unfiled $RP FAIL input" ;;
+      124 | 137) o="unfiled $RP FAIL timeout" ;;
+      *) o="${o#vm-base: FAIL: }" o="unfiled $RP FAIL error: ${o:0:200}" ;;
+    esac
+    echo "$o"
+  fi
+  echo "todo $RP $3 $c"
   exit 0
 fi
 # No link where git writes the box's or origin's refs: git, as claude, would write through it wherever it

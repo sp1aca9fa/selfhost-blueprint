@@ -438,3 +438,44 @@ test('usage and unknown repos: exit 2 or a FAIL, nothing run', () => {
   assert.match(ops(['main', 'sub']).out, /FAIL: sub is not cloned in the VM \(no git folder \/home\/claude\/code\/app\/\.git\/modules\/sub\)/);
   assert.equal(gitRan().length, 0);
 });
+
+// vm-usage-todos part 2: `todo` with the approved entries on stdin (what becomes of them: claude-vm-base.test.mjs). Any
+// input that is not whole is a FAIL of its own line, never a shorter list, and the copy is made in each case.
+test('vm-usage-todos: todo reads its stdin whole or says FAIL input; left open, or a FIFO in an object\'s place, ends by itself; the copy is made each time', () => {
+  const gd = join(APP(), 'nest/.git'), copy = join(GROOT, 'opt/claude-vm/todo/nest'), file = join(copy, 'NOT-FILED-YET.txt');
+  w(join(GROOT, 'etc/claude-vm/todo.conf'), 'nest list.md items\n');
+  w(join(GROOT, 'var/lib/claude-vm/gitdirs'), `${fs.statSync(join(APP(), '.git')).ino}\tgit\t${join(APP(), '.git')}\n${fs.statSync(gd).ino}\tgit\t${gd}\n`);
+  const s = ghMove('nest', 'list', { 'list.md': 'x\n', 'items/A1.md': 'a\n', 'items/vm-filed.txt': '' });
+  g(join(APP(), 'nest'), 'fetch', '-q', 'origin');
+  const pair = (n, sha = 'd'.repeat(40)) => `${1766000000 + n}-${'0123456789abcdef'} ${sha}`;
+  const go = (input, want) => {
+    fs.rmSync(copy, { recursive: true, force: true });
+    const a = typeof input === 'function' ? input() : ops(['todo', 'nest', s], { input });
+    assert.equal(a.code, 0, a.out + a.err);
+    assert.equal(a.out, `${want}todo nest ${s} installed\n`, JSON.stringify(String(input).slice(0, 60)));
+    assert.equal(read(join(copy, 'current/items/A1.md')), 'a\n');
+    assert.equal(fs.existsSync(file), / ok /.test(want));
+  };
+  go('', '');
+  go('approved 1 0\nend\n', 'unfiled nest ok 0 0 0\n');
+  go(`approved 1 2\n${pair(2)}\n${pair(1)}\nend\n`, 'unfiled nest ok 0 2 0\n');
+  const BADIN = 'unfiled nest FAIL input\n';
+  for (const bad of [`approved 1 2\n${pair(2)}\n${pair(1)}\n`, `approved 1 2\n${pair(2)}\nend\n`, `approved 1 1\n${pair(2)}\n${pair(1)}\nend\n`,
+    `approved 1 2\n${pair(2)}\n${pair(2)}\nend\n`, `approved 1 1\n${pair(1).slice(0, -1)}\nend\n`, `approved 1 1\n${pair(1)} x\nend\n`, 'approved 2 0\nend\n', 'approved 1 0\n', 'x\n',
+    `approved 1 2001\n${Array.from({ length: 2001 }, (_, i) => `${pair(i)}\n`).join('')}end\n`, `approved 1 0\nend\n${'x'.repeat(262145)}`]) go(bad, BADIN);
+  // left open with a whole list in it: not ended, so not taken
+  const bash = (script) => {
+    const p = spawnSync('bash', ['-c', script, '_', SYNC, s, join(T, 'pipe')], { cwd: T, timeout: 60000, encoding: 'utf8',
+      env: { PATH: `${join(FAKE, 'bin')}:/usr/bin:/bin`, GUEST_ROOT: GROOT, TMPDIR: join(T, 'tmp'), FAKE } });
+    return { code: p.status, out: p.stdout, err: p.stderr };
+  };
+  go(() => bash('mkfifo "$3"; exec 3<>"$3"; printf "approved 1 0\\nend\\n" >&3; exec bash "$1" todo nest "$2" <&3'), BADIN);
+  // a FIFO where an entry's commit would be: git waits on it until its own limit; the entry is named, not the step's end
+  const fifo = join(gd, 'objects', 'ab', 'c'.repeat(38));
+  fs.mkdirSync(dirname(fifo), { recursive: true });
+  spawnSync('mkfifo', [fifo]);
+  const t0 = Date.now();
+  go(`approved 1 2\n${pair(2, `ab${'c'.repeat(38)}`)}\n${pair(1)}\nend\n`, 'unfiled nest ok 0 2 0\n');
+  assert.ok(Date.now() - t0 < 70e3);
+  assert.equal(read(file).split('\n').filter((l) => l.startsWith('Could not be read: ')).length, 2);
+});

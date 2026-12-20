@@ -12,7 +12,8 @@
 # bundle, vm-sync-ops recv; exit 5: the whole branches once). The VM not running: vm-* skipped. Part 2a (W135
 # gap 6): after vm-main, a private repo's to-do copy (vm-sync-ops todo <repo> <GitHub's main>) when that main
 # moved or the hour changed ($SD/<repo>.todo holds the last good key); a failure is vm-main's ("todo: ..."),
-# tried again each run. Part 2b (W135, plan C3): a private repo's vm/todo-<key> (an owner to-do entry, todo-file) goes
+# tried again each run. With it go the approved to-do entries GitHub holds, on stdin (vm-usage-todos part 2, dir_todo).
+# Part 2b (W135, plan C3): a private repo's vm/todo-<key> (an owner to-do entry, todo-file) goes
 # into pub only when GitHub's refs/heads/vm/todo-<key> is that tip (the owner approved its push); until then
 # its record is "waits" (gated, kept in in's refs/vm, not gated again while GitHub lacks it), so box/vm/todo-*
 # on the PC means approved. A to-do entry's pass record ends in "gh" (the approval seen on GitHub); a pass record
@@ -163,18 +164,35 @@ dir_vmmain() {
 # the box yet: "nomain <guest sha>" (the install names the list, not a fail). W171: the VM's answer may end
 # " (without <path>, ...)" (an optional done file left out): kept as the key file's second line "without ...", which
 # write_status shows as a note.
+# vm-usage-todos part 2: the approved entries (GHT) go on stdin, from a file (an older VM does not read it: a pipe would
+# fail), and the VM lists the ones not filed yet. Their sha256 is the key's 4th field, so a new approval is due at once.
+# GitHub not read this run: nothing is due for that alone; a run due anyway sends none (the VM keeps its list) and
+# notes "unread", so the next run that reads GitHub sends them; so does one whose entries the VM did not take.
 dir_todo() {
-  local pm k out rc=0 f="$SD/$r.todo" wo
+  local pm k out rc=0 f="$SD/$r.todo" wo was h l="" x in=/dev/null u
   [ "$KIND" = private ] || return 0
   pm="$(ref refs/heads/main)"
   [ -n "$pm" ] || { printf 'nomain %s\n' "$GS" >"$f.new" && mv -f "$f.new" "$f"; return 0; }
   [[ "${RES[vm-main]:-}" != fail* ]] || return 0
   k="$pm $(date -u +%Y%m%d%H) $GS"
-  [ "$(head -c 300 "$f" 2>/dev/null | head -1 || true)" != "$k" ] || return 0
-  out="$(adm "$OPS todo $r $pm" </dev/null 2>&1)" || rc=$?
+  was="$(head -c 300 "$f" 2>/dev/null | head -1 || true)"
+  if [ "$GHR" = 1 ]; then
+    l="$(for x in "${!GHT[@]}"; do printf '%s %s\n' "${x#todo-}" "${GHT[$x]}"; done | sort -r)"
+    h="$(sha256sum <<<"$l")" && h="${h%% *}"
+  else read -r _ _ _ h <<<"$was" || true; fi
+  [ "$was" != "$k $h" ] || return 0
+  if [ "$GHR" = 1 ]; then
+    in="$f.in"
+    { echo "approved 1 ${#GHT[@]}"; [ -z "$l" ] || head -n 2000 <<<"$l"; echo end; } >"$in"
+  else h=unread; fi
+  out="$(adm "$OPS todo $r $pm" <"$in" 2>&1)" || rc=$?
+  rm -f "$f.in"
   if [ "$rc" = 0 ] && grep -qxE "todo $r ($pm (installed|current)( \(without [^()]+\))?|none)" <<<"$out"; then
     wo="$(sed -nE "s/^todo $r $pm (installed|current) \(without ([^()]+)\)\$/\2/p" <<<"$out" | tail -1)"
-    { printf '%s\n' "$k"; [ -z "$wo" ] || printf 'without %s\n' "$(one "$wo")"; } >"$f.new" && mv -f "$f.new" "$f"
+    u="$(sed -nE "s/^unfiled $r FAIL (.+)\$/\1/p" <<<"$out" | tail -1)"
+    [ -z "$u" ] || h=unread
+    { printf '%s\n' "$k $h"; [ -z "$wo" ] || printf 'without %s\n' "$(one "$wo")"; } >"$f.new" && mv -f "$f.new" "$f"
+    [ -z "$u" ] || res vm-main fail "to-do entries: $u"
   else
     rm -f "$f"
     res vm-main fail "todo: $(lastl "${out:-no answer (exit $rc)}")"

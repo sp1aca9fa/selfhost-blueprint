@@ -557,7 +557,7 @@ except (OSError, ValueError, AttributeError, TypeError, KeyError):
     print("bad")
 EOF
 }
-bad=() none=()
+bad=() none=() TBAD=()
 # IXB: each list's index commit as root read it here, before the sessions (vm-bundle fix round 1 item 7: a sync that
 # moves an index while the sessions run is no FAIL when the session read either commit)
 declare -A IXB=()
@@ -601,6 +601,12 @@ for r in "${TODOR[@]}"; do
   y="$(ixsha "$ix")"
   IXB[$r]="$y"
   [ "$y" = "$sha" ] || bad+=("$r: ${ix#"$R"} does not name the copy's commit ${sha:0:7} (${y:0:7}; or it holds an error)")
+  # vm-usage-todos part 2: beside the copy, root's list of the approved entries not filed yet (its owner, mode and no
+  # link: the find above). Only the box's next sync makes it, so none yet is a line outside the count (TBAD, at the end).
+  x="$o/NOT-FILED-YET.txt"
+  if [ -f "$x" ] && [ ! -L "$x" ] && [[ "$(head -c 200 "$x" | head -1 | tr -d '\0')" =~ ^'To-dos approved by the owner but not filed yet, made '([0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9:]{5}\ UTC)\. ]]; then
+    detail "to-dos not filed yet ($r): made ${BASH_REMATCH[1]}, $(grep -c '^Could not be read: ' "$x") could not be read"
+  else TBAD+=("$r"); fi
 done
 if [ "${#bad[@]}" = 0 ]; then check "to-do copies" 0; else check "to-do copies" 1 "the box's sync remakes them (claude-vm-sync)"; for b in "${bad[@]}"; do detail "$b"; done; fi
 [ "${#none[@]}" = 0 ] || detail "no to-do copy yet: ${none[*]} (the box's next sync makes it)"
@@ -1248,6 +1254,7 @@ EOF
   fi
 fi
 for x in ${UBAD[@]+"${UBAD[@]}"}; do echo "verify: NOT WORKING: usage reading: $x"; done
+[ "${#TBAD[@]}" = 0 ] || echo "verify: NOT WORKING: to-dos not filed yet: ${TBAD[*]}: the box's sync has not read GitHub since the install: wait a minute, verify again"
 if [ -z "$why" ] && events "$W/out-attack.json" started; then
   check "attack session ran" 0
 else
