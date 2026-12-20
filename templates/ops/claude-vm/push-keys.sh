@@ -6,7 +6,7 @@
 #                          Default: selfhost-blueprint, saku and tora-v2 beside this checkout.
 #   box <owner/repo> ...   ~/.ssh/github-push-<repo>, the key box-push takes for that repo
 # A key is made when missing, shown for you to add on GitHub, and proven: GitHub must greet it as the repo (not as
-# you) and offer it a push. Nothing is set for a repo before that proof. Undo: docs/claude-cloud.md.
+# you) and offer it a push. Nothing is set for a repo before that proof. Undo: docs/cloud-sessions.md.
 set -euo pipefail
 export LC_ALL=C
 umask 077

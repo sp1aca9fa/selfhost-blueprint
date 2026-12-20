@@ -31,7 +31,7 @@ box-push selfhost-blueprint claude/notes main
 Setup, once: make the key with
 ssh-keygen -t ed25519 -f ~/.ssh/github-push
 then add ~/.ssh/github-push.pub on GitHub (your account, SSH keys); PUSH_KEY in /etc/selfhost-box/claude-vm.conf names it.
-A repo with the cloud rule (docs/claude-cloud.md) takes the push itself only from its own deploy key, ~/.ssh/github-push-<repo>:
+A repo with the cloud rule (docs/cloud-sessions.md) takes the push itself only from its own deploy key, ~/.ssh/github-push-<repo>:
 /usr/local/lib/selfhost-box/claude-vm/push-keys.sh box <owner/repo> makes it, and ssh then asks a second passphrase.
 EOF
   exit 2
