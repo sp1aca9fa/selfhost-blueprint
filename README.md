@@ -15,6 +15,7 @@ everything, and Claude Code building and reviewing changes through a fixed loop 
 | [docs/repo-layout.md](docs/repo-layout.md) | Folders, names, environment variables, where data lives |
 | [docs/claude-setup.md](docs/claude-setup.md) | Public and private rules, the agent profile, the loop, the owner's files |
 | [docs/sandbox.md](docs/sandbox.md) | The Claude Code sandbox baseline and when to add to it |
+| [docs/cloud-sessions.md](docs/cloud-sessions.md) | Claude's cloud sessions on the public repos: the GitHub rule that keeps them off `main`, set up, take over, way back |
 | [docs/ci.md](docs/ci.md) | What CI runs and why every project has it |
 | [docs/containers.md](docs/containers.md) | Why the owner's server runs without containers, and the optional ones for others |
 | [docs/home-server.md](docs/home-server.md) | The mini PC: box, Node, services, address, watch, backups, updates, shutdown |
