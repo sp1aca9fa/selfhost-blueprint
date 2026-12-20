@@ -28,6 +28,13 @@ grep -c '^server-access -[aw] nobody$' "$S/demo.conf" | grep -qx 2 || no "render
 timeout 10 tmux -f "$S/demo.conf" -S "$SOCK" start-server || no "server=start (exit $?)"
 sleep 2
 t show -gv exit-empty >/dev/null 2>&1 || no "server=up (gone 2 s after start-server)"
+# A137: tmux makes the socket for its owner alone; the unit's own ExecStartPost, run here, opens it to its group
+post="$(sed -n 's/^ExecStartPost=//p' "$G/claude-term@.service")"
+[ "$post" = "/usr/bin/chmod 0660 /run/claude-term/%i.sock" ] || no "socket: the unit's ExecStartPost is '$post'"
+was="$(stat -c %a "$SOCK")"
+${post/"/run/claude-term/%i.sock"/$SOCK} || no "socket: the chmod failed"
+t show -gv exit-empty >/dev/null 2>&1 || no "socket: the server does not answer after the chmod"
+[ "$(stat -c %a "$SOCK")" = 660 ] || no "socket: mode $(stat -c %a "$SOCK") after the chmod (tmux made it $was)"
 o="$(t source-file -n "$S/demo.conf" 2>&1)"; [ $? = 0 ] && [ -z "$o" ] || no "cfgerr: $(head -c 200 <<<"$o")"
 t list-keys >"$S/keys" 2>&1 || no "keys: list-keys failed"
 n="$(python3 -I "$G/term-keys.py" keys "$S/demo.conf" "$S/keys")" || no "keys: $n"

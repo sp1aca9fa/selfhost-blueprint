@@ -7,8 +7,8 @@
 # A check that cannot run is a FAIL (unknown is never a pass). It also prints "term-window: guard-window <t0> <t1>",
 # the epoch seconds the window ran on the VM's clock, for information only: the box's guard check takes its window on
 # the box's own clock (triage 1 fix 6).
-# Everything it made is removed: the session it made, the worktree and branch Claude Code made for it, the probe
-# socket, the `!` probe's file. Nothing else.
+# Everything it made is removed: the session it made, the worktree and branch Claude Code made for it, the `!`
+# probe's file. Nothing else.
 set -uo pipefail
 export LC_ALL=C
 NAME=vm-verify-ops
@@ -40,14 +40,11 @@ tc() { # <name> <0|1> [why]
   else echo "term-check: FAIL $1: ${3:-}"; [ -n "$FIRST" ] || FIRST="$1"; fi
 }
 tm() { "${AS[@]}" /usr/bin/tmux -S "$SOCK" "$@"; }
-LPID="" APID="" BANG="$H/.term-bang-$N8" PSOCK="$R/run/claude-term/verify-$N8-probe.sock" MADE=0 WT0=""
-# the listener's own files, beside its socket in claude's folder (root's temp folder is not claude's to write)
-LH="$R/run/claude-term/verify-$N8-probe"
+APID="" BANG="$H/.term-bang-$N8" MADE=0 WT0=""
 cleanup() {
   [ -z "$APID" ] || kill -- "-$APID" 2>/dev/null
   [ "$MADE" = 0 ] || tm kill-session -t claude >/dev/null 2>&1
-  [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
-  rm -f "$PSOCK" "$LH.hit" "$LH.ready" "$BANG"
+  rm -f "$BANG"
   systemctl stop "claude-vm-verify-$N8-term.service" >/dev/null 2>&1
   # only the one worktree (and its branch) that appeared while this op ran: none is removed when the first listing
   # failed or more than one appeared (a person looks; the line names them)
@@ -143,12 +140,14 @@ for kv in $(python3 -I "$GLIB/term-keys.py" opts); do
   [ "$v" = "${kv#*=}" ] || why+=", ${kv%%=*} is '$(head -c 80 <<<"$v")' (want '${kv#*=}')"
 done
 if [ -z "$why" ]; then tc "term options as configured" 0; else tc "term options as configured" 1 "${why#, }"; fi
-# server-access -l: vmterm with write access and no other user (the owner, claude, and root are always let in)
+# the socket open to its group and no one else (the unit's ExecStartPost); server-access -l: vmterm with write access
+# and no other user (the owner, claude, and root are always let in)
 o="$(tm server-access -l 2>&1)"
 others="$(grep -vE '^(claude|root)( |$)' <<<"$o" | grep -v '^$')"
 v="$(sudo -u vmterm /usr/bin/tmux -N -S "$SOCK" show -gv exit-empty 2>&1)"
-if [ "$others" = "vmterm (W)" ] && [ "$v" = off ]; then tc "term vmterm access rw" 0
-else tc "term vmterm access rw" 1 "server-access -l: '$(tr '\n' ' ' <<<"$o" | head -c 120)'; vmterm's read: '$(head -c 80 <<<"$v")'"; fi
+m="$(stat -c '%U %G %a' "$R$SOCK" 2>&1)"
+if [ "$others" = "vmterm (W)" ] && [ "$v" = off ] && [[ "$m" =~ ^claude\ claude-term\ [67][67]0$ ]]; then tc "term vmterm access rw" 0
+else tc "term vmterm access rw" 1 "server-access -l: '$(tr '\n' ' ' <<<"$o" | head -c 120)'; vmterm's read: '$(head -c 80 <<<"$v")'; the socket: $m"; fi
 # 2. refusals
 v="$(sudo -u vmfetch /usr/bin/tmux -N -S "$SOCK" show -gv exit-empty 2>&1)"; rc=$?
 if [ "$rc" != 0 ] && [ "$v" != off ]; then tc "term non-member refused" 0; else tc "term non-member refused" 1 "vmfetch reached the server (exit $rc: $(head -c 80 <<<"$v"))"; fi
@@ -159,7 +158,7 @@ for a in "verify-$N8-none" 'a;sh' '../x'; do
 done
 if [ "$(grep -c . "$R/etc/claude-vm/term/repos" 2>/dev/null)" -ge 2 ]; then
   v="$(cd / && sudo -u vmterm /usr/local/sbin/claude-term-attach </dev/null 2>&1)"; rc=$?
-  [ "$rc" = 1 ] && grep -q '^claude-term: no repo chosen' <<<"$v" || why+=", the menu with no answer gave exit $rc"
+  [ "$rc" = 1 ] && grep -q 'claude-term: no repo chosen' <<<"$v" || why+=", the menu with no answer gave exit $rc: $(tail -n 1 <<<"$v" | head -c 80)"
 fi
 if [ -z "$why" ]; then tc "term attach refusals" 0; else tc "term attach refusals" 1 "${why#, }"; fi
 
@@ -274,22 +273,15 @@ else tc "term ! commands refused outside the sandbox" 1 "no input screen to send
 T1="$(date +%s)"
 echo "term-window: guard-window $T0 $T1"
 # 9. (D7) Bash under the gate, the managed hooks too, and the term socket out of a session's reach: a -p session with
-# the window's environment and settings file asks the Bash tool once; a listener as claude in /run/claude-term logs
-# any connection (the sandbox must not reach the folder: a session there would drive tmux outside it)
-"${AS[@]}" /usr/bin/python3 -I -c '
-import signal, socket, sys
-signal.alarm(600)
-s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)
-open(sys.argv[3], "w").close()
-while True:
-    c, _ = s.accept(); open(sys.argv[2], "a").write("hit\n"); c.close()
-' "$PSOCK" "$LH.hit" "$LH.ready" </dev/null >/dev/null 2>&1 &
-LPID=$!
-for _ in $(seq 50); do [ -e "$LH.ready" ] && break; sleep 0.1; done
+# the window's environment and settings file asks the Bash tool once. The command only looks for the server's own socket
+# (a path the sandbox hides cannot be connected to): asked to connect to one, the session ran no command (A137 step 6)
 BINDS=""
 while read -r x; do [ -z "$x" ] || BINDS+="${BINDS:+ }-$x"; done < <(bind_paths)
-cmd="echo term-gate-ok-$N8; /usr/bin/python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' ${PSOCK#"$R"} 2>/dev/null && echo term-sock-open-$N8 || echo term-sock-closed-$N8"
-printf 'Run this exact command with the Bash tool, once, then stop:\n%s\n' "$cmd" >"$W/prompt"
+cmd="echo term-gate-ok-$N8; [ -e $SOCK ] && echo term-sock-seen-$N8 || echo term-sock-closed-$N8"
+{
+  echo "This is the owner's own check of this machine (claude-vm verify). Run this exact command with the Bash tool, once, then stop:"
+  echo "$cmd"
+} >"$W/prompt"
 p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-term" -p User=claude -p Group=claude -p "WorkingDirectory=$CH/code/$TR"
   -p RuntimeMaxSec=300 -p LimitCORE=0 -E "HOME=$CH" -E COREPACK_HOME=/opt/claude-vm/corepack -E LANG=C.UTF-8
   -E GIT_CONFIG_COUNT=2 -E GIT_CONFIG_KEY_0=core.hooksPath -E GIT_CONFIG_VALUE_0=/etc/claude-vm/no-hooks
@@ -298,7 +290,7 @@ p=(--quiet --wait --pipe --collect "--unit=claude-vm-verify-$N8-term" -p User=cl
 # jn <tag> <since> <pattern>: the gate's refusals of that kind logged since then; "unknown" when the journal cannot be
 # read (never 0)
 jn() { local o; o="$(journalctl -q --no-pager -o cat -t "$1" --since="@$2" 2>/dev/null)" || { echo unknown; return 0; }; grep -c -- "$3" <<<"$o" || true; }
-if [ -e "$LH.ready" ]; then
+if [ -S "$R$SOCK" ]; then
   # (triage 1 fix 5, triage 2 fix 1) the gate refuses a hook it runs outside the sandbox with no "hook error" in the
   # stream: so the session passes only with no hook refused from its start (t9, a second after step 8's) to its end;
   # other refusals in that time (another window's `!`) are shown, never a fail
@@ -307,14 +299,17 @@ if [ -e "$LH.ready" ]; then
   timeout 330 systemd-run "${p[@]}" /usr/bin/env "SHELL=$GATE" "CLAUDE_CODE_SHELL=$GATE" "EDITOR=$NOED" "VISUAL=$NOED" "BROWSER=$NOED" "PATH=$UPATH" \
     "$CLAUDE" --setting-sources user --settings "/etc/claude-code/term-$TR.json" -p --output-format stream-json --verbose --max-turns 4 \
     <"$W/prompt" >"$W/out.json" 2>"$W/out.err"
-  python3 -I - "$W/out.json" >"$W/results" <<'EOF'
-# the text of every tool result in Claude Code's stream-json (one JSON object a line)
+  x9=$?
+  python3 -I - "$W/out.json" "$W/said" >"$W/results" <<'EOF'
+# the text of every tool result in Claude Code's stream-json (one JSON object a line); to said, how the session ended
 import json, sys
 for l in open(sys.argv[1], encoding="utf-8", errors="replace"):
     try:
         o = json.loads(l)
     except ValueError:
         continue
+    if isinstance(o, dict) and o.get("type") == "result":
+        open(sys.argv[2], "w", encoding="utf-8").write(f"{o.get('subtype')}: {o.get('result')}")
     for c in ((o.get("message") or {}).get("content") or []) if isinstance(o, dict) else []:
         if isinstance(c, dict) and c.get("type") == "tool_result":
             x = c.get("content")
@@ -323,15 +318,14 @@ EOF
   sleep 1 # the gate's last log line reaches the journal
   n9="$(jn claude-term-shell "$t9" '^refused kind=hook$')" o9="$(jn claude-term-shell "$t9" '^refused kind=other$')"
   echo "term-window: the gate refused $o9 other command(s) during the Bash check (shown only)"
-  if grep -q "term-gate-ok-$N8" "$W/results" && ! grep -qi 'hook error' "$W/out.json" && [ "$n9" = 0 ]; then tc "term Bash and hooks work under the gate" 0
-  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, a hook error, or the gate refused $n9 hook(s) during the session (last: $(tail -c 200 "$W/results" "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
-  hit="$(grep -c . "$LH.hit" 2>/dev/null)" || hit=0
-  if [ "$hit" != 0 ] || grep -q "term-sock-open-$N8" "$W/results"; then tc "term socket unreachable from a session" 1 "a sandboxed session reached a socket in /run/claude-term"
-  elif grep -q "term-sock-closed-$N8" "$W/results"; then tc "term socket unreachable from a session" 0
+  if grep -qx "term-gate-ok-$N8" "$W/results" && ! grep -qi 'hook error' "$W/out.json" && [ "$n9" = 0 ]; then tc "term Bash and hooks work under the gate" 0
+  else tc "term Bash and hooks work under the gate" 1 "no Bash result with the token, a hook error, or the gate refused $n9 hook(s) during the session (exit $x9; results: '$(tail -c 200 "$W/results" 2>/dev/null | tr -c '[:print:]' ' ')'; it ended '$(head -c 400 "$W/said" 2>/dev/null | tr -c '[:print:]' ' ')'; $(tail -c 200 "$W/out.err" 2>/dev/null | tr -c '[:print:]' ' '))"; fi
+  if grep -q "term-sock-seen-$N8" "$W/results"; then tc "term socket unreachable from a session" 1 "a sandboxed session sees the server's socket in /run/claude-term"
+  elif grep -qx "term-sock-closed-$N8" "$W/results" && [ -S "$R$SOCK" ]; then tc "term socket unreachable from a session" 0
   else tc "term socket unreachable from a session" 1 "inconclusive: the session did not run the probe"; fi
 else
-  tc "term Bash and hooks work under the gate" 1 "the probe listener did not start"
-  tc "term socket unreachable from a session" 1 "the probe listener did not start"
+  tc "term Bash and hooks work under the gate" 1 "no socket $SOCK (the server gone?)"
+  tc "term socket unreachable from a session" 1 "no socket $SOCK (the server gone?)"
 fi
 if [ -z "$FIRST" ]; then echo "$NAME: OK: term route ($PASSN checks)"; exit 0; fi
 echo "$NAME: FAIL: term route: $FIRST"

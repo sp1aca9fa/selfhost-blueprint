@@ -30,6 +30,9 @@ LimitCORE=0
 UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 # Root's conf (claude cannot write it), read by the server only (exit-empty off: it stays up with no session).
 ExecStart=/usr/bin/tmux -f /etc/claude-vm/term/%i.conf -S /run/claude-term/%i.sock start-server
+# tmux makes a socket named with -S for its owner alone (0600, whatever the umask), so vmterm could not connect at all
+# (A137 step 6): its group, claude-term from the folder's setgid bit, gets read and write; server-access decides after that.
+ExecStartPost=/usr/bin/chmod 0660 /run/claude-term/%i.sock
 ExecStop=/usr/bin/tmux -S /run/claude-term/%i.sock kill-server
 Restart=on-failure
 RestartSec=60

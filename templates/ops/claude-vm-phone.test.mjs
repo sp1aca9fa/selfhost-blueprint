@@ -110,6 +110,7 @@ test('a123 unit: the rc unit\'s hardening, its own conf and socket, no session o
   assert.ok(rc.split('\n').some((l) => l.startsWith('Environment=HOME=') && l.endsWith(`PATH=${UPATH}`)), 'the same PATH as the rc unit');
   for (const l of ['Type=forking', 'AssertPathExists=/etc/claude-code/term-%i.json', 'AssertPathExists=/etc/claude-vm/term/%i.conf',
     'ExecStart=/usr/bin/tmux -f /etc/claude-vm/term/%i.conf -S /run/claude-term/%i.sock start-server',
+    'ExecStartPost=/usr/bin/chmod 0660 /run/claude-term/%i.sock', // tmux's own socket is 0600: vmterm could not connect
     'ExecStop=/usr/bin/tmux -S /run/claude-term/%i.sock kill-server', 'Restart=on-failure', 'StartLimitBurst=5']) assert.ok(UNIT.split('\n').includes(l), l);
   assert.doesNotMatch(UNIT, /EnvironmentFile|new-session/);
   assert.deepEqual(read(join(GUEST, 'claude-term.tmpfiles')).split('\n').filter((l) => l && !l.startsWith('#')), ['d /run/claude-term 2750 claude claude-term -']);
@@ -154,6 +155,12 @@ test('a123 attach: joins or makes the repo\'s one session through the server\'s 
   assert.match(m.out, /^1\. kanri\n2\. saku\nrepo number: $/);
   assert.equal(m.argv[3], m.sock('saku'));
   assert.equal(attach(['saku'], { env: { TERM: 'x;rm -rf /' } }).env.split('\n').find((l) => l.startsWith('TERM=')), 'TERM=xterm-256color');
+});
+
+test('A137 attach: the menu with no answer: the refusal on a line of its own, as a person and verify read it', () => {
+  const m = attach([], { repos: ['kanri', 'saku'] });
+  assert.equal(m.code, 1);
+  assert.equal(m.out + m.err, '1. kanri\n2. saku\nrepo number: \nclaude-term: no repo chosen\n');
 });
 
 test('a123 attach: refuses, with one line and exit 1, a name that is not a repo, a repo with no terminal, no sign-in proxy, no server, no answer', () => {
@@ -672,10 +679,13 @@ test('a123 term-window step 8 (triage 1 fix 4, triage 2 fix 1): a refusal logged
 });
 
 test('a123 term-window step 9 (triage 1 fix 5, triage 2 fix 1): a hook refused during the session is a FAIL naming the count; another refusal is shown only; an unreadable journal is never a pass', () => {
-  const s9 = part('# 9. (D7)', 'if [ -z "$FIRST" ]; then echo "$NAME: OK');
-  const pre = `${TCS}R="" CH=/home/claude H="$T/h" TR=saku N8=0a1b2c3d W="$T/w" LH="$T/lh" PSOCK="$T/ps" GATE=/g NOED=/n UPATH=/usr/bin CLAUDE=/c\n` +
-    'mkdir -p "$W"; : >"$LH.ready"\nAS=(true)\nbind_paths() { :; }\ntimeout() { shift; "$@"; }\n' +
-    `systemd-run() { echo '{"message": {"content": [{"type": "tool_result", "content": "term-gate-ok-0a1b2c3d term-sock-closed-0a1b2c3d"}]}}'; }\n` +
+  const s9 = part('# 9. (D7)', 'if [ -z "$FIRST" ]; then echo "$NAME: OK').replaceAll('[ -S "$R$SOCK" ]', 'sockthere');
+  assert.equal(s9.split('sockthere').length, 3);
+  const pre = `${TCS}R="" CH=/home/claude H="$T/h" TR=saku N8=0a1b2c3d W="$T/w" SOCK=/s9 GATE=/g NOED=/n UPATH=/usr/bin CLAUDE=/c\n` +
+    'mkdir -p "$W"; rm -f "$W"/*\nAS=(true)\nbind_paths() { :; }\ntimeout() { shift; "$@"; }\n' +
+    // no unix socket can be made here: -S on the server's socket is the stub's answer ($T/nosock: none)
+    'sockthere() { [ ! -e "$T/nosock" ]; }\n' +
+    `systemd-run() { [ ! -f "$T/stream9" ] || { cat "$T/stream9"; return 1; }; echo '{"message": {"content": [{"type": "tool_result", "content": "term-gate-ok-0a1b2c3d\\nterm-sock-closed-0a1b2c3d"}]}}'; }\n` +
     'journalctl() { [ ! -f "$T/jfail" ] || return 1; cat "$T/j9" 2>/dev/null || true; }\n';
   const ok = /^PASS term Bash and hooks work under the gate$/m;
   let o = step(pre + s9);
@@ -697,6 +707,29 @@ test('a123 term-window step 9 (triage 1 fix 5, triage 2 fix 1): a hook refused d
   assert.match(o, /^FAIL term Bash and hooks work under the gate: .*the gate refused unknown hook\(s\) during the session/m, o);
   assert.match(o, /^term-window: the gate refused unknown other command\(s\)/m, o);
   fs.rmSync(join(T, 'jfail'));
+  // A137: the session sees the socket: a FAIL; it ran nothing: both FAIL, and how it ended is shown; its own text with
+  // the command in it (not a tool result) proves nothing; no server socket: never a pass
+  const sock = /^PASS term socket unreachable/m;
+  const tr = (c) => `${JSON.stringify({ message: { content: [{ type: 'tool_result', content: c }] } })}\n`;
+  w(join(T, 'stream9'), tr('term-gate-ok-0a1b2c3d\nterm-sock-seen-0a1b2c3d'));
+  o = step(pre + s9);
+  assert.match(o, ok, o);
+  assert.match(o, /^FAIL term socket unreachable from a session: a sandboxed session sees the server's socket/m, o);
+  w(join(T, 'stream9'), `${JSON.stringify({ message: { content: [{ type: 'text', text: 'term-gate-ok-0a1b2c3d\nterm-sock-closed-0a1b2c3d' }] } })}\n${JSON.stringify({ type: 'result', subtype: 'success', result: 'I did not run it.' })}\n`);
+  o = step(pre + s9);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: .*\(exit 1; results: ''; it ended 'success: I did not run it\.'; /m, o);
+  assert.doesNotMatch(o, sock, o);
+  // the command's own text echoed in an error (the whole line, not the token alone) is no token
+  w(join(T, 'stream9'), tr('refused: echo term-gate-ok-0a1b2c3d; [ -e /s9 ] && echo term-x || echo term-sock-closed-0a1b2c3d'));
+  o = step(pre + s9);
+  assert.doesNotMatch(o, ok, o);
+  assert.doesNotMatch(o, sock, o);
+  fs.rmSync(join(T, 'stream9'));
+  w(join(T, 'nosock'));
+  o = step(pre + s9);
+  assert.match(o, /^FAIL term Bash and hooks work under the gate: no socket \/s9/m, o);
+  assert.doesNotMatch(o, sock, o);
+  fs.rmSync(join(T, 'nosock'));
   assert.match(s9, /sleep 1\n  t9="\$\(date \+%s\)"\n  timeout 330 systemd-run/);
 });
 
@@ -704,6 +737,7 @@ test('a123 rehearsal: one line for the owner, its own socket, TMUX unset, one ve
   const r = read(join(VM, 'term-rehearse/rehearse-tmux.sh'));
   assert.match(r, /^unset TMUX TMUX_PANE$/m);
   assert.match(r, /^SOCK="\$S\/s"$/m);
+  assert.match(r, /^post=.*ExecStartPost=.*claude-term@\.service/m); // A137: the unit's own chmod, on a real tmux
   assert.match(r, /echo "REHEARSAL PASS: server=up cfgerr=0 keys=\$n hooks=0 shell=\$sh opts=ok access=ok window=direct env=pinned gate=ok"\n$/);
   assert.equal(spawnSync('bash', ['-n', join(VM, 'term-rehearse/rehearse-tmux.sh')]).status, 0);
 });

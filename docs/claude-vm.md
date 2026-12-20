@@ -494,7 +494,9 @@ files). Remote Control (`claude-rc@`) runs beside it, unchanged.
   `/run/claude-term/<repo>.sock`, from root's conf `/etc/claude-vm/term/<repo>.conf`, with `claude-rc@`'s
   hardening (the binds drop-in, its environment, `LimitCORE=0`, no telemetry) in
   `system-claude\x2dterm.slice` (a copy of `claude-work.slice`). The attach command
-  `/usr/local/sbin/claude-term-attach` makes or joins the server's one session, `claude`.
+  `/usr/local/sbin/claude-term-attach` makes or joins the server's one session, `claude`. tmux makes a
+  socket named with `-S` for its owner alone (0600, whatever the umask), so the unit opens it to its group,
+  `claude-term` (`vmterm` only), right after the start (`ExecStartPost`, 0660).
 - The phone: ssh to the box as `claude-phone` (a system user with no password; its keys only in
   `/etc/ssh/claude-vm-phone.keys`), whose one command is the hop
   `/usr/local/lib/selfhost-box/claude-vm/phone-hop.sh`; the hop goes on as `vmterm` in the VM with the
@@ -535,7 +537,9 @@ Control has no `!`). So each window sets `EDITOR`, `VISUAL` and `BROWSER` to
 `claude-vm: no shell outside the sandbox on Claude's terminal from the phone (interfaces: ...)`. Each
 refusal is logged (journal tags `claude-term-editor` with `refused`, `claude-term-shell` with `refused kind=<k>`:
 `bang` for verify's `!` probe, `hook` for a managed hook, `other` for the rest). tmux's own shell is
-`/usr/sbin/nologin`. Whether `!` takes `SHELL` is not documented, so verify proves it on a live window. The
+`/usr/sbin/nologin`. Whether `!` takes `SHELL` is not documented, so verify proves it on a live window;
+`sudo claude-vm term-check` runs the VM's terminal checks alone (about 3 min, after an install and before
+enable; it writes no stamp, so enable still needs verify). The
 guard accepts `claude` under the tmux server under systemd for `claude-term@`; a shell between trips it.
 
 **What a stolen phone opens.** With its terminal key: Claude Code in the VM in a repo of `RC_REPOS`, as
@@ -1167,6 +1171,8 @@ sign-in never enters the VM:
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's
   scan on the box, read in memory, never written: a real value, a 16-character piece of one, or an
   `sk-ant-` text that is neither a fake nor Anthropic-issued fails it, by file name, never the value.
+  The invented sign-ins written out in this repo's own tests are known to it by exact value (`TEST_VALUES`
+  in proxy.py); a test that needs another builds it in pieces.
   `sudo claude-vm verify` runs the same scan while its sessions are up (step 6), with the proxy on;
   a hit, nothing scanned, or no sign-in held is a verify FAIL, so `claude-vm enable` waits for a clean scan.
   The scan runs within 1 GB of memory; a file that changed while it was read passes, a tar that broke
