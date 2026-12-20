@@ -338,21 +338,32 @@ test('cloud-rules-check: its address lost after the set-up: the alerts go to the
   assert.equal(curls(), n, 'a good day never turns the box\'s shared check green');
 });
 
-test('cloud-rules-check: each alert takes its check up first, so a later one is never hidden; a second run the same day sends nothing', () => {
+test('cloud-rules-check: a run sends one alert with every reason, and takes its check up first; a second run the same day sends nothing', () => {
   const ends = () => curls().trim().split('\n').filter((x) => !x.endsWith('/log')).map((x) => x.slice(x.lastIndexOf('/') + 1));
   watching();
   fs.rmSync(f('curl.log'));
   github(undefined, { [SAKU]: WHEN2, [TORA]: WHEN2 });
   daily();
-  assert.deepEqual(ends(), ['rules', 'fail', 'rules', 'fail'], curls());
+  assert.deepEqual(ends(), ['rules', 'fail'], curls());
+  for (const r of [SAKU, TORA]) assert.ok(sent().includes(`the rule in ${r} was changed`), sent());
   daily();
-  assert.equal(ends().length, 4);
+  assert.equal(ends().length, 2);
   tick(48);
   fs.rmSync(f('curl.log'));
   github(disabled, { [TORA]: WHEN2 });
   daily();
-  assert.deepEqual(ends(), ['rules', 'fail', 'rules', 'fail'], curls());
+  assert.deepEqual(ends(), ['rules', 'fail'], curls());
   assert.match(sent(), /it is disabled/);
+});
+
+// healthchecks ignores a 6th ping within a minute and still answers 200: the alert would be lost and the check left green.
+test('cloud-rules-check: the rule changed in all three repos: one ping and one alert that names all three', () => {
+  watching();
+  fs.rmSync(f('curl.log'));
+  github(undefined, { [REPOS[0]]: WHEN2, [SAKU]: WHEN2, [TORA]: WHEN2 });
+  assert.equal(daily().code, 1);
+  assert.deepEqual(curls().trim().split('\n').map((x) => x.slice(x.lastIndexOf('/') + 1)), ['rules', 'fail'], curls());
+  for (const r of REPOS) assert.ok(sent().includes(`the rule in ${r} was changed`), sent());
 });
 
 test('cloud-rules-check: a FAIL alerts once a day, with what to do, until it is back', () => {
@@ -485,7 +496,7 @@ test('cloud-rules-check: --off is quiet while the rule is off, tells when it is 
   github(undefined, { [SAKU]: WHEN2 });
   a = daily();
   assert.equal(a.code, 1);
-  assert.equal(sent(), 'cloud-rules-check: the rule is on in every repo, but this check was switched off: sudo cloud-rules-check --known\n');
+  assert.equal(sent(), 'cloud-rules-check: the rule is on in every repo, but this check was switched off: see that each rule\'s page shows only Deploy keys in its bypass list, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known\n');
   watching();
   github((x) => { x[`${P}/rulesets`][1] = []; }, { [SAKU]: WHEN2 });
   assert.equal(daily().code, 1, '--known ends the off');

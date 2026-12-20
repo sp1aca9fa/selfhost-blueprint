@@ -21,7 +21,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 need_root
 S="$STATE/$NAME" NOW="$(date +%s)" BAD=0 rc=0 MODE="${1:-}"
 put() { mkdir -p "$STATE" && echo "$2" >"$S.$1.new" && mv -f "$S.$1.new" "$S.$1"; }
-finish() { put last "$NOW"; echo "$NAME: $2"; exit "$1"; }
+finish() { send; put last "$NOW"; echo "$NAME: $2"; exit "$1"; }
 [ "$MODE" != --off ] || { put off "$NOW"; echo "$NAME: off: no alerts while the rule is off"; exit 0; }
 load_conf || exit 1
 load_vm_conf || { RULES_HC_URL=""; echo "$NAME: $VMWHY: alerts go to the box's own check"; }
@@ -33,7 +33,9 @@ elif ! compgen -G "$S.known.*" >/dev/null; then SETUP=0
 else echo "$NAME: RULES_HC_URL is empty: alerts go to the box's own check"; fi
 up() { [ -z "$RULES_HC_URL" ] || ping_ok "$NAME: $1"; }
 eval "box_$(declare -f alert)"
-alert() { up "an alert follows"; box_alert "$@"; }
+ALERTS=""
+alert() { ALERTS="$ALERTS${ALERTS:+; }$*"; }
+send() { [ -z "$ALERTS" ] || { up "an alert follows"; box_alert "$ALERTS"; ALERTS=""; }; }
 # An alert healthchecks did not take last time goes first: the success ping below waits for it.
 [ "$SETUP" = 0 ] || [ "$MODE" = --known ] || flush || true
 STOP="disconnect GitHub at claude.ai/customize/connectors (the phone works) and look at each repo's Deploy keys, then tell Claude"
@@ -60,7 +62,7 @@ if [ "$MODE" = --known ]; then
 fi
 [ "$SETUP" = 1 ] || finish 0 "not set up yet (RULES_HC_URL is empty): nobody is alerted"
 if [ -e "$S.off" ]; then
-  [ "$V" != ok ] || { alert_once cloud-rules-off "the rule is on in every repo, but this check was switched off: sudo cloud-rules-check --known"; finish 1 FAIL; }
+  [ "$V" != ok ] || { alert_once cloud-rules-off "the rule is on in every repo, but this check was switched off: see that each rule's page shows only Deploy keys in its bypass list, run cloud-rehearse.sh real on the PC, then sudo cloud-rules-check --known"; finish 1 FAIL; }
   up off
   finish 0 "off (sudo cloud-rules-check --known once the rule is on again)"
 fi
