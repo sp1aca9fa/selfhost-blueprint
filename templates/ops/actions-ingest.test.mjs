@@ -512,7 +512,7 @@ test('W159: the global list files the marked entries of the vmGlobalRepos repos 
   assert.deepEqual(run().lines.slice(0, 2), [`ingest: filed I3 recovered (vm/todo-${kn.key})`, 'ingest: 1 filed, 0 refused, 0 waiting']);
 });
 
-test('W159: vmGlobalRepos is checked against todo.conf and the pc-box-sync conf on every run; the config keys; global-check (F1, F1b, F2, F16)', () => {
+test('W159: vmGlobalRepos is checked against todo.conf and the pc-box-sync conf on every run; the config keys (F1, F1b, F2, F16)', () => {
   const { root, g, k, s, conf, run } = globalFixture();
   const e1 = k.entry(1, { global: true, kind: 'idea', prefix: 'I', title: 'One' });
   s.entry(2, { global: true, kind: 'idea', prefix: 'I', title: 'Two' });
@@ -552,7 +552,14 @@ test('W159: vmGlobalRepos is checked against todo.conf and the pc-box-sync conf 
   }
   cfg({ vmIngest: false, vmGlobalRepos: ['../kanri'] });
   assert.deepEqual(run().lines, ['ingest: off']);
-  // global-check, against the shipped todo.conf
+});
+
+// A project's copy of the filer has no claude-vm/guest/todo.conf: only the global list, the blueprint's, uses global-check.
+const shippedConf = existsSync(new URL('./claude-vm/guest/todo.conf', import.meta.url));
+test('W159: global-check, against the shipped todo.conf', { skip: !shippedConf }, () => {
+  const { root, g, k, s } = globalFixture();
+  const pub = fixture({ root, name: 'pub' });
+  const cfg = (o) => writeFileSync(join(g.dir, '_config.json'), JSON.stringify({ ...DEFAULT_CONFIG, vmIngest: true, vmGlobal: true, ...o }));
   const cc = join(root, 'cli.conf');
   writeFileSync(cc, `kanri ${k.repo} x\nsaku-private ${s.repo} x\ntora-collectors ${pub.repo} x\n`);
   const cli = () => spawnSync(process.execPath, [ING_CLI, 'global-check', g.index, '--conf', cc], { encoding: 'utf8' });
@@ -568,7 +575,7 @@ test('W159: vmGlobalRepos is checked against todo.conf and the pc-box-sync conf 
   }
   assert.deepEqual([cli().status, cli().stdout], [0, 'global-check: ok, 3 repos\n']);
   writeFileSync(join(g.dir, '_config.json'), JSON.stringify({ ...DEFAULT_CONFIG, vmIngest: true, vmGlobalRepos: ['../kanri', '../saku', '../pub'] })); // no vmGlobal (triage 1 fix 8)
-  assert.deepEqual([cli().status, cli().stdout], [1, `${fail(1)}\n`]);
+  assert.deepEqual([cli().status, cli().stdout], [1, 'ingest: failed: _config.json "vmGlobalRepos" must be a list of relative paths, with "vmGlobal": true: nothing filed\n']);
   cfg({ vmGlobalRepos: ['../kanri', '../saku'] });
   assert.deepEqual([cli().status, cli().stdout], [1, `ingest: global: tora-collectors (${realpathSync(pub.repo)}) has a list in todo.conf but is not in vmGlobalRepos: its marked entries are not read\n`]);
 });

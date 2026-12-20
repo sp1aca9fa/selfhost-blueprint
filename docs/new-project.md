@@ -55,7 +55,8 @@ whose list takes entries from Claude's VM needs two rows, its repo in todo.conf
 (`templates/ops/claude-vm/guest/todo.conf`) and in the PC's `/etc/pc-box-sync.conf`, and goes into
 the global list's `"vmGlobalRepos"` (W159, `docs/claude-setup.md`); `node
 templates/ops/actions-ingest.mjs global-check private/global-actions.md` in the blueprint then
-passes. Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
+passes. An eslint config that lists the globals of `ops/*.mjs` by name needs `URL` among them (the
+filer uses it). Then fill in every `<<...>>` left in `CLAUDE.md`, `docs/agents.md`, `docs/ux-review.md` and the
 private files (`grep -rn '<<' .` lists them). Remove what the project does not use (the trust
 review, the container files, the jobs units, and `design/` with `docs/design.md` when it has no
 pages). An app with pages moves the four page files of `design/` into its web app's static files
