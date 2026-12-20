@@ -35,7 +35,7 @@ weekly windows is used, read from the replies it relays and kept in memory only 
 No token value (real, fake or upstream-issued) is ever printed or logged: fakes by 6 hex of their SHA-256,
 upstream-issued values by 8 hex.
 """
-import argparse, base64, calendar, collections, fcntl, hashlib, ipaddress, json, math, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
+import argparse, base64, calendar, collections, fcntl, hashlib, ipaddress, itertools, json, math, os, posixpath, re, secrets, signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, threading, time, zlib
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote
 
@@ -778,7 +778,7 @@ def scrubbed(t, line, rh, enc, pay, pieces, rec, why):
     rec['scrubbed'] = why
     def cut(event): rec['events'].append(event); rec['bytes'] = n; log(**rec); return False
     try:
-        for d in (*pay, *(d for _, d in pieces)):
+        for d in itertools.chain(pay, (d for _, d in pieces)):    # each piece as it comes: a tuple here read an open stream to its end first
             out = sc.feed(d); n += len(d)
             if out is None: return cut('real-in-stream: cut')
             if out: t.sendall(b'%x\r\n' % len(out) + out + b'\r\n')

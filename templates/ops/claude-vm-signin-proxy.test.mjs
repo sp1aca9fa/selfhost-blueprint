@@ -819,6 +819,7 @@ const MUTATIONS = [
   // G52 hole 9 fix C6: the real path's address check (no --upstream-map), which R49 never reaches
   ['M17 the plain relay skips the global-address check: R50 fails', r50, 'a = MAP.get(host) or public_addr(host)', 'a = MAP.get(host) or (host, 80)'],
   ['M18 the address lookup takes IPv6 too: R50 fails', r50, "socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)", "socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)"],
+  ['M25 a stream is read to its end before it is passed on: R60 fails', r60, 'itertools.chain(pay, (d for _, d in pieces))', '(*pay, *(d for _, d in pieces))'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -944,6 +945,34 @@ async function r37(file = PROXY) {
   });
 }
 test('R37 W107 A10: a real value split across a stream\'s writes reaches the client as its fake; a spent one cuts the stream; past the cap a gzip reply is scrubbed too', () => r37());
+
+// 2026-12-21: a phone session gets its messages on a stream that stays open for hours. The proxy read such a stream to
+// its end before passing on a byte, so every app session hung, and each retry left a connection open behind it (conn-cap).
+async function r60(file = PROXY) {
+  await inWorld(file, [], async (w) => {
+    const c = await connect(w, API);
+    let got = '';
+    c.sock.on('data', (d) => { got += d.toString('latin1'); });
+    c.sock.on('error', () => {});
+    try {
+      c.sock.write(`GET /v1/live-stream HTTP/1.1\r\nHost: ${API}\r\nAuthorization: Bearer ${w.fake.access}\r\n\r\n`);
+      assert.ok(await until(() => got.includes('{"n":1,') && got.includes('{"n":3,'), 3000), `events arrive while the stream is open: ${JSON.stringify(got)}`);
+      assert.equal(w.stub.st.live, 1, 'the stream is still open upstream');
+      // the sign-in changes while the stream is open: the new real value still leaves as a fake, the spent one cuts the stream
+      const old = w.real.access;
+      assert.equal((await refresh(w, w.fake.refresh)).status, 200);
+      const now = w.st().real.access;
+      assert.notEqual(now, old);
+      w.stub.st.echo = now;
+      assert.ok(await until(() => got.includes(w.st().cur.access), 3000), `the new fake took its place: ${got.slice(-300)}`);
+      w.stub.st.echo = old;
+      assert.ok(await until(() => w.events().includes('real-in-stream: cut'), 3000), 'the spent value cuts the stream');
+      assert.ok(!leaked(got, [old, now]), 'no real value or piece reached the client');
+    } finally { c.sock.destroy(); }
+    assert.ok(await until(() => w.stub.st.live === 0, 3000), 'the client gone, the proxy lets the upstream stream go too');
+  });
+}
+test('R60 an open stream\'s events reach the client as they come, and a client that leaves frees the connection', () => r60());
 
 async function r38(file = PROXY) {
   await inWorld(file, ['--tunnel-allow', 'git.example.org', '--tunnel-allow', '.npm.example.org',

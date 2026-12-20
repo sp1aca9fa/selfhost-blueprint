@@ -29,6 +29,7 @@
 //   POST /v1/oauth/revoke     platform (also /v1/oauth/token/revoke): records the token it was given, replies {}
 //                             (st.revokeReply [status, body] replaces the reply, W107 C4)
 //   GET  /v1/echo-stream      SSE carrying st.echo (else the Authorization it got), sent in two writes split mid-value (W107 A10)
+//   GET  /v1/live-stream      SSE that never ends by itself, an event every 200 ms with st.echo in it; st.live counts the open ones (2026-12-21)
 //   GET  /v1/big-gzip         a gzip JSON reply past the proxy's 8 MiB scan cap, st.echo (else the Authorization) at its end
 //   POST /v1/mcp/*            mcp-proxy.anthropic.com: needs a valid real access token; the reply carries a nested
 //                             session_token key (connector output, never recorded by the proxy, W107); /v1/mcp/top-cred
@@ -97,6 +98,16 @@ export async function startStub({ caDir, real }) {
         await new Promise((r) => setTimeout(r, 80));
         res.write(`${v.slice(half)}"}\n\n`);
         return res.end();
+      }
+      if (path === '/v1/live-stream') {
+        st.live = (st.live || 0) + 1;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        let n = 0;
+        const beat = () => res.write(`event: x\ndata: {"n":${n += 1},"v":"${st.echo || ''}"}\n\n`);
+        beat();
+        const timer = setInterval(beat, 200);
+        res.on('close', () => { clearInterval(timer); st.live -= 1; });
+        return undefined;
       }
       if (path === '/v1/big-gzip') {
         const v = st.echo || bearer(req);
