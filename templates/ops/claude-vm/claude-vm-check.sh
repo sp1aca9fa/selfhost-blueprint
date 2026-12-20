@@ -20,7 +20,7 @@
 #     once `claude-vm enable` ran, `claude-vm status` (sign-in or token, each unit active) and each unit's
 #     NRestarts (up 3 or more since the last hourly sample alerts); the bundles (newest over 36 h old, or
 #     the last run's FAIL, a branch it skipped); the other timers' last runs (wifi-watchdog 5 min,
-#     backups-check 26 h).
+#     backups-check and cloud-rules-check 26 h).
 #  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
 #  6. The branch sync (W111): its status files, the timer and the PC's contact (section 6 below).
 #  0. With PUSHGATE=on (W99), first, every minute: the push gate's Serve state and its check-state file
@@ -308,6 +308,9 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
   }
   stale wifi-watchdog.timer "$RUN/wifi-watchdog.last" 300 "$UP"
   stale backups-check.timer "$STATE/backups-check.last" $((26 * 3600)) $((NOW - f0))
+  # A79: this timer came later than this check, so its wait counts from its own unit file's date
+  m="$(stat -c %Y "$R/etc/systemd/system/cloud-rules-check.timer" 2>/dev/null)" || m=0
+  stale cloud-rules-check.timer "$STATE/cloud-rules-check.last" $((26 * 3600)) $((NOW - m))
   # W114 gap 5: the box journal is kept for outages up to 8 GB; full with under 30 days kept, the owner hears it
   # (its real rate: the 30 days rest on an estimate). Unreadable: nothing said (no guess).
   jmb="$(journalctl --disk-usage 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9.]+[BKMGT]$/) {

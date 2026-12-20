@@ -1073,6 +1073,25 @@ test('claude-vm-check hourly: the bundles (none after 36 h, the newest over 36 h
   assert.doesNotMatch(sent(), /backups-check/);
 });
 
+test('claude-vm-check: cloud-rules-check last ran over 26 h ago, or never since its timer file came: an alert; a box whose own checks are older than that file: none', () => {
+  const aged = (h) => { const t = r('etc/systemd/system/cloud-rules-check.timer'); w(t, '[Timer]\n'); fileTime(t, now() - h * 3600); };
+  const first = () => { w(r(`${ST}/claude-vm-check.first`), `${now() - 30 * 86400}\n`); unit('cloud-rules-check.timer', { enabled: 'enabled' }); };
+  for (const [h, last, want] of [[1, null, null], [25, null, null], [27, null, /cloud-rules-check has not finished a run \(over 1560 min waited\)/],
+    [900, 25, null], [900, 27, /cloud-rules-check last finished a run 1620 min ago \(over 1560 min\)/]]) {
+    fresh();
+    first();
+    aged(h);
+    if (last) w(r(`${ST}/cloud-rules-check.last`), `${now() - last * 3600}\n`);
+    check();
+    const s = sent().split('\n').filter((l) => /cloud-rules/.test(l)).join('\n');
+    if (want) assert.match(s, want, `${h} ${last}`); else assert.equal(s, '', `${h} ${last}`);
+  }
+  // not installed or not enabled: nothing said
+  fresh();
+  check();
+  assert.doesNotMatch(sent(), /cloud-rules/);
+});
+
 test('claude-vm-check: the quick check after a boot runs wall-check once per boot, from 10 min up', () => {
   setUp(300);
   check();

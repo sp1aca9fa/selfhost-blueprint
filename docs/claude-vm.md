@@ -28,7 +28,7 @@ guard's stream freezes; verify checks the caps.
 **On the box's shutdown.** `libvirt-guests` shuts the VM down cleanly (up to 120 s); at boot the VM
 starts by autostart. `box-stop` (home-server section 8) leaves the VM and the guard running and waits
 for the branch sync (its timer joins `selfhost-apps.target`); the guard, the check, the bundle, the
-watchdog and the backup check are in `/etc/selfhost-box/not-apps`.
+watchdog, the backup check and `cloud-rules-check` are in `/etc/selfhost-box/not-apps`.
 
 ## 2. The conf
 
@@ -808,7 +808,8 @@ the mode's units for good, and the phone terminal's only when its own checks pas
   not one a worktree has checked out. It prints the commit the branch held; a session brings it back with
   `git branch <branch> <commit>` (gc is off in the VM, so the commit stays).
 - `box-push <repo> <branch> [<target>]`, as the owner: it shows the commits and pushes with the
-  owner's key on the box (`PUSH_KEY`) after `yes`. Refused: a rewrite of GitHub's branch, a trust path
+  key for that repo alone, `~/.ssh/github-push-<repo>`, when it exists, else the owner's key on the box
+  (`PUSH_KEY`; it prints `pushing with` and the key; [cloud-sessions.md](cloud-sessions.md)), after `yes`. Refused: a rewrite of GitHub's branch, a trust path
   (workflows, Claude's settings and hooks, dependency files; the list is `claude-vm-git.sh`'s) or a branch over
   `PUSH_MAX_MB`: merge those at the PC. The same trust gate (`claude-vm-git.sh`) serves the branch sync.
   To a public repo, text from a private repo is refused too (W157, section 11): box-push first fetches
@@ -909,6 +910,11 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   claude-vm wifi-test` tries a restart, timed.
 - `backups-check` (12:30) alerts on the apps' backups (missing, old, or a backup folder others can read,
   with the `chmod 700` line that closes it). Reads only.
+- `cloud-rules-check` (12:45) asks GitHub, with no login, whether the rule that keeps cloud sessions to
+  `claude/*` branches is still on and whole in each public repo ([cloud-sessions.md](cloud-sessions.md)).
+  It watches from its first all-OK run, so it is silent until the rule is set; then it alerts on a
+  failure, on no full answer for two days, and on a rule changed since. Before taking the rule off:
+  `sudo cloud-rules-check --off`.
 - **The load test.** `claude-vm loadtest` (as the owner, about 2 hours; run it detached:
   `setsid nohup claude-vm loadtest >loadtest.log 2>&1 </dev/null &`) runs 1, 2, 4 and 8 copies of
   Saku's tests and Tora's typecheck in the VM while timing `LOADTEST_URL` on the box each second. A
