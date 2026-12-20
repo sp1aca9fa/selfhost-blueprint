@@ -49,6 +49,10 @@ SSHO=(-F /dev/null -i "$H/.ssh/claude-vm" -o IdentitiesOnly=yes -o StrictHostKey
 # SSHO: phone-off gives its own, and ssh keeps the first value.
 SSHA=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 vm() { ssh "${SSHO[@]}" "${SSHA[@]}" -o BatchMode=yes "vmadmin@$VM_IP" "$@"; }
+# termlast <output of vm-verify-ops term-window>: its verdict line, the last one but for its cleanup's own notes. Only
+# this line and the op's exit count: a FAIL text quotes the terminal, which could hold a line that reads as the OK (A140).
+termlast() { { grep -v '^term-window: ' <<<"$1" || true; } | tail -1; }
+TERMOK='^vm-verify-ops: OK: term route \([0-9]+ checks\)$'
 vmt() { ssh "${SSHO[@]}" "${SSHA[@]}" -t "vmadmin@$VM_IP" "$@"; }
 CENV="/usr/bin/env -i HOME=/home/claude PATH=/home/claude/.local/bin:/usr/bin:/bin LANG=C.UTF-8"
 # G52 fix 2 (triage 2 item 4): a command in the VM that touches a watched path runs under a shell that lives on
@@ -670,21 +674,30 @@ case "$cmd" in
     mode login
     ph_route || fail "the phone route is off (SIGNIN_PROXY=off or sudo claude-vm phone-off)"
     [ "${#REPOS[@]}" -gt 0 ] || fail "RC_REPOS in $VMCONF lists no repo"
-    GMAINT="$RUN/claude-vm-guard.maint" u="claude-term@${REPOS[0]}.service"
-    [ -z "$(find "$GMAINT" -mmin -3 2>/dev/null)" ] || fail "an install or a verify is running: nothing checked"
+    GMAINT="$RUN/claude-vm-guard.maint" u="claude-term@${REPOS[0]}.service" mk=""
+    # (A140) any mark the guard still honors (30 min) is another run's, and an install may be under way without one
+    lock_held "$INSTLOCK" -x && x=0 || x=$?
+    [ "$x" = 1 ] && [ -z "$(find "$GMAINT" -mmin -31 2>/dev/null)" ] ||
+      fail "an install or a verify is running, or was cut off in the last 30 min: nothing checked"
     systemctl is-active --quiet claude-vm-guard.service || fail "the guard is not running (systemctl status claude-vm-guard): nothing checked"
-    x="$(vm "systemctl show -p ActiveState --value $u")" || fail "$VM_NAME does not answer: nothing checked"
-    [ "$x" = inactive ] || [ "$x" = failed ] || fail "$u is $x: this check is for after an install, before enable (it would end the open sessions)"
+    # (A140) every session unit, not the terminal's alone: the mark below loosens the guard, never beside a live session
+    [ ! -e "$VMENABLED" ] || fail "Claude's sessions are enabled: this check is for after an install, before enable"
+    x="$(vm "systemctl show -p ActiveState --value $ALLUNITS")" || fail "$VM_NAME does not answer: nothing checked"
+    x="$(awk 'NF && $1 != "inactive" && $1 != "failed" { b = $1 } NF { n++ } END { print (b != "" ? b : n + 0) }' <<<"$x")"
+    [ "$x" = "$(wc -w <<<"$ALLUNITS")" ] || fail "a session unit in the VM is on ($x): this check is for after an install, before enable (it would end the open sessions)"
     x="$(head -c 32 /dev/urandom | sha256sum | cut -c1-8)"
     [[ "$x" =~ ^[0-9a-f]{8}$ ]] || fail "no random nonce (/dev/urandom)"
-    tclean() { vm "$SUW systemctl stop --quiet $u" >/dev/null 2>&1 || echo "term-check: $u may be left running (an install or verify stops it)"; rm -f "$GMAINT"; }
+    tclean() { vm "$SUW systemctl stop --quiet $u" >/dev/null 2>&1 || echo "term-check: $u may be left running (an install or verify stops it)"
+      # only its own mark: an install or verify begun since has set it anew, and needs it
+      [ -z "$mk" ] || [ "$(stat -c %.9Y "$GMAINT" 2>/dev/null)" != "$mk" ] || rm -f "$GMAINT"; }
     trap tclean EXIT
-    mkdir -p "$RUN" && touch "$GMAINT" || fail "cannot write $GMAINT"
+    mkdir -p "$RUN" && touch "$GMAINT" && mk="$(stat -c %.9Y "$GMAINT")" || fail "cannot write $GMAINT"
     echo "term-check: Claude's phone terminal on ${REPOS[0]}, about 3 min"
     vm "$SUW systemctl start --quiet $u" || fail "$u did not start in the VM"
-    o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window ${REPOS[0]} $x" 2>&1 | clean)" || true
+    o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window ${REPOS[0]} $x" 2>&1 | clean)" && x=0 || x=$?
     { grep -E '^(term-check|term-window): ' <<<"$o" || true; }
-    grep -qE '^vm-verify-ops: OK: term route \([0-9]+ checks\)$' <<<"$o" || fail "term-check: $(tail -1 <<<"${o:-no answer}")"
+    o="$(termlast "${o:-no answer}")"
+    [ "$x" = 0 ] && [[ "$o" =~ $TERMOK ]] || fail "term-check: $o"
     echo "term-check: PASS: run verify" ;;
   add-pc-key)
     # W111 plan piece 4: the PC's sync key, good only for box-sync-serve (the mirrors) from the tailnet; one PC key.
@@ -1405,11 +1418,12 @@ PY
       # clock may differ; the VM's own guard-window line is shown only
       t0="$(date +%s)"
       if vm "$SUW systemctl start --quiet claude-term@$tr0.service" >/dev/null 2>&1; then
-        o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window $tr0 ${nonce:8:8}" 2>&1 | clean)" || true
+        o="$(vm "sudo /usr/local/sbin/vm-verify-ops term-window $tr0 ${nonce:8:8}" 2>&1 | clean)" && x=0 || x=1
         t1="$(date +%s)"
         { grep -E '^(term-check|term-window): ' <<<"$o" || true; } | sed 's/^/verify:   /'
-        grep -qE '^vm-verify-ops: OK: term route \([0-9]+ checks\)$' <<<"$o" && x=0 || x=1
-        tcheck "VM: the term route on claude-term@$tr0" "$x" "$(tail -1 <<<"${o:-no answer}")"
+        o="$(termlast "${o:-no answer}")"
+        [[ "$o" =~ $TERMOK ]] || x=1
+        tcheck "VM: the term route on claude-term@$tr0" "$x" "$o"
         sleep 5 # the stream's last lines of the window reach the guard
         # (one awk: a grep finding no act line would fail the pipe)
         c="$({ cat "$GREC.1" "$GREC" 2>/dev/null || true; } | awk -v a="$t0" -v b="$((t1 + 5))" '/"act":\["(trip|alert|log)"/ &&

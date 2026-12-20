@@ -539,7 +539,8 @@ refusal is logged (journal tags `claude-term-editor` with `refused`, `claude-ter
 `bang` for verify's `!` probe, `hook` for a managed hook, `other` for the rest). tmux's own shell is
 `/usr/sbin/nologin`. Whether `!` takes `SHELL` is not documented, so verify proves it on a live window;
 `sudo claude-vm term-check` runs the VM's terminal checks alone (about 3 min, after an install and before
-enable; it writes no stamp, so enable still needs verify). The
+enable; it writes no stamp, so enable still needs verify; it refuses while any session unit is on or an
+install or verify runs, since it puts the guard in maintenance for its run). The
 guard accepts `claude` under the tmux server under systemd for `claude-term@`; a shell between trips it.
 
 **What a stolen phone opens.** With its terminal key: Claude Code in the VM in a repo of `RC_REPOS`, as

@@ -341,7 +341,8 @@ class State:
                 elif rc: walk(v)
         try: j = json.loads(body)
         except (ValueError, RecursionError): return names, unknown
-        walk(j)
+        try: walk(j)
+        except RecursionError: unknown.append('(nested too deep)')    # A140: not looked through to the end: refused, never dropped
         return names, unknown
 
     def rotate(s, j):    # a 2xx refresh reply: written before anything is sent back (plan section 4)

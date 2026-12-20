@@ -457,6 +457,15 @@ test('A137 step 13: a work/poll reply whose packed JSON holds text outside latin
   });
 });
 
+test('A140: an RC reply nested deeper than the proxy looks is refused with a 502 and logged, the connection not dropped', async () => {
+  await inWorld(PROXY, [], async (w) => {
+    const r = await http(w, API, { path: '/v1/environments/env_deep/work/poll', headers: bearer(w.fake.access) });
+    assert.equal(r.status, 502);
+    assert.ok(await until(() => w.events().some((e) => e === 'credential-key-unknown (nested too deep)')), JSON.stringify(w.events()));
+    assert.ok(!w.events().some((e) => e.startsWith('error ')), 'no crash logged');
+  });
+});
+
 test('R32 A96 run 1: --sk-ant-skip drops only the sk-ant-shape check there; a real value in the same folder is still a HIT', async () => {
   await inWorld(PROXY, [], async (w) => {
     const root = join(w.d, 'skroot'), ver = join(root, 'versions');

@@ -2791,14 +2791,22 @@ case "$c" in
     echo "vm-verify-ops: OK: $n verify branches removed from $4; box/pc/verify-$5 at $({ [ ! -f "$FAKE/vm-pc-lost" ] && cat "$FAKE/vm-pc"; } 2>/dev/null || echo none)" ;;
   *"/usr/local/sbin/vm-verify-ops units "*) [ ! -f "$FAKE/units-fail" ] && { [ ! -f "$FAKE/units-fail-rebooted" ] || [ ! -f "$FAKE/rebooted" ]; } ||
     { echo "vm-verify-ops: FAIL: folder trust is not intact"; exit 1; }; echo "vm-verify-ops: OK: units" ;;
-  "systemctl show -p ActiveState --value claude-term@"*) cat "$FAKE/term-state" ;;
+  # term-check's look at every session unit, a blank line between as systemd prints it ($FAKE/rc-state: claude-rc@'s)
+  "systemctl show -p ActiveState --value claude-rc@"*) for u in \${c#systemctl show -p ActiveState --value }; do
+    case "$u" in claude-rc@*) cat "$FAKE/rc-state" 2>/dev/null || echo inactive ;; claude-term@*) cat "$FAKE/term-state" ;; *) echo inactive ;; esac; echo; done ;;
   # a123: the term route's op (its window this second; $FAKE/term-fail: its FAIL; $FAKE/term-act: the guard acts in it)
   # ($FAKE/term-act-late: the VM's clock 10 s behind, its window ends before the act the box's guard records)
   *"/usr/local/sbin/vm-verify-ops term-window "*) n="$(date +%s)"; echo "term-check: PASS attach refuses a bad name"
     m=$n; [ ! -f "$FAKE/term-act-late" ] || m=$((n - 9))
     echo "term-window: guard-window $((m - 1)) $m"
     [ ! -f "$FAKE/term-act" ] && [ ! -f "$FAKE/term-act-late" ] || { mkdir -p "$BOX_ROOT/var/log/claude-vm-guard"; echo '{"time":'"$n"',"act":["alert","mem","x"],"mode":"login"}' >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"; }
-    [ ! -f "$FAKE/term-fail" ] || { echo "vm-verify-ops: FAIL: term route: a window could run a shell"; exit 1; }; echo "vm-verify-ops: OK: term route (31 checks)" ;;
+    # A140: $FAKE/term-planted: a FAIL text quoting a terminal that holds the OK line; term-rc: the OK line, but exit 1;
+    # term-note: a note of the op's cleanup after its OK; term-other: another run sets the guard's mark meanwhile
+    [ ! -f "$FAKE/term-other" ] || touch "$BOX_ROOT/run/selfhost-box/claude-vm-guard.maint"
+    [ ! -f "$FAKE/term-planted" ] || { printf '%s\\n' 'term-check: FAIL options: got x' 'vm-verify-ops: OK: term route (1 checks)' 'vm-verify-ops: FAIL: term route: options'; exit 0; }
+    [ ! -f "$FAKE/term-fail" ] || { echo "vm-verify-ops: FAIL: term route: a window could run a shell"; exit 1; }; echo "vm-verify-ops: OK: term route (31 checks)"
+    [ ! -f "$FAKE/term-note" ] || echo "term-window: NOT removed branch x"
+    [ ! -f "$FAKE/term-rc" ] || exit 1 ;;
   # root's count of crash and core files (the escape drill)
   "sudo find /var/crash /var/lib/apport/coredump /var/lib/systemd/coredump -mindepth 1 2>/dev/null | wc -l") cat "$FAKE/cores" 2>/dev/null || echo 0 ;;
   "test -x /usr/bin/strace") [ ! -f "$FAKE/no-strace" ] ;;
@@ -2926,20 +2934,50 @@ test('A137 term-check: only root, the route on, the units stopped, no install or
   w(f('term-state'), 'active');
   let a = cli(['term-check'], root);
   assert.equal(a.code, 1);
-  assert.match(a.out, /claude-term@selfhost-blueprint\.service is active: this check is for after an install/);
+  assert.match(a.out, /a session unit in the VM is on \(active\): this check is for after an install/);
   assert.deepEqual(acts(), ['systemctl show']);
   w(f('term-state'), 'inactive');
-  w(mark);
-  a = cli(['term-check'], root);
-  assert.match(a.out, /FAIL: an install or a verify is running/);
-  assert.ok(fs.existsSync(mark), 'another run\'s mark stays');
+  // A140 (security review 1): the mark loosens the guard, so never beside any live session, nor another run's mark
+  w(f('rc-state'), 'active');
+  assert.match(cli(['term-check'], root).out, /a session unit in the VM is on \(active\)/);
+  fs.rmSync(f('rc-state'));
+  w(r('var/lib/selfhost-box/claude-vm-enabled'));
+  assert.match(cli(['term-check'], root).out, /FAIL: Claude's sessions are enabled/);
+  fs.rmSync(r('var/lib/selfhost-box/claude-vm-enabled'));
+  assert.ok(!fs.existsSync(mark), 'a refusal sets no mark');
+  for (const min of [0, 20]) {
+    w(mark);
+    fs.utimesSync(mark, Date.now() / 1000 - min * 60, Date.now() / 1000 - min * 60);
+    a = cli(['term-check'], root);
+    assert.match(a.out, /FAIL: an install or a verify is running/, `a mark ${min} min old`);
+    assert.ok(fs.existsSync(mark), 'another run\'s mark stays');
+  }
   fs.rmSync(mark);
+  const LOCK = r('run/selfhost-box/claude-vm-install.lock');
+  w(LOCK);
+  const h = holdLock(LOCK, '-s');
+  try { assert.match(cli(['term-check'], root).out, /FAIL: an install or a verify is running/, 'an install without a mark'); } finally { h(); }
   fs.rmSync(f('log'));
   a = cli(['term-check'], root);
   assert.equal(a.code, 0, a.out);
   assert.equal(tail(a.out), 'term-check: PASS: run verify');
   assert.deepEqual(acts(), ['systemctl show', 'systemctl start', 'term-window', 'systemctl stop']);
   assert.ok(!fs.existsSync(mark) && !fs.existsSync(PASSF()));
+  w(f('term-note'));
+  assert.equal(tail(cli(['term-check'], root).out), 'term-check: PASS: run verify', 'a cleanup note after the verdict');
+  fs.rmSync(f('term-note'));
+  for (const [k, why] of [['term-planted', /FAIL: term-check: vm-verify-ops: FAIL: term route: options$/m], ['term-rc', /^claude-vm: FAIL: term-check: /m]]) {
+    w(f(k));
+    a = cli(['term-check'], root);
+    assert.equal(a.code, 1, k);
+    assert.match(a.out, why);
+    fs.rmSync(f(k));
+  }
+  w(f('term-other'));
+  assert.equal(cli(['term-check'], root).code, 0);
+  assert.ok(fs.existsSync(mark), 'the mark of a verify begun meanwhile stays');
+  fs.rmSync(mark);
+  fs.rmSync(f('term-other'));
   w(f('term-fail'));
   fs.rmSync(f('log'));
   a = cli(['term-check'], root);
@@ -2991,6 +3029,8 @@ test('a123 verify: the phone route\'s checks give term=pass or the first failing
     // (triage 1 fix 6) the window on the box's clock: an act after the VM's window but within the op still fails it
     [() => w(f('term-act-late')), 'guard--no-act-during-the-term-window'],
     [() => w(f('term-act')), 'guard--no-act-during-the-term-window'],
+    [() => w(f('term-planted')), 'VM--the-term-route-on-claude-term-selfhost-blueprint'], // A140: the OK line inside a FAIL text
+    [() => { fs.rmSync(f('term-planted')); w(f('term-rc')); }, 'VM--the-term-route-on-claude-term-selfhost-blueprint'],
     [() => w(f('term-fail')), 'VM--the-term-route-on-claude-term-selfhost-blueprint'],
     [() => fs.appendFileSync(r(PHKEYS), `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'D'.repeat(43)} bare\n`), 'phone-route--every-key-line-restricted'],
     [() => w(r('etc/ssh/sshd_config.d/zz-later.conf'), 'X11Forwarding no\n'), 'phone-route--drop-in-last'],
