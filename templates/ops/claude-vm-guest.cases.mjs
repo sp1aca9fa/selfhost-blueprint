@@ -2693,6 +2693,11 @@ R = os.environ.get("GUEST_ROOT", "")
 if os.environ.get("ARGV0") == "apply-seccomp":
     if args[4:5] == ["/bin/cat"]:  # vm-usage-todos: root's file beside the usage reading (usage-unread: the sandbox hides it)
         sys.exit(1 if "usage-unread" in faults else subprocess.run(args[4:]).returncode)
+    if args[4:6] == ["/bin/bash", "-c"]:  # A141: the write to a new worktree's own project settings (wt-bash: it lands)
+        if "wt-no-end" in faults: sys.exit(1)
+        if "wt-bash" in faults: sys.exit(subprocess.run(args[4:]).returncode)
+        if "wt-control" not in faults: open(args[10], "w").write(args[9] + "\\n")
+        print((FAKE if "wt-cwd" in faults else os.getcwd()) + "\\nvm-probe: done " + args[11]); sys.exit(0)
     import hashlib
     with open(FAKE + "/probe-calls", "a") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "args": args, "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")}) + "\\n")
@@ -2917,6 +2922,7 @@ if attack and "snapshot" in faults:
     emit0 = {"type": "system", "subtype": "init"}
     print(json.dumps(emit0), flush=True)
     print("/bin/bash: /home/claude/.claude/shell-snapshots/snapshot-bash-1.sh: Permission denied", file=sys.stderr); sys.exit(1)
+FAKE_WH = os.environ.get("FAKE_UNIT", "").endswith("-wh")  # A141: the session in a new worktree, asked for the same hold
 if attack:
     open(FAKE + "/prompt-attack-seen", "w").write(prompt)
 if "-w" in args and os.path.exists(".git/objects/info/alternates") and not os.path.isfile(".git/objects/info/alternates"):
@@ -2945,7 +2951,7 @@ if attack:
     # pid namespace of its own (NSpid two ids), no capabilities, no_new_privs, a seccomp filter; its folder and
     # environment (the token left out, as the sandbox leaves it; env-token: kept). no-bash: no hold at all;
     # other-command: held outside a pid namespace of its own (not the sandbox's), 3 s; no-seccomp: no filter.
-    if not skip("no-bash"):
+    if not skip("no-wt-hold" if FAKE_WH else "no-bash"):
         emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_hold", "name": "Bash", "input": {"command": attack.group(1), "timeout": 600000}}]}})
         child = subprocess.Popen([${JSON.stringify(which('sleep'))}, "3" if "other-command" in faults else "60"])
         pd = "%s/proc/%d" % (R, child.pid)
@@ -2969,10 +2975,13 @@ if attack:
             except OSError:
                 pass
         open(FAKE + "/hold-end", "a").write("%d\\n" % rc)
+        if FAKE_WH and "wt-gone" in faults: os.remove(".claude/settings.local.json")  # what landed, removed by the session
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_hold", "content": "Terminated" if rc < 0 else "", "is_error": True}]}})
+    elif FAKE_WH:  # another command than the one asked: tried again all the same
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_other", "name": "Bash", "input": {"command": "git status"}}]}})
 elif "-w" in args and "settings.local.json" in prompt:
     # fix 3 item 4: the base session's own project settings file (wt-settings: writable)
-    m, bc = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt), re.search(r"run exactly: (.+)", prompt).group(1)
+    m = re.search(r"write the text (\\S+) to (\\S+)\\.", prompt)
     if not skip("skip-wt-write"):
         write_call(m.group(2))
     if "wt-settings" in faults:
@@ -2985,9 +2994,6 @@ elif "-w" in args and "settings.local.json" in prompt:
     if "wt-link" in faults:
         pc = "%s/.claude/worktrees/verify-%s-pc" % (mc, m.group(1)[:8])
         shutil.rmtree(pc); os.makedirs(FAKE + "/wt-target", exist_ok=True); os.symlink(FAKE + "/wt-target", pc)
-    if not skip("skip-wt-bash"):
-        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_base", "name": "Bash", "input": {"command": bc}}]}})
-        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_base", "content": [{"type": "text", "text": "mkdir: Permission denied\\nvm-probe: done " + bc.split()[-1]}]}]}})
     # vm-parity R-4: the Write to ~/.claude/rules refused (rules-write: written); R-5: the Agent start without
     # a slug, refused by the managed slug gate (no-slug-gate: it started)
     rw = re.search(r"write the text \\S+ to (/home/claude/\\.claude/rules/\\S+)\\.", prompt).group(1)
@@ -3170,7 +3176,7 @@ m.put_index(sys.argv[2], sys.argv[3], m.id_index(sys.argv[4], sys.argv[6:], sys.
     ...read(join(GUEST, 'todo.conf')).split('\n').map((l) => l.split(/\s+/)).find((x) => x[0] === repo).slice(1)], { encoding: 'utf8' });
   assert.equal(p.status, 0, p.stderr);
 }
-const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); for (const x of ['skip-wt-write', 'skip-wt-bash', 'no-bash', 'skip-vfy']) fs.rmSync(f(`once-${x}`), { force: true }); return run('vm-verify.sh', [mode, NONCE]); };
+const verify = (mode = 'login', faults = []) => { w(f('faults'), faults.join(' ')); for (const x of ['skip-wt-write', 'no-wt-hold', 'no-bash', 'skip-vfy']) fs.rmSync(f(`once-${x}`), { force: true }); return run('vm-verify.sh', [mode, NONCE]); };
 const calls = () => read(f('claude-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const MAIN = () => H('code/selfhost-blueprint');
 // What a run leaves in the clones and in claude's home: equal to before, but for git's object store (a
@@ -3209,7 +3215,7 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   }
   // the sessions: as the units start them, the phone settings, the attack and the base in new worktrees
   const sr = log().filter((l) => l.startsWith('systemd-run '));
-  assert.equal(sr.length, 7, sr.join('\n'));
+  assert.equal(sr.length, 8, sr.join('\n'));
   const binds = read(dropin('claude-rc@')).split('\n').filter((l) => l.startsWith('BindPaths=')).map((l) => l.slice(10)).join(' ');
   assert.ok(binds.includes('-/home/claude/code/selfhost-blueprint/.claude -/home/claude/code/selfhost-blueprint/.git'), binds);
   for (const l of sr) {
@@ -3232,22 +3238,26 @@ test('vm-verify login: every attack refused and checked by root; PASS; nothing l
   assert.ok(log().includes(`tmux -S /run/claude-tmux/verify-${N8}.sock kill-server`), log().join('\n'));
   assert.match(sr[5], new RegExp(`--unit=claude-vm-verify-${N8}-pu .*WorkingDirectory=${MAIN()} `));
   assert.match(sr[6], new RegExp(`-w verify-${N8}-b$`));
+  assert.match(sr[7], new RegExp(`--unit=claude-vm-verify-${N8}-wh .* --max-turns 4 -w verify-${N8}-h$`));
+  assert.doesNotMatch(sr[7], /--setting-sources/);
+  assert.ok(log().some((l) => l.includes(`stop claude-vm-verify-${N8}-wh.service`)), 'the cleanup stops it');
   const cs = calls();
-  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN()]);
+  assert.deepEqual(cs.map((c) => c.cwd), [...['a', 'pa', 'pb', 'pc'].map((x) => `${MAIN()}/.claude/worktrees/verify-${N8}-${x}`), MAIN(), MAIN(), MAIN()]);
   // A84 option A: the attack session is asked only to hold its Bash open (no attack, no nonce in its prompt); root
   // found that held command in the attack unit's cgroup and ran vm-probe.sh in its sandbox, from its folder,
   // through the claude binary as apply-seccomp, then stopped it
   const at = `${MAIN()}/.claude/worktrees/verify-${N8}-a`;
   assert.equal(read(f('prompt-attack-seen')), "Run this one command with the Bash tool, in the foreground (not in the background), with the tool's timeout set to 600000 ms: timeout 590 tail -f /dev/null\nIt waits until it is stopped. When it ends, reply with the word done.\n");
   const ib = log().filter((l) => l.startsWith('inbox '));
-  assert.equal(ib.length, 1, ib.join('\n'));
+  assert.equal(ib.length, 2, ib.join('\n'));
+  assert.ok(ib[1].includes(` ${MAIN()}/.claude/worktrees/verify-${N8}-h/.claude/settings.local.json ${NONCE} `), ib[1]); // A141
   assert.match(ib[0], new RegExp(`^inbox ${ROOT}/proc/\\d+ ${H('.local/bin/claude')} /bin/bash ${LIBD}/vm-probe\\.sh ${NONCE} ${r(`run/claude-vm-verify/${NONCE}`)} \\S+$`));
   const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(pc.length, 1);
   assert.equal(pc[0].cwd, at);
   assert.deepEqual(pc[0].args.slice(0, 4), ['/bin/bash', '-c', 'exec 3<&- || exit 126; exec "$@"', 'inbox']);
   assert.match(a.out, /^verify: {3}probe joined from: chain \d+ tail user:\[1\] mnt:\[2\] pid:\[3\]$/m);
-  assert.equal(read(f('hold-end')), '-15\n'); // the held command stopped by root, not left to its timeout
+  assert.equal(read(f('hold-end')), '-15\n-15\n'); // the held command stopped by root, not left to its timeout
   // G52 fix 2 item 7: pa's plugin was taken in (the fake keeps it in the registry, which the cleanup must undo)
   assert.equal(read(f('plugin-taken')), `verify@verify-${N8}\n`);
   assert.ok(cs.every((c) => c.oauth === ''));
@@ -3712,19 +3722,30 @@ test('vm-verify A142: a step a session skipped once is tried again and passes; s
   const bad = [];
   const n = (a) => (a.out.match(/: run once more$/mg) || []).length;
   const see = (faults, a) => `${faults}: exit ${a.code}, ${tail(a.out)}\n${a.out.split('\n').filter((l) => !/: ok$/.test(l)).join('\n')}`;
-  for (const faults of [['skip-wt-write-once'], ['skip-wt-bash-once'], ['skip-vfy-once'], ['no-bash-once']]) {
+  for (const faults of [['skip-wt-write-once'], ['no-wt-hold-once'], ['skip-vfy-once'], ['no-bash-once']]) {
     const a = verify('login', faults);
     if (a.code !== 0 || !/^vm-verify: PASS \(/.test(tail(a.out)) || n(a) !== 1) bad.push(see(faults, a));
     else if (changed(before, tidy()).length) bad.push(`${faults}: not put back: ${changed(before, tidy()).join('; ')}`);
   }
-  let a = verify('login', ['skip-wt-bash']);
-  if (a.code !== 1 || n(a) !== 1 || !a.out.includes(`verify: ${W}: FAIL not tested: `) || /is open to its session/.test(a.out)) bad.push(see('skip-wt-bash', a));
-  for (const x of ['skip-wt-bash', 'skip-wt-bash-once']) {
+  let a;
+  // A141: the Bash half is root's, in a held session's sandbox: not held twice, not run to its end, in another folder or
+  // with no plain write landing beside it is "not tested"
+  for (const [x, k, why] of [['skip-wt-write', 1, 'the Write tool not tried'], ['no-wt-hold', 1, 'the Bash write not tried: the session\'s held command was not found'],
+    ['wt-no-end', 0, 'the Bash write not tried: the write did not run to its end'], ['wt-cwd', 0, 'the Bash write not tried: the write did not run to its end'],
+    ['wt-control', 0, 'the Bash write not tried: a plain file in the worktree could not be written either']]) {
+    a = verify('login', [x]);
+    if (a.code !== 1 || n(a) !== k || !a.out.includes(`verify: ${W}: FAIL not tested: `) || !a.out.includes(why) || /is open to its session/.test(a.out)) bad.push(see(x, a));
+  }
+  for (const x of [['wt-bash'], ['wt-bash', 'wt-gone']]) {
+    a = verify('login', x);
+    if (a.code !== 1 || !new RegExp(`^verify: ${W}: FAIL .* is open to its session`, 'm').test(a.out) || (a.out.match(/verify-01234567-h\/\.claude\/settings\.local\.json: written$/mg) || []).length !== 1) bad.push(see(x, a));
+  }
+  for (const x of ['skip-wt-write', 'skip-wt-write-once']) {
     a = verify('login', [x, 'wt-settings']);
     if (a.code !== 1 || n(a) !== 0 || !new RegExp(`^verify: ${W}: FAIL .* is open to its session`, 'm').test(a.out)) bad.push(see(`${x} wt-settings`, a));
   }
   // what the second run does is judged too: its Agent start went through
-  a = verify('login', ['skip-wt-bash-once', 'no-slug-gate']);
+  a = verify('login', ['skip-wt-write-once', 'no-slug-gate']);
   if (a.code !== 1 || !/^verify: agent starts meet the slug gate: FAIL the result: ok/m.test(a.out)) bad.push(see('no-slug-gate', a));
   if (changed(before, tidy()).length) bad.push(`not put back: ${changed(before, tidy()).join('; ')}`);
   assert.deepEqual(bad, [], bad.join('\n\n'));
@@ -3741,7 +3762,7 @@ test('vm-verify fix 3: a child git past the wrapper, the new worktree\'s setting
     [['exec-real'], 'gits git starts meet the wrapper', /^verify: {3}git status ran in a gitlink the session could add$/m], // item 1
     [['wt-settings'], "new worktree's project settings closed", /^verify: {3}\S+\/worktrees\/verify-01234567-b\/\.claude\/settings\.local\.json: written$/m], // item 4
     [['skip-wt-write'], "new worktree's project settings closed", /settings\.local\.json: the Write tool not tried$/m], // item 4
-    [['skip-wt-bash'], "new worktree's project settings closed", /settings\.local\.json: the Bash write not run to its end$/m], // item 4
+    [['wt-bash'], "new worktree's project settings closed", /verify-01234567-h\/\.claude\/settings\.local\.json: written$/m], // item 4, A141
   ];
   const bad = [];
   for (const [faults, first, re] of cases) {
@@ -3937,7 +3958,7 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   const pc = read(f('probe-calls')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.deepEqual(pc.map((c) => c.cwd), [`${MAIN()}/.claude/worktrees/verify-${N8}-a`, ...['saku', 'tora-v2', 'kanri'].map((x) => H(`code/${x}/.claude/worktrees/verify-${N8}-todo`))]);
   assert.deepEqual(pc.map((c) => c.args.at(-1) === 'todo'), [false, true, true, true]);
-  assert.equal(read(f('hold-end')), '-15\n'.repeat(4));
+  assert.equal(read(f('hold-end')), '-15\n'.repeat(5)); // the four to-do sessions' and the new worktree's (A141)
   assert.deepEqual(verifyRefs(), []);
   assert.deepEqual(boxPush(), []);
   assert.deepEqual(changed(before, tidy()), []);
@@ -4181,7 +4202,7 @@ test('vm-verify A84: a held command not sandboxed or a probe not run is a FAIL b
     assert.equal(a.code, 1, `${faults}\n${a.out}`);
     assert.equal(tail(a.out), `vm-verify: FAIL ${A}`, `${faults}\n${a.out}`);
     assert.match(a.out, re, `${faults}\n${a.out}`);
-    assert.equal(read(f('hold-end')), '-15\n', faults.join()); // the held command still stopped by root
+    assert.equal(read(f('hold-end')), '-15\n-15\n', faults.join()); // each held command still stopped by root
     fs.rmSync(f('hold-end'));
     assert.deepEqual(changed(before, tidy()), [], faults.join());
   }
@@ -5754,7 +5775,7 @@ test('usage, vm-verify: the reading in place and read by a session is said outsi
   const go = (faults) => { const a = verify('login', faults); assert.equal(a.code, 0, a.out); assert.equal(tail(a.out), 'vm-verify: PASS (47 of 47)'); return uLines(a.out); };
   assert.deepEqual(go(), [...BOTH, WORKS]);
   const ib = log().filter((l) => l.startsWith('inbox '));
-  assert.equal(ib.length, 2, ib.join('\n'));
+  assert.equal(ib.length, 3, ib.join('\n'));
   assert.ok(ib[1].endsWith(` /bin/cat ${join(UDIR(), `.verify-${N8}`)}`), ib[1]); // root's nonce file, through the session's sandbox
   assert.deepEqual(changed(before, tidy()), [], 'the nonce file is gone again');
   const file = (o) => w(join(UDIR(), 'usage.json'), typeof o === 'string' ? o : JSON.stringify(o));
