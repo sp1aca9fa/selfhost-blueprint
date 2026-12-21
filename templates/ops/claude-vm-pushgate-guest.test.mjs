@@ -1040,6 +1040,24 @@ test('todo-file A142: form errors leave no ref; 60 a day; old refs go only after
   no(['new', 'step', 'W', 'Over'], '', /^todo-file: 60 entries today already: put the rest in your reply$/m);
 });
 
+test('todo-file A142: --verify always takes the tap\'s route, the box\'s confirmation fresh or not; without it the same entry goes with no tap', () => {
+  layout();
+const vd = () => [GD['saku-private'], C('saku/.git'), BP()].flatMap(vt);
+  for (const fresh of [false, true]) {
+    if (fresh) stamp();
+    const v = tf(WT('saku'), ['--verify', '0123abcd', 'new', 'comment', 'A', 'verify 0123abcd', '--for', 'global'], '0123abcd\n');
+    assert.equal(v.status, 0, v.stderr);
+    assert.match(v.stdout, /^todo-file: verify-0123abcd-todo-[0-9]{10}-[0-9a-f]{16} [0-9a-f]{12} in saku-private\n$/, `fresh ${fresh}`);
+    const b = tf(WT('selfhost-blueprint'), ['--verify', '0123abcd', 'new', 'comment', 'A', 'verify 0123abcd'], '0123abcd\n');
+    assert.deepEqual([b.status, b.stdout, b.stderr], [1, '', 'todo-file: no list reachable from here: put it in your reply\n'], `fresh ${fresh}`);
+    assert.deepEqual(vd(), [], `fresh ${fresh}`);
+  }
+  const p = tf(WT('selfhost-blueprint'), ['new', 'comment', 'A', 'For real', '--no-wait'], 'x\n');
+  assert.equal(p.status, 0, p.stderr);
+  assert.match(p.stdout, /no tap needed/);
+  assert.equal(vd().length, 1);
+});
+
 test('todos and todo-ok A142: 21 finished entries never hide a new one; 20 at a time, oldest first; an unreadable one is named; only todo-ok sets the stamp; --verify-direct is never asked for', () => {
   const gd = join(vmdir('app'), '.git'), t = now();
   const put = (k, input) => gdo(gd, 'update-ref', `refs/vm-todo/${k}`, putBlob(gd, input));

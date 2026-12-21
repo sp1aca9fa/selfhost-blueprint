@@ -3951,7 +3951,13 @@ test('vm-verify part 2b: todo-file in each list\'s session, checked by root and 
   const before = tidy();
   // A125 round 4: run as on the VM, where claude cannot search root's folder (git once failed there: "failed to stat '<sha>'")
   w(f('claude-cwd-locked'), runDir());
+  // the first real install (2026-12-21): the box had confirmed the route with no tap minutes before, and the calls meant
+  // for the tap's route took the other one. As on the VM: confirmed just now for this run, not for the ones after it.
+  const conf = r('var/lib/claude-vm-push/results/.todo-direct');
+  w(conf, '');
   const a = verify();
+  assert.ok(fs.existsSync(conf));
+  fs.rmSync(conf);
   for (const n of fs.readdirSync(f('.'))) if (n.startsWith('locked.')) fs.chmodSync(f(n), 0o755);
   fs.rmSync(f('claude-cwd-locked'));
   assert.equal(a.code, 0, a.out);

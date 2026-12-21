@@ -50,8 +50,8 @@ todo.conf's row whose first path is global-actions.md. It is marked: a header li
 "vm-todo for global: ..."; each project's PC filer forwards it, the global list's filer files it. A session whose own
 list is that row writes it unmarked, today's form byte for byte (R5): no marked entry ever sits in the global repo.
 
---verify <8 hex> (vm-verify only, hidden): the ref is refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync
-never carries it; no push gate check, no push-request.
+--verify <8 hex> (vm-verify only, hidden): the tap's route whatever the stamp says; the ref is
+refs/heads/verify-<n8>-todo-<key>, not vm/, so the box sync never carries it; no push gate check, no push-request.
 
 --verify-direct <8 hex> (vm-verify only, hidden): the route without a tap whatever the stamp says, the ref
 refs/vm-todo-verify/<n8>-<key>, which the box never asks for; no wait.
@@ -569,7 +569,8 @@ def file_entry(args, verify, forced=False, wait=True):
         usage(2)
     if target is not None and target != "global":
         die("--for takes only the value global")
-    direct = direct_route(cmd, bool(target), forced)
+    # --verify tries the tap's route, also while the box files with no tap (--verify-direct tries that one)
+    direct = None if verify and not forced and cmd in ("new", "note") else direct_route(cmd, bool(target), forced)
     if direct:
         glst, gpaths, me, g = direct
         head = entry_head(args, copy_of(glst, gpaths), "the global list", strict=False)[0]

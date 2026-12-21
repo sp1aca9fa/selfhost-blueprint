@@ -2062,7 +2062,7 @@ def selftest_live():
         lk = os.open(LIVE_HOME + '/run.lock', os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         lk = None
-    for _ in range(120 if lk is not None else 0):
+    for _ in range(300 if lk is not None else 0):  # a tick with its to-do step (T_TODO) and a push can go past 2 minutes
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
@@ -2070,7 +2070,7 @@ def selftest_live():
             time.sleep(1)
     else:
         if lk is not None:
-            fail(1, 'a live tick held the lock for 2 minutes: nothing tested, try again')
+            fail(1, 'a live tick held the lock for 5 minutes: nothing tested, try again')
     before = live_marks(LIVE_HOME)
     d = f'{LIVE_HOME}/selftest-{secrets.token_hex(4)}'
     os.mkdir(d, 0o700)

@@ -1074,7 +1074,7 @@ case "$cmd" in
     # Step 5c (W99 plan 5.4, R5): with PUSHGATE=on, the push gate's own five cases in a separate test root as
     # claude-push (claude-push.py selftest), the live passkeys, counters and requests unchanged.
     if [ "${#FAILED[@]}" = 0 ] && [ "$PUSHGATE" = on ]; then
-      o="$(timeout 1200 python3 -I "$SRC/claude-push.py" selftest 2>&1)" || true
+      o="$(timeout 1320 python3 -I "$SRC/claude-push.py" selftest 2>&1)" || true
       clean <<<"$o" | grep -E '^(selftest |claude-push selftest: |live state )' || true
       grep -qx 'claude-push selftest: PASS (9 of 9)' <<<"$o" && [ "$(tail -1 <<<"$o")" = "live state unchanged" ] && x=0 || x=1
       check "pushgate ok|bad-signature|replay|moved-target|trust|private-content" "$x" "$(tail -1 <<<"$o" | clean)"
