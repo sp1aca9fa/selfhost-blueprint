@@ -76,6 +76,10 @@ echo "Stopped the timers (they return at the next boot): $(list "${STOPPED[@]}")
 
 start="$(date +%s)" last=0
 check_running
+if [ ${#running[@]} -gt 0 ]; then
+  if [ -t 0 ]; then then_what="then asks whether to stop what still runs"; else then_what="then gives up (no terminal to ask on)"; fi
+  echo "Jobs are running: waits for them until $(date -d "+$WAIT_MIN min" +%H:%M) at most ($WAIT_MIN min), $then_what"
+fi
 while [ ${#running[@]} -gt 0 ] && [ $(($(date +%s) - start)) -lt $((WAIT_MIN * 60)) ]; do
   now="$(date +%s)"
   if [ $((now - last)) -ge 60 ]; then echo "Waiting ($((now - start)) s): ${running[*]}" && last="$now"; fi

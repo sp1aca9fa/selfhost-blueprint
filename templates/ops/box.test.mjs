@@ -264,7 +264,7 @@ test('box-stop runs the hook after the apps stop and before sync; a shutdown TER
 
 // Every abort starts again what it stopped: [case, setup, exit code, output, apps stopped by then].
 const ABORTS = [
-  ['a job still runs and nobody says yes', () => w(f('sd/myapp-daily.service.state'), 'active\n'), 75, /Still running: myapp-daily.service\.[\s\S]*jobs still run: nothing was shut down/, ''],
+  ['a job still runs and nobody says yes', () => w(f('sd/myapp-daily.service.state'), 'active\n'), 75, /Jobs are running: waits for them until \d\d:\d\d at most \(\d+ min\), then gives up \(no terminal to ask on\)[\s\S]*Still running: myapp-daily.service\.[\s\S]*jobs still run: nothing was shut down/, ''],
   ['the hook exits 75', () => w(f('hook-rc'), '75\n'), 75, /said no \(exit 75\): nothing was shut down/, ' myapp-app.service'],
   ['the hook exits 3', () => w(f('hook-rc'), '3\n'), 1, /said no \(exit 3\): nothing was shut down/, ' myapp-app.service'],
   ['the reboot fails', () => w(f('act-fail')), 1, /systemctl reboot failed/, ' myapp-app.service'],

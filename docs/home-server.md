@@ -191,7 +191,7 @@ An app that crash-loops after its first check passed leaves the box up: restart 
 
 `sudo box-stop --poweroff` (or `--reboot`, or `--stop-only` to keep the box on) stops every app on
 the box safely; it is installed with the reboot window (section 7). It stops the app timers and
-apt's timers, waits up to `--wait` minutes (default 15) for running jobs and apt, asks before
+apt's timers, waits up to `--wait` minutes (default 15; it says until when) for running jobs and apt, asks before
 stopping a job still running (no terminal means no; apt never), stops the apps, syncs, then acts.
 Any abort starts again what it stopped; exit 75 means something still ran. `--dry-run` shows the
 steps; `--check` shows what it found or why it refuses.
