@@ -1,22 +1,22 @@
 #!/bin/bash
 # vm-update <commit> [--installer-read=<id>]: puts a pushed blueprint commit on Claude's VM, in one go and one log.
 #   1 push private/ and main   2 move the base copy   3 copy the files to the box   4 install   5 verify   6 enable
-# Asks for the ssh passphrase once (ssh-unlock; not at all in an unlocked terminal) and the box's sudo password once
-# (one sudo holds 4 to 6), both in the first minutes; then about 1 hour alone, the PC awake. Stops at the first step that fails
+# Asks for the ssh passphrase (ssh-unlock; not at all in an unlocked terminal) and the box's sudo password (box-sudo.sh)
+# once each, both at the start, before anything is done; then about 1 hour alone, the PC awake. Stops at the first step that fails
 # and says which; verify's FAIL means no enable. Safe to run again: each step looks first.
-# The log: <blueprint>/run-logs/vm-update-<time>.log (run-log). Linked as ~/.local/bin/vm-update, to the base copy:
+# The log: <blueprint>/run-logs/vm-update-<time>.log. Linked as ~/.local/bin/vm-update, to the base copy:
 # a Claude session cannot change what runs here, only the owner's push can. `main` is read whole before it runs.
 set -u
 say() { printf '\nvm-update: %s\n' "$*"; }
 stop() { say "STOPPED at step $step of 6: $*"; echo 'vm-update: tell Claude "vm-update, check the logs"'; exit 1; }
 
-# Runs on the box as root, under one sudo.
+# Runs on the box as root, under one sudo (box_script).
 box_part() { cat <<'BOX'
 set -u
 say() { printf "\nvm-update: %s\n" "$*"; }
 out="$(mktemp)" || exit 1
 trap 'rm -f -- "$out"' EXIT
-run() { "$@" 2>&1 | tee "$out"; return "${PIPESTATUS[0]}"; }
+run() { "$@" 2>&1 | tee -p "$out"; return "${PIPESTATUS[0]}"; }
 end() { say "STOPPED at step $1 of 6 ($2)"; echo "vm-update: the lines that count:"
   grep -aE 'FAIL|ALARM|HIT|NOT WORKING|cause:' "$out" | tail -n 25; exit 1; }
 say "step 4 of 6: install (up to 20 min; $(date +%H:%M))"
@@ -39,14 +39,14 @@ BOX
 }
 
 main() {
-  local self base main sha read=() step=1 q
+  local self base main sha read=() step=1 s
   self="$(readlink -f "$0")"; base="$(cd "$(dirname "$self")/../.." && pwd -P)"
   [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]] && sha="$1" || { echo "usage: vm-update <commit, 40 characters> [--installer-read=<id>]" >&2; exit 2; }
   case "${2:-}" in '') ;; --installer-read=*) read=("$2") ;; *) echo "vm-update: unknown option $2" >&2; exit 2 ;; esac
   main="$(git -C "$base" config claudebase.main)" && [ -d "$main/.git" ] || { echo "vm-update: run the base copy's script (~/.local/bin/vm-update), not $self" >&2; exit 2; }
-  if [ -z "${VM_UPDATE_LOGGED:-}" ]; then
-    exec run-log vm-update env VM_UPDATE_LOGGED=1 "$(dirname "$self")/ssh-unlock.sh" "$self" "$@"; fi
-
+  . "$(dirname "$self")/box-sudo.sh" || exit 1
+  box_start vm-update "$self" "$@"
+  say "both passwords are in: you can leave (about 1 hour, the PC awake)"
   say "step 1 of 6: push ($(date +%H:%M))"
   [ "$(git -C "$main" rev-parse --verify -q refs/heads/main)" = "$sha" ] ||
     stop "main is not at ${sha:0:7} any more (a newer commit came): ask Claude for the new line; nothing pushed"
@@ -59,10 +59,9 @@ main() {
   ssh box 'chmod -R u+w ~/claude-vm-src 2>/dev/null; rm -rf ~/claude-vm-src' || stop "clearing the old copy on the box"
   scp -rq "$base/templates/ops/claude-vm" box:claude-vm-src || stop "the copy to the box"
   ssh box 'chmod -R u+w ~/claude-vm-src' || stop "the copy's rights on the box"
-  step=4; q="$(box_part)"; q="${q//\'/\'\\\'\'}"
-  say "the box's sudo password next, once; after it you can leave (the PC awake)"
-  ssh -o ServerAliveInterval=30 -t box "sudo bash -c '$q' vm-update ~/claude-vm-src/install.sh"; s=$?
-  [ "$s" != 255 ] || stop "or later: the connection to the box dropped; run the same line again"
+  step=4; box_script vm-update "$(box_part)" '~/claude-vm-src/install.sh'; s=$?
+  box_forget
+  [ "$s" != 255 ] || stop "or later: the connection to the box dropped; the step it was in goes on to its end there, no later one starts: run the same line again in about 40 minutes"
   [ "$s" = 0 ] || echo 'vm-update: tell Claude "vm-update, check the logs"'
   exit "$s"
 }

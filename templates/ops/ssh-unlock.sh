@@ -7,7 +7,7 @@
 # is up. Nothing is saved: the key sits in the memory of an ssh-agent started for this shell alone, whose socket is a
 # private folder in ~/.ssh. Claude's sessions cannot use it: their commands see no ~/.ssh and may open no such socket
 # (docs/main-pc.md). A program you start yourself in the unlocked terminal can, so start Claude Code in another one.
-# The box's own sudo password is another password and is still asked. Linked as ~/.local/bin/ssh-unlock, to the base copy.
+# The box's own sudo password is another password, asked by the step scripts themselves (box-sudo.sh). Linked as ~/.local/bin/ssh-unlock, to the base copy.
 set -u
 say() { echo "ssh-unlock: $*" >&2; }
 

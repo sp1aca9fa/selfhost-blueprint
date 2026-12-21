@@ -1,6 +1,6 @@
 #!/bin/bash
 # vm-logs [hours]: collects what Claude needs when a phone session hangs or the VM misbehaves (default: the last 2 hours)
-# into one log, run-logs/vm-logs-<time>.log. Reads only; changes nothing. ssh passphrase once, the box's sudo password once.
+# into one log, run-logs/vm-logs-<time>.log. Reads only; changes nothing. Asks the ssh passphrase and the box's sudo password at the start.
 # Sign-in texts (sk-ant-...) are blanked. Linked as ~/.local/bin/vm-logs, to the base copy.
 set -u
 box_part() { cat <<'BOX'
@@ -46,11 +46,11 @@ part "VM: errors in the journal"; vm "sudo -n journalctl -p warning --since=-${h
 BOX
 }
 main() {
-  local self h="${1:-2}" q
+  local self h="${1:-2}"
   [[ "$h" =~ ^[1-9][0-9]?$ ]] || { echo "usage: vm-logs [hours, 1 to 99]" >&2; exit 2; }
   self="$(readlink -f "$0")"
-  if [ -z "${VM_LOGS_LOGGED:-}" ]; then exec run-log vm-logs env VM_LOGS_LOGGED=1 "$(dirname "$self")/ssh-unlock.sh" "$self" "$h"; fi
-  q="$(box_part)"; q="${q//\'/\'\\\'\'}"
-  ssh -o ServerAliveInterval=30 -t box "sudo bash -c '$q' vm-logs $h" && echo 'vm-logs: done; tell Claude "check vm-logs"'
+  . "$(dirname "$self")/box-sudo.sh" || exit 1
+  box_start vm-logs "$self" "$h"
+  box_script vm-logs "$(box_part)" "$h" && echo 'vm-logs: done; tell Claude "check vm-logs"'
 }
 main "$@"; exit
