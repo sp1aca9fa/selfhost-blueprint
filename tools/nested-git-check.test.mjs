@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BUDGET_MS, HEAD_OFF, INCOMPLETE, OFF, STATE_DIR, protectedPaths, reason, scan } from './nested-git-check.mjs';
+import { BUDGET_MS, HEAD_OFF, INCOMPLETE, OFF, STATE_DIR, VM_DIR, protectedPaths, reason, scan, vmList, vmLoad, vmPolicy } from './nested-git-check.mjs';
 
 // Every tree is a throwaway under $TMPDIR; HOME points there, so the real settings are never read.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'nested-git-test-')));
@@ -275,4 +275,158 @@ describe('hook and modes', () => {
     const r = run(['--list']); assert.equal(r.status, 2); assert.match(r.stdout, /error/);
   });
   it('an unknown argument exits 2', () => assert.equal(run(['--x']).status, 2));
+});
+
+// W140: VM mode, the git wrapper's list ("<inode> TAB git|tree TAB <path>") instead of the settings.
+describe('VM mode (W140)', () => {
+  const ino = (p) => String(lstatSync(p, { bigint: true }).ino);
+  // A recorded repo R (its .git and .claude as record_gitdirs writes them) and the list file.
+  const vmSetup = () => {
+    const R = join(H, 'code', 'r'); repo(R); mk(join(R, '.claude'));
+    return R;
+  };
+  const record = (lines) => { const f = join(H, 'gitdirs'); mk(f, lines.map((l) => `${l}\n`).join('')); return f; };
+  const git = (p, i = ino(p)) => `${i}\tgit\t${p}`;
+  const tree = (p) => `${ino(p)}\ttree\t${p}`;
+  const vmScan = (lines) => scan(vmPolicy(readFileSync(record(lines), 'utf8')));
+  const base = (R) => [git(join(R, '.git')), tree(join(R, '.claude'))];
+
+  it('passes the recorded repos, a nested one too; the settings are not read', () => {
+    const R = vmSetup(); const P = join(R, 'private'); repo(P);
+    settings([]); // nothing protected on the PC's terms
+    assert.deepEqual(vmScan([...base(R), git(join(P, '.git'))]), []);
+  });
+  it('a repo the settings protect but the list does not record is not scanned', () => {
+    const R = vmSetup(); settings([join(R, '.git', 'commondir')]); mk(join(R, 'x', '.git'));
+    assert.deepEqual(vmScan([]), []);
+  });
+  it('refuses a planted .git folder and a bare-shaped folder in a recorded repo', () => {
+    const R = vmSetup();
+    mk(join(R, 'a', 'b', '.git'));
+    for (const d of ['b.git', 'c']) { mk(join(R, d, 'HEAD'), 'ref: refs/heads/main\n'); mk(join(R, d, 'objects')); mk(join(R, d, 'refs')); }
+    assert.deepEqual(vmScan(base(R)), [join(R, 'a', 'b', '.git'), join(R, 'b.git'), join(R, 'c')]);
+  });
+  it('an unrecorded nested repo is flagged like any planted .git', () => {
+    const R = vmSetup(); repo(join(R, 'other'));
+    assert.deepEqual(vmScan(base(R)), [join(R, 'other', '.git')]);
+  });
+  it('refuses a recorded .git folder whose inode differs (replaced), top-level or nested, once each', () => {
+    const R = vmSetup(); const P = join(R, 'private'); repo(P);
+    const old = ino(join(P, '.git'));
+    renameSync(join(P, '.git'), join(H, 'moved')); repo(P);
+    assert.notEqual(ino(join(P, '.git')), old);
+    assert.deepEqual(vmScan([...base(R), git(join(P, '.git'), old)]), [join(P, '.git')]);
+    // the top-level one: flagged itself, and its tree is still scanned (review finding 2)
+    assert.deepEqual(vmScan([git(join(R, '.git'), '1'), git(join(P, '.git'))]), [join(R, '.git')]);
+    mk(join(R, 'x', '.git'));
+    assert.deepEqual(vmScan([git(join(R, '.git'), '1'), git(join(P, '.git'))]), [join(R, '.git'), join(R, 'x', '.git')]);
+  });
+  it('a recorded .git that is now a link, a file or gone is flagged; a gone one\'s tree is still scanned', () => {
+    const R = vmSetup(); const S = join(H, 's'); repo(S); const G = join(H, 'g'); repo(G);
+    const sIno = ino(join(S, '.git'));
+    rmSync(join(S, '.git'), { recursive: true }); symlinkSync(join(G, '.git'), join(S, '.git'));
+    const F = join(H, 'f'); mk(join(F, '.git'), 'gitdir: /x\n');
+    const gone = join(H, 'gone', '.git');
+    const L = [...base(R), git(join(S, '.git'), sIno), git(join(F, '.git'), '5'), git(gone, '6')];
+    assert.deepEqual(vmScan(L), [join(F, '.git'), gone, join(S, '.git')]);
+    mk(join(H, 'gone', 'y', '.git')); // review finding 1: planted in the repo whose .git was moved away
+    assert.deepEqual(vmScan(L), [join(F, '.git'), gone, join(H, 'gone', 'y', '.git'), join(S, '.git')]);
+    mk(join(H, 'gone', 'z', '.git'), 'gitdir: /evil\n'); // re-review N1: a .git file there is flagged, no throw
+    assert.deepEqual(vmScan(L), [join(F, '.git'), gone, join(H, 'gone', 'y', '.git'), join(H, 'gone', 'z', '.git'), join(S, '.git')]);
+  });
+  it('passes a recorded submodule .git file; an unrecorded, replaced or linked-around module is flagged', () => {
+    const R = vmSetup(); const S = join(R, 'collectors', '.git'); const M = join(R, '.git', 'modules', 'collectors');
+    mk(S, 'gitdir: ../.git/modules/collectors\n'); mk(join(M, 'config'), '[core]\n\tbare = false\n\tworktree = ../../../collectors\n');
+    assert.deepEqual(vmScan([...base(R), git(M)]), []);
+    // review finding 5: a .git file elsewhere naming the module is flagged; so is a module with no worktree
+    const E = join(R, 'evil', '.git'); mk(E, 'gitdir: ../.git/modules/collectors\n');
+    assert.deepEqual(vmScan([...base(R), git(M)]), [E]);
+    rmSync(join(R, 'evil'), { recursive: true });
+    mk(join(M, 'config'), '[core]\n\tbare = false\n');
+    assert.deepEqual(vmScan([...base(R), git(M)]), [S]);
+    mk(join(M, 'config'), '[core]\n\tworktree = ../../../collectors\n');
+    assert.deepEqual(vmScan([...base(R), git(M, '1')]), [S]);
+    assert.deepEqual(vmScan(base(R)), [S]);
+    // a recorded module of another repo is not this one's
+    const O = join(H, 'code', 'o'); repo(O); const OM = join(O, '.git', 'modules', 'c'); mk(OM);
+    mk(S, `gitdir: ${OM}\n`);
+    assert.deepEqual(vmScan([...base(R), git(join(O, '.git')), git(OM)]), [S]);
+    // `l/..` through a link goes where the OS goes, not where the text reads
+    mk(join(H, 'elsewhere', 'x')); mk(join(H, 'elsewhere', '.git', 'modules', 'collectors'));
+    symlinkSync(join(H, 'elsewhere', 'x'), join(R, 'l'));
+    mk(S, 'gitdir: ../l/../.git/modules/collectors\n');
+    assert.deepEqual(vmScan([...base(R), git(M)]), [S, join(R, 'l')]); // the outward link too
+  });
+  it('passes a linked worktree in git\'s shape; a broken one is flagged', () => {
+    const R = vmSetup();
+    const f = join(R, '.claude', 'worktrees', 'n', '.git'); const gd = join(R, '.git', 'worktrees', 'n');
+    mk(f, `gitdir: ${gd}\n`); mk(join(gd, 'gitdir'), `${f}\n`); mk(join(gd, 'commondir'), '../..\n');
+    assert.deepEqual(vmScan(base(R)), []);
+    mk(join(gd, 'commondir'), '/evil\n');
+    assert.deepEqual(vmScan(base(R)), [f]);
+  });
+  it('skips tree and malformed lines; an empty list protects nothing', () => {
+    const R = vmSetup(); mk(join(R, 'x', '.git'));
+    assert.deepEqual(vmScan([tree(join(R, '.claude')), `x\tgit\t${join(R, '.git')}`, `${ino(join(R, '.git'))}\tgit\trelative/.git`, '']), []);
+    assert.deepEqual(vmPolicy(''), { repos: [], mods: new Set(), bad: [], trees: [] });
+  });
+  it('vmLoad: a missing list or one that is not a plain file throws', () => {
+    assert.throws(() => vmLoad(join(H, 'none')), /ENOENT/);
+    mk(join(H, 'dir'));
+    assert.throws(() => vmLoad(join(H, 'dir')), /not a plain file/);
+    symlinkSync(record([]), join(H, 'link'));
+    assert.throws(() => vmLoad(join(H, 'link')), /not a plain file/);
+  });
+
+  // Criterion 1: chosen only by an explicit --vm argument or by the dispatcher's variable with root's VM_DIR.
+  it('vmList: never chosen without the dispatcher\'s environment and a root folder; --vm and --vm=<list> choose it', () => {
+    const strict = { CLAUDE_VM_HOOK_GIT: 'strict' };
+    const root = lstatSync('/usr').uid; // 0, or the id a sandbox's user namespace shows for root
+    assert.equal(vmList([], {}, '/usr', root), null);
+    assert.equal(vmList(['--list'], { CLAUDE_VM_HOOK_GIT: 'yes' }, '/usr', root), null);
+    assert.equal(vmList([], strict, '/usr', root), '/usr/gitdirs'); // root's real folder, not group or other writable
+    assert.equal(vmList([], strict, join(H, 'missing'), root), null);
+    if (process.getuid() !== root) { mk(join(H, 'mine')); assert.equal(vmList([], strict, join(H, 'mine'), root), null); }
+    mk(join(H, 'open')); chmodSync(join(H, 'open'), 0o777);
+    assert.equal(vmList([], strict, join(H, 'open'), process.getuid()), null); // writable by others
+    symlinkSync('/usr', join(H, 'usr-link'));
+    assert.equal(vmList([], strict, join(H, 'usr-link'), root), null);
+    assert.equal(vmList(['--vm'], {}), join(VM_DIR, 'gitdirs'));
+    assert.equal(vmList(['--vm=/x/list', '--list'], {}), '/x/list');
+  });
+  it('on this machine the variable alone keeps PC mode: a planted .git in a settings-protected repo still refuses', { skip: existsSync(VM_DIR) }, () => {
+    const R = join(H, 'code', 'r'); repo(R); settings([join(R, '.git', 'commondir')]); mk(join(R, 'x', '.git'), 'gitdir: /evil\n');
+    const r = spawnSync(process.execPath, [SCRIPT], { input: '{}', encoding: 'utf8', env: { ...process.env, HOME: H, CLAUDE_VM_HOOK_GIT: 'strict' } });
+    assert.equal(JSON.parse(r.stdout).decision, 'block');
+    assert.ok(JSON.parse(r.stdout).reason.includes(join(R, 'x', '.git')));
+  });
+
+  it('hook: refuses naming the path and the --vm commands; the state is kept as in PC mode', () => {
+    const R = vmSetup(); mk(join(R, 'x', '.git')); const L = record(base(R));
+    const r = run([`--vm=${L}`], '{"session_id":"v1"}');
+    assert.equal(r.status, 0);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.decision, 'block');
+    assert.ok(out.reason.includes(join(R, 'x', '.git')));
+    assert.match(out.reason, /nested-git-check\.mjs --vm --disable/);
+    assert.ok(readFileSync(join(H, STATE_DIR, 'v1.json'), 'utf8').includes(join(R, 'x', '.git')));
+    assert.equal(run([`--vm=${L}`], '{"session_id":"v1","stop_hook_active":true}').stdout, '');
+  });
+  it('hook: a missing or unreadable list allows, with a stderr line', () => {
+    let r = run([`--vm=${join(H, 'none')}`], '{"session_id":"v2"}');
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+    assert.match(r.stderr, /^nested-git-check: allowed after an error: ENOENT.*none/);
+    mk(join(H, 'd'));
+    r = run([`--vm=${join(H, 'd')}`]);
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+    assert.match(r.stderr, /allowed after an error: .*not a plain file/);
+  });
+  it('--vm=<list> --list and --disable work on the list\'s repos; bad --vm arguments exit 2', () => {
+    const R = vmSetup(); mk(join(R, 'x', '.git')); const L = record(base(R));
+    let r = run([`--vm=${L}`, '--list']); assert.equal(r.status, 1); assert.equal(r.stdout, `${join(R, 'x', '.git')}\n`);
+    r = run(['--disable', `--vm=${L}`]); assert.equal(r.status, 1); assert.ok(existsSync(join(R, 'x', OFF)));
+    r = run([`--vm=${L}`, '--list']); assert.deepEqual([r.status, r.stdout], [0, 'none\n']);
+    assert.equal(run([`--vm=${join(H, 'none')}`, '--list']).status, 2);
+    for (const a of [['--vm='], ['--vm', `--vm=${L}`], [`--vm=${L}`, '--list', '--disable']]) assert.equal(run(a).status, 2, a.join(' '));
+  });
 });
