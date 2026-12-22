@@ -1,0 +1,115 @@
+Part of `/build`: section numbers here, and "this file" when it names a place (its top, a section),
+mean `build.md` beside this folder; in a rule about editing, reviewing or auditing the loop, "this
+file" means it with its parts, and a path `claude/commands/build.md` named in such a rule or check
+includes `claude/commands/build-parts/`.
+
+## 7. Setup review (every 10 tasks or every month, whichever comes first)
+
+Read the ledgers, the global view (`node "$T/setup-view.mjs"`, with
+`T=$(readlink -f ~/.claude/commands)/../../tools`) and the spend since the last review
+(`node "$T/spend-view.mjs" --since <date>`), and the directions check (`node "$T/directions-check.mjs"`; each
+failing project gets a step in its actions file). When the project has the process check, also
+`node ops/process-check.mjs --audit --reviewed <ledger folder>/process-reviewed.txt` and the
+process runs since the last review
+(`gh run list --workflow Process --limit 100`). Doc-only tasks (section 9) count toward neither the
+10 tasks nor the ratios below; the view leaves out their run-ledger rows (no builder), so their
+owner stops are read from the run ledger directly. Triggers:
+- A reviewer over 70% rejected in its last 4 runs (noisy), or with no accepted finding of its own in
+  its last 3 (redundant): propose going lighter or dropping it. Not for the challenger (section 8),
+  nor `back-check` (section 2, step 7), nor `system-review` (dropping it brings back Tier 1's
+  per-task review), where finding nothing is the good outcome. For
+  `security-reviewer` (a rare, severe class: finding nothing is expected) they never drop it on
+  their own: Claude decides whether to keep it, logged (section 4); a proposal to drop `acceptance-tester` gives the E2E tests it added.
+- Any escape in trust territory: propose going heavier there (model, effort, or a checklist item).
+- `escapes.csv` since the last review: 2 or more in one `stage`: propose a change there; append any
+  run-ledger `escape_of` missing there (a row's `slug` and `escape_of` against a line's `fixed_by`
+  and `task`). List projects with no Security paths or acceptance file. Of a project's last 5 tasks
+  whose `log.md` has an `acceptance:` line other than `none` or `no user tasks`, 2 or more refused,
+  not run or not guarded: a fix task for its acceptance setup.
+- More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
+  trust-territory paths.
+- Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.
+- A profile "Owner decides" entry wider than section 4's rule, or one Claude decided under that
+  rule since the last review: flagged for removal, done in that project's session.
+- Builder retries in more than 1 in 3 tasks: propose a stronger builder or smaller chunks.
+- A spend pool over 10% of the total: propose how to shrink it, without cutting a review the
+  drills have not measured.
+- From the logs, report how each loop rule that could let more through was used. Each such rule
+  joins this list with its edit (section 2, step 7): tasks on the recoverable route, findings parked
+  as no real impact, rounds redesigned for `fix_caused`; doc hunks taken as `wording only` or kept
+  below level 3 by an exclusion (section 9; `log.md` lists each with its doc, line and
+  reason): count them and look at a sample, and any that changed a number, rule or step is reviewed
+  now; doc questions settled without the owner (section 9's "never" list; `log.md` lists each with
+  its basis): count doc-review owner stops and check a sample of those settled without the owner;
+  `tracked:` and `blocking:` items still open in `doc-reviews.csv` (section 9): count each kind, with
+  the oldest's age; edits to this file or a shared agent's text taken as Tier 2 (section 1;
+  commits with `Ship-Tier: 2` touching `claude/commands/build.md` or `claude/agents/`): count them
+  and read each since the last review; one that changed an item on trigger b's list is an escape
+  and gets section 2's steps now.
+  Any `escape_of` pointing at one of them: propose removing that rule.
+  - `Cut (W8)` (section 9): count; check one cut rule is in its pointed-to text.
+  - `Level 0 kind with a value` (section 9): count; check each move.
+  - `Section unit` (section 9): count; check one part against the whole file.
+  - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
+  - `Source copy` (section 9): count; for one, find its quote in the committed file.
+  - `Third round (G34)` (section 2, step 6): count; for one, compare each fix with its report.
+  - The A90 trims (2026-12-07): Tier 1 tasks with no per-task review, Tier 3 tasks with
+    `adversarial: none (b only)`, level 3 doc reviews without examples or source, fix-only
+    re-reviews, tools taken as Tier 1. Each is logged where it applies (`adversarial: none`,
+    `L3 skipped:`, `re-review: fixes only`, `tier 1: tool <file> reads and reports`); count each.
+    An accepted finding in a trimmed task, from the weekly system review (section 10) or anyone,
+    goes into `escapes.csv` as an `escape_of` it when accepted (`fixed_by` pending), not when fixed.
+    On the first one rated `severe`, the session appends `<date> <trim> <slug>` to
+    `<ledger folder>/trims-off.txt` (`<trim>` one of `tier1-no-review`, `adversarial-none`,
+    `l3-skip`, `re-review-fixes-only`, `tools-tier1`); section 5 step 2 reads that file and the trim
+    it names is off from the next task on. Off means the rule before A90: Tier 1 gets
+    `code-reviewer-light` (+ `ux-reviewer`, `acceptance-tester` if visible); every Tier 3 gets the
+    adversarial pass and triage; level 3 always adds examples and source; re-reviews check the whole
+    change; blueprint tools are Tier 2. Only a back-check, at a setup review, removes the line. A project adopts
+    `reviews.1 = []` and `reviews.3 = ["code-reviewer"]` in `ops/process-check.json` in a push
+    holding no Tier 1 or Tier 3 task (the check judges a config change by the old and new config).
+- Doc commits since the last review and after adoption, on the profile's doc paths, by task
+  (`Ship-Task`): each task whose last commit before its push has no `Doc-Level:`, and each doc
+  commit with no task, is looked at; a hunk at doc level 1-3 in it is reviewed now (section 9).
+- `--audit` shows an open task: run its missing review. Its `unclaimed` commits have no task to
+  close, and closing one would need a history rewrite: look at each `unreviewed` one, then add its
+  sha to that file; only `unreviewed` above 0 is open. Log the count of red process runs; none at all
+  despite pushes: the check may have gone quiet, so look at the workflow.
+
+Each proposal is Claude's call (section 4), logged with its numbers: one about a project's own
+setup (its profile, models, paths) in that project's assumptions file, its work in that project's
+session; one about the shared setup (this loop, the agents, the tools, the class table) in
+`$B/private/global-actions-done.md`, its work an item in `$B/private/global-actions.md` (section 1),
+never in a project's file. Read that file at the start of each setup review. A `claude/` change lands
+at the owner's merge (section 4 Steps), a profile change by the project session; the profile's "Setup changes" records the date and
+the reason. A lesson
+that holds for every project goes to the blueprint. A proposal about a project's own setup may
+rest on evidence from other projects (acceptance only hints; drill scores are the basis for
+comparing models), but is decided per project, logged in each affected project's assumptions file, against
+its risk class: never below its class table. A change to the class table itself is a blueprint
+change, landing at the owner's merge like any other.
+
+Drills measure what reviews miss (commands, cases, limits: the blueprint's `docs/claude-setup.md`).
+- A batch runs only when the setup changed, since a rerun on an unchanged setup mostly measures
+  chance: a reviewer's text (its file or the profile's domain checklist), model or effort changed,
+  or what code reviewers get changed (section 2, step 7), or the view prints
+  `model version moved since the batch of <date>`. It uses all the reviewer's active cases at the
+  profile's models and efforts; other settings only for a named comparison. No calendar batches. Run
+  a comparison twice only when a decision rests on a small gap.
+- A bug that got past review becomes a new case at the setup review, when a good one can be made from
+  it. The view then reads `batch incomplete` until the reviewer's next batch covers it.
+- `builder-heavy` writes the cases. The main session never opens them and reads only counts. Never
+  tune a reviewer's text to a case; a case seen while editing an agent is retired.
+- A batch is one owner command in the actions file, because a session's sandbox refuses the network
+  it needs. If `drill.mjs probe` ever exits 0 from a session, that session may run the same command;
+  nothing else changes.
+- Done only when the view prints `current, scored N of N` for the reviewer and no
+  `model version moved` line: a batch for its own text and the domain checklist at the profile's
+  model and effort, covering its active cases. A later comparison cannot reopen it. Until then the
+  item stays in the actions file and reports keep the view's line under Open issues. A command
+  written is not a batch run. `model version not checked` (no agent run on that model to compare) is
+  information only.
+- `context changed since the batch of <date>` (the rest of the profile or the rules moved) is
+  information only: no item, no Open issue, unless the setup review judges that the edit changes
+  what reviewers look for. Then it raises a batch item, with the reason, done when a full batch at
+  the new context clears that line (the view already reads `current` before it runs).

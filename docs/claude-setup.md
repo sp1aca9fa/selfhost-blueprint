@@ -70,7 +70,9 @@ and the paths of the spec template, run logs, ledger and actions file. Why and h
 One copy for every project: [claude/commands/build.md](../claude/commands/build.md), linked into
 `~/.claude/commands` from the read-only base (`<main checkout>-base`, its own clone at the `main` commit the owner names; see
 [claude/README.md](../claude/README.md)). Projects point to it from their `CLAUDE.md` instead of
-repeating it, so a session loads it only when it does agent work. It holds:
+repeating it, so a session loads it only when it does agent work. Sections 2 and 7-10 and the
+worktree carry procedure sit word for word in `claude/commands/build-parts/` (plain `.txt`, so no
+slash command), and the core says when a session reads each (W104). Together they hold:
 
 - **Tiers 0-3**, decided by the changed files against the profile's trust-territory paths; the
   highest wins, doubt goes up, the deciding file is logged.
@@ -580,7 +582,7 @@ criterion `code-reviewer` checks; `/build` section 1), and so is a tools edit th
 changes how drills are scored, a hash, or what the view calls current; any other tools edit alone is
 Tier 2. Every blueprint edit runs `node --test` on `tools/*.test.mjs`, `templates/ops/*.test.mjs`,
 `templates/design/*.test.mjs` and `templates/e2e/*.test.mjs` (unquoted; 0 tests is a failure), with
-`SHIP_MD=<draft>` while the loop is a draft, and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
+`SHIP_MD=<draft>` while the loop is a draft (a full `build-parts/` copy beside it), and again once it lands (`/build` section 1). A reviewer's text, or a loop edit
 that changes what code reviewers get, reruns the drills for the affected reviewers before it counts
 as done. Reviewers never read the loop, so other loop edits get no drills; one that
 could let more through gets a back-check on past tasks instead (`/build` section 2, step 7). The

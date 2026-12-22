@@ -1,0 +1,33 @@
+Part of `/build`: section numbers here, and "this file" when it names a place (its top, a section),
+mean `build.md` beside this folder; in a rule about editing, reviewing or auditing the loop, "this
+file" means it with its parts, and a path `claude/commands/build.md` named in such a rule or check
+includes `claude/commands/build-parts/`.
+
+## 10. Weekly system review (A90)
+
+Once a week per project with code changed that week (the first session after the weekly reset that
+has room for one agent by section 5's usage rule; a week skipped is logged; over 14 days, section 5
+step 2 runs it first; the blueprint counts as a project, at class A's `code-reviewer` row),
+the main session checks the whole system from beginning to end, instead of reviewing every small
+change on its own:
+1. Full CHECKS, the full E2E suite when the profile names one, and the page crawler on every page.
+2. One `code-reviewer` at the profile's `code-reviewer` row. Range: from the sha on the last line
+   of `<ledger folder>/system-review.txt` (committed; with no file, the session first writes `<date> <sha>`
+   there: the last `origin/main` commit whose `Ship-Reviews` names `code-reviewer-light`, else
+   `origin/main` 7 days back) to `origin/main`, and in each submodule and nested repo between the ids those two parent
+   commits record (section 1's form). Its change: the commits of Tier 0 and 1 tasks (`Ship-Tier: 0`
+   or `1`) and any commit with no `Ship-Task`, with the full range for context. The reviewer is also
+   asked, for each Tier 1 task in the range, whether section 1 puts it at Tier 2 or higher; a yes is
+   a `severe` finding and an escape (section 7). It is told to read the parts that changed together and look for what
+   breaks between them: a caller and its callee out of step, a page and its data, a job and its
+   schedule, a script and its install line. At most 12 findings, `severe` marked. Tier 2 and 3
+   tasks' own reviews are not redone; it reads their code only where a Tier 0 or 1 change touches it.
+3. Pages changed by Tier 1 tasks since the last review: one `ux-reviewer` batch (and `trust-reviewer` for pages in
+   trust territory) as section 5, step 6 sends them.
+4. `acceptance-tester` on the profile's core user tasks and the user tasks of each Tier 1 spec in
+   the range, when it names an acceptance file.
+5. Findings take section 5's triage, fixed as a normal task at the tier of the fix. A finding in a
+   change that had no per-task review is logged as an escape of it (section 7's A90 line).
+Log: `.agent-runs/<date>-system-review/log.md` with the range, the gates' results and the counts;
+one agent-ledger row per reviewer (step 2: reviewer `system-review`, `tier` 1), one run-ledger row
+at tier 0; the run appends `<date> <origin/main sha>` to `system-review.txt`.

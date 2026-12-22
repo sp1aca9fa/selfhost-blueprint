@@ -98,7 +98,7 @@ main (`git merge-base --is-ancestor <tip> main`).
 ## Roles and defaults
 
 The loop itself (tiers, Tier 3, questions, the owner's actions file, the setup review) is in
-`commands/build.md`, the one copy every project follows.
+`commands/build.md` and the parts it names in `commands/build-parts/`, the one copy every project follows.
 
 The model and effort in each agent's frontmatter are defaults. The profile's "Models and
 efforts" table overrides them per project; the orchestrator passes the table's values as `model`

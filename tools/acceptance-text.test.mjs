@@ -1,11 +1,11 @@
 // The acceptance texts agree on the line forms the seed guard rests on (W25). Each form is printed
 // by one file and checked by another: a form changed in one place only would make a guarded run
 // read as unguarded, or worse, an unguarded one as guarded. Drafts are tested before they land:
-// `SHIP_MD=<build.md> AGENTS_DIR=<agents> ACCEPTANCE_MD=<acceptance.md> SETUP_MD=<claude-setup.md>
+// `SHIP_MD=<build.md, its build-parts/ beside it> AGENTS_DIR=<agents> ACCEPTANCE_MD=<acceptance.md> SETUP_MD=<claude-setup.md>
 // SANDBOX_MD=<sandbox.md> node --test tools/acceptance-text.test.mjs`.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -20,10 +20,15 @@ const VERDICT = here('../templates/e2e/verdict.mjs');
 
 // Markdown wraps lines: compare with runs of white space as one space.
 const flat = (path) => readFileSync(path, 'utf8').replace(/\s+/g, ' ');
+// build.md keeps sections 2 and 7-10 and the worktree carry in build-parts/ beside it (W104): read
+// the core, then each part in section order, as one text.
+const parts = (path) => readdirSync(join(dirname(path), 'build-parts')).filter((f) => f.endsWith('.txt'))
+  .sort((a, b) => parseInt(a, 10) - parseInt(b, 10) || a.localeCompare(b)).map((f) => join(dirname(path), 'build-parts', f));
+const flatBuild = (path) => [path, ...parts(path)].map((f) => readFileSync(f, 'utf8')).join('\n').replace(/\s+/g, ' ');
 const files = () => ({
   acceptance: flat(ACCEPTANCE_MD),
   tester: flat(join(AGENTS_DIR, 'acceptance-tester.md')),
-  build: flat(SHIP_MD),
+  build: flatBuild(SHIP_MD),
   launch: flat(LAUNCH),
   verdict: flat(VERDICT),
 });
@@ -98,23 +103,23 @@ test('T3: escapes.csv has fixed_by, step 9 writes it and section 7 matches on it
   const setup = flat(SETUP_MD);
   assert.ok(setup.includes('`date,found_by,task,fixed_by,stage,what,severe,page`'), 'claude-setup.md: escapes header');
   assert.match(setup, /`fixed_by`: the slug of the task appending the line/);
-  const build = flat(SHIP_MD);
+  const build = flatBuild(SHIP_MD);
   assert.match(step9(build), /slug as `fixed_by`, skipping a bug whose `fixed_by` and `what` are already there/);
   assert.match(section7(build), /a row's `slug` and `escape_of` against a line's `fixed_by` and `task`/);
 });
 
 test('T4: section 7 counts refused, not run and not guarded acceptance outcomes', () => {
-  const s7 = section7(flat(SHIP_MD));
+  const s7 = section7(flatBuild(SHIP_MD));
   assert.match(
     s7,
     /last 5 tasks whose `log\.md` has an `acceptance:` line other than `none` or `no user tasks`, 2 or more refused, not run or not guarded: a fix task/,
   );
-  const s6 = step6(flat(SHIP_MD));
+  const s6 = step6(flatBuild(SHIP_MD));
   assert.match(s6, /Refused, not run or not guarded: all user tasks on the not-tested list and an open issue/);
 });
 
 test('T5: step 6 no longer seeds, starts the dev command or checks ports; step 7 restarts nothing', () => {
-  const build = flat(SHIP_MD);
+  const build = flatBuild(SHIP_MD);
   const s6 = step6(build);
   for (const gone of ['ss -ltnp', '__e2e', 'in the background', 'free port', 'restart', '`seed run:`']) {
     assert.ok(!s6.includes(gone), `step 6 still has "${gone}"`);
@@ -146,7 +151,7 @@ test('T6: the tester refuses on the run output and the guard line, never skips, 
   assert.match(acc, /refuses when `HOME` is unset/);
   assert.match(acc, /The driver's open call is only in the factory/);
   // Both CHECKS lists run the launcher's tests.
-  assert.match(flat(SHIP_MD), /`(\$B\/)?templates\/e2e\/\*\.test\.mjs`/, 'build.md CHECKS');
+  assert.match(flatBuild(SHIP_MD), /`(\$B\/)?templates\/e2e\/\*\.test\.mjs`/, 'build.md CHECKS');
   assert.ok(flat(SETUP_MD).includes('`templates/e2e/*.test.mjs`'), 'claude-setup.md CHECKS');
 });
 

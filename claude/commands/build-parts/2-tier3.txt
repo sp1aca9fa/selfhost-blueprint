@@ -1,0 +1,131 @@
+Part of `/build`: section numbers here, and "this file" when it names a place (its top, a section),
+mean `build.md` beside this folder; in a rule about editing, reviewing or auditing the loop, "this
+file" means it with its parts, and a path `claude/commands/build.md` named in such a rule or check
+includes `claude/commands/build-parts/`.
+
+## 2. Tier 3 handling
+
+The strongest automated layer, before anything reaches the owner.
+1. Plan (a new design first runs the challenger's blind step, section 8): `builder-heavy` (Tier 3 row) writes `.agent-runs/<date>-<slug>/plan.md`: the change,
+   its expected gain and size limit (section 5 step 3), how it could fail silently, how it is
+   undone, how it is rehearsed, the expected rehearsal output. `code-reviewer` reviews the plan (`Mode: plan`) before any code; one round of plan
+   fixes.
+2. Build from the plan.
+3. Rehearse every irreversible step on a copy (synthetic data or a backup copy) with a tested
+   way back; the output must match the plan's expected output. While fixing, rehearse on a small
+   sample; the evidence is one full run at the end. The real run on the server is then one owner
+   step with the rehearsal's evidence attached: hands, since the session cannot reach the server
+   (section 4, Steps), not a decision.
+4. Safety-net changes (trigger b): fault injection shows every fault caught before is still
+   caught. For a profile edit narrowing the project's doc review, step 7's back-check stands in for
+   it: the project session commits the patch once the back-check call is logged.
+5. Review: `code-reviewer` (normal). Add `code-reviewer` with `Mode: adversarial`, in parallel, and
+   `triage` to merge, only when trigger a, c, d or e applies, or the built change touches auth, access,
+   secrets, money, stored-data writes, backups, a data check, health grading or alert whose failure is
+   silent, a guard (a hook, a sandbox or permission file, the push guard, the stop gate, the seed
+   guard), a tool whose output a gate, count limit or start decision acts on (`usage.mjs`,
+   `setup-view.mjs`, `settings-tighten.mjs`), rule or agent text that decides where files are written or pushed, or a file on the profile's Security paths (in
+   doubt, it runs) (`log.md`: `adversarial: <trigger or what it touches>` or
+   `adversarial: none (b only, <why>)`);
+   with one reviewer the main session triages (section 5, step 7).
+6. Fixes: at most 2 rounds. One third round (never for doc hunks, section 9; never in a second
+   approach) only when each fix is the replacement its own finding proposes, quoted in that
+   reviewer's report saved in full (never triage's text, never two merged), committed character for
+   character, or restores removed text a finding asks back (given the finding the removal fixed); a
+   code fix adds a test failing without it. Then CHECKS, a `grep -cF` (the quoted text and the
+   file both through `tr -s ' \n' ' '`) that each text is in place, and a re-review by that
+   reviewer in its
+   mode; what it finds is still open, never another round. `log.md` per fix:
+   `Third round (G34): <finding> <report> grep ok`, and for a code fix
+   `; <test> failed without the fix` with its output. Still open: one different approach or a
+   smaller scope (a new plan, the same steps). Still open: section 4, rows 6a-6b.
+7. Setup edits (this file or a shared agent's text at trigger b, the profile's domain checklist, a profile edit
+   narrowing the project's doc review (section 9, "Levels"), the tools at trigger b):
+   `claude/` is live once the owner advances the base, so draft in the run folder; a profile edit
+   is held as a patch there
+   and lands as one commit by the project session (step 4), and its reviews get the patch's path as the change
+   (doc reviewers: the patch in place of the range). First run `build` on
+   `$B/private/global-actions.md`, then read it (section 1). Before the edit lands or counts as done, by what it changes; the Tier 3
+   reviews check which kind it is:
+   - A doc reviewer's text, while `drill.mjs` has no doc cases: the back-check of the third bullet
+     instead of drills.
+   - A reviewer's text or the checklist: rerun the drills for the affected reviewers (section 7), a
+     text edit with `--agents-dir <draft folder> --reviewer <name>`. A lower caught count than the
+     last complete batch blocks landing unless a single rerun (no second) at the n
+     `drill.mjs compare` printed is not below the last complete batch's count; both counts are
+     logged (section 4). A typo is never fixed alone: one in a shared agent's text goes to the
+     global actions file's "Waiting for the next edit", one in a checklist to that project's to-do
+     list, each with the file and line; the next real edit of that text takes it.
+   - What code reviewers get in a normal review (section 5, step 6's code-reviewer sentence): the
+     change goes into `REVIEWER_INPUTS` in the `tools/drill.mjs` of the checkout that holds the edit
+     (`$B`'s copy is read-only), which builds both that sentence and
+     the drill prompt; a test fails while the two differ. Then the drills for every project, each
+     project's batch an item in the global actions file, since the view's hash cannot see this edit
+     and still prints `current`. An item is done only when that project's drill ledger holds a
+     complete batch for the reviewer run after `git -C "$B" merge-base --is-ancestor <commit> HEAD`
+     exited 0 (the live base holds the edit; a batch before the owner's advance builds the old
+     prompt); until then reports keep
+     it under Open issues by name.
+   - Any other edit, other prompts included (modes, UX and trust inputs, finding limits): no drills,
+     since reviewers never read this file and a batch cannot see it. One that could let more through
+     (fewer or lighter reviews, a lower finding limit, a narrower tier or trigger, findings parked
+     or dropped, a profile edit narrowing the project's doc review) gets a back-check: a fresh
+     `code-reviewer` at the Tier 3 row applies the new rule to every project's (for a profile edit,
+     that project's) past task logs, saved reports and ledger rows, and counts which findings or
+     reviews it would have changed and how serious they were (`severe`, accepted). It says how many
+     tasks it read in full; a task without saved reports is unknown, never none. Its prompt asks for
+     a count table, not findings, so the 12-finding limit does not apply. One agent-ledger row,
+     reviewer `back-check`: `findings` the ones it would have changed, `accepted` those of them once
+     accepted, `rejected` the rest, `duplicate` 0, `severe` those once rated severe, `fix_caused` 0.
+     An edit that would have changed a finding once rated severe and accepted does not land (a
+     blocked edit is narrowed and back-checked again, or dropped, logged); else Claude decides,
+     logged with the counts (section 4). A `claude/` edit then lands at the owner's merge, a profile
+     patch by the project session. The edit also adds its rule to section 7's list (a profile edit:
+     to the profile's "Setup changes") and says what a task's `log.md` records each time it is used.
+
+**Recoverable route (class B only).** For a one-time change to stored data that meets all of these.
+A condition in doubt counts as false, and then the task stays Tier 3.
+- No other Tier 3 trigger applies, and it is not a backfill.
+- It writes only the columns the plan names and adds rows only to a table of its own. A collected
+  value (a price, a title) never changes.
+- It touches no auth, access or account data, no row scoped to one user, and no integrity format.
+- Its undo is its own command, not a restore of the backup. The rehearsal runs the change, a
+  person's edit on a changed row, one full scheduled cycle, the undo and one more cycle, and compares
+  the whole database with a copy given the same edit and the same cycles without the run. The log
+  names every table or settings key that differs, with why it is harmless.
+- Neither the run, its undo nor the scheduled jobs after them send anything outside the app because
+  of it, shown by that same comparison. A send that cannot be held back, or the memory of one that
+  the undo does not restore, means this route does not apply.
+- A backup is taken before the real run, under a name no later command can overwrite.
+
+Steps, at the profile's Tier 2 efforts, with the log naming how each condition was met. Each prompt
+names this route and its mode.
+1. Plan and plan review as in step 1 of the list above. The plan also says, for each step, what
+   happens if it is run twice or killed there, and it names these guards and no others: a dry run by
+   default, a refusal while another job writes the same data, a refusal with no fresh backup, the
+   undo, and a stated row count that must match. Another guard needs a named failure seen in the
+   rehearsal or the reviews. The plan review's prompt lists the conditions and asks the reviewer to
+   break each.
+2. Build and rehearse as in steps 2 and 3 of the list above, on synthetic data or the one copy the
+   project's rules allow, never on a backup. Rows Claude may not read are rehearsed by an owner
+   command printing only counts and checksums. A fault script is part of the rehearsal: it kills the
+   command at every write step and reruns it both at once and after one scheduled cycle, kills the
+   undo and reruns it, runs the command twice in a row and twice at once, shows a refusal when the
+   backup fails, and restores that run's own backup of the copy onto another copy.
+3. `code-reviewer`, normal, reading real data only through that same copy. Then the usual triage and
+   fixes.
+4. After those fixes, one `code-reviewer` pass with `Mode: adversarial`, its prompt limited to kill,
+   rerun, two runs at once, undo, backup, a guard failing open, and any way the real command can
+   differ from what was rehearsed; at most 5 findings. Its logic fixes get one fix round of their
+   own, outside section 5 step 7's count, re-reviewed by a normal pass, not another adversarial one.
+   Still open: trigger e.
+5. After the last fix, the fault script and the full rehearsal run again on the final commit, and
+   the owner's step names that commit. The real run and any undo stay owner steps (hands, as in
+   step 3 of the first list).
+
+On this route commits carry `Ship-Tier: 2`, and the task's last commit adds
+`Ship-Reviews: code-reviewer`. A condition found false before the real run, by a finding a test does
+not disprove, restarts the task at step 1 of this section's first list (Tier 3's own steps, not this
+route's), at Tier 3 efforts; earlier reviews do not count, and its last commit carries `Ship-Tier: 3`
+and the `Ship-Reviews:` that section 5, step 8 gives for Tier 3. Found false after the real run: an owner item with the
+undo.
