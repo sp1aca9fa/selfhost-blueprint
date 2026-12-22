@@ -3,9 +3,11 @@
 // 1. It refuses an agent start whose description does not begin `<slug>: ` (`/build` section 5
 //    step 4), so tools/spend-view.mjs can count spend per task.
 // 2. It then refuses a new agent while the 5-hour usage is at USAGE_LINE (95) or more: the
-//    owner's "say 95%" (W101, 2026-12-07), the backstop to `/build` section 5's per-agent cost
-//    check, so no session reads the stop line differently. The weekly window is not judged: the
-//    owner's C56 answer "no weekly line" (W125, 2026-12-12).
+//    owner's "say 95%" (W101, 2026-12-07), the same line as the global "Usage" rule, so no session
+//    reads it differently. The weekly window is not judged here (C56, W125): the weekly line of the
+//    owner's 2026-12-22 rule is text only.
+// 3. Last, it refuses a `builder` or `builder-heavy` while the task's log.md has no `Challenger:`
+//    line (V11, 2026-12-22): was a second opinion on the direction needed, and what did it say.
 // Wired once per machine in ~/.claude/settings.json (hooks.PreToolUse, matcher `Agent|Task`,
 // command `node <blueprint>/tools/agent-slug-gate.mjs`); docs/claude-setup.md "Agent slug gate".
 //
@@ -25,11 +27,15 @@
 //   too) refuses. An old reading counts as given (the real value can only be higher before the
 //   reset), so `stale` and `ageSeconds` are not read. A null or malformed window is unknown, and
 //   unknown never refuses.
+// - Challenger (V11): the slug's newest `.agent-runs/<YYYY-MM-DD>-<slug>/`, in the first folder from
+//   the input's `cwd` upward that has one. No folder, no log.md, or one that is not a regular file
+//   or is over MAX_LOG_BYTES: allow. Only whether the line is there is judged, not whether it is right.
 // - Any error, bad input, no reading, a usage file that is not a regular file or is over 64 KiB, a
 //   read past READ_BUDGET_MS, or a run past CAP_MS: allow. A broken gate must never stop work.
 //   No session id or transcript is read: usage is account-wide.
 
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SLUG = /^[a-z0-9][a-z0-9-]*: /;
@@ -37,6 +43,10 @@ export const USAGE_LINE = 95;
 export const READ_BUDGET_MS = 2000;
 export const CAP_MS = 3000;
 export const MAX_FILE_BYTES = 64 * 1024;
+export const MAX_LOG_BYTES = 4 * 1024 * 1024;
+const BUILDERS = new Set(['builder', 'builder-heavy']);
+// The four forms `/build` section 8 names, after an optional list marker, time or bold; a bracket may stand for the comma.
+export const CHALLENGED = /^[ \t]*(?:[-*][ \t]+)?(?:\d{1,2}:\d\d[ \t]+)?\**challenger\**:\**[ \t]*(?:blind done\b|(?:ran|not needed|not challenged)(?:,[ \t]*|[ \t]+\()[^\s<)])/im;
 const WINDOWS = [['fiveHour', '5-hour']]; // weekly (sevenDay) not judged: C56, W125
 const isAgentCall = (i) => !!i && typeof i === 'object' && (i.tool_name === 'Agent' || i.tool_name === 'Task');
 
@@ -69,7 +79,7 @@ export function judgeUsage(reading, nowMs) {
   }
   if (!over.length) return null;
   return `agent-slug-gate (W101): usage ${over.join(', ')}: no new agents; work alone `
-    + '(build, specs, filing, self-review) until the reset; never end the run.';
+    + '(build, specs, filing, self-review) until the reset; never end the run, unless the global Usage rule says wait.';
 }
 
 export async function readUsageReading(nowMs, { load = () => import(new URL('./usage.mjs', import.meta.url)), env = process.env } = {}) {
@@ -81,6 +91,35 @@ export async function readUsageReading(nowMs, { load = () => import(new URL('./u
   return assess(file, nowMs / 1000);
 }
 
+// The log.md of the slug's newest run folder, or null.
+export function runLog(cwd, slug) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return null;
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    let names = [];
+    try { names = readdirSync(join(dir, '.agent-runs')); } catch { /* none here */ }
+    const mine = names.filter((n) => /^\d{4}-\d{2}-\d{2}-/.test(n) && n.slice(11) === slug).sort();
+    if (mine.length) return join(dir, '.agent-runs', mine.at(-1), 'log.md');
+    if (dir === dirname(dir)) return null;
+  }
+}
+
+export function judgeChallenger(input) {
+  try {
+    if (!isAgentCall(input) || !BUILDERS.has(input.tool_input?.subagent_type)) return null;
+    const slug = SLUG.exec(input.tool_input.description)?.[0].slice(0, -2);
+    const log = slug ? runLog(input.cwd, slug) : null;
+    if (!log) return null;
+    const st = statSync(log);
+    if (!st.isFile() || st.size > MAX_LOG_BYTES || CHALLENGED.test(readFileSync(log, 'utf8'))) return null;
+    return `agent-slug-gate (V11): ${log} has no "Challenger:" line. If this direction is wrong, would we find out late `
+      + 'or have to redo much work? Yes or unsure: run `challenger` first (/build section 8). Then write one line in that log: '
+      + '"Challenger: blind done", "Challenger: ran, <verdict>", "Challenger: not needed, <reason>" or '
+      + '"Challenger: not challenged, <usage or error>", and retry.';
+  } catch {
+    return null;
+  }
+}
+
 export async function decide(input, { read = readUsageReading, now = Date.now, budgetMs = READ_BUDGET_MS } = {}) {
   const slug = judge(input);
   if (slug) return slug;
@@ -89,9 +128,9 @@ export async function decide(input, { read = readUsageReading, now = Date.now, b
   try {
     const late = new Promise((done) => { timer = setTimeout(() => done(null), budgetMs); timer.unref?.(); });
     const reading = await Promise.race([Promise.resolve().then(() => read(now())), late]);
-    return judgeUsage(reading, now());
+    return judgeUsage(reading, now()) ?? judgeChallenger(input);
   } catch {
-    return null;
+    return judgeChallenger(input);
   } finally {
     clearTimeout(timer);
   }

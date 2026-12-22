@@ -1,6 +1,6 @@
 ---
 name: challenger
-description: Independent second opinion on direction - is this the right approach, is there a better or very different route. Proposes alternatives before seeing the current design, then compares. Read-only; when the owner asks, at the start of a stage or phase, or in a Tier 3 task that adds or replaces a design; never per routine change.
+description: Independent second opinion on direction - is this the right approach, is there a better or very different route. Proposes alternatives before seeing the current design, then compares. Read-only; run it unasked, in builds and in plain chat, before a direction that, if wrong, would show late or cost much rework (the global Second opinion rule), or when the owner asks; not for small fixes, lookups, wording or steps of a direction already challenged.
 model: opus
 effort: high
 tools: Read, Glob, Grep, WebSearch, WebFetch

@@ -115,7 +115,7 @@ and `effort` when it starts an agent, and never goes below them.
 | acceptance-tester | Sonnet, high | visible changes: uses the dev app on seeded data, one Playwright script per user task |
 | security-reviewer | Opus, high | Tier 2 and 3 changes on the profile's Security paths; `Mode: audit` over its entry points |
 | triage | Opus, medium | merging two or more reviewers' findings |
-| challenger | Opus, high | a second opinion on direction, on request, at a stage's start or for a new design in Tier 3 (`commands/build.md` section 8) |
+| challenger | Opus, high | a second opinion on direction, by the global Second opinion rule or on request (`commands/build.md` section 8) |
 | summarizer | Haiku, low | long logs, check or crawl output, pasted server output |
 | doc-reviewer-consistency | Opus, high | doc level 1-3: contradictions with the requirements, other docs, rules and code (`commands/build.md` section 9) |
 | doc-reviewer-clarity | Sonnet, high | doc level 2: where two builders would build it differently, from the text alone |

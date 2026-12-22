@@ -26,9 +26,11 @@ The brief, in this order:
 | "build X", "add X", "fix X" | `/build X` where `/build` runs (a project with `docs/agents.md`, or the blueprint itself, as `/build`'s first lines say); elsewhere do it yourself, same care |
 | "wrap up", "I'm stopping" | `/wrap` |
 | "sharpen this prompt" | `/sharpen` |
+| "is this the best way"; "should we" or a choice of direction, when the global Second opinion rule says yes | `challenger` (as in the first row), then answer |
 | a question | answer directly, no agent |
 
-A route starts an agent only when the owner's words ask for what it does; the brief never adds a
+A route starts an agent only when the owner's words ask for what it does, except the challenger, by
+the global Second opinion rule; the brief never adds a
 review the loop's tiers would not.
 
 Show it. Start the reply with two lines, then go on in the same reply, without waiting:

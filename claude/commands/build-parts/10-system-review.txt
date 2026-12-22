@@ -6,7 +6,7 @@ includes `claude/commands/build-parts/`.
 ## 10. Weekly system review (A90)
 
 Once a week per project with code changed that week (the first session after the weekly reset that
-has room for one agent by section 5's usage rule; a week skipped is logged; over 14 days, section 5
+may start an agent by section 5's usage rule; a week skipped is logged; over 14 days, section 5
 step 2 runs it first; the blueprint counts as a project, at class A's `code-reviewer` row),
 the main session checks the whole system from beginning to end, instead of reviewing every small
 change on its own:

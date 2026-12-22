@@ -132,7 +132,7 @@ The orchestrator passes these values as `model` and `effort` when it starts each
 | acceptance-tester | sonnet | high | visible changes, with `docs/acceptance.md` |
 | security-reviewer | opus | high | Tier 2 and 3 on Security paths; `Mode: audit` on request |
 | triage | - | - | <used when two or more reviewers ran, or not; doc review at level 2-3 always runs two or more> |
-| challenger | opus | high | direction only, on request, at a stage's start or for a new design in Tier 3 |
+| challenger | opus | high | direction only, by the global Second opinion rule or on request |
 | summarizer | haiku | low | |
 | doc-reviewer-consistency | opus | high | doc level 1-3 |
 | doc-reviewer-clarity | sonnet | high | doc level 2; a different model on purpose |

@@ -28,6 +28,8 @@ owner stops are read from the run ledger directly. Triggers:
   not run or not guarded: a fix task for its acceptance setup.
 - More than 1 in 5 tasks with `final_tier` above `tier`: propose clearer tier examples or
   trust-territory paths.
+- `Challenger:` lines in the `log.md` files since the last review (section 8): count each form; each `ran`
+  has an agent-ledger row; read each `not needed` and say whether its direction later needed rework.
 - Owner stops rising over 3 reviews: propose standing rules for the repeated kinds.
 - A profile "Owner decides" entry wider than section 4's rule, or one Claude decided under that
   rule since the last review: flagged for removal, done in that project's session.

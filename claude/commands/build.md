@@ -469,33 +469,27 @@ resume or replacement make one agent-ledger row, which counts each finding once 
 partial report is not a duplicate). Never a second agent while this rule says resume. `log.md`
 records which route was taken.
 
-Usage (the owner's rule, restated 2026-12-04): reaching a limit is fine; losing work is not. Only an
-agent cut off by a limit loses work (it is redone, so its usage is spent twice); the main session
-stopped by a limit loses nothing and goes on after the reset. Before starting any agent (a
-`SendMessage` resume or a
-fresh replacement after a stop counts as a start at the agent's full cost; an agent waiting for a
-resume is not running), the main session runs
+Usage: the rule is the global rules' "Usage" line (the 5-hour line at 95%, the weekly line, their
+exceptions); this is only how `/build` applies it. An agent cut off by a limit loses work (it is
+redone, so its usage is spent twice); the main session stopped by a limit loses nothing and goes on
+after the reset. Before starting any agent (a `SendMessage` resume or a fresh replacement after a
+stop counts as a start; an agent waiting for a resume is not running), the main session runs
 `node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's check uses
 its `pct` as given. When that window's `ageSeconds` is null or over 600 the real value may be
-higher: it still counts as given, and never for the weekly ratio. A null window skips only its own
+higher: it still counts as given. A null window skips only its own
 check; no JSON line (logged `usage: unknown (no output)`) skips both, so agents start unchecked, as
 in a run with no status line (`claude -p`). `stale` and the top-level `ageSeconds` are for the log
 only. The check runs in a reply after the one that writes the
-hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents (`agentsOther`) go in `log.md` only and are not counted: they show
-in `pct` as they spend (the owner, W101, 2026-12-07: "build normally.. then when it gets close to
-the 5-hour limit you stop spinning off agents").
-5-hour: an agent starts only if the 5-hour `pct` plus the expected cost of this session's own
-agents already running plus its own stays under 100. Expected costs, in percent of the 5-hour
-window on the Max plan: a builder or builder-heavy chunk 30 (measured 2026-12-04 for a Tier 3 Opus
-builder at xhigh; high taken the same until measured); one Opus reviewer 10, a triage 5, any other
-agent 10, until measured (the Pro-plan figures were far too low); a drill batch counts as one
-reviewer (its runs are sequential and `--resume` keeps the finished ones). Give agents the work
-that can finish before 100. So fewer agents run at once as the window fills. Each time an agent
-returns, the main session reruns usage.mjs and the check. The main session's own work is never held back by the check; when it will build while the agent
-runs, its own build work counts as one more builder (30) in that agent's check, so an agent started
-beside it can still finish.
-When the next agent does not fit, the main session never ends its run by itself (W101): it writes
-the hand-off and keeps working alone until a limit stops it or the agent fits again, rerunning
+hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
+(`agentsOther`) go in `log.md` only and are not counted: they show in `pct` as they spend.
+While agents run, it reruns usage.mjs whenever one returns and at least every 10 minutes (a
+background `sleep 600` wakes it).
+5-hour: under 95% agents start freely. From 95% none starts (the slug gate refuses it): each running
+one is told with `SendMessage` to finish the small step it is on, start no other, and report what is
+done, what is left and which files hold partial edits; the hand-off names it, and the main session
+does only light work until they return.
+From 95%, with no agent running, the main session never ends its run by itself (W101): it writes
+the hand-off and keeps working alone until a limit stops it or the window resets, rerunning
 usage.mjs and the check at each step boundary. Alone it takes, in this order: build work, specs,
 the check of a single reviewer's report (step 7), filing, then the next task of the hand-off's plan or the project's to-do list that needs no owner answer,
 in its own run folder and its own checkout. While its own agents run, it never edits a file a
@@ -509,18 +503,18 @@ clamps one to 60-3600 s), the last a few minutes after the reset, so a limit tha
 does not end the run. With nothing left it may do alone, it waits without ending the run:
 unattended on those wakeups, rerunning usage.mjs and the check at each; attended, it names the
 reset time and ends its turn. A wait is not a stop.
-Weekly: no throttle; the aim is the window used to 100% by its reset time, never by agents that
-would be cut off (the same check). The same check runs on the weekly `pct` before every agent, with
-weekly costs: each 5-hour cost times the weekly-to-5-hour ratio (the weekly `pct` rise divided by
-the 5-hour `pct` rise over the session's first full window, logged once in `log.md` as
-`weekly-ratio: <n> (<plan>)`); the ratio is account-wide, so until this session has measured it, the newest such line for the
-current plan in any project's run log (`~/code/<group>/*/.agent-runs/*/log.md`), and with none each
-5-hour cost divided by 5 (logged as an assumption). When nothing fits, the main session works alone
-as above until the weekly limit stops it; it never stops before it (the owner, W101).
-A weekly window far from 100% near its reset is no reason to skip a gate or a review.
+Weekly: the line at a given time is min(85, 15 + 100 x share), `share` the part of the 7 days before
+the weekly window's `resetsAt` already gone; none in the last 24 hours before it, nor while a dated
+exception in the global rules holds. At or over the line, the run says so in one line, writes the
+hand-off and waits, or goes on at once when the owner says to go past it for this task. This wins
+over the 5-hour text's work alone; agents already running finish. It works out when the line passes
+`pct` (or when the last 24 hours start, if that is sooner): unattended it sets one wakeup for then
+(a one-time CronCreate), not hourly ones; attended it names the time and ends its turn. A wait is
+not a stop. A review or gate waits with it,
+never skipped. Under the line, or with none, a weekly
+window far from 100% near its reset is no reason to skip a gate or a review.
 Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
-output's `summary` and the action (`start`, `alone 5h` and `alone weekly`
-while the main session works alone)
+output's `summary` and the action (`start`, `alone 5h` while the main session works alone, `wait weekly`)
 at the task's first check and when the action changes, never the word "limit" (stops are counted
 by it).
 
@@ -553,9 +547,8 @@ starting now) and rewrites the run folder's `eta.json`: `task`, `stage`, `finish
 (`date -Iseconds -d '+<n> min'`), `paused` (null, or why: a usage or owner wait; null again at the
 first rewrite after the wait ends), `done` (true after its last commit, or when stopped or shelved),
 `updated`, `session` ($CLAUDE_CODE_SESSION_ID). Progress notes give the finish once per session,
-then whenever it is 15+ min from the last finish they gave, or when a window's `pct` plus the
-expected costs of the agents left (usage rule) reaches 100 before the finish; then also that
-window's reset time.
+then whenever it is 15+ min from the last finish they gave, or when the 5-hour window reaches
+95% before the finish; then also its reset time.
 
 ## 6. Writing for the owner (the actions file)
 
@@ -626,9 +619,14 @@ A90 line), and when this file, a part or an agent's or command's text sends you 
 
 Word for word in `build-parts/8-challenger.txt` beside this file (`~/.claude/commands/build-parts/8-challenger.txt`):
 read it whole with the Read tool, or `cat` where Read cannot open it, as in the VM.
-Read it when the owner asks for a challenger, at the start of a stage or phase, in a Tier 3 task
-that adds or replaces a design (section 2, step 1), and when this file, a part or an agent's or
-command's text sends you to section 8.
+Read it when the global "Second opinion" rule says to run the challenger, when the owner asks for
+one, and when this file, a part or an agent's or command's text sends you to section 8.
+Before the first `builder` or `builder-heavy` of a task, its `log.md` holds one of these lines (the
+slug gate refuses the builder without it): `Challenger: blind done`, `Challenger: ran, <verdict>`,
+`Challenger: not needed, <reason>` or `Challenger: not challenged, <usage or error>`. `blind done`
+becomes `ran, <verdict>` after the compare, before the first build chunk. `not challenged` covers
+only work done until agents can start again: then the challenger runs before the next builder and
+the line is replaced. The final report repeats the line.
 
 ## 9. (part) Doc review
 

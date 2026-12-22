@@ -5,7 +5,7 @@ import os from 'node:os';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { judge, judgeUsage, decide, readUsageReading, MAX_FILE_BYTES } from './agent-slug-gate.mjs';
+import { judge, judgeChallenger, judgeUsage, decide, readUsageReading, runLog, MAX_FILE_BYTES } from './agent-slug-gate.mjs';
 
 // First: a forgotten injection reads no file, never the live ~/.claude/usage.json.
 const TMP = mkdtempSync(path.join(os.tmpdir(), 'slug-gate-'));
@@ -84,7 +84,7 @@ test('usage: the message names the 5-hour window only, with the fixed instructio
   const m = judgeUsage(reading(win(96, 2400), win(103, 86400)), NOW);
   assert.match(m, /^agent-slug-gate \(W101\): usage 5-hour 96% \(resets [^)]+, in 40 min\): /);
   assert.doesNotMatch(m, /weekly/);
-  assert.ok(m.endsWith('no new agents; work alone (build, specs, filing, self-review) until the reset; never end the run.'));
+  assert.ok(m.endsWith('no new agents; work alone (build, specs, filing, self-review) until the reset; never end the run, unless the global Usage rule says wait.'));
 });
 
 test('usage: a reset at or before now has passed; one second later still counts', () => {
@@ -234,4 +234,72 @@ test('CLI bare: without usage.mjs, usage allows and the slug still refuses', () 
   const bad = cli(BARE, high, JSON.stringify(call('Review it')));
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /W103/);
+});
+
+// V11: a builder start needs the task's Challenger line. A project folder with run folders and logs.
+let projects = 0;
+const project = (logs) => {
+  const root = path.join(TMP, `project-${projects += 1}`);
+  mkdirSync(path.join(root, 'sub', 'deep'), { recursive: true });
+  for (const [dir, text] of Object.entries(logs)) {
+    mkdirSync(path.join(root, '.agent-runs', dir), { recursive: true });
+    if (text !== null) writeFileSync(path.join(root, '.agent-runs', dir, 'log.md'), text);
+  }
+  return root;
+};
+const start = (cwd, slug = 'v11-x', subagent_type = 'builder') => ({ cwd, tool_name: 'Agent', tool_input: { description: `${slug}: part 1`, subagent_type } });
+
+test('challenger: no line refuses builder and builder-heavy, naming the log; other agents pass', () => {
+  const root = project({ '2026-12-22-v11-x': 'tier 2\nThe challenger: later\n' });
+  const log = path.join(root, '.agent-runs', '2026-12-22-v11-x', 'log.md');
+  for (const type of ['builder', 'builder-heavy']) {
+    const m = judgeChallenger(start(path.join(root, 'sub', 'deep'), 'v11-x', type)) ?? '';
+    assert.ok(m.startsWith(`agent-slug-gate (V11): ${log} has no "Challenger:" line.`), m);
+  }
+  for (const type of ['challenger', 'code-reviewer', 'fork', null]) assert.equal(judgeChallenger(start(root, 'v11-x', type)), null);
+});
+
+test('challenger: each accepted form passes; an empty, unfilled or other answer does not', () => {
+  const verdict = (line) => judgeChallenger(start(project({ '2026-12-22-v11-x': `tier 2\n${line}\nnext\n` })));
+  for (const line of ['Challenger: blind done', 'Challenger: ran, stay the course', '- challenger: not needed, a small fix',
+    '**Challenger:** not challenged, 5-hour window at 96%', '**Challenger**: not needed, x', '- 13:05 Challenger: ran, x',
+    'Challenger: not needed (small fix)']) assert.equal(verdict(line), null, line);
+  for (const line of ['Challenger:', 'Challenger: none', 'Challenger: ran', 'Challenger: not needed,', 'Challenger: ran, <verdict>', 'Challenger: not needed ()',
+    'no Challenger: ran, x']) assert.match(verdict(line) ?? '', /V11/, line);
+});
+
+test('challenger: the newest folder of exactly this slug counts', () => {
+  const ok = 'Challenger: blind done\n';
+  assert.match(judgeChallenger(start(project({ '2026-12-01-v11-x': ok, '2026-12-22-v11-x': 'tier 2\n' }))) ?? '', /2026-12-22-v11-x/);
+  assert.equal(judgeChallenger(start(project({ '2026-12-01-v11-x': 'tier 2\n', '2026-12-22-v11-x': ok }))), null);
+  assert.equal(judgeChallenger(start(project({ '2026-12-22-v11-x-more': 'tier 2\n', '2026-12-22-a-v11-x': 'tier 2\n' }))), null);
+});
+
+test('challenger: no folder, no log, a folder as log, no cwd or a relative one: allowed', () => {
+  assert.equal(judgeChallenger(start(project({}))), null);
+  const root = project({ '2026-12-22-v11-x': null });
+  assert.equal(judgeChallenger(start(root)), null);
+  mkdirSync(path.join(root, '.agent-runs', '2026-12-22-v11-x', 'log.md'));
+  assert.equal(judgeChallenger(start(root)), null);
+  for (const cwd of [undefined, 5, '', 'sub']) assert.equal(judgeChallenger(start(cwd)), null, String(cwd));
+  assert.equal(runLog('/', 'v11-no-such-slug'), null);
+});
+
+test('challenger: usage is said first; with usage unknown or failing the line is still asked for', async () => {
+  const input = start(project({ '2026-12-22-v11-x': 'tier 2\n' }));
+  const via = (read) => decide(input, { read, now: () => NOW });
+  assert.match(await via(() => reading(win(99), null)), /W101/);
+  assert.match(await via(() => reading(win(10), null)), /V11/);
+  assert.match(await via(() => null), /V11/);
+  assert.match(await via(() => { throw new Error('x'); }), /V11/);
+});
+
+test('challenger, CLI: exit 2 with the V11 message, exit 0 once the line is written', () => {
+  const root = project({ '2026-12-22-v11-x': 'tier 2\n' });
+  const low = writeUsage(freshFile(), 50, 50);
+  const refused = cli(PAIRED, low, JSON.stringify(start(root)));
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /^agent-slug-gate \(V11\)/);
+  appendFileSync(path.join(root, '.agent-runs', '2026-12-22-v11-x', 'log.md'), 'Challenger: not needed, a fix\n');
+  assert.deepEqual([cli(PAIRED, low, JSON.stringify(start(root))).status], [0]);
 });

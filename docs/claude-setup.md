@@ -114,9 +114,9 @@ window it cannot vouch for is unknown, never 0%, within one window the newer rea
 one), and an idle session's older reading never replaces a newer one (deleting the file clears a
 wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
-`/build` starts an agent only while it can finish before a limit; when none fits it writes the
-hand-off and keeps working alone (never a gate's review) until a limit stops it, never ending the
-run before the weekly limit; other sessions' agents are logged, not counted (section 5's usage rule, W101). The line also shows the
+`/build` applies the global rules' "Usage" line: agents start freely under 95% of the 5-hour window
+and none from there; a weekly line spreads the week until its last 24 hours (section 5; the hook
+below holds only the 95%); other sessions' agents are logged, not counted (W101). The line also shows the
 session's `/build` task and its expected finish (`w62-eta ~14:00`, `late` once passed, or `paused`),
 from `<project_dir>/.agent-runs/*/eta.json` (format in `claude/commands/build.md`, "ETA (W62)").
 After rolling these tools back to an older commit, an older reader shows usage unknown until the next
@@ -225,10 +225,16 @@ The same hook holds the usage stop line (W101, the owner's "say 95%"), in code s
 it differently: after the slug, it refuses a new agent while the 5-hour window is at 95% or more (the
 stored value, unrounded; the status line rounds) before its reset (the weekly window is not judged:
 the owner's C56 "no weekly line", W125), telling the session to
-work alone until the reset, never ending its run. It is the backstop to `/build` section 5's
-per-agent cost check, which still decides first. It reads
+work alone until the reset, never ending its run. It is the same line as the global
+"Usage" rule and `/build` section 5; the weekly line is in those texts only, no code holds it. It reads
 `tools/usage.mjs`'s `assess` in-process (an old reading counts) and allows on any error or after 3 s;
 its test drives the real `usage.mjs`, so a renamed field fails CHECKS. No rewire: the same hook line.
+
+Last, it asks for the second opinion's answer (V11): a `builder` or `builder-heavy` start is refused
+while `log.md` in the newest `.agent-runs/<date>-<slug>/` (looked for from the hook's `cwd` upward) has
+no `Challenger:` line (the four forms in `/build` section 8). One line clears it for the task. No such
+folder, no log or any error: allowed. It checks that the question was answered, never that the answer
+is right; the setup review compares the lines with the agent ledger.
 
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
 `"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.

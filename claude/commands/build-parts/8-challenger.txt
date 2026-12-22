@@ -5,10 +5,8 @@ includes `claude/commands/build-parts/`.
 
 ## 8. The challenger (direction, not code)
 
-Runs when the owner asks; at most once at the start of a stage or phase; and in every Tier 3 task
-that adds or replaces a design (a new part of this loop, a new agent, a new subsystem, a new data or
-integrity format), not one that fixes, rehearses or extends an existing design: blind before the plan
-is written, compare once it is drafted, before the plan review. Never per routine change. Two
+Runs by the global "Second opinion" rule, once per direction; in a build, blind before the plan is
+written, compare once it is drafted, before the plan review. Two
 steps of one agent: start it with `Step: blind`, the goal and the constraints only (not the current
 design); when it returns, continue the same agent with `Step: compare` and the design to read. The
 main session judges the verdict: what changes a requirement or what the owner gets goes to the owner
@@ -20,5 +18,5 @@ proposed; `accepted` 1 if the run changed a decision, or gave a new reason that 
 well-argued "stay the course" counts), else 0; `rejected` the rest. Its value is irregular, so the
 noisy and redundant triggers do not apply and time without a run says nothing. After every 6 runs,
 the setup review reports how many of them had `accepted` 1 and the main session's opinion; with none
-in 6 Claude decides whether to keep it, logged with the counts (section 4); dropping or lightening
+in 6 (or over half with `accepted` 0) Claude decides whether to keep it or narrow the rule, logged with the counts (section 4); dropping or lightening
 it is a setup change (section 7).

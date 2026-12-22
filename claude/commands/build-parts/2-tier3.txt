@@ -6,7 +6,7 @@ includes `claude/commands/build-parts/`.
 ## 2. Tier 3 handling
 
 The strongest automated layer, before anything reaches the owner.
-1. Plan (a new design first runs the challenger's blind step, section 8): `builder-heavy` (Tier 3 row) writes `.agent-runs/<date>-<slug>/plan.md`: the change,
+1. Plan (the challenger's blind step comes first when the global Second opinion rule asks for it, section 8): `builder-heavy` (Tier 3 row) writes `.agent-runs/<date>-<slug>/plan.md`: the change,
    its expected gain and size limit (section 5 step 3), how it could fail silently, how it is
    undone, how it is rehearsed, the expected rehearsal output. `code-reviewer` reviews the plan (`Mode: plan`) before any code; one round of plan
    fixes.
