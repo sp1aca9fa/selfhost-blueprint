@@ -26,6 +26,10 @@ Rules:
 - User-facing text goes where the profile says (never hardcoded when the project has a text
   catalog).
 - Add or update tests for behavior you change; no live network calls in tests.
+- Run commands so they fail instead of prompting for input (stdin from `/dev/null` unless the
+  command is fed a file or pipe, `GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes`, `sudo -n`). A
+  background command runs under `timeout 30m` (longer only for a known long job, with its own
+  limit); exit 124 means the limit hit: report it, do not retry.
 - Run CHECKS before finishing and fix what fails. After 2 failed attempts, stop and report the
   exact error.
 - Do not commit, push, deploy, delete data, add a dependency, or touch secrets or `.env`. A

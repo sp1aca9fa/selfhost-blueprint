@@ -48,9 +48,10 @@ Rules:
   lists under "Owner decides" or section 4 gives the owner, stop and report the question with your
   recommendation instead of guessing; the main session sorts it by section 4.
 - A job that runs for minutes (a rehearsal): have it end in one verdict line, start it with
-  `run_in_background`, and end your turn; the exit notice wakes you. Never poll its log, since each
-  poll re-reads your whole context. While fixing, rehearse on a small sample; do the full run once,
-  at the end.
+  `run_in_background` under `timeout` (30 minutes, or the job's known length; exit 124 means the
+  limit hit: report it, do not retry), and end your turn; the exit notice wakes you. Never poll its
+  log, since each poll re-reads your whole context. While fixing, rehearse on a small sample; do the
+  full run once, at the end.
 - Before editing a file temporarily (a probe or mutation check), with `<r>` the spec's folder plus
   `/restore` and each command run from the repo root: if `<r>/<file>.orig` exists, a restore is
   pending: stop and report it; never copy over it. Else `mkdir -p <r>/$(dirname <file>)`,
