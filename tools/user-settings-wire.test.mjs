@@ -137,6 +137,20 @@ describe('merge', () => {
     assert.equal(s.read(), REAL_LIKE);
   });
 
+  it('denies sessions run-log.sh (a file: no /**) and claude-vm/pc/ too (W158); undo removes them', () => {
+    const s = setup(REAL_LIKE, { withTools: true });
+    mkdirSync(join(s.bp, 'templates/ops/claude-vm/pc'), { recursive: true });
+    writeFileSync(join(s.bp, 'templates/ops/run-log.sh'), '');
+    s.run('merge');
+    const [t, r, p] = ['tools', 'templates/ops/run-log.sh', 'templates/ops/claude-vm/pc'].map((x) => realpathSync(join(s.bp, x)));
+    const got = s.json();
+    assert.deepEqual(got.sandbox.filesystem.denyWrite, [t, r, p]);
+    assert.deepEqual(got.permissions.deny, [...BLOCK.permissions.deny, `Edit(/${t}/**)`, `Edit(/${r})`, `Edit(/${p}/**)`]);
+    assert.equal(s.run('merge').out, 'already merged: nothing written');
+    assert.equal(s.run('undo').out, 'restored the backup byte for byte');
+    assert.equal(s.read(), REAL_LIKE);
+  });
+
   it('adds no tools/ deny when the folder has none', () => {
     const s = setup(REAL_LIKE);
     s.run('merge');
