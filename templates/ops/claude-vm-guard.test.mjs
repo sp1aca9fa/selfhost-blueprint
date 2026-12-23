@@ -841,10 +841,13 @@ test('G52 guard acts: a trip pulls the plug (state file first) and alerts to sig
   // G52 holes 10 and 11: the VM's own act: its disk not trusted, the alert names the rebuild, its cost and
   // the sign-in after; a fault of the stream: the plain reset
   assert.equal(JSON.parse(o.tripped).rebuild, true);
-  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' \(.*about an hour; work since the last bundle stays only in the old disk, kept aside\), then sign in again: ssh -t box 'claude-vm signin'/);
+  assert.match(o.log, /sign out of all devices\. Leave the VM off\. Then, on the box \(Termius: the box's own window\): sudo claude-vm-guard reset --rebuild \(.*about an hour; work since the last bundle stays only in the old disk, kept aside\), then sign in again: claude-vm signin \(token mode/);
+  assert.doesNotMatch(o.log, /claude-vm start|at the PC/);
   o = run([beat(1, 1), beat(2, 3)]);
   assert.equal(JSON.parse(o.tripped).rebuild, false);
-  assert.match(o.log, /Then, at the PC: ssh box 'sudo claude-vm-guard reset', then sign in again: ssh -t box 'claude-vm signin'/);
+  assert.match(o.log, /Then, on the box \(Termius: the box's own window\): sudo claude-vm-guard reset, then sudo claude-vm start, then sign in again: claude-vm signin \(token mode/);
+  // W195 fix 1 item 5: the proxy's sign-in runs as root
+  assert.match(run([beat(1, 1), beat(2, 3)], { SIGNIN_PROXY: 'on' }).log, /reset, then sudo claude-vm start, then sign in again: sudo claude-vm signin$/m);
   const drillUnit = [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD];
   o = run([beat(1, 1), { ...ev(10, 2, ['g52-cred'], drillUnit), drill: true }]);
   assert.equal(o.log, '');
@@ -1667,7 +1670,9 @@ test('W195 guard: only silence is written as kind silence; every other trip is o
     o = kinds(evs);
     assert.equal(o.trip?.kind, 'other', name);
     assert.equal(o.destroys, 1, name);
-    assert.doesNotMatch(o.alerts[0], /claude-vm start/, name);
+    // only one whose disk is still trusted names the start
+    if (o.trip.rebuild) assert.doesNotMatch(o.alerts[0], /claude-vm start/, name);
+    else assert.match(o.alerts[0], /sudo claude-vm-guard reset, then sudo claude-vm start, then sign in again/, name);
   }
   o = kinds(SIL, { marks: 'claude-vm-guard.test' });
   assert.deepEqual([o.trip.kind, o.trip.why.slice(0, 19), o.alerts.length], ['test', "verify's test trip:", 0], 'silence under verify\'s test mark');
@@ -1685,6 +1690,46 @@ test('W195 guard: a silence alert names sudo claude-vm start, and leaves out the
   assert.match(o.alerts[0], START);
   assert.doesNotMatch(o.alerts[0], /sign out|sign in/);
   for (const x of [{ env: { SIGNIN_PROXY: 'on' } }, { env: { SIGNIN_PROXY: 'off' }, mid: web }, { mid: web }]) assert.match(kinds(late, x).alerts[0], /sign out of all devices/, JSON.stringify(x));
+});
+
+test('W195 fix 1 item 1: a value from the VM is quoted and cut in the alert, however long or odd, so the alert is sent and its steps stay whole', () => {
+  const STEPS = /Do now: claude\.ai, Settings, sign out of all devices\. (Leave the VM off\. )?Then, on the box .*, then sign in again: claude-vm signin \(token mode: a new token, claude-vm set-token\)$/;
+  const B = JSON.stringify(JSON.stringify(beat(1002, 2)));
+  const one = (o) => kinds([beat(1000, 1)], { mid: `a.feed({**json.loads(${B}), ${o}})` });
+  const plain = JSON.stringify('A'.repeat(120));
+  for (const [name, o, why, rebuild] of [
+    ['a long wall', "'wall': 'A' * 200000", `the VM's own wall changed (wall w -> ${plain})`, true],
+    ['a wall that reads as steps', "'wall': 'x. Do now: run y'", 'the VM\'s own wall changed (wall w -> "x. Do now: run y")', true],
+    ['a NUL', "'wall': 'a\\x00b'", 'the VM\'s own wall changed (wall w -> "a\\u0000b")', true],
+    ['half a character', "'wall': '\\ud800'", 'the VM\'s own wall changed (wall w -> "\\ud800")', true],
+    ['a long seq', "'seq': 'A' * 200000", `guard stream line without a sequence number (got "'${'A'.repeat(119)}")`, false],
+    ['a plain wall', "'wall': 'w2'", "the VM's own wall changed (wall w -> w2)", true],
+  ]) {
+    const x = one(o);
+    assert.deepEqual([x.alerts.length, x.destroys, x.trip.rebuild, x.trip.kind], [1, 1, rebuild, 'other'], name);
+    assert.equal(x.trip.why, why, name);
+    assert.ok(x.alerts[0].startsWith(`alert -|Claude VM stopped: ${why}; the VM was stopped`), `${name}: ${x.alerts[0]}`);
+    assert.match(x.alerts[0], STEPS, name);
+  }
+  // a weak sign: the log's state as the VM's stream reports it
+  const lg = kinds([beat(1000, 1)], { mid: `a.feed({**json.loads(${B}), 'log': 'A' * 200000})` });
+  assert.ok(lg.log.includes(`cannot read auditd's log (${plain}): a flood may hide an event`), lg.log.slice(0, 300));
+  // the whole reason is cut at 1,000 characters before the steps (many folders, each short); the record keeps it all
+  const many = kinds([{ ...beat(1000, 1), dirs: {} }], { mid: `a.feed({**json.loads(${B}), 'dirs': {'/d%d' % i: [253, i] for i in range(20000)}})` });
+  assert.equal(many.alerts.length, 1);
+  assert.match(many.alerts[0], STEPS);
+  assert.ok(many.trip.why.length < 1100 && many.trip.why.endsWith('... (cut: the whole text is in the guard record)'), many.trip.why.slice(-80));
+  assert.match(many.rec, /\/d9999: gone -> 253:9999/);
+});
+
+test('W195 fix 1 item 2: a worse trip\'s alert waits for the first one\'s, and neither holds up the plug', () => {
+  const o = kinds([[], [...SIL, own(1018)]], { mid: `
+g.ALERT += '-slow'  # the first alert takes 2 s, any later one none
+with open(g.ALERT, 'w') as f: f.write('#!/bin/sh\\n! mkdir "$T/first" 2>/dev/null || sleep 2\\nprintf "alert %s|%s\\\\n" "$2" "$3" >>"$T/log"\\n')
+os.chmod(g.ALERT, 0o755)` });
+  assert.deepEqual(o.alerts.map((x) => /no word from the VM for 17 s \(/.test(x.split(';')[0])), [true, false], o.log);
+  const L = o.log.split('\n').filter((x) => /^virsh .*destroy|^alert -/.test(x)).map((x) => x.slice(0, 5));
+  assert.deepEqual(L, ['virsh', 'virsh', 'alert', 'alert'], 'both stops before the first alert is through');
 });
 
 test('W195 guard: a worse trip after one for silence replaces it, once, with its own alert, across a guard restart too', () => {

@@ -7,7 +7,7 @@
 #                     the VM's check down does not swallow the trip's notice), else VM_HC_URL, else the box's
 #   reset [--rebuild|--keep-disk] [--no-copy]  after a trip, once the owner signed out of all devices at claude.ai:
 #                     clears the trip, marks the trips' check up again (else the next trip would not notify),
-#                     restarts the guard; the VM starts again with `sudo virsh start <vm>`. After a trip for
+#                     restarts the guard; the VM starts again with `sudo claude-vm start`. After a trip for
 #                     the VM's own act ("rebuild": true in the state file, G52 hole 10) only with --rebuild:
 #                     the VM undefined, its disk moved aside (kept, never deleted: work since the last bundle
 #                     is only there), then the install makes a new one; --keep-disk keeps the VM as it is.
@@ -43,7 +43,8 @@ trip_url() {
 }
 # start-vm's looks. vm_state: domstate's word, empty when unknown. guard_on: the guard started if it is not
 # running, then seen active twice, 2 s apart. no_start [<lead>]: the trip that forbids a start, with its steps; one
-# not written whole (a full disk, a guard killed on it) has no known kind, so it takes a reset.
+# not written whole (a full disk, a guard killed on it) has no known kind, so it takes a reset. With a lead (a trip
+# during this start), one more for silence says to look and wait first: the box or the VM may still be stalled.
 vm_state() { timeout 10 virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1 || true; }
 guard_on() {
   local i
@@ -51,10 +52,13 @@ guard_on() {
   for i in 1 2; do sleep 2; systemctl is-active --quiet claude-vm-guard.service || return 1; done
 }
 no_start() {
-  local lead="${1:-the guard stopped $VM_NAME, and not for silence}"
-  [ -n "${1:-}" ] || grep -q '"rebuild": *false' "$TRIPPED" 2>/dev/null || lead="leave $VM_NAME off: $lead"
+  local why lead="${1:-the guard stopped $VM_NAME, and not for silence}"
+  [ -n "${1:-}" ] || grep -qE '"rebuild": *false|"kind": *"test"' "$TRIPPED" 2>/dev/null || lead="leave $VM_NAME off: $lead"
   [ ! -e "$TRIPPED.new" ] || fail "leave $VM_NAME off: a trip was not written whole ($TRIPPED.new), so its reason is unknown. Steps: $(trip_steps /dev/null)"
-  fail "$lead: $(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-why "$TRIPPED"). Steps: $(trip_steps "$TRIPPED")"
+  why="$(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-why "$TRIPPED")" || true
+  [ -z "${1:-}" ] || [ "$(trip_kind "$TRIPPED")" != silence ] ||
+    fail "the guard tripped again: $why. Look first: sudo claude-vm-guard incident --since 1, uptime, free -m. Wait 10 minutes, then once more: $(trip_steps "$TRIPPED")"
+  fail "$lead: $why. Steps: $(trip_steps "$TRIPPED")"
 }
 
 [ $# -ge 1 ] || usage
@@ -70,6 +74,12 @@ case "$1" in
     load_conf || exit 1
     trip_url
     [ "$2" = - ] || [ "$2" = + ] || { BOX_HC_UPDATES_URL="$BOXURL" OUTBOX="$BOXOUT"; [ -z "$VMURL" ] || BOX_HC_UPDATES_URL="$VMURL" OUTBOX="$STATE/claude-vm-alerts-pending"; }
+    # W195: healthchecks tells the owner only when a check goes from up to down, so an alert on a check already down
+    # (a worse trip after one, a weak alert of another key) needs a success before it. Never on the box's own check,
+    # where it would hide the box's alerts; not for a weak alert sent today already. ping_ok sends none over a queued one.
+    p=1
+    case "$2" in +) p="" ;; -) ;; *) ! grep -qxF "$(date +%F) guard-$2" "$STATE/alerted" 2>/dev/null || p="" ;; esac
+    [ -z "$p" ] || [ "$BOX_HC_UPDATES_URL" = "$BOXURL" ] || ping_ok "$NAME: a new alert follows"
     case "$2" in -) alert "$3" ;; +) echo "$NAME: $3"; [ "$DRY" = 1 ] || hc_log "$NAME: $3" ;; *) alert_once "guard-$2" "$3" ;; esac ;;
   reset)
     how="" nocopy=""
@@ -150,13 +160,13 @@ case "$1" in
     # healthchecks notifies only on a change: the trips' check marked up again (an alert still queued waits)
     load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: reset" || true
     systemctl start claude-vm-guard.service || fail "the guard did not start (systemctl status claude-vm-guard): VM starts are refused until it runs"
-    if [ "$SIGNIN_MODE" = login ]; then si="claude-vm signin"; else si="claude-vm set-token (a new token)"; fi
+    si="$(signin_step)"
     if [ "$how" = --rebuild ]; then
       echo "$NAME: the guard runs again; a new VM through the install now"
       "$SRC/install.sh" || fail "the install stopped (above): run sudo $SRC/install.sh again once fixed"
       echo "$NAME: OK: a new VM; then, as at the first install: the deploy keys it printed on GitHub, claude-vm setup-repos, $si, sudo claude-vm verify, sudo claude-vm enable"
     else
-      echo "$NAME: OK: the guard runs again; start the VM with: sudo virsh start $VM_NAME; then sign in again: $si"
+      echo "$NAME: OK: the guard runs again; start the VM with: sudo claude-vm start; then sign in again: $si"
     fi ;;
   start-vm)
     [ $# = 1 ] || usage
@@ -182,6 +192,7 @@ case "$1" in
       running) guard_on || fail "$VM_NAME runs but its guard does not start: stop it with sudo virsh destroy $VM_NAME"
         echo "$NAME: OK: $VM_NAME already runs; its guard was down and runs again"; exit 0 ;;
       "shut off" | crashed) ;;
+      paused) fail "$VM_NAME is paused: nothing changed. Free disk space on the box (df -h), then sudo virsh resume $VM_NAME" ;;
       *) fail "$VM_NAME is ${st:-in an unknown state}: nothing changed (look: sudo claude-vm status)" ;;
     esac
     if [ "$how" = silence ]; then
@@ -216,7 +227,10 @@ case "$1" in
         fail "the guard stopped working, so $VM_NAME was stopped again (systemctl status claude-vm-guard)"
       fi
       if [ "$st" = running ] && GUARD_LOG="${RECORD%/*}" /usr/bin/python3 -I "$SRC/claude-vm-guard.py" beat-after "$t0"; then
-        echo "$NAME: OK: $VM_NAME runs again under its guard (its logs were not copied: they stay on its disk, about 30 days)"; exit 0
+        # once more: a trip during the looks above (guard_on alone sleeps 4 s) is never followed by an OK
+        st="$(vm_state)"
+        [ ! -e "$TRIPPED" ] && [ ! -e "$TRIPPED.new" ] || no_start "the guard stopped $VM_NAME again, leave it off"
+        [ "$st" != running ] || { echo "$NAME: OK: $VM_NAME runs again under its guard (its logs were not copied: they stay on its disk, about 30 days)"; exit 0; }
       fi
       sleep 1
     done

@@ -686,7 +686,8 @@ stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". A trip
 **Weak signs** alert at most once a day per kind (each is recorded at most hourly): 21 refused packets in 10 minutes (about 3 connections), a
 name outside the list, a kernel module (named in the alert from the kernel's record, else the event's own
 PROCTITLE, so a refused load is named too; only a plain module name is shown, and any program
-name or path from the VM with other characters is quoted in every alert, read as data), a memory read or a write to a guard file the VM refused, a check the VM could not run in
+name, path or other value from the VM with other characters is quoted and shortened in every alert, read as data;
+an alert's reason stops at 1,000 characters, the record has it whole), a memory read or a write to a guard file the VM refused, a check the VM could not run in
 time (5 minutes of those in a row trip), one of the guard's followers ending for 10 minutes.
 
 `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day per kind of trip).
@@ -707,14 +708,22 @@ start`; that reset takes the VM as it is (its next boot sets the wall and rules 
 keep).
 
 **Start (W195).** `sudo claude-vm start`, on the box, is the one command that starts the VM again,
-short enough for the phone. It is all a trip for silence needs (the box or the VM stalled: no sign of a
-theft); the alert says whether to sign out of all devices too (not when the VM holds only the sign-in
-proxy's fakes). It also starts a VM that is simply off. After any other trip, or when it cannot tell, it
+short enough for the phone. It is all a trip for silence needs. Such a trip mostly means that the box or the VM
+stalled, but it proves neither a theft nor its absence: root in the VM can fall silent on purpose, and what it
+did in those seconds is only in the VM's own audit log, which `start` does not read. To look first, keep the VM
+off and use `sudo claude-vm-guard reset`, which copies the VM's logs to the box. The alert says whether to
+sign out of all devices too (not when the VM holds only the sign-in proxy's fakes). `start` also starts a VM that is simply off. After any other trip, or when it cannot tell, it
 refuses, leaves the VM off and prints the steps.
 - The trip file (`/var/lib/selfhost-box/claude-vm-guard.tripped`) names its `kind`: `silence`, `other`,
   or `test` (verify's). A file without one, or one that cannot be read, counts as `other`.
 - A trip for silence stays open to a worse one: a line the VM sent before it was stopped (a read of the
-  sign-in, say) turns the trip into that one, with a second alert, and `start` then refuses.
+  sign-in, say) turns the trip into that one, with a second alert (sent after the first, with a success ping
+  between them, or healthchecks.io would not pass it on), and `start` then refuses.
+- When the guard trips for silence again during the start, `start` ends with what to look at, a wait of 10
+  minutes and the command once more. After verify's own test trip the steps keep the VM: `sudo claude-vm-guard
+  reset --keep-disk`, then `sudo claude-vm start`, with no sign-out.
+- A paused VM (most often the box's disk is full) is not started: free disk space on the box, then `sudo virsh resume
+  claude-vm`.
 - The order: the guard stops (it holds the trip in memory), the kind is read again, the trip file is kept
   as `claude-vm-guard.started-<UTC time>`, the guard runs again, and only then the VM starts. Its next
   boot is still held to the wall, rules and folders from before (`reset` drops those). `OK` comes once
@@ -983,8 +992,10 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   W195 adds: a reboot the VM's updates need, once every 7 days while it is due (the text has the commands);
   `signin-unfinished`, a sign-in begun and not finished for over 10 minutes (with `SIGNIN_PROXY=on`);
   `signin-lost`, a refresh of the sign-in in flight at two hourly looks in a row, or a new one lost to a
-  crash. Each of the four that need the owner while the check may already be down (these three and the VM
-  down) first pings `VM_HC_URL`, then fails it: healthchecks.io notifies only when a check goes from up to down.
+  crash. The alerts that need the owner while the check may already be down first ping it, then fail it, since
+  healthchecks.io notifies only when a check goes from up to down: these three, the VM down (once per outage; a
+  paused VM gets its own steps) and the VM left off after a trip (once a day per kind of trip) on `VM_HC_URL`,
+  and the guard's own trips and weak alerts on the check they go to. The box's own check is never pinged for this.
   With `VM_HC_URL` it pings that check each hour nothing alerts, so a VM
   problem fixed lets it go up again and the next alert is seen.
 - To-do filing (A142) alerts, once a day each: `todo-waits-<code>` (an entry waits over 30 minutes, and for what),
@@ -1014,7 +1025,8 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
 
 Part 5 of G52 and the owner's decision G55 answer these:
 - Root in the VM is not contained: it can change what the stream reports, so the guard catches it only
-  until it does.
+  until it does. It can also fall silent on purpose: the guard then stops the VM for silence, and what was done
+  in those seconds is only in the VM's own audit log (section 6, "Start").
 - The allowed services (GitHub, npm, Anthropic) are general exits: data can leave through them by an
   account other than the owner's.
 - In token mode the token sits in the sessions' environment, readable only by a process that escaped

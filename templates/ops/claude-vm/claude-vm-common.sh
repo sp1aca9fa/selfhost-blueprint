@@ -62,11 +62,19 @@ trip_kind() {
 }
 # G52 holes 10 and 11: the owner's steps after a trip, read from its state file. A trip for the VM's own
 # act ("rebuild": true, written by claude-vm-guard) needs a new VM; after any, a new sign-in. W195: one for silence
-# needs only `sudo claude-vm start`, without a sign-out when the VM holds only the proxy's fake sign-ins.
+# needs only `sudo claude-vm start`, without a sign-out when the VM holds only the proxy's fake sign-ins. A test trip
+# (verify's, or pull-plug by hand) is nobody's theft: the VM is kept and nobody signs out. Its kind cannot come from
+# `why`: JSON escapes the quotes there. signin_step: the sign-in this conf takes (the proxy's runs as root).
+signin_step() {
+  if [ "${SIGNIN_MODE:-}" = token ]; then echo "claude-vm set-token (a new token)"
+  elif [ "${SIGNIN_PROXY:-}" = on ]; then echo "sudo claude-vm signin"
+  else echo "claude-vm signin"; fi
+}
 trip_steps() {
-  local r=", then sudo claude-vm start" si="claude-vm signin"
+  local r=", then sudo claude-vm start" si
+  si="$(signin_step)"
+  if grep -q '"kind": *"test"' "$1" 2>/dev/null; then echo "sudo claude-vm-guard reset --keep-disk, then sudo claude-vm start"; return; fi
   ! grep -q '"rebuild": *true' "$1" 2>/dev/null || r=" --rebuild (a new VM: its disk is not trusted after its own act)"
-  [ "${SIGNIN_MODE:-}" != token ] || si="claude-vm set-token (a new token)"
   if [ "$(trip_kind "$1")" = silence ]; then
     if [ "${SIGNIN_PROXY:-}" = on ] && [ -e "$WEBCLOSED" ]; then echo "sudo claude-vm start"
     else echo "sign out of all devices at claude.ai, then sudo claude-vm start, then $si"; fi

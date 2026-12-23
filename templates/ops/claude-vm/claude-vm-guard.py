@@ -210,7 +210,7 @@ def trip_acts(st, ev, why, own=False, silent=False):
 
 
 def _dir(v):
-    return f'{v[0]}:{v[1]}' if isinstance(v, list) and len(v) == 2 else 'gone' if v is None else repr(v)
+    return f'{vs(v[0])}:{vs(v[1])}' if isinstance(v, list) and len(v) == 2 else 'gone' if v is None else vs(repr(v))
 
 
 def dirs_moved(old, new, across=False):
@@ -222,9 +222,9 @@ def dirs_moved(old, new, across=False):
     if old is None or old == new:
         return None
     if not isinstance(old, dict) or not isinstance(new, dict):
-        return f'{old!r} -> {new!r}'
+        return f'{vs(repr(old))} -> {vs(repr(new))}'
     key = (lambda v: v[1] if isinstance(v, list) and len(v) == 2 else v) if across else (lambda v: v)
-    ch = [f'{d}: {_dir(old.get(d))} -> {_dir(new.get(d))}' for d in sorted(set(old) | set(new)) if key(old.get(d)) != key(new.get(d))]
+    ch = [f'{vs(d)}: {_dir(old.get(d))} -> {_dir(new.get(d))}' for d in sorted(set(old) | set(new)) if key(old.get(d)) != key(new.get(d))]
     return ', '.join(ch) or None
 
 
@@ -295,7 +295,7 @@ def judge(st, ev):
                      'claude-vm-guard record has them')
         if st['names'] and mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
             more = len(st['names']) - 20 + st.pop('names_more', 0)
-            weak('names', 'names the VM asked for and was refused: ' + ', '.join(st['names'][:20]) +
+            weak('names', 'names the VM asked for and was refused: ' + ', '.join(map(vs, st['names'][:20])) +
                  (f' and {more} more' if more > 0 else ''), NAMES_EVERY)
             st['names'] = []
         return out
@@ -311,7 +311,7 @@ def judge(st, ev):
             else:
                 st['names_more'] = st.get('names_more', 0) + 1
             if mono - st['sent'].get('names', -1e12) >= NAMES_EVERY:
-                weak('names', f'the VM asked for {n}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
+                weak('names', f'the VM asked for {vs(n)}, outside ALLOW_DOMAINS (refused)', NAMES_EVERY)
                 st['names'] = []
         return out
     if t == 'reader':  # the box's own (a VM line never has this type): a follower that keeps ending
@@ -330,11 +330,11 @@ def judge(st, ev):
     st['last'] = mono
     seq, rebooting = ev.get('seq'), st['bye'] is not None and mono - st['bye'] <= GRACE
     if type(seq) is not int or seq < 1:  # else a line without one would turn the next line's check off
-        trip(f'guard stream line without a sequence number (got {seq!r})')
+        trip(f'guard stream line without a sequence number (got {vs(repr(seq))})')
         seq = None
     elif st['seq'] is not None and seq != st['seq'] + 1:
         if not ((maint or rebooting) and seq == 1):
-            trip(f'guard stream line {st["seq"] + 1} missing (got {seq}): a line lost or the stream restarted')
+            trip(f'guard stream line {vs(st["seq"] + 1)} missing (got {vs(seq)}): a line lost or the stream restarted')
     st['seq'] = seq
     if t == 'beat':
         b, keys = st['base'], ('boot', 'start', 'wall', 'rules', 'dirs')
@@ -380,7 +380,7 @@ def judge(st, ev):
             else:
                 for k, why in (('wall', "the VM's own wall"), ('rules', 'the audit rules')):
                     if ev.get(k) != x[k]:
-                        trip(f'{why} changed across a restart of the VM ({k} {x[k]} -> {ev.get(k)})', True)
+                        trip(f'{why} changed across a restart of the VM ({k} {vs(x[k])} -> {vs(ev.get(k))})', True)
                 if x.get('dirs') is None:  # kept before this check: the first beat's folders from now on
                     st['expect'] = x | {'dirs': ev.get('dirs')}
                 elif why := dirs_moved(x['dirs'], ev.get('dirs'), across=True):
@@ -389,7 +389,7 @@ def judge(st, ev):
             for k, why in (('boot', 'the VM rebooted without a shutdown'), ('start', 'the guard stream restarted'),
                            ('wall', "the VM's own wall changed"), ('rules', 'the audit rules changed')):
                 if ev.get(k) != b[k] and k not in err:
-                    trip(f'{why} ({k} {b[k]} -> {ev.get(k)})', k in ('wall', 'rules'))
+                    trip(f'{why} ({k} {vs(b[k])} -> {vs(ev.get(k))})', k in ('wall', 'rules'))
             if 'dirs' not in err:
                 if b.get('dirs') is None:  # a baseline from a stream before this check: the first folders seen
                     b['dirs'] = ev.get('dirs')
@@ -398,7 +398,7 @@ def judge(st, ev):
         if ev.get('wall') is None and not maint:
             trip("the VM's own wall is not loaded (nft list gave nothing)", True)
         if ev.get('audit') not in (None, 'error') and ev['audit'] != 2:
-            trip(f'audit is not locked in the VM (enabled {ev["audit"]})', True)
+            trip(f'audit is not locked in the VM (enabled {vs(ev["audit"])})', True)
         elif ev.get('audit') is None:
             weak('audit-unknown', 'the VM could not read its audit state (auditctl -s)')
         # G52 fix 2 item 3c: a rise of the kernel's lost count within one boot (its audit queue was full: an event
@@ -411,9 +411,9 @@ def judge(st, ev):
             v, p = ev.get(k), st.get('prev_' + k)
             if v is not None and p is not None and v > p:
                 if k == 'klost' and not maint and not rebooting and st.get('prev_klost_boot') == ev.get('boot'):
-                    trip(f'{what}: {p} -> {v} (its audit queue was full; an event may be missing)')
+                    trip(f'{what}: {vs(p)} -> {vs(v)} (its audit queue was full; an event may be missing)')
                 else:
-                    weak(kind, f'{what}: {p} -> {v}')
+                    weak(kind, f'{what}: {vs(p)} -> {vs(v)}')
             st['prev_' + k] = v
             if k == 'klost':
                 st['prev_klost_boot'] = ev.get('boot')
@@ -421,7 +421,7 @@ def judge(st, ev):
         # event the box never judged, so a fault, except under maintenance (install, verify)
         d = ev.get('dropped')
         if type(d) is int and d > 0:
-            what = f"event lines the VM's stream dropped: {d} (its queue was full while the box read none; an event may be missing)"
+            what = f"event lines the VM's stream dropped: {vs(d)} (its queue was full while the box read none; an event may be missing)"
             if maint:
                 weak('dropped', what)
             else:
@@ -430,11 +430,11 @@ def judge(st, ev):
         # since the socket drops under a flood; a log the stream cannot read leaves only the socket: an alert too
         v, p = ev.get('missed'), st.get('prev_missed')
         if type(v) is int and type(p) is int and v > p:
-            weak('missed', f"guard events the VM's audit socket dropped and its log brought: {p} -> {v}")
+            weak('missed', f"guard events the VM's audit socket dropped and its log brought: {vs(p)} -> {vs(v)}")
         st['prev_missed'] = v
         lg = ev.get('log')
         if type(lg) is str and lg != 'ok' and not maint:
-            weak('log', f"the VM's guard stream cannot read auditd's log ({lg}): a flood may hide an event")
+            weak('log', f"the VM's guard stream cannot read auditd's log ({vs(lg)}): a flood may hide an event")
         return out
     if t == 'bye':
         if ev.get('stopping'):
@@ -444,18 +444,18 @@ def judge(st, ev):
         return out
     if t == 'audit-lost':
         if not maint and not rebooting:
-            trip(f'the guard stream lost audit ({ev.get("why")})')
+            trip(f'the guard stream lost audit ({vs(ev.get("why"))})')
         return out
     if t == 'audit':  # a trail record (rules loaded, auditd's own): only root makes one, so the login id is enough
         if ev.get('auser') != ADMIN and not maint and not rebooting:
-            trip(f'audit {ev.get("type")} in the VM: {_fields(ev)}', True)
+            trip(f'audit {vs(ev.get("type"))} in the VM: {_fields(ev)}', True)
         return out
     # t == 'event'
     adm = admin_event(ev)
     skip = (ADMIN_SKIP | ({'g52-bin', 'g52-run'} if maint else set()) | ({'g52-cred', 'g52-bin', 'g52-run'} if admin_cred(ev, st, mono) else set())) if adm else set()
     if adm and not set(ev.get('keys') or []) - skip:
         return out
-    who = f'{vs(ev.get("exe"))} (pid {ev.get("pid")}, {" <- ".join(vs(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
+    who = f'{vs(ev.get("exe"))} (pid {vs(ev.get("pid"))}, {" <- ".join(vs(p.get("exe") or p.get("pid")) for p in ev.get("chain") or [])})'
     loaders = sorted({str(v) for p in ev.get('chain') or [] if isinstance(p, dict) for v in p.get('env') or []})
     if loaders:
         who += f', started with {" ".join(vs(v) for v in loaders)}'
@@ -467,9 +467,9 @@ def judge(st, ev):
             trip(f'the sign-in read by {who}: {paths}', True)
         elif k == 'g52-mem':
             if ev.get('success') == 'yes':
-                trip(f'a memory read done ({ev.get("syscall")}) by {who}', True)
+                trip(f'a memory read done ({vs(ev.get("syscall"))}) by {who}', True)
             else:  # fix 1 item 13: ptrace_scope 3 refused it (strace or a debugger in a session tries it): no harm done
-                weak('mem', f'a memory read tried and refused ({ev.get("syscall")}) by {who}')
+                weak('mem', f'a memory read tried and refused ({vs(ev.get("syscall"))}) by {who}')
         elif k == 'g52-guard':
             if dpkg_chain(ev):
                 weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')
@@ -496,14 +496,15 @@ def judge(st, ev):
 
 
 def vs(x):
-    """A VM-supplied string (exe, path, module) in alert text: plain when it holds only path characters, else
-    quoted and capped, so text a session chose (a file named '. Do now: ...') reads as data, not an instruction."""
+    """A value from the VM (exe, path, module, a beat's wall, a count) in alert text: plain when it holds only path
+    characters, else quoted and capped, so text a session chose (a file named '. Do now: ...') reads as data, not an
+    instruction, and a very long one cannot keep the alert's command from starting (W195)."""
     x = str(x)
     return x if re.fullmatch(r'[A-Za-z0-9_./@+:,=~%-]{1,200}', x) else json.dumps(x[:120])
 
 
 def _fields(ev):
-    return ' '.join(f'{k}={v}' for k, v in list(ev.get('fields', {}).items())[:8])[:300]
+    return ' '.join(f'{vs(k)}={vs(v)}' for k, v in list(ev.get('fields', {}).items())[:8])[:300]
 
 
 # --- acting ---
@@ -529,20 +530,30 @@ def record(obj):
 
 
 SENDING = []  # the alert threads (replay waits for them before it exits)
+TEXT_MAX = 1000  # a reason's or weak sign's most in an alert: Linux refuses a command's argument over 128 KiB
 
 
-def _send(key, text):
+def short(text):
+    return text if len(text) <= TEXT_MAX else text[:TEXT_MAX] + '... (cut: the whole text is in the guard record)'
+
+
+def _send(key, text, before=None):
+    if before:
+        before.join(180)
     try:
-        subprocess.run([ALERT, 'alert', key, text], timeout=60, check=False)
+        subprocess.run([ALERT, 'alert', key, text], timeout=90, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f'claude-vm-guard: alert not sent ({e}): {text}', file=sys.stderr)
 
 
 def alert(key, text):
-    """In a thread of its own: a slow healthchecks (curl retries, up to 60 s) must not hold the lock, so a trip
-    behind a weak alert still pulls the plug within seconds. A guard killed mid-send loses it: claude-vm-check
+    """In a thread of its own: a slow healthchecks (a ping, then the alert: up to 33 s of curl retries each) must
+    not hold the lock, so a trip behind a weak alert still pulls the plug within seconds. A trip's alert waits, in
+    its own thread, for the trip alert before it: the ping and failure of a regrade never land before the first
+    trip's failure, which would leave the second unheard (W195). A guard killed mid-send loses it: claude-vm-check
     then says the trip once a day."""
-    t = threading.Thread(target=_send, args=(key, text), daemon=True)
+    before = next((x for x in reversed(SENDING) if x.name == 'trip'), None) if key == '-' else None
+    t = threading.Thread(target=_send, args=(key, text, before), name='trip' if key == '-' else None, daemon=True)
     t.start()
     SENDING.append(t)
     SENDING[:] = [x for x in SENDING if x.is_alive()]
@@ -612,7 +623,12 @@ def _destroy():
 
 
 def act(actions, ev):
+    """The reason and a weak sign's text are cut (short) before the steps are added, so the steps stay whole; the
+    record keeps the whole text."""
     now, drill = ev['now'], ev.get('drill', False)
+    here = "on the box (Termius: the box's own window): "
+    proxy = E('SIGNIN_PROXY') == 'on'
+    signin = 'sudo claude-vm signin' if proxy else 'claude-vm signin (token mode: a new token, claude-vm set-token)'
     for a in actions:
         if a[0] == 'arm':
             try:
@@ -629,36 +645,34 @@ def act(actions, ev):
         if ev.get('test'):  # verify's real trip: the plug pulled; healthchecks gets a log line, the owner no alert
             record({'time': now, 'test': list(a)})
             if a[0] == 'trip':
-                how = pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2], 'test')
-                alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {how}. Nothing to do.')
-                incident_start(a[1], len(a) > 2 and a[2], how, True, now, 'test')
+                how = pull_plug("verify's test trip: " + short(a[1]), now, len(a) > 2 and a[2], 'test')
+                alert('+', f'Claude VM guard test (claude-vm verify): {short(a[1])}; {how}. Nothing to do.')
+                incident_start(short(a[1]), len(a) > 2 and a[2], how, True, now, 'test')
             continue
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'log':  # W113: a weak sign under the maintenance mark: healthchecks' log only
-            alert('+', f'during install or verify (maintenance mark): {a[2]}')
+            alert('+', f'during install or verify (maintenance mark): {short(a[2])}')
         elif a[0] == 'alert':
-            alert(a[1], a[2])
+            alert(a[1], short(a[2]))
         elif ACT == 'alert' and a[0] != 'regrade':  # only that word keeps the VM running; any other value stops it
-            alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
-            incident_start(a[1], len(a) > 2 and a[2], 'the VM keeps running (GUARD_ACT=alert)', False, now, kind)
+            alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {short(a[1])}')
+            incident_start(short(a[1]), len(a) > 2 and a[2], 'the VM keeps running (GUARD_ACT=alert)', False, now, kind)
         else:
-            own, why, worse = len(a) > 2 and a[2], a[1], a[0] == 'regrade'
+            own, why, worse = len(a) > 2 and a[2], short(a[1]), a[0] == 'regrade'
             if worse:
-                why += f'; first stopped for: {trip_read(TRIPPED)[1]}'
+                why += f'; first stopped for: {short(str(trip_read(TRIPPED)[1]))}'
             how = pull_plug(why, now, own, kind, worse)
             if kind == 'silence':  # no sign-out only when the VM holds no real sign-in (read after the destroy)
-                fakes = E('SIGNIN_PROXY') == 'on' and os.path.exists(WEBCLOSED)
+                fakes = proxy and os.path.exists(WEBCLOSED)
                 alert('-', f'Claude VM stopped: {why}; {how}. ' + ('' if fakes else 'Do now: claude.ai, Settings, sign out of all devices. ') +
-                      "To start it again, on the box (Termius: the box's own window): sudo claude-vm start" +
-                      ('' if fakes else ', then sign in again: claude-vm signin (token mode: a new token, claude-vm set-token)'))
+                      f'To start it again, {here}sudo claude-vm start' + ('' if fakes else f', then sign in again: {signin}'))
                 incident_start(why, own, how, False, now, kind)
                 continue
             alert('-', f'Claude VM stopped: {why}; {how}. Do now: claude.ai, Settings, sign out of all devices. ' + (
-                "Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' (the VM's disk is not trusted after "
+                f"Leave the VM off. Then, {here}sudo claude-vm-guard reset --rebuild (the VM's disk is not trusted after "
                 'its own act: a new VM through the install, then deploy keys, sign-in, verify and enable as at the '
                 'first install, about an hour; work since the last bundle stays only in the old disk, kept aside)'
-                if own else "Then, at the PC: ssh box 'sudo claude-vm-guard reset'") +
-                ", then sign in again: ssh -t box 'claude-vm signin' (token mode: a new token, claude-vm set-token)")
+                if own else f'Then, {here}sudo claude-vm-guard reset, then sudo claude-vm start') + f', then sign in again: {signin}')
             incident_start(why, own, how, False, now, kind)
 
 
@@ -1911,7 +1925,7 @@ def main():
         for t in COPYING:
             t.join(COPY_MAX_S + 90)
         for t in SENDING:
-            t.join(70)
+            t.join(100)
         return
     if sys.argv[1:2] == ['incident-copy'] and len(sys.argv) in (3, 4):
         sys.exit(incident_copy(sys.argv[2], sys.argv[3:] != ['--no-journal']))

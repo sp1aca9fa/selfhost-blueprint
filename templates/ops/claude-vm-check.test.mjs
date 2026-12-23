@@ -1294,13 +1294,17 @@ test('G52: claude-vm-guard alert: trips to GUARD_HC_URL (else VM_HC_URL, else th
   conf('VM_HC_URL', 'https://hc.example/ping/vm');
   g(['alert', '-', 'tripped']);
   g(['alert', 'drops', 'three drops']);
-  assert.deepEqual(urls(), ['https://hc.example/ping/vm/fail', 'https://hc.example/ping/vm/fail']);
+  // W195 fix 1 item 2: a success before each, so a check already down says it too
+  const vm2 = ['https://hc.example/ping/vm', 'https://hc.example/ping/vm/fail'];
+  assert.deepEqual(urls(), [...vm2, ...vm2]);
+  g(['alert', 'drops', 'three more']);
+  assert.deepEqual(urls().length, 4, 'a weak alert of the day already sent: neither');
   fs.rmSync(f('log'), { force: true });
   conf('GUARD_HC_URL', 'https://hc.example/ping/guard');
   g(['alert', '-', 'tripped']);
   g(['alert', 'names', 'evil.example']);
   a = g(['alert', '+', 'verify test']);
-  assert.deepEqual(urls(), ['https://hc.example/ping/guard/fail', 'https://hc.example/ping/vm/fail', 'https://hc.example/ping/guard/log'], a.out);
+  assert.deepEqual(urls(), ['https://hc.example/ping/guard', 'https://hc.example/ping/guard/fail', ...vm2, 'https://hc.example/ping/guard/log'], a.out);
   fs.rmSync(f('log'), { force: true });
   conf('VM_HC_URL', '');
   g(['alert', 'mod', 'a module']);
@@ -1418,7 +1422,10 @@ test('G52 holes 10 and 11: after a trip for the VM\'s own act the reset needs --
   assert.ok(!fs.existsSync(TR));
   assert.equal(read(disk), 'disk 3');
   assert.ok(!log().some((l) => /undefine|install/.test(l)), log().join('\n'));
-  assert.match(a.out, /start the VM with: sudo virsh start claude-vm; then sign in again: claude-vm signin/);
+  assert.match(a.out, /start the VM with: sudo claude-vm start; then sign in again: claude-vm signin/);
+  conf('SIGNIN_PROXY', 'on');
+  assert.match(g(['reset']).out, /then sign in again: sudo claude-vm signin/, 'the proxy\'s sign-in runs as root');
+  conf('SIGNIN_PROXY', 'off');
   // a trip not for its own act: the plain reset; token mode names a new token
   w(TR, '{"time": 1, "why": "no word from the VM for 200 s", "rebuild": false}\n');
   conf('SIGNIN_MODE', 'token');
@@ -2379,6 +2386,72 @@ test('W195 F1: vm-down on a check already down pings success, then /fail; once a
   down();
   assert.deepEqual(posts('https://hc.example/ping/x'), ['fail']);
   assert.match(sent(), /claude-vm is shut off/);
+});
+
+test('W195 fix 1 item 2: a worse trip after one for silence is heard: fail, ping, fail in that order though the first send is slow; none over a queued alert; the minute\'s check says the new kind the same day', () => {
+  const G = 'https://hc.example/ping/guard';
+  const act = () => {
+    const p = spawnSync('/usr/bin/python3', ['-I', '-c', `import importlib.util, sys
+s = importlib.util.spec_from_file_location('g', sys.argv[1]); g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
+g.act([['trip', 'no word from the VM for 17 s', False, 'silence']], {'now': 1000})
+g.act([['regrade', 'the sign-in read by cat', True, 'other']], {'now': 1001})
+for t in list(g.SENDING) + list(g.COPYING): t.join(60)`, join(VM, 'claude-vm-guard.py')], { encoding: 'utf8', timeout: 60000,
+      env: ENV({ GUARD_ALERT: join(VM, 'claude-vm-guard.sh'), VM_NAME: 'claude-vm', GUARD_STATE: r(ST), GUARD_RUN: r('run/selfhost-box'), GUARD_LOG: r('var/log/claude-vm-guard') }) });
+    assert.equal(p.status, 0, p.stderr);
+  };
+  const set = () => { conf('GUARD_HC_URL', G); conf('VM_HC_URL', VMHC); };
+  set();
+  exe(join(BIN, 'curl'), `! mkdir "$FAKE/first" 2>/dev/null || /usr/bin/sleep 2\n${FAKES.curl}`);
+  act();
+  const trips = () => posts(G).filter((x) => x.length < 5); // the evidence's own weak alerts (no journalctl here) go to the VM's check
+  assert.deepEqual(trips(), ['ping', 'fail', 'ping', 'fail'], log().join('\n'));
+  assert.deepEqual(sent().match(/VM stopped: [^;]*(; first stopped for: [^;]*)?/g), ['VM stopped: no word from the VM for 17 s', 'VM stopped: the sign-in read by cat; first stopped for: no word from the VM for 17 s']);
+  // healthchecks unreachable: queued, and no success sent over them
+  fresh(); set(); w(f('hc-down'));
+  act();
+  assert.equal(fs.readdirSync(r(`${ST}/claude-vm-guard-alerts-pending`)).length, 2);
+  fs.rmSync(f('hc-down')); clear();
+  run('claude-vm-guard.sh', ['alert', '-', 'three']);
+  assert.deepEqual(trips(), ['fail', 'fail', 'fail'], log().join('\n'));
+  // the minute's check: once a day per kind, each heard
+  fresh(); set(); w(f('vmstate'), 'shut off\n');
+  const T1 = r(`${ST}/claude-vm-guard.tripped`), t = (why, rebuild, kind) => { w(T1, JSON.stringify({ time: 1, why, rebuild, kind }).replace(/":/g, '": ') + '\n'); clear(); check(); return posts(); };
+  assert.deepEqual(t('no word', false, 'silence'), ['ping', 'fail']);
+  assert.match(sent(), /then sudo claude-vm start, then claude-vm signin \(on the box; Termius: the box's own window\)$/m);
+  assert.deepEqual(t('no word', false, 'silence'), []);
+  assert.deepEqual(t('the sign-in read', true, 'other'), ['ping', 'fail'], 'the worse one the same day');
+  assert.match(sent(), /: leave it off, sign out of all devices at claude\.ai, then sudo claude-vm-guard reset --rebuild/);
+  assert.deepEqual(t('the sign-in read', true, 'other'), []);
+  // the box's shared check never gets a success from an alert
+  fresh(); clear();
+  run('claude-vm-guard.sh', ['alert', '-', 'one']); run('claude-vm-guard.sh', ['alert', 'refused', 'two']);
+  assert.deepEqual(posts('https://hc.example/ping/x'), ['fail', 'fail']);
+});
+
+test('W195 fix 1 item 8: a test trip left behind asks for a reset that keeps the disk and a start, no new VM and no sign-out', () => {
+  w(r(`${ST}/claude-vm-guard.tripped`), '{"time": 1, "why": "verify\'s test trip: the sign-in read by cat", "rebuild": true, "kind": "test"}\n');
+  w(f('vmstate'), 'shut off\n');
+  check();
+  assert.match(sent(), /stays stopped after the guard tripped .*: sudo claude-vm-guard reset --keep-disk, then sudo claude-vm start \(on the box/);
+  assert.doesNotMatch(sent(), /--rebuild|sign out|leave it off/);
+  // words in the reason do not make a real trip a test
+  fresh();
+  w(r(`${ST}/claude-vm-guard.tripped`), JSON.stringify({ why: 'x "kind": "test"', rebuild: true, kind: 'other' }).replace(/":/g, '": ') + '\n');
+  w(f('vmstate'), 'shut off\n');
+  check();
+  assert.match(sent(), /leave it off, sign out of all devices at claude\.ai, then sudo claude-vm-guard reset --rebuild/);
+});
+
+test('W195 fix 1 items 3 and 7: a second outage the same day is said too; a paused VM\'s alert says how to get it going', () => {
+  conf('VM_HC_URL', VMHC);
+  const out = (s) => { w(f('vmstate'), `${s}\n`); check(); tick(200); clear(); check(); return posts(); };
+  assert.deepEqual(out('shut off'), ['ping', 'fail']);
+  w(f('vmstate'), 'running\n'); tick(60); check();
+  assert.deepEqual(out('shut off'), ['ping', 'fail'], 'off, on, off');
+  w(f('vmstate'), 'running\n'); tick(60); check();
+  out('paused');
+  assert.match(sent(), /claude-vm is paused for 3 min: free disk space on the box \(df -h\), then sudo virsh resume claude-vm\n/);
+  assert.doesNotMatch(sent(), /claude-vm start/);
 });
 
 test('W195 F2 signin-lost: at once with inflight yes and refresh-lost or outcome-unknown, ping then fail, also after a signin-alarm of the same day; inflight no stays signin-alarm', () => {

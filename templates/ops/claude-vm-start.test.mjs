@@ -34,7 +34,7 @@ const real = (c) => `${STEP}[ ! -f "$FAKE/${c}-fail" ] || exit 1; /usr/bin/${c} 
 const FAKES = {
   id: 'case "${1:-}" in -un) cat "$FAKE/user" ;; *) echo 0 ;; esac',
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash"',
-  sleep: `${STEP}exit 0`, logger: `${STEP}echo "logger $*" >>"$FAKE/log"`,
+  sleep: `${STEP}[ ! -f "$FAKE/on-sleep" ] || . "$FAKE/on-sleep"; exit 0`, logger: `${STEP}echo "logger $*" >>"$FAKE/log"`,
   curl: `${STEP}echo "curl $*" >>"$FAKE/log"; [ ! -f "$FAKE/hc-down" ] || exit 7; step after`,
   mv: real('mv'), sync: real('sync'), stat: real('stat'),
   systemctl: `case "$*" in *claude-vm-start.service*) [ -d "$FAKE/unit" ] && { echo active; exit 0; }; echo inactive; exit 3 ;; esac
@@ -141,7 +141,11 @@ test('W195 start: any trip but silence, or a trip file in doubt, is refused with
   let o = refused(/leave claude-vm off: the guard stopped claude-vm, and not for silence: the sign-in read by \/usr\/bin\/cat/, 'the sign-in read');
   assert.match(o, /sudo claude-vm-guard reset --rebuild/);
   w(r(TRIP), trip({ why: '140 packets refused', kind: 'other' }));
-  o = refused(/FAIL: the guard stopped claude-vm, and not for silence: 140 packets refused\. *Steps: sign out of all devices at claude\.ai, then sudo claude-vm-guard reset, then sudo claude-vm start, then claude-vm signin/, 'the fence');
+  o = refused(/FAIL: the guard stopped claude-vm, and not for silence: 140 packets refused\. *Steps: sign out of all devices at claude\.ai, then sudo claude-vm-guard reset, then sudo claude-vm start, then sudo claude-vm signin/, 'the fence');
+  // W195 fix 1 item 8: a test trip: the disk kept, no sign-out, nothing about leaving it off
+  w(r(TRIP), trip({ why: "verify's test trip: the sign-in read", rebuild: true, kind: 'test' }).replace(/":/g, '": '));
+  o = refused(/FAIL: the guard stopped claude-vm, and not for silence: verify's test trip: the sign-in read\. Steps: sudo claude-vm-guard reset --keep-disk, then sudo claude-vm start$/m, 'a test trip');
+  assert.doesNotMatch(o, /leave claude-vm off|--rebuild|sign out/);
   for (const [m, s] of Object.entries({
     'no kind (an old guard)': trip({ kind: undefined }), 'kind test': trip({ kind: 'test' }), 'rebuild true': trip({ rebuild: true }), 'broken JSON': trip().slice(0, -4), 'a list': `[${trip()}]`, empty: '',
     'why holds the words': trip({ why: 'x "kind": "silence" "rebuild": false', kind: 'other' }),
@@ -180,6 +184,7 @@ test('W195 start: with no trip it starts a VM that is off, starts a guard that i
   assert.equal(p.status, 1);
   assert.match(p.stdout, /runs but its guard does not start: stop it with sudo virsh destroy claude-vm/);
   for (const s of ['paused', 'in shutdown', 'pmsuspended', '']) { fresh(); w(f('vmstate'), `${s}\n`); refused(new RegExp(`claude-vm is ${s || 'in an unknown state'}: nothing changed`), s); }
+  fresh(); w(f('vmstate'), 'paused\n'); refused(/free disk space on the box \(df -h\), then sudo virsh resume claude-vm$/im, 'paused: the way out');
   fresh(); w(f('no-libvirt')); refused(/in an unknown state/, 'no libvirt');
   fresh(); w(f('vmstate'), 'crashed\n'); assert.equal(start().code, 0);
 });
@@ -222,6 +227,20 @@ test('W195 start: a fault at each step leaves the VM off with its trip, or runni
   run('healthchecks down', { 'hc-down': '' }, 0);
   const again = run('a new trip while waiting', { 'on-start': `printf '%s' '${OTHER}' >"$BOX_ROOT/${TRIP}"; echo "shut off" >"$FAKE/vmstate"` });
   assert.match(again, /the guard stopped claude-vm again, leave it off: the sign-in read .*reset --rebuild/s);
+  // fix 1 item 6: one more for silence: look and wait, never "leave it off" beside "start"
+  const ONCE = /FAIL: the guard tripped again: no word from the VM for 17 s .*\. Look first: sudo claude-vm-guard incident --since 1, uptime, free -m\. Wait 10 minutes, then once more: sudo claude-vm start$/m;
+  let sil = run('a new silence trip while waiting', { 'on-start': `printf '%s' '${trip()}' >"$BOX_ROOT/${TRIP}"; echo "shut off" >"$FAKE/vmstate"` });
+  assert.match(sil, ONCE); assert.doesNotMatch(sil, /leave/);
+  sil = run('a new silence trip before the start', { 'on-sleep': `printf '%s' '${trip()}' >"$BOX_ROOT/${TRIP}"` });
+  assert.match(sil, ONCE); assert.doesNotMatch(sil, /leave/); assert.equal(started(), 0);
+  assert.match(run('another trip before the start', { 'on-sleep': `printf '%s' '${OTHER}' >"$BOX_ROOT/${TRIP}"` }), /leave claude-vm off: the guard tripped again just now: the sign-in read/);
+  assert.equal(started(), 0);
+  // fix 1 item 4: a trip, or the VM gone, during the last looks (guard_on sleeps 4 s) is never followed by an OK
+  const late = (x) => ({ 'on-sleep': `if [ "$(cat "$FAKE/vmstate")" = running ]; then ${x}; echo "shut off" >"$FAKE/vmstate"; fi` });
+  for (const [m, x, re] of [['a trip', `printf '%s' '${OTHER}' >"$BOX_ROOT/${TRIP}"`, /again, leave it off: the sign-in read/], ['half a trip', `echo x >"$BOX_ROOT/${TRIP}.new"`, /not written whole/], ['no trip', ':', /went off again without a trip/]]) {
+    const o = run(`${m} during the last looks`, late(x));
+    assert.match(o, re, m); assert.doesNotMatch(o, /: OK: /, m); assert.equal(started(), 1, m);
+  }
   assert.match(run('off without a trip', { 'on-start': 'echo "shut off" >"$FAKE/vmstate"' }), /did not start|went off again without a trip/);
   assert.match(run('the guard dies after the start', { 'on-start': 'echo failed >"$FAKE/guard"; : >"$FAKE/start-fail"' }), /the guard stopped working, so claude-vm was stopped again/);
   assert.equal(vm(), 'shut off');

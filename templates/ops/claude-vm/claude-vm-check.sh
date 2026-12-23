@@ -149,7 +149,7 @@ if read -r t b2 k2 2>/dev/null <"$P.oom-pending" && num "$t" && [ $((NOW - t)) -
     rm -f "$P.oom-pending"
     l="$(val "$OOMSTART")" || l=""
     if num "$l" && [ $((NOW - l)) -lt 86400 ] && [ "$NOW" -ge "$l" ]; then
-      alert "qemu was OOM-killed again within 24 h (oom_kill $b2 -> $k2): $VM_NAME stays stopped (sudo virsh start $VM_NAME once its load is understood)"
+      alert "qemu was OOM-killed again within 24 h (oom_kill $b2 -> $k2): $VM_NAME stays stopped (sudo claude-vm start once its load is understood)"
     else
       put "$OOMSTART" "$NOW"
       if o="$(timeout 120 "${V[@]}" start "$VM_NAME" 2>&1)"; then
@@ -184,7 +184,7 @@ if ! guard_up; then
     alert_once guard-down "claude-vm-guard.service is not running: $VM_NAME is unwatched ($GFIX)"
   elif timeout 60 "${V[@]}" destroy "$VM_NAME" >/dev/null 2>&1; then
     ST="shut off"
-    alert "claude-vm-guard.service is not running: $VM_NAME was stopped (virsh destroy) rather than left unwatched ($GFIX, then sudo virsh start $VM_NAME)"
+    alert "claude-vm-guard.service is not running: $VM_NAME was stopped (virsh destroy) rather than left unwatched ($GFIX, then sudo claude-vm start)"
   else
     alert_once guard-down "claude-vm-guard.service is not running and $VM_NAME could not be stopped (virsh destroy failed): it runs unwatched ($GFIX)"
   fi
@@ -198,11 +198,17 @@ elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
   if grep -q "verify's test trip" "$STATE/claude-vm-guard.tripped" 2>/dev/null && num "$vm_m" && [ "$NOW" -ge "$vm_m" ] && [ $((NOW - vm_m)) -lt 1800 ]; then
     echo "$NAME: $VM_NAME is stopped by verify's test trip (verify resets it)"
   else
-    alert_once guard-tripped "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$STATE/claude-vm-guard.tripped" | clean | tr '\n' ' ')): $(trip_steps "$STATE/claude-vm-guard.tripped")"
+    # a key per kind: a trip for more than silence after one for silence is said again the same day
+    T="$STATE/claude-vm-guard.tripped" off=""
+    ! grep -q '"rebuild": *true' "$T" 2>/dev/null || grep -q '"kind": *"test"' "$T" 2>/dev/null || off="leave it off, "
+    alert_fresh "guard-tripped-$(trip_kind "$T")" "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$T" | clean | tr '\n' ' ')): $off$(trip_steps "$T") (on the box; Termius: the box's own window)"
   fi
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }
-  [ $((NOW - s)) -lt 180 ] || alert_fresh vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo claude-vm start"
+  fix="sudo claude-vm start"
+  [ "$ST" != paused ] || fix="free disk space on the box (df -h), then sudo virsh resume $VM_NAME"
+  # the outage's start is in the key: a second outage the same day is said too
+  [ $((NOW - s)) -lt 180 ] || alert_fresh "vm-down-$s" "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): $fix"
 fi
 
 # W114 gap 3: the guard's byte counts of the VM's connections need conntrack's accounting (its modules-load line

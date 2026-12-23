@@ -23,7 +23,7 @@
 #                                   vmkey dated over 7 days before or 1 day after the VM's clock: skipped.
 #   result <repo> <vmkey> <line>    writes <line> (the grammar below, nothing else) to
 #                                   /var/lib/claude-vm-push/results/<repo>/<vmkey> (vmfetch's, 0644, replaced
-#                                   by rename; at most 600 a repo, the oldest by time removed), which sessions
+#                                   by rename; at most 4000 a repo, the oldest by time removed), which sessions
 #                                   read with push-request status. <line>: queued | open <16 hex> |
 #                                   refused <code> | denied | expired | pushed <40 hex> | failed <code> |
 #                                   unknown; <code> is [a-z][a-z0-9-]{0,39}.
