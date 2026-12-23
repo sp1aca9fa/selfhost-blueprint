@@ -114,7 +114,10 @@ case "$1" in
       [ ! -f "$FAKE/sync-start-fail" ] ;;
   esac ;;
   restart) [ "$2" = libvirtd ] && [ ! -f "$FAKE/restart-no-hook" ] && [ "$(cat "$FAKE/dom/claude-vm/state" 2>/dev/null)" = running ] &&
-    "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true ;;
+    { h="$BOX_ROOT/run/selfhost-box/claude-vm-wall.sha256" b="$(stat -c %y "$h" 2>/dev/null)"
+      "$BOX_ROOT/etc/libvirt/hooks/qemu.d/50-claude-vm-wall" claude-vm reconnect begin - </dev/null || true
+      # a hash the hook wrote is dated 2 s on: verify wants it no older than its start, and WSL's clock steps back 1 s (W182)
+      [ "$(stat -c %y "$h" 2>/dev/null)" = "$b" ] || touch -c -d '+2 seconds' "$h"; } || true ;;
 esac`,
   // W114: libguestfs-tools brings guestfish, virt-copy-out and libguestfs-make-fixed-appliance (a test holds the fake
   // one aside as <name>.held: put back)
@@ -2822,7 +2825,7 @@ case "$c" in
     [ ! -f "$FAKE/kill-at-$n" ] || kill -TERM "$PPID"
     # the guard's record: the fence's drops ($FAKE/no-drops: none)
     mkdir -p "$BOX_ROOT/var/log/claude-vm-guard"
-    [ -f "$FAKE/no-drops" ] || printf '{"t":"tick","state":"running","started":0,"drops":3,"armed":true,"kept":false,"now":%s,"maint":true}\\n' "$(date +%s)" >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"
+    [ -f "$FAKE/no-drops" ] || printf '{"t":"tick","state":"running","started":0,"drops":3,"armed":true,"kept":false,"now":%s,"maint":true}\\n' "$(($(date +%s) + 2))" >>"$BOX_ROOT/var/log/claude-vm-guard/record.jsonl"
     case "$c" in *--private-only) [ ! -f "$FAKE/wall-fail-private" ] ;; *) [ ! -f "$FAKE/wall-fail" ] ;; esac ;;
   "sudo nft list table inet claude_guest_wall >/dev/null") [ ! -f "$FAKE/no-guest-wall" ] ;;
   *"/usr/local/sbin/vm-verify "*) cat "$FAKE/vm-verify-out"; exit "$(cat "$FAKE/vm-verify-rc" 2>/dev/null || echo 0)" ;;
@@ -2904,12 +2907,13 @@ case "$c" in
   "apt-config --format '%v%n' dump Unattended-Upgrade::Automatic-Reboot") [ ! -f "$FAKE/apt-fail" ] || exit 255; cat "$FAKE/auto-reboot" 2>/dev/null || echo false ;;
   "sudo needrestart -r a -q") [ ! -f "$FAKE/nr-restarts" ] || echo 999 >"$FAKE/stream-pid"; [ ! -f "$FAKE/nr-fail" ] ;;
   # the sessions started: a lookup from the VM, a connection, allow4 filled ($FAKE/no-<what>: not that one)
+  # (dated 2 s on, as the fence's drops above: verify wants them no older than its start, and WSL's clock steps back: W182)
   "sudo sh -c 'mkdir -p /etc/systemd/system/multi-user.target.wants && "*)
     g="$BOX_ROOT/var/log/claude-vm-guard"; mkdir -p "$g"
-    [ -f "$FAKE/no-dns" ] || printf '{"t":"dns","name":"api.anthropic.com","from":"192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
-    [ -f "$FAKE/no-conn" ] || printf '{"t":"conn","line":"[1765000000.1] [NEW] tcp 6 120 SYN_SENT src=192.168.123.10","now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
+    [ -f "$FAKE/no-dns" ] || printf '{"t":"dns","name":"api.anthropic.com","from":"192.168.123.10","now":%s,"maint":true}\\n' "$(($(date +%s) + 2))" >>"$g/record.jsonl"
+    [ -f "$FAKE/no-conn" ] || printf '{"t":"conn","line":"[1765000000.1] [NEW] tcp 6 120 SYN_SENT src=192.168.123.10","now":%s,"maint":true}\\n' "$(($(date +%s) + 2))" >>"$g/record.jsonl"
     # W114 gap 3: a connection's end with its byte counts
-    [ -f "$FAKE/no-connend" ] || printf '{"t":"connend","proto":"tcp","src":"192.168.123.10","dst":"203.0.113.3","dport":443,"out_b":120,"in_b":4000,"now":%s,"maint":true}\\n' "$(date +%s)" >>"$g/record.jsonl"
+    [ -f "$FAKE/no-connend" ] || printf '{"t":"connend","proto":"tcp","src":"192.168.123.10","dst":"203.0.113.3","dport":443,"out_b":120,"in_b":4000,"now":%s,"maint":true}\\n' "$(($(date +%s) + 2))" >>"$g/record.jsonl"
     [ -f "$FAKE/no-allow4" ] || : >"$FAKE/allow4-filled"
     [ ! -f "$FAKE/ssh-fail" ] ;;
   # (triage 2 fix 5) $FAKE/term-act-start: the guard acts while claude-term@ starts; the op begins the next second
