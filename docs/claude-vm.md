@@ -692,9 +692,26 @@ claude-vm-guard reset --rebuild` keeps the old disk aside (`disk.tripped-*.qcow2
 since the last bundle is only there) and makes a new VM through the install; then the deploy keys,
 `setup-repos`, sign-in, verify and enable as at the first install (about an hour). `--keep-disk` keeps
 the VM instead (only when the trip was shown false); a plain `reset` is refused. After any other trip
-(silence, the fence, the stream's or the guard's own fault) `sudo claude-vm-guard reset` and `sudo
-virsh start <VM_NAME>`; that reset takes the VM as it is (its next boot sets the wall and rules later
-restarts must keep).
+(the fence, the stream's or the guard's own fault) `sudo claude-vm-guard reset` and `sudo claude-vm
+start`; that reset takes the VM as it is (its next boot sets the wall and rules later restarts must
+keep).
+
+**Start (W195).** `sudo claude-vm start`, on the box, is the one command that starts the VM again,
+short enough for the phone. It is all a trip for silence needs (the box or the VM stalled: no sign of a
+theft); the alert says whether to sign out of all devices too (not when the VM holds only the sign-in
+proxy's fakes). It also starts a VM that is simply off. After any other trip, or when it cannot tell, it
+refuses, leaves the VM off and prints the steps.
+- The trip file (`/var/lib/selfhost-box/claude-vm-guard.tripped`) names its `kind`: `silence`, `other`,
+  or `test` (verify's). A file without one, or one that cannot be read, counts as `other`.
+- A trip for silence stays open to a worse one: a line the VM sent before it was stopped (a read of the
+  sign-in, say) turns the trip into that one, with a second alert, and `start` then refuses.
+- The order: the guard stops (it holds the trip in memory), the kind is read again, the trip file is kept
+  as `claude-vm-guard.started-<UTC time>`, the guard runs again, and only then the VM starts. Its next
+  boot is still held to the wall, rules and folders from before (`reset` drops those). `OK` comes once
+  the VM's own guard stream has reported.
+- It runs in its own unit (`claude-vm-start`), so a lost connection does not stop it (`journalctl -u
+  claude-vm-start`), two cannot run at once, and the guard is started again however it ends. It waits for
+  nobody: during an install, a verify, a box-stop or a reset's copy it refuses and changes nothing.
 
 **Evidence (W114).** Each trip, verify's test trip included (`-test`), gets a folder in
 `/var/log/claude-vm-guard/incidents/<UTC time>` (root only): `trip.json`, both record files as they

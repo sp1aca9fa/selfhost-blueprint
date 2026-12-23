@@ -13,6 +13,9 @@
 #                     is only there), then the install makes a new one; --keep-disk keeps the VM as it is.
 #                     W114: first the stopped VM's transcripts and logs are copied read only into the trip's
 #                     incident folder (refused while it runs); --no-copy skips that on purpose
+#   start-vm          `sudo claude-vm start`'s work, run by it in its own unit (W195): starts the VM under its guard
+#                     when nothing tripped or the trip was for silence (its file kept as claude-vm-guard.started-*,
+#                     `expect` left as it is); any other trip, or any doubt, leaves the VM off and the trip in place
 #   incident [--since <days>] [--full]  an outage in one read: trips, alerts, resets, guard and box restarts,
 #                     the VM's starts and stops, the incident folders (reads only; default 7 days)
 #   status            the trip (if any) and the record's last lines
@@ -26,7 +29,7 @@ if [ -f "$SRC/../box/box-common.sh" ]; then . "$SRC/../box/box-common.sh"; else 
 . "$SRC/claude-vm-common.sh"
 TRIPPED="$STATE/claude-vm-guard.tripped" MAINT="$RUN/claude-vm-guard.maint" DRILL="$RUN/claude-vm-guard.drill" TEST="$RUN/claude-vm-guard.test"
 RECORD="$R/var/log/claude-vm-guard/record.jsonl"
-usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset [--rebuild|--keep-disk] [--no-copy] | incident [--since <days>] [--full] | status | maint on|off | drill | test" >&2; exit 2; }
+usage() { echo "usage: sudo claude-vm-guard run | alert <key|-|+> <text> | reset [--rebuild|--keep-disk] [--no-copy] | start-vm | incident [--since <days>] [--full] | status | maint on|off | drill | test" >&2; exit 2; }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
 mark() { mkdir -p "$RUN" && : >"$1.new" && mv -f "$1.new" "$1"; }
 # The trips' healthchecks URL and queue: GUARD_HC_URL, else VM_HC_URL, else the box's (the conf unread or bad:
@@ -38,6 +41,21 @@ trip_url() {
   if [ -n "$GUARD_HC_URL" ]; then BOX_HC_UPDATES_URL="$GUARD_HC_URL" OUTBOX="$STATE/claude-vm-guard-alerts-pending"
   elif [ -n "$VM_HC_URL" ]; then BOX_HC_UPDATES_URL="$VM_HC_URL" OUTBOX="$STATE/claude-vm-alerts-pending"; fi
 }
+# start-vm's looks. vm_state: domstate's word, empty when unknown. guard_on: the guard started if it is not
+# running, then seen active twice, 2 s apart. no_start [<lead>]: the trip that forbids a start, with its steps; one
+# not written whole (a full disk, a guard killed on it) has no known kind, so it takes a reset.
+vm_state() { timeout 10 virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -1 || true; }
+guard_on() {
+  local i
+  systemctl is-active --quiet claude-vm-guard.service || systemctl start claude-vm-guard.service || return 1
+  for i in 1 2; do sleep 2; systemctl is-active --quiet claude-vm-guard.service || return 1; done
+}
+no_start() {
+  local lead="${1:-the guard stopped $VM_NAME, and not for silence}"
+  [ -n "${1:-}" ] || grep -q '"rebuild": *false' "$TRIPPED" 2>/dev/null || lead="leave $VM_NAME off: $lead"
+  [ ! -e "$TRIPPED.new" ] || fail "leave $VM_NAME off: a trip was not written whole ($TRIPPED.new), so its reason is unknown. Steps: $(trip_steps /dev/null)"
+  fail "$lead: $(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-why "$TRIPPED"). Steps: $(trip_steps "$TRIPPED")"
+}
 
 [ $# -ge 1 ] || usage
 need_root
@@ -45,7 +63,7 @@ case "$1" in
   run)
     [ $# = 1 ] || usage
     load_vm_conf || fail "$VMWHY"
-    export VM_NAME VM_IP HOST_IP ALLOW_DOMAINS GUARD_ACT INCIDENTS_MAX_GB GUARD_RUN="$RUN" GUARD_STATE="$STATE" GUARD_LOG="${RECORD%/*}" GUARD_ALERT="$(readlink -f "$0")"
+    export VM_NAME VM_IP HOST_IP ALLOW_DOMAINS SIGNIN_PROXY GUARD_ACT INCIDENTS_MAX_GB GUARD_RUN="$RUN" GUARD_STATE="$STATE" GUARD_LOG="${RECORD%/*}" GUARD_ALERT="$(readlink -f "$0")"
     exec /usr/bin/python3 -I "$SRC/claude-vm-guard.py" run ;;
   alert)
     [ $# = 3 ] || usage
@@ -128,7 +146,7 @@ case "$1" in
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
     # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
-    rm -f "$STATE/claude-vm-guard.expect"
+    rm -f "$STATE/claude-vm-guard.expect" "$TRIPPED.new"
     # healthchecks notifies only on a change: the trips' check marked up again (an alert still queued waits)
     load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: reset" || true
     systemctl start claude-vm-guard.service || fail "the guard did not start (systemctl status claude-vm-guard): VM starts are refused until it runs"
@@ -140,6 +158,69 @@ case "$1" in
     else
       echo "$NAME: OK: the guard runs again; start the VM with: sudo virsh start $VM_NAME; then sign in again: $si"
     fi ;;
+  start-vm)
+    [ $# = 1 ] || usage
+    load_vm_conf || fail "$VMWHY"
+    # Checks first: nothing is changed until they pass. The trip before all (a VM that runs does not excuse one)
+    how="no trip"
+    [ ! -e "$TRIPPED.new" ] || no_start
+    [ ! -e "$TRIPPED" ] || { [ "$(trip_kind "$TRIPPED")" = silence ] || no_start; how=silence; }
+    st="$(vm_state)"
+    if [ "$st" = running ]; then
+      [ "$how" = "no trip" ] || fail "$VM_NAME still runs though the guard stopped it: run sudo virsh destroy $VM_NAME, then sudo claude-vm start"
+      ! systemctl is-active --quiet claude-vm-guard.service || { echo "$NAME: OK: $VM_NAME already runs under its guard"; exit 0; }
+    fi
+    for x in "an install:$INSTLOCK" "box-stop:$RUN/box-stop.lock" "a reset's copy of the VM's logs:${RECORD%/*}/incidents/.copy.lock"; do
+      rc=0; lock_held "${x#*:}" -x || rc=$?
+      [ "$rc" = 1 ] || fail "${x%%:*} runs, or its lock cannot be read: nothing changed. Try again once it ends"
+    done
+    for x in "$MAINT" "$CHECKVERIFY"; do # as claude-vm-check: 30 min old, or dated ahead, counts as none
+      m="$(stat -c %Y "$x" 2>/dev/null)" || continue
+      m=$(($(date +%s) - m)); [ "$m" -lt 0 ] || [ "$m" -ge 1800 ] || fail "an install or verify runs ($((m / 60)) min): nothing changed. Try again once it ends, or in 30 minutes"
+    done
+    case "$st" in
+      running) guard_on || fail "$VM_NAME runs but its guard does not start: stop it with sudo virsh destroy $VM_NAME"
+        echo "$NAME: OK: $VM_NAME already runs; its guard was down and runs again"; exit 0 ;;
+      "shut off" | crashed) ;;
+      *) fail "$VM_NAME is ${st:-in an unknown state}: nothing changed (look: sudo claude-vm status)" ;;
+    esac
+    if [ "$how" = silence ]; then
+      # the guard holds the trip in memory, so it stops first; from here the unit's ExecStopPost starts it again
+      # however this ends, and the qemu hook refuses every start without it
+      systemctl stop claude-vm-guard.service || { guard_on || true; fail "the guard did not stop: the trip stands, $VM_NAME stays off (systemctl status claude-vm-guard)"; }
+      # a worse trip may have come until the stop: read again, now that nobody writes it
+      [ ! -e "$TRIPPED.new" ] && [ "$(trip_kind "$TRIPPED")" = silence ] || { guard_on || true; no_start; }
+    fi
+    echo "{\"time\":$(date +%s),\"start\":\"$how\"}" >>"$RECORD" || true
+    logger -t claude-vm-guard "start: $how" || true
+    if [ "$how" = silence ]; then
+      kept="$STATE/claude-vm-guard.started-$(date -u +%Y%m%dT%H%M%SZ)"
+      back() { mv -n "$kept" "$TRIPPED" && [ ! -e "$kept" ] || echo "$NAME: warning: the trip file stays at $kept"; }
+      [ ! -e "$kept" ] && mv -n "$TRIPPED" "$kept" && [ ! -e "$TRIPPED" ] || { guard_on || true; fail "the trip file could not be moved: the trip stands, $VM_NAME stays off"; }
+      sync "$STATE" || { back; guard_on || true; fail "the disk did not take the change: $VM_NAME stays off"; }
+      # before the VM's start: healthchecks tells only a change, so a new trip must find the trips' check up
+      load_conf && trip_url && [ -n "$GUARD_HC_URL" ] && ping_ok "$NAME: start after a trip for silence" || true
+    fi
+    guard_on || { [ "$how" = "no trip" ] || back; fail "the guard does not run: $VM_NAME stays off (systemctl status claude-vm-guard)"; }
+    [ ! -e "$TRIPPED" ] && [ ! -e "$TRIPPED.new" ] || no_start "leave $VM_NAME off: the guard tripped again just now"
+    echo "$NAME: starting $VM_NAME; waiting for its first report (up to 4 minutes)"
+    out="$(timeout 120 virsh -c qemu:///system start "$VM_NAME" 2>&1)" || true
+    t0="$(date +%s)" st="$(vm_state)"
+    [ "$st" = running ] || [ -e "$TRIPPED" ] || fail "$VM_NAME did not start (it is ${st:-in an unknown state}): $(tail -1 <<<"$out" | clean)"
+    for ((i = 0; i < 48; i++)); do
+      st="$(vm_state)" # before the trip file, which the guard writes before it stops the VM
+      [ ! -e "$TRIPPED" ] && [ ! -e "$TRIPPED.new" ] || no_start "the guard stopped $VM_NAME again, leave it off"
+      [ "$st" != "shut off" ] || fail "$VM_NAME went off again without a trip (look: sudo claude-vm-guard incident --since 1)"
+      if ! guard_on; then
+        timeout 60 virsh -c qemu:///system destroy "$VM_NAME" >/dev/null 2>&1 || fail "the guard stopped working and $VM_NAME runs UNWATCHED: stop it with sudo virsh destroy $VM_NAME"
+        fail "the guard stopped working, so $VM_NAME was stopped again (systemctl status claude-vm-guard)"
+      fi
+      if [ "$st" = running ] && GUARD_LOG="${RECORD%/*}" /usr/bin/python3 -I "$SRC/claude-vm-guard.py" beat-after "$t0"; then
+        echo "$NAME: OK: $VM_NAME runs again under its guard (its logs were not copied: they stay on its disk, about 30 days)"; exit 0
+      fi
+      sleep 1
+    done
+    fail "$VM_NAME is ${st:-in an unknown state} under its guard, but has not reported yet: look in a few minutes with sudo claude-vm status" ;;
   status)
     [ $# = 1 ] || usage
     if [ -e "$TRIPPED" ]; then echo "tripped: $(clean <"$TRIPPED")"; else echo "tripped: no"; fi

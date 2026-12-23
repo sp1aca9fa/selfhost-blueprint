@@ -11,7 +11,8 @@
 #   the push gate (W99): push-keys-check: each private repo's VM deploy key proven unable to write
 #   login mode: signin | signout | leak-scan (SIGNIN_PROXY=on) | rc-first [repo]
 #   token mode: set-token | clear-token | attach <repo> | new <repo> [name]
-#   root (sudo): verify | enable: stage 2 of the install (plan section 12), then the session units;
+#   root (sudo): start: the VM started again under its guard, after a trip for silence too (docs/claude-vm.md section 6);
+#   verify | enable: stage 2 of the install (plan section 12), then the session units;
 #   drop-branch <repo> <vm/branch>: deletes a vm/ branch a session cannot (its ref packed: W131), printing its commit;
 #   forget-gitdir <repo>: the VM forgets the recorded git folders of <repo> (after an inode mismatch);
 #   base-advance [<blueprint sha> <private sha>]: pin and install the VM's base and rules copies (vm-parity);
@@ -30,7 +31,7 @@ usage() {
   echo "       Claude's phone terminal: term [repo]; with sudo: add-phone-key | phone-off | phone-on | term-check" >&2
   echo "       branch sync: sync-status | add-pc-key | sync-keys [--check] | drop-branch <repo> <vm/branch>; push gate: push-keys-check" >&2
   echo "       login mode: signin | signout | leak-scan | rc-first [repo]; token mode: set-token | clear-token | attach <repo> | new <repo> [name]" >&2
-  echo "       loadtest; with sudo: verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
+  echo "       loadtest; with sudo: start | verify | enable | wifi-test | apply-loadtest | forget-gitdir <repo> | base-advance [<bsha> <psha>]" >&2
   exit 2
 }
 fail() { echo "$NAME: FAIL: $*"; exit 1; }
@@ -1830,5 +1831,24 @@ EOF
     [ "$me" = root ] || fail "run with sudo"
     systemd-run --quiet --collect --unit "wifi-test-$(date +%s)" /usr/local/sbin/wifi-watchdog --test || fail "systemd-run did not start the test"
     echo "wifi-test started: the Wi-Fi drops for a few seconds. In 2 minutes: journalctl -t wifi-watchdog -n 5 -o cat" ;;
+  start)
+    # W195: the work (claude-vm-guard.sh start-vm) runs in a unit of its own, so a dropped ssh ends only this wait. The
+    # unit's fixed name is the lock against two at once, its ExecStopPost starts the guard however the work ended
+    # (SIGKILL too), and its own journal name picks out this run's lines.
+    args $# 0 0
+    [ "$me" = root ] || fail "run with sudo"
+    id="claude-vm-start-$(date +%s)-$$" rc=0
+    echo "$NAME: starting $VM_NAME under its guard: up to 8 minutes (it goes on if this window closes: journalctl -u claude-vm-start)"
+    err="$(systemd-run --quiet --wait --collect --unit=claude-vm-start -p RuntimeMaxSec=900 -p "SyslogIdentifier=$id" \
+      -p "ExecStopPost=/usr/bin/systemctl start claude-vm-guard.service" "$SRC/claude-vm-guard.sh" start-vm 2>&1 </dev/null)" || rc=$?
+    journalctl --sync >/dev/null 2>&1 || true
+    out="$(journalctl -q --no-pager -o cat -u claude-vm-start.service -t "$id" 2>/dev/null | clean)" || out=""
+    if [ -z "$out" ]; then
+      ! is_running claude-vm-start.service || fail "another start runs already: watch it with journalctl -u claude-vm-start, then sudo claude-vm status"
+      fail "the start left no line in the journal (code $rc${err:+, $(tail -1 <<<"$err" | clean)}): look with sudo claude-vm status"
+    fi
+    printf '%s\n' "$out"
+    [ "$rc" = 0 ] || grep -q ': FAIL: ' <<<"$out" || echo "$NAME: FAIL: the start ended early (code $rc): look with sudo claude-vm status, then run it again"
+    exit "$rc" ;;
   *) usage ;;
 esac

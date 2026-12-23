@@ -8,6 +8,7 @@
 #   run               the daemon (claude-vm-guard.service)
 #   replay [--act]    events as JSON lines on stdin, judge()'s actions as JSON lines on stdout (tests; a
 #                     record replayed); --act also carries them out
+#   trip-kind <file>, trip-why <file>, beat-after <epoch>   for claude-vm-guard.sh start-vm and claude-vm-common.sh
 #   incident-copy, incident-folder, vm-copy, incident   W114: a trip's evidence (docs/claude-vm.md section 6)
 import copy, datetime, fcntl, gzip, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
@@ -17,6 +18,7 @@ VM_NAME, VM_IP, ACT = E('VM_NAME', 'claude-vm'), E('VM_IP', ''), E('GUARD_ACT', 
 ALLOW = (E('ALLOW_DOMAINS') or '').split()
 RUN, STATE, LOGDIR = E('GUARD_RUN', '/run/selfhost-box'), E('GUARD_STATE', '/var/lib/selfhost-box'), E('GUARD_LOG', '/var/log/claude-vm-guard')
 TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.armed'
+WEBCLOSED = f'{STATE}/claude-vm-web-closed'  # with SIGNIN_PROXY=on: the VM holds only fake sign-ins (claude-vm-common.sh)
 EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall, rules and folders every VM restart must keep (kept across guard restarts)
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
 TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
@@ -161,7 +163,7 @@ def allowed_name(n):
 
 
 def new_state():
-    return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False, 'cleared': {}}
+    return {'base': None, 'expect': None, 'seq': None, 'last': None, 'since': None, 'bye': None, 'drops': [], 'sent': {}, 'names': [], 'tripped': False, 'silent': False, 'cleared': {}}
 
 
 ALERT_TRIP_EVERY = 86400  # GUARD_ACT=alert: each kind of trip alerts once a day (fix 1 item 15)
@@ -186,6 +188,20 @@ def alert_due(st, why, ev):
     return True
 
 
+def trip_acts(st, ev, why, own=False, silent=False):
+    """W195: one trip until `claude-vm-guard reset`, but a trip for silence (st['silent']) stays open to a worse
+    one: the first that is not silence becomes ('regrade', why, own), so a line still buffered when the VM was
+    stopped is never lost behind a trip that `claude-vm start` clears. Nothing under a drill or test mark."""
+    if st['tripped'] and st['silent'] and not (silent or ev.get('drill') or ev.get('test')):
+        st['silent'] = False
+        return [('regrade', why, own)]
+    if st['tripped'] or not alert_due(st, why, ev):
+        return []
+    st['tripped'] = not ev.get('drill', False) and ACT != 'alert'
+    st['silent'] = silent and st['tripped'] and not ev.get('test')
+    return [('trip', why, own) + (('silence',) if silent else ())]
+
+
 def _dir(v):
     return f'{v[0]}:{v[1]}' if isinstance(v, list) and len(v) == 2 else 'gone' if v is None else repr(v)
 
@@ -208,7 +224,8 @@ def dirs_moved(old, new, across=False):
 def judge(st, ev):
     """One event in, the actions out: ('trip', why, own), ('alert', kind, text), ('arm',). own: a trip for the
     VM's own act (a read, a write or a change the VM made), after which its disk is not trusted (reset
-    --rebuild); not for silence, the fence or a fault of the stream or the guard (G52 hole 10). ev['now'] is its time
+    --rebuild); not for silence, the fence or a fault of the stream or the guard (G52 hole 10). A trip for
+    silence has a 4th item 'silence'; ('regrade', why, own): trip_acts. ev['now'] is its time
     (ev['mono'] its monotonic one, for silence),
     ev['maint'] and ev['drill'] the marks; a tick also has 'state' (virsh domstate), 'started' (the VM's
     start) and 'drops' (the vm_drops counter), and 'armed'."""
@@ -217,11 +234,8 @@ def judge(st, ev):
     if st['since'] is None:
         st['since'] = mono  # silence counts from the guard's start at the earliest
 
-    def trip(why, own=False):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
-        if st['tripped'] or not alert_due(st, why, ev):
-            return
-        out.append(('trip', why, own))
-        st['tripped'] = not ev.get('drill', False) and ACT != 'alert'
+    def trip(why, own=False, silent=False):  # one trip until `claude-vm-guard reset` (a drill's trips are only recorded)
+        out.extend(trip_acts(st, ev, why, own, silent))
 
     def weak(kind, text, every=EVERY):  # under verify's drill or test mark only recorded: no hour held, none heeded
         if ev.get('drill') or ev.get('test'):  # A84: a real alert's hour (a drill's process past its mark) hid the next drill's
@@ -243,7 +257,7 @@ def judge(st, ev):
             st['since'] = mono
         # a trip the disk could not keep latches only here: a VM started since (the hook saw no trip) stops again
         if st['tripped'] and running and ev.get('kept') is False and mono - st['sent'].get('unkept', -1e12) >= 60:
-            st['sent']['unkept'] = mono
+            st['sent']['unkept'], st['silent'] = mono, False
             out.append(('trip', 'the VM runs after a trip the guard could not keep on disk: stopped again'))
         # fix 1 item 16: the start's age is read off the wall clock once, when the guard first sees that start,
         # and timed on the monotonic one after (a clock stepped back never holds the silence check off); a
@@ -257,7 +271,7 @@ def judge(st, ev):
             out.append(('arm',))
         if running and ev.get('armed') and not maint and mono - st['started_mono'] > GRACE and quiet > SILENCE:
             if st['bye'] is None or mono - st['bye'] > GRACE:
-                trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)')
+                trip(f'no word from the VM for {int(quiet)} s (the guard stream stopped)', silent=True)
         d = ev.get('drops')
         if d is not None and maint:
             st['drops'] = []  # verify's wall probes and reloads: counted again after the mark
@@ -533,18 +547,32 @@ def mark_age(path, now):
     return now - m if now >= m else None  # a mark from the future counts as none
 
 
-def pull_plug(why, now, own=False):
+def trip_read(path):
+    """(kind, why) of a trip file. W195: 'silence' only for one JSON object whose kind is the string "silence" and
+    whose rebuild is false; an old file, an odd one or one that cannot be read is 'other' (never started again
+    without the owner's reset). Read as JSON: `why` can hold any text the VM chose."""
+    try:
+        with open(path) as f:
+            x = json.load(f)
+        return 'silence' if x.get('kind') == 'silence' and x.get('rebuild') is False else 'other', ' '.join(clean(x['why']).split())[:300]
+    except (OSError, ValueError, AttributeError, KeyError, RecursionError):
+        return 'other', f'unknown ({path} cannot be read)'
+
+
+def pull_plug(why, now, own=False, kind='other', worse=False):
     """The state file first (the hook then refuses a start), then destroy; qemu killed if virsh fails. A state
-    file that cannot be written (disk full) never holds back the destroy."""
+    file that cannot be written (disk full) never holds back the destroy. worse: a regrade, the VM most often off."""
     kept = ''
     try:
         os.makedirs(STATE, exist_ok=True)
         with open(TRIPPED + '.new', 'w') as f:
-            f.write(json.dumps({'time': now, 'why': why, 'rebuild': bool(own)}) + '\n')
+            f.write(json.dumps({'time': now, 'why': why, 'rebuild': bool(own), 'kind': kind}) + '\n')
         os.replace(TRIPPED + '.new', TRIPPED)
     except OSError as e:
         kept = f' (the trip could not be kept, {e}: the VM could be started again)'
     done = _destroy()
+    if worse and 'BY HAND' in done and (run_cmd(VIRSH + ['domstate', VM_NAME]) or '').strip() == 'shut off':
+        done = 'the VM was stopped already'
     if not kept:  # to disk only after the destroy (a sick disk's fsync never delays it): a power cut keeps the trip
         try:
             for path, flags in ((TRIPPED, os.O_RDONLY), (STATE, os.O_RDONLY | os.O_DIRECTORY)):
@@ -585,34 +613,44 @@ def act(actions, ev):
             except OSError as e:  # never holds back a trip in the same line
                 record({'time': now, 'error': f'cannot write {ARMED}: {e}'})
             continue
+        kind = a[3] if len(a) > 3 else 'other'
         if drill:
             record({'time': now, 'drill': list(a)})
             continue
         if ev.get('test'):  # verify's real trip: the plug pulled; healthchecks gets a log line, the owner no alert
             record({'time': now, 'test': list(a)})
             if a[0] == 'trip':
-                how = pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2])
+                how = pull_plug("verify's test trip: " + a[1], now, len(a) > 2 and a[2], 'test')
                 alert('+', f'Claude VM guard test (claude-vm verify): {a[1]}; {how}. Nothing to do.')
-                incident_start(a[1], len(a) > 2 and a[2], how, True, now)
+                incident_start(a[1], len(a) > 2 and a[2], how, True, now, 'test')
             continue
         record({'time': now, 'act': list(a), 'mode': ACT})
         if a[0] == 'log':  # W113: a weak sign under the maintenance mark: healthchecks' log only
             alert('+', f'during install or verify (maintenance mark): {a[2]}')
         elif a[0] == 'alert':
             alert(a[1], a[2])
-        elif ACT == 'alert':  # only that word keeps the VM running; any other value stops it
+        elif ACT == 'alert' and a[0] != 'regrade':  # only that word keeps the VM running; any other value stops it
             alert('-', f'Claude VM tripwire (GUARD_ACT={ACT}: the VM keeps running): {a[1]}')
-            incident_start(a[1], len(a) > 2 and a[2], 'the VM keeps running (GUARD_ACT=alert)', False, now)
+            incident_start(a[1], len(a) > 2 and a[2], 'the VM keeps running (GUARD_ACT=alert)', False, now, kind)
         else:
-            own = len(a) > 2 and a[2]
-            how = pull_plug(a[1], now, own)
-            alert('-', f'Claude VM stopped: {a[1]}; {how}. Do now: claude.ai, Settings, sign out of all devices. ' + (
+            own, why, worse = len(a) > 2 and a[2], a[1], a[0] == 'regrade'
+            if worse:
+                why += f'; first stopped for: {trip_read(TRIPPED)[1]}'
+            how = pull_plug(why, now, own, kind, worse)
+            if kind == 'silence':  # no sign-out only when the VM holds no real sign-in (read after the destroy)
+                fakes = E('SIGNIN_PROXY') == 'on' and os.path.exists(WEBCLOSED)
+                alert('-', f'Claude VM stopped: {why}; {how}. ' + ('' if fakes else 'Do now: claude.ai, Settings, sign out of all devices. ') +
+                      "To start it again, on the box (Termius: the box's own window): sudo claude-vm start" +
+                      ('' if fakes else ', then sign in again: claude-vm signin (token mode: a new token, claude-vm set-token)'))
+                incident_start(why, own, how, False, now, kind)
+                continue
+            alert('-', f'Claude VM stopped: {why}; {how}. Do now: claude.ai, Settings, sign out of all devices. ' + (
                 "Then, at the PC: ssh box 'sudo claude-vm-guard reset --rebuild' (the VM's disk is not trusted after "
                 'its own act: a new VM through the install, then deploy keys, sign-in, verify and enable as at the '
                 'first install, about an hour; work since the last bundle stays only in the old disk, kept aside)'
                 if own else "Then, at the PC: ssh box 'sudo claude-vm-guard reset'") +
                 ", then sign in again: ssh -t box 'claude-vm signin' (token mode: a new token, claude-vm set-token)")
-            incident_start(a[1], own, how, False, now)
+            incident_start(why, own, how, False, now, kind)
 
 
 # --- W114: the trip's evidence (an incident folder per trip; docs/claude-vm.md section 6) ---
@@ -761,14 +799,14 @@ def exports_running():
     return len(units | {name}) if name else len(units) + 1
 
 
-def incident_start(why, own, how, test, now):
+def incident_start(why, own, how, test, now, kind='other'):
     """Only starts the thread: the destroy and the alert are done before; nothing here can delay them."""
-    t = threading.Thread(target=incident, args=(why, bool(own), how, test, now), daemon=True)
+    t = threading.Thread(target=incident, args=(why, bool(own), how, test, now, kind), daemon=True)
     t.start()
     COPYING[:] = [x for x in COPYING if x.is_alive()] + [t]
 
 
-def incident(why, own, how, test, now):
+def incident(why, own, how, test, now, kind='other'):
     """Triage 1 item 4: under the free floor or past INCIDENTS_MAX nothing is copied (trip.json and skipped.txt
     only); a second copy while one exports the journal copies the record only; in GUARD_ACT=alert (the VM runs on,
     each trip kind can come again) one folder a day, counted from the last whose copy finished (item 14)."""
@@ -813,7 +851,7 @@ def incident(why, own, how, test, now):
                     ALERTING.append(name)
                     alerting = True
         with open(f'{d}/trip.json', 'w') as f:
-            json.dump({'time': now, 'why': why, 'rebuild': own, 'result': how, 'test': test, 'mode': ACT}, f)
+            json.dump({'time': now, 'why': why, 'rebuild': own, 'kind': kind, 'result': how, 'test': test, 'mode': ACT}, f)
         record({'time': now, 'trip_result': how, 'rebuild': own, 'test': test, 'incident': name})
         if ACT != 'alert' or test:  # plan-fix 7: the gone VM's flows with their counts, then their ends at once
             out = run_cmd(['conntrack', '-L', '-s', VM_IP, '-o', 'extended'], 30)
@@ -917,6 +955,7 @@ class Guard:
     def __init__(self):
         self.lock, self.st = threading.Lock(), new_state()
         self.st['tripped'] = os.path.exists(TRIPPED)
+        self.st['silent'] = self.st['tripped'] and trip_read(TRIPPED)[0] == 'silence'  # open to a worse one still
         try:  # a box reboot or a guard restart keeps what the VM's wall and rules must be; reset removes it
             with open(EXPECT) as f:
                 x = json.load(f)
@@ -938,12 +977,13 @@ class Guard:
             except OSError:
                 pass
         with self.lock:
-            x0 = copy.deepcopy(self.st['expect'])  # judge may change it in place (a maintenance beat with an error)
+            silent, x0 = self.st['silent'], copy.deepcopy(self.st['expect'])  # judge may change it in place (a maintenance beat with an error)
             try:
                 acts = judge(self.st, ev)
             except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)
                 why = f'the guard could not judge a line ({type(e).__name__}: {e}): {json.dumps(ev, default=str)[:200]}'
-                acts = [] if self.st['tripped'] or not alert_due(self.st, why, ev) else [('trip', why)]
+                self.st['silent'] = silent or self.st['silent']  # a regrade judged before the error is made here
+                acts = [a[:2] for a in trip_acts(self.st, ev, why)]
                 self.st['tripped'] = self.st['tripped'] or (not ev.get('drill', False) and ACT != 'alert')
             if self.st['expect'] != x0:
                 try:
@@ -1599,7 +1639,8 @@ def rec_event(j):
         return t, f"guard refused to start: {j.get('why')}"
     if 'act' in j and isinstance(j['act'], list):
         a = x(j['act'])
-        return t, {'trip': f"TRIP: {a[1]}{' (the VM own act: reset --rebuild)' if a[2] is True else ''}",
+        return t, {'regrade': f"TRIP, worse than the silence before it: {a[1]}{' (the VM own act: reset --rebuild)' if a[2] is True else ''}",
+                   'trip': f"TRIP: {a[1]}{' (the VM own act: reset --rebuild)' if a[2] is True else ''}",
                    'alert': f'weak alert {a[1]}: {a[2]}', 'log': f'maintenance log {a[1]}: {a[2]}'}.get(a[0])
     for k in ('test', 'drill'):  # item 13: named by what it was (verify looks for a test trip, not an alert)
         if isinstance(j.get(k), list) and j[k][:1] in (['trip'], ['alert']):
@@ -1609,6 +1650,8 @@ def rec_event(j):
         return t, f"trip result: {j['trip_result']}; folder {j.get('incident')}"
     if 'reset' in j:
         return t, f"reset {j['reset']}: the VM logs copy: {j.get('copy')}"
+    if 'start' in j:
+        return t, f"claude-vm start: {j['start']}"
     if 'incident' in j and ('error' in j or 'skipped' in j):
         return t, f"incident {j['incident'] or '(no folder)'}: {'copy error: ' + str(j['error']) if 'error' in j else 'skipped: ' + str(j['skipped'])}"
     return None
@@ -1822,7 +1865,29 @@ SUBS = {'incident-folder': incident_folder, 'vm-copy': vm_copy, 'incident': inci
 
 
 
+def beat_after(t):
+    """claude-vm start: a beat of the VM taken after epoch t (the box's own `now`) is in the record's last 4 MiB."""
+    for p in (f'{LOGDIR}/record.jsonl', f'{LOGDIR}/record.jsonl.1'):
+        try:
+            with open(p, 'rb') as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - (4 << 20)))
+                for l in f:
+                    try:
+                        j = json.loads(l) if b'"beat"' in l else None
+                        if isinstance(j, dict) and j.get('t') == 'beat' and j.get('now', 0) > t:
+                            return True
+                    except (ValueError, TypeError, RecursionError):  # a cut line, or none of the guard's
+                        continue
+        except OSError:
+            continue
+    return False
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] in ('trip-kind', 'trip-why'):
+        return print(trip_read(sys.argv[2])[sys.argv[1] == 'trip-why'])
+    if len(sys.argv) == 3 and sys.argv[1] == 'beat-after':
+        sys.exit(0 if beat_after(float(sys.argv[2])) else 1)
     if sys.argv[1:2] == ['replay']:
         st, do = new_state(), '--act' in sys.argv
         for l in sys.stdin:

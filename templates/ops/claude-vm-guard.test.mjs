@@ -1616,3 +1616,106 @@ test('W118 triage 1 item 8: the probe also tries to open the scratch disk for wr
   }
   fs.rmSync(T, { recursive: true, force: true });
 });
+
+// W195: the kind of a trip, and a worse trip after one for silence (regrade). Through Guard.feed and act.
+const SIL = [{ ...beat(1000, 1), mono: 1000 }, { t: 'tick', now: 1017, mono: 1017, state: 'running', started: 0, drops: 0, armed: true }];
+const own = (now, seq = 2) => ({ ...BAD, now, mono: now, seq });
+const kinds = (evs, { env, marks = '', mid = '' } = {}) => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w195-'));
+  const [a, b = []] = Array.isArray(evs[0]) ? evs : [evs];
+  const o = harness(T, `import os
+os.makedirs(g.RUN, exist_ok=True); os.makedirs(g.STATE, exist_ok=True)
+now0 = {}
+g.mark_age = lambda p, now: 0 if os.path.basename(p) in os.environ.get('MARKS', '').split() and now >= float(os.environ.get('MARKS_FROM', '0')) else None
+a = g.Guard()
+for e in json.loads(${JSON.stringify(JSON.stringify(a))}): a.feed(e)
+${mid}
+for e in json.loads(${JSON.stringify(JSON.stringify(b))}): a.feed(e)
+done()`, { ...env, ...(marks ? { MARKS: marks } : {}) });
+  const f = join(T, 'state/claude-vm-guard.tripped');
+  return { ...o, trip: fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null, alerts: o.log.split('\n').filter((l) => l.startsWith('alert -|')), destroys: (o.log.match(/^virsh .*destroy/gm) ?? []).length };
+};
+
+test('W195 guard: only silence is written as kind silence; every other trip is other, verify\'s are test', () => {
+  let o = kinds(SIL);
+  assert.deepEqual([o.trip.kind, o.trip.rebuild], ['silence', false]);
+  assert.match(o.trip.why, /^no word from the VM for 17 s/);
+  assert.equal(JSON.parse(fs.readFileSync(join(o.inc(fs.readdirSync(o.inc()).find((x) => !x.startsWith('.'))), 'trip.json'), 'utf8')).kind, 'silence');
+  const b = beat(1000, 1), t = (o2) => ({ t: 'tick', now: 1010, mono: 1010, state: 'running', started: 0, armed: true, ...o2 });
+  for (const [name, evs] of Object.entries({
+    'the sign-in read': [b, own(1001)], 'a missing line': [b, beat(1002, 3)], 'the wall': [b, beat(1002, 2, { wall: 'w2' })], 'audit unlocked': [b, beat(1002, 2, { audit: 1 })],
+    'the stream stopped': [b, { t: 'bye', now: 1002, seq: 2 }], 'audit lost': [b, { t: 'audit-lost', now: 1002, seq: 2, why: 'EOF' }],
+    'the fence': [t({ now: 1000, mono: 1000, drops: 0 }), t({ drops: 150 })], 'a line it cannot judge': [b, { ...own(1002), chain: 'x' }],
+  })) {
+    o = kinds(evs);
+    assert.equal(o.trip?.kind, 'other', name);
+    assert.equal(o.destroys, 1, name);
+    assert.doesNotMatch(o.alerts[0], /claude-vm start/, name);
+  }
+  o = kinds(SIL, { marks: 'claude-vm-guard.test' });
+  assert.deepEqual([o.trip.kind, o.trip.why.slice(0, 19), o.alerts.length], ['test', "verify's test trip:", 0], 'silence under verify\'s test mark');
+});
+
+test('W195 guard: a silence alert names sudo claude-vm start, and leaves out the sign-out only when the VM holds the proxy\'s fakes', () => {
+  const START = /To start it again, on the box \(Termius: the box's own window\): sudo claude-vm start/;
+  let o = kinds(SIL);
+  assert.match(o.alerts[0], START);
+  assert.match(o.alerts[0], /Do now: claude\.ai, Settings, sign out of all devices\. .*, then sign in again: claude-vm signin/);
+  assert.doesNotMatch(o.alerts[0], /reset/);
+  const web = "open(g.WEBCLOSED, 'w').close()";
+  const late = [[SIL[0]], [SIL[1]]];
+  o = kinds(late, { env: { SIGNIN_PROXY: 'on' }, mid: web });
+  assert.match(o.alerts[0], START);
+  assert.doesNotMatch(o.alerts[0], /sign out|sign in/);
+  for (const x of [{ env: { SIGNIN_PROXY: 'on' } }, { env: { SIGNIN_PROXY: 'off' }, mid: web }, { mid: web }]) assert.match(kinds(late, x).alerts[0], /sign out of all devices/, JSON.stringify(x));
+});
+
+test('W195 guard: a worse trip after one for silence replaces it, once, with its own alert, across a guard restart too', () => {
+  const restart = 'a = g.Guard()';
+  for (const mid of ['', restart]) {
+    const o = kinds([SIL, [own(1018), own(1019, 3)]], { mid });
+    assert.deepEqual([o.trip.kind, o.trip.rebuild], ['other', true], mid);
+    assert.match(o.trip.why, /^the sign-in read by \/usr\/bin\/cat .*; first stopped for: no word from the VM for 17 s/);
+    assert.deepEqual([o.alerts.length, o.destroys], [2, 2], o.log);
+    assert.match(o.alerts[1], /reset --rebuild/);
+    assert.equal((o.rec.match(/"act":\["regrade"/g) ?? []).length, 1, 'once only');
+  }
+  // regraded, then a guard restart: nothing more
+  let o = kinds([[...SIL, own(1018)], [own(1030, 3)]], { mid: restart });
+  assert.deepEqual([o.alerts.length, o.trip.kind], [2, 'other']);
+  // silence after silence: nothing, however long
+  o = kinds([...SIL, { ...SIL[1], now: 1200, mono: 1200 }, { ...SIL[1], now: 5000, mono: 5000 }]);
+  assert.deepEqual([o.alerts.length, o.trip.kind, o.destroys], [1, 'silence', 1]);
+  // a line it cannot judge counts too
+  o = kinds([...SIL, { ...own(1018), chain: 'x' }]);
+  assert.deepEqual([o.trip.kind, o.alerts.length], ['other', 2]);
+  // under verify's marks: a drill unit's own act is only recorded; another trip first is never regraded
+  const drill = { ...own(1018), chain: [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD] };
+  for (const m of ['claude-vm-guard.drill', 'claude-vm-guard.test']) {
+    o = kinds([...SIL, drill], { env: { MARKS: m, MARKS_FROM: '1018' } });
+    assert.deepEqual([o.trip.kind, o.alerts.length], ['silence', 1], m);
+  }
+  o = kinds([beat(1000, 1), beat(1002, 3), own(1003, 4)].map((x) => ({ ...x, mono: x.now })));
+  assert.deepEqual([o.alerts.length, o.trip.rebuild], [1, false], 'a trip that was not silence stays the only one');
+});
+
+test('W195 guard: trip-kind says silence only for a whole JSON trip file that says so; beat-after finds only the VM\'s later beat', () => {
+  const T = fs.mkdtempSync(join(tmpdir(), 'w195-k-')), p = join(T, 'trip');
+  const kind = () => spawnSync('python3', ['-I', GUARD, 'trip-kind', p], { encoding: 'utf8' }).stdout.trim();
+  const ok = { time: 1, why: 'no word', rebuild: false, kind: 'silence' };
+  for (const [s, want] of [[JSON.stringify(ok), 'silence'], [JSON.stringify({ ...ok, rebuild: true }), 'other'], [JSON.stringify({ ...ok, kind: undefined }), 'other'], [JSON.stringify({ ...ok, kind: 'test' }), 'other'],
+    [JSON.stringify({ ...ok, kind: ['silence'] }), 'other'], [JSON.stringify({ ...ok, rebuild: undefined }), 'other'], [JSON.stringify([ok]), 'other'], [JSON.stringify(ok).slice(0, -3), 'other'],
+    ['{"time": 1, "why": "x \\"kind\\": \\"silence\\"", "rebuild": false}', 'other'], ['', 'other'], ['\xff\xfe', 'other']]) {
+    fs.writeFileSync(p, s, 'latin1');
+    assert.equal(kind(), want, s);
+  }
+  fs.rmSync(p);
+  assert.equal(kind(), 'other', 'none');
+  fs.mkdirSync(p);
+  assert.equal(kind(), 'other', 'a folder');
+  const after = (n) => spawnSync('python3', ['-I', GUARD, 'beat-after', String(n)], { env: { PATH: '/usr/bin:/bin', GUARD_LOG: T } }).status;
+  assert.equal(after(5), 1, 'no record');
+  w(join(T, 'record.jsonl.1'), '{"t":"beat","now":9}\n');
+  w(join(T, 'record.jsonl'), '{"t":"tick","now":50,"x":"beat"}\ncut "beat"\n[1,"beat"]\n{"t":"beat","now":"x"}\n');
+  assert.deepEqual([after(8), after(9)], [0, 1]);
+});

@@ -53,12 +53,25 @@ size_bytes() {
   case "${BASH_REMATCH[2]}" in K) echo $((n << 10)) ;; M) echo $((n << 20)) ;; G) echo $((n << 30)) ;; *) echo "$n" ;; esac
 }
 octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+# W195: "silence" when a trip file says so for certain (claude-vm-guard.py trip_read: read as JSON, since its `why`
+# can hold text the VM chose), else "other": missing, unreadable, odd, from before the kind, or python failed.
+trip_kind() {
+  local k
+  k="$(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-kind "$1" 2>/dev/null)" && [ "$k" = silence ] || k=other
+  echo "$k"
+}
 # G52 holes 10 and 11: the owner's steps after a trip, read from its state file. A trip for the VM's own
-# act ("rebuild": true, written by claude-vm-guard) needs a new VM; after any, a new sign-in.
+# act ("rebuild": true, written by claude-vm-guard) needs a new VM; after any, a new sign-in. W195: one for silence
+# needs only `sudo claude-vm start`, without a sign-out when the VM holds only the proxy's fake sign-ins.
 trip_steps() {
-  local r="" si="claude-vm signin"
+  local r=", then sudo claude-vm start" si="claude-vm signin"
   ! grep -q '"rebuild": *true' "$1" 2>/dev/null || r=" --rebuild (a new VM: its disk is not trusted after its own act)"
   [ "${SIGNIN_MODE:-}" != token ] || si="claude-vm set-token (a new token)"
+  if [ "$(trip_kind "$1")" = silence ]; then
+    if [ "${SIGNIN_PROXY:-}" = on ] && [ -e "$WEBCLOSED" ]; then echo "sudo claude-vm start"
+    else echo "sign out of all devices at claude.ai, then sudo claude-vm start, then $si"; fi
+    return
+  fi
   echo "sign out of all devices at claude.ai, then sudo claude-vm-guard reset$r, then $si"
 }
 valid_ip4() { [[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]]; }
