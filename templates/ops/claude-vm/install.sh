@@ -278,7 +278,7 @@ why="$(busy)"
 GHC="GUARD_HC_URL in ${VMCONF_REAL:-$VMCONF} is empty: make a healthchecks check for the guard's trips alone (period 1 hour, grace 30 minutes), put its ping URL there and run this again"
 [ "$NEWCONF" = 1 ] || [ -n "${GUARD_HC_URL:-}" ] || fail "$GHC"
 TZONE="$(timedatectl show -p Timezone --value 2>/dev/null)" || TZONE=""
-[[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's 05:00 reboot needs it"
+[[ "$TZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || fail "the host's time zone is unknown (timedatectl gave '$TZONE'): the VM's clock and logs use it"
 # G52 hole 9 fix 2 R5: with SIGNIN_PROXY=on the proxy's own lookups may go only to a loopback resolver (its user's
 # output chain lets port 53 through to 127.0.0.0/8 alone, claude-vm-common.sh SIGNIN_EGRESS): every nameserver in
 # /etc/resolv.conf must be in 127.0.0.0/8. An unreadable file or none listed is not taken as fine.

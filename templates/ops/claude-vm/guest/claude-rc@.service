@@ -1,12 +1,12 @@
 # Remote Control for one repo in Claude's VM (A75 plan section 6, SIGNIN_MODE=login); %i is the repo under
 # /home/claude/code. guest-setup.sh installs it; only `claude-vm enable`, after verify passes, enables it.
-# 5 starts an hour, 60 s apart: a broken server lands in "failed" (systemd's 5 in 10 s never trips).
+# W195: started again 60 s after any end, a clean exit too, with no limit: a phone session lost to an outage comes
+# back without the owner. A server that keeps ending shows as NRestarts rising (claude-vm-check alerts once a day).
 [Unit]
 Description=Claude Remote Control for %i
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=1h
-StartLimitBurst=5
+StartLimitIntervalSec=0
 # W157 D1: the repo's own phone file (its to-do lists only); none means no start, shown as failed.
 AssertPathExists=/etc/claude-code/phone-%i.json
 
@@ -26,7 +26,7 @@ LimitCORE=0
 UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 EnvironmentFile=/etc/claude-vm/rc.conf
 ExecStart=/home/claude/.local/bin/claude remote-control --name %i --spawn worktree --capacity ${RC_CAPACITY} --settings /etc/claude-code/phone-%i.json
-Restart=on-failure
+Restart=always
 RestartSec=60
 
 [Install]

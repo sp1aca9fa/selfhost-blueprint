@@ -189,6 +189,12 @@ It adds three host drop-ins: `/etc/modules-load.d/claude-vm-conntrack.conf` and
 and `/etc/systemd/journald.conf.d/60-claude-vm.conf` (the box journal persistent, up to 8 GB, about 30
 days). In the VM, the guest setup keeps its journal up to 4 GB and auditd 30 files of 32 MB.
 
+The VM never reboots by itself (W195): its updates install every day, but a reboot they need waits for the
+owner. The guest setup puts `/etc/apt/apt.conf.d/52claude-vm-reboot` (`Automatic-Reboot "false"`, over
+the file an older VM was made with, which rebooted it at 05:00) and tells needrestart to leave every session
+unit alone (`/etc/needrestart/conf.d/claude-guard.conf`), so an update ends no session. `sudo claude-vm status`
+says `VM reboot due: yes`, `no` or `unknown`; section 10 has the reminder.
+
 The install also refuses a box without one Wi-Fi interface, one network manager and a router that
 answers (`wifi-watchdog --check`).
 
@@ -263,6 +269,9 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   `logs/refs/heads` (main checkouts) and `logs/refs/remotes` are pinned the same way, so no link can stand there between the fetch's link check and its write. The pins keep the contents writable: a session
   still makes and moves its `vm/*` branches. `vm-verify` has its session try to move each pinned folder of the main checkout, its submodules' git folders included. A change to that list restarts the units that run (their sessions end).
   The repos' git folders have no `commondir`; root's git and `vm-git-serve` pin `GIT_COMMON_DIR`.
+- Remote Control's units (login mode) start again 60 s after any end, however often (W195): after an outage
+  of the web or the sign-in the sessions come back by themselves. Units that keep restarting are alerted
+  (section 10). Token mode's tmux units and the phone terminal's still stop after 5 starts in an hour.
 - Tests, typecheck and builds go through `qrun`, which lets `QRUN_SLOTS` run at once (its count is in
   `/etc/claude-session/qrun.conf`).
 
@@ -791,7 +800,8 @@ install):
 - the mode's units started, then a guest reboot, after which they run again with folder trust intact;
   no token or API address in any Claude process's environment; no core dump;
 - the guard: its record saw the fence's drops, the VM's lookups and connections; an address looked up
-  stays allowed; needrestart restarts neither the stream nor auditd; each tripwire drilled (recorded,
+  stays allowed; needrestart restarts neither the stream nor auditd, nor any session; apt
+  never reboots the VM and the VM can say whether a reboot is due; each tripwire drilled (recorded,
   not acted on); a sign-in read after 2000 refused memory reads still trips; an escape drill as user
   `claude` (an io_uring ring and a core dump refused, strace a weak alert, a write to Claude Code's
   launcher folder and moving it away for 5 s each a trip; no strace in the VM: skipped and said); the
@@ -968,7 +978,13 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   off (`conntrack-acct`), and (hourly) a box journal full before it keeps 30 days (`journal-short`).
   The guard adds `incident-copy` (a trip's evidence copy failed), `incident-space` (its evidence or its
   journal left out for room or another copy) and `connend-lost` (conntrack dropped connection-end lines under a flood). Once per boot it runs
-  `claude-vm wall-check`. With `VM_HC_URL` it pings that check each hour nothing alerts, so a VM
+  `claude-vm wall-check`.
+  W195 adds: a reboot the VM's updates need, once every 7 days while it is due (the text has the commands);
+  `signin-unfinished`, a sign-in begun and not finished for over 10 minutes (with `SIGNIN_PROXY=on`);
+  `signin-lost`, a refresh of the sign-in in flight at two hourly looks in a row, or a new one lost to a
+  crash. Each of the four that need the owner while the check may already be down (these three and the VM
+  down) first pings `VM_HC_URL`, then fails it: healthchecks.io notifies only when a check goes from up to down.
+  With `VM_HC_URL` it pings that check each hour nothing alerts, so a VM
   problem fixed lets it go up again and the next alert is seen.
 - To-do filing (A142) alerts, once a day each: `todo-waits-<code>` (an entry waits over 30 minutes, and for what),
   `todo-vm-read`, `todo-stale`, `todo-step` and `todo-off`: section 13, "To-dos without a tap".
@@ -1179,7 +1195,7 @@ sign-in never enters the VM:
   for `sudo virsh domstate claude-vm` to say `shut off` (a clean shutdown: the stream says it is stopping,
   so the guard holds its grace), `sudo virsh net-destroy claude-vm; sudo virsh net-undefine claude-vm`,
   then `sudo claude-vm-install` (it defines the network, then stops with "is not running": expected), and
-  `sudo virsh start claude-vm`. The check's vm-down alert may come once if this takes over 3 minutes.
+  `sudo claude-vm start`. The check's vm-down alert may come once if this takes over 3 minutes.
 - Switching on: set `SIGNIN_PROXY=on`, `sudo claude-vm-install`, then `sudo claude-vm signin`; it
   ends the VM's own earlier sign-in from the box (above) and closes the direct web way (the stamp,
   above). The VM's setup puts its proxy files (the kit CA, `/etc/claude-vm/signin-proxy.conf`, apt's
@@ -1204,8 +1220,10 @@ sign-in never enters the VM:
   Anthropic refused, the state not saved, the log full, a TLS failure with the VM, an OAuth path or an
   upgrade refused, an unknown credential key in a reply, the connection cap reached, a connection
   from an address other than the VM's), the CA ending within 30 days (`sudo claude-vm-install`
-  makes a new one), the proxy down while a sign-in is held, or a sign-in held while the VM's direct web
-  way is still open (`signin-web-open`, above). The check reads the proxy's state as `claude-signin`,
+  makes a new one), the proxy down while a sign-in is held, a sign-in held while the VM's direct web
+  way is still open (`signin-web-open`, above), or a refresh that was cut off or has not ended at two
+  hourly looks in a row (`signin-lost`: sign in again). A `claude-vm signin` left unfinished over 10
+  minutes alerts too (`signin-unfinished`, looked at every minute). The check reads the proxy's state as `claude-signin`,
   never as root.
 - `sudo claude-vm leak-scan` streams the VM's claude files, its processes' environment and command lines,
   `/etc/claude-code` and `/tmp` (git objects and `node_modules` left out) as one plain tar to the proxy's

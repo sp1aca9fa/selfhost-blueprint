@@ -403,6 +403,8 @@ rm -f "$t"
 # reads on the box as tampering and stops the VM. auditd then updates only with a new VM; the stream at a reboot.
 put "$GLIB/claude-guard-apt.conf" "$R/etc/apt/apt.conf.d/52claude-guard" 644
 put "$GLIB/claude-guard-needrestart.conf" "$R/etc/needrestart/conf.d/claude-guard.conf" 644
+# W195: the upgrades never reboot the VM by themselves; over the file a VM made before then has from its user-data
+put "$GLIB/claude-vm-reboot.conf" "$R/etc/apt/apt.conf.d/52claude-vm-reboot" 644
 # W114 gap 5: the VM journal kept on disk about 30 days (reset copies it); journald restarted only when it changed
 c1="$CHANGED"; CHANGED=0
 put "$GLIB/claude-guard-journald.conf" "$R/etc/systemd/journald.conf.d/60-claude-guard.conf" 644

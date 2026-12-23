@@ -404,8 +404,16 @@ test('the units: restart limits in [Unit], the phone settings, no token in Remot
   for (const u of ['claude-rc@.service', 'claude-tmux@.service']) {
     const s = read(join(GUEST, u));
     const unit = s.split('[Service]')[0];
-    assert.match(unit, /^StartLimitIntervalSec=1h$/m, u);
-    assert.match(unit, /^StartLimitBurst=5$/m, u);
+    // W195: Remote Control starts again after any end, without a limit (an outage's sessions come back by themselves);
+    // the tmux one (token mode) keeps its 5 an hour
+    if (u === 'claude-rc@.service') {
+      assert.match(unit, /^StartLimitIntervalSec=0$/m, u);
+      assert.doesNotMatch(s, /^StartLimit(Burst|Interval)=/m, u);
+      assert.match(s, /^Restart=always$/m, u);
+    } else {
+      assert.match(unit, /^StartLimitIntervalSec=1h$/m, u);
+      assert.match(unit, /^StartLimitBurst=5$/m, u);
+    }
     assert.match(s, /^User=claude$/m);
     assert.match(s, /^RestartSec=60$/m);
     assert.match(s, /^WorkingDirectory=\/home\/claude\/code\/%i$/m);
@@ -1109,8 +1117,17 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   // claude's own .bashrc from cloud-init: kept, made root's
   w(H('.bashrc'), '# skel\n');
   w(f('owners'), `${H('.bashrc')} claude\n`);
+  // W195: a VM made before then: its user-data's file still reboots it at 05:00
+  const RB = r('etc/apt/apt.conf.d/52claude-vm-reboot');
+  w(RB, 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "05:00";\n');
+  const auto = () => {
+    w(f('apt.conf'), `Dir::Etc::parts "${dirname(RB)}";\n`);
+    return spawnSync('apt-config', ['--format', '%v%n', 'dump', 'Unattended-Upgrade::Automatic-Reboot'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', APT_CONFIG: f('apt.conf') } }).stdout;
+  };
+  assert.equal(auto(), 'true\n', 'the check below reads the folder');
   const a = setup();
   assert.equal(a.code, 0, a.out);
+  assert.equal(auto(), 'false\n', 'apt reads false after guest-setup');
   assert.equal(tail(a.out), 'guest-setup: OK');
   assert.match(a.out, /^guest-setup: Claude Code 2\.1\.335 \(Claude Code\), node v24\.22\.1, pnpm 12\.10\.1$/m);
   for (const [repo, slug] of PRIV.map((p) => [p, p])) assert.match(a.out, KEYLINE(repo, slug));
@@ -1177,6 +1194,7 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
     ['claude-guard-stream.service', 'etc/systemd/system/claude-guard-stream.service'],
     // upgrades restart neither auditd nor the stream (either stops the VM)
     ['claude-guard-apt.conf', 'etc/apt/apt.conf.d/52claude-guard'], ['claude-guard-needrestart.conf', 'etc/needrestart/conf.d/claude-guard.conf'],
+    ['claude-vm-reboot.conf', 'etc/apt/apt.conf.d/52claude-vm-reboot'], // W195: no reboot by itself
     // auditd kept from the OOM killer; no module loads or kexec after boot (holes 5 and 6)
     ['claude-guard-auditd.conf', 'etc/systemd/system/auditd.service.d/claude-guard.conf'],
     ['claude-guard-lockdown.service', 'etc/systemd/system/claude-guard-lockdown.service']]) assert.equal(read(r(dst)), read(join(GUEST, src)), dst);
@@ -1198,6 +1216,12 @@ test('guest-setup: tools, root files, home locked, public clones, keys printed, 
   assert.deepEqual(managed().env, json(join(GUEST, 'managed-settings.json')).env, 'the generated settings keep the pins');
   assert.match(read(join(GUEST, 'claude-guard-apt.conf')), /^Unattended-Upgrade::Package-Blacklist \{ "\^auditd\$"; \};$/m);
   for (const u of ['claude-guard-stream', 'auditd']) assert.ok(read(join(GUEST, 'claude-guard-needrestart.conf')).includes(`$nrconf{override_rc}{qr(^${u}\\.service$)} = 0;`), u);
+  // W195: that file as perl reads it: the guard's two and every session unit kept, nothing else
+  const kept = ['claude-guard-stream.service', 'auditd.service', 'claude-rc@saku.service', 'claude-rc@selfhost-blueprint.service', 'claude-tmux@saku.service', 'claude-term@tora-v2.service'];
+  const other = ['ssh.service', 'xclaude-rc@saku.service', 'claude-rcx.service', 'claude-guard-streamx.service'];
+  const nr = spawnSync('perl', ['-e', 'our %nrconf; defined(do shift) or die $@ || $!; for my $u (@ARGV) { my @v = map { $nrconf{override_rc}{$_} } grep { $u =~ /$_/ } keys %{ $nrconf{override_rc} }; print "$u @v\\n" }',
+    join(GUEST, 'claude-guard-needrestart.conf'), ...kept, ...other], { encoding: 'utf8' });
+  assert.equal(nr.stdout, [...kept.map((u) => `${u} 0\n`), ...other.map((u) => `${u} \n`)].join(''), nr.stderr);
   for (const l of [`sysctl -q -p ${r('etc/sysctl.d/60-claude-guard.conf')}`, 'augenrules --load', 'systemctl kill -s HUP auditd.service',
     'systemctl restart claude-guard-stream.service', 'systemctl restart systemd-journald']) assert.ok(L.includes(l), l);
   assert.match(read(join(GUEST, 'claude-guard-journald.conf')), /^\[Journal\]\nStorage=persistent\nSystemMaxUse=4G$/m);

@@ -13,12 +13,14 @@
 #     keeps the last (never emptied) and alerts after an hour.
 #  3. The VM: qemu OOM-killed (machine.slice's memory.events oom_kill rose) with the VM down: one virsh start
 #     per 24 h and an alert; a second within 24 h only alerts. An unreadable counter alerts and never starts
-#     anything. Down 3 min otherwise (after the first 5 min of a boot): an alert.
+#     anything. Down 3 min otherwise (after the first 5 min of a boot): an alert. A last `claude-vm signin` left
+#     unfinished over 10 min (section 7): an alert.
 #  4. Hourly, from 10 min after a boot (so the first is the quick check after a boot, plan section 12):
 #     with the VM running, its own wall listed (`claude-vm guest-wall`), held while claude-vm verify runs
 #     (its mark under 30 min old) and in the VM's first 5 min, then checked by the first run after;
 #     once `claude-vm enable` ran, `claude-vm status` (sign-in or token, each unit active) and each unit's
-#     NRestarts (up 3 or more since the last hourly sample alerts); the bundles (newest over 36 h old, or
+#     NRestarts (up 3 or more since the last hourly sample alerts); a restart of the VM its updates wait for (an
+#     alert, again after 7 days); the bundles (newest over 36 h old, or
 #     the last run's FAIL, a branch it skipped); the other timers' last runs (wifi-watchdog 5 min,
 #     backups-check and cloud-rules-check 26 h).
 #  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
@@ -60,6 +62,12 @@ eval "box_$(declare -f alert)"
 eval "box_$(declare -f alert_once)"
 alert() { RAISED=1; box_alert "$@"; }
 alert_once() { RAISED=1; box_alert_once "$@"; }
+# W195: healthchecks tells the owner only when a check goes from up to down, so on a check an earlier alert holds down
+# a /fail says nothing. fresh, called just before an alert that will be sent, pings success first. Only VM_HC_URL:
+# with it empty the alerts go to the box's check, where a ping would hide the box's own alerts. ping_ok sends nothing
+# while an alert is queued. alert_fresh: alert_once with fresh before it, unless the day's alert of that key is used up.
+fresh() { [ -z "$VM_HC_URL" ] || ping_ok "$NAME: a new alert follows"; }
+alert_fresh() { grep -qxF "$(date +%F) $1" "$STATE/alerted" 2>/dev/null || fresh; alert_once "$@"; }
 # Alerts queued by an earlier run go first (else they wait for the next alert); a run that sends or still
 # holds one does not ping, so the check is not marked up over the alert it just got.
 if [ -n "$(ls -A "$OUTBOX" 2>/dev/null)" ]; then
@@ -194,7 +202,7 @@ elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
   fi
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }
-  [ $((NOW - s)) -lt 180 ] || alert_once vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo virsh start $VM_NAME"
+  [ $((NOW - s)) -lt 180 ] || alert_fresh vm-down "$VM_NAME is ${ST:-unknown (virsh)} for $(ago $((NOW - s))): sudo claude-vm start"
 fi
 
 # W114 gap 3: the guard's byte counts of the VM's connections need conntrack's accounting (its modules-load line
@@ -262,6 +270,17 @@ if [ "$UP" -ge 600 ] && { ! num "$x" || [ $((NOW - x)) -ge 3600 ] || [ "$NOW" -l
       bs+="$k $t"$'\n'
     done < <(grep -E '^(base|rules): STALE: ' <<<"$o")
     if [ -n "$bs" ]; then put "$BST" "${bs%$'\n'}"; elif grep -q '^links: ' <<<"$o"; then rm -f "$BST"; fi
+    # W195: the VM's updates wait for a restart, which nothing does by itself: an alert at the first look that says so
+    # and again after 7 days ($RBD: when it last alerted). "no" ends it; unknown or no line keeps $RBD, says nothing.
+    RBD="$STATE/claude-vm-reboot-due"
+    if grep -q '^VM reboot due: yes' <<<"$o"; then
+      t="$(val "$RBD")" || t=""
+      if [ -z "$t" ] || [ "$t" -gt "$NOW" ] || [ $((NOW - t)) -ge $((7 * 86400)) ]; then
+        fresh
+        alert "updates in $VM_NAME wait for a restart of it; nothing restarts it by itself. Not urgent: when no build runs in it, on the box: sudo virsh shutdown $VM_NAME, wait until sudo virsh domstate $VM_NAME says shut off, then sudo claude-vm start"
+        put "$RBD" "$NOW"
+      fi
+    elif grep -qx 'VM reboot due: no' <<<"$o"; then rm -f "$RBD"; fi
     # NRestarts: against the last sample when it is 30 to 120 min old; a lower count (a VM reboot) is a new base.
     cur="$(sed -nE 's/^(claude-(rc|tmux|term)@[A-Za-z0-9._-]+): .*, restarts ([0-9]+)$/\1 \3/p' <<<"$o")"
     pt="$(head -1 "$NRS" 2>/dev/null)" || pt=""
@@ -497,11 +516,26 @@ fi
 # 30 days (ca-days-left), which alerts on its own as signin-ca, in plain words. W107 S3: status runs as the proxy's
 # own user (claude-signin), never as root: it parses files that user can write. Fix 2 R4: a sign-in held while the
 # VM's direct web way is still open alerts as signin-web-open.
+# W195, signin-lost: a refresh the proxy began and never saw the end of (status: "inflight: yes") may have used up the
+# sign-in: at once when its log says so (refresh-lost, outcome-unknown), else at the second hourly look in a row, also
+# when status exits 0. $INF: when it was first seen; gone at "no" or with no sign-in held, kept when status says neither.
+# signin-unfinished, every minute: claude-vm signin's mark ($STATE/claude-vm-signin-unfinished, there from the new
+# sign-in until the VM took it) over 10 min old, dated ahead or with no readable time, while a sign-in is held.
+SPS="$R/var/lib/claude-signin/state" SUF="$STATE/claude-vm-signin-unfinished" INF="$STATE/claude-vm-signin-inflight"
+if [ "${SIGNIN_PROXY:-off}" = on ] && [ -s "$SPS/state.json" ] && [ -e "$SUF" ]; then
+  m="$(stat -c %Y "$SUF" 2>/dev/null)" || m=""
+  { num "$m" && [ "$NOW" -ge "$m" ] && [ $((NOW - m)) -le 600 ]; } ||
+    alert_fresh signin-unfinished "the last claude-vm signin did not finish: sudo claude-vm signin"
+fi
 if [ "${SIGNIN_PROXY:-off}" = on ] && [ "$HOURLY" = 1 ]; then
-  SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py" SPS="$R/var/lib/claude-signin/state"
+  SPY="$R/usr/local/lib/selfhost-box/claude-vm/signin-proxy/proxy.py"
+  [ -s "$SPS/state.json" ] || rm -f "$INF"
   if [ -s "$SPS/state.json" ]; then
+    # W195: with a half-written state (state.json.tmp) the proxy refuses to start: only a new sign-in clears it
+    x="sudo systemctl start claude-signin-proxy"
+    [ ! -e "$SPS/state.json.tmp" ] || x="sudo claude-vm signin: a write of its state was cut off, so it cannot start again as it is"
     systemctl is-active claude-signin-proxy.service >/dev/null 2>&1 ||
-      alert_once signin-proxy-down "claude-signin-proxy.service is not running while a sign-in is held: Claude in the VM cannot reach Anthropic (journalctl -u claude-signin-proxy; sudo systemctl start claude-signin-proxy)"
+      alert_once signin-proxy-down "claude-signin-proxy.service is not running while a sign-in is held: Claude in the VM cannot reach Anthropic (journalctl -u claude-signin-proxy; $x)"
     # G52 hole 9 fix 2 R4: a sign-in held but no stamp (claude-vm-common.sh WEBCLOSED): the switch to the proxy is
     # not complete, so the VM still has its direct web way (an install after the sign-in completes it; so does a
     # signin whose wall load worked)
@@ -512,14 +546,20 @@ if [ "${SIGNIN_PROXY:-off}" = on ] && [ "$HOURLY" = 1 ]; then
     if [ "$sx" != 0 ] && [ -n "$cad" ] && [ "$cad" -le 30 ]; then
       alert_once signin-ca "the sign-in proxy's certificate authority ends in $cad days; after that Claude in the VM cannot reach Anthropic: sudo claude-vm-install makes a new one and gives it to the VM"
     fi
-    [ "$sx" = 0 ] || {
+    lost=""
+    if grep -qx 'inflight: yes' <<<"$o"; then
+      if [ -e "$INF" ]; then lost="a refresh has not finished for over an hour"; else put "$INF" "$NOW"; fi
+      ! grep -qE '^problem: .*(refresh-lost|outcome-unknown)' <<<"$o" || lost="a refresh was cut off"
+    elif grep -qx 'inflight: no' <<<"$o"; then rm -f "$INF"; fi
+    { [ "$sx" = 0 ] && [ -z "$lost" ]; } || {
       # the CA's own problem line is the signin-ca alert above, not an alarm
-      p="$(grep '^problem: ' <<<"$o" | sed 's/^problem: //' | { if [ -n "$cad" ] && [ "$cad" -le 30 ]; then grep -viE '(^|[^a-z])CA([^a-z]|$)' || true; else cat; fi; } | head -3 | tr '\n' ';')"
-      [ -n "$p" ] || [ -z "$cad" ] || [ "$cad" -gt 30 ] || p=ca
-      case "$p" in
-        ca) ;;
+      p="$({ grep '^problem: ' <<<"$o" || true; } | sed 's/^problem: //' | { if [ -n "$cad" ] && [ "$cad" -le 30 ]; then grep -viE '(^|[^a-z])CA([^a-z]|$)' || true; else cat; fi; } | head -3 | tr '\n' ';')"
+      [ -n "$p$lost" ] || [ -z "$cad" ] || [ "$cad" -gt 30 ] || p=ca
+      case "${lost:+lost}:$p" in
         *REJECTED*) alert_once signin-rejected "the box's Claude sign-in was refused by Anthropic: sudo claude-vm signin (${p:0:200})" ;;
-        "") alert_once signin-status "the sign-in proxy's status failed: $(tail -1 <<<"$o" | head -c 200)" ;;
+        lost:*) alert_fresh signin-lost "Claude in the VM is signed out or will be soon ($lost): sudo claude-vm signin${p:+ (the proxy: ${p:0:200})}" ;;
+        :ca) ;;
+        :) alert_once signin-status "the sign-in proxy's status failed: $(tail -1 <<<"$o" | head -c 200)" ;;
         *) alert_once signin-alarm "the sign-in proxy logged: ${p:0:250} (sudo claude-vm status; tell Claude)" ;;
       esac
     }

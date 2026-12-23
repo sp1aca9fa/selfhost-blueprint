@@ -475,6 +475,15 @@ proxy_scan() {
   [ "$x" = 0 ] || fail "leak-scan: a real value or an unknown sk-ant- text in the VM, or nothing scanned (above): tell Claude; do not enable"
   echo "claude-vm: leak-scan OK: no real value in the VM"
 }
+# W195: whether the VM's updates wait for a reboot of it: yes | no | unknown. No only where the hook that writes
+# /run/reboot-required is installed; any other answer, or none, is unknown, never no.
+DUECMD='if [ -e /run/reboot-required ]; then echo yes; elif [ -x /usr/share/update-notifier/notify-reboot-required ]; then echo no; fi'
+reboot_due() { local d; d="$(vm "$DUECMD" 2>/dev/null)" || d=""; case "$d" in yes | no) echo "$d" ;; *) echo unknown ;; esac; }
+# needrestart's conf loaded as needrestart loads it, then "kept" when every session unit given has an override that
+# matches and all that match are 0 (needrestart takes any one of them); else the units it would restart.
+NRPL='our %nrconf = (verbosity => 0); eval do { local (@ARGV, $/) = shift; <> }; die $@ if $@; my %o = %{ $nrconf{override_rc} || {} };
+my @b = grep { my $u = $_; my @v = map { $o{$_} } grep { $u =~ /$_/ } keys %o; !@v || grep { ($_ // "") ne "0" } @v } @ARGV;
+print @b ? "it may restart @b\n" : "kept\n";'
 cmd="$1"
 shift
 case "$cmd" in
@@ -531,6 +540,10 @@ case "$cmd" in
     if [ -n "$l" ]; then printf '%s
 ' "$l"; else echo "base: unknown ($(tail -1 <<<"${b:-no answer from the VM}"))"; fi
     [ "$brc" = 0 ] && [ -n "$l" ] && grep -qx 'vm-sync-ops: OK: base status' <<<"$b" || ok=1
+    # W195: information only, the exit code unchanged (claude-vm-check alerts on a yes, once a week)
+    x="$(reboot_due)"
+    [ "$x" != yes ] || x+=" (updates wait for it; nothing reboots the VM by itself)"
+    echo "VM reboot due: $x"
     exit "$ok" ;;
   base-advance)
     # The only way the VM's base and rules copies move (vm-parity F-3, R-3): the VM fetches both repos and pins
@@ -1492,6 +1505,16 @@ PY
         fi
       fi
       check "guard: needrestart keeps the stream and auditd" "$x" "$why"
+      # W195: nothing but the owner restarts the VM or its sessions: the settings as apt and needrestart read them
+      o="$(vm "perl -e '$NRPL' /etc/needrestart/needrestart.conf $ALLUNITS" 2>&1 | clean)" || o="no answer: $o"
+      [ "$o" = kept ] && x=0 || x=1
+      check "updates: needrestart leaves the sessions alone" "$x" "$(head -c 300 <<<"$o")"
+      o="$(vm "apt-config --format '%v%n' dump Unattended-Upgrade::Automatic-Reboot" 2>&1 | clean)" || o="no answer: $o"
+      [ "$o" = false ] && x=0 || x=1
+      check "updates: the VM never reboots by itself" "$x" "apt's Automatic-Reboot is '$(head -c 100 <<<"$o")', not false"
+      o="$(reboot_due)"
+      [ "$o" != unknown ] && x=0 || x=1
+      check "updates: the VM says whether a reboot is due" "$x" "unknown: no update-notifier in the VM, or no answer"
     fi
     # G52's drills: each a transient unit in the VM (no login id: not the admin's), under the drill mark (trips
     # only recorded); then one real trip under the test mark (the VM stopped, a healthchecks log line and no

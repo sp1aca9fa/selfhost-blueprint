@@ -601,40 +601,41 @@ test('claude-vm-check: with VM_HC_URL an hourly run with nothing to alert pings 
   tick(60);
   check();
   assert.equal(pings(), 1); // hourly only
-  // the VM down: its alert, then the same alert already sent today, each hold the ping
+  // the VM down: its alert, then the same alert already sent today, each hold the hourly ping (W195: the
+  // alert's own ping just before it is the one more)
   w(f('vmstate'), 'shut off\n');
   for (let i = 0; i < 4; i++) { tick(60); check(); }
   assert.match(sent(), /claude-vm is shut off for 3 min/);
   tick(3600);
   const a = check();
   assert.match(a.out, /claude-vm is shut off .*\(alerted today\)/);
-  assert.equal(pings(), 1);
+  assert.equal(pings(), 2);
   // up again: the next hourly run pings
   w(f('vmstate'), 'running\n');
   tick(3600);
   check();
-  assert.equal(pings(), 2);
+  assert.equal(pings(), 3);
   // an alert queued (healthchecks down): no ping while it waits
   w(f('hc-down'));
   w(f('wall-bad'));
   tick(3600);
   check();
-  assert.equal(pings(), 2);
+  assert.equal(pings(), 3);
   assert.ok(fs.readdirSync(r(`${ST}/claude-vm-alerts-pending`)).length > 0);
   // still down an hour later, nothing new: the queue holds the ping
   tick(3600);
   check();
-  assert.equal(pings(), 2);
+  assert.equal(pings(), 3);
   // healthchecks back: the next run sends the queued alert first, and that run does not ping
   fs.rmSync(f('hc-down'));
   tick(3600);
   check();
-  assert.equal(pings(), 2);
+  assert.equal(pings(), 3);
   assert.deepEqual(fs.readdirSync(r(`${ST}/claude-vm-alerts-pending`)), []);
   assert.match(sent(), /the host wall was not as loaded/);
   tick(3600);
   check();
-  assert.equal(pings(), 3);
+  assert.equal(pings(), 4);
 });
 
 // Fix 1b item 19: VM_HC_URL sends the VM's alerts to a check of their own.
@@ -711,7 +712,7 @@ test('claude-vm-check: qemu OOM-killed is started once in 24 h with an alert; a 
   tick(180);
   check();
   assert.ok(!log().some((l) => / start /.test(l)));
-  assert.match(sent(), /claude-vm is shut off for 4 min: sudo virsh start claude-vm/);
+  assert.match(sent(), /claude-vm is shut off for 4 min: sudo claude-vm start/);
   // a day after the first start: the next kill starts it again
   w(f('vmstate'), 'running\n');
   w(f('clock'), `${T0 + 60 + DAY}\n`);
@@ -2321,4 +2322,238 @@ test('W107 review: the new proxy alarms alert as signin-alarm by name; a CA endi
   hourly();
   assert.match(sent().slice(m), /certificate authority ends in 12 days/);
   assert.match(sent().slice(m), /the sign-in proxy logged: alarms in the log: credential-key-unknown/);
+});
+
+// --- W195: alerts that must be heard on a check already down, the sign-in's lost and unfinished states, a due restart ---
+const VMHC = 'https://hc.example/ping/vm';
+// what went to healthchecks since the log was last removed: 'ping' (success, the VM's check), 'fail', in order
+const posts = (url = VMHC) => log().filter((l) => l.startsWith('curl ')).map((l) => (l.endsWith(` ${url}/fail`) ? 'fail' : l.endsWith(` ${url}`) ? 'ping' : l));
+const clear = () => { for (const x of ['log', 'sent']) fs.rmSync(f(x), { force: true }); };
+const said = (re) => sent().split('\n').filter((l) => re.test(l)).length;
+// SIGNIN_PROXY=on, the proxy running, the switch complete, a stub status: st(<exit code>, <line>...)
+const SPS = () => r('var/lib/claude-signin/state');
+function proxyHeld() {
+  conf('SIGNIN_PROXY', 'on');
+  assert.match(read(r('etc/selfhost-box/claude-vm.conf')), /^SIGNIN_PROXY=on$/m);
+  const lib = r('usr/local/lib/selfhost-box/claude-vm/signin-proxy');
+  w(join(lib, 'proxy.py'), `import sys\nt = open(${JSON.stringify(join(lib, 'status.txt'))}).read().split('\\n', 1)\nprint(t[1], end='')\nsys.exit(int(t[0]))\n`);
+  w(f('sd/claude-signin-proxy.service.state'), 'active\n');
+  w(r(`${ST}/claude-vm-web-closed`));
+  w(join(SPS(), 'state.json'), '{}');
+  const st = (rc, ...lines) => w(join(lib, 'status.txt'), `${rc}\nsign-in: held, refreshed 2 times\n${lines.map((l) => `${l}\n`).join('')}ca-days-left: 400\n`);
+  st(0, 'inflight: no');
+  return st;
+}
+const hourly = () => { tick(3600); clear(); return check(); };
+const INF = () => r(`${ST}/claude-vm-signin-inflight`);
+
+test('W195 F1: vm-down on a check already down pings success, then /fail; once a day, no ping when the day\'s alert is used up, while an alert is queued, or with VM_HC_URL empty', () => {
+  const down = () => { w(f('vmstate'), 'shut off\n'); check(); tick(200); clear(); return check(); };
+  conf('VM_HC_URL', VMHC);
+  w(f('wall-bad'));
+  check();
+  assert.deepEqual(posts(), ['fail'], 'an earlier alert holds the check down');
+  let a = down();
+  assert.deepEqual(posts(), ['ping', 'fail'], log().join('\n'));
+  assert.ok(log().some((l) => l.includes(`--data-raw claude-vm-check: a new alert follows ${VMHC}`)));
+  assert.equal(sent(), 'claude-vm-check: claude-vm is shut off for 3 min: sudo claude-vm start\n');
+  tick(60);
+  clear();
+  a = check();
+  assert.match(a.out, /claude-vm is shut off for 4 min: .*\(alerted today\)/);
+  assert.deepEqual(posts(), [], 'used up today: neither');
+  tick(DAY);
+  clear();
+  check();
+  assert.deepEqual(posts(), ['ping', 'fail'], 'the next day again');
+  // an alert waiting in the queue (healthchecks unreachable): no ping goes over it
+  fresh();
+  conf('VM_HC_URL', VMHC);
+  w(f('hc-down'));
+  w(f('wall-bad'));
+  check();
+  down();
+  assert.ok(posts().length > 0 && posts().every((x) => x === 'fail'), log().join('\n'));
+  // the box's own check: the alert alone, never a success ping
+  fresh();
+  down();
+  assert.deepEqual(posts('https://hc.example/ping/x'), ['fail']);
+  assert.match(sent(), /claude-vm is shut off/);
+});
+
+test('W195 F2 signin-lost: at once with inflight yes and refresh-lost or outcome-unknown, ping then fail, also after a signin-alarm of the same day; inflight no stays signin-alarm', () => {
+  const LOST = /^claude-vm-check: Claude in the VM is signed out or will be soon \(a refresh was cut off\): sudo claude-vm signin \(the proxy: alarms in the log: (refresh-lost|conn-cap, outcome-unknown);\)$/;
+  for (const why of ['refresh-lost', 'conn-cap, outcome-unknown']) {
+    fresh();
+    conf('VM_HC_URL', VMHC);
+    const st = proxyHeld();
+    st(1, 'inflight: no', `problem: alarms in the log: ${why}`);
+    hourly();
+    assert.deepEqual([said(/the sign-in proxy logged: /), said(/signed out/)], [1, 0], sent());
+    assert.ok(!fs.existsSync(INF()));
+    st(1, 'inflight: yes', `problem: alarms in the log: ${why}`);
+    hourly();
+    assert.deepEqual(posts(), ['ping', 'fail'], log().join('\n'));
+    assert.match(sent().trim(), LOST);
+    hourly();
+    assert.deepEqual(posts(), [], 'once a day, and it holds the hourly ping');
+  }
+  // the box's shared check: no ping
+  fresh();
+  const st = proxyHeld();
+  st(1, 'inflight: yes', 'problem: alarms in the log: refresh-lost');
+  hourly();
+  assert.deepEqual([posts('https://hc.example/ping/x'), said(/signed out/)], [['fail'], 1]);
+});
+
+test('W195 F2 signin-lost: inflight yes in two hourly looks in a row alerts with status exit 0; one look does not; no, or no sign-in held, starts over; no answer does not', () => {
+  const TWO = /^claude-vm-check: Claude in the VM is signed out or will be soon \(a refresh has not finished for over an hour\): sudo claude-vm signin$/m;
+  conf('VM_HC_URL', VMHC);
+  const st = proxyHeld();
+  st(0, 'inflight: yes');
+  hourly();
+  assert.deepEqual(posts(), ['ping'], 'a first look: a refresh may be under way');
+  assert.equal(read(INF()), `${now()}\n`);
+  // between the hourly looks nothing is read
+  tick(60);
+  clear();
+  check();
+  assert.deepEqual(posts(), []);
+  hourly();
+  assert.deepEqual(posts(), ['ping', 'fail'], log().join('\n'));
+  assert.match(sent(), TWO);
+  hourly();
+  assert.deepEqual(posts(), [], 'no success ping while it stays yes');
+  // finished: quiet, and the next yes is a first look again
+  st(0, 'inflight: no');
+  hourly();
+  assert.deepEqual([posts(), fs.existsSync(INF())], [['ping'], false]);
+  tick(DAY);
+  st(0, 'inflight: yes');
+  hourly();
+  assert.equal(said(/signed out/), 0);
+  // a status that does not answer is no "no": the yes before it still counts
+  st(3);
+  hourly();
+  assert.ok(fs.existsSync(INF()));
+  assert.equal(said(/the sign-in proxy's status failed: ca-days-left: 400/), 1, sent());
+  st(0, 'inflight: yes');
+  hourly();
+  assert.match(sent(), TWO);
+  // signed out by the owner: gone
+  w(join(SPS(), 'state.json'));
+  hourly();
+  assert.deepEqual([fs.existsSync(INF()), said(/signed out/)], [false, 0]);
+});
+
+test('W195 F2: a refused sign-in keeps its own alert, first; the CA\'s end beside a lost sign-in is not named as its cause', () => {
+  const st = proxyHeld();
+  st(1, 'inflight: yes', 'problem: alarms in the log: REAL REFRESH REJECTED: sign in again, refresh-lost');
+  hourly();
+  assert.deepEqual([said(/was refused by Anthropic: sudo claude-vm signin/), said(/signed out/)], [1, 0], sent());
+  fresh();
+  const s2 = proxyHeld();
+  w(INF(), `${now() - 60}\n`);
+  s2(1, 'inflight: yes', 'problem: the proxy CA ends 2027-01-01 00:00 UTC: a new CA');
+  const lib = r('usr/local/lib/selfhost-box/claude-vm/signin-proxy/status.txt');
+  w(lib, read(lib).replace('ca-days-left: 400', 'ca-days-left: 12'));
+  hourly();
+  assert.equal(said(/ends in 12 days/), 1);
+  assert.equal(said(/signed out or will be soon \(a refresh has not finished for over an hour\): sudo claude-vm signin$/), 1, sent());
+});
+
+test('W195 F7 signin-unfinished: claude-vm signin\'s mark over 10 min old (31 min, or dated ahead) alerts, ping then fail, once a day; a younger one, no sign-in held or the proxy off does not', () => {
+  const M = () => r(`${ST}/claude-vm-signin-unfinished`);
+  const at = (s) => { w(M()); fs.utimesSync(M(), now() + s, now() + s); };
+  const MSG = 'claude-vm-check: the last claude-vm signin did not finish: sudo claude-vm signin\n';
+  const start = () => { fresh(); conf('VM_HC_URL', VMHC); proxyHeld(); check(); tick(60); clear(); };
+  start();
+  at(-590);
+  check();
+  assert.deepEqual(posts(), [], 'under 10 min: a signin may be under way');
+  tick(60);
+  clear();
+  check();
+  assert.deepEqual([posts(), sent()], [['ping', 'fail'], MSG]);
+  tick(60);
+  clear();
+  check();
+  assert.deepEqual(posts(), [], 'once a day');
+  for (const s of [-31 * 60, 3600]) {
+    start();
+    at(s);
+    check();
+    assert.deepEqual([posts(), sent()], [['ping', 'fail'], MSG], String(s));
+  }
+  start();
+  at(-31 * 60);
+  fs.rmSync(join(SPS(), 'state.json'));
+  check();
+  assert.deepEqual(posts(), [], 'signed out since: nothing to finish');
+  start();
+  at(-31 * 60);
+  conf('SIGNIN_PROXY', 'off');
+  check();
+  assert.deepEqual(posts(), [], 'the proxy off');
+});
+
+test('W195 F8 signin-proxy-down: with a half-written state it names a new sign-in, without one the start', () => {
+  proxyHeld();
+  w(f('sd/claude-signin-proxy.service.state'), 'failed\n');
+  hourly();
+  assert.equal(said(/is not running while a sign-in is held: .*\(journalctl -u claude-signin-proxy; sudo systemctl start claude-signin-proxy\)$/), 1, sent());
+  tick(DAY);
+  w(join(SPS(), 'state.json.tmp'), '{');
+  hourly();
+  assert.equal(said(/is not running while a sign-in is held: .*\(journalctl -u claude-signin-proxy; sudo claude-vm signin: a write of its state was cut off, so it cannot start again as it is\)$/), 1, sent());
+  assert.equal(said(/systemctl start/), 0);
+});
+
+test('W195 F12: a restart the VM\'s updates wait for alerts once with its commands, ping then fail, again after 7 days; no ends it; unknown or no line changes nothing', () => {
+  const RBD = () => r(`${ST}/claude-vm-reboot-due`);
+  const st = (l) => w(f('status'), `vm: running\nclaude-rc@saku: active, restarts 0\nlinks: ok\n${l}`);
+  const YES = 'VM reboot due: yes (updates wait for it; nothing reboots the VM by itself)\n';
+  conf('VM_HC_URL', VMHC);
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  st('VM reboot due: unknown\n');
+  hourly();
+  assert.deepEqual([posts(), fs.existsSync(RBD())], [['ping'], false]);
+  st(YES);
+  hourly();
+  assert.deepEqual(posts(), ['ping', 'fail'], log().join('\n'));
+  assert.equal(sent(), 'claude-vm-check: updates in claude-vm wait for a restart of it; nothing restarts it by itself. Not urgent: when no build runs in it, on the box: sudo virsh shutdown claude-vm, wait until sudo virsh domstate claude-vm says shut off, then sudo claude-vm start\n');
+  const t0 = now();
+  assert.equal(read(RBD()), `${t0}\n`);
+  const due = () => said(/wait for a restart of it/);
+  hourly();
+  assert.deepEqual([due(), posts()], [0, ['ping']], 'said: the hourly ping goes on');
+  for (const l of ['VM reboot due: unknown\n', '']) { st(l); hourly(); assert.equal(read(RBD()), `${t0}\n`); }
+  st(YES);
+  tick(t0 + 7 * DAY - 3600 - 60 - now());
+  hourly();
+  assert.equal(due(), 0, 'a minute short of 7 days');
+  hourly();
+  assert.equal(due(), 1, '7 days on');
+  st('VM reboot due: no\n');
+  hourly();
+  assert.ok(!fs.existsSync(RBD()));
+  st(YES);
+  hourly();
+  assert.equal(due(), 1, 'due anew');
+  // a state from the future (the clock moved) or no number is no reason for silence
+  for (const x of [`${now() + 30 * DAY}\n`, 'x\n']) { w(RBD(), x); hourly(); assert.equal(due(), 1, x); }
+  // the box's shared check: no ping
+  conf('VM_HC_URL', '');
+  fs.rmSync(RBD());
+  hourly();
+  assert.ok(due() === 1 && !log().some((l) => / https:\/\/hc\.example\/ping\/x$/.test(l)), log().join('\n'));
+});
+
+test('W195: a session unit that restarts without end (no start limit) alerts once a day, not every hour', () => {
+  w(r(`${ST}/claude-vm-enabled`), 'time=1 mode=login\n');
+  const n = (k) => w(f('status'), `vm: running\nclaude-rc@saku: active, restarts ${k}\n`);
+  const alerts = (...ks) => ks.map((k) => { n(k); hourly(); return said(/session units restarting/); });
+  assert.deepEqual(alerts(0, 40, 40), [0, 1, 0]);
+  tick(DAY);
+  assert.deepEqual(alerts(0, 55, 110), [0, 1, 0]);
 });

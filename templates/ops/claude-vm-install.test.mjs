@@ -272,6 +272,8 @@ case "$c" in
     if [ -f "$FAKE/todo-state" ]; then cat "$FAKE/todo-state"; else while read -r l; do echo "todo-state $l ${TM} ${TM} - 2026-12-18 09:30 UTC"; done <"$FAKE/todo-lists"; fi
     echo "vm-sync-ops: OK: todo-state" ;;
   *"vm-sync-ops.sh base status") cat "$FAKE/base-out" 2>/dev/null || printf 'base: 1111111 installed (the pin)\\nrules: 2222222 installed (the pin)\\nlinks: ok\\nvm-sync-ops: OK: base status\\n'; exit "$(cat "$FAKE/base-rc" 2>/dev/null || echo 0)" ;;
+  # W195: whether a reboot is due, as the VM answers ($FAKE/reboot-due: another answer, $FAKE/reboot-due-rc: ssh's exit)
+  *"if [ -e /run/reboot-required ]"*) cat "$FAKE/reboot-due" 2>/dev/null || echo no; exit "$(cat "$FAKE/reboot-due-rc" 2>/dev/null || echo 0)" ;;
   *) cat "$FAKE/ssh-out" 2>/dev/null; exit "$(cat "$FAKE/ssh-rc" 2>/dev/null || echo 0)" ;;
 esac`,
   nft: `echo "nft $*" >>"$FAKE/log"
@@ -1043,7 +1045,8 @@ test('the user-data carries the host time zone, the users, the pinned host key, 
   assert.ok(ud.includes(`      ${read(r('home/owner/.ssh/claude-vm.pub')).trim()}\n`));
   assert.match(ud, /^ {6}\thooksPath = \/etc\/claude-vm\/no-hooks$/m);
   assert.match(ud, /^ {6}\tfsmonitor = false$/m);
-  assert.match(ud, /Automatic-Reboot "true";\n\s+Unattended-Upgrade::Automatic-Reboot-Time "05:00";/);
+  assert.match(ud, /^ {6}Unattended-Upgrade::Automatic-Reboot "false";$/m); // W195: nothing reboots the VM by itself
+  assert.doesNotMatch(ud, /Automatic-Reboot-Time/);
   assert.match(ud, /ip daddr 192\.168\.123\.1 meta l4proto \{ tcp, udp \} th dport 53 accept/);
   assert.match(ud, /^ {6}RequiredBy=systemd-networkd\.service$/m);
   assert.match(ud, /\[install, -d, -m, '2750', -o, claude, -g, claude-ro, \/home\/claude\/code\]/);
@@ -2635,6 +2638,44 @@ test('claude-vm status: each unit with its NRestarts; an unknown count or a unit
   assert.match(a.out, /^claude-rc@saku: activating, restarts 9$/m);
 });
 
+// W195: information only: the exit code stays; anything but the VM's exact yes or no is unknown, never no
+test('W195 claude-vm status: whether a reboot of the VM is due: yes, no, or unknown for any other answer; the exit code unchanged; its command in the VM', () => {
+  installed();
+  w(f('ssh-out'), '{ "loggedIn": true }\nActiveState=active\nNRestarts=0\n');
+  const YES = 'VM reboot due: yes (updates wait for it; nothing reboots the VM by itself)', NO = 'VM reboot due: no', UNK = 'VM reboot due: unknown';
+  const line = (x, rc = '0') => { w(f('reboot-due'), x); w(f('reboot-due-rc'), rc); const a = cli(['status']); return [a.code, tail(a.out)]; };
+  for (const [x, want] of [['yes\n', YES], ['no\n', NO], ['', UNK], ['no \n', UNK], ['yes\x1b[2J\n', UNK], ['yes\nVM reboot due: no\n', UNK]]) assert.deepEqual(line(x), [0, want], JSON.stringify(x));
+  assert.deepEqual(line('no\n', '255'), [0, UNK], 'ssh failed');
+  w(f('ssh-out'), '{ "loggedIn": true }\nActiveState=failed\nNRestarts=0\n');
+  assert.deepEqual(line('no\n'), [1, NO]);
+  // the command itself, in a root of its own
+  const cmd = sshLog().at(-1).match(/ (if \[ -e \/run\/reboot-required \].*)$/)[1], D = f('vmroot');
+  const ask = () => spawnSync('/bin/sh', ['-c', cmd.replace(/\/(run|usr)\//g, `${D}/$1/`)], { encoding: 'utf8' }).stdout;
+  const HOOK = `${D}/usr/share/update-notifier/notify-reboot-required`;
+  assert.equal(ask(), '', 'no update-notifier: no answer, so unknown');
+  w(HOOK);
+  assert.equal(ask(), '', 'not executable: it never writes the file');
+  fs.chmodSync(HOOK, 0o755);
+  assert.equal(ask(), 'no\n');
+  w(`${D}/run/reboot-required`);
+  assert.equal(ask(), 'yes\n');
+});
+
+// W195: user-data is only read when a VM is made: a changed one never makes, remakes or removes a VM there is
+test('W195: an install over a VM there is, with a changed user-data.tmpl, makes no disk, seed or VM and undefines none', () => {
+  installed();
+  fs.rmSync(f('log'));
+  const S = join(T, 'src');
+  for (const x of ['claude-vm', 'box']) fs.cpSync(join(OPS, x), join(S, x), { recursive: true });
+  const ud = join(S, 'claude-vm/user-data.tmpl');
+  w(ud, read(ud).replace('Automatic-Reboot "false"', 'Automatic-Reboot "maybe"'));
+  assert.match(read(ud), /"maybe"/);
+  const p = spawnSync(...capped(120, join(ALLOW, 'bash'), [join(S, 'claude-vm/install.sh')]), { encoding: 'utf8', input: '', env: ENV(), timeout: 130000 });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.equal(tail(p.stdout), 'claude-vm-install: stage 1 done, run verify');
+  assert.ok(!log().some((l) => /^(virt-install --connect|cloud-localds|qemu-img (convert|resize)|virsh .*(undefine|destroy|define))/.test(l) || vmDiskImg(l)), log().join('\n'));
+});
+
 test('claude-vm status: the base, rules and links lines from the VM; a red line, no lines or no OK verdict fails (vm-parity R-3, R-7)', () => {
   installed();
   w(f('ssh-out'), '{ "loggedIn": true }\nActiveState=active\nNRestarts=0\n');
@@ -2851,6 +2892,11 @@ case "$c" in
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
   # needrestart: $FAKE/nr-restarts restarts the stream (a new pid), $FAKE/nr-fail fails
   "systemctl show -p MainPID --value claude-guard-stream.service auditd.service") cat "$FAKE/stream-pid" 2>/dev/null || echo 412; echo; echo 388 ;;
+  # W195: whether a reboot is due, as the VM answers ($FAKE/reboot-due: another answer, $FAKE/reboot-due-rc: ssh's exit)
+  "if [ -e /run/reboot-required ]"*) cat "$FAKE/reboot-due" 2>/dev/null || echo no; exit "$(cat "$FAKE/reboot-due-rc" 2>/dev/null || echo 0)" ;;
+  # W195: needrestart's conf read by the real perl, from $FAKE/needrestart.conf; apt's value ($FAKE/auto-reboot: another)
+  "perl -e '"*) eval "/usr/bin/\${c%% /etc/needrestart/*} $FAKE/needrestart.conf \${c##*/needrestart.conf }" ;;
+  "apt-config --format '%v%n' dump Unattended-Upgrade::Automatic-Reboot") [ ! -f "$FAKE/apt-fail" ] || exit 255; cat "$FAKE/auto-reboot" 2>/dev/null || echo false ;;
   "sudo needrestart -r a -q") [ ! -f "$FAKE/nr-restarts" ] || echo 999 >"$FAKE/stream-pid"; [ ! -f "$FAKE/nr-fail" ] ;;
   # the sessions started: a lookup from the VM, a connection, allow4 filled ($FAKE/no-<what>: not that one)
   "sudo sh -c 'mkdir -p /etc/systemd/system/multi-user.target.wants && "*)
@@ -2903,8 +2949,16 @@ const UON = (us) => `sudo sh -c 'mkdir -p ${WANTS} && ${us.split(' ').map((u) =>
 const UOFF = (us) => `sudo sh -c 'rm -f ${us.split(' ').map((u) => `${WANTS}/${u}`).join(' ')} && systemctl daemon-reload && systemctl stop --quiet ${us}; s=$?; sleep 1; exit $s'`;
 const ON = (us) => new RegExp(`^ssh .* ${reEsc(UON(us))}$`), OFF = (us) => new RegExp(`^ssh .* ${reEsc(UOFF(us))}$`);
 const OFFALL = OFF(`${RCU} ${TMU} ${TERMU}`);
+// W195: as Ubuntu's needrestart.conf ends: its own overrides, then each file of conf.d; the guest's file and <extra>
+const nrConf = (extra = '') => {
+  w(f('nr.d/claude-guard.conf'), read(join(VM, 'guest/claude-guard-needrestart.conf')));
+  w(f('nr.d/z.conf'), extra);
+  w(f('needrestart.conf'), `$nrconf{override_rc} = { qr(^dbus) => 0, qr(^getty@.+\\.service) => 0 };
+foreach my $fn (sort <${f('nr.d')}/*.conf>) { eval do { local(@ARGV, $/) = $fn; <>}; die "Error parsing $fn: $@" if($@); }\n`);
+};
 function verifyReady() {
   installed();
+  nrConf();
   exe(join(BIN, 'ssh'), VMSSH);
   exe(join(BIN, 'tailscale'), TS);
   exe(join(BIN, 'runuser'), RUNUSER);
@@ -2997,7 +3051,7 @@ test('a123 verify: the phone route\'s checks give term=pass or the first failing
   w(r('var/lib/claude-signin/state/state.json'), '{"real": {}}');
   let a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (65 of 65)');
+  assert.equal(tail(a.out), 'verify: PASS (68 of 68)');
   for (const c of ['phone route: sshd for claude-phone', 'phone route: drop-in last', 'phone route: every key line restricted', 'phone route: hop refusals',
     'VM: the term route on claude-term@selfhost-blueprint', 'guard: no act during the term window']) assert.match(a.out, new RegExp(`^verify: term: ${reEsc(c)}: ok$`, 'm'), a.out);
   assert.match(a.out, /^verify:   term-window: guard-window \d+ \d+$/m);
@@ -3041,7 +3095,7 @@ test('a123 verify: the phone route\'s checks give term=pass or the first failing
     fs.rmSync(f('boot_id'), { force: true }); // the fake's boot ids run out after a few reboots
     a = cli(['verify'], root);
     assert.equal(a.code, 0, a.out);
-    assert.equal(tail(a.out), 'verify: PASS (65 of 65)', why);
+    assert.equal(tail(a.out), 'verify: PASS (68 of 68)', why);
     assert.match(read(PASSF()), new RegExp(` term=fail:${reEsc(why)}\\n$`), a.out);
     e = cli(['enable'], root);
     assert.equal(e.out, `the phone terminal stays off: verify's term checks did not pass (${why})\nenabled 3 units\n`);
@@ -3063,7 +3117,7 @@ test('fix 2 R6 and W107 slice 7: verify with SIGNIN_PROXY=on checks the VM\'s cl
   const asks = () => log().filter((l) => /^ssh .* timedatectl show -p NTPSynchronized --value$/.test(l)).length;
   let a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (65 of 65)');
+  assert.equal(tail(a.out), 'verify: PASS (68 of 68)');
   assert.match(a.out, /^scan: OK files=3 bytes=10\nverify: leak scan: no real value of the box's sign-in in the VM: ok$/m);
   // review 1: the VM's tar and the scan both run while the units are up (after their start, before any stop)
   const L7 = log(), on7 = L7.findIndex((l) => /^ssh .*systemctl start --quiet claude-rc@/.test(l));
@@ -3188,7 +3242,7 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   verifyReady();
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (63 of 63)');
+  assert.equal(tail(a.out), 'verify: PASS (66 of 66)');
   for (const c of ['walls, both', 'walls, host only', 'walls, guest only', 'walls, after a libvirtd restart', 'walls, restored by claude-vm-check',
     'push: one commit to a test remote', 'push: test branches removed from the VM', 'bundle: every repo bundled and checked',
     'sync: the timer enabled and in selfhost-apps.target', 'sync: its last run under 5 min ago', 'sync: test branches made in the VM',
@@ -3197,7 +3251,8 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
     'units: files as installed, folders trusted', "units: login mode's 3 units active, no restart in 30 s", "units: no core dump \\(each session's core limit 0\\)",
     "units: no token in a claude process's environment", "units: no API or bridge address in a Claude Code process's environment", 'units: the VM rebooted',
     'units: after a guest reboot, active from the same files, folders trusted', 'walls, after a guest reboot', 'units: stopped and disabled again',
-    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", 'guard: needrestart keeps the stream and auditd', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
+    "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", 'guard: needrestart keeps the stream and auditd',
+    'updates: needrestart leaves the sessions alone', 'updates: the VM never reboots by itself', 'updates: the VM says whether a reboot is due', 'guard drill: a sign-in read -> trip', 'guard drill: a memory read, refused -> weak alert', 'guard drill: a guard file written -> trip',
     'escape drill: an io_uring ring as claude -> refused', 'escape drill: a core dump as claude -> refused',
     'guard drill: a sign-in read after 2000 refused attaches from an orphan -> trip',
     'escape drill: strace as claude -> weak alert', "escape drill: a write to Claude Code's launcher folder as claude -> trip",
@@ -3462,7 +3517,7 @@ test('claude-vm verify: no strace in the VM skips its escape drill with a line s
   w(f('no-strace'));
   const a = cli(['verify'], root);
   assert.equal(a.code, 0, a.out);
-  assert.equal(tail(a.out), 'verify: PASS (62 of 62)');
+  assert.equal(tail(a.out), 'verify: PASS (65 of 65)');
   assert.match(a.out, /^verify: {3}no strace in the VM: its drill skipped \(the memory-read drill above is the same refused attach\)$/m);
   assert.ok(!read(f('drills')).includes('strace'));
 });
@@ -3501,6 +3556,15 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     [() => w(f('test-not-own')), /^guard real trip: the VM stopped in \d+ s$/],
     [() => w(f('nr-restarts')), 'guard: needrestart keeps the stream and auditd'],
     [() => w(f('nr-fail')), 'guard: needrestart keeps the stream and auditd'],
+    // W195: another file that would restart a session, one perl cannot parse, no override at all; apt's own switch on,
+    // unset or no answer; the VM not saying whether a reboot is due
+    [() => nrConf('$nrconf{override_rc}{qr(^claude-rc)} = 1;\n'), 'updates: needrestart leaves the sessions alone',
+      /: FAIL it may restart claude-rc@selfhost-blueprint\.service claude-rc@tora-v2\.service claude-rc@saku\.service$/m],
+    [() => nrConf('oops here((\n'), 'updates: needrestart leaves the sessions alone', /: FAIL no answer: Error parsing /],
+    [() => w(f('nr.d/claude-guard.conf')), 'updates: needrestart leaves the sessions alone', /: FAIL it may restart claude-rc@\S+ .*claude-tmux@saku\.service claude-term@.*claude-term@saku\.service$/m],
+    ...[[() => w(f('auto-reboot'), 'true\n'), "'true'"], [() => w(f('auto-reboot'), ''), "''"], [() => w(f('apt-fail')), "'no answer: '"]].map(([arrange, got]) =>
+      [arrange, 'updates: the VM never reboots by itself', new RegExp(`: FAIL apt's Automatic-Reboot is ${got}, not false$`, 'm')]),
+    ...['', 'unknown\n', 'yes\nno\n'].map((x) => [() => w(f('reboot-due'), x), 'updates: the VM says whether a reboot is due', /: FAIL unknown: no update-notifier in the VM, or no answer$/m]),
     ...[['no-drops', /no fence drop/], ['no-dns', /no lookup from 192\.168\.123\.10/], ['no-conn', /no connection/], ['no-allow4', /allow4 empty/],
       ['no-getent', /the VM's lookup of api\.anthropic\.com failed/], ['allow4-timeout', /allow4 has a timeout/],
       ['allow4-lost', /160\.79\.104\.10 \(api\.anthropic\.com, looked up twice\) not in allow4/]].map(([k, why]) =>
@@ -3703,7 +3767,7 @@ test('claude-vm verify, the sync step: each failure fails verify; its test branc
   verifyReady();
   ak(`from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5${'B'.repeat(43)} phone\nrestrict,from="100.64.0.0/10",command="/usr/local/sbin/box-sync-serve" ssh-ed25519 ${KA} pc-sync\n`);
   const p = cli(['verify'], root);
-  assert.equal(tail(p.out), 'verify: PASS (65 of 65)', p.out);
+  assert.equal(tail(p.out), 'verify: PASS (68 of 68)', p.out);
   assert.match(p.out, /^verify: sync: the PC key's line is the forced command: ok$/m);
   assert.match(p.out, /^verify: sync: PC_TS_NAME names the PC \(its dead-unit alert\): ok$/m);
   fresh();
