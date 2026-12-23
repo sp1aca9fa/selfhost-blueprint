@@ -110,7 +110,7 @@ while read -r c a b e _; do
       if [ -f "$FAKE/history-big" ] && [ "$b" = /home/claude/.claude/history.jsonl ]; then head -c 3000000 /dev/urandom >"$e"; sleep 1; exit 0; fi
       echo "content of $b" | gzip >"$e" ;;
     tar-out) [ ! -f "$FAKE/gf-hang" ] || [ "$a" != /home/claude/.claude/projects ] || exec /bin/sleep 30
-      [ ! -f "$FAKE/gf-many-files" ] || [ "$a" != /home/claude/.claude/projects ] || { for ((i = 0; i < 5000; i++)); do : >"\${b%/*}/f$i"; done; /bin/sleep 2; }
+      [ ! -f "$FAKE/gf-many-files" ] || [ "$a" != /home/claude/.claude/projects ] || { for ((i = 0; i < 50; i++)); do : >"\${b%/*}/f$i"; done; /bin/sleep 2; }
       echo "tar of $a" | gzip >"$b" ;;
   esac
 done`,
@@ -1938,7 +1938,8 @@ test('W114 triage 1 items 3, 5, 6, 7: a failed item is never kept; no room fails
 test('W114 triage 2 items 3, 4: a staging folder holding more names than expected is cut and dropped; a failed size launch is an error, a rerun copies', () => {
   const trip = (n) => { fresh(); w(r(TR_P), `{"time": ${n}, "why": "x", "rebuild": false}\n`); w(f('vmstate'), 'shut off\n'); };
   const d = () => join(r(INC_P), folders()[0]);
-  // item 3: 5000 empty files (no bytes) in the transcripts' staging folder: over its budget, nothing of it kept
+  // item 3: 50 empty files (no bytes, 1 expected) in the transcripts' staging folder: over its budget, nothing of it kept
+  // (few, so all are there at the first look: the stand-in's stop does not end the writer, as a real unit's does)
   trip(9);
   w(f('gf-many-files'));
   let a = guard(['reset']);
