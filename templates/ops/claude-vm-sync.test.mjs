@@ -243,7 +243,7 @@ test('held each: a commit adding CLAUDE.md stays out of pub, in refs/held; serve
   g(T, 'init', '-q', PC);
   const lr = pcGit(['ls-remote', 'owner@box:app']);
   assert.equal(lr.status, 0, lr.stderr);
-  assert.doesNotMatch(lr.stdout, /bad|vm\/|held/);
+  assert.doesNotMatch(lr.stdout.replace(/^[0-9a-f]{40,64}\t/gm, ''), /bad|vm\/|held/); // names only: a commit id can hold "bad"
   const lh = pcGit(['ls-remote', 'owner@box:held/app']);
   assert.equal(lh.status, 0, lh.stderr);
   assert.equal(lh.stdout.trim(), `${bad}\trefs/held/bad`);
