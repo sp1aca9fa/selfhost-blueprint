@@ -201,7 +201,8 @@ elif [ -e "$STATE/claude-vm-guard.tripped" ]; then
     # a key per kind: a trip for more than silence after one for silence is said again the same day
     T="$STATE/claude-vm-guard.tripped" off=""
     ! grep -q '"rebuild": *true' "$T" 2>/dev/null || grep -q '"kind": *"test"' "$T" 2>/dev/null || off="leave it off, "
-    alert_fresh "guard-tripped-$(trip_kind "$T")" "$VM_NAME stays stopped after the guard tripped ($(head -c 300 "$T" | clean | tr '\n' ' ')): $off$(trip_steps "$T") (on the box; Termius: the box's own window)"
+    why="$(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-why "$T" 2>/dev/null)" || true
+    alert_fresh "guard-tripped-$(trip_kind "$T")" "$VM_NAME stays stopped after the guard tripped (${why:-its reason cannot be read}): $off$(trip_steps "$T") (on the box; Termius: the box's own window)"
   fi
 elif [ "$UP" -ge 300 ]; then
   s="$(val "$P.down")" || { s="$NOW"; put "$P.down" "$NOW"; }

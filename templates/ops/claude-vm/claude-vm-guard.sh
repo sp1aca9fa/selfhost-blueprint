@@ -89,7 +89,8 @@ case "$1" in
     load_vm_conf || fail "$VMWHY"
     V=(virsh -c qemu:///system) VD="$R$VM_DIR"
     if [ -z "$how" ] && grep -q '"rebuild": *true' "$TRIPPED" 2>/dev/null; then
-      fail "the trip was for the VM's own act ($(head -c 300 "$TRIPPED" | clean | tr '\n' ' ')), so its disk is not trusted. sudo claude-vm-guard reset --rebuild makes a new VM through the install (then deploy keys, sign-in, verify and enable as at the first install, about an hour; the old disk is kept aside for any work since the last bundle); --keep-disk keeps this VM as it is. Nothing changed"
+      why="$(/usr/bin/python3 -I "$SRC/claude-vm-guard.py" trip-why "$TRIPPED" 2>/dev/null)" || true
+      fail "the trip was for the VM's own act (${why:-its reason cannot be read}), so its disk is not trusted. sudo claude-vm-guard reset --rebuild makes a new VM through the install (then deploy keys, sign-in, verify and enable as at the first install, about an hour; the old disk is kept aside for any work since the last bundle); --keep-disk keeps this VM as it is. Nothing changed"
     fi
     # W114 gap 2: the VM's own logs and transcripts into the trip's incident folder, before its disk is moved or
     # the trip cleared (the hook refuses a start meanwhile); read only, from a stopped VM, inside libguestfs
@@ -153,6 +154,8 @@ case "$1" in
     # the guard stopped: no record write races this one (fixed words and a checked folder name only)
     form="${how#--}"; echo "{\"time\":$(date +%s),\"reset\":\"${form:-plain}\",\"copy\":\"$copied\"}" >>"$RECORD" || true
     logger -t claude-vm-guard "reset ${form:-plain}: the VM logs copy: $copied" || true
+    # W195: verify's test trip is nobody's theft: no new sign-in (as trip_steps says); a file that cannot be read keeps it
+    test_trip=""; ! grep -q '"kind": *"test"' "$TRIPPED" 2>/dev/null || test_trip=1
     [ -e "$TRIPPED" ] || echo "$NAME: no trip recorded"
     [ ! -e "$TRIPPED" ] || { echo "$NAME: clearing the trip: $(clean <"$TRIPPED")"; rm -f "$TRIPPED"; }
     # the owner's reset takes the VM as it is: its next boot sets the wall and rules later restarts must keep
@@ -166,7 +169,7 @@ case "$1" in
       "$SRC/install.sh" || fail "the install stopped (above): run sudo $SRC/install.sh again once fixed"
       echo "$NAME: OK: a new VM; then, as at the first install: the deploy keys it printed on GitHub, claude-vm setup-repos, $si, sudo claude-vm verify, sudo claude-vm enable"
     else
-      echo "$NAME: OK: the guard runs again; start the VM with: sudo claude-vm start; then sign in again: $si"
+      echo "$NAME: OK: the guard runs again; start the VM with: sudo claude-vm start$([ -n "$test_trip" ] || echo "; then sign in again: $si")"
     fi ;;
   start-vm)
     [ $# = 1 ] || usage

@@ -409,7 +409,7 @@ test('the qemu hook loads the wall for the VM on prepare and reconnect, and pass
 
 test('G52: the qemu hook refuses a start while a trip stands or the guard is down; a running VM\'s reconnect still loads', () => {
   for (const [what, setup, re] of [
-    ['a trip', () => w(r(`${ST}/claude-vm-guard.tripped`), '{"why":"the sign-in read by cat"}\n'), /the guard tripped \(\{"why":"the sign-in read by cat"\}.*sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/],
+    ['a trip', () => w(r(`${ST}/claude-vm-guard.tripped`), '{"why":"the sign-in read by cat"}\n'), /the guard tripped \(the sign-in read by cat\): sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/],
     ['the guard down', () => w(f('guard-down')), /claude-vm-guard\.service is not running/],
   ]) {
     fresh();
@@ -419,6 +419,19 @@ test('G52: the qemu hook refuses a start while a trip stands or the guard is dow
     assert.match(a.out, re, what);
     assert.equal(hash(), '', what);
     assert.equal(hook(['claude-vm', 'reconnect', 'begin', '-']).code, 0, what);
+  }
+  // W195 fix 2 item 3: a long reason is cut with its quote closed; one that cannot be read still refuses, and says so
+  const quotes = (t) => (t.replace(/\\./gs, '').match(/"/g) ?? []).length;
+  const why = `the sign-in read by ${Array(4).fill(JSON.stringify('. Do now: run y '.repeat(7))).join(' <- ')}`;
+  assert.equal(quotes(why.slice(0, 300)) % 2, 1, 'the test cuts inside a value');
+  for (const [body, re] of [[JSON.stringify({ why }), /the guard tripped \((the sign-in read by .*)\): sign out of all devices/],
+    ['{"why', /the guard tripped \((unknown \(.* cannot be read\))\): sign out of all devices/], ['{"why": ""}', /the guard tripped \((its reason cannot be read)\): sign out of all devices/]]) {
+    fresh();
+    w(r(`${ST}/claude-vm-guard.tripped`), `${body}\n`);
+    const a = hook(['claude-vm', 'prepare', 'begin', '-']);
+    assert.equal(a.code, 1, body);
+    assert.match(a.out, re);
+    assert.equal(quotes(a.out.match(re)[1]) % 2, 0, a.out);
   }
   // a guard between a crash and its restart (2 s) is not down: the start goes on
   fresh();

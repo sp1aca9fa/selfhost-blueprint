@@ -817,7 +817,7 @@ install):
   launcher folder and moving it away for 5 s each a trip; no strace in the VM: skipped and said); the
   guard stopped for a moment, a sign-in read meanwhile still reaching it once back; then one real trip:
   the VM stops, its start is refused, the reset brings it back (a log line to healthchecks only, never
-  the sign-out alert).
+  the sign-out alert; any other line from the VM meanwhile, as a changed wall, is judged and alerted for real).
 
 The interactive check (W173) starts the planted-settings worktree's Claude Code in tmux for 30 s (the
 status line renders only there). tmux keeps a pane that dies (remain-on-exit) and verify kills its

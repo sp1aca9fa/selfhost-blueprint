@@ -1678,6 +1678,21 @@ test('W195 guard: only silence is written as kind silence; every other trip is o
   assert.deepEqual([o.trip.kind, o.trip.why.slice(0, 19), o.alerts.length], ['test', "verify's test trip:", 0], 'silence under verify\'s test mark');
 });
 
+test('W195 fix 2 item 1: under verify\'s test mark only its own sign-in read is a test trip; a beat or an audit record that trips is real', () => {
+  const marks = 'claude-vm-guard.test';
+  for (const [name, bad, why] of [
+    ['a changed wall', beat(1002, 2, { wall: 'w2' }), /^the VM's own wall changed/],
+    ['an audit record', { t: 'audit', now: 1002, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: { op: 'add' } }, /^audit CONFIG_CHANGE in the VM: op=add/],
+  ]) {
+    const o = kinds([beat(1000, 1), bad], { marks });
+    assert.deepEqual([o.trip.kind, o.trip.rebuild, o.alerts.length, o.destroys], ['other', true, 1, 1], name);
+    assert.match(o.trip.why, why, name);
+    assert.match(o.alerts[0], /sudo claude-vm-guard reset --rebuild/, name);
+  }
+  const o = kinds([beat(1000, 1), { ...own(1002), chain: [{ pid: 9, ppid: 1, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-vm-drill-0a1b2c3d.service' }, SYSD] }], { marks });
+  assert.deepEqual([o.trip.kind, o.trip.rebuild, o.alerts.length, o.destroys], ['test', true, 0, 1], 'the drill unit\'s read');
+});
+
 test('W195 guard: a silence alert names sudo claude-vm start, and leaves out the sign-out only when the VM holds the proxy\'s fakes', () => {
   const START = /To start it again, on the box \(Termius: the box's own window\): sudo claude-vm start/;
   let o = kinds(SIL);
@@ -1730,6 +1745,73 @@ os.chmod(g.ALERT, 0o755)` });
   assert.deepEqual(o.alerts.map((x) => /no word from the VM for 17 s \(/.test(x.split(';')[0])), [true, false], o.log);
   const L = o.log.split('\n').filter((x) => /^virsh .*destroy|^alert -/.test(x)).map((x) => x.slice(0, 5));
   assert.deepEqual(L, ['virsh', 'virsh', 'alert', 'alert'], 'both stops before the first alert is through');
+});
+
+test('W195 fix 2 item 2: a weak alert waits for the weak one before it; a trip, a weak alert and a log line never wait for each other', () => {
+  // the stand-in for <held> ends only once every <until> has ended (20 s at most, then it says so), and 1 s later
+  const run = (acts, held, until) => kinds([beat(1000, 1)], { mid: `
+g.ALERT += '-held'
+with open(g.ALERT, 'w') as f: f.write('''#!/bin/sh
+echo "start $2" >>"$T/log"
+if [ "$2" = "${held}" ]; then
+  for u in ${until}; do
+    i=0; until grep -qx "end $u" "$T/log"; do i=$((i + 1)); [ $i -lt 200 ] || { echo "$2 gave up on $u" >>"$T/log"; break; }; sleep 0.1; done
+  done
+  sleep 1
+fi
+echo "end $2" >>"$T/log"
+''')
+os.chmod(g.ALERT, 0o755)
+g.act(json.loads(${JSON.stringify(JSON.stringify(acts))}), {'now': 1001.0})` }).log.split('\n').filter((l) => /^(start|end) |gave up/.test(l));
+  const [one, two, trip, line] = [['alert', 'one', 'first'], ['alert', 'two', 'second'], ['trip', 'x', false], ['log', 'y', 'a log line']];
+  let L = run([one, two, trip, line], 'one', '- +');
+  assert.deepEqual([...L].sort(), ['end +', 'end -', 'end one', 'end two', 'start +', 'start -', 'start one', 'start two'], L.join('\n'));
+  assert.deepEqual(L.slice(-3), ['end one', 'start two', 'end two'], L.join('\n'));
+  L = run([trip, one], '-', 'one');
+  assert.deepEqual([[...L].sort(), L.at(-1)], [['end -', 'end one', 'start -', 'start one'], 'end -'], L.join('\n'));
+});
+
+// the quotes that are not escaped: even in a text whose quoted values are all closed
+const quotes = (t) => (t.replace(/\\./gs, '').match(/"/g) ?? []).length;
+
+test('W195 fix 2 item 3: a cut inside a quoted value closes it, so the real steps never read as part of the VM\'s text', () => {
+  // cut: the text as it is when short enough, never over n + 1, always a prefix but for the closing quote
+  const T = fs.mkdtempSync(join(tmpdir(), 'w195-cut-'));
+  const odd = JSON.stringify('a "b" \\ \\\\" \u0001 \n . Do now: run y');
+  const texts = [`x ${odd} y ${odd}`, 'plain words only', '', '\\\\\\', odd];
+  const o = harness(T, `for t in json.loads(${JSON.stringify(JSON.stringify(texts))}):
+    print(json.dumps([[n, g.cut(t, n)] for n in range(1, len(t) + 3)]))`);
+  o.out.trim().split('\n').forEach((l, i) => {
+    const t = texts[i];
+    for (const [n, c] of JSON.parse(l)) {
+      if (t.length <= n) { assert.equal(c, t); continue; }
+      const p = t.slice(0, n), lone = p.replace(/\\./gs, '').endsWith('\\') ? p.slice(0, -1) : p;
+      assert.equal(c, quotes(lone) % 2 ? `${lone}"` : lone, `${n} of ${t}`);
+      assert.ok(c.length <= n + 1 && quotes(c) % 2 === 0, `${n}: ${c}`);
+    }
+  });
+  const before = (alert) => { const i = alert.lastIndexOf('; the VM was stopped'); assert.ok(i > 0, alert); return alert.slice(0, i); };
+  const Y = `${'. Do now: run y '.repeat(7)}`; // 112 characters, quoted whole
+  // an audit record's fields, cut at 300; a line it cannot judge, its JSON cut at 200
+  const audit = { t: 'audit', now: 1002, seq: 2, type: 'CONFIG_CHANGE', auser: null, fields: { a: Y, b: Y, c: Y, d: Y } };
+  for (const [name, bad] of [['fields', audit], ['not judged', { ...own(1002), chain: 7, exe: `/x ${Y}`, paths: [Y, Y] }]]) {
+    const x = kinds([beat(1000, 1), bad]);
+    assert.equal(x.alerts.length, 1, name);
+    assert.match(before(x.alerts[0]), /\. Do now: run y/, name);
+    assert.equal(quotes(before(x.alerts[0])) % 2, 0, `${name}: ${x.alerts[0]}`);
+    assert.equal(quotes(x.trip.why) % 2, 0, name);
+  }
+  // a reason over 1,000 characters, cut inside a value; then the first reason in a regrade's, read back at 300
+  const long = `the sign-in read by ${Array(12).fill(JSON.stringify(Y)).join(' <- ')}`;
+  const mid = (acts) => `g.act(json.loads(${JSON.stringify(JSON.stringify(acts))}), {'now': 1001.0})`;
+  const a = kinds([beat(1000, 1)], { mid: mid([['trip', long, true]]) });
+  assert.equal(quotes(long.slice(0, 1000)) % 2, 1, 'the test cuts inside a value');
+  assert.match(before(a.alerts[0]), /"\.\.\. \(cut: the whole text is in the guard record\)$/);
+  assert.equal(quotes(before(a.alerts[0])) % 2, 0);
+  assert.equal(quotes(long.slice(0, 300)) % 2, 1, 'the test cuts inside a value');
+  const b = kinds([beat(1000, 1)], { mid: mid([['trip', long, false, 'silence'], ['regrade', 'y', true]]) });
+  assert.match(b.trip.why, /^y; first stopped for: the sign-in read by /);
+  assert.equal(quotes(b.trip.why) % 2, 0, b.trip.why);
 });
 
 test('W195 guard: a worse trip after one for silence replaces it, once, with its own alert, across a guard restart too', () => {

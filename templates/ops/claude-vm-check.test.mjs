@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
@@ -1267,7 +1267,7 @@ test('G52: a guard down at all three looks stops a running VM (not under install
   w(r('var/lib/selfhost-box/claude-vm-guard.tripped'), '{"why":"the sign-in read by cat"}\n');
   w(f('vmstate'), 'shut off\n');
   for (let i = 0; i < 6; i++) { tick(60); check(); }
-  assert.match(sent(), /claude-vm stays stopped after the guard tripped \(\{"why":"the sign-in read by cat"\} \): sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/);
+  assert.match(sent(), /claude-vm stays stopped after the guard tripped \(the sign-in read by cat\): sign out of all devices at claude\.ai, then sudo claude-vm-guard reset/);
   assert.doesNotMatch(sent(), /is shut off for/);
   assert.ok(!log().some((l) => / start /.test(l)));
 });
@@ -2441,6 +2441,50 @@ test('W195 fix 1 item 8: a test trip left behind asks for a reset that keeps the
   w(f('vmstate'), 'shut off\n');
   check();
   assert.match(sent(), /leave it off, sign out of all devices at claude\.ai, then sudo claude-vm-guard reset --rebuild/);
+});
+
+test('W195 fix 2 item 4: the reset after a test trip names the start and no new sign-in; any other trip keeps it', () => {
+  const TR = r(`${ST}/claude-vm-guard.tripped`), line = (o) => o.split('\n').find((l) => l.includes('OK: the guard runs again')) ?? o;
+  const reset = (kind, how = '--keep-disk') => {
+    w(TR, JSON.stringify({ time: 1, why: 'the sign-in read by cat', rebuild: true, kind }).replace(/":/g, '": ') + '\n');
+    w(f('vmstate'), 'shut off\n');
+    const a = run('claude-vm-guard.sh', ['reset', how, '--no-copy']);
+    assert.equal(a.code, 0, a.out);
+    assert.ok(!fs.existsSync(TR));
+    return line(a.out);
+  };
+  assert.match(reset('test'), /start the VM with: sudo claude-vm start$/);
+  assert.match(reset('other'), /start the VM with: sudo claude-vm start; then sign in again: claude-vm signin$/);
+});
+
+test('W195 fix 2 item 3: the check and a plain reset show the reason, cut with its quote closed; one that cannot be read stops neither', () => {
+  const quotes = (t) => (t.replace(/\\./gs, '').match(/"/g) ?? []).length;
+  const why = `the sign-in read by ${Array(4).fill(JSON.stringify('. Do now: run y '.repeat(7))).join(' <- ')}`;
+  assert.equal(quotes(why.slice(0, 300)) % 2, 1, 'the test cuts inside a value');
+  const CK = /after the guard tripped \((.*)\): leave it off, sign out of all devices/, RS = /the trip was for the VM's own act \((.*)\), so its disk is not trusted\. .*Nothing changed/;
+  const both = (body, re, check = 'claude-vm-check.sh', guard = 'claude-vm-guard.sh') => {
+    fresh();
+    const TR = r(`${ST}/claude-vm-guard.tripped`);
+    w(TR, `${body}\n`), w(f('vmstate'), 'shut off\n');
+    run(check);
+    const a = run(guard, ['reset']);
+    assert.equal(a.code, 1, a.out);
+    assert.equal(read(TR), `${body}\n`);
+    for (const [o, x] of [[sent(), CK], [a.out, RS]]) {
+      assert.match(o, x);
+      assert.match(o.match(x)[1], re);
+      assert.equal(quotes(o.match(x)[1]) % 2, 0, o);
+    }
+  };
+  const body = JSON.stringify({ time: 1, why, rebuild: true, kind: 'other' }).replace('"rebuild":', '"rebuild": ');
+  both(body, /^the sign-in read by "\. Do now: run y .*"$/);
+  both('{"rebuild": true, "why', /^unknown \(.*claude-vm-guard\.tripped cannot be read\)$/);
+  // a python that fails: the same scripts beside a guard.py that only exits 1
+  const C = fs.mkdtempSync(join(tmpdir(), 'w195-py-'));
+  for (const d of ['claude-vm', 'box']) fs.cpSync(join(VM, '..', d), join(C, d), { recursive: true });
+  fs.writeFileSync(join(C, 'claude-vm/claude-vm-guard.py'), 'raise SystemExit(1)\n');
+  both(body, /^its reason cannot be read$/, relative(VM, join(C, 'claude-vm/claude-vm-check.sh')), relative(VM, join(C, 'claude-vm/claude-vm-guard.sh')));
+  fs.rmSync(C, { recursive: true, force: true });
 });
 
 test('W195 fix 1 items 3 and 7: a second outage the same day is said too; a paused VM\'s alert says how to get it going', () => {

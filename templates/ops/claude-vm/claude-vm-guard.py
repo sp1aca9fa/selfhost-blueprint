@@ -21,7 +21,7 @@ TRIPPED, ARMED = f'{STATE}/claude-vm-guard.tripped', f'{STATE}/claude-vm-guard.a
 WEBCLOSED = f'{STATE}/claude-vm-web-closed'  # with SIGNIN_PROXY=on: the VM holds only fake sign-ins (claude-vm-common.sh)
 EXPECT = f'{STATE}/claude-vm-guard.expect'  # the wall, rules and folders every VM restart must keep (kept across guard restarts)
 MAINT, DRILL, STARTED = f'{RUN}/claude-vm-guard.maint', f'{RUN}/claude-vm-guard.drill', f'{RUN}/claude-vm.started'
-TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip: the VM stopped, a log line instead of the alert
+TEST = f'{RUN}/claude-vm-guard.test'  # verify's real trip (its own sign-in read; judge clears it for the VM's other lines): a log line, no alert
 # W113: claude-vm wall-check's mark, holding the box's tailnet name its probe looks up on purpose (refused)
 PROBE, PROBE_MAX = f'{RUN}/claude-vm-guard.probe', 600
 ALERT = E('GUARD_ALERT', '/usr/local/sbin/claude-vm-guard')  # `<it> alert <key|-|+> <text>`
@@ -198,7 +198,8 @@ def alert_due(st, why, ev):
 def trip_acts(st, ev, why, own=False, silent=False):
     """W195: one trip until `claude-vm-guard reset`, but a trip for silence (st['silent']) stays open to a worse
     one: the first that is not silence becomes ('regrade', why, own), so a line still buffered when the VM was
-    stopped is never lost behind a trip that `claude-vm start` clears. Nothing under a drill or test mark."""
+    stopped is never lost behind a trip that `claude-vm start` clears. Nothing under a drill or test mark
+    (judge clears the marks for what they do not cover)."""
     if st['tripped'] and st['silent'] and not (silent or ev.get('drill') or ev.get('test')):
         st['silent'] = False
         return [('regrade', why, own)]
@@ -257,6 +258,8 @@ def judge(st, ev):
     if (ev.get('drill') or ev.get('test')) and t == 'event' and not any(
             isinstance(p, dict) and DRILL_UNIT.fullmatch(str(p.get('unit') or '')) for p in ev.get('chain') or []):
         ev['drill'] = ev['test'] = False  # another process during a drill (it can see the drill's unit): for real
+    if ev.get('test') and t in STREAM_TYPES and t != 'event':
+        ev['test'] = False  # W195: the test mark covers verify's own read, no other line of the VM (a beat, an audit record)
     if t == 'tick':
         running = ev.get('state') in ('running', None)  # an unknown state counts as running
         if not running:  # the next start is the host's own: a new baseline, a new stream
@@ -503,8 +506,20 @@ def vs(x):
     return x if re.fullmatch(r'[A-Za-z0-9_./@+:,=~%-]{1,200}', x) else json.dumps(x[:120])
 
 
+def cut(text, n):
+    """The first n characters of a text that may hold values quoted by vs() or as JSON: one cut inside its quotes gets
+    its closing quote back, so the words after it never read as part of the value, nor the value as ours (W195)."""
+    if len(text) <= n:
+        return text
+    text = text[:n]
+    bare = re.sub(r'\\.', '', text, flags=re.S)  # without its escaped characters: a backslash left is the last one, alone
+    if bare.endswith('\\'):
+        text = text[:-1]
+    return text + '"' if bare.count('"') % 2 else text
+
+
 def _fields(ev):
-    return ' '.join(f'{vs(k)}={vs(v)}' for k, v in list(ev.get('fields', {}).items())[:8])[:300]
+    return cut(' '.join(f'{vs(k)}={vs(v)}' for k, v in list(ev.get('fields', {}).items())[:8]), 300)
 
 
 # --- acting ---
@@ -534,7 +549,7 @@ TEXT_MAX = 1000  # a reason's or weak sign's most in an alert: Linux refuses a c
 
 
 def short(text):
-    return text if len(text) <= TEXT_MAX else text[:TEXT_MAX] + '... (cut: the whole text is in the guard record)'
+    return text if len(text) <= TEXT_MAX else cut(text, TEXT_MAX) + '... (cut: the whole text is in the guard record)'
 
 
 def _send(key, text, before=None):
@@ -550,10 +565,12 @@ def alert(key, text):
     """In a thread of its own: a slow healthchecks (a ping, then the alert: up to 33 s of curl retries each) must
     not hold the lock, so a trip behind a weak alert still pulls the plug within seconds. A trip's alert waits, in
     its own thread, for the trip alert before it: the ping and failure of a regrade never land before the first
-    trip's failure, which would leave the second unheard (W195). A guard killed mid-send loses it: claude-vm-check
-    then says the trip once a day."""
-    before = next((x for x in reversed(SENDING) if x.name == 'trip'), None) if key == '-' else None
-    t = threading.Thread(target=_send, args=(key, text, before), name='trip' if key == '-' else None, daemon=True)
+    trip's failure, which would leave the second unheard (W195). A weak alert waits so for the weak one before it (two
+    at once write the same alerted.new, and one is lost); a trip and a weak alert never wait for each other. A guard
+    killed mid-send loses it: claude-vm-check then says the trip once a day."""
+    name = {'-': 'trip', '+': None}.get(key, 'weak')
+    before = next((x for x in reversed(SENDING) if x.name == name), None) if name else None
+    t = threading.Thread(target=_send, args=(key, text, before), name=name, daemon=True)
     t.start()
     SENDING.append(t)
     SENDING[:] = [x for x in SENDING if x.is_alive()]
@@ -574,7 +591,7 @@ def trip_read(path):
     try:
         with open(path) as f:
             x = json.load(f)
-        return 'silence' if x.get('kind') == 'silence' and x.get('rebuild') is False else 'other', ' '.join(clean(x['why']).split())[:300]
+        return 'silence' if x.get('kind') == 'silence' and x.get('rebuild') is False else 'other', cut(' '.join(clean(x['why']).split()), 300)
     except (OSError, ValueError, AttributeError, KeyError, RecursionError):
         return 'other', f'unknown ({path} cannot be read)'
 
@@ -1004,7 +1021,7 @@ class Guard:
             try:
                 acts = judge(self.st, ev)
             except Exception as e:  # a line it cannot judge (only root in the VM could send one, or a guard bug)
-                why = f'the guard could not judge a line ({type(e).__name__}: {e}): {json.dumps(ev, default=str)[:200]}'
+                why = f'the guard could not judge a line ({type(e).__name__}: {e}): {cut(json.dumps(ev, default=str), 200)}'
                 self.st['silent'] = silent or self.st['silent']  # a regrade judged before the error is made here
                 acts = [a[:2] for a in trip_acts(self.st, ev, why)]
                 self.st['tripped'] = self.st['tripped'] or (not ev.get('drill', False) and ACT != 'alert')
