@@ -7,7 +7,7 @@
 //                                                    build (actions/.last-index) into the items, then
 //                                                    rebuild it (on any problem, nothing is written)
 //   node ops/actions-index.mjs check <actions.md>    exit 1 if the index is stale, a header is bad,
-//                                                    an item file passes 40 lines or the index 200;
+//                                                    an item file passes 40 lines or the index 1000;
 //                                                    warns (exit unchanged) on a numbered line of an
 //                                                    open step item with no command (W132)
 //   node ops/actions-index.mjs new <actions.md> <kind> <prefix> <title>
@@ -46,7 +46,7 @@ export const START = '<!-- actions-index:start: built by actions-index.mjs from 
   + 'at the next build) -->';
 export const END = '<!-- actions-index:end -->';
 export const ITEM_MAX_LINES = 40;
-export const INDEX_MAX_LINES = 200;
+export const INDEX_MAX_LINES = 1000;
 export const TITLE_MAX = 160;
 export const DEFAULT_CONFIG = {
   sections: [

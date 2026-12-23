@@ -135,9 +135,9 @@ test('refused for its own fault: form, key, repo, size, kind, mark, encoding', (
 });
 
 test('the list full or broken: the entry waits; done still works on a full list; after the repair it is filed', () => {
-  // filler outside the markers fills the index to its 200 lines
+  // filler outside the markers fills the index to its 1000 lines
   const ix = 'global-actions.md', lines = LIST[ix].split('\n').length - 1;
-  const full = { ...LIST, [ix]: LIST[ix].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(200 - lines)}`) };
+  const full = { ...LIST, [ix]: LIST[ix].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(1000 - lines)}`) };
   assert.deepEqual(filer(full, '', null).files, {});
   says(run({}, full), 'waiting', 'list-full');
   assert.equal(run({ kind: 'done', note: 'A1' }, full).code, 'ok');
@@ -151,7 +151,7 @@ test('the list full or broken: the entry waits; done still works on a full list;
 
 test('main itself over its line limit: an answer and a done still go through, and say so; new and note wait for room', () => {
   const ix = 'global-actions.md', lines = LIST[ix].split('\n').length - 1;
-  const over = { ...LIST, [ix]: LIST[ix].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(203 - lines)}`) };
+  const over = { ...LIST, [ix]: LIST[ix].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(1003 - lines)}`) };
   assert.deepEqual([filer(over, '', null).code, filer(over, '', null).full, filer(LIST, '', null).full], ['ok', true, false]);
   says(run({}, over), 'waiting', 'list-full');
   says(run({ kind: 'comment', note: 'A1' }, over), 'waiting', 'list-full');

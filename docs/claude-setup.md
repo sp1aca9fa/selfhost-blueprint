@@ -322,10 +322,10 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
   same file. A section with `"file": "<name>.md"` in `_config.json` is built into that file beside the
   index (same markers and lines; the owner answers there the same way; its last build in
   `actions/.last-<name>`), and the index keeps only its heading and one line linking it with its item
-  count; `check` holds that file to the same 200 lines. With its key removed, the build stops while
+  count; `check` holds that file to the same 1000 lines. With its key removed, the build stops while
   the file is still there (build once more with the key, then delete the file). `build <index>` rebuilds; `check <index>` fails on a stale index or owner edits waiting
   in it, a bad header, a file not named `<id>.md`, a duplicate id, an item over 40 lines or an index
-  over 200 (the whole file: the work log may live in a linked file), so neither grows back
+  over 1000 (the whole file: the work log may live in a linked file), so neither grows back
   unnoticed (it also warns on step lines with no command, above); detail too long for an item goes word for word in `actions/detail/` (not indexed, not
   capped, never needed to decide; before shortening, the fact list of `/build` section 6). Filters
   are plain searches over the headers (for example `grep -l 'blocks: .*B4' actions/*.md`). `split

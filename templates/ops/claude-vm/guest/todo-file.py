@@ -91,7 +91,7 @@ ID = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d{1,6})$")
 KEY = re.compile(r"^\d{10}-[0-9a-f]{16}$")
 # The route without a tap (A142): the refs, the stamp's longest age, the entries a day (the box's own cap, all repos
 # together), the wait for a result, the days a ref stays after one.
-TODO_REFS, STAMP_MAX, DIRECT_CAP, WAIT, KEEP_DAYS = "refs/vm-todo/", 600, 60, 100, {"filed": 7, "refused": 30}
+TODO_REFS, STAMP_MAX, DIRECT_CAP, WAIT, KEEP_DAYS = "refs/vm-todo/", 600, 500, 100, {"filed": 7, "refused": 30}
 RESULT = re.compile(r"(?:(filed) ([A-Za-z0-9][A-Za-z0-9-]{0,39})|(refused|waiting) ([a-z][a-z0-9-]{0,39}))\n?")
 FILER = "the box's own filing failed (it alerts the owner when that lasts 30 minutes)"
 WHY = {

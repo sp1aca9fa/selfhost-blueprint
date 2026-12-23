@@ -153,8 +153,8 @@ test('the check fails on size, duplicates, unknown kinds and missing markers', (
   writeFileSync(join(dir, 'B.md'), item('B', 'decision'));
   writeFileSync(join(dir, 'C.md'), item('C', 'step'));
   build(index);
-  writeFileSync(index, `${readFileSync(index, 'utf8')}\n${'x\n'.repeat(200)}`);
-  assert.match(check(index).join('\n'), /over 200/);
+  writeFileSync(index, `${readFileSync(index, 'utf8')}\n${'x\n'.repeat(1000)}`);
+  assert.match(check(index).join('\n'), /over 1000/);
   writeFileSync(index, 'no markers\n');
   assert.match(check(index).join('\n'), /exactly one start marker/);
 });
@@ -902,7 +902,7 @@ test('owner edits in a linked file move into the items, with its own record of t
   assert.equal(read(dir, 'W1.md'), w1);
 });
 
-test('check: a linked file missing, stale or over 200 lines; bad file names refused', () => {
+test('check: a linked file missing, stale or over 1000 lines; bad file names refused', () => {
   const { dir, index, linked } = linkedSetup();
   // Gone since its last build, it may have held owner lines: refused until restored, or its record deleted.
   const text = readFileSync(linked, 'utf8');
@@ -921,8 +921,8 @@ test('check: a linked file missing, stale or over 200 lines; bad file names refu
   edited(join(dir, 'W1.md'), (t) => t.replace('Title W1', 'New title'));
   assert.deepEqual(check(index), ['claude.md: stale, or owner text waits in it: run build']);
   build(index);
-  edited(linked, (t) => `${t}${'x\n'.repeat(200)}`);
-  assert.match(check(index).join('\n'), /^claude\.md: \d+ lines, over 200 /);
+  edited(linked, (t) => `${t}${'x\n'.repeat(1000)}`);
+  assert.match(check(index).join('\n'), /^claude\.md: \d+ lines, over 1000 /);
   // Text under the index's link line has no item to go to: refused, not lost.
   edited(linked, (t) => t.replace(/(x\n)+$/, ''));
   edited(index, (t) => t.replace(/(- 2 items in .*)\n/, '$1\n> owner: all of them?\n'));

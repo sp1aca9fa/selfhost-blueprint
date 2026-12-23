@@ -475,7 +475,7 @@ process.stdout.write(spawnSync(process.execPath, [${JSON.stringify(join(LIB, 'cl
   assert.deepEqual([RES('saku', a), RES('app', d)], ['filed D1', 'filed D1']);
   assert.match(at('actions/detail/D1.md'), /blue/);
   const cur = at('global-actions.md'), lines = cur.split('\n').length - 1;
-  pc({ 'global-actions.md': cur.replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(203 - lines)}`) }, 'over');
+  pc({ 'global-actions.md': cur.replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(1003 - lines)}`) }, 'over');
   const [x, y] = [put('saku'), put('app', { kind: 'done', note: 'A3', body: 'done' })];
   tick();
   assert.deepEqual([RES('saku', x), RES('app', y)], ['waiting list-full', 'filed A3']);
@@ -613,10 +613,10 @@ test('B10 an entry\'s own faults are final and file nothing; the day\'s cap wait
   assert.deepEqual(watch().slice(0, 2), ['0', '-']);
   const today = spawnSync('date', ['+%F'], { encoding: 'utf8' }).stdout.trim();
   const rows = (c) => Array.from({ length: c }, () => `${key()} saku new V1 ${today}\n`).join('');
-  pc({ 'actions/vm-direct.txt': rows(59) });
+  pc({ 'actions/vm-direct.txt': rows(499) });
   const [a, b] = [put('saku'), put('tora')];
   tick();
-  assert.deepEqual([RES('saku', a), RES('tora', b)], ['filed V1', 'waiting daily-cap']); // the 60th and the 61st
+  assert.deepEqual([RES('saku', a), RES('tora', b)], ['filed V1', 'waiting daily-cap']); // the 500th and the 501st
   assert.deepEqual(watch().slice(0, 2), ['0', '-']);
 });
 
@@ -834,7 +834,7 @@ ${code}`, join(LIB, 'claude-todo.py'), dir, base, k, today, join(T, 'entry')], {
   // the cap and the key on the parent's ledger
   const led = (rows) => { w(join(W2, 'actions/vm-direct.txt'), rows); g(W2, 'add', 'actions/vm-direct.txt'); };
   const row = `${k} saku new V1 ${today}\n`;
-  const full = Array.from({ length: 60 }, () => `${key()} saku new V1 ${today}\n`).join('');
+  const full = Array.from({ length: 500 }, () => `${key()} saku new V1 ${today}\n`).join('');
   for (const [old, why] of [[full, /over the day's cap/], [row, /exactly this entry's line/]]) {
     const p = make([base], 'p', () => { g(W2, 'rm', '-q', '--cached', 'actions/V1.md'); led(old); });
     g(dir, 'update-ref', 'refs/x/p', p);

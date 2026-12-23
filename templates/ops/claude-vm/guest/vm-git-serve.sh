@@ -136,10 +136,10 @@ result() {
   [ -d "$dir" ] || mkdir -m 755 "$dir" || fail "cannot make ${dir#"$R"}"
   tmp="$dir/.tmp-$1-$$"
   printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dir/$1" || { rm -f "$tmp"; fail "cannot write the result of $1"; }
-  # at most 600 a repo (A142: over a week of to-dos at the box's 60 a day, so a filed one's result outlives its ref): the oldest (by time written) go, never the one just written; tmp files a cut run left
+  # at most 4000 a repo (A142: over a week of to-dos at the box's 500 a day, so a filed one's result outlives its ref): the oldest (by time written) go, never the one just written; tmp files a cut run left
   find "$dir" -maxdepth 1 -type f -name '.tmp-*' -mmin +1 -delete 2>/dev/null || true
   find "$dir" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9]{10}-[0-9a-f]{16}' ! -name "$1" -printf '%T@ %f\n' |
-    sort -rn | tail -n +600 | while read -r _ x; do rm -f -- "$dir/$x"; done
+    sort -rn | tail -n +4000 | while read -r _ x; do rm -f -- "$dir/$x"; done
 }
 # item: the item an entry names (its fifth line `note: <id>`), or nothing.
 # item: the item an entry names (line 5 `note: <id>`); with a fourth argument, only when it is an answer (line 3)

@@ -193,10 +193,10 @@ test('result writes only the grammar, by rename, 0644, in the repo folder', () =
   assert.match(off.stderr, /no results folder \/var\/lib\/claude-vm-push\/results \(the push gate is off/);
 });
 
-test('result keeps at most 600 a repo: the oldest go, never the one just written', () => {
+test('result keeps at most 4000 a repo: the oldest go, never the one just written', () => {
   const dir = join(RES(), 'app'), t = now();
   fs.mkdirSync(dir);
-  for (let i = 0; i < 605; i++) {
+  for (let i = 0; i < 4005; i++) {
     const p = join(dir, vk(t - 10000 + i, i.toString(16).padStart(16, '0')));
     w(p, 'queued\n');
     fs.utimesSync(p, t - 10000 + i, t - 10000 + i);
@@ -207,10 +207,10 @@ test('result keeps at most 600 a repo: the oldest go, never the one just written
   const p = serve(`result app ${oldest} expired`);
   assert.equal(p.status, 0, p.stderr);
   const left = fs.readdirSync(dir).filter((n) => n !== 'notes').sort();
-  assert.equal(left.length, 600);
+  assert.equal(left.length, 4000);
   assert.ok(left.includes(oldest));
   assert.equal(read(join(dir, oldest)), 'expired\n');
-  // 604 others, 599 kept: the 5 oldest go
+  // 4004 others, 3999 kept: the 5 oldest go
   for (let i = 1; i <= 5; i++) assert.ok(!left.includes(vk(t - 10000 + i, i.toString(16).padStart(16, '0'))), String(i));
   assert.ok(left.includes(vk(t - 10000 + 6, (6).toString(16).padStart(16, '0'))));
   assert.ok(fs.existsSync(join(dir, 'notes')));
@@ -1007,7 +1007,7 @@ test('todo-file A142: a stamp that is old, ahead, a link or absent is the tap ro
   for (const gd of [BP(), ...Object.values(GD)]) assert.deepEqual(vt(gd), [], gd);
 });
 
-test('todo-file A142: form errors leave no ref; 60 a day; old refs go only after their result; a key is later than every earlier one', () => {
+test('todo-file A142: form errors leave no ref; 500 a day; old refs go only after their result; a key is later than every earlier one', () => {
   layout(); stamp();
   const B = WT('selfhost-blueprint'), gd = BP(), t = now(), D = 86400;
   const no = (args, input, re, code = 1) => { const p = tf(B, args, input, NOW); assert.equal(p.status, code, args.join(' ')); if (re) assert.match(p.stderr, re); };
@@ -1036,8 +1036,8 @@ test('todo-file A142: form errors leave no ref; 60 a day; old refs go only after
   const left = vt(gd);
   for (const r of gone) assert.ok(!left.includes(r), r);
   for (const r of [...stay, ahead, `refs/vm-todo/${k}`]) assert.ok(left.includes(r), r);
-  for (let i = 0; i < 58; i++) gdo(gd, 'update-ref', `refs/vm-todo/${t + 60}-${i.toString(16).padStart(16, '0')}`, sha);
-  no(['new', 'step', 'W', 'Over'], '', /^todo-file: 60 entries today already: put the rest in your reply$/m);
+  for (let i = 0; i < 498; i++) gdo(gd, 'update-ref', `refs/vm-todo/${t + 60}-${i.toString(16).padStart(16, '0')}`, sha);
+  no(['new', 'step', 'W', 'Over'], '', /^todo-file: 500 entries today already: put the rest in your reply$/m);
 });
 
 test('todo-file A142: --verify always takes the tap\'s route, the box\'s confirmation fresh or not; without it the same entry goes with no tap', () => {

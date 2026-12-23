@@ -1349,7 +1349,7 @@ The owner's call (2026-12-21): "no tap for to-dos, keep it for code". So a phone
 **The path of an entry.**
 1. A session in any of the VM's repos runs `todo-file new|note|answer|done` (the managed CLAUDE.md says how). The entry
    is one git blob under `refs/vm-todo/<key>` in that repo's git folder: no commit, so it can never travel with a push to a
-   public repo. 8 KB at most, and 60 a day.
+   public repo. 8 KB at most, and 500 a day.
 2. Each minute the last step of the pusher's run (`claude-todo.py tick`, as `claude-push`) asks the VM for each repo's
    entries over the same restricted key: 20 seconds a repo, 90 in all, after the code pushes are done. A tap that comes in
    meanwhile ends this step after the repo or entry it is at, so it waits seconds, not the whole step.
@@ -1387,7 +1387,7 @@ enters the list when the PC is back".
 | `push-refused` | GitHub answers but does not take the box's push (the write key, or a rule on the branch) | `sudo claude-push keys --check`. After 2 minutes the box sends no more stamps, so new to-dos take the tap until a push goes through |
 | `filer-away`, `filer-failed` | the filer's socket or program | `journalctl -u claude-push -u 'claude-todo@*'`; install again |
 | `gate-refused` | the box would not push the commit made for it | nothing was pushed; `journalctl -u claude-push` says why |
-| `daily-cap` | 60 entries were filed today (a constant in `claude-todo.py`) | nothing; tomorrow |
+| `daily-cap` | 500 entries were filed today (a constant in `claude-todo.py`) | nothing; tomorrow |
 | `no-setup` | no row for the list in `guest/todo.conf`, or no write key | `sudo claude-push keys` |
 
 An entry that waits 30 minutes alerts the owner once a day (not for the daily cap), and so does filing that has not worked for
