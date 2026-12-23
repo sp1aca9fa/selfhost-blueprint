@@ -1962,6 +1962,11 @@ test('uninstall stops the timers first and waits for a running claude-vm-check b
 
 // --- claude-vm ---
 function cli(args, { input = '', env = {} } = {}) {
+  // WSL's clock steps back 1 s (W182): verify's stamp, just written, may lie ahead, which enable refuses. Made now.
+  if (args[0] === 'enable' && fs.existsSync(PASSF())) {
+    const s = read(PASSF()), t = Number(s.match(/^time=(\d+)/)?.[1]), n = Math.floor(Date.now() / 1000);
+    if (t > n - 5 && t <= n + 5) fs.writeFileSync(PASSF(), s.replace(/^time=\d+/, `time=${n - 5}`));
+  }
   const p = spawnSync(...capped(60, r('usr/local/bin/claude-vm'), args), { encoding: 'utf8', input, env: ENV(env), timeout: 70000 });
   return { code: p.status, out: p.stdout + p.stderr };
 }
@@ -3877,7 +3882,7 @@ test('claude-vm apply-loadtest: a result from the last day into the conf (the ol
   exe(join(BIN, 'stat'), `[ "$1 $2" = "-c %U" ] && { cat "$FAKE/owner" 2>/dev/null || echo owner; exit; }; exec ${which('stat')} "$@"`);
   const conf = r('etc/selfhost-box/claude-vm.conf'), old = read(conf);
   const now = () => Math.floor(Date.now() / 1000);
-  w(LTRES(), `time=${now()} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
+  w(LTRES(), `time=${now() - 5} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
   w(f('ssh-out'), 'active\nactive\ninactive\n');
   fs.rmSync(f('log'));
   const a = cli(['apply-loadtest'], root);
@@ -3916,7 +3921,7 @@ test('claude-vm apply-loadtest: a result from the last day into the conf (the ol
     w(conf, old);
     fs.rmSync(f('owner'), { force: true });
     fs.rmSync(LTRES(), { force: true });
-    w(LTRES(), `time=${now()} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
+    w(LTRES(), `time=${now() - 5} QRUN_SLOTS=3 RC_CAPACITY=4\n`);
     arrange();
     const before = read(conf);
     fs.rmSync(f('log'), { force: true });

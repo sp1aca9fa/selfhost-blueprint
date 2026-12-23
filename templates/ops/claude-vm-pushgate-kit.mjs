@@ -48,7 +48,7 @@ export function makeRoot(dir, keys = []) {
   put(root, 'etc/selfhost-box/claude-push/targets', 'vm/*\n');
   put(root, 'etc/selfhost-box/claude-push/cap', '6\n');
   fs.writeFileSync(join(root, '.box-test-root'), ''); // box-common.sh's marker, for the runner
-  setCheck(root, `ok ${now()}`);
+  setCheck(root, `ok ${now() - 5}`); // 5 s: a stamp ahead of the clock is refused, and WSL's steps back 1 s (W182)
   writeCreds(root, keys);
   return root;
 }
