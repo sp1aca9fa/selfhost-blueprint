@@ -2967,11 +2967,12 @@ function verifyReady() {
   w(f('vm-print'), 'stamp\n{"managed":1}\n{"phone":1}\n');
   w(f('vm-verify-out'), 'verify: settings current: ok\nvm-verify: PASS (17 of 17)\n');
   // claude-vm-check's part in the drill, as it does it: not while verify's pause file is there; a host
-  // table that fails verify is loaded again and the reload time kept ($FAKE/check-off: the timer is off)
+  // table that fails verify is loaded again and the reload time kept ($FAKE/check-off: the timer is off); 5 s
+  // ahead, since a PC clock that steps back between the two (seen under WSL, 1 s every 31 s) would fail verify
   exe(f('on-sleep'), `[ ! -f "$FAKE/check-off" ] && [ ! -f "$BOX_ROOT/run/selfhost-box/claude-vm-check.pause" ] || exit 0
 "$BOX_ROOT/usr/local/sbin/claude-vm-wall" verify >/dev/null 2>&1 && exit 0
 echo "check reload" >>"$FAKE/log"
-"$BOX_ROOT/usr/local/sbin/claude-vm-wall" load >/dev/null && date +%s >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-check.wall-reloaded"`);
+"$BOX_ROOT/usr/local/sbin/claude-vm-wall" load >/dev/null && echo $(($(date +%s) + 5)) >"$BOX_ROOT/var/lib/selfhost-box/claude-vm-check.wall-reloaded"`);
   w(r(`${ST}/claude-vm-sync/.last-run`), `last-run ${Math.floor(Date.now() / 1000) - 30} 4\n`);
   fs.rmSync(f('log'));
 }

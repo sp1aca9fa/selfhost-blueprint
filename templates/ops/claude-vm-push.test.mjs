@@ -907,7 +907,7 @@ test('claude-vm-bundle W98 fix 1 item 12: a skipped branch is kept by today\'s o
   // REPO_MAX 8 (W98 fix 2 item 1): the look-up after the repos has a quarter of it, 2 s (3 would give it 0 s)
   const a = bundleT('20 600 8');
   assert.equal(a.code, 1, a.out);
-  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: time budget [78] s reached`));
+  assert.match(tail(a.out), new RegExp(`app main \\(kept: ${day(0)}/app\\.bundle\\); .*app: (time budget [78] s reached|size of fix: the VM's git timed out)`)); // the second when the clock steps back (WSL)
   assert.deepEqual(headsOf(join(BD(), day(0), 'app.bundle')), ['refs/heads/fix', 'refs/heads/main']);
 });
 
