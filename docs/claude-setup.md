@@ -436,7 +436,15 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
      confirmed on the PC`, rest on what a phone session reported, not on the owner's own words: on them alone a PC session
      does only what it could decide itself (G46); for anything that is the owner's to decide (G46's list, or what /build
      calls the owner's), it asks the owner once more before acting, and its report names each decision closed this way.
-  A push from the PC that is behind is refused by GitHub and changes nothing: the four steps, then push again.
+  5. Tidy, each time step 4 showed something new (the owner, 2026-12-24), so that pieces and old texts never pile up:
+     - `node templates/ops/actions-join.mjs <list>` names the items with 3 notes or more and the steps with a note.
+     - A note that corrects a step: put the correction in the step itself, then close the note with `done`.
+     - A document cut into notes: `actions-join.mjs <list> <id>` joins them word for word into `actions/detail/<id>-notes.md`
+       and closes them. Joining checks nothing: the text stays unchecked data.
+     - What was checked leaves the group "From Claude's VM, not checked" with a `Claude (<date>):` line.
+     - `build`, `check` (exit 0), commit. A change of `_config.json` is tried with the box's filer on a copy before it is pushed
+       (`claude-vm-todo-box.test.mjs` holds the way): a list its gate refuses stops all filing.
+  A push from the PC that is behind is refused by GitHub and changes nothing: the five steps, then push again.
 
   Entries for the global list (W159): `todo-file ... --for global` files the entry in the session's
   own list repo, as above, but marked: one header line `for: global` right after `from:` (exactly
