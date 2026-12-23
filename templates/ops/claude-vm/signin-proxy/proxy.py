@@ -220,11 +220,11 @@ class State:
     """real/state.json: the real pair, the current and previous fake pairs, the setup-token pair, the spent real
     values and a sequence number, in one atomic write (plan section 4). issued.hashes: SHA-256 of upstream-issued
     values (finding 2), one per line, fsync per append."""
-    def __init__(s, d, prefix='fake-'):
+    def __init__(s, d, prefix='fake-', fresh=False):
         s.dir, s.path, s.hashes = d, os.path.join(d, 'state.json'), os.path.join(d, 'issued.hashes')
         s.lock, s.replay, s.seen, s.seen_q = threading.Lock(), {}, set(), collections.deque()
-        if os.path.exists(s.path + '.tmp'):
-            fail(1, f'refused: leftover {s.path}.tmp (a crash before the rename; the real refresh token may be spent upstream)')
+        if os.path.exists(s.path + '.tmp') and not fresh:    # W195 E4: init --fresh replaces it (save, over)
+            fail(1, f'refused: leftover {s.path}.tmp (a crash before the rename; the real refresh token may be spent upstream): run sudo claude-vm signin')
         s.st = {'prefix': prefix, 'seq': 0, 'real': None, 'cur': None, 'prev': None, 'token': None, 'spent': []}
         if os.path.exists(s.path):
             with open(s.path) as f: s.st = json.load(f)
@@ -239,14 +239,15 @@ class State:
         if st['token']: m[st['token']['fake']], r2f[st['token']['real']] = ('fake-current', st['token']['real'], 'token'), st['token']['fake']
         s.fmap, s.r2f, s.allreals = m, r2f, list(r2f) + [v for v in st['spent'] if v not in r2f]
 
-    def save(s, st=None):    # st becomes the state only once it is on disk (review fix 1)
+    def save(s, st=None, over=False):    # st becomes the state only once it is on disk (review fix 1)
+        # W195 E4: over (init --fresh, a leftover .tmp): written over it, and it stays when this fails, so serve still refuses
         st, tmp = s.st if st is None else st, s.path + '.tmp'
         try:
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if over else os.O_EXCL), 0o600), 'w') as f:
                 json.dump(st, f); f.flush(); os.fsync(f.fileno())
             os.replace(tmp, s.path)
         except BaseException:
-            if os.path.exists(tmp): os.unlink(tmp)
+            if os.path.exists(tmp) and not over: os.unlink(tmp)
             raise
         dfd = os.open(s.dir, os.O_RDONLY)
         try: os.fsync(dfd)
@@ -833,9 +834,12 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
             rec.update(status=hit[2]); rec['events'].append('refresh-replay'); log(**rec); t.sendall(hit[1]); return True
         if S.st.get('inflight'):    # review fix 1: an earlier swapped token request has no stored outcome
             return local(t, 400, rec, 'REAL REFRESH LOST: sign in again', b'{"error":"invalid_grant"}')
-        try:
-            S.mark(path)
-        except OSError: return local(t, 503, rec, 'REAL STATE NOT SAVED')
+        # W195 E1: connected (TLS too) before the mark: a connection that never opened spent nothing, so it leaves no mark
+        # and no stored reply. The mark is on disk before the request's first byte (refresh sends it).
+        try: u = upstream(host)
+        except OSError as e: return local(t, 502, rec, f'upstream {type(e).__name__}: not sent')
+        try: S.mark(path)
+        except OSError: u.close(); return local(t, 503, rec, 'REAL STATE NOT SAVED')
         for f in found: txt = txt.replace(f, S.fmap[f][1])
         body = txt.encode('latin-1')
         # W107 X3: the request is the proxy's own: a fixed line and these headers only; the client's query string and
@@ -843,7 +847,7 @@ def platform(t, rf, host, line, hdrs, rec, refuse):
         h2 = [['Host', PLATFORM, None], ['Content-Type', 'application/json' if path == BODY_PATHS[0] else hget(hdrs, 'content-type')[:100] or 'application/json', None],
               ['Content-Length', str(len(body)), None], ['Accept-Encoding', 'identity', None], ['User-Agent', REFRESH_UA, None]]
         rec['swapped'] = ['body']
-        status, out = refresh(host, f'POST {path} HTTP/1.1', h2, body, rec)
+        status, out = refresh(u, f'POST {path} HTTP/1.1', h2, body, rec)
         # A complete 4xx: upstream did not rotate, the old pair stays (W107 X3); a stored refresh: rotate() cleared it (r2 fix 3)
         done = 400 <= status < 500 or (path == BODY_PATHS[1] and 200 <= status < 300)
         if not done and S.st.get('inflight'): rec['events'].append('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')
@@ -876,11 +880,11 @@ def refresh_body(body, hdrs, found, ev):
     if want['scope'] is not None and set(want['scope'].split()) - set(pin['scope'].split()): ev.append('scope-narrowed')
     return json.dumps({'grant_type': 'refresh_token', 'refresh_token': f, 'client_id': pin['client_id'], 'scope': pin['scope']})
 
-def refresh(host, line, hdrs, body, rec):
+def refresh(u, line, hdrs, body, rec):    # u: the open connection, closed here
     ev = rec['events']
     def bad(event): ev.append(event); rec['status'] = 502; return 502, b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
     try:
-        with upstream(host) as u:
+        with u:
             u.sendall(build(line, hdrs) + body)
             urf = u.makefile('rb'); rhead = read_head(urf) or b'x'; rline, rh = parse(rhead)
             status, rbody = int(rline.split(' ')[1]), b''
@@ -1050,7 +1054,7 @@ def init(a):
     state.json as it was, so a sign-in again that fails keeps the old grant and its revoke copy."""
     os.makedirs(a.state_dir, 0o700, exist_ok=True)
     lock_state(a.state_dir, 'init')    # never under a running serve, whose state in memory would overwrite it
-    s = State(a.state_dir, a.fake_prefix)
+    s = State(a.state_dir, a.fake_prefix, a.fresh)
     st, files = json.loads(json.dumps(s.st)), []
     if a.fresh:    # W107 R3: a new sign-in; nothing of the old one is ever accepted again
         old = [v for v in [*((st.get('real') or {}).get(k) for k in ('access', 'refresh')), (st.get('token') or {}).get('real')] if isinstance(v, str)]
@@ -1089,7 +1093,7 @@ def init(a):
     for p, text in files:    # checked before anything is written: a real value never reaches a fake file
         if s.holds_real(text.encode(), pieces=True, vals=reals): fail(1, f'init: a real value would reach {p}; nothing written')
     for p, text in files: write_private(p, text)
-    s.save(st)
+    s.save(st, over=os.path.exists(s.path + '.tmp'))
 
 def scan(a):
     """Leak scan (F3, F4): each real value whole and the first and last 16 characters of its random part, and any

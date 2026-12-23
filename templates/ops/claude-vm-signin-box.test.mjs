@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const OPS = dirname(fileURLToPath(import.meta.url));
@@ -55,12 +55,16 @@ if a[:1] == ['revoke']:
 if a[:1] == ['init'] and os.path.exists(os.path.join(F, 'init-clobber')):    # W107 C1: an init that broke the state, then failed
     sd = a[a.index('--state-dir') + 1]
     open(os.path.join(sd, 'state.json'), 'w').write('{"broken": true}'); sys.exit(1)
+if a[:1] == ['init'] and os.path.exists(os.path.join(F, 'init-hup')):    # W195 E2: the ssh drops just after init saved the new state
+    import signal, subprocess
+    subprocess.run([sys.executable, '-I', '-B', REAL, *a], check=True); os.killpg(0, signal.SIGHUP)
 os.execv(sys.executable, [sys.executable, '-I', '-B', REAL, *a])
 `);
   // the box's Claude Code: `auth login` leaves a real sign-in and the account file, as the real one does
   // (W107 C2: \`update\` is logged, and fails with FAKE/update-fail)
   exe(r(`${SPLG}/.local/bin/claude`), `[ "$*" != update ] || { echo "claude update" >>"${FAKE}/log"; [ ! -f "${FAKE}/update-fail" ]; exit; }
 [ "$*" = "auth login" ] || exit 2; [ ! -f "${FAKE}/login-fail" ] || exit 1
+[ ! -f "${FAKE}/login-wait" ] || { : >"${FAKE}/login-waits"; exec sleep 30; }
 mkdir -p "$HOME/.claude"
 if [ -f "${FAKE}/creds.json" ]; then cat "${FAKE}/creds.json"; else
 printf '{"claudeAiOauth": {"accessToken": "${REAL_A}", "refreshToken": "${REAL_R}", "expiresAt": 1765000000000, "scopes": ["user:inference", "org:create_api_key", "user:profile"]}}'; fi >"$HOME/.claude/.credentials.json"
@@ -77,7 +81,9 @@ printf '{"oauthAccount": {"emailAddress": "someone@example.org", "organizationUu
     // tar in the VM (the ssh fake runs the VM's command here): the test's VM files, exit FAKE/tar-exit
     tar: '/usr/bin/tar -C "$FAKE/../vmfs" -cf - . 2>/dev/null; exit "$(cat "$FAKE/tar-exit" 2>/dev/null || echo 0)"',
     install: 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; exec /usr/bin/install "${a[@]}"',
-    systemctl: `echo "systemctl $*" >>"$FAKE/log"; [ "$1" != is-active ] || [ ! -f "$FAKE/proxy-down" ]`,
+    // the proxy's unit runs until a stop (W195 E2: SPUP); FAKE/start-dead: a start that does not hold
+    systemctl: `echo "systemctl $*" >>"$FAKE/log"
+case "$1" in stop) : >"$FAKE/stopped" ;; start) [ -f "$FAKE/start-dead" ] || rm -f "$FAKE/stopped" ;; is-active) [ ! -f "$FAKE/proxy-down" ] && [ ! -f "$FAKE/stopped" ] ;; esac`,
     // ssh: logs its command; what it reads on stdin is kept per call; the VM's own sign-in file is FAKE/vm-creds
     ssh: `n=$(ls "$FAKE" | grep -c '^ssh-in-' || true); c="\${@: -1}"; echo "ssh $c" >>"$FAKE/log"
 [ "$c" = true ] && exit 0
@@ -292,6 +298,8 @@ case "$c" in *"tar -C /"*) eval "\${c#sudo }" ;; esac`);
 });
 
 // W107 review fixes (R3, R4, R5/X5, R7, X2, X6) below; proxy.py's revoke is the stub above.
+const UNFINISHED = () => r('var/lib/selfhost-box/claude-vm-signin-unfinished');
+const STARTED = /the sign-in proxy was started again/, NOTHELD = /the VM does not hold the new sign-in: run sudo claude-vm signin again/;
 const loginOld = () => { const a = cli(['signin']); assert.equal(a.code, 0, a.out); fs.rmSync(f('pylog')); fs.rmSync(f('log')); };
 const again = () => creds({ claudeAiOauth: { accessToken: REAL_A2, refreshToken: REAL_R2, expiresAt: 1766000000000, scopes: ['user:inference'], clientId: 'abcdef12-0000' } });
 
@@ -374,7 +382,10 @@ test('W107 C1: a sign-in again whose init fails puts the saved state back (even 
   assert.ok(!fs.readdirSync(r(`${SPD}/state`)).some((n) => n.endsWith('.restore')));
   assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
   assert.equal(sshIn().length, given, 'nothing more given to the VM');
-  assert.ok(!log().some((l) => /^systemctl start/.test(l)));
+  // W195 E2: the old state is usable, so the proxy that ran before runs again after each failed init
+  assert.equal(log().filter((l) => /^systemctl start/.test(l)).length, 2);
+  assert.match(a.out, STARTED);
+  assert.equal(fs.existsSync(UNFINISHED()), false, 'a failed init leaves no mark');
   assert.deepEqual(workLeft(), []);
   assert.equal(fs.existsSync(r(`${SPLG}/.claude/.credentials.json`)), false, 'the login copy is shredded');
   fs.rmSync(f('init-clobber'));
@@ -451,7 +462,7 @@ test('W107 S2: a sign-in the VM holds of its own is ended upstream from the box 
   assert.deepEqual(workLeft(), []);
 });
 
-test('W107 R3: a sign-in again whose login fails keeps the old grant: no revoke, state untouched, proxy not started', () => {
+test('W107 R3: a sign-in again whose login fails keeps the old grant: no revoke, state untouched, the proxy that ran before started again (W195 E2)', () => {
   loginOld();
   const before = read(r(`${SPD}/state/state.json`));
   w(f('login-fail'));
@@ -460,6 +471,92 @@ test('W107 R3: a sign-in again whose login fails keeps the old grant: no revoke,
   assert.ok(!pylog().some((l) => l.startsWith('revoke')), pylog().join('\n'));
   assert.equal(read(r(`${SPD}/state/state.json`)), before);
   assert.deepEqual(workLeft(), []);
+  const L = log();
+  assert.ok(L.lastIndexOf('systemctl start claude-signin-proxy.service') > L.indexOf('systemctl stop claude-signin-proxy.service'), L.join('\n'));
+  assert.match(a.out, STARTED);
+  assert.doesNotMatch(a.out, NOTHELD);
+  assert.equal(fs.existsSync(UNFINISHED()), false);
+});
+
+// W195 E2: as an ssh that drops: the command's own process group gets HUP and nobody reads its output any more
+async function dropped(when) {
+  const p = spawn('bash', [join(VM, 'claude-vm.sh'), 'signin'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: `${BIN}:/usr/bin:/bin`, BOX_ROOT: ROOT, FAKE, LANG: 'C.UTF-8', TERM: 'dumb', TMPDIR: T } });
+  const done = new Promise((res) => p.on('exit', res));
+  p.stdout.resume(); p.stderr.resume();
+  if (when) {
+    for (let i = 0; i < 400 && !fs.existsSync(when); i++) await new Promise((res) => setTimeout(res, 50));
+    assert.ok(fs.existsSync(when), 'the login waits');
+    p.stdout.destroy(); p.stderr.destroy();
+    process.kill(-p.pid, 'SIGHUP');
+  }
+  await done;
+}
+const running = () => !fs.existsSync(f('stopped'));
+
+test('W195 E2: an ssh that drops during the login starts the proxy again and leaves no work folder and no mark', async () => {
+  loginOld();
+  w(f('login-wait'));
+  await dropped(f('login-waits'));
+  assert.ok(log().includes('systemctl stop claude-signin-proxy.service'));
+  assert.ok(running(), log().join('\n'));
+  assert.deepEqual(workLeft(), []);
+  assert.equal(fs.existsSync(UNFINISHED()), false);
+});
+
+test('W195 E2: an ssh that drops just after init saved the new state leaves the mark', async () => {
+  loginOld();
+  again();
+  w(f('init-hup'));
+  await dropped();
+  assert.equal(JSON.parse(read(r(`${SPD}/state/state.json`))).real.access, REAL_A2, 'the new state is in');
+  assert.ok(fs.existsSync(UNFINISHED()));
+  assert.ok(running(), log().join('\n'));
+});
+
+test('W195 E2: a VM that does not take the fakes after a good init: the proxy runs again, the mark stays and each run says so until one ends well', () => {
+  loginOld();
+  again();
+  w(f('ssh-fail'));
+  let a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /the VM did not take the fake sign-in/);
+  assert.match(a.out, STARTED);
+  assert.match(a.out, NOTHELD);
+  assert.ok(running() && fs.existsSync(UNFINISHED()));
+  w(f('login-fail'));    // a next run that ends before its init: still not in the VM
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, NOTHELD);
+  assert.ok(fs.existsSync(UNFINISHED()));
+  fs.rmSync(f('login-fail')); w(f('init-clobber'));    // a failed init after an unfinished sign-in keeps its mark
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(fs.existsSync(UNFINISHED()));
+  for (const n of ['init-clobber', 'ssh-fail']) fs.rmSync(f(n));
+  a = cli(['signin']);
+  assert.equal(a.code, 0, a.out);
+  assert.doesNotMatch(a.out, NOTHELD);
+  assert.doesNotMatch(a.out, STARTED);
+  assert.equal(fs.existsSync(UNFINISHED()), false);
+});
+
+test('W195 E2: "started again" only when the proxy runs; one that was stopped before stays stopped; a last start that does not hold keeps the mark', () => {
+  loginOld();
+  w(f('login-fail')); w(f('start-dead'));
+  let a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.doesNotMatch(a.out, STARTED);
+  assert.match(a.out, /the sign-in proxy does not run: sudo claude-vm signin/);
+  fs.rmSync(f('start-dead')); fs.rmSync(f('log'));    // still stopped from the run above
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.ok(!log().some((l) => /^systemctl start/.test(l)), log().join('\n'));
+  fs.rmSync(f('login-fail')); w(f('start-dead'));
+  a = cli(['signin']);
+  assert.equal(a.code, 1, a.out);
+  assert.match(a.out, /claude-signin-proxy\.service does not run/);
+  assert.ok(fs.existsSync(UNFINISHED()));
 });
 
 test('W107 R3: signout on a dead grant (upstream 400 invalid_grant) calls revoke --force once; a failed force or another failure stops with the proxy down', () => {

@@ -319,8 +319,20 @@ proxy_signin() {
   vm true </dev/null || fail "the VM does not answer (claude-vm status)"
   [ ! -L "$SPWP" ] || fail "$SPWP is a link"
   install -d -m 755 "$SPWP" && w="$(mktemp -d "$SPWP/signin.XXXXXX")" && chown -h "$SPU:$SPU" "$w" || fail "cannot make a work folder in $SPWP"
-  SPW="$w" SPVT=
-  trap 'rm -rf -- ${SPW:+"$SPW"} ${SPVT:+"$SPVT"}' EXIT
+  # W195 E2: SPUP=1: the proxy ran before the stop below. SPMARK (root's; claude-vm-check alerts on it) stands from
+  # just before init until the VM holds the new fakes and the proxy runs; only a failed init takes its own away.
+  SPW="$w" SPVT= SPUP= SPMARK="$STATE/claude-vm-signin-unfinished"
+  sp_back() { # every exit, a dropped ssh too: started first, told second; 2 s: a proxy that refuses its state ends just after its start
+    trap '' HUP INT TERM PIPE
+    rm -rf -- ${SPW:+"$SPW"} ${SPVT:+"$SPVT"}
+    if [ -n "$SPUP" ] && asp test -s "$SPD/state/state.json" && ! systemctl is-active --quiet claude-signin-proxy.service; then
+      if systemctl start claude-signin-proxy.service && sleep 2 && systemctl is-active --quiet claude-signin-proxy.service; then
+        echo "claude-vm: the sign-in proxy was started again"
+      else echo "claude-vm: the sign-in proxy does not run: sudo claude-vm signin (why: journalctl -u claude-signin-proxy)"; fi || true
+    fi
+    [ ! -e "$SPMARK" ] || echo "claude-vm: the VM does not hold the new sign-in: run sudo claude-vm signin again" || true
+  }
+  trap sp_back EXIT
   # adversarial review 4 (a session refreshing the VM's own grant between the read and the revoke): the VM holds a
   # sign-in of its own only at the first switch to the proxy, and the install before it reran the guest setup,
   # which stops the session units (guest-setup.sh); signin itself leaves them as they are (re-check 1: a stop here
@@ -336,6 +348,7 @@ proxy_signin() {
     # (DISABLE_AUTOUPDATER, kept for the login, is left out here: this is the asked-for update)
     asp /usr/bin/env -u DISABLE_AUTOUPDATER timeout 300 claude update >/dev/null 2>&1 || echo "claude-vm: warning: claude update for the box's sign-in failed; the installed version signs in"
   fi
+  ! systemctl is-active --quiet claude-signin-proxy.service || SPUP=1
   sp_stop
   # a login copy a cut run left never passes for this run's
   ! asp test -e "$SPLG/.claude/.credentials.json" || asp shred -u "$SPLG/.claude/.credentials.json" || fail "cannot remove the login copy an earlier run left"
@@ -358,17 +371,20 @@ proxy_signin() {
   }
   cid="${pin%%$'\n'*}" scope="${pin#*$'\n'}"
   x=0
+  local had=; [ ! -e "$SPMARK" ] || had=1
+  mkdir -p "$STATE" && : >"$SPMARK" || fail "cannot write $SPMARK; nothing changed in the VM"
   spy init --state-dir "$SPD/state" --login "$SPLG/.claude/.credentials.json" --fake-login "$w/fake-creds.json" --client-id "$cid" --scope "$scope" --fresh || x=$?
   asp shred -u "$SPLG/.claude/.credentials.json" # from here the proxy's state.json holds the only copy
   if [ "$x" != 0 ]; then
     # W107 C1: init changes state.json only in its last step; the saved copy goes back anyway, before the exit
     # removes the work folder, so the old grant and its revoke copy are never lost to a failed init
-    [ "$first" = 0 ] || fail "proxy.py init failed; nothing changed in the VM, the proxy stays stopped: tell Claude"
+    [ "$first" = 0 ] || { [ -n "$had" ] || rm -f -- "$SPMARK"; fail "proxy.py init failed; nothing changed in the VM, the proxy stays stopped: tell Claude"; }
     asp /usr/bin/python3 -I -c "$RESTPY" "$w/old/state.json" "$SPD/state/state.json" || {
-      SPW= # the work folder stays: it holds the only copy
-      fail "proxy.py init failed and the old sign-in's state could not be put back (a copy stays in ${w#"$R"}/old): tell Claude"
+      SPW= SPUP= # the work folder stays: it holds the only copy
+      fail "proxy.py init failed and the old sign-in's state could not be put back (a copy stays in ${w#"$R"}/old), the proxy stays stopped: tell Claude"
     }
-    fail "proxy.py init failed; the old sign-in is kept as it was, nothing changed in the VM, the proxy stays stopped: tell Claude"
+    [ -n "$had" ] || rm -f -- "$SPMARK"
+    fail "proxy.py init failed; the old sign-in is kept as it was, nothing changed in the VM: tell Claude"
   fi
   if [ "$first" = 0 ]; then
     x=0
@@ -395,6 +411,7 @@ json.dump(a, open(sys.argv[2], "w")) if isinstance(a, dict) else None' "$SPLG/.c
     asp cat "$w/account.json" | vm_cred acct || fail "the VM did not take the account entry"
   fi
   systemctl start claude-signin-proxy.service && systemctl is-active --quiet claude-signin-proxy.service || fail "claude-signin-proxy.service does not run (journalctl -u claude-signin-proxy)"
+  SPUP=; rm -f -- "$SPMARK"
   echo "claude-vm: signed in; the real sign-in stays in the box's proxy, the VM holds fakes"
   web_close
 }

@@ -1117,7 +1117,11 @@ sign-in never enters the VM:
 - On every swapped Anthropic name an `/api/oauth/` path is refused unless it is on the proxy's short
   list; on `platform.claude.com` a request whose Authorization was swapped reaches only the token and
   revoke paths. A refresh keeps the pinned client id (another one is refused) and always asks
-  Anthropic for the pinned scope; a VM asking for a wider scope is logged as `scope-narrowed`, not an
+  Anthropic for the pinned scope. It connects first, then notes on disk that a refresh is under way, then sends: with no
+  connection (an internet outage) nothing was sent, the VM gets a 502 and its next try goes out; once anything may have
+  been sent and no clear answer came, the refresh token may be spent, so every later refresh is refused on the box until
+  `sudo claude-vm signin`. That sign-in is also the repair for a `state.json.tmp` left by a power cut (the proxy refuses
+  to start on it): it goes only when the new sign-in is stored. A VM asking for a wider scope is logged as `scope-narrowed`, not an
   alarm. A reply that names a credential key the proxy does not know is refused: on Remote Control's
   own paths at any depth (only there are its session keys taken as Anthropic-issued), elsewhere at the
   top level only. A value the VM itself sent earlier (the last 65,536, kept as hashes in memory) is
@@ -1147,7 +1151,11 @@ sign-in never enters the VM:
   finds no real value in it). Signing in again saves the old grant first and ends it upstream only
   once the new sign-in is in; if that fails it prints an ALARM line (the old values stay spent). A
   store of the new sign-in that fails leaves the old state as it was (the saved copy is put back), so
-  the old grant is never lost. "Ended upstream" is said only on a 2xx, "had already ended" only on
+  the old grant is never lost. A run that ends part way (a dropped ssh too) starts the proxy again when it ran
+  before and the box still holds a sign-in, and says so only once it runs. From just before the new sign-in is stored
+  until the VM holds its fakes and the proxy runs, the box keeps the mark
+  `/var/lib/selfhost-box/claude-vm-signin-unfinished` (a store that fails takes its own away): while it is there the VM
+  does not hold the new sign-in, so run `sudo claude-vm signin` again. "Ended upstream" is said only on a 2xx, "had already ended" only on
   Anthropic's `invalid_grant`; any other answer is the ALARM line.
 - Switching on, on a box whose network predates W107 slice 6 (`sudo virsh net-dumpxml claude-vm` lacks
   `ntp.ubuntu.com`), first redefine it with the proxy still off: `sudo virsh shutdown claude-vm`, wait

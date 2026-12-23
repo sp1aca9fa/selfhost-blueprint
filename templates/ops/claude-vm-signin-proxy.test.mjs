@@ -737,6 +737,81 @@ test('R26 a refresh with no definite outcome (empty 2xx, 504) keeps the inflight
   }
 });
 
+// W195 E1: a port between the proxy and the stub's platform name: 'closed' (refused), 'hangup' (closed before the TLS
+// handshake is done) or 'pass'; cut() drops the open connections.
+async function gated(file, extra, fn) {
+  const g = { stub: 0 }, socks = new Set();
+  let mode = 'closed';
+  const srv = net.createServer((c) => {
+    c.on('error', () => {});
+    if (mode === 'hangup') { c.destroy(); return; }
+    const u = net.connect(g.stub, '127.0.0.1');
+    for (const [a, b] of [[c, u], [u, c]]) { socks.add(a); a.on('error', () => {}); a.on('close', () => { socks.delete(a); b.destroy(); }); a.pipe(b); }
+  });
+  const listen = (p) => new Promise((r) => srv.listen(p, '127.0.0.1', r)), close = () => new Promise((r) => srv.close(r));
+  await listen(0);
+  const { port } = srv.address();
+  await close();
+  g.set = async (m) => { if (mode !== 'closed') await close(); mode = m; if (m !== 'closed') await listen(port); };
+  g.cut = () => { for (const s of socks) s.destroy(); };
+  try {
+    await inWorld(file, [...extra, '--upstream-map', `${PLAT}=127.0.0.1:${port}`], (w) => { g.stub = w.stub.port; return fn(w, g); });
+  } finally { g.cut(); await g.set('closed'); }
+}
+
+test('R61 W195 E1: a refresh whose connection never opened (refused, or closed in the TLS handshake) is a 502 with no inflight mark and no alarm; the same refresh goes through once the server is back', async () => {
+  await gated(PROXY, [], async (w, g) => {
+    for (const m of ['closed', 'hangup']) {
+      await g.set(m);
+      assert.equal((await refresh(w, w.fake.refresh)).status, 502, m);
+      assert.equal(w.st().inflight, undefined, `${m}: nothing was sent, so nothing is marked`);
+    }
+    assert.ok(await until(() => w.events().filter((e) => /^upstream \w+: not sent$/.test(e)).length === 2), w.events().join('\n'));
+    assert.equal(w.stub.st.seen.length, 0);
+    assert.match(status(w).stdout, /^alarms \(24 h\): none$/m);
+    await g.set('pass');
+    assert.equal((await refresh(w, w.fake.refresh)).status, 200, 'neither refused locally nor the 502 replayed');
+    assert.equal(w.st().seq, 1);
+    assert.equal(w.stub.st.refreshes, 1);
+  });
+});
+
+async function r62(file = PROXY) {
+  await gated(file, ['--replay-s', '0'], async (w, g) => {
+    await g.set('pass');
+    w.stub.st.delay = 600;
+    const p = refresh(w, w.fake.refresh);
+    assert.ok(await until(() => w.stub.st.seen.length === 1), 'the request reached the stub');
+    g.cut();
+    assert.equal((await p).status, 502);
+    assert.ok(w.st().inflight, 'the refresh token may be spent: marked');
+    assert.ok(await until(() => w.events().includes('REAL REFRESH OUTCOME UNKNOWN: the next one is answered locally')));
+    assert.equal((await refresh(w, w.fake.refresh)).status, 400);
+    await w.stop(); await w.start();
+    assert.equal((await refresh(w, w.fake.refresh)).status, 400, 'after a restart too');
+    assert.equal(w.stub.st.seen.length, 1, 'never sent again');
+  });
+}
+test('R62 W195 E1: a refresh that was sent and whose answer was lost stays marked: the next is a local 400, never resent, after a restart too', () => r62());
+
+// a copy of the proxy that kills itself once, just before the refresh's first byte
+async function r63(file = PROXY) {
+  const src = fs.readFileSync(file, 'utf8'), anchor = 'u.sendall(build(line, hdrs) + body)';
+  assert.equal(src.split(anchor).length, 2);
+  const copy = join(fs.mkdtempSync(join(T, 'kill-')), 'proxy.py');
+  fs.writeFileSync(copy, src.replace(anchor, `k = os.path.join(os.path.dirname(S.dir), 'killed'); os.path.exists(k) or (open(k, 'w').close(), os.kill(os.getpid(), signal.SIGKILL)); ${anchor}`));
+  await inWorld(copy, [], async (w) => {
+    await refresh(w, w.fake.refresh);
+    assert.equal((await w.exited).sig, 'SIGKILL');
+    assert.equal(w.stub.st.seen.length, 0, 'killed before the first byte');
+    assert.ok(w.st().inflight, 'the mark was on disk before the first byte');
+    await w.start();
+    assert.equal((await refresh(w, w.fake.refresh)).status, 400);
+    assert.equal(w.stub.st.seen.length, 0, 'never sent');
+  });
+}
+test('R63 W195 E1: a kill between the mark and the send still refuses the next refresh', () => r63());
+
 test('R27 the piece scan skips the known prefix: a reply holding the prefix plus 3 real characters passes; 16 of the random part give 502 (r2 fix 2)', async () => {
   await inWorld(PROXY, [], async (w) => {
     const guess = w.real.access.slice(0, 16);
@@ -820,6 +895,8 @@ const MUTATIONS = [
   ['M17 the plain relay skips the global-address check: R50 fails', r50, 'a = MAP.get(host) or public_addr(host)', 'a = MAP.get(host) or (host, 80)'],
   ['M18 the address lookup takes IPv6 too: R50 fails', r50, "socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)", "socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)"],
   ['M25 a stream is read to its end before it is passed on: R60 fails', r60, 'itertools.chain(pay, (d for _, d in pieces))', '(*pay, *(d for _, d in pieces))'],
+  ['M26 no mark before the send: R62 fails (a refresh sent, its answer lost, is sent again)', r62, 'S.mark(path)', 'pass'],
+  ['M27 no mark before the send: R63 fails (a kill before the send)', r63, 'S.mark(path)', 'pass'],
 ];
 for (const [name, check, anchor, replacement] of MUTATIONS) {
   test(name, async () => {
@@ -1102,6 +1179,45 @@ test('R40 W107 R3: expires kept in seconds; an unknown outcome shows inflight: y
   assert.equal(fs.readFileSync(join(w.state, 'state.json'), 'utf8'), before, 'state.json untouched');
   assert.equal(fs.readFileSync(join(w.d, 'fake2.json'), 'utf8'), fakeBefore, 'the fake file untouched');
   assert.ok(!fs.existsSync(join(w.state, 'state.json.tmp')));
+});
+
+test('R64 W195 E4: a leftover state.json.tmp: init --fresh takes it away only with the new state saved; a failed one (login file, disk) leaves it and the old state; without --fresh, and in serve, still refused, naming the repair', () => {
+  const w = initState(), state = join(w.state, 'state.json'), tmp = `${state}.tmp`, creds = join(w.d, 'creds2.json');
+  const before = fs.readFileSync(state, 'utf8'), real2 = { access: rnd('sk-ant-oat01-'), refresh: rnd('sk-ant-ort01-') };
+  const login = (o) => fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: real2.access, refreshToken: real2.refresh, ...o } }));
+  const args = ['init', '--state-dir', w.state, '--login', creds, '--fake-login', join(w.d, 'fake2.json'), '--client-id', 'cid-1', '--scope', 'user:inference'];
+  const init = (...more) => py([...args, ...more]);
+  const kept = (why) => { assert.ok(fs.existsSync(tmp), `${why}: the leftover stays`); assert.equal(fs.readFileSync(state, 'utf8'), before, `${why}: the old state stays`); };
+  fs.writeFileSync(tmp, '{"half', { mode: 0o600 });
+  login({});
+  let p = init('--fresh');
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /init: no expiry field in the login file/, 'the new login file is read first');
+  kept('a bad login file');
+  login({ expiresAt: Date.now() + 7200e3 });
+  p = init();
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /refused: leftover/);
+  kept('no --fresh');
+  // a copy whose save fails at the rename, in a folder it can write (a read-only one would keep the leftover by itself)
+  const src = fs.readFileSync(PROXY, 'utf8'), anchor = 'os.replace(tmp, s.path)', full = join(w.d, 'proxy-full.py');
+  assert.equal(src.split(anchor).length, 2);
+  fs.writeFileSync(full, src.replace(anchor, "raise OSError(28, 'No space left on device')"));
+  p = py([...args, '--fresh'], full);
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /No space left on device/);
+  kept('a state that cannot be saved');
+  p = init('--fresh');
+  assert.equal(p.status, 0, p.stderr);
+  assert.ok(!fs.existsSync(tmp));
+  assert.equal(fs.statSync(state).mode & 0o777, 0o600);
+  const st = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.equal(st.real.access, real2.access);
+  assert.ok(st.spent.includes(w.real.refresh), 'the old sign-in is spent');
+  fs.writeFileSync(tmp, '{"half', { mode: 0o600 });
+  p = py(['serve', '--state-dir', w.state, '--ca-dir', KIT, '--log', w.log, '--rehearsal', '--offline', '--expect-uid', String(UID)]);
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, /refused: leftover .*state\.json\.tmp .*: run sudo claude-vm signin/);
 });
 
 test('R41 W107 X1: /api/oauth paths outside the allowlist and token calls off the refresh path are refused unforwarded; a reply key outside the RC keys is 502 and never recorded; an echo is never recorded', async () => {
