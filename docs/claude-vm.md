@@ -673,7 +673,8 @@ stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". A trip
   is still there: same pid, parent, binary and user; W115);
 - a memory read that went through;
 - a guard file, a watched folder or Claude Code's binaries or launcher folder changed (outside the
-  admin's maintenance);
+  admin's maintenance); a write to a guard file that the VM refused to a caller without root rights
+  changed nothing and only alerts (W195);
 - the stream silent for 15 s, a gap in its sequence, or audit records the VM's kernel lost;
 - 140 refused packets in 5 minutes (about 20 connections);
 - the wall or the audit rules different after a VM restart (held across restarts);
@@ -685,7 +686,7 @@ stopped: <why> ... Do now: claude.ai, Settings, sign out of all devices". A trip
 **Weak signs** alert at most once a day per kind (each is recorded at most hourly): 21 refused packets in 10 minutes (about 3 connections), a
 name outside the list, a kernel module (named in the alert from the kernel's record, else the event's own
 PROCTITLE, so a refused load is named too; only a plain module name is shown, and any program
-name or path from the VM with other characters is quoted in every alert, read as data), a memory read the VM refused, a check the VM could not run in
+name or path from the VM with other characters is quoted in every alert, read as data), a memory read or a write to a guard file the VM refused, a check the VM could not run in
 time (5 minutes of those in a row trip), one of the guard's followers ending for 10 minutes.
 
 `GUARD_ACT=alert` keeps the VM running on a trip (alerts only, once a day per kind of trip).

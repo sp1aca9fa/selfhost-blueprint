@@ -340,7 +340,7 @@ class Events:
                     ppid = int(f['ppid']) if f.get('ppid', '').isdigit() else None
                     self.pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
                                             'syscall': f.get('syscall'), 'success': f.get('success'), 'pid': pid, 'ppid': ppid,
-                                            'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'exe': f.get('exe'),
+                                            'auid': f.get('auid'), 'auser': user(f.get('auid')), 'uid': f.get('uid'), 'euid': f.get('euid'), 'fsuid': f.get('fsuid'), 'exe': f.get('exe'),
                                             'comm': f.get('comm'), 'paths': [], 'chain': chain(pid, ppid), 'seen': time.monotonic()}
                     if 'g52-mod' in keys:
                         modset(self.pending[serial], 1, modname(pid))
@@ -412,7 +412,7 @@ def log_reader(ev):
                         ppid = int(fl['ppid']) if fl.get('ppid', '').isdigit() else None
                         pending[serial] = {'t': 'event', 'time': ts, 'serial': serial, 'keys': keys,
                                            'syscall': fl.get('syscall'), 'success': fl.get('success'), 'pid': pid, 'ppid': ppid,
-                                           'auid': fl.get('auid'), 'auser': user(fl.get('auid')), 'uid': fl.get('uid'),
+                                           'auid': fl.get('auid'), 'auser': user(fl.get('auid')), 'uid': fl.get('uid'), 'euid': fl.get('euid'), 'fsuid': fl.get('fsuid'),
                                            'exe': fl.get('exe'), 'comm': fl.get('comm'), 'paths': [], 'seen': time.monotonic()}
                 elif rtype == 'PATH' and serial in pending:
                     pending[serial]['paths'].append(fl.get('name'))

@@ -151,6 +151,13 @@ def systemd_env(e):
     return len(c) == 1 and c[0].get('pid') == 1 and c[0].get('exe') == SYSTEMD and all(p.startswith('/etc/claude-vm/token.env') for p in e.get('paths') or ['-'])
 
 
+def write_refused(e):
+    """True when a write to a guard file changed nothing: the kernel says no, and the caller had no root rights. The
+    watched folders are root's, so the plain permissions refuse such a caller before anything is made or emptied. A
+    refused call by root, or one with a field missing (an older stream), counts as done: some calls fail half way."""
+    return e.get('success') == 'no' and all(re.fullmatch(r'[1-9]\d{0,9}', str(e.get(k))) for k in ('euid', 'fsuid'))
+
+
 def dpkg_chain(e):
     """A package upgrade by unattended-upgrades (dpkg in its unit's chain)."""
     c = e.get('chain') or []
@@ -466,6 +473,8 @@ def judge(st, ev):
         elif k == 'g52-guard':
             if dpkg_chain(ev):
                 weak('guard-dpkg', f'a package upgrade wrote a guard file: {paths}')
+            elif write_refused(ev):  # W195 (V104): one try by a test in a session cut the VM and asked for a rebuild
+                weak('guard-refused', f'a write to a guard file tried and refused by {who}: {paths}')
             else:
                 trip(f'a guard file written by {who}: {paths}', True)
         elif k == 'g52-bin' and not (same_proc(ev) and claude_chain(ev.get('chain'))):

@@ -56,7 +56,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   });
   const at = 'msg=audit(1765000000.123:41):';
   const input = [
-    `type=SYSCALL ${at} arch=c000003e syscall=257 success=yes exit=3 ppid=500 pid=900 auid=4294967295 uid=1001 comm="cat" exe="/usr/bin/cat" key="g52-cred"`,
+    `type=SYSCALL ${at} arch=c000003e syscall=257 success=yes exit=3 ppid=500 pid=900 auid=4294967295 uid=1001 gid=1001 euid=1002 suid=1001 fsuid=1003 comm="cat" exe="/usr/bin/cat" key="g52-cred"`,
     `type=CWD ${at} cwd="/home/claude"`,
     `type=PATH ${at} item=0 name="/home/claude/.claude/.credentials.json" inode=5 nametype=NORMAL`,
     `type=PROCTITLE ${at} proctitle=636174`,
@@ -81,7 +81,7 @@ test('G52 stream: a first beat, then one line per g52 event with its process cha
   assert.deepEqual([b.audit, b.klost, b.rules, b.lost, b.dropped], [2, 7, 2, 0, 0]);
   assert.deepEqual({ ...e, seq: 0 }, {
     t: 'event', time: 1765000000.123, serial: '41', keys: ['g52-cred'], syscall: '257', success: 'yes', pid: 900, ppid: 500,
-    auid: '4294967295', auser: null, uid: '1001', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
+    auid: '4294967295', auser: null, uid: '1001', euid: '1002', fsuid: '1003', exe: '/usr/bin/cat', comm: 'cat', paths: ['/home/claude/.claude/.credentials.json'], seq: 0,
     chain: [
       { pid: 900, ppid: 500, exe: '/usr/bin/cat', uid: 1001, unit: 'claude-rc@saku.service', env: ['BUN_BE_BUN', 'LD_PRELOAD'] },
       { pid: 500, ppid: 1, exe: '/usr/bin/bash', uid: 1001, unit: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/claude-rc@saku.service' }, // sent whole: no unit rule matches it
@@ -99,7 +99,7 @@ test('A84 run 25: a g52 event the audit socket dropped goes out from auditd\'s l
   const B = join(T, 'bin');
   for (const [n, body] of Object.entries({ nft: 'echo t', systemctl: 'exit 1', auditctl: 'exit 0' })) { w(join(B, n), `#!/bin/bash\n${body}\n`); fs.chmodSync(join(B, n), 0o755); }
   const rec = (n, key = 'g52-cred', tail = '') => [
-    `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=900 auid=4294967295 uid=1001 comm="cat" exe="/usr/bin/cat" key="${key}"${tail}`,
+    `type=SYSCALL msg=audit(1765000000.1:${n}): syscall=257 success=yes ppid=1 pid=900 auid=4294967295 uid=1001 euid=1002 fsuid=1003 comm="cat" exe="/usr/bin/cat" key="${key}"${tail}`,
     `type=PATH msg=audit(1765000000.1:${n}): item=0 name="/etc/claude-vm/token.env"${tail}`,
     `type=EOE msg=audit(1765000000.1:${n}): `].join('\n') + '\n';
   const log = join(T, 'audit.log');
@@ -119,6 +119,7 @@ test('A84 run 25: a g52 event the audit socket dropped goes out from auditd\'s l
   const evs = lines.filter((l) => l.t === 'event');
   assert.deepEqual(evs.map((e) => [e.serial, e.from ?? 'socket']), [['50', 'log'], ['51', 'log'], ['52', 'log'], ['53', 'log'], ['54', 'socket']]);
   assert.deepEqual([evs[2].paths, evs[2].keys, evs[0].chain.map((c) => c.pid)], [['/etc/claude-vm/token.env'], ['g52-cred'], [900, 1]]);
+  assert.deepEqual(evs.map((e) => [e.euid, e.fsuid]), Array(5).fill(['1002', '1003'])); // both readers send them: judge needs them for a refused write
   const beats = lines.filter((l) => l.t === 'beat');
   assert.deepEqual([beats[0].missed, beats.at(-1).missed, beats.at(-1).log], [0, 4, 'ok']);
 });
@@ -605,6 +606,22 @@ test('G52 guard: a write to what Claude Code runs at its start trips unless Clau
   }
   // the binaries' folder keeps its rule: any write by anything else, refused or not, trips
   assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-bin'], bw, { paths: ['/home/claude/.local/share/claude/versions/x'], success: 'no' })]))[0] ?? '', /binaries written/);
+});
+
+// W195 (V104): a session's own try, refused by the plain permissions, is no reason to stop the VM; anything less sure is.
+test('W195 guard: a refused write to a guard file alerts when the caller had no root rights; any other trips', () => {
+  const sh = [{ pid: 9, ppid: 1, exe: '/usr/bin/touch', uid: 1001, unit: 'claude-rc@saku.service' }, SYSD];
+  const one = (o) => judge([beat(1, 1), ev(2, 2, ['g52-guard'], sh, { paths: ['/etc/systemd/system/x.service'], success: 'no', euid: '1001', fsuid: '1001', ...o })]);
+  const no = one({});
+  assert.deepEqual(no.map((x) => x.slice(0, 2)), [['arm'], ['alert', 'guard-refused']]);
+  assert.match(no[1][2], /^a write to a guard file tried and refused by \/usr\/bin\/touch .*: \/etc\/systemd\/system\/x\.service$/);
+  for (const o of [{ success: 'yes' }, { success: null }, { success: undefined }, { success: 'No' }, { euid: '0' }, { fsuid: '0' }, { euid: undefined }, { fsuid: undefined }, { euid: null }, { euid: '' }, { euid: '-1' }, { euid: '01' }]) {
+    const a = one(o);
+    assert.deepEqual(a.filter((x) => x[0] === 'trip').map((x) => x[2]), [true], JSON.stringify(o));
+    assert.match(trips(a)[0], /^a guard file written by /, JSON.stringify(o));
+  }
+  // a second watch hit by the same event keeps its own rule
+  assert.match(trips(judge([beat(1, 1), ev(2, 2, ['g52-guard', 'g52-cred'], sh, { paths: ['/etc/claude-vm/token.env'], success: 'no', euid: '1001', fsuid: '1001' })]))[0] ?? '', /^the sign-in read by /);
 });
 
 test('G52 guard: vmadmin is exempt only in a login session scope; a login id forged from a unit trips (hole 1)', () => {
