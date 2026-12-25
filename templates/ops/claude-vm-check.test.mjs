@@ -75,7 +75,7 @@ case "$1" in
   *) exit 1 ;;
 esac`,
   // W114: systemd-run runs its command (RuntimeMaxSec as a timeout); guestfish answers its script from a fixed
-  // small VM: transcripts 8 KiB, history 100 bytes, audit 4 KiB, two journal files and two syslogs of 2 MB
+  // small VM: transcripts 8 KiB, history 100 bytes, one 2 MB audit log ($FAKE/audit-files: "name bytes [mode]" lines), two journal files and two syslogs of 2 MB
   // W118.6: the self-test's cage write probe never runs here: it answers its staging folder ($5)
   // W118 triage 1 items 2, 4c and 7: each launch of reset's copy (not the self-test's) notes in $FAKE/locks whether
   // the copy's lock and the appliance's are held (1) or free (0), and what the copy's lock reserves
@@ -98,11 +98,12 @@ while read -r c a b e _; do
   case "$c" in
     run) [ ! -f "$FAKE/gf-run-fail" ] || { echo "libguestfs: error: cannot find any suitable libguestfs supermin appliance"; exit 1; } ;;
     echo) echo "$a" ;;
-    -du) case "$a" in /home/claude/.claude/projects) echo 8 ;; /var/log/audit) echo 4 ;; /etc/audit) echo 1 ;; *) echo "libguestfs: error: du: $a: No such file" >&2 ;; esac ;;
+    -du) case "$a" in /home/claude/.claude/projects) echo 8 ;; /etc/audit) echo 1 ;; *) echo "libguestfs: error: du: $a: No such file" >&2 ;; esac ;;
     -filesize) echo 100 ;;
     -find) [ ! -f "$FAKE/many-names" ] || { head -c 2200000 /dev/zero | tr -c a a; echo; }; printf 'mid\nmid/system.journal\nmid/user-1001.journal\nmid/bad name.journal\n' ;;
-    -ls) printf 'syslog\nsyslog.2.gz\nauth.log\n' ;;
+    -ls) if [ "$a" = /var/log/audit ]; then cut -d' ' -f1 "$FAKE/audit-files" 2>/dev/null || echo audit.log; else printf 'syslog\nsyslog.2.gz\nauth.log\n'; fi ;;
     -lstatns) [ ! -f "$FAKE/gf-lstat-fail" ] || { echo "libguestfs: error: lstatns: broken"; exit 1; }
+      if [ -f "$FAKE/audit-files" ] && [[ "$a" = /var/log/audit/* ]]; then awk -v n="\${a##*/}" '$1 == n { print "st_size: " $2; print "st_mode: " ($3 ? $3 : 33184) }' "$FAKE/audit-files"; continue; fi
       case "$a" in */user-1001.journal) [ -f "$FAKE/gf-nosize" ] || echo "st_size: 2000000" ;; *) echo "st_size: 2000000" ;; esac; case "$a" in *system.journal) echo "st_mtime_sec: 9" ;; *) echo "st_mtime_sec: 5" ;; esac ;;
     download) echo "content of $a" >"$b" ;;
     compress-out) [ "$a" = gzip ] || exit 1
@@ -1823,14 +1824,15 @@ test('W114 gap 2: the reset copies the stopped VM\'s logs read only, inside the 
   }
   // the size launches write nothing; each item only its own staging folder
   assert.deepEqual(units.map((l) => (l.match(/BindPaths=(\S+)/) || [, ''])[1].replace(/.*\//, '')),
-    ['', '', 'vm-transcripts.tar.gz.part', 'vm-history.jsonl.gz.part', 'vm-audit.tar.gz.part', 'vm-journal.part', 'vm-syslog.part']);
+    ['', '', 'vm-transcripts.tar.gz.part', 'vm-history.jsonl.gz.part', 'vm-audit.part', 'vm-journal.part', 'vm-syslog.part']);
   assert.doesNotMatch(L.join('\n') + read(join(VM, 'claude-vm-guard.py')), /qemu-nbd|guestmount|\bmount -o/);
   assert.ok(L.findLastIndex((l) => l.startsWith('guestfish')) < L.indexOf('systemctl stop claude-vm-guard.service'));
   const [F] = folders();
   assert.match(F, /^\d{8}T\d{6}Z-reset$/);
   const d = join(r(INC_P), F);
-  assert.deepEqual(fs.readdirSync(d).sort(), ['trip.json', 'vm-audit.tar.gz', 'vm-copy.json', 'vm-history.jsonl.gz', 'vm-journal', 'vm-syslog', 'vm-transcripts.tar.gz']);
+  assert.deepEqual(fs.readdirSync(d).sort(), ['trip.json', 'vm-audit', 'vm-copy.json', 'vm-history.jsonl.gz', 'vm-journal', 'vm-syslog', 'vm-transcripts.tar.gz']);
   assert.deepEqual(fs.readdirSync(join(d, 'vm-journal')), ['000-mid_system.journal.gz', '001-mid_user-1001.journal.gz'], 'newest first; a name with a space is never used');
+  assert.deepEqual(fs.readdirSync(join(d, 'vm-audit')), ['000-audit.log.gz']);
   assert.deepEqual(fs.readdirSync(join(d, 'vm-syslog')).sort(), ['000-syslog.gz', '001-syslog.2.gz']);
   assert.equal(gunzipSync(fs.readFileSync(join(d, 'vm-history.jsonl.gz'))).toString(), 'content of /home/claude/.claude/history.jsonl\n');
   const c = vmCopy(F);
@@ -1847,6 +1849,52 @@ test('W114 gap 2: the reset copies the stopped VM\'s logs read only, inside the 
   assert.deepEqual(recLines().pop(), { time: now(), reset: 'plain', copy: 'none' });
 });
 
+test('A151: 10 GB of audit logs come in pieces of 1 GB, newest first, the older pieces after the journal and syslog; verify takes one piece; what does not come is named', () => {
+  const MB = 1 << 20, all = Array.from({ length: 320 }, (_, i) => [`audit.log${i ? `.${i}` : ''}`, 32 * MB]);
+  const go = (env, files = all) => {
+    fresh();
+    w(r(TR_P), '{"time": 1, "why": "x", "rebuild": false}\n');
+    w(f('vmstate'), 'shut off\n');
+    w(f('audit-files'), [...files].reverse().map((x) => `${x.join(' ')}\n`).join(''));
+    const a = guard(['reset'], { env });
+    return { a, c: vmCopy(folders()[0]), d: join(r(INC_P), folders()[0]) };
+  };
+  let { a, c, d } = go({});
+  assert.equal(a.code, 0, a.out);
+  assert.deepEqual(Object.keys(c.items), ['transcripts', 'history', 'audit', 'journal', 'syslog', ...Array.from({ length: 9 }, (_, i) => `audit-${i + 2}`)]);
+  assert.ok(c.done && Object.values(c.items).every((x) => x.status === 'copied') && !c.left_out.length, JSON.stringify(c));
+  const got = ['vm-audit', ...Array.from({ length: 9 }, (_, i) => `vm-audit-${i + 2}`)].map((x) => fs.readdirSync(join(d, x)).sort().map((y) => y.slice(4, -3)));
+  assert.deepEqual(got.map((x) => x.length), Array(10).fill(32));
+  assert.deepEqual(got.flat(), all.map((x) => x[0]), 'every file once, newest first');
+  assert.equal(gunzipSync(fs.readFileSync(join(d, 'vm-audit-10/031-audit.log.319.gz'))).toString(), 'content of /var/log/audit/audit.log.319\n');
+  // verify's reset: one piece, as much of it as its 64 MB hold
+  ({ a, c, d } = go({ GUARD_COPY_MAX_MB: '64', GUARD_COPY_VERIFY: '1' }));
+  assert.equal(a.code, 0, a.out);
+  assert.equal(c.items.audit.status, 'copied');
+  assert.ok(!('audit-2' in c.items) && fs.readdirSync(join(d, 'vm-audit')).length === 1 && c.left_out.includes('audit: 288 older files (verify copies one piece)'), JSON.stringify(c.left_out.slice(0, 3)));
+  // a file over the cap, a folder, one of an unknown size and an odd name: each named; the rest comes
+  ({ a, c, d } = go({}, [['audit.log', MB], ['audit.log.1', 5000 * MB], ['audit.log.2', 'x'], ['evil;name', 1], ['audit.log.3', MB], ['audit.log.4', 4096, 16832]]));
+  assert.ok(c.left_out.some((x) => /^audit: 1 files with other names: evil.name$/.test(x)), JSON.stringify(c.left_out));
+  assert.ok(c.left_out.includes(`audit: /var/log/audit/audit.log.1 (${5000 * MB} bytes)`) && c.left_out.includes('audit: /var/log/audit/audit.log.2 (size unknown)') && c.left_out.includes('audit: /var/log/audit/audit.log.4 (not a plain file)'), JSON.stringify(c.left_out));
+  assert.deepEqual(fs.readdirSync(join(d, 'vm-audit')).sort(), ['000-audit.log.gz', '001-audit.log.3.gz']);
+  // a size not read at a piece's edge, then a rerun that reads it: every file is there (pieces cut by size lost it);
+  // a file over the cap in a kept piece stays named
+  const edge = all.slice(0, 70).map(([n, b], i) => [n, i === 32 ? 'x' : i === 5 ? 5000 * MB : b]);
+  ({ a, c, d } = go({}, edge));
+  assert.ok(!c.done && c.errors.includes('audit-2: /var/log/audit/audit.log.32: size unknown'), JSON.stringify(c.errors));
+  w(f('audit-files'), edge.map(([n, b], i) => `${n} ${i === 32 ? 32 * MB : b}\n`).join(''));
+  if (!fs.existsSync(r(TR_P))) w(r(TR_P), '{"time": 1, "why": "x", "rebuild": false}\n');
+  a = guard(['reset']);
+  c = vmCopy(folders()[0]);
+  assert.ok(c.done && !c.errors.length && c.items.audit.status === 'kept from an earlier copy', JSON.stringify(c));
+  assert.deepEqual(c.left_out, [`audit: /var/log/audit/audit.log.5 (${5000 * MB} bytes)`]);
+  assert.deepEqual(['vm-audit', 'vm-audit-2', 'vm-audit-3'].flatMap((x) => fs.readdirSync(join(d, x)).sort().map((y) => y.slice(4, -3))),
+    edge.map((x) => x[0]).filter((x) => x !== 'audit.log.5'));
+  // no audit log at all: said
+  ({ a, c } = go({}, []));
+  assert.ok(c.left_out.includes('audit: no audit logs found in the VM'), JSON.stringify(c));
+});
+
 test('W114 gap 2: the copy keeps under its cap (the journal left out, named); a running VM is refused unless --no-copy; plan-fix 3: a hanging item is cut at its launch limit, the others still copy', () => {
   w(r(TR_P), '{"time": 2, "why": "x", "rebuild": false}\n');
   w(f('vmstate'), 'running\n');
@@ -1858,7 +1906,7 @@ test('W114 gap 2: the copy keeps under its cap (the journal left out, named); a 
   assert.equal(a.code, 0, a.out);
   assert.equal(vmCopy(folders()[0]).skipped, 'no-copy');
   assert.equal(recLines().pop().copy, 'no-copy');
-  // 1 MB: the 2 MB journal and syslog files are left out, the rest copied; not an error
+  // 1 MB: the 2 MB audit, journal and syslog files are left out, the rest copied; not an error
   fresh();
   w(r(TR_P), '{"time": 3, "why": "x", "rebuild": false}\n');
   w(f('vmstate'), 'shut off\n');
@@ -1866,7 +1914,7 @@ test('W114 gap 2: the copy keeps under its cap (the journal left out, named); a 
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /left out: journal: \/var\/log\/journal\/mid\/system\.journal \(2000000 bytes\)/);
   let c = vmCopy(folders()[0]);
-  assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, c.left_out.length], ['left out (over the budget)', 'left out (over the budget)', 'copied', 4]);
+  assert.deepEqual([c.items.journal.status, c.items.syslog.status, c.items.transcripts.status, c.left_out.length], ['left out (over the budget)', 'left out (over the budget)', 'copied', 5]);
   // the first item hangs: killed at GUARD_LAUNCH_MAX_S, the others copied; no answer: nothing changed, the trip kept
   fresh();
   w(r(TR_P), '{"time": 4, "why": "x", "rebuild": false}\n');

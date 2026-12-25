@@ -2888,13 +2888,14 @@ case "$c" in
   # ($FAKE/vmlogs: other figures)
   "sudo journalctl --disk-usage; "*) if [ -f "$FAKE/vmlogs" ]; then cat "$FAKE/vmlogs"; else
     n="$(date +%s)"; echo "Archived and active journals take up 1.2G in the file system."; echo "$((n - 40 * 86400)).5 vm kernel: x"
-    for i in 3 2 1; do echo "$((n - i * 86400)).5 8388608"; done; fi ;;
+    # A151: 30 full files in 4 days, as on 12-25: room for 320, so not full
+    for i in {30..1}; do echo "$((n - i * 11520)).5 33554432"; done; fi ;;
   # triage 1 item 11: the journald and auditd settings as they act ($FAKE/jd-extra: a later drop-in, $FAKE/ad-extra:
   # later auditd lines, $FAKE/no-logconf: nothing)
   "sudo systemd-analyze cat-config systemd/journald.conf; echo @@auditd; sudo cat /etc/audit/auditd.conf") [ ! -f "$FAKE/no-logconf" ] || exit 1
     printf '# /etc/systemd/journald.conf\n[Journal]\n#Storage=auto\n#SystemMaxUse=\n\n# /etc/systemd/journald.conf.d/60-claude-guard.conf\n[Journal]\nStorage=persistent\nSystemMaxUse=4G\n'
     [ ! -f "$FAKE/jd-extra" ] || { printf '\n# /etc/systemd/journald.conf.d/99-other.conf\n[Journal]\n'; cat "$FAKE/jd-extra"; }
-    printf '@@auditd\nlog_file = /var/log/audit/audit.log\nmax_log_file = 8\nnum_logs = 5\nmax_log_file_action = ROTATE\nq_depth = 8192\nmax_log_file = 32\nnum_logs = 30\n'
+    printf '@@auditd\nlog_file = /var/log/audit/audit.log\nmax_log_file = 8\nnum_logs = 5\nmax_log_file_action = ROTATE\nq_depth = 8192\nmax_log_file = 32\nnum_logs = 320\n'
     cat "$FAKE/ad-extra" 2>/dev/null; true ;;
   "sudo systemctl reboot") [ -f "$FAKE/no-reboot" ] || { b="$(head -c 8 "$FAKE/boot_id" 2>/dev/null | tr 0-8 1-9)" || b=""; echo "\${b:-66666666}-2222-3333-4444-555555555555" >"$FAKE/boot_id"; : >"$FAKE/rebooted"; }; exit 255 ;;
   "sudo /usr/local/sbin/vm-loadtest") "$FAKE/vm-loadtest" ;;
@@ -3585,16 +3586,16 @@ test('claude-vm verify, G52: a drill or the real trip that misses fails verify; 
     // W114 gap 3: no connection end with a byte count, or conntrack's accounting off
     [() => w(f('no-connend')), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", /no connection end with a byte count/],
     [() => w(r('proc/sys/net/netfilter/nf_conntrack_acct'), '0\n'), "guard: its record saw the fence's drops, the VM's lookups and connections; allow4 filled, no timeout", /conntrack accounting off/],
-    // W114 gap 5: a full journal or 30 full audit files with under 30 days kept; figures that cannot be read
+    // W114 gap 5: a full journal or 320 full audit files (A151) with under 30 days kept; figures that cannot be read
     ...[[`Archived and active journals take up 3.9G in the file system.\n${now - 5 * 86400}.1 vm x\n${now - 86400}.1 8388608\n`, /its journal is full with under 30 days kept/],
-      [`Archived and active journals take up 800.0M in the file system.\n${now - 5 * 86400}.1 vm x\n${Array.from({ length: 30 }, (_, i) => `${now - (30 - i) * 3600}.1 33554432\n`).join('')}`, /its audit logs are full with under 30 days kept/],
+      [`Archived and active journals take up 800.0M in the file system.\n${now - 5 * 86400}.1 vm x\n${Array.from({ length: 320 }, (_, i) => `${now - (320 - i) * 3600}.1 33554432\n`).join('')}`, /its audit logs are full with under 30 days kept/],
       ['No journal files were found.\n', /cannot read the VM's journal and audit figures/]].map(([x, why]) =>
       [() => w(f('vmlogs'), x), 'VM logs kept about 30 days (journal and audit)', why]),
     // triage 1 item 11: another drop-in or auditd line that would keep fewer days, or settings not read
     ...[[() => w(f('jd-extra'), 'SystemMaxUse=50M\n'), /journald SystemMaxUse=50M \(wants 4G\)/],
       [() => w(f('jd-extra'), 'Storage=volatile\n'), /journald Storage=volatile \(wants persistent\)/],
       [() => w(f('jd-extra'), 'MaxRetentionSec=1week\n'), /journald MaxRetentionSec=1week \(deletes or cuts by age\)/],
-      [() => w(f('ad-extra'), 'num_logs = 5\n'), /auditd num_logs=5 \(wants 30\)/],
+      [() => w(f('ad-extra'), 'num_logs = 5\n'), /auditd num_logs=5 \(wants 320\)/],
       [() => w(f('ad-extra'), 'max_log_file_action = keep_logs\n'), /auditd max_log_file_action=keep_logs \(not ROTATE\)/],
       [() => w(f('no-logconf')), /cannot read the VM's journald and auditd settings/]].map(([arrange, why]) =>
       [arrange, 'VM log settings as they act: journal persistent, its size, no age limit; audit files and size, rotated', why]),

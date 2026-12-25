@@ -1377,12 +1377,15 @@ PY
       f="$(vm "sudo journalctl --disk-usage; sudo journalctl -q -o short-unix --no-pager | head -1; sudo find /var/log/audit -name 'audit.log*' -type f -printf '%T@ %s\n' | sort -n" 2>/dev/null)" || f=""
       jmb="$(awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9.]+[BKMGT]$/) { u = substr($i, length($i)); print int(substr($i, 1, length($i) - 1) * (u == "G" ? 1024 : u == "M" ? 1 : u == "T" ? 1048576 : 0)) } }' <<<"$f")"
       jold="$(sed -n 2p <<<"$f" | cut -d. -f1)" aold="$(sed -n 3p <<<"$f" | cut -d. -f1)" na="$(tail -n +3 <<<"$f" | grep -c . || true)"
+      want() { awk -F'=' -v k="$2" '{ g = $1; gsub(/[ \t]/, "", g); v = $2; gsub(/[ \t]/, "", v) } g == k { x = v } END { print x }' "$SRC/guest/$1"; }
+      amax="$(want auditd-claude-guard.conf num_logs 2>/dev/null)" || amax="" # A151: the files auditd keeps, from its settings
       now="$(date +%s)" x=0 why=""
-      if ! [[ "$jmb" =~ ^[0-9]+$ && "$jold" =~ ^[0-9]+$ && "$aold" =~ ^[0-9]+$ ]]; then x=1 why="cannot read the VM's journal and audit figures"
+      if ! [[ "$amax" =~ ^[1-9][0-9]*$ ]]; then x=1 why="cannot read num_logs in $SRC/guest/auditd-claude-guard.conf"
+      elif ! [[ "$jmb" =~ ^[0-9]+$ && "$jold" =~ ^[0-9]+$ && "$aold" =~ ^[0-9]+$ ]]; then x=1 why="cannot read the VM's journal and audit figures"
       else
-        echo "verify: the VM keeps its journal for $(((now - jold) / 86400)) days ($jmb MB of 4096) and $na audit files for $(((now - aold) / 86400)) days (30 at most)"
+        echo "verify: the VM keeps its journal for $(((now - jold) / 86400)) days ($jmb MB of 4096) and $na audit files for $(((now - aold) / 86400)) days ($amax at most; full, about $((amax * (now - aold) / na / 86400)) days at this rate)"
         [ "$jmb" -lt 3686 ] || [ $((now - jold)) -ge $((30 * 86400)) ] || x=1 why="its journal is full with under 30 days kept"
-        [ "$na" -lt 30 ] || [ $((now - aold)) -ge $((30 * 86400)) ] || x=1 why="its audit logs are full with under 30 days kept"
+        [ "$na" -lt "$amax" ] || [ $((now - aold)) -ge $((30 * 86400)) ] || x=1 why="its audit logs are full with under 30 days kept"
       fi
       check "VM logs kept about 30 days (journal and audit)" "$x" "$why"
       # triage 1 item 11: a young VM fills nothing yet, so its settings as they act (the last file setting a key
@@ -1392,7 +1395,6 @@ PY
         { l = $0; sub(/^[ \t]+/, "", l) } index(l, k) == 1 && substr(l, length(k) + 1) ~ /^[ \t]*=/ {
           v = substr(l, length(k) + 1); sub(/^[ \t]*=[ \t]*/, "", v); sub(/[ \t]+$/, "", v); x = v; s = 1 }
         END { if (s) print x; else print "(unset)" }' <<<"$c"; }
-      want() { awk -F'=' -v k="$2" '{ g = $1; gsub(/[ \t]/, "", g); v = $2; gsub(/[ \t]/, "", v) } g == k { x = v } END { print x }' "$SRC/guest/$1"; }
       x=0 why=""
       if ! grep -q '^@@auditd$' <<<"$c" || ! grep -q '^\[Journal\]' <<<"$c"; then x=1 why="cannot read the VM's journald and auditd settings"
       else

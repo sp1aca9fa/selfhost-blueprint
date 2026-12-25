@@ -406,8 +406,8 @@ test('G52 auditd piece: the plugin queue is 8192 deep or more; no overflow actio
     .filter((l) => l.trim() && !l.startsWith('#')).map((l) => { const m = l.match(/^(\w+) = (\S+)$/); assert.ok(m, `key = value: ${l}`); return [m[1], m[2]]; }));
   assert.deepEqual(Object.keys(kv), ['q_depth', 'max_log_file', 'num_logs']);
   assert.ok(Number(kv.q_depth) >= 8192, kv.q_depth);
-  // W114 gap 5: about 30 days (32 MB x 30); max_log_file_action not set (stays ROTATE)
-  assert.deepEqual([kv.max_log_file, kv.num_logs], ['32', '30']);
+  // W114 gap 5, A151: about 30 days (32 MB x 320); max_log_file_action not set (stays ROTATE)
+  assert.deepEqual([kv.max_log_file, kv.num_logs], ['32', '320']);
 });
 
 // --- the box's guard: judge() through `replay`, one event per line, its actions out ---

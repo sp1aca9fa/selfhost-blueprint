@@ -1307,11 +1307,15 @@ COPY_ALL_S = 1200
 NAMES_ITEM = 2000  # triage 1 item 6: journal or syslog files looked at per item (the newest)
 SAFE = re.compile(r'[A-Za-z0-9._@~:+-]{1,200}')  # guest names used in a script or a local name: only these
 SYSLOG = re.compile(r'syslog(\.[0-9]+)?(\.gz)?')
+AUDITLOG = re.compile(r'audit\.log(\.[0-9]+)?')
+# A151: up to 10 GB of audit logs: one launch and one folder per this many files (32 of 32 MB: 1 GB; vm-audit,
+# vm-audit-2, ...), the newest first, so neither a launch's time nor the cap leaves all of them out
+AUDIT_PART = 32
 DISK = re.compile(r'/[A-Za-z0-9._/-]{1,250}\.qcow2')  # the install's disk.qcow2 (a name with a space is refused)
-# priority order (transcripts, history, audit, journal, syslog); verify adds /etc/audit, a small fixed folder
+# priority order (transcripts, history, the newest audit piece, journal, syslog, older audit pieces); verify adds /etc/audit, a small fixed folder
 ITEMS = [('transcripts', '/home/claude/.claude/projects', 'vm-transcripts.tar.gz'),
          ('history', '/home/claude/.claude/history.jsonl', 'vm-history.jsonl.gz'),
-         ('audit', '/var/log/audit', 'vm-audit.tar.gz'), ('journal', '/var/log/journal', 'vm-journal'),
+         ('audit', '/var/log/audit', 'vm-audit'), ('journal', '/var/log/journal', 'vm-journal'),
          ('syslog', '/var/log', 'vm-syslog')]
 
 
@@ -1422,8 +1426,8 @@ def sections(text, mark):
 
 def newest_names(n, names):
     """At most NAMES_ITEM names, newest first by name: the journal's active files, then archived ones by the
-    head time in their name (hex, fixed width); syslog by its rotation number."""
-    if n == 'syslog':
+    head time in their name (hex, fixed width); syslog and audit by their rotation number."""
+    if n in ('syslog', 'audit'):
         return sorted(names, key=lambda x: int(m[1]) if (m := re.search(r'\.([0-9]+)', x)) else 0)[:NAMES_ITEM]
     live = [x for x in names if '@' not in x.rsplit('/', 1)[-1]]
     return (live + sorted((x for x in names if x not in live), key=lambda x: x.rsplit('-', 1)[-1], reverse=True))[:NAMES_ITEM]
@@ -1489,7 +1493,7 @@ def vm_copy(args):
     items = ([('etc-audit', '/etc/audit', 'vm-etc-audit.tar.gz')] if E('GUARD_COPY_VERIFY') == '1' else []) + ITEMS
     mark = f'@{os.urandom(6).hex()}-'  # the guest's names cannot fake a section
     s1 = ''.join(f'echo {mark}{n}\n' + ('-filesize' if n == 'history' else '-find' if n == 'journal' else
-                                        '-ls' if n == 'syslog' else '-du') + f' {p}\n' for n, p, _ in items)
+                                        '-ls' if n in ('syslog', 'audit') else '-du') + f' {p}\n' for n, p, _ in items)
     try:
         disk = vm_disk()
         rc, text, why = guestfish(d, disk, s1, 1 << 20, 1)
@@ -1502,15 +1506,20 @@ def vm_copy(args):
         return save_copy(d, res) or 1
     files, l2bad = {}, False  # item: [(guest path, local name)]
     for n, p, _ in items:
-        if n in ('journal', 'syslog'):
+        if n in ('audit', 'journal', 'syslog'):
             names = [x.strip() for x in sec.get(n, []) if x.strip()]
-            ok = [x for x in names if (SYSLOG.fullmatch(x) if n == 'syslog' else
+            ok = [x for x in names if (SYSLOG.fullmatch(x) if n == 'syslog' else AUDITLOG.fullmatch(x) if n == 'audit' else
                                        all(SAFE.fullmatch(y) for y in x.split('/')) and x.count('/') <= 1 and '.journal' in x)]
+            if n == 'audit' and len(ok) < len(names):  # nothing else belongs there: said, never used
+                odd = [x for x in names if x not in ok]
+                res['left_out'].append(f'audit: {len(odd)} files with other names: {clean(" ".join(odd[:20]))[:500]}')
             if len(ok) > NAMES_ITEM:
                 res['left_out'].append(f'{n}: {len(ok) - NAMES_ITEM} older files not looked at (over {NAMES_ITEM})')
             files[n] = [(f'{p}/{x}', x.replace('/', '_')) for x in newest_names(n, ok)]
-    if files['journal'] or files['syslog']:  # their sizes and times: one more launch (about 300 bytes a file)
-        s2 = ''.join(f'echo {mark}{i}\n-lstatns {g}\n' for i, (g, _) in enumerate(files['journal'] + files['syslog']))
+    kinds = ('audit', 'journal', 'syslog')
+    listed = [x for n in kinds for x in files[n]]
+    if listed:  # their sizes and times: one more launch (about 300 bytes a file)
+        s2 = ''.join(f'echo {mark}{i}\n-lstatns {g}\n' for i, (g, _) in enumerate(listed))
         rc2, text2, why2 = guestfish(d, disk, s2, 4 << 20, 2)
         sec2 = sections(text2, mark)
         if rc2 or why2:  # triage 2 item 4: never read as "over the budget"; each file's size is then unknown
@@ -1518,11 +1527,32 @@ def vm_copy(args):
             print(f'claude-vm-guard: {res["errors"][-1]}')
             sec2, l2bad = {}, True
         stat = [{k.strip(): v.strip() for k, _, v in (x.partition(':') for x in sec2.get(str(i), []))}
-                for i in range(len(files['journal'] + files['syslog']))]
+                for i in range(len(listed))]
         num = lambda x, k: int(x[k]) if x.get(k, '').isdigit() else None
-        sized = [(g, l, num(x, 'st_size'), num(x, 'st_mtime_sec')) for (g, l), x in zip(files['journal'] + files['syslog'], stat)]
-        k = len(files['journal'])
-        files['journal'], files['syslog'] = sorted(sized[:k], key=lambda x: -(x[3] or 0)), sized[k:]  # plan-fix 9: newest first
+        sized = [(g, l, num(x, 'st_size'), num(x, 'st_mtime_sec')) for (g, l), x in zip(listed, stat)]
+        plain = [m is None or m & 0o170000 == 0o100000 for m in (num(x, 'st_mode') for x in stat)]
+        sized[:len(files['audit'])] = [x + (y,) for x, y in zip(sized[:len(files['audit'])], plain)]
+        for n in kinds:
+            files[n], sized = sized[:len(files[n])], sized[len(files[n]):]
+        files['journal'].sort(key=lambda x: -(x[3] or 0))  # plan-fix 9: newest first
+    # A151: the audit files in pieces by place, never by size or kind: a rerun cuts the same pieces even when it reads a
+    # size the first run could not, so no file falls between a kept piece and a new one. Then what is no plain file
+    # goes (only root in the VM makes one; it would fail its whole piece on every run): named, never read
+    aud = files['audit']
+    parts = [aud[i:i + AUDIT_PART] for i in range(0, len(aud), AUDIT_PART)] or [[]]
+    for k, x in enumerate(parts):
+        res['left_out'] += [f'audit: {clean(y[0])} (not a plain file)' for y in x if len(y) > 4 and not y[4]]
+        parts[k] = [y[:4] for y in x if not (len(y) > 4 and not y[4])]
+    if not aud:
+        res['left_out'].append('audit: no audit logs found in the VM')
+    if E('GUARD_COPY_VERIFY') == '1' and len(parts) > 1:  # verify tries one piece
+        res['left_out'].append(f'audit: {sum(map(len, parts[1:]))} older files (verify copies one piece)')
+        parts = parts[:1]
+    # the older pieces go last: the newest one, the journal and syslog never wait for them (COPY_ALL_S, the cap)
+    files['audit'] = parts[0]
+    for k, x in enumerate(parts[1:], 2):
+        files[f'audit-{k}'] = x
+        items.append((f'audit-{k}', '/var/log/audit', f'vm-audit-{k}'))
     t_all, n = time.monotonic(), 2
     for name, path, out in items:
         n += 1
@@ -1531,10 +1561,12 @@ def vm_copy(args):
         if os.path.lexists(final):
             if isinstance(prev.get(name), dict) and prev[name].get('status') in ('copied', 'kept from an earlier copy'):
                 res['items'][name] = {'status': 'kept from an earlier copy'}  # never written over
+                res['left_out'] += [x for x in earlier.get('left_out') or []  # what it lacks stays named (A151)
+                                    if isinstance(x, str) and x.startswith(f'{name}: ') and x not in res['left_out']]
                 continue
             os.replace(final, f'{final}.unconfirmed-{int(now)}')  # whole (it got its name) but not said so: kept aside
         fit = max(0, min(cap, room))
-        if name in ('journal', 'syslog'):
+        if name in files:
             pick, size, short, unknown = [], 0, False, 0
             for g, l, b, _ in files.get(name, []):
                 if b is not None and b <= fit - size:

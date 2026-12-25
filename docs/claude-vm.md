@@ -187,7 +187,8 @@ to an hour, then copies without the lock and says so).
 It adds three host drop-ins: `/etc/modules-load.d/claude-vm-conntrack.conf` and
 `/etc/sysctl.d/60-claude-vm-acct.conf` (conntrack counts each connection's bytes and packets, from boot)
 and `/etc/systemd/journald.conf.d/60-claude-vm.conf` (the box journal persistent, up to 8 GB, about 30
-days). In the VM, the guest setup keeps its journal up to 4 GB and auditd 30 files of 32 MB.
+days). In the VM, the guest setup keeps its journal up to 4 GB and auditd 320 files of 32 MB (about 10 GB, 30 days;
+30 files held 4 days, A151).
 
 The VM never reboots by itself (W195): its updates install every day, but a reboot they need waits for the
 owner. The guest setup puts `/etc/apt/apt.conf.d/52claude-vm-reboot` (`Automatic-Reboot "false"`, over
@@ -747,7 +748,8 @@ counted from the last copy that finished; a later trip that day gets a record li
 never deleted by the guard.
 
 The reset then copies the stopped VM's own logs into the same folder, before anything else changes:
-its Claude Code transcripts and history, the audit log, the journal (newest files first) and syslog,
+its Claude Code transcripts and history, the audit logs (in pieces of 32 files, 1 GB, newest
+first: `vm-audit`, then after the rest `vm-audit-2` and on, A151), the journal (newest files first) and syslog,
 read only through libguestfs (`guestfish --ro --format=qcow2 -a <the disk file>`; the file is found
 through `virsh domblklist` before, so nothing in the unit talks to libvirt), `FORENSIC_COPY_MAX_MB`
 (4096) at most. The unit runs as root with no capabilities (a separate user could neither read the

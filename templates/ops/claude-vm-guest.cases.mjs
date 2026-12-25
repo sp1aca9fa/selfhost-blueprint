@@ -1361,7 +1361,7 @@ test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of it
   assert.equal(a.code, 0, a.out);
   // W114 gap 5: num_logs in place, max_log_file (no line) added at the end
   const want = AUDITD_CONF.replace('q_depth = 2000\n', 'q_depth = 8192\n').replace('q_depth=1200\n \tq_depth = 1600\n', '')
-    .replace('num_logs = 5\n', 'num_logs = 30\nmax_log_file = 32\n');
+    .replace('num_logs = 5\n', 'num_logs = 320\nmax_log_file = 32\n');
   assert.equal(read(r('etc/audit/auditd.conf')), want);
   assert.equal(fs.statSync(r('etc/audit/auditd.conf')).mode & 0o777, 0o640);
   assert.match(read(join(GUEST, 'auditd-claude-guard.conf')), /^q_depth = 8192$/m);
@@ -1376,7 +1376,7 @@ test('G52 guest auditd.conf: each key of auditd-claude-guard.conf in place of it
   fs.rmSync(r('var/lib/claude-vm/setup.sha'));
   a = setup();
   assert.equal(a.code, 0, a.out);
-  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 30\nq_depth = 8192\nmax_log_file = 32\n');
+  assert.equal(read(r('etc/audit/auditd.conf')), 'log_file = /var/log/audit/audit.log\nnum_logs = 320\nq_depth = 8192\nmax_log_file = 32\n');
   assert.match(a.out, /the audit rules or auditd's settings changed; the loaded rules are locked, so the new ones take effect at the VM's next boot \(the install reboots it now\)/);
   // not locked (a new VM's first setup): the rules loaded, then auditd's HUP
   w(r('etc/audit/auditd.conf'), AUDITD_CONF);
