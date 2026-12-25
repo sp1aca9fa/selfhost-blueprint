@@ -115,8 +115,8 @@ one), and an idle session's older reading never replaces a newer one (deleting t
 wrong one). Only sessions with
 a terminal status line write it, so `claude -p` runs and other surfaces leave it as it was, and
 `/build` applies the global rules' "Usage" line: agents start freely under 95% of the 5-hour window
-and none from there; a weekly line spreads the week until its last 24 hours (section 5; the hook
-below holds only the 95%); other sessions' agents are logged, not counted (W101). The line also shows the
+and none from there; a weekly line spreads the week until its last 24 hours, and from 95% of it at most 2 agents run on the machine, none from 98%
+(section 5; the hook below holds these numbers). The line also shows the
 session's `/build` task and its expected finish (`w62-eta ~14:00`, `late` once passed, or `paused`),
 from `<project_dir>/.agent-runs/*/eta.json` (format in `claude/commands/build.md`, "ETA (W62)").
 After rolling these tools back to an older commit, an older reader shows usage unknown until the next
@@ -219,16 +219,28 @@ per task; sessions skipped it (44 of 245 descriptions had it, 2026-11-30 to 12-0
 `tools/agent-slug-gate.mjs`, a PreToolUse hook on the Agent tool, refuses a start whose description
 does not match `^[a-z0-9][a-z0-9-]*: `, and Claude retries with one (outside `/build`, a short topic
 slug). It lets the call through on any error or bad input: neither rule is a security guard (the
-slug rule counts spend; the usage line below is a backstop).
+slug rule counts spend; the usage lines below protect work, not data).
 
-The same hook holds the usage stop line (W101, the owner's "say 95%"), in code so no session reads
-it differently: after the slug, it refuses a new agent while the 5-hour window is at 95% or more (the
-stored value, unrounded; the status line rounds) before its reset (the weekly window is not judged:
-the owner's C56 "no weekly line", W125), telling the session to
-work alone until the reset, never ending its run. It is the same line as the global
-"Usage" rule and `/build` section 5; the weekly line is in those texts only, no code holds it. It reads
-`tools/usage.mjs`'s `assess` in-process (an old reading counts) and allows on any error or after 3 s;
-its test drives the real `usage.mjs`, so a renamed field fails CHECKS. No rewire: the same hook line.
+The same hook holds the numbers of the global "Usage" rule (W101; the usage brake, A154), in code so no
+session reads them differently. A start is an agent, a Workflow, or a `SendMessage` that resumes a
+finished agent of the session; a message to a running agent that wrote in
+the last 30 minutes always passes, so it can be told to hand in.
+- 5-hour window at 95% or more, or weekly at 98% or more: no start. The session works alone.
+- Weekly from 95% (from 90% when the reading is over 10 minutes old or of unknown age): a start only while at most 2 agents
+  then run on the machine, all sessions together; no Workflow. They are counted from their transcripts, and
+  starts in the same minute from small files in `~/.local/state/usage-brake/`.
+- Pacing, from 2026-12-28 03:00 JST: weekly under min(85, 15 + 100 x the share of its 7 days gone), no line in
+  the last 24 hours. The owner's word to go past it is a line in the task's `log.md`,
+  `Weekly line: owner says past, "<their words>"`; it lifts nothing else.
+- A weekly reading over 6 hours old or of unknown age stops nothing, since after a free reset nothing may
+  correct it; from 90% it still holds starts to 2 agents, whose replies bring a new reading.
+
+After every tool call (PostToolUse) it also tells each session and each running agent once, when a line is
+passed (5-hour 95%, weekly 95% and 98%), what to do. It reads `tools/usage.mjs`'s `assess` in-process and
+allows on any error or after 3 s; its test drives the real `usage.mjs`, so a renamed field fails CHECKS.
+Not seen: agents on another machine and use on the web or phone (only in the percentage), and an agent
+silent for over 30 minutes; one cut by a crash counts for up to 30 minutes. Claude's VM runs the same file,
+but only on agent starts: its matchers are in its managed settings, which change with an install.
 
 Last, it asks for the second opinion's answer (V11): a `builder` or `builder-heavy` start is refused
 while `log.md` in the newest `.agent-runs/<date>-<slug>/` (looked for from the hook's `cwd` upward) has
@@ -237,7 +249,8 @@ folder, no log or any error: allowed. It checks that the question was answered, 
 is right; the setup review compares the lines with the agent ledger.
 
 Wiring, once per machine, in `~/.claude/settings.json` (the owner's step), beside the Stop hook:
-`"PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`.
+`"PreToolUse": [{"matcher": "Agent|Task|SendMessage|Workflow", "hooks": [{"type": "command", "command": "node <blueprint>/tools/agent-slug-gate.mjs", "timeout": 5}]}]`,
+and the same `hooks` entry, without a matcher, under `"PostToolUse"`.
 Check it once after wiring (a renamed Agent tool would let every call through unseen):
 `echo '{"tool_name":"Agent","tool_input":{"description":"x"}}' | node <blueprint>/tools/agent-slug-gate.mjs; echo $?` prints the refusal and `2`; the usage line, with a test file at 96%:
 `echo "{\"version\":1,\"five_hour\":{\"used_percentage\":96,\"resets_at\":$(( $(date +%s) + 3600 ))}}" > /tmp/w101-usage.json; echo '{"tool_name":"Agent","tool_input":{"description":"w101: x"}}' | CLAUDE_USAGE_FILE=/tmp/w101-usage.json node <blueprint>/tools/agent-slug-gate.mjs; echo $?; rm /tmp/w101-usage.json` prints the W101 refusal and `2`.

@@ -487,12 +487,13 @@ after the reset. Before starting any agent (a `SendMessage` resume or a fresh re
 stop counts as a start; an agent waiting for a resume is not running), the main session runs
 `node "$(readlink -f ~/.claude/commands)/../../tools/usage.mjs" --json`. Each window's check uses
 its `pct` as given. When that window's `ageSeconds` is null or over 600 the real value may be
-higher: it still counts as given. A null window skips only its own
+higher: it still counts as given (weekly: from 90% such a reading counts as 95%, and one over 6 hours
+old or of unknown age never as more, nor for the pacing line). A null window skips only its own
 check; no JSON line (logged `usage: unknown (no output)`) skips both, so agents start unchecked, as
 in a run with no status line (`claude -p`). `stale` and the top-level `ageSeconds` are for the log
 only. The check runs in a reply after the one that writes the
 hand-off (the tool waits up to 2 s for the status line's write). Other sessions' running agents
-(`agentsOther`) go in `log.md` only and are not counted: they show in `pct` as they spend.
+(`agentsOther`) go in `log.md` only, they show in `pct` as they spend; from 95% weekly they count (below).
 While agents run, it reruns usage.mjs whenever one returns and at least every 10 minutes (a
 background `sleep 600` wakes it).
 5-hour: under 95% agents start freely. From 95% none starts (the slug gate refuses it): each running
@@ -514,16 +515,23 @@ clamps one to 60-3600 s), the last a few minutes after the reset, so a limit tha
 does not end the run. With nothing left it may do alone, it waits without ending the run:
 unattended on those wakeups, rerunning usage.mjs and the check at each; attended, it names the
 reset time and ends its turn. A wait is not a stop.
-Weekly: the line at a given time is min(85, 15 + 100 x share), `share` the part of the 7 days before
+Weekly, stopping safely (always on, in the last 24 hours too): from 95% a new agent only while at most
+2 then run on the machine, all sessions together, no Workflow, and the main session commits what is
+finished and updates the hand-off; from 98% none starts, the running ones hand in what they have, a
+wake is booked for just after the reset, then the main session works alone (more than 24 hours before
+the reset the pacing line below holds instead). The slug gate counts and refuses; on a machine where
+it leaves a note, sessions and agents are told once at each line.
+Weekly, pacing: the line at a given time is min(85, 15 + 100 x share), `share` the part of the 7 days before
 the weekly window's `resetsAt` already gone; none in the last 24 hours before it, nor while a dated
 exception in the global rules holds. At or over the line, the run says so in one line, writes the
-hand-off and waits, or goes on at once when the owner says to go past it for this task. This wins
+hand-off and waits, or goes on at once when the owner says to go past it for this task
+(`log.md`: `Weekly line: owner says past, "<their words>"`, which the slug gate reads; never written otherwise). This wins
 over the 5-hour text's work alone; agents already running finish. It works out when the line passes
 `pct` (or when the last 24 hours start, if that is sooner): unattended it sets one wakeup for then
 (a one-time CronCreate), not hourly ones; attended it names the time and ends its turn. A wait is
 not a stop. A review or gate waits with it,
-never skipped. Under the line, or with none, a weekly
-window far from 100% near its reset is no reason to skip a gate or a review.
+never skipped. Under the line, or with none, the weekly
+window is no reason to skip a gate or a review: from 95% they wait for a free place, or for the reset.
 Tiers stay as section 1 sets them, and no gate or review is dropped. `log.md` gets `usage: `, the
 output's `summary` and the action (`start`, `alone 5h` while the main session works alone, `wait weekly`)
 at the task's first check and when the action changes, never the word "limit" (stops are counted
