@@ -14,11 +14,49 @@ It stops and logs, carrying nothing by hand, when
 `tracked.patch` holds a `Subproject commit` line (`git apply` drops a moved submodule silently),
 when an untracked entry ends in `/` (a nested repo), or when an untracked symlink's target leaves
 the repo. Otherwise it resets a worktree that is not `<old>` to the task's newest branch, only with
-`test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain)" && git reset --hard <branch>`
-(a linked worktree, clean; plain `--git-dir` and `--git-common-dir` differ in form in the main
-checkout, so both say `--path-format=absolute`), then applies the work from that worktree's root:
+`test "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" && test -z "$(git status --porcelain --untracked-files=no)" && git reset --keep <branch>`
+(a linked worktree with no change to a tracked file: the sandbox's placeholders are untracked, and
+`--keep` refuses to overwrite one, except a file git ignores; plain `--git-dir` and
+`--git-common-dir` differ in form in the main checkout, so both say `--path-format=absolute`), then
+applies the work from that worktree's root:
 `git apply --allow-empty .agent-runs/<run>/carry/tracked.patch` and
-`tar -xf .agent-runs/<run>/carry/untracked.tar`, logged; no plain `cp`. For an agent, the session
-first does this in its own worktree and commits the carried work there (its branch is then the
+`tar -xkf .agent-runs/<run>/carry/untracked.tar` (`-k`: a file already there is an error, never
+overwritten; every file it names is an empty, read-only one with a dot-name, a sandbox placeholder:
+go on; any other: stop), logged; no plain `cp`. For an agent, the session first does this in its own
+worktree and commits the carried work there by name, never a placeholder (its branch is then the
 task's newest), and the agent's brief gives that same line as the agent's first command. The
 hand-off names the task's newest branch and the worktree holding it.
+
+Builders in their own copies (section 5, step 4). `<run>` is the run folder's absolute path, `<X>` is
+A, B, ... `BC` is `node "$(readlink -f ~/.claude/commands)/../../tools/builder-copy.mjs"`, run from
+the main checkout's top, one at a time; no such file (the VM), or a session in its own worktree: one by
+one. `<run>` is directly in `.agent-runs/`. A refusal is acted on, never worked around.
+1. Start: `BC snapshot -- <every uncommitted file the part builds on>` prints the start id (never pushed).
+2. Copy the spec to `<run>/scratch-<X>/spec.md` (a letter is used once per task) and start the agent on
+   it with `isolation: "worktree"` (works in the sandbox). `<r>` is then `<run>/scratch-<X>/restore`,
+   resolved only inside that copy, never in the main checkout. The brief gives the reset line above
+   with the id for `<branch>` as first command (it fails: stop and report), the install line, the files
+   it may edit, no commits, reports in its reply, absolute paths only for files outside the copy (the
+   spec, the run folder); every repo file, read or edited, by relative path. A project's first copy
+   runs CHECKS before any edit, and its CHECKS must not read `.claude/worktrees/`; if either fails: one
+   by one, logged.
+3. Land once the agent is back and stopped, and no builder, reviewer or CHECKS run is using the main
+   checkout: `BC land <copy> --start <id> --run <run> --name <X> -- <files it may edit>`. A part that
+   builds on another part lands after that one's commit; files done first for the same commit do not
+   count as one (`--together`). A file outside the list: read its diff, then add it to the list, or
+   `--leave <file>` it and make the change in main. A clash: rerun with `--with-conflicts`, resolve with
+   both specs in view, and just before `git add` run the check line it printed: it prints nothing.
+4. CHECKS on the main checkout; a pass in a copy does not count. Parts of one task may land together,
+   CHECKS once. To take one out: edits by hand since (a clash, a review fix) first go into the copy too,
+   then `git apply -R <run>/scratch-<X>/part.patch`. Git refuses, or takes the part out and leaves such
+   an edit: undo what is left in main by hand until `git status --short -- <files>` prints nothing, only
+   then `rm <run>/scratch-<X>/landed.json`; it may be fixed in its copy and land again. Commit:
+   `git add -- <files> && git commit -- <files>`; `<files>`: those `land` printed plus those fixed since,
+   one by one, never a folder, without a new file the review removed (name it after `--` at `drop`).
+5. A landed copy is finished: later fixes go in the main checkout or a new copy. After the commit:
+   `BC drop <copy> --commit <id> --run <run> --name <X>`.
+The hand-off holds each copy's path, agent, start id, files and state. After a crash first rerun `land`
+for every `landed.json` that says `writing`; `land` also works on a copy that is now read-only (its
+`.orig` files: move them out, land, take only the probe's hunk out by hand, never `cp`): an unfinished
+part in such a copy lands as it is and goes on in main or a new copy. A test that fails while other
+builders run is rerun alone first; heavy CHECKS: 2 or 3 at once.

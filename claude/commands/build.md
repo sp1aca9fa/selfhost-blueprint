@@ -11,7 +11,7 @@ only the start of a command, within a budget shared by all of them): before the 
 (all of it if no copy came back).
 
 Sections 2 and 7-10 and the worktree carry procedure are parts, kept word for word in `build-parts/`
-beside this file; each heading marked (part) below, and the worktree line in section 5's Hand-off,
+beside this file; each heading marked (part) below, and section 5's step 4 and Hand-off (worktrees),
 says when to read its part. Read a part whole (the Read tool, or `cat` where Read cannot open it, as
 in the VM) when its case comes up and its text is not in this context (after a compaction it is
 not). A part read for the task in progress is read again after a compaction or on resume, before the
@@ -269,13 +269,24 @@ Then:
      or money. `builder-heavy` takes every other chunk: trust territory and its tests, judgment
      calls, a builder's second failure (section 3) and every Tier 3 chunk, plan and build (the
      profile's Tier 3 row). `log.md`: `builder: <chunk> routine|heavy (<why>)`.
-   - Parallel builders: each brief names that builder's own scratch folder by absolute path,
-     `<run folder>/scratch-<A|B|...>`.
+   - Parallel builders. At the same time: parts that need nothing from each other and share no file
+     (language files (message catalogs), lockfiles and migration numbers are done first, or by the main
+     session at landing) and no database, dev server or fixed port outside the sandbox that a running
+     builder or review uses. During a review, in any tier: a part that builds on the one in review, once that one is
+     back with CHECKS passing and what the next part uses from it is unlikely to change; if wrong it
+     costs redone work, never unreviewed code. One by one: anything else shared, an unsettled design,
+     a part shorter than its setup, or one that edits, or whose CHECKS need, a submodule, nested repo
+     or ignored file a copy lacks. Parts started together each get a copy; a part started alone may
+     use the main checkout when no reviewer reads it. Before the first copy read "Builders in their
+     own copies" in `build-parts/5-worktree-carry.txt`. Each brief names that builder's own scratch
+     folder by absolute path, `<run folder>/scratch-<A|B|...>`. `log.md`: `parallel: <parts>` or
+     `one by one: <why>`, and per part the times started, back, landed, committed.
    - An agent that will run a long job (a rehearsal) is started in the background. It runs the job
      with `run_in_background`, ends its turn and wakes on the exit notice. Never poll a log: each
      poll re-reads the whole context.
    - Finished agents are stopped (W105): an agent's part is over when no resume is left for it: a
-     builder once its task's review and fix rounds are closed (the commit or report step), a reviewer
+     builder once its task's review and fix rounds are closed (the commit or report step; one in its own
+     copy: before its landing, its later fixes go to the main session or a fresh builder), a reviewer
      once triage of its last round is done. The main session then stops it with TaskStop as part of
      handling that report, so a hung shell cannot wake it later in a worktree the task has moved past.
      Never stopped: an agent with a fix round or re-check pending, one cut by a limit (a partial
@@ -493,7 +504,7 @@ the hand-off and keeps working alone until a limit stops it or the window resets
 usage.mjs and the check at each step boundary. Alone it takes, in this order: build work, specs,
 the check of a single reviewer's report (step 7), filing, then the next task of the hand-off's plan or the project's to-do list that needs no owner answer,
 in its own run folder and its own checkout. While its own agents run, it never edits a file a
-running builder's brief lets it edit, nor the checkout a running reviewer reads. It may run its own self-review passes of a branch, each logged in `log.md` as
+running builder's brief lets it edit in the same checkout, nor the checkout a running reviewer reads. It may run its own self-review passes of a branch, each logged in `log.md` as
 `self-review: <what>`; they never count as or replace a gate's review, a merged triage or
 builder-heavy's drill cases, which wait like any agent, and never appear in `Ship-Reviews:` or the
 agent ledger. A fix one finds is part of the change: before the gate's review it is in the range

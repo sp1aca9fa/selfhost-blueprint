@@ -275,7 +275,8 @@ build) and updates it after every piece of work. The shared setup has its own fi
 session in the same repo works in its own git worktree, one Claude Code made for that session
 (`claude --worktree <name>` at start, or its `EnterWorktree` tool when asked mid-session to work in a
 worktree) or for its agent (`isolation: worktree`), so the two never clash on git's own
-`index.lock`. The sandbox refuses a session's own `git worktree add` and keeps a worktree another
+`index.lock`. Builders of one task that run at the same time each get such a copy too (`/build` section
+5, step 4). The sandbox refuses a session's own `git worktree add` and keeps a worktree another
 session made read-only (`/build` section 5, Hand-off); whether a `claude --resume` in an older
 session's worktree may commit there is unverified. The index commands that write (`build`, `new`,
 `done`, `split`) run one at a time through `actions/.lock` and wait up to a minute for it (`check`

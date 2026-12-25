@@ -376,7 +376,7 @@ test('B7 the list full or broken: entries wait with the reason and their time, a
   // full: the index at its limit, not a fault; a done still gets through and makes the room
   const lines = Number(/INDEX_MAX_LINES = (\d+)/.exec(read(join(HERE, 'actions-index.mjs')))?.[1]);
   assert.ok(lines > 0, 'the index limit');
-  const ix = filer(l, k, entry(k)).files['global-actions.md'].split('\n').length - 1; // with the entry in it
+  const ix = filer(l, k, entry(k), { date: new Date(NOW * 1000).toISOString().slice(0, 10) }).files['global-actions.md'].split('\n').length - 1; // with the entry in it
   pc({ 'actions/A1.md': l['actions/A1.md'], 'global-actions.md': l['global-actions.md'].replace('# Global actions\n', `# Global actions\n${'x\n'.repeat(lines - ix + 1)}`) }, 'full');
   const d = put('app', { kind: 'done', note: 'A3', body: 'ran it' });
   tick();

@@ -54,6 +54,9 @@ owner stops are read from the run ledger directly. Triggers:
   - `Section unit` (section 9): count; check one part against the whole file.
   - `Doc paths`: files only the default set has (not level 0, no drills): level 1-3 hunks reviewed.
   - `Source copy` (section 9): count; for one, find its quote in the committed file.
+  - `parallel:` and `one by one:` (section 5, step 4): count. After the first three `parallel:` tasks:
+    first start to last commit under 25% shorter than the sum of each part's started-to-committed
+    times without waits: cut back to overlap with review only.
   - `Third round (G34)` (section 2, step 6): count; for one, compare each fix with its report.
   - The A90 trims (2026-12-07): Tier 1 tasks with no per-task review, Tier 3 tasks with
     `adversarial: none (b only)`, level 3 doc reviews without examples or source, fix-only
