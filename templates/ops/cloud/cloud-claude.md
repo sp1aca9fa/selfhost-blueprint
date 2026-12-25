@@ -23,3 +23,5 @@ there). It is thrown away later. These rules come before a project's own where t
    pushed is lost with this machine, so say at the end what was not pushed.
 6. **`/build` runs with what is here.** The private notes, the ledgers, the home server and the PC are not. Each step that needs one of
    them is named in the report as not done, never guessed and never called passed.
+7. **An idea goes in the report, in full**, never in `docs/backlog.md` or another file, whatever the project's CLAUDE.md says. The
+   session at home that takes the work over files it.

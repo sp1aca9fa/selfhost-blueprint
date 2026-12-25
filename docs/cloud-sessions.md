@@ -81,6 +81,9 @@ The second line must print the report's id; another id means that someone pushed
 as a stranger's patch, never checked out in the main checkout, and reaches `main` through `/build` at its tier, a commit of
 that session and the owner's push. Never by a merge on GitHub.
 
+The report's ideas come first: the session files each as a step in the owner's list before it reads the code, since they are in
+no file of the branch. A session that pushed nothing but had an idea: paste its report in a session on the PC or in the VM.
+
 ## Never
 
 - `/web-setup`: it gives the cloud the PC's own GitHub login.

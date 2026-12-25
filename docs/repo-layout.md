@@ -21,7 +21,6 @@ myapp/
     design.md               the shared design base: levels, tokens, components, the fit check
     trust-review.md         only when pages show numbers people act on
     setup.md, running.md, backups.md, home-server.md, plugins.md, languages.md, ...
-    backlog.md              ideas not in the current stage
   apps/web/                 the web app (when there is one)
   packages/
     core/                   pure logic, no I/O

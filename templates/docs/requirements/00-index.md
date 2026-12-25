@@ -24,7 +24,7 @@
 | File | Contents | Read when working on |
 |---|---|---|
 | 01-vision-targets.md | Vision, pillars, product model, targets, gates | Trade-offs, stage reviews |
-| 02-process.md | Rolling wave, stage reviews, backlog, decisions | Planning, new ideas |
+| 02-process.md | Rolling wave, stage reviews, decisions | Planning |
 | 04-data-pipeline.md | Sources, imports, schedule, checks, health | Anything touching data |
 | 08-ux-language.md | Languages, defaults, help texts, acceptance | Any UI, content |
 | 12-architecture-stack.md | Stack, auth, admin settings, hosting (containers or not, and why), layout | Setup, infra |

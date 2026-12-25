@@ -60,7 +60,7 @@ Output (short, no narration):
 Changed: <files, one line each with what changed>
 CHECKS: pass | fail <error>
 Assumptions: <list or none>
-Concerns: <what a reviewer should look at, ideas for the backlog, or none>
+Concerns: <what a reviewer should look at, ideas, or none>
 ```
 If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the output
 above for the part done (`CHECKS: not run` if not run), then a last line

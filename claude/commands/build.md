@@ -585,6 +585,9 @@ Each item, 5-20 lines:
   never "as usual", "back up X" or a file to write by hand; a step with nothing to paste (a click in
   an app, closing a window) is marked `(no command)`.
 
+A new idea is a step too, at the place its priority gives it, never in a backlog file or a "New
+ideas" section: the global rules' table, row "New ideas", says what it holds.
+
 The actions file is an index, one line per open item, and each item is its own file in `actions/`
 beside it (`<id>.md`; header and limits: the blueprint's `docs/claude-setup.md`, "The owner's
 files"). A project not yet migrated keeps its whole-text file under these same rules until its

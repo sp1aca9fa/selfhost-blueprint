@@ -114,6 +114,7 @@ test('the texts: each rule is there, the first line of the pasted script is the 
     /private names .*`\.env` files, keys and real data/, /Never quote or retell the owner's prompt/, /full commit id, read back with `git ls-remote origin <branch>`/,
     /A tool of a connector other than GitHub's that reaches mail, files, a calendar, documents or chats is available here: say so, do no work, push nothing\./,
     /Say "unknown", never 0/, /Commit often/, /named in the report as not done/,
+    /An idea goes in the report, in full\*\*, never in `docs\/backlog\.md` or another file/,
   ]) assert.match(c, re);
   assert.match(s, /^# setup version \d+\n/);
   assert.match(s, /\nexit 0\n$/);

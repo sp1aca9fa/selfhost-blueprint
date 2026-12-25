@@ -298,7 +298,9 @@ worktree has its own copy: `build`, `new` and `done` always run on the main chec
 (its absolute path), never a worktree's copy.
 
 - `actions.md`: only what waits on the owner. A. steps to run (commands, where), B. checks in the
-  app, C. decisions needed, D. comments to know, E. new ideas, F. work log since their last review. Each item
+  app, C. decisions needed, D. comments to know, then the work log since their last review. A new idea is a
+  step in A, at the place its priority gives it (`group`, `order`), never in a section or backlog file of its
+  own (the global rules' table, "New ideas"); the kind `idea` is only for lists not yet sorted ("Old ideas", below). Each item
   5-20 lines, enough to decide on without asking or opening other docs (`/build` section 6).
   It is an index: one line per open item, a link to the item's own file in `actions/` beside it,
   so Claude reads the index and opens only the items it works on, and a new item never needs the
@@ -801,6 +803,27 @@ record. It prints no slugs, case ids, hashes or file contents.
   actions file, done only when that project's drill ledger holds a complete batch dated on or after
   the edit's commit. For a draft text, pass the same `--agents-dir` as the batch.
 
+## Old ideas (once per project)
+
+For a list or a rules file from before the owner's rule of 2026-12-24 (new ideas stand between the to-dos).
+Only a session on the PC does this, whole, in one go; a VM or cloud session leaves it alone.
+1. The done file holds a line "Old ideas sorted <date>": it is done already, stop here (an idea the VM filed since
+   then becomes a step when it is checked). Else `build` first, so entries the VM filed are in, then read every
+   open item of kind `idea`, with its full entry in the backlog file or to-do list the project kept ideas in.
+   A row there without an open item was answered "keep" or is older: it stays as it is, for reference, and becomes
+   a step only when a session wants to build it. Hints that ask nothing of anyone are not ideas.
+2. An idea the owner already answered keeps that answer: "leave it as an idea" stays an item of kind `idea`, and
+   its section stays with it.
+3. The others: similar ones joined into one step (`new`, then `group` and `order` by priority), one of
+   Claude's own that Claude would drop closed with its reason (the owner's own always gets a step); each old item leaves with `done`, its entry naming the step it went into.
+4. No item of kind `idea` left, the VM's own rules file ideas as steps (its first install after 2026-12-26) and no
+   entry of its waits for a tap: take the section and its `doneHeadings` entry out of `actions/_config.json`
+   together (one without the other stops every command); the heading in the done file stays. Until then the
+   empty section stays: without it an idea the VM files the old way is refused for good. `build`, `check`.
+5. The project's own rules that send ideas elsewhere are rewritten after `templates/CLAUDE.md`. An old backlog
+   file stays while something points to it, and gets nothing new.
+6. Write "Old ideas sorted <date>" in the done file, under its heading for answered ideas.
+
 ## The report
 
 After each task, short, no step recap:
@@ -810,7 +833,6 @@ Tested: <checks and tests; what was not tested>
 Actions: <"New actions from this round are in <the actions file>." or "No new actions raised.">
 Open issues: <unresolved after 2 rounds, known limits; or none>
 Assumed: <assumptions about data, calculations, users (tax with the rule it rests on); or none>
-Backlog ideas: <or none>
 Reviewers: <each that ran: findings N, accepted N; useful, noisy or redundant>
 ```
 

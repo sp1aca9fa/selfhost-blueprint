@@ -11,7 +11,7 @@ steps of one agent: start it with `Step: blind`, the goal and the constraints on
 design); when it returns, continue the same agent with `Step: compare` and the design to read. The
 main session judges the verdict: what changes a requirement or what the owner gets goes to the owner
 through the actions file (section 4, row 5b), a technical direction is Claude's call, logged, and
-ideas go to the backlog.
+an idea becomes a step in the actions file (section 6).
 
 Evaluation: one agent-ledger row per run, reviewer `challenger`: `findings` the approaches
 proposed; `accepted` 1 if the run changed a decision, or gave a new reason that settled one (a

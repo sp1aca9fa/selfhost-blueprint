@@ -72,7 +72,7 @@ Changed: <files, one line each>
 CHECKS: pass | fail <error>
 Assumptions: <each assumption about data, calculations or users, with the rule it rests on; or none>
 Decisions for the owner: <each question you stopped on, with your recommendation; or none>
-Concerns: <what the reviewer should probe; backlog ideas; or none>
+Concerns: <what the reviewer should probe; ideas; or none>
 ```
 If a tool fails on your own usage or rate limit (not a site refusing a page), stop: give the output
 above for the part done (`CHECKS: not run` if not run), then a last line
