@@ -121,8 +121,16 @@ that changes the guest setup stops and disables the session units and says to ru
 enable; one that changes nothing leaves them running. To take changed scripts, run
 `sudo install.sh` from a fresh copy of `templates/ops/claude-vm/`: `sudo claude-vm-install` reruns
 the copy installed in `/usr/local/lib/selfhost-box/claude-vm` (enough for a conf change only).
-From the PC, `vm-update <commit>` does all of it in one go: push, base copy, fresh copy, install, verify, enable,
-stopping at the first failure (`docs/main-pc.md`, "Steps that repeat").
+From the PC, `vm-update <commit>` does all of it in one go: push, base copy, fresh copy, install, verify, enable, Go,
+stopping at the first failure (`docs/main-pc.md`, "Steps that repeat"). A commit that adds a repo: its keys come
+first, before anything is installed, and its clone before verify (section 8). `install.sh` alone refuses such a list.
+
+**Go in the VM.** `vm-update`'s last step, `go-step.sh`, puts Go and the modules of the pinned list `go-files.txt`
+in `/opt/claude-vm/go`, root's, each file checked by its sha256; sessions download nothing (`GOPROXY` is that folder).
+`Go: FAIL` (exit 3) means only this: the VM and its sessions are up, with the Go they had; the same line again tries Go
+alone. Another Go or module needs the PC: its lines `<sha256> <size> <address>` in `go-files.txt` (one Go; each module
+with its `.mod` and `.zip`; no comments), `claude-vm-go.test.mjs`, a commit, `vm-update`. `PASS (already there)`: the VM
+uses that list. To take Go out, in the VM: `sudo /usr/local/lib/claude-vm/go-setup.sh --remove`.
 
 Before it changes the guest folder, the install stops the sync's timer (it stays enabled and in
 `selfhost-apps.target`, so box-stop's check holds) and waits for a sync run under way (11 minutes at most, the
@@ -444,9 +452,11 @@ other repos' secrets, network only through Claude Code's proxy to `registry.npmj
   | saku | saku-private |
   | tora-v2 | tora-collectors |
   | kanri | kanri, selfhost-blueprint-private (the global list) |
+  | kumo | kumo-private |
 
   `write_settings` writes `/etc/claude-code/phone-<repo>.json` for each top-level repo (`vm-settings.py
   --repo-phones --todo-share`) and deletes the generic `phone-settings.json` and any stale file. Each holds
+  its own Go caches (`env`, and their folder in `sandbox.filesystem.allowWrite`),
   `permissions.additionalDirectories` and `sandbox.filesystem.allowRead` with exactly its lists' folders
   (`/opt/claude-vm/todo/<list>`); `allowRead` also holds the id index folder of each of those lists and of
   the global list (`/opt/claude-vm/todo-ids/<list>`, the global list's for every repo: todo.conf's row whose first
@@ -884,6 +894,21 @@ the mode's units for good, and the phone terminal's only when its own checks pas
 
 ## 8. Repos, box-push and the daily bundle
 
+- To add a repo: its row in `guest/repos.conf` (last; a clone nested in it after it), its list's in `guest/todo.conf`,
+  its name in `RC_REPOS` of `claude-vm.conf.example`; commit, then `vm-update <commit>` (`repo-keys.sh`). That shows
+  each key of sections 5, 9 and 13 still to add, with its GitHub page and "Allow write access" on or off, and waits for
+  Enter; Ctrl+C there leaves the VM as it was. The install then writes the box's `RC_REPOS` line itself. When install,
+  clone, to-do copies or verify fail after that, with the sessions down, `vm-update` takes the repo out again by itself.
+- To take a private repo out again by hand, on the box alone (about 1 hour, also with the PC off or the connection
+  dropped; safe to run again; log `/var/lib/selfhost-box/claude-vm-back.log`):
+
+  ```
+  sudo /usr/local/lib/selfhost-box/claude-vm/repo-keys.sh \
+    back <repo>
+  ```
+
+  After it, or instead of it from the PC, `vm-update <commit> --without=<repo>`, to its end; only then revert its rows.
+  While the repo is broken every `vm-update` needs that ending. Its clone and keys stay, unused; delete the keys on GitHub.
 - `claude-vm sync <repo>` brings GitHub's main into the VM; it stops, merging nothing, when main adds
   a settings file the VM holds as an empty `{}` stand-in, and says how to go on. When setup stops on a
   git folder "not the folder recorded" (moved or replaced), check it, then `sudo claude-vm
@@ -1000,6 +1025,9 @@ the line ending `pc-sync` in `~/.ssh/authorized_keys`).
   and the guard's own trips and weak alerts on the check they go to. The box's own check is never pinged for this.
   With `VM_HC_URL` it pings that check each hour nothing alerts, so a VM
   problem fixed lets it go up again and the next alert is seen.
+- `phone-down`: the phone sessions have been off for 2 hours with the VM up and no install or verify at work (hourly, so up
+  to an hour late). Once a day, with since when and the command: `repo-keys.sh back <repo>` while an update's new repos
+  are recorded, else `repo-keys.sh up` (install, verify, enable; both go on when the phone's connection drops).
 - To-do filing (A142) alerts, once a day each: `todo-waits-<code>` (an entry waits over 30 minutes, and for what),
   `todo-vm-read`, `todo-stale`, `todo-step` and `todo-off`: section 13, "To-dos without a tap".
 - `wifi-watchdog` (every 30 s) restarts Wi-Fi after `WIFI_RESTART_MIN` (7) minutes without the
@@ -1082,7 +1110,8 @@ letters from other alphabets (Cyrillic `а` for `a`) and other non-ASCII words (
 found); private branches other than main; the PC's unpushed work; file names. A check that still runs out of memory
 or past its 180 s (a slower box than measured) ends as `gate-error`: fail closed. A private repo's session (Kanri)
 can also leave its text where another repo's session reads it (`/tmp`, `/var/tmp`, `/dev/shm`, `~/.cache`: the
-sessions share one user); this step still checks what that session pushes, with the same misses. A false refusal has
+sessions share one user; Go's caches are not shared: each repo has its own, `~/.local/share/claude-go/<repo>`,
+writable only in that repo's sandbox); this step still checks what that session pushes, with the same misses. A false refusal has
 no override on the box: push that branch from the PC.
 
 A one-off test of a proxy that keeps the sign-in on the box (only fakes in the VM): `sudo

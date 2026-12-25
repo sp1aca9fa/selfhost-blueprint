@@ -712,10 +712,36 @@ s = u.spec_from_file_location("tf", sys.argv[1]); m = u.module_from_spec(s); s.l
 c = m.rows()
 for r in sys.argv[2:]: print(r, m.git_dir(c, r))`, join(GUEST, 'todo-file.py'), ...rows], { encoding: 'utf8', env });
   for (const p of [gc, pr2, py]) assert.equal(p.status, 0, p.stderr);
-  assert.equal(rows.length, 7);
+  assert.equal(rows.length, 9);
   assert.equal(pr2.stdout, gc.stdout);
   assert.equal(py.stdout, gc.stdout);
   for (const [list, gd] of Object.entries(GD)) assert.match(gc.stdout, new RegExp(`^${list} ${gd}$`, 'm'));
+});
+
+// kumo-vm: a private repo with its private/ a clone of its own inside (the shipped rows), as setup leaves both.
+test('kumo-vm: push requests from a Kumo worktree and from its private/ go to their own git folders; its list, a nested clone, is refused in a worktree and reached from the main checkout', () => {
+  layout();
+  const gd = { kumo: C('kumo/.git'), 'kumo-private': C('kumo/private/.git') };
+  for (const x of ['kumo', 'kumo/private']) { fs.mkdirSync(C(x), { recursive: true }); git(C(x), 'init', '-q'); commit(C(x), x); git(C(x), 'update-ref', 'refs/remotes/origin/main', 'HEAD'); }
+  git(C('kumo'), 'worktree', 'add', '-q', '-b', 'w', WT('kumo'));
+  const conf = join(GUEST, 'repos.conf');
+  const gc = spawnSync('bash', ['-c', `. "${join(GUEST, 'guest-common.sh')}" && REPOS_CONF="${conf}" && read_repos && for r in kumo kumo-private; do BASE_REPO=$r; base_git base; echo "$r $KG"; done`],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: T, GUEST_ROOT: GROOT } });
+  assert.equal(gc.stdout, `kumo ${gd.kumo}\nkumo-private ${gd['kumo-private']}\n`, gc.stderr);
+  for (const [cwd, repo] of [[WT('kumo'), 'kumo'], [C('kumo/private'), 'kumo-private']]) {
+    assert.equal(prAt(cwd, 'where').stdout, `${repo}\n`);
+    git(cwd, 'checkout', '-q', '-b', 'vm/fix'); commit(cwd, `${repo} fix`);
+    const p = prAt(cwd, repo, 'vm/fix');
+    assert.equal(p.status, 0, `${repo}: ${p.stderr}`);
+    const refs = gdo(gd[repo], 'for-each-ref', '--format=%(symref)', 'refs/box-push/');
+    assert.equal(refs, 'refs/heads/vm/fix', repo);
+  }
+  for (const x of Object.values(GD)) assert.equal(gdo(x, 'for-each-ref', 'refs/box-push/'), '', 'no other repo\'s');
+  const no = tf(WT('kumo'), ['new', 'step', 'W', 'From a worktree'], '');
+  assert.deepEqual([no.status !== 0, no.stderr.includes('no list reachable from here: put it in your reply')], [true, true], no.stderr);
+  const yes = tf(C('kumo'), ['new', 'step', 'W', 'From the main checkout'], '');
+  assert.equal(yes.status, 0, yes.stderr);
+  assert.equal(ENTRY.exec(yes.stdout)[3], 'kumo-private');
 });
 
 function setupEnv(extra) {

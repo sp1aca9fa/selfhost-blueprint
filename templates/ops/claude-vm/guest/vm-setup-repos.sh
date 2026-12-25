@@ -26,7 +26,10 @@ for x in .git-credentials .netrc .config/git/credentials; do [ ! -e "$H/$x" ] ||
 CLONES="$R/var/lib/claude-vm/clones"
 mkdir -p "$CLONES"
 # All checked before git runs in any of them.
+# A run cut short between a clone's rename and its stamp left .moving-<repo>, the inode of the git folder this script
+# made: that folder gets its stamp now. Any other one is refused.
 unstamped() { [ -e "$1" ] || [ -L "$1" ] || return 0; [ -f "$CLONES/${REPO[$i]}" ] && return 0
+  [ ! -L "$1" ] && [ "$(cat "$CLONES/.moving-${REPO[$i]}" 2>/dev/null)" = "$(stat -c %i -- "$1")" ] && { printf '%s\n' "$1" >"$CLONES/${REPO[$i]}"; rm -f -- "$CLONES/.moving-${REPO[$i]}"; return 0; }
   fail "$1 exists but vm-setup-repos did not clone it (no stamp in $CLONES): move $2 away and run again"; }
 for i in "${!REPO[@]}"; do
   [ "${KIND[$i]}" = private ] || continue
@@ -40,6 +43,27 @@ for i in "${!REPO[@]}"; do
     unstamped "$d/.git" "$d"
   fi
 done
+# clone_new <index> <folder>: cloned as claude in a new folder of its own in ~/code (.new-<repo>.*), then renamed to
+# <folder> (missing or empty) when complete, then stamped: a clone cut short never stands at <folder>, where a git
+# folder without a stamp would stop every later run. What an earlier cut left is removed. Fails with OUT set.
+clone_new() {
+  local r="${REPO[$1]}" t
+  OUT=""
+  # an earlier run's note (its rename failed) must not vouch for a folder a session makes there later
+  rm -f -- "$CLONES/.moving-$r" || fail "cannot remove $CLONES/.moving-$r"
+  asc /usr/bin/find -P "$CODE" -mindepth 1 -maxdepth 1 -name ".new-$r.??????" -exec /bin/rm -rf -- {} + || fail "cannot remove an unfinished clone of $r in $CODE"
+  t="$(asc /usr/bin/mktemp -d "$CODE/.new-$r.XXXXXX")" || fail "cannot make a folder in $CODE"
+  if OUT="$(GT=1800 gitc "$2" clone --quiet "$(alias_url "$1")" "$t/c" 2>&1)"; then
+    stat -c %i -- "$t/c/.git" >"$CLONES/.moving-$r" || fail "cannot write in $CLONES"
+    asc /bin/mkdir -p -- "${2%/*}" && asc /bin/mv -T -- "$t/c" "$2" || fail "cannot move the new clone of $r to $2 (above)"
+    printf '%s\n' "$2/.git" >"$CLONES/$r" || fail "cannot write in $CLONES"
+    rm -f -- "$CLONES/.moving-$r"
+    asc /bin/rm -rf -- "$t"
+    return 0
+  fi
+  asc /bin/rm -rf -- "$t"
+  return 1
+}
 # GitHub's own words when a read-only deploy key tries to push; any other failure proves nothing.
 RO='ERROR: The key you are authenticating with has been marked as read only.'
 # Submodule names and the ignored nested clones come from main's .gitmodules and .gitignore (fix 1a item 3).
@@ -73,10 +97,17 @@ for i in "${!REPO[@]}"; do
   else
     g="$d/.git"
     if [ ! -d "$g" ]; then
+      # Inside a private parent: only once that one is cloned (a folder there now would block its clone for good)
+      # and main ignores the path (guest-setup.sh could not look before the parent was here).
+      p="${PARENT[$i]}"
+      if [ -n "$p" ] && [ "$(repo_kind "$p")" = private ]; then
+        [ -d "$CODE/$p/.git" ] || { BAD+=("$i:its parent $p is not cloned yet"); continue; }
+        same_as_main "$CODE/$p"
+        gitc "$CODE/$p" -C "$CODE/$p" check-ignore -q -- "${SUB[$i]}/" || { BAD+=("$i:$p does not ignore ${SUB[$i]}/, where repos.conf puts it"); continue; }
+      fi
       [ ! -e "$d" ] || [ -z "$(ls -A "$d")" ] || fail "$d exists and is not a clone: move it away and run again"
-      out="$(GT=1800 gitc "$d" clone --quiet "$(alias_url "$i")" "$d" 2>&1)" || { BAD+=("$i:${out##*$'\n'}"); continue; }
+      clone_new "$i" "$d" || { BAD+=("$i:${OUT##*$'\n'}"); continue; }
       CHANGED=1
-      printf '%s\n' "$g" >"$CLONES/${REPO[$i]}"
       FRESH+=("$g")
     fi
     ensure_gitdir "$g" 1

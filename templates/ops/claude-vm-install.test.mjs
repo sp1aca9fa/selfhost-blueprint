@@ -43,6 +43,8 @@ const TM = 'c'.repeat(40);
 const TODOL = fs.readFileSync(join(VM, 'guest/todo.conf'), 'utf8').split('\n').map((l) => l.replace(/#.*/, '').trim()).filter(Boolean).map((l) => l.split(/\s+/)[0]);
 // the install's line when every list's copy and index name TM (the ssh fake's default todo-state answer)
 const TDONE = () => `claude-vm-install: to-do copies: ${TODOL.map((l) => `${l} ccccccc (2026-12-18 09:30 UTC)`).join(', ')}: copies and id indexes ok\n`;
+// kumo-vm finding 4: a line per repo of the example's RC_REPOS that the fixtures' three-repo conf lacks, on every run
+const NOTES = () => ['kanri', 'kumo'].map((x) => `claude-vm-install: ${x} is in the list but not in RC_REPOS: it has no phone session (to give it one: add it to RC_REPOS in ${r('etc/selfhost-box/claude-vm.conf')}, then vm-update again)\n`).join('');
 const FAKES = {
   id: 'case "${1:-}" in -un) echo "${FAKE_USER:-owner}" ;; *) echo "${FAKE_UID:-0}" ;; esac',
   getent: '[ "$2" = owner ] && echo "owner:x:1000:1000::/home/owner:/bin/bash" || { [ "$2" = claude-signin ] && [ -f "$FAKE/signin-user" ] && echo "claude-signin:x:990:990::/nonexistent:/usr/sbin/nologin"; } || { [ "$2" = claude-phone ] && [ -f "$FAKE/phone-user" ] && echo "claude-phone:x:991:991::/var/lib/claude-vm-phone:/bin/sh"; }',
@@ -557,7 +559,7 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   fs.rmSync(f('log'));
   const s0v = snap();
   // vm-bundle F2: not enabled, so the to-do step runs again (the sync, then the reads)
-  assert.deepEqual(install(), { code: 0, out: `${TDONE()}claude-vm-install: stage 1 done, run verify\n` });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}${TDONE()}claude-vm-install: stage 1 done, run verify\n` });
   assert.deepEqual(changes(), []);
   // all as it was but the sync's own run: its run record and the to-do keys (their UTC hour) written again
   const ran = (x) => Object.fromEntries(Object.entries(x).filter(([k]) => k !== `/${ST}/claude-vm-sync/.last-run` && !/^\/home\/owner\/\.local\/share\/claude-vm\/sync\/[^/]+\.todo$/.test(k)));
@@ -566,7 +568,7 @@ test('install: every stage 1 step in order, the VM defined as the plan says, the
   enable();
   const s1 = snap();
   const b = install();
-  assert.deepEqual(b, { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(b, { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.deepEqual(changes(), []);
   assert.deepEqual(snap(), s1);
   // G52: an install again after the guard's code or unit changed restarts the running guard (else it keeps
@@ -619,8 +621,8 @@ test('the guest step: guest/ and setup.env go to the VM and guest-setup.sh runs 
   // the same files: nothing runs; a dry run only reads the stamp
   fs.rmSync(f('log'));
   enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
-  assert.equal(install(['--dry-run']).out, 'claude-vm-install: dry run, nothing changed\n');
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
+  assert.equal(install(['--dry-run']).out, `${NOTES()}claude-vm-install: dry run, nothing changed\n`);
   assert.deepEqual(changes(), []);
   // RC_CAPACITY changes: setup.env differs, so it runs again with the new sha
   const conf = r('etc/selfhost-box/claude-vm.conf');
@@ -660,7 +662,7 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   enable();
   fs.rmSync(f('log'));
   fs.rmSync(f('todo-reads'));
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.equal(starts(), 0);
   assert.equal(read(f('todo-reads')), 'todo-state\n');
   // enabled, nothing changed, but kanri's index names another commit: 3 starts, 10 s apart, then a warning naming it,
@@ -670,7 +672,7 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   fs.rmSync(f('log'));
   let b = install();
   assert.equal(b.code, 0, b.out);
-  assert.equal(b.out, 'claude-vm-install: warning: to-do copies not current: kanri (its id index names ddddddd, its copy ccccccc) (sudo claude-vm sync-status)\n'
+  assert.equal(b.out, NOTES() + 'claude-vm-install: warning: to-do copies not current: kanri (its id index names ddddddd, its copy ccccccc) (sudo claude-vm sync-status)\n'
     + `claude-vm-install: to-do copies: ${TODOL.filter((l) => l !== 'kanri').map((l) => `${l} ccccccc (2026-12-18 09:30 UTC)`).join(', ')}: copies and id indexes ok\nclaude-vm-install: nothing to change\n`);
   assert.equal(starts(), 3);
   assert.deepEqual(read(f('sleeps')).split('\n').filter((l) => /^10 /.test(l)).length, 2);
@@ -695,7 +697,7 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   b = install();
   assert.equal(b.code, 0, b.out);
   assert.equal(starts(), 1);
-  assert.equal(b.out, `${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
+  assert.equal(b.out, `${NOTES()}${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
   // a new guest setup; the first start answers busy (no key for it): the next one makes them
   const conf = r('etc/selfhost-box/claude-vm.conf');
   fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
@@ -718,11 +720,11 @@ test('vm-bundle criterion 5: install runs the sync until each to-do copy and id 
   w(f('todo-state'), TODOL.map((l) => (l === 'kanri' ? 'todo-state kanri notcloned\n' : `todo-state ${l} ${TM} ${TM} - 2026-12-18 09:30 UTC\n`)).join(''));
   b = install();
   assert.equal(b.code, 0, b.out);
-  assert.match(b.out, /^claude-vm-install: to-do copies: selfhost-blueprint-private ccccccc \(2026-12-18 09:30 UTC\), saku-private ccccccc \(2026-12-18 09:30 UTC\): copies and id indexes ok\nclaude-vm-install: to-do copies not made yet: tora-collectors \(no main on the box yet\), kanri \(not cloned in the VM\)\n/m);
+  assert.match(b.out, /^claude-vm-install: to-do copies: selfhost-blueprint-private ccccccc \(2026-12-18 09:30 UTC\), saku-private ccccccc \(2026-12-18 09:30 UTC\), kumo-private ccccccc \(2026-12-18 09:30 UTC\): copies and id indexes ok\nclaude-vm-install: to-do copies not made yet: tora-collectors \(no main on the box yet\), kanri \(not cloned in the VM\)\n/m);
   // a done file left out (W171): its copy line says so
   w(r('home/owner/.local/share/claude-vm/sync/saku-private.todo'), `${TM} ${hr} ${g2}\nwithout ops/actions-done.md\n`);
   b = install();
-  assert.match(b.out, /saku-private ccccccc \(2026-12-18 09:30 UTC\) without ops\/actions-done\.md: copies and id indexes ok/);
+  assert.match(b.out, /saku-private ccccccc \(2026-12-18 09:30 UTC\) without ops\/actions-done\.md, kumo-private ccccccc \(2026-12-18 09:30 UTC\): copies and id indexes ok/);
   // a dry run, not enabled: no sync, no read
   fs.rmSync(f('log'));
   fs.rmSync(f('todo-reads'));
@@ -820,11 +822,11 @@ test('W149: a stale mark is removed with no reboot, no mark no reboot; a failed 
   w(MARK(), '11111111-2222-4333-8444-555555555555\n');
   fs.rmSync(f('log'));
   const a = install();
-  assert.deepEqual(a, { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(a, { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.equal(reboots(), 0);
   assert.ok(!fs.existsSync(MARK()));
   assert.ok(log().some((l) => /sudo rm -f \/var\/lib\/claude-vm\/reboot-pending$/.test(l)));
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.equal(reboots(), 0);
   w(MARK(), `${bootNow()}\n`);
   w(f('mark-rc'), '1');
@@ -1244,6 +1246,138 @@ test('refusals change nothing: busy (75), trial kernel, no kvm, not root, unknow
   assert.match(install().out, /the box tooling is missing/);
 });
 
+// kumo-vm (plan part A, review findings 2-4): a list with a repo the box lacks, and RC_REPOS, only ever change together.
+const CONF = 'etc/selfhost-box/claude-vm.conf', ILIST = `${LIB}/claude-vm/guest/repos.conf`;
+const setRc = (v) => w(r(CONF), read(r(CONF)).replace(/^RC_REPOS=.*$/m, `RC_REPOS="${v}"`));
+const rcOf = () => read(r(CONF)).match(/^RC_REPOS=(.*)$/m)[1];
+const befores = () => fs.readdirSync(r('etc/selfhost-box')).filter((x) => x.startsWith('claude-vm.conf.'));
+const THREE = 'selfhost-blueprint tora-v2 saku';
+// a box installed with the four repos, RC_REPOS as given; then the logs start anew
+const four = (rc = THREE) => {
+  const a = install();
+  assert.equal(a.code, 0, a.out);
+  enable();
+  w(r(ILIST), read(r(ILIST)).split('\n').filter((l) => !/\/kumo/.test(l)).join('\n'));
+  setRc(rc);
+  w(f('log'));
+};
+// this folder as `repo-keys.sh without kumo` leaves it on the box
+const without = () => {
+  const d = join(T, 'src-without/claude-vm-src');
+  fs.cpSync(VM, d, { recursive: true });
+  fs.symlinkSync(join(OPS, 'box'), join(T, 'src-without/box'));
+  for (const x of ['repos.conf', 'todo.conf']) w(join(d, 'guest', x), read(join(d, 'guest', x)).split('\n').filter((l) => !/^(\S+\/)?kumo/.test(l)).join('\n'));
+  return (args = []) => {
+    const p = spawnSync(...capped(120, join(ALLOW, 'bash'), [join(d, 'install.sh'), ...args]), { encoding: 'utf8', input: '', env: ENV({}), timeout: 130000 });
+    return { code: p.status, out: p.stdout + p.stderr };
+  };
+};
+const ADDS = 'claude-vm-install: FAIL: this list adds kumo kumo-private: nothing changed; run the same vm-update line again (it makes their keys first)';
+
+test('kumo-vm: a list that adds a repo is refused without --new-repos, first of all and with nothing changed; the same list and a first install are not', () => {
+  assert.ok(!/adds/.test(installed().out), 'a first install');
+  enable();
+  assert.equal(tail(install().out), 'claude-vm-install: nothing to change', 'the same list');
+  four();
+  const s0 = snap();
+  w(f('rsync')); // busy too: the refusal comes before it, so an older vm-update never waits 10 minutes on it
+  const a = install();
+  assert.equal(a.code, 1, a.out);
+  assert.equal(a.out.trimEnd(), ADDS);
+  assert.ok(!a.out.includes('run install again once it ends'));
+  assert.deepEqual(snap(), s0);
+  assert.deepEqual(changes(), []);
+  fs.rmSync(f('rsync'));
+  const d = install(['--dry-run']);
+  assert.equal(d.code, 0, d.out);
+  assert.match(d.out, /^claude-vm-install: a real install stops here: this list adds kumo kumo-private: /m);
+  assert.deepEqual(snap(), s0);
+});
+
+test('kumo-vm: --new-repos adds the new repo to RC_REPOS after every refusal: one line changed, the old conf beside it, one the owner took out stays out', () => {
+  four();
+  w(f('rsync'));
+  const s0 = snap(), c0 = read(r(CONF));
+  const b = install(['--new-repos']);
+  assert.equal(b.code, 75, b.out);
+  assert.deepEqual(snap(), s0, 'refused as busy: RC_REPOS untouched');
+  fs.rmSync(f('rsync'));
+  const d = install(['--new-repos', '--dry-run']);
+  assert.equal(d.code, 0, d.out);
+  assert.deepEqual(snap(), s0);
+  fs.chmodSync(r(CONF), 0o640);
+  const a = install(['--new-repos']);
+  assert.equal(a.code, 0, a.out);
+  assert.equal(rcOf(), `"${THREE} kumo"`);
+  assert.equal(read(r(CONF)), c0.replace(/^RC_REPOS=.*$/m, `RC_REPOS="${THREE} kumo"`), 'no other line');
+  assert.equal(fs.statSync(r(CONF)).mode & 0o777, 0o640, 'its mode kept');
+  assert.equal(befores().length, 1);
+  assert.match(befores()[0], /^claude-vm\.conf\.before-\d{8}-\d{6}$/);
+  assert.equal(read(r(`etc/selfhost-box/${befores()[0]}`)), c0);
+  assert.match(a.out, /^claude-vm-install: kanri is in the list but not in RC_REPOS: it has no phone session /m);
+  assert.ok(!/kumo is in the list but not/.test(a.out));
+  assert.equal(read(r(ILIST)), read(join(VM, 'guest/repos.conf')));
+  const tar = spawnSync('tar', ['-xOf', f('guest.tar'), './setup.env'], { encoding: 'utf8' }).stdout;
+  assert.match(tar, new RegExp(`^RC_REPOS="${THREE} kumo"$`, 'm'), 'the VM gets it in the same install');
+  // again: no write, no second copy
+  enable();
+  const e = install(['--new-repos']);
+  assert.equal(tail(e.out), 'claude-vm-install: nothing to change', e.out);
+  assert.equal(befores().length, 1);
+  // taken out by hand while the list stays: never put back, said in every run
+  setRc(THREE);
+  const g = install(['--new-repos']);
+  assert.equal(rcOf(), `"${THREE}"`);
+  assert.match(g.out, /^claude-vm-install: kumo is in the list but not in RC_REPOS: it has no phone session \(to give it one: add it to RC_REPOS in \S+, then vm-update again\)$/m);
+  assert.match(install().out, /^claude-vm-install: kumo is in the list but not in RC_REPOS/m, 'without --new-repos too');
+});
+
+test('kumo-vm: an RC_REPOS the list does not hold stops the install before any change; the list without kumo takes it out only with --new-repos', () => {
+  installed();
+  enable();
+  setRc(`${THREE} kumo`);
+  assert.equal(install().code, 0);
+  enable();
+  const bare = without();
+  w(f('log'));
+  const s0 = snap();
+  const a = bare();
+  assert.equal(a.code, 1, a.out);
+  assert.match(tail(a.out), /^claude-vm-install: FAIL: RC_REPOS in \S+ names kumo, which this install's repos\.conf does not list as a repo of its own: nothing changed /);
+  assert.deepEqual(snap(), s0);
+  assert.deepEqual(changes(), []);
+  w(f('rsync'));
+  assert.equal(bare(['--new-repos']).code, 75);
+  assert.deepEqual(snap(), s0, 'busy: RC_REPOS and the list as they were');
+  fs.rmSync(f('rsync'));
+  const b = bare(['--new-repos']);
+  assert.equal(b.code, 0, b.out);
+  assert.equal(rcOf(), `"${THREE}"`);
+  assert.ok(!/kumo/.test(read(r(ILIST))));
+  // its next plain list puts it back: both changes together again
+  enable();
+  assert.equal(install(['--new-repos']).code, 0);
+  assert.equal(rcOf(), `"${THREE} kumo"`);
+  // cut between the conf and the list: taking it out still works
+  w(r(ILIST), read(r(ILIST)).split('\n').filter((l) => !/\/kumo/.test(l)).join('\n'));
+  assert.equal(bare(['--new-repos']).code, 0);
+  assert.equal(rcOf(), `"${THREE}"`);
+  // a name no list knows, a nested repo, an odd line, nothing left: refused, nothing changed
+  for (const [rc, re, args] of [[`${THREE} nosuch`, /names nosuch,/, ['--new-repos']], [`${THREE} kumo-private`, /names kumo-private,/, []], ['kumo', /would become ''/, ['--new-repos']]]) {
+    setRc(rc);
+    const s1 = snap(), x = bare(args);
+    assert.equal(x.code, 1, x.out);
+    assert.match(tail(x.out), re);
+    assert.deepEqual(snap(), s1);
+  }
+  setRc(THREE);
+  w(r(CONF), read(r(CONF)).replace(/^RC_REPOS=.*$/m, `RC_REPOS="${THREE}"\nRC_REPOS="$RC_REPOS"`));
+  const s2 = snap(), y = install(['--new-repos']);
+  assert.equal(y.code, 1, y.out);
+  assert.match(tail(y.out), /is not one plain line RC_REPOS="\.\.\.": nothing changed; make it RC_REPOS="selfhost-blueprint tora-v2 saku kumo" by hand/);
+  assert.deepEqual(snap(), s2);
+});
+
 test('refuses a VM_SUBNET that overlaps a host network: an address, a wider route, Tailscale table, or unreadable routes', () => {
   const cases = [
     [ADDR + '6: eth0    inet 192.168.123.7/24 scope global eth0\n', ROUTES, /overlaps the host's network 192\.168\.123\.7\/24/],
@@ -1278,7 +1412,7 @@ test('the disk caps: a conf change is set on the domain (saved config, and live 
   assert.equal(read(io), 'total_bytes_sec: 157286400\nread_bytes_sec : 0\ntotal_iops_sec : 3000\n');
   fs.rmSync(f('log'));
   enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   w(conf, read(conf).replace(/^VM_IO_IOPS=.*$/m, 'VM_IO_IOPS=1500'));
   const d = install(['--dry-run']);
   assert.equal(d.code, 0, d.out);
@@ -1289,7 +1423,7 @@ test('the disk caps: a conf change is set on the domain (saved config, and live 
   assert.equal(a.code, 0, a.out);
   assert.ok(log().includes('virsh blkdeviotune claude-vm vda --total-bytes-sec 157286400 --total-iops-sec 1500 --config --live'), log().join('\n'));
   assert.equal(read(io), 'total_bytes_sec: 157286400\nread_bytes_sec : 0\ntotal_iops_sec : 1500\n');
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   // the VM shut off: the saved config only
   w(f('dom/claude-vm/state'), 'shut off\n');
   w(conf, read(conf).replace(/^VM_IO_BYTES_SEC=.*$/m, 'VM_IO_BYTES_SEC=104857600'));
@@ -1365,7 +1499,7 @@ test('refuses another libvirt domain, a claude-vm unlike the conf (prints the di
   w(conf7, c7);
   w(f('net/claude-vm/xml'), xml);
   fs.rmSync(f('log'));
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.deepEqual(Object.keys(snap()).sort(), Object.keys(s0).sort());
 });
 
@@ -1536,7 +1670,7 @@ test('install adds the wall script to libvirtd\'s AppArmor local profile once an
   assert.ok(i >= 0 && i < L.findIndex((l) => l.startsWith('virt-install ')), L.join('\n'));
   fs.rmSync(f('log'));
   enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   const u = install(['--uninstall']);
   assert.equal(u.code, 0, u.out);
   assert.equal(read(AAL), '# Site-specific additions and overrides for usr.sbin.libvirtd\n/srv/owner-rule r,\n');
@@ -2431,7 +2565,7 @@ test('claude-vm sync-status: each line kind in words; a failing direction, no st
   assert.match(none.out, /^last run: none recorded \(systemctl status claude-vm-sync\.timer\)\nselfhost-blueprint: no status yet\n/);
   w(r(`${SY}/.last-run`), `last-run ${now - 30} 12\n`);
   const ok = (rp) => w(r(`${SY}/${rp}`), `dir gh ok ${now - 40}\ndir vm-main ok ${now - 40}\ndir vm-in ok ${now - 40}\ndir vm-out ok ${now - 40}\nlast-ok gh ${now - 40}\n`);
-  for (const rp of ['selfhost-blueprint', 'tora-v2', 'saku', 'kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private']) ok(rp);
+  for (const rp of ['selfhost-blueprint', 'tora-v2', 'saku', 'kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private', 'kumo', 'kumo-private']) ok(rp);
   const a = cli(['sync-status']);
   assert.equal(a.code, 0, a.out);
   assert.match(a.out, /^last run: 30 s ago, took 12 s\nselfhost-blueprint:\n  gh: ok, 40 s ago\n  vm-main: ok/);
@@ -2474,12 +2608,12 @@ test('claude-vm sync-keys: a key per private repo made once and printed with its
   installed();
   fs.symlinkSync(which('git'), join(ALLOW, 'git'));
   const own = { env: { FAKE_UID: '1000' } }, ks = r('home/owner/.ssh');
-  const PRIV = ['kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private'];
+  const PRIV = ['kanri', 'selfhost-blueprint-private', 'tora-collectors', 'saku-private', 'kumo', 'kumo-private'];
   assert.match(cli(['sync-keys']).out, /run as owner, not root or sudo/);
   const a = cli(['sync-keys'], own);
   assert.equal(a.code, 0, a.out);
   const lines = a.out.trimEnd().split('\n');
-  assert.equal(lines.length, 8, a.out);
+  assert.equal(lines.length, 12, a.out);
   PRIV.forEach((rp, i) => {
     assert.equal(lines[2 * i], `${rp}: on https://github.com/sp1aca9fa/${rp}/settings/keys/new add, titled claude-vm-sync, with Allow write access off:`);
     assert.equal(lines[2 * i + 1], `  ${read(join(ks, `claude-vm-sync-gh-${rp}.pub`)).trim()}`);
@@ -2512,17 +2646,19 @@ k=""; kh=""; while [ $# -gt 1 ]; do case "$1" in -F) shift 2 ;; -i) k="$2"; shif
 [[ "$2" =~ ^git-upload-pack\\ \\'(sp1aca9fa/[a-z-]+\\.git)\\'$ ]] || exit 1
 exec git upload-pack "$FAKE/gh/\${BASH_REMATCH[1]}"`);
   w(join(ks, 'claude-vm-sync-gh-kanri.pub'), read(join(ks, 'claude-vm-sync-gh-tora-collectors.pub')));
-  for (const rp of ['kanri', 'selfhost-blueprint-private', 'saku-private']) w(f(`added-claude-vm-sync-gh-${rp}`));
+  for (const rp of ['kanri', 'selfhost-blueprint-private', 'saku-private', 'kumo', 'kumo-private']) w(f(`added-claude-vm-sync-gh-${rp}`));
   const c = cli(['sync-keys', '--check'], own);
   assert.equal(c.code, 1, c.out);
   assert.equal(c.out, `kanri: ok, ${ks}/claude-vm-sync-gh-kanri reads sp1aca9fa/kanri
 selfhost-blueprint-private: ok, ${ks}/claude-vm-sync-gh-selfhost-blueprint-private reads sp1aca9fa/selfhost-blueprint-private
 tora-collectors: FAIL: ${ks}/claude-vm-sync-gh-tora-collectors does not read sp1aca9fa/tora-collectors (git@github.com: Permission denied (publickey).): add it on GitHub (claude-vm sync-keys)
 saku-private: ok, ${ks}/claude-vm-sync-gh-saku-private reads sp1aca9fa/saku-private
+kumo: ok, ${ks}/claude-vm-sync-gh-kumo reads sp1aca9fa/kumo
+kumo-private: ok, ${ks}/claude-vm-sync-gh-kumo-private reads sp1aca9fa/kumo-private
 `);
   // each key alone: no agent, batch mode, its own file
   const gl = log().filter((x) => x.startsWith('ssh ') && x.includes('git@github.com'));
-  assert.equal(gl.length, 4);
+  assert.equal(gl.length, 6);
   for (const l of gl) assert.match(l, /-F \/dev\/null -i \S+\/claude-vm-sync-gh-\S+ -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes .* -o IdentityAgent=none -o BatchMode=yes /);
   w(f('added-claude-vm-sync-gh-tora-collectors'));
   assert.equal(cli(['sync-keys', '--check'], own).code, 0);
@@ -3386,8 +3522,10 @@ test('claude-vm verify: staged first, the walls each way, the attack checks in t
   fs.rmSync(f('log'));
   assert.ok(!fs.existsSync(r(`${ST}/claude-vm-enabled`)));
   assert.ok(!fs.existsSync(r('run/selfhost-box/claude-vm-check.pause')));
+  w(r(`${ST}/claude-vm-new-repos`), 'kumo\n'); // kumo-vm: what an update brought is in now, also after an enable by hand
   const e = cli(['enable'], root);
   assert.deepEqual(e, { code: 0, out: "the phone terminal stays off: verify's term checks did not pass (phone-route-off)\nenabled 3 units\n" });
+  assert.ok(!fs.existsSync(r(`${ST}/claude-vm-new-repos`)));
   // claude-vm-check's hourly sign-in and unit checks start now; the next verify stops them
   assert.match(read(r(`${ST}/claude-vm-enabled`)), /^time=\d+ mode=login\n$/);
   assert.ok(sshLog().at(-1).endsWith(` ${UOFF(`${TMU} ${TERMU}`)} && ${UON(RCU)}`), sshLog().at(-1));
@@ -4002,7 +4140,7 @@ test('W118.1: the appliance is built into appliance.new and self-tested there (t
   assert.ok(log().indexOf(mkLines()[0]) < log().indexOf(st[0]), 'built before the self-test');
   // a re-run: not built again, nothing to change, the appliance in use self-tested
   fs.rmSync(f('log'));
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   assert.deepEqual(mkLines(), []);
   st = cageLines();
   assert.equal(st.length, 2, log().join('\n'));
@@ -4029,7 +4167,7 @@ test('W118.1: the appliance is built into appliance.new and self-tested there (t
   rebuilt();
   assert.equal(mkLines().length, 1, 'the change during the build is seen');
   fs.rmSync(f('log'));
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   // W118 triage 1 item 5: any other time than the status file's (here .version 1 h after it): built again
   const sv = Number(mtimeNs(r('var/lib/dpkg/status')) / 1000000n) / 1000 + 3600;
   fs.utimesSync(join(APPL, '.version'), sv, sv);
@@ -4139,7 +4277,7 @@ test('W118.2: the appliance and its self-test come last: a failed self-test on a
   fs.rmSync(f('gf-run-fail'));
   installed();
   enable();
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   const conf = r('etc/selfhost-box/claude-vm.conf');
   fs.writeFileSync(conf, read(conf).replace(/^RC_CAPACITY=2$/m, 'RC_CAPACITY=3'));
   w(f('gf-run-fail'));
@@ -4149,7 +4287,7 @@ test('W118.2: the appliance and its self-test come last: a failed self-test on a
   fs.rmSync(f('log'));
   const b = install();
   assert.equal(b.code, 0, b.out);
-  assert.equal(b.out, `${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
+  assert.equal(b.out, `${NOTES()}${TDONE()}claude-vm-install: stage 1 done, run verify\n`);
   assert.deepEqual(changes(), []);
 });
 
@@ -4226,7 +4364,7 @@ test('W114: libguestfs-tools in its own apt call without recommends; conntrack c
   // a re-run: nothing to change (the counter on, the drop-ins equal)
   fs.rmSync(f('log'));
   enable(); // W118 triage 1 item 1: verified and enabled, so a re-run has nothing to change
-  assert.deepEqual(install(), { code: 0, out: 'claude-vm-install: nothing to change\n' });
+  assert.deepEqual(install(), { code: 0, out: `${NOTES()}claude-vm-install: nothing to change\n` });
   // the journald drop-in changed by hand: put back, journald restarted
   w(r(JD), '[Journal]\nSystemMaxUse=1G\n');
   fs.rmSync(f('log'), { force: true });
@@ -4691,7 +4829,7 @@ test('vm-bundle approach 2 fix 1 item 1 (d): enabled, nothing changed, to-do rea
     fs.rmSync(f('log'));
     const a = install();
     assert.equal(a.code, 0, a.out);
-    assert.equal(a.out, `${LEFTI}\nclaude-vm-install: warning: to-do copies not brought up to date: another install is under way (no sync started for it); run install again once it ends\nclaude-vm-install: nothing to change\n`);
+    assert.equal(a.out, `${NOTES()}${LEFTI}\nclaude-vm-install: warning: to-do copies not brought up to date: another install is under way (no sync started for it); run install again once it ends\nclaude-vm-install: nothing to change\n`);
     assert.ok(!log().some((l) => /^systemctl (start|enable --now) claude-vm-sync\.(timer|service)$/.test(l)), log().join('\n'));
     assert.ok(!lines('active').includes('claude-vm-sync.timer'));
   } finally { undo(); }
@@ -4882,7 +5020,7 @@ test('vm-bundle approach 2 fix 2 item 3: leaving the timer to another install st
     const t0 = Math.floor(Date.now() / 1000);
     const a = install();
     assert.equal(a.code, 0, a.out);
-    assert.equal(a.out, `${LEFTI}\nclaude-vm-install: nothing to change\n`);
+    assert.equal(a.out, `${NOTES()}${LEFTI}\nclaude-vm-install: nothing to change\n`);
     assert.ok(!log().some((l) => /^ssh .*claude-vm\.new/.test(l)), log().join('\n'));
     assert.ok(!log().some((l) => /^systemctl (start|enable --now) claude-vm-sync\.(timer|service)$/.test(l)), log().join('\n'));
     assert.ok(!lines('active').includes('claude-vm-sync.timer'));

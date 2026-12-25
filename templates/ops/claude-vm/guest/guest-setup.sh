@@ -547,6 +547,16 @@ for x in .config .claude .cache .npm .local/share/pnpm .local/bin .local/share/c
 done
 for x in .config .cache .npm .local .local/share .local/share/pnpm .local/bin .local/share/claude; do fix claude 755 "$H/$x"; done
 fix claude 700 "$H/.claude"
+# kumo-vm F4: a folder per top-level repo for its Go caches (vm-settings.py lets only that repo's sessions write it).
+go=(.local/share/claude-go)
+for i in "${!REPO[@]}"; do [ -n "${PARENT[$i]}" ] || go+=(".local/share/claude-go/${REPO[$i]}"); done
+for x in "${go[@]}"; do
+  [ ! -L "$H/$x" ] || fail "$CH/$x is a link"
+  if [ -e "$H/$x" ]; then
+    [ -d "$H/$x" ] && [[ "$(stat -c '%U %a' "$H/$x")" == "claude "* ]] || fail "$CH/$x is not a folder of claude's own: remove it and run setup again"
+  else CHANGED=1; asc /bin/mkdir "$H/$x"; fi
+  fix claude 755 "$H/$x"
+done
 for x in .config/git .ssh; do
   [ -d "$H/$x" ] && [ ! -L "$H/$x" ] || { CHANGED=1; rm -f "$H/$x"; mkdir "$H/$x"; }
   fix root 755 "$H/$x"
@@ -633,7 +643,8 @@ $PXC"
       gitc "$p" -C "$p" submodule init --quiet -- "${SUB[$i]}" || fail "git submodule init failed in ${PARENT[$i]}"
       gitc "$p" -C "$p" config "submodule.$m.url" "$want" || fail "cannot set the submodule's address in ${PARENT[$i]}"
     fi
-  else
+  # A private parent vm-setup-repos has not cloned yet (no stamp: no git runs there): it checks this before its nested clone.
+  elif [ "$(repo_kind "${PARENT[$i]}")" = public ] || { [ -f "$R/var/lib/claude-vm/clones/${PARENT[$i]}" ] && [ -d "$p/.git" ]; }; then
     gitc "$p" -C "$p" check-ignore -q -- "${SUB[$i]}/" || fail "${PARENT[$i]} ignores nothing at ${SUB[$i]} and repos.conf names no submodule there: a clone there would show as new files"
   fi
 done

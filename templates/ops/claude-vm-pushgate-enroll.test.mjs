@@ -548,6 +548,15 @@ test('K1 keys: one ed25519 key per repo made by claude-push (0600, in a 0700 fol
   assert.deepEqual(fs.readFileSync(keyFile(root, 'saku')), before);
 });
 
+test('kumo-vm: the pusher\'s own list is the shipped repos.conf, both Kumo repos in it, a write key for each', () => {
+  assert.equal(k.pyfn("[x for x in m.host_repos(type('B', (), dict(root='', trust=m.os.geteuid()))()) if 'kumo' in x[1]]"),
+    "[('sp1aca9fa/kumo', 'kumo'), ('sp1aca9fa/kumo-private', 'kumo-private')]");
+  const root = keysRoot('example/kumo private\nexample/kumo-private private kumo private\n');
+  const p = k.py(['--test-root', root, 'keys']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual([...p.stdout.matchAll(/add at: (\S+)/g)].map((m) => m[1]), ['kumo', 'kumo-private'].map((r) => `https://github.com/example/${r}/settings/keys/new`));
+});
+
 test('K2 keys: a key file that is not the pusher\'s 0600 ed25519 key is a FAIL and left as it is', () => {
   const root = keysRoot('example/saku private\n');
   const f = keyFile(root, 'saku');

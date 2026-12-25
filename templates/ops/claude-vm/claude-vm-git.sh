@@ -167,14 +167,16 @@ trust_why() {
   # claude-global: the private repo's global rules, every machine's ~/.claude/CLAUDE.md (vm-parity F-10, R-2)
   if path_in "$p" .github claude claude-global tools templates/ops ops || [ "$p" = docs/agents.md ]; then echo "a trust path"; return; fi
   if s="$(seg_in "$p" .claude .github hooks .husky .githooks .vscode .idea .devcontainer .git)"; then echo "a trust folder ($s)"; return; fi
+  # Go builds from a vendor folder instead of the modules go.sum names
+  if seg_in "$p" vendor >/dev/null; then echo "a dependency folder (vendor)"; return; fi
   case "${p##*/}" in
     .gitmodules | .gitattributes | .lfsconfig | .mcp.json | claude.md | claude.local.md | agents.md | codeowners | .npmrc | .pnpmfile.cjs | \
       .yarnrc | .yarnrc.yml | .envrc | mise.toml | .mise.toml | .pre-commit-config.yaml | lefthook.yml | lefthook.yaml | .lefthook.yml | \
       .lefthook.yaml | lefthook-local.yml | *settings*.json | *.code-workspace) echo "a trust file"; return ;;
     # A dependency change runs install scripts as the owner at the box's next self-update (main session's
     # call after C4): it lands from the PC.
-    package.json | pnpm-lock.yaml | package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-workspace.yaml | .nvmrc | .node-version)
-      echo "a dependency file"; return ;;
+    package.json | pnpm-lock.yaml | package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-workspace.yaml | .nvmrc | .node-version | \
+      go.mod | go.sum | go.work | go.work.sum) echo "a dependency file"; return ;;
   esac
 }
 # each_why <repo> <path>: what each commit of a vm/ branch may not change: what loads or runs at checkout, at a

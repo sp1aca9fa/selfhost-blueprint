@@ -148,7 +148,8 @@ if top == "/":
 }
 
 # repos.conf: "<owner/repo> public|private [<parent> <path> [<submodule name>]]". Fills SLUG REPO KIND PARENT
-# SUB MOD (one index per line). A public repo is top-level; a parent is a public repo listed above it.
+# SUB MOD (one index per line). A public repo is top-level; a parent is a top-level repo listed above it: a public
+# one, or a private one for a clone it ignores (no submodule name: a private parent is not cloned before its key works).
 read_repos() {
   local slug kind parent sub mod extra n=0 i ok
   SLUG=() REPO=() KIND=() PARENT=() SUB=() MOD=()
@@ -164,8 +165,8 @@ read_repos() {
       [ "$kind" = private ] && [[ "$sub" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && [[ "/$sub/" != */../* && "/$sub/" != */./* ]] ||
         fail "$REPOS_CONF line $n: only a private repo sits inside another, at a plain relative path"
       ok=0
-      for i in "${!REPO[@]}"; do [ "${REPO[$i]}" = "$parent" ] && [ -z "${PARENT[$i]}" ] && [ "${KIND[$i]}" = public ] && ok=1; done
-      [ "$ok" = 1 ] || fail "$REPOS_CONF line $n: parent '$parent' is not a public repo listed above"
+      for i in "${!REPO[@]}"; do [ "${REPO[$i]}" = "$parent" ] && [ -z "${PARENT[$i]}" ] && { [ "${KIND[$i]}" = public ] || [ -z "$mod" ]; } && ok=1; done
+      [ "$ok" = 1 ] || fail "$REPOS_CONF line $n: parent '$parent' is not a top-level repo listed above (a submodule's: a public one)"
     fi
     for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "${slug#*/}" ] || fail "$REPOS_CONF line $n: ${slug#*/} is listed twice"; done
     # the hook dispatcher's two reserved first arguments (vm-parity): a repo by that name would be ambiguous there
@@ -225,6 +226,8 @@ todo_dirs() {
   install -d -m 755 "$y" && chmod 755 "$y" || fail "cannot make ${y#"$R"}"
   find -P "$y" -mindepth 1 -maxdepth 1 ! -type d \( -name '*.json' -o -name '.*.json.new' \) -delete || fail "cannot remove the old flat id indexes in ${y#"$R"}"
 }
+# repo_kind <repo>: public or private, from repos.conf. Needs read_repos.
+repo_kind() { local i; for i in "${!REPO[@]}"; do [ "${REPO[$i]}" != "$1" ] || { echo "${KIND[$i]}"; return 0; }; done; }
 repo_dir() { if [ -z "${PARENT[$1]}" ]; then echo "$CODE/${REPO[$1]}"; else echo "$CODE/${PARENT[$1]}/${SUB[$1]}"; fi; }
 # Submodules come from main's .gitmodules, never the working tree's, which a session can edit (fix 1a item 3).
 # main_has <repo dir> <file>: main holds that file. A git timeout is no answer: FAIL (W98 fix 1 item 3).

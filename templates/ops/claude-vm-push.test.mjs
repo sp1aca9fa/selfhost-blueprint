@@ -282,6 +282,8 @@ test('box-push refuses every trust path, with no override and nothing pushed', (
     'lefthook.yml', '.pre-commit-config.yaml', 'x.code-workspace',
     'package.json', 'apps/web/package.json', 'pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'pkg/yarn.lock',
     'pnpm-workspace.yaml', '.nvmrc', 'tools2/.node-version', 'Package.JSON', 'sub/.npmrc',
+    // kumo-vm L3: Go's
+    'go.mod', 'cmd/x/go.mod', 'go.sum', 'go.work', 'go.work.sum', 'vendor/modules.txt', 'cmd/x/vendor/a.example/b/b.go',
   ];
   const app = vmdir('app');
   const c2 = g(app, 'rev-parse', 'main');
@@ -316,6 +318,8 @@ test('box-push refuses every trust path, with no override and nothing pushed', (
   });
   const pj = cases.indexOf('apps/web/package.json');
   assert.match(push(['app', `t${pj}`]).out, /^[0-9a-f]{12}: apps\/web\/package\.json: a dependency file$/m);
+  for (const [x, why] of [['go.mod', 'a dependency file'], ['cmd/x/vendor/a.example/b/b.go', 'a dependency folder (vendor)']])
+    assert.ok(push(['app', `t${cases.indexOf(x)}`]).out.includes(`: ${x}: ${why}\n`), x);
   const u = push(['app', 'undo']);
   assert.equal(tail(u.out), 'box-push: FAIL: trust paths in undo: nothing pushed');
   assert.match(u.out, /^[0-9a-f]{12}: tools\/tmp\.mjs: a trust path$/m);

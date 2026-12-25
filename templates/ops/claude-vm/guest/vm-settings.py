@@ -376,6 +376,11 @@ def main(argv):
         for name, kind, parent, sub, mod in repos(conf):
             if parent is None:
                 own = json.loads(json.dumps(phone))
+                # kumo-vm F4: Go's caches per repo (guest-setup.sh makes the folder), so no other repo's sandbox can
+                # change what this one's build runs. Not in the managed file: its env would win over this one.
+                go = f"/home/claude/.local/share/claude-go/{name}"
+                own.setdefault("env", {}).update(GOMODCACHE=f"{go}/mod", GOCACHE=f"{go}/build")
+                own["sandbox"].setdefault("filesystem", {}).setdefault("allowWrite", []).append(go)
                 if todo:
                     # A142: <todo>-more/<L> (its reports and builds) only for L's own repo, never by a share
                     paths = [f"{todo}/{x}" for x in lists.get(name, [])] + [f"{todo}-more/{x}" for x in mine.get(name, [])]

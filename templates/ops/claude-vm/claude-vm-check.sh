@@ -22,7 +22,7 @@
 #     NRestarts (up 3 or more since the last hourly sample alerts); a restart of the VM its updates wait for (an
 #     alert, again after 7 days); the bundles (newest over 36 h old, or
 #     the last run's FAIL, a branch it skipped); the other timers' last runs (wifi-watchdog 5 min,
-#     backups-check and cloud-rules-check 26 h).
+#     backups-check and cloud-rules-check 26 h); the phone sessions off for 2 h, no install or verify at work.
 #  5. Once per boot, 10 min after it, with the VM running: `claude-vm wall-check` (the walls from inside).
 #  6. The branch sync (W111): its status files, the timer and the PC's contact (section 6 below).
 #  0. With PUSHGATE=on (W99), first, every minute: the push gate's Serve state and its check-state file
@@ -407,6 +407,27 @@ if [ "$HOURLY" = 1 ]; then
   elif [ ! -f "$R/etc/systemd/system/claude-vm-sync.timer" ]; then SYT=none
   elif [ "$se" = 0 ] && [ ! -e "$STATE/claude-vm-guest-sha" ]; then SYT=unset
   else SYT=off; fi
+fi
+
+# kumo-vm F3: the phone sessions down (an update that stopped after verify took the mark away). $PHD: when a run first
+# saw $VMENABLED missing, kept over a reboot, removed by any run that finds it. $NRS: the sessions were enabled once.
+# Hourly, missing for 2 h with the VM up: an alert, held under an install (INST held or odd) and verify's mark.
+PHD="$STATE/claude-vm-phone-down"
+if [ -e "$VMENABLED" ] || [ -z "${RC_REPOS:-}" ]; then rm -f "$PHD"
+elif [ -e "$NRS" ]; then
+  x="$(val "$PHD")" && [ "$x" -le "$NOW" ] || { x="$NOW"; put "$PHD" "$x"; } # none, odd or ahead of the clock: from now
+  v="$(stat -c %Y "$CHECKVERIFY" 2>/dev/null)" || v=""
+  if [ "$HOURLY" = 1 ] && [ "$ST" = running ] && [ $((NOW - x)) -ge 7200 ] && { [ "$INST" = free ] || [ "$INST" = long ]; } &&
+    ! { num "$v" && [ "$NOW" -ge "$v" ] && [ $((NOW - v)) -lt 1800 ]; }; then
+    how="" NEWR="$STATE/claude-vm-new-repos" # the repos an update added and has not finished, one a line
+    if [ -f "$NEWR" ] && [ ! -L "$NEWR" ]; then
+      while read -r r || [ -n "$r" ]; do
+        [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] && [[ "$r" != *..* ]] || continue
+        how+="${how:+, then }sudo /usr/local/lib/selfhost-box/claude-vm/repo-keys.sh back $r"
+      done < <(head -c 2000 "$NEWR" 2>/dev/null)
+    fi
+    alert_fresh phone-down "phone sessions are down since $(date -d "@$x" '+%F %H:%M'). On the box: ${how:-sudo /usr/local/lib/selfhost-box/claude-vm/repo-keys.sh up} (about 1 hour; it goes on when the connection drops)"
+  fi
 fi
 
 # 6. The branch sync (W111 piece 6), its status files ($STD/<repo>) read as data. Each minute: a direction failing

@@ -2723,3 +2723,117 @@ test('W195: a session unit that restarts without end (no start limit) alerts onc
   tick(DAY);
   assert.deepEqual(alerts(0, 55, 110), [0, 1, 0]);
 });
+
+// kumo-vm F3: the phone sessions down (the mark claude-vm-enabled gone after an hourly run saw it), nobody working on it
+const PHD = () => r(`${ST}/claude-vm-phone-down`), ENB = () => r(`${ST}/claude-vm-enabled`), NEWR = () => r(`${ST}/claude-vm-new-repos`);
+const DOWN = /phone sessions are down since/;
+const UPAGAIN = 'sudo /usr/local/lib/selfhost-box/claude-vm/repo-keys.sh up';
+const back = (x) => `sudo /usr/local/lib/selfhost-box/claude-vm/repo-keys.sh back ${x}`;
+const at = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
+const downLine = (t, how) => `claude-vm-check: phone sessions are down since ${at(t)}. On the box: ${how} (about 1 hour; it goes on when the connection drops)`;
+// enabled, seen by an hourly run, then the mark taken away and that seen; returns when
+function wentDown() {
+  w(f('status'), 'vm: running\nclaude-rc@saku: active, restarts 0\n');
+  w(ENB(), 'time=1 mode=login\n');
+  hourly();
+  assert.ok(fs.existsSync(r(`${ST}/claude-vm-check.nrestarts`)) && !fs.existsSync(PHD()));
+  fs.rmSync(ENB());
+  hourly();
+  assert.equal(read(PHD()), `${now()}\n`);
+  return now();
+}
+
+test('kumo-vm F3: the phone sessions down alert at 2 hours, not before, once a day, the first-seen time kept over a reboot; the mark back ends it', () => {
+  conf('VM_HC_URL', VMHC);
+  const t = wentDown();
+  hourly();
+  assert.equal(said(DOWN), 0, 'at 1 hour');
+  assert.deepEqual(posts(), ['ping']);
+  reboot(700);
+  tick(3500);
+  clear();
+  check();
+  assert.deepEqual([said(DOWN), read(PHD())], [0, `${t}\n`], '100 s short of 2 hours, after a reboot');
+  tick(100);
+  fs.rmSync(r(`${RN}/claude-vm-check.hourly`));
+  clear();
+  let a = check();
+  assert.equal(now(), t + 7200);
+  assert.equal(sent(), `${downLine(t, UPAGAIN)}\n`, a.out);
+  assert.deepEqual(posts(), ['ping', 'fail']);
+  hourly();
+  assert.equal(said(DOWN), 0, 'told today');
+  tick(DAY);
+  hourly();
+  assert.equal(sent(), `${downLine(t, UPAGAIN)}\n`, 'the next day, the same time');
+  // enabled again: any run (not only an hourly one) forgets the time
+  w(ENB(), 'time=2 mode=login\n');
+  tick(60);
+  check();
+  assert.ok(!fs.existsSync(PHD()));
+  fs.rmSync(ENB());
+  tick(DAY);
+  clear();
+  check();
+  assert.deepEqual([said(DOWN), read(PHD())], [0, `${now()}\n`], 'counted anew');
+  // a time ahead of the clock or no number: counted from now, never an alert from it, never silence for good
+  for (const x of [`${now() + 30 * DAY}\n`, 'x\n', '']) {
+    w(PHD(), x);
+    hourly();
+    assert.deepEqual([said(DOWN), read(PHD())], [0, `${now()}\n`], JSON.stringify(x));
+  }
+});
+
+test('kumo-vm F3: silent when never enabled, with no RC_REPOS, the VM down, an install or a verify at work; an install over 2 h or a verify mark of 30 minutes holds nothing', () => {
+  // never enabled: no time is even kept
+  for (let i = 0; i < 4; i++) { hourly(); assert.equal(said(DOWN), 0); }
+  assert.ok(!fs.existsSync(PHD()));
+  fresh();
+  wentDown();
+  tick(DAY);
+  const VF = r(`${RN}/claude-vm-check.verify`);
+  const quiet = (what) => { hourly(); assert.equal(said(DOWN), 0, `${what}: ${sent()}`); };
+  w(f('vmstate'), 'shut off\n');
+  quiet('the VM down');
+  w(f('vmstate'), 'running\n');
+  const undo = holdLock(IL());
+  try {
+    fileTime(IL(), now() + 3600 - 600);
+    quiet('an install for 10 minutes');
+    fileTime(IL(), now() + 3600 + 600);
+    quiet('an install with a start time ahead');
+  } finally { undo(); }
+  w(VF);
+  fileTime(VF, now() + 3600 - 1799);
+  quiet('a verify at work');
+  fileTime(VF, now() + 3600 - 1800);
+  hourly();
+  assert.equal(said(DOWN), 1, 'a verify mark of 30 minutes');
+  fs.rmSync(VF);
+  tick(DAY);
+  const undo2 = holdLock(IL());
+  try {
+    fileTime(IL(), now() + 3600 - 7200);
+    hourly();
+    assert.equal(said(DOWN), 1, 'an install stuck for 2 hours');
+  } finally { undo2(); }
+  tick(DAY);
+  conf('RC_REPOS', '""');
+  quiet('no phone repos');
+  assert.ok(!fs.existsSync(PHD()));
+});
+
+test('kumo-vm F3: with new repos recorded the alert names their way back, only for lines that are a repo name; none left or a link: the three commands', () => {
+  const t = wentDown();
+  tick(DAY);
+  const says = () => { hourly(); const s = sends().filter((l) => DOWN.test(l)); tick(DAY); return `${s.join('\n')}\n`; };
+  w(NEWR(), 'kumo\n');
+  assert.equal(says(), `${downLine(t, back('kumo'))}\n`);
+  w(NEWR(), '$(touch x)\n-rf\na b\n../x\na..b\nkumo;id\n\nkumo\nnew.repo-2');
+  assert.equal(says(), `${downLine(t, `${back('kumo')}, then ${back('new.repo-2')}`)}\n`);
+  for (const x of ['', '; id\n']) { w(NEWR(), x); assert.equal(says(), `${downLine(t, UPAGAIN)}\n`, JSON.stringify(x)); }
+  fs.rmSync(NEWR());
+  w(r('elsewhere'), 'kumo\n');
+  fs.symlinkSync(r('elsewhere'), NEWR());
+  assert.equal(says(), `${downLine(t, UPAGAIN)}\n`, 'a link');
+});

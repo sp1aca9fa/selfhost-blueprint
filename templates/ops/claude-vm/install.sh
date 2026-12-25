@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Claude's VM, stage 1 (A75 plan sections 1-3 and 12; docs/claude-vm.md section 3). Root only.
 #   install.sh [--dry-run]              host steps, the VM and its first boot; then `claude-vm verify`
+#   install.sh --new-repos [--dry-run]  the same, for vm-update once a new repo's keys work: takes a list that adds a
+#                                       repo, and writes RC_REPOS in the conf to go with it
 #   install.sh --uninstall [--dry-run]  undoes them; keeps the conf, the disk, bundles and state
 # Refuses before any change: not root, no box tooling, a trial kernel, busy (75), no /dev/kvm, another
 # libvirt domain (the slice caps are shared by every guest), a claude-vm domain or network unlike the
-# conf, a VM_SUBNET the host already uses, an unknown owner or time zone. Every change goes through act;
+# conf, a list with a repo the box lacks (without --new-repos), an RC_REPOS the list does not hold, a VM_SUBNET the
+# host already uses, an unknown owner or time zone. Every change goes through act;
 # each step looks first, so a re-run prints "nothing to change". An existing disk is never replaced.
 set -euo pipefail
 NAME=claude-vm-install
@@ -13,10 +16,10 @@ LIB="${BOX_ROOT:-}/usr/local/lib/selfhost-box"
 [ -r "$LIB/box-common.sh" ] || { echo "$NAME: FAIL: the box tooling is missing ($LIB/box-common.sh): install it first (docs/home-server.md section 7)"; exit 1; }
 . "$LIB/box-common.sh"
 . "$SRC/claude-vm-common.sh"
-UN=0
+UN=0 NEWREPOS=0
 for a in "$@"; do
-  case "$a" in "") ;; --dry-run) DRY=1 ;; --uninstall) UN=1 ;;
-    *) echo "usage: sudo install.sh [--dry-run] | sudo install.sh --uninstall [--dry-run]" >&2; exit 2 ;; esac
+  case "$a" in "") ;; --dry-run) DRY=1 ;; --uninstall) UN=1 ;; --new-repos) NEWREPOS=1 ;;
+    *) echo "usage: sudo install.sh [--new-repos] [--dry-run] | sudo install.sh --uninstall [--dry-run]" >&2; exit 2 ;; esac
 done
 need_root
 VMLIB="$LIB/claude-vm" SD="$R/etc/systemd/system"
@@ -267,6 +270,46 @@ if [ "$UN" = 1 ]; then
 fi
 
 # --- refusals: nothing has changed yet ---
+# A repo the box does not have yet needs its keys on GitHub first: its clone would fail with the sessions stopped, and a
+# missing push key stops every public push. vm-update looks at the keys, then says --new-repos. This is first, before the
+# busy check: an older vm-update meets it at once. No list on the box: a first install, nothing to stop.
+rl() { awk -v all="$1" '$1 !~ /^#/ && NF && (all || NF == 2) { sub(/^.*\//, "", $1); print $1 }' "$2"; } # <1 all|0 top-level> <list>
+NEWL="$SRC/guest/repos.conf" OLDL="$VMLIB/guest/repos.conf"
+added="" OLDTOPS="" NEWTOPS="$(rl 0 "$NEWL")" EXRC="$(sed -n 's/^RC_REPOS="\([^"]*\)".*/\1/p' "$SRC/claude-vm.conf.example")"
+if [ -f "$OLDL" ]; then
+  OLDTOPS="$(rl 0 "$OLDL")"
+  added="$(rl 1 "$NEWL" | { grep -vxF -f <(rl 1 "$OLDL") || true; } | paste -sd' ' -)"
+fi
+if [ -n "$added" ] && [ "$NEWREPOS" = 0 ]; then
+  why="this list adds $added: nothing changed; run the same vm-update line again (it makes their keys first)"
+  [ "$DRY" = 1 ] || fail "$why"
+  echo "$NAME: a real install stops here: $why"
+fi
+# RC_REPOS and the list change together or not at all (plan review 2-4): the guest setup refuses a name the list lacks
+# only after it stopped the sessions. --new-repos adds each repo new on this box that the example's RC_REPOS holds (one
+# the owner took out stays out) and drops one whose row is gone (vm-update --without). RCNEW: the value to write, below.
+RCNEW="" RCREAL="${VMCONF_REAL:-$VMCONF}"
+# shellcheck disable=SC2086 # names, split on spaces
+for x in ${RC_REPOS:-}; do
+  if in_list "$x" $NEWTOPS; then RCNEW+=" $x"
+  elif [ "$NEWREPOS" = 0 ] || ! in_list "$x" $OLDTOPS $EXRC; then
+    fail "RC_REPOS in $RCREAL names $x, which this install's repos.conf does not list as a repo of its own: nothing changed (vm-update <commit> --without=$x takes it out, or edit that line)"
+  fi
+done
+# shellcheck disable=SC2086
+[ "$NEWREPOS" = 0 ] || [ -z "$OLDTOPS" ] || for x in $EXRC; do
+  ! in_list "$x" $NEWTOPS || in_list "$x" $OLDTOPS $RCNEW || RCNEW+=" $x"
+done
+RCNEW="${RCNEW# }"
+if [ "$NEWREPOS" = 1 ] && [ "$RCNEW" != "$(paste -sd' ' - < <(printf '%s\n' ${RC_REPOS:-}))" ]; then
+  [[ "$RCNEW" =~ ^[A-Za-z0-9._-]+(\ [A-Za-z0-9._-]+)*$ ]] || fail "RC_REPOS in $RCREAL would become '$RCNEW': nothing changed"
+  [ ! -L "$VMCONF" ] && [ "$(grep -c '^[^#]*RC_REPOS' "$VMCONF")" = 1 ] && grep -qE '^RC_REPOS="[A-Za-z0-9._ -]*"[[:space:]]*(#.*)?$' "$VMCONF" ||
+    fail "RC_REPOS in $RCREAL is not one plain line RC_REPOS=\"...\": nothing changed; make it RC_REPOS=\"$RCNEW\" by hand and run this again"
+  sed -E "s/^RC_REPOS=\"[^\"]*\"/RC_REPOS=\"$RCNEW\"/" "$VMCONF" >"$W/rc.conf"
+  # shellcheck disable=SC1091
+  cmp -s <(grep -v '^RC_REPOS=' "$VMCONF") <(grep -v '^RC_REPOS=' "$W/rc.conf") && (. "$W/rc.conf" && [ "$RC_REPOS" = "$RCNEW" ]) ||
+    fail "cannot make the new RC_REPOS line of $RCREAL: nothing changed"
+fi
 [ ! -f "$TRIAL" ] || fail "a trial kernel waits for boot-check ($TRIAL): try after its verdict"
 why="$(busy)"
 [ -z "$why" ] || { echo "$NAME: FAIL: busy: $why"; exit 75; }
@@ -445,6 +488,21 @@ fi
 if [ "$DRY" = 0 ] || command -v dnsmasq >/dev/null; then
   dnsmasq --version 2>/dev/null | grep -qw nftset || fail "dnsmasq on this box has no nftset support (dnsmasq --version): the G52 fence cannot work"
 fi
+
+# RC_REPOS (decided and checked above), then at once the list it goes with: only that line, the old conf kept beside.
+if [ -f "$W/rc.conf" ]; then
+  change cp -p -- "$VMCONF" "$VMCONF.before-$(date +%Y%m%d-%H%M%S)"
+  change cp -p -- "$VMCONF" "$VMCONF.new"
+  change cp --no-preserve=all -- "$W/rc.conf" "$VMCONF.new"
+  change mv -fT -- "$VMCONF.new" "$VMCONF"
+  echo "$NAME: RC_REPOS in $RCREAL: '${RC_REPOS:-}' becomes '$RCNEW'"
+  RC_REPOS="$RCNEW"
+fi
+# shellcheck disable=SC2086
+for x in $EXRC; do
+  ! in_list "$x" $NEWTOPS || in_list "$x" ${RC_REPOS:-} ||
+    echo "$NAME: $x is in the list but not in RC_REPOS: it has no phone session (to give it one: add it to RC_REPOS in $RCREAL, then vm-update again)"
+done
 
 # This folder, the commands and the hook.
 for s in "$SRC"/* "$SRC"/guest/* "$SRC"/guest/hooks/*/* "$SRC"/signin-proxy/proxy.py "$SRC"/claude-push-page/* "$SRC"/list/*; do
@@ -1021,31 +1079,6 @@ gf_appliance "$APPL" "$VMLIB/claude-vm-guard.py" "$R/var/log/claude-vm-guard" in
 # index, root's, names the same commit with no error. A list whose repo is not cloned in the VM, or has no main on
 # the box yet, is named, not failed (verify's own rule for its to-do copies). Sets TDOK, TDLINE, TDBAD, TDNAMED.
 TDSYNC="$R${OHOME:-/nonexistent}/.local/share/claude-vm/sync"
-todo_check() {
-  local o l k f1 f2 f3 line c x e d wo
-  TDOK=0 TDLINE=() TDBAD=() TDNAMED=()
-  o="$("${SSHVM[@]}" "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo-state" </dev/null 2>/dev/null)" || o=""
-  grep -qx "vm-sync-ops: OK: todo-state" <<<"$o" || { TDBAD=("the VM's to-do copies cannot be read (vm-sync-ops todo-state)"); return 1; }
-  for l in $(sed 's/#.*//' "$SRC/guest/todo.conf" | awk 'NF { print $1 }'); do
-    line="$(awk -v l="$l" '$1 == "todo-state" && $2 == l { print; exit }' <<<"$o" | head -c 300)" || line=""
-    if [ "$line" = "todo-state $l notcloned" ]; then TDNAMED+=("$l (not cloned in the VM)"); continue; fi
-    k="$(head -c 300 "$TDSYNC/$l.todo" 2>/dev/null | head -1)" || k=""
-    read -r f1 f2 f3 _ <<<"$k" || true
-    if [ "$f1" = nomain ] && [ "$f2" = "$gsha" ]; then TDNAMED+=("$l (no main on the box yet)"); continue; fi
-    if ! [[ "$f1" =~ ^[0-9a-f]{40}$ ]] || [ "$f3" != "$gsha" ]; then TDBAD+=("$l (no sync run has made it for this guest setup yet)"); continue; fi
-    [ -n "$line" ] || { TDBAD+=("$l (the VM named no copy)"); continue; }
-    read -r _ _ c x e d <<<"$line" || true
-    if [ "$c" != "$f1" ]; then TDBAD+=("$l (its copy is at ${c:0:7}, the box's main at ${f1:0:7})")
-    elif [ "$x" != "$f1" ] || [ "$e" != - ]; then
-      [ "$e" != - ] || e=""
-      TDBAD+=("$l (its id index names ${x:0:7}${e:+ with error $e}, its copy ${c:0:7})")
-    else
-      wo="$(head -c 600 "$TDSYNC/$l.todo" 2>/dev/null | sed -n '2s/^without //p')" || wo=""
-      TDLINE+=("$l ${c:0:7} (${d:-unknown date})${wo:+ without $wo}")
-    fi
-  done
-  [ "${#TDBAD[@]}" = 0 ] && TDOK=1
-}
 # Run when the VM is not enabled (a changed guest setup, or a rerun after a failed verify) or its read fails: up to
 # 3 sync starts, each capped at 5 min (the sync's own TimeoutStartSec is 10 min; a start cut off leaves its run going,
 # and the next start joins it), 10 s apart.

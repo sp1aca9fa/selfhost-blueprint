@@ -339,3 +339,32 @@ gf_read_lock() {
   fi
   GFLK="$fd"
 }
+
+# todo_check (vm-bundle criterion 5; install.sh and repo-keys.sh copies): every to-do list's copy and id index in the VM
+# is made for this guest setup and at the box's main; install.sh says why it reads these two and never the sync's word.
+# The caller sets SSHVM (the VM as vmadmin), TDSYNC (the sync's folder) and gsha (the guest setup's sha).
+todo_check() {
+  local o l k f1 f2 f3 line c x e d wo
+  TDOK=0 TDLINE=() TDBAD=() TDNAMED=()
+  o="$("${SSHVM[@]}" "sudo /usr/local/lib/claude-vm/vm-sync-ops.sh todo-state" </dev/null 2>/dev/null)" || o=""
+  grep -qx "vm-sync-ops: OK: todo-state" <<<"$o" || { TDBAD=("the VM's to-do copies cannot be read (vm-sync-ops todo-state)"); return 1; }
+  for l in $(sed 's/#.*//' "$SRC/guest/todo.conf" | awk 'NF { print $1 }'); do
+    line="$(awk -v l="$l" '$1 == "todo-state" && $2 == l { print; exit }' <<<"$o" | head -c 300)" || line=""
+    if [ "$line" = "todo-state $l notcloned" ]; then TDNAMED+=("$l (not cloned in the VM)"); continue; fi
+    k="$(head -c 300 "$TDSYNC/$l.todo" 2>/dev/null | head -1)" || k=""
+    read -r f1 f2 f3 _ <<<"$k" || true
+    if [ "$f1" = nomain ] && [ "$f2" = "$gsha" ]; then TDNAMED+=("$l (no main on the box yet)"); continue; fi
+    if ! [[ "$f1" =~ ^[0-9a-f]{40}$ ]] || [ "$f3" != "$gsha" ]; then TDBAD+=("$l (no sync run has made it for this guest setup yet)"); continue; fi
+    [ -n "$line" ] || { TDBAD+=("$l (the VM named no copy)"); continue; }
+    read -r _ _ c x e d <<<"$line" || true
+    if [ "$c" != "$f1" ]; then TDBAD+=("$l (its copy is at ${c:0:7}, the box's main at ${f1:0:7})")
+    elif [ "$x" != "$f1" ] || [ "$e" != - ]; then
+      [ "$e" != - ] || e=""
+      TDBAD+=("$l (its id index names ${x:0:7}${e:+ with error $e}, its copy ${c:0:7})")
+    else
+      wo="$(head -c 600 "$TDSYNC/$l.todo" 2>/dev/null | sed -n '2s/^without //p')" || wo=""
+      TDLINE+=("$l ${c:0:7} (${d:-unknown date})${wo:+ without $wo}")
+    fi
+  done
+  [ "${#TDBAD[@]}" = 0 ] && TDOK=1
+}

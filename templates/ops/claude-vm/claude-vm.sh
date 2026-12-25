@@ -1739,6 +1739,7 @@ EOF
     elif [ "$SIGNIN_MODE" = login ] && ! ph_up; then echo "the phone terminal stays off: the phone route is off or not yet set up by sudo claude-vm-install"; fi
     # claude-vm-check's hourly sign-in and unit checks start now (verify removes the mark).
     mkdir -p "$STATE" && printf 'time=%s mode=%s\n' "$(date +%s)" "$SIGNIN_MODE" >"$VMENABLED" || fail "units enabled, but cannot write $VMENABLED (claude-vm-check will not watch them)"
+    rm -f -- "$STATE/claude-vm-new-repos" # the repos an update brought (repo-keys.sh new) are in: a later stop takes none out
     echo "enabled ${#REPOS[@]} units" ;;
   loadtest)
     # W40 (plan section 9): the box at rest for 30 s, then the VM's vm-loadtest (1, 2, 4, 8 copies of Saku's

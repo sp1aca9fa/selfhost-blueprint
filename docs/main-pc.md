@@ -108,7 +108,7 @@ The blueprint's, linked once into `~/.local/bin` from the base clone's `template
 |---|---|
 | `ssh-unlock` | opens a shell where ssh, scp and `git push` stop asking for the passphrase, for 2 hours (`-t 30m`, at most `8h`); `exit`, closing the window or the time locks it again |
 | `ssh-unlock <command...>` | the same for that one command |
-| `vm-update <commit>` | push, base copy, copy to the box, install, verify, enable on Claude's VM (`docs/claude-vm.md` section 3) |
+| `vm-update <commit>` | push, base copy, copy to the box, install, verify, enable, Go on Claude's VM (`docs/claude-vm.md` section 3); stay until it says you can leave: a new repo's keys are added first |
 | `box-run <name> '<commands>'` | for a step with no script of its own: the commands as root on the box in one log, both passwords at the start; not for a command that asks something itself |
 | `vm-logs [hours]` | collects the VM's and the sign-in proxy's recent logs for Claude; changes nothing |
 
