@@ -13,6 +13,7 @@ NAME=vm-setup-repos
 . "$(dirname "$(readlink -f "$0")")/guest-common.sh"
 [ $# = 0 ] || { echo "usage: vm-setup-repos" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || fail "run as root"
+cd / # ssh starts it in vmadmin's home, which claude cannot open: a find run as claude then ends with 1
 trap 'rm -rf -- "$GTM"; linger' EXIT # it writes the units' binds drop-ins (a folder the G52 rules watch)
 read_repos
 # Every folder recorded at the last setup is as recorded, before any git runs (fix 2 item 3).

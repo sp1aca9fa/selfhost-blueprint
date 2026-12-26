@@ -1903,6 +1903,23 @@ test('kumo-vm (review finding 9): a private clone is made beside its place and r
   }
 });
 
+// 2026-12-26, the first real run: ssh starts it in vmadmin's home, which claude cannot open. find (run as claude) could not
+// go back there and ended with 1, so nothing was cloned. The runner is both users here, so the folder is closed to both.
+test('kumo-vm: started in a folder claude cannot open, as over ssh: the leftovers go and every clone is made', () => {
+  assert.equal(setup().code, 0);
+  w(H('code/.new-kumo.abcdef/c/.git/HEAD'), 'ref: x\n');
+  const home = join(T, 'vmadmin');
+  fs.mkdirSync(home);
+  assert.notEqual(process.getuid(), 0, 'root can open a closed folder: run as root, this test proves nothing');
+  const p = spawnSync(...capped(120, join(ALLOW, 'bash'), ['-c', 'cd "$1" && /bin/chmod 000 . && exec "$2" "$3"', '_', home, join(ALLOW, 'bash'), join(LIBD, 'vm-setup-repos.sh')]),
+    { cwd: T, encoding: 'utf8', env: ENV(), timeout: 130000 });
+  fs.chmodSync(home, 0o700);
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.equal(tail(p.stdout + p.stderr), SIX);
+  assert.ok(!/Permission denied/.test(p.stderr), p.stderr);
+  assert.deepEqual(news(), []);
+});
+
 test('kumo-vm L4: a rename that failed leaves a note; the next run whose clone fails takes it away, so it vouches for no folder made there later', () => {
   assert.equal(setup().code, 0);
   const mv = r('var/lib/claude-vm/clones/.moving-kumo');
