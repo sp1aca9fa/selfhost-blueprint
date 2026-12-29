@@ -65,6 +65,15 @@ command, the model and effort per role, which reviews are used, its doc levels a
 and the paths of the spec template, run logs, ledger and actions file. Why and how to choose models:
 [claude/README.md](../claude/README.md).
 
+Always the newest version of each model: an agent file, a model table (the class table, a profile)
+and a setting name only the family (`opus`, `sonnet`, `haiku`), never a version. Claude Code decides
+which version a family means, so a new model arrives only with a Claude Code release: a machine whose
+Claude Code lags keeps the old model, and nothing says so. After such a release: update Claude Code on
+every machine, start its sessions again, then run one drill round, since an effort level does not mean
+the same amount of thinking on a new version. Never update in the middle of a paired test (two runs
+compared on one setting). A main session's saved effort does not carry over to a new version: set it
+again. The agents name theirs and keep it.
+
 ## The loop (`/build <task>`)
 
 One copy for every project: [claude/commands/build.md](../claude/commands/build.md), linked into
